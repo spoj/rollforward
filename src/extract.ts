@@ -1,20 +1,14 @@
-import crypto from 'node:crypto'
-import { key as systemKey, rfDir } from './system.ts'
 import {
   DESC_V,
   EXTRACTOR_V,
   MAX_PREFIX_BYTES,
   REDACT_V,
   SAFE_METHODS,
-  canonicalSqlPayload,
-  canonicalTargetPayload,
-  extractSemantic as sharedExtractSemantic,
+  extractSemantic,
   normalizeContentType,
   parseSemanticMethods,
   sanitizeUrl,
   type Completeness,
-  type ExtractInput,
-  type ExtractOutput,
   type RequestDescriptor,
   type SafeRequestProjection,
   type SemanticMethodInfo,
@@ -22,55 +16,11 @@ import {
 
 export * from './shared/classify.ts'
 
-// Temporary HMAC wrapper removed in S4.
-let cachedHmacDir = ''
-let cachedHmacKey: Buffer | undefined
-let fallbackEphemeralKey: Buffer | undefined
-
-export function getPolicyHmacKey(): Buffer {
-  const dir = rfDir()
-  if (dir) {
-    if (cachedHmacKey && cachedHmacDir === dir) return cachedHmacKey
-    cachedHmacKey = crypto.createHmac('sha256', systemKey('seal.key')).update('rf:execpolicy:hmac:v1').digest()
-    cachedHmacDir = dir
-    return cachedHmacKey
-  }
-  if (!fallbackEphemeralKey) fallbackEphemeralKey = crypto.randomBytes(32)
-  return fallbackEphemeralKey
-}
-
-const hmacDigest = (hmacKey?: Buffer) => {
-  const k = hmacKey ?? getPolicyHmacKey()
-  return (payload: string) => crypto.createHmac('sha256', k).update(payload).digest('hex')
-}
-
-export function computeTargetDigest(
-  input: Parameters<typeof canonicalTargetPayload>[0],
-  hmacKey?: Buffer,
-): string {
-  return hmacDigest(hmacKey)(canonicalTargetPayload(input))
-}
-
-export function computeSqlContextDigest(
-  input: Parameters<typeof canonicalSqlPayload>[0],
-  hmacKey?: Buffer,
-): string {
-  return hmacDigest(hmacKey)(canonicalSqlPayload(input))
-}
-
-export function extractSemantic(input: ExtractInput & { hmacKey?: Buffer }): ExtractOutput {
-  return sharedExtractSemantic({
-    ...input,
-    digest: input.digest ?? hmacDigest(input.hmacKey),
-  })
-}
-
 export function buildApiRequestDescriptor(opts: {
   connection: string
   connectionType?: 'graph' | 'databricks' | 'service'
   mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
   fileExists?: boolean
-  hmacKey?: Buffer
   seq?: number
   method: string
   methods?: SemanticMethodInfo
@@ -111,7 +61,6 @@ export function buildApiRequestDescriptor(opts: {
     connectionType: opts.connectionType,
     mailRecipients: opts.mailRecipients,
     fileExists: opts.fileExists,
-    hmacKey: opts.hmacKey,
     hdr: methods.hdr,
     rawHeaders: opts.headers,
     reqType,

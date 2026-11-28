@@ -239,20 +239,17 @@ function containsRawSecret(s: string): boolean {
   return scrubText(s).text !== s
 }
 
-function safeHexEqual(a: unknown, b: unknown): boolean {
-  if (typeof a !== 'string' || typeof b !== 'string') return false
-  if (!HEX_64_RE.test(a) || !HEX_64_RE.test(b)) return false
-  return crypto.timingSafeEqual(Buffer.from(a.toLowerCase(), 'hex'), Buffer.from(b.toLowerCase(), 'hex'))
+function digestEqual(a: unknown, b: unknown): boolean {
+  return typeof a === 'string' && typeof b === 'string' && HEX_64_RE.test(a) && a.toLowerCase() === b.toLowerCase()
 }
 
 // Strict server-side validator & canonicalizer for proposal `execpolicy` scopes (used by POST /api/messages & /comment).
-// Rejects agent-supplied digests and displays; always derives both verbatim display fields and keyed HMAC digests on the server.
+// Rejects agent-supplied digests and displays; always derives both verbatim display fields and plain canonical SHA-256 digests on the server.
 export function validateAndNormalizeApprovalScope(
   raw: unknown,
   ctx: {
     workspace: string
     connections?: ReadonlyArray<{ name: string; type: string; url?: string }>
-    hmacKey?: Buffer
   },
 ): ApprovalScope {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -381,7 +378,7 @@ export function validateAndNormalizeApprovalScope(
       sql: sqlTrimmed,
       ...(obj.parameters !== undefined && { parameters: canonicalParams }),
       ...dbxFields,
-    }, ctx.hmacKey)
+    })
     return {
       action,
       sql: sqlTrimmed,
@@ -544,7 +541,7 @@ export function validateAndNormalizeApprovalScope(
     rawPathname,
     rawSearch,
     ...(bodySelector && { bodySelector }),
-  }, ctx.hmacKey)
+  })
 
   return {
     action,
@@ -601,7 +598,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     if (!mailAct) return false
     // Fail closed unless the extractor proved complete delivery recipient coverage!
     if (mailAct.details?.recipientsComplete !== true) return false
-    if (scope.targetDigest !== undefined && !safeHexEqual(mailAct.details?.targetDigest, scope.targetDigest)) return false
+    if (scope.targetDigest !== undefined && !digestEqual(mailAct.details?.targetDigest, scope.targetDigest)) return false
     const allowedDomains = Array.isArray(scope.domains) ? scope.domains : []
     if (!allowedDomains.length) return false
     const reqDomains = Array.isArray(mailAct.details?.recipientDomains)
@@ -615,7 +612,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
   if (actClass === 'graph:file_delete') {
     const delAct = safe.actions.find(a => a.family === 'graph' && a.op === 'graph:file_delete')
     if (!delAct) return false
-    return safeHexEqual(delAct.details?.targetDigest, scope.targetDigest)
+    return digestEqual(delAct.details?.targetDigest, scope.targetDigest)
   }
 
   if (actClass === 'graph:excel_write') {
@@ -623,14 +620,14 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     if (isDelete) return false
     const xlAct = safe.actions.find(a => a.family === 'graph' && a.op === 'graph:excel_write')
     if (!xlAct) return false
-    return safeHexEqual(xlAct.details?.targetDigest, scope.targetDigest)
+    return digestEqual(xlAct.details?.targetDigest, scope.targetDigest)
   }
 
   if (actClass === 'databricks:sql') {
     const sqlAct = safe.actions.find(a => a.family === 'databricks' && a.op.startsWith('databricks:sql_'))
     if (!sqlAct) return false
     if (typeof scope.warehouseId === 'string' && scope.warehouseId && sqlAct.details?.warehouseId !== scope.warehouseId) return false
-    return safeHexEqual(sqlAct.details?.sqlContextDigest, scope.sqlContextDigest)
+    return digestEqual(sqlAct.details?.sqlContextDigest, scope.sqlContextDigest)
   }
 
   if (actClass === 'e1_ais_write') {
@@ -653,7 +650,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
       }
     }
     if (hasDigest) {
-      if (!safeHexEqual(e1Act.details?.targetDigest, scope.targetDigest)) return false
+      if (!digestEqual(e1Act.details?.targetDigest, scope.targetDigest)) return false
     }
     return true
   }
@@ -662,7 +659,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     const spAct = safe.actions.find(a => isSharePointDestructive(safe, a))
     if (!spAct) return false
     if (spAct.details?.bodySelectionIncomplete === true) return false
-    if (!safeHexEqual(spAct.details?.targetDigest, scope.targetDigest)) return false
+    if (!digestEqual(spAct.details?.targetDigest, scope.targetDigest)) return false
     if (Array.isArray(scope.ids) && spAct.details?.selectedIdCount !== scope.ids.length) return false
     return true
   }
@@ -670,7 +667,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
   if (actClass === 'http_delete') {
     if (!isDelete) return false
     const actDigest = safe.actions.find(a => typeof a.details?.targetDigest === 'string')?.details?.targetDigest
-    return safeHexEqual(actDigest, scope.targetDigest)
+    return digestEqual(actDigest, scope.targetDigest)
   }
 
   return false

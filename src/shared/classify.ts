@@ -353,8 +353,14 @@ export function canonicalSqlPayload(input: {
   return `sql:${payload}`
 }
 
-export function sha256Hex(payload: string): string {
-  return crypto.createHash('sha256').update(payload).digest('hex')
+const sha256Hex = (payload: string) => crypto.createHash('sha256').update(payload).digest('hex')
+
+export function computeTargetDigest(input: Parameters<typeof canonicalTargetPayload>[0]): string {
+  return sha256Hex(canonicalTargetPayload(input))
+}
+
+export function computeSqlContextDigest(input: Parameters<typeof canonicalSqlPayload>[0]): string {
+  return sha256Hex(canonicalSqlPayload(input))
 }
 
 // Strict RFC 9110 §8.8.3.2 / §13.1.1 linear strong entity-tag list scanner.
@@ -728,8 +734,6 @@ function validateStructuralIdent(val: unknown, pattern: RegExp, allowNumeric = f
   return val
 }
 
-export type DigestFn = (payload: string) => string
-
 export type ExtractInput = {
   url: URL
   sanitizedPath: string
@@ -740,7 +744,6 @@ export type ExtractInput = {
   connectionType?: 'graph' | 'databricks' | 'service'
   mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
   fileExists?: boolean
-  digest?: DigestFn
   hdr?: Record<string, string>
   rawHeaders: Record<string, string | string[] | undefined>
   reqType?: string
@@ -762,7 +765,6 @@ export type ExtractOutput = {
 
 export function extractSemantic(input: ExtractInput): ExtractOutput {
   const reasons: string[] = [...(input.transportReasons ?? [])]
-  const digest = input.digest ?? sha256Hex
 
   if (input.kind === 'upgrade') {
     return {
@@ -858,7 +860,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
 
     const surface: 'browser' | 'api' = input.surface ?? 'browser'
     const makeTargetDigest = (resourceId?: string, bodySelector?: string, connTypeOverride?: string) =>
-      digest(canonicalTargetPayload({
+      computeTargetDigest({
         surface,
         connectionType: connTypeOverride !== undefined ? connTypeOverride : input.connectionType,
         host: input.url.hostname,
@@ -868,7 +870,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
         rawSearch: input.url.search,
         resourceId,
         bodySelector,
-      }))
+      })
 
     const isGraphHost = input.url.hostname.toLowerCase() === 'graph.microsoft.com'
     const isGraph = input.connectionType === 'graph' || (input.surface === 'api' && isGraphHost)
@@ -1095,13 +1097,13 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
           parameterCount: Array.isArray(obj?.parameters) && obj.parameters.length > 0 ? obj.parameters.length : undefined,
         }
         if (stmtRaw && cls.sqlClass !== 'read' && !cls.hasDropOrTruncate && !cls.hasMergeDelete && !uninspectableSql) {
-          details.sqlContextDigest = digest(canonicalSqlPayload({
+          details.sqlContextDigest = computeSqlContextDigest({
             sql: stmtRaw,
             parameters: obj && 'parameters' in obj ? obj.parameters : undefined,
             warehouseId: typeof obj?.warehouse_id === 'string' ? obj.warehouse_id : undefined,
             catalog: typeof obj?.catalog === 'string' ? obj.catalog : undefined,
             schema: typeof obj?.schema === 'string' ? obj.schema : undefined,
-          }))
+          })
         }
         actions.push({
           family: 'databricks',

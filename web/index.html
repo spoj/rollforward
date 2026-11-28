@@ -872,7 +872,10 @@ function execPolicyScopeHtml(s) {
     ...(s.site ? [['Site', s.site]] : []),
     ['Max uses', String(s.maxUses ?? 1)],
   ];
-  return `<div class="ep-scope"><div class="ep-scope-h">Approval scope</div>${rows.map(([k, v]) => `<div><span class="ep-k">${esc(k)}:</span> <code>${esc(String(v))}</code></div>`).join('')}</div>`;
+  const note = s.action === 'graph:sendMail'
+    ? '<div class="ep-note">Mail approval binds recipient domains and use count only (not subject, body, or attachments).</div>'
+    : '';
+  return `<div class="ep-scope"><div class="ep-scope-h">Approval scope</div>${rows.map(([k, v]) => `<div><span class="ep-k">${esc(k)}:</span> <code>${esc(String(v))}</code></div>`).join('')}${note}</div>`;
 }
 
 // A comment, with its reactions, its cN, which copies a link to it, and Reply, or, for a proposal this person hasn't approved or

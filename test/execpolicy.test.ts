@@ -53,7 +53,6 @@ test('shared redaction: preserves business identifiers, redacts credential keys 
 });
 
 test('no-secret-in-output table: secrets and PII never appear in scrubbed text, sanitized URLs, or safe projections', () => {
-  const hmacKey = Buffer.alloc(32, 0x33);
   const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
   const cases: Array<{ name: string; secret: string; output: string }> = [
     { name: 'JWT in scrubText', secret: jwt, output: scrubText(`Authorization: Bearer ${jwt}`).text },
@@ -65,7 +64,7 @@ test('no-secret-in-output table: secrets and PII never appear in scrubbed text, 
       name: 'Graph sendMail subject, body, and raw recipient addresses',
       secret: 'cfo@acme.test',
       output: JSON.stringify(buildApiRequestDescriptor({
-        connection: 'graph', connectionType: 'graph', hmacKey, method: 'POST',
+        connection: 'graph', connectionType: 'graph', method: 'POST',
         mailRecipients: extractJsonMailRecipients({
           message: { subject: 'Confidential payroll Q4', body: { content: 'Salary for Jane Doe is $250,000' }, toRecipients: [{ emailAddress: { address: 'cfo@acme.test' } }] },
         }),
@@ -81,7 +80,7 @@ test('no-secret-in-output table: secrets and PII never appear in scrubbed text, 
       name: 'Databricks SQL parameter value',
       secret: 'secret-param-101',
       output: JSON.stringify(buildApiRequestDescriptor({
-        connection: 'dbx', connectionType: 'databricks', hmacKey, method: 'POST',
+        connection: 'dbx', connectionType: 'databricks', method: 'POST',
         url: new URL('https://adb-1.azuredatabricks.net/api/2.0/sql/statements'),
         headers: { 'content-type': 'application/json' },
         rawBody: Buffer.from(JSON.stringify({ warehouse_id: 'wh1', statement: 'DELETE FROM gl WHERE id = :id', parameters: [{ name: 'id', value: 'secret-param-101' }] })),
@@ -92,7 +91,7 @@ test('no-secret-in-output table: secrets and PII never appear in scrubbed text, 
       name: 'SharePoint DeleteByIds valid selector IDs & metadataType',
       secret: 'record-blue-secret-1',
       output: JSON.stringify(buildApiRequestDescriptor({
-        connection: 'sp-svc', connectionType: 'service', hmacKey, method: 'POST',
+        connection: 'sp-svc', connectionType: 'service', method: 'POST',
         url: new URL('https://sp-svc.rf.internal/sites/fin/_api/web/RecycleBin/DeleteByIds'),
         headers: { 'content-type': 'application/json' },
         rawBody: Buffer.from(JSON.stringify({ ids: ['record-blue-secret-1'], __metadata: { type: 'SecretMeta99' } })),
@@ -103,7 +102,7 @@ test('no-secret-in-output table: secrets and PII never appear in scrubbed text, 
       name: 'SharePoint DeleteByIds malformed body key',
       secret: 'SecretKey99',
       output: JSON.stringify(buildApiRequestDescriptor({
-        connection: 'sp-svc', connectionType: 'service', hmacKey, method: 'POST',
+        connection: 'sp-svc', connectionType: 'service', method: 'POST',
         url: new URL('https://sp-svc.rf.internal/sites/fin/_api/web/RecycleBin/DeleteByIds'),
         headers: { 'content-type': 'application/json' },
         rawBody: Buffer.from(JSON.stringify({ SecretKey99: ['id-1'] })),
@@ -114,7 +113,7 @@ test('no-secret-in-output table: secrets and PII never appear in scrubbed text, 
       name: 'SharePoint double-encoded DeleteByIds body',
       secret: 'amb-secret-val',
       output: JSON.stringify(buildApiRequestDescriptor({
-        connection: 'sp-svc', connectionType: 'service', hmacKey, method: 'POST',
+        connection: 'sp-svc', connectionType: 'service', method: 'POST',
         url: new URL('https://sp-svc.rf.internal/sites/fin/_api/web/RecycleBin/%2544eleteByIds'),
         headers: { 'content-type': 'application/json' },
         rawBody: Buffer.from(JSON.stringify({ SecretAmbKey: ['amb-secret-val'] })),
@@ -125,7 +124,7 @@ test('no-secret-in-output table: secrets and PII never appear in scrubbed text, 
       name: 'SharePoint _vti_bin before _api DeleteByIds',
       secret: 'vti-secret-id',
       output: JSON.stringify(buildApiRequestDescriptor({
-        connection: 'sp-svc', connectionType: 'service', hmacKey, method: 'POST',
+        connection: 'sp-svc', connectionType: 'service', method: 'POST',
         url: new URL('https://sp-svc.rf.internal/_vti_bin/client.svc/DeleteByIds/_api/web/lists'),
         headers: { 'content-type': 'application/json' },
         rawBody: Buffer.from(JSON.stringify({ SecretVtiKey: ['vti-secret-id'] })),
@@ -551,17 +550,16 @@ test('Spark SQL lexer fail-closed, Graph/SharePoint/E1 rule coverage, and RFC 91
 });
 
 test('Approval scope validation, digest binding, E1 per-form batch binding, and SharePoint DeleteByIds binding', () => {
-  const hmacKey = Buffer.alloc(32, 0x42);
   const conns = [{ name: 'sp-svc', type: 'service' }, { name: 'graph', type: 'graph' }];
 
   // Distinct item IDs produce distinct digests even when sanitized display paths match
   const fileA = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', hmacKey, seq: 1, method: 'DELETE',
+    connection: 'graph', connectionType: 'graph', seq: 1, method: 'DELETE',
     url: new URL('https://graph.microsoft.com/v1.0/me/drive/items/01BYE5RZ6QN3K4L8M9N2P5Q7'),
     headers: {}, bodyComplete: true,
   }).descriptor;
   const fileB = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', hmacKey, seq: 2, method: 'DELETE',
+    connection: 'graph', connectionType: 'graph', seq: 2, method: 'DELETE',
     url: new URL('https://graph.microsoft.com/v1.0/me/drive/items/01K7QW2M4X9B1C3D5F7H8J2Z9'),
     headers: {}, bodyComplete: true,
   }).descriptor;
@@ -569,20 +567,20 @@ test('Approval scope validation, digest binding, E1 per-form batch binding, and 
   assert.notEqual(fileA.safe.actions[0].details?.targetDigest, fileB.safe.actions[0].details?.targetDigest);
 
   // Query, port, trailing slash, and non-Graph case all change targetDigest
-  const q1 = computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/AP/records', rawSearch: '?id=5' }, hmacKey);
-  const q2 = computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/AP/records', rawSearch: '?all=true' }, hmacKey);
-  const qPort = computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', port: 8443, rawPathname: '/AP/records', rawSearch: '?id=5' }, hmacKey);
-  const qSlash = computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/AP/records/', rawSearch: '?id=5' }, hmacKey);
+  const q1 = computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/AP/records', rawSearch: '?id=5' });
+  const q2 = computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/AP/records', rawSearch: '?all=true' });
+  const qPort = computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', port: 8443, rawPathname: '/AP/records', rawSearch: '?id=5' });
+  const qSlash = computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/AP/records/', rawSearch: '?id=5' });
   assert.notEqual(q1, q2);
   assert.notEqual(q1, qPort);
   assert.notEqual(q1, qSlash);
   assert.notEqual(
-    computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/V1.0/records' }, hmacKey),
-    computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/v1.0/records' }, hmacKey),
+    computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/V1.0/records' }),
+    computeTargetDigest({ surface: 'api', connectionType: 'service', host: 'erp.rf.internal', rawPathname: '/v1.0/records' }),
   );
   assert.notEqual(
-    computeSqlContextDigest({ sql: 'DELETE FROM t' }, hmacKey),
-    computeSqlContextDigest({ sql: 'DELETE FROM t', parameters: null }, hmacKey),
+    computeSqlContextDigest({ sql: 'DELETE FROM t' }),
+    computeSqlContextDigest({ sql: 'DELETE FROM t', parameters: null }),
   );
 
   // Invalid scopes rejected 400
@@ -606,7 +604,7 @@ test('Approval scope validation, digest binding, E1 per-form batch binding, and 
     { action: 'http_delete', connection: 'sp-svc', target: '/api/items/1', host: 'sp-svc.rf.internal', port: 8443 },
   ]) {
     assert.throws(
-      () => validateAndNormalizeApprovalScope(bad, { workspace: 'w', hmacKey, connections: conns }),
+      () => validateAndNormalizeApprovalScope(bad, { workspace: 'w', connections: conns }),
       (err: any) => err?.status === 400,
       `rejects invalid scope: ${JSON.stringify(bad)}`,
     );
@@ -614,20 +612,20 @@ test('Approval scope validation, digest binding, E1 per-form batch binding, and 
 
   // excel_write approval NEVER unlocks HTTP DELETE on same workbook path
   const xlPath = '/v1.0/drives/d1/items/i1/workbook/worksheets/Sheet1';
-  const xlScope = validateAndNormalizeApprovalScope({ action: 'graph:excel_write', target: xlPath, maxUses: 1 }, { workspace: 'w', hmacKey });
+  const xlScope = validateAndNormalizeApprovalScope({ action: 'graph:excel_write', target: xlPath, maxUses: 1 }, { workspace: 'w' });
   const xlLog: Entry[] = [
     { seq: 1, at: '2026-11-27T01:00:00Z', by: 'alice@demo.test', op: 'create' },
     { seq: 2, at: '2026-11-27T01:01:00Z', by: 'agent', op: 'comment', ask: 'proposal', text: 'Update sheet', execpolicy: xlScope },
     { seq: 3, at: '2026-11-27T01:02:00Z', by: 'alice@demo.test', op: 'signoff', on: 2, text: 'Ok' },
   ];
   const xlDel = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', hmacKey, seq: 2, method: 'DELETE',
+    connection: 'graph', connectionType: 'graph', seq: 2, method: 'DELETE',
     url: new URL(`https://graph.microsoft.com${xlPath}`), headers: {}, bodyComplete: true,
   }).descriptor;
   assert.equal(findCurrentEpochApproval(xlLog, { owner: 'alice@demo.test', workspace: 'w', safe: xlDel.safe }).approved, false);
 
   // E1 host/port authority & batch per-form binding + malformed payload escalation
-  const e1Scope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp-a.example.com', port: 443, site: 'e1' }, { workspace: 'w', hmacKey });
+  const e1Scope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp-a.example.com', port: 443, site: 'e1' }, { workspace: 'w' });
   const e1Log: Entry[] = [
     { seq: 1, at: '2026-11-27T01:00:00Z', by: 'alice@demo.test', op: 'create' },
     { seq: 2, at: '2026-11-27T01:01:00Z', by: 'agent', op: 'comment', ask: 'proposal', text: 'Post on ERP A', execpolicy: e1Scope },
@@ -637,7 +635,7 @@ test('Approval scope validation, digest binding, E1 per-form batch binding, and 
     const ext = extractSemantic({
       url: new URL(`${scheme}://${authority}${ep}`), sanitizedPath: ep,
       method: 'POST', effectiveMethod: 'POST', kind: 'http', rawHeaders: { 'content-type': 'application/json' },
-      reqType: 'application/json', hmacKey, decodedBuf: Buffer.from(JSON.stringify(body)),
+      reqType: 'application/json', decodedBuf: Buffer.from(JSON.stringify(body)),
       bodyComplete: true, transport: 'complete', isWrite: true,
     });
     return {
@@ -671,7 +669,6 @@ test('Approval scope validation, digest binding, E1 per-form batch binding, and 
 });
 
 test('Proposal-to-runtime digest round-trip: every canonical scope action validates and matches its runtime descriptor', () => {
-  const hmacKey = Buffer.alloc(32, 0x55);
   const conns = [
     { name: 'graph', type: 'graph' },
     { name: 'dbx', type: 'databricks' },
@@ -686,27 +683,27 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   const engine = new ExecPolicyEngine();
 
   // 1. graph:sendMail
-  const mailScope = validateAndNormalizeApprovalScope({ action: 'graph:sendMail', domains: ['partner.test'], connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns, hmacKey });
+  const mailScope = validateAndNormalizeApprovalScope({ action: 'graph:sendMail', domains: ['partner.test'], connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns });
   const mailBody = { message: { toRecipients: [{ emailAddress: { address: 'cfo@partner.test' } }] } };
   const mailDesc = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', mailRecipients: extractJsonMailRecipients(mailBody), hmacKey, method: 'POST',
+    connection: 'graph', connectionType: 'graph', mailRecipients: extractJsonMailRecipients(mailBody), method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'), headers: { 'content-type': 'application/json' },
     rawBody: Buffer.from(JSON.stringify(mailBody)), bodyComplete: true,
   }).descriptor;
   assert.equal(engine.evaluate(mailDesc, { mode: 'enforce', log: makeApprovedLog(mailScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_send_mail_approved');
 
   // 2. graph:file_delete
-  const fdelScope = validateAndNormalizeApprovalScope({ action: 'graph:file_delete', target: '/v1.0/drives/d1/items/item-42', connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns, hmacKey });
+  const fdelScope = validateAndNormalizeApprovalScope({ action: 'graph:file_delete', target: '/v1.0/drives/d1/items/item-42', connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns });
   const fdelDesc = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', hmacKey, method: 'DELETE',
+    connection: 'graph', connectionType: 'graph', method: 'DELETE',
     url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/item-42'), headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
   }).descriptor;
   assert.equal(engine.evaluate(fdelDesc, { mode: 'enforce', log: makeApprovedLog(fdelScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_file_delete_approved');
 
   // 3. graph:excel_write
-  const xlScope = validateAndNormalizeApprovalScope({ action: 'graph:excel_write', target: "/v1.0/drives/d1/items/i1/workbook/worksheets/Sheet1/range(address='A1')", connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns, hmacKey });
+  const xlScope = validateAndNormalizeApprovalScope({ action: 'graph:excel_write', target: "/v1.0/drives/d1/items/i1/workbook/worksheets/Sheet1/range(address='A1')", connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns });
   const xlDesc = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', hmacKey, method: 'PATCH',
+    connection: 'graph', connectionType: 'graph', method: 'PATCH',
     url: new URL("https://graph.microsoft.com/v1.0/drives/d1/items/i1/workbook/worksheets/Sheet1/range(address='A1')"),
     headers: { 'content-type': 'application/json' }, rawBody: Buffer.from(JSON.stringify({ values: [[1]] })), bodyComplete: true,
   }).descriptor;
@@ -716,9 +713,9 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   const sqlScope = validateAndNormalizeApprovalScope({
     action: 'databricks:sql', sql: 'DELETE FROM prod.gl WHERE id = :id', parameters: [{ name: 'id', value: '42', type: 'INT' }],
     warehouseId: 'wh1', catalog: 'prod', schema: 'gl', connection: 'dbx', maxUses: 1,
-  }, { workspace: 'w', connections: conns, hmacKey });
+  }, { workspace: 'w', connections: conns });
   const sqlDesc = buildApiRequestDescriptor({
-    connection: 'dbx', connectionType: 'databricks', hmacKey, method: 'POST',
+    connection: 'dbx', connectionType: 'databricks', method: 'POST',
     url: new URL('https://adb-1.azuredatabricks.net/api/2.0/sql/statements'),
     headers: { 'content-type': 'application/json' },
     rawBody: Buffer.from(JSON.stringify({ warehouse_id: 'wh1', catalog: 'prod', schema: 'gl', statement: 'DELETE FROM prod.gl WHERE id = :id', parameters: [{ type: 'INT', name: 'id', value: '42' }] })),
@@ -727,9 +724,9 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   assert.equal(engine.evaluate(sqlDesc, { mode: 'enforce', log: makeApprovedLog(sqlScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'databricks_write_approved');
 
   // 5. e1_ais_write
-  const e1Scope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp.rf.internal', connection: 'erp', maxUses: 1 }, { workspace: 'w', connections: conns, hmacKey });
+  const e1Scope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp.rf.internal', connection: 'erp', maxUses: 1 }, { workspace: 'w', connections: conns });
   const e1Desc = buildApiRequestDescriptor({
-    connection: 'erp', connectionType: 'service', hmacKey, method: 'POST',
+    connection: 'erp', connectionType: 'service', method: 'POST',
     url: new URL('https://erp.rf.internal/jderest/v2/formservice'),
     headers: { 'content-type': 'application/json' },
     rawBody: Buffer.from(JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' })), bodyComplete: true,
@@ -740,9 +737,9 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   const spRecycleScope = validateAndNormalizeApprovalScope({
     action: 'sharepoint_destructive_write', connection: 'sp-svc', host: 'sp-svc.rf.internal',
     target: "/sites/fin/_api/web/lists/getbytitle('My Docs')/items(7)/recycle()", maxUses: 1,
-  }, { workspace: 'w', connections: conns, hmacKey });
+  }, { workspace: 'w', connections: conns });
   const spRecycleDesc = buildApiRequestDescriptor({
-    connection: 'sp-svc', connectionType: 'service', hmacKey, method: 'POST',
+    connection: 'sp-svc', connectionType: 'service', method: 'POST',
     url: new URL("https://sp-svc.rf.internal/sites/fin/_api/web/lists/getbytitle('My Docs')/items(7)/recycle()"),
     headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
   }).descriptor;
@@ -752,9 +749,9 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   const spIdsScope = validateAndNormalizeApprovalScope({
     action: 'sharepoint_destructive_write', connection: 'sp-svc', host: 'sp-svc.rf.internal',
     target: '/sites/fin/_api/web/RecycleBin/DeleteByIds', ids: [42, 'id-1'], maxUses: 1,
-  }, { workspace: 'w', connections: conns, hmacKey });
+  }, { workspace: 'w', connections: conns });
   const spIdsDesc = buildApiRequestDescriptor({
-    connection: 'sp-svc', connectionType: 'service', hmacKey, method: 'POST',
+    connection: 'sp-svc', connectionType: 'service', method: 'POST',
     url: new URL('https://sp-svc.rf.internal/sites/fin/_api/web/RecycleBin/DeleteByIds'),
     headers: { 'content-type': 'application/json' },
     rawBody: Buffer.from(JSON.stringify({ ids: ['id-1', 42] })), bodyComplete: true,
@@ -764,9 +761,9 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   // 7. http_delete (service connection with query string)
   const delScope = validateAndNormalizeApprovalScope({
     action: 'http_delete', connection: 'erp', target: '/AP/vouchers/42?force=1', maxUses: 1,
-  }, { workspace: 'w', connections: conns, hmacKey });
+  }, { workspace: 'w', connections: conns });
   const delDesc = buildApiRequestDescriptor({
-    connection: 'erp', connectionType: 'service', hmacKey, method: 'DELETE',
+    connection: 'erp', connectionType: 'service', method: 'DELETE',
     url: new URL('https://erp.rf.internal/AP/vouchers/42?force=1'), headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
   }).descriptor;
   assert.equal(engine.evaluate(delDesc, { mode: 'enforce', log: makeApprovedLog(delScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'http_delete_approved');
