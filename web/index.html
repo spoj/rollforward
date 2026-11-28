@@ -1963,19 +1963,23 @@ async function onAct(act, el) {
     const instance = cur.i.id, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
     const qEl = $('#comment-quiet'), quiet = ownsInst() && !!(qEl ? qEl.checked : own.quiet);
     own.posting = at ? `reply:${el.dataset.seq}` : 'comment';
+    box.disabled = true;
+    if (picked) picked.disabled = true;
     try {
       if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
       await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
-      box.value = '';
+      if (box.value.trim() === text) box.value = '';
       if (picked) thumbs(picked, new DataTransfer().files);
       const liveBox = own === draft ? (at ? $(`#conv .post[data-seq="${el.dataset.seq}"] > .reply textarea`) : $('#newcomment')) : null;
-      if (liveBox && liveBox !== box) liveBox.value = '';
+      if (liveBox && liveBox !== box && liveBox.value.trim() === text) liveBox.value = '';
       if (at) at.hidden = true;
       delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
       if (own.keptFiles) delete own.keptFiles[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newfiles'];
       own.replying.delete(+el.dataset.seq);
       own.on = own.ref = null;
     } finally {
+      box.disabled = false;
+      if (picked) picked.disabled = false;
       own.posting = null;
     }
     await refresh();

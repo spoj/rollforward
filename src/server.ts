@@ -13,7 +13,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, authenticate, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, saveTree, see, seen, tree, writeJson, type Tree, type Workspace } from './system.ts';
+import { accessGeneration, act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, saveTree, see, seen, seriesAccessGeneration, tree, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -27,7 +27,7 @@ import { offer } from './connections/graph.ts';
 import { addWarehouse } from './connections/databricks.ts';
 import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
 import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './monitor.ts';
-import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
+import { authorityGeneration, saveSeriesSettings, seriesAuthorityGeneration, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, commentAt, currentMessage, isPerson, messageAuthority, notices, openNotes, post, qualifiedNamedAnswer, qualifiedNamedDecision, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage } from './message-store.ts';
@@ -519,7 +519,7 @@ function activity(me: Me, since: string) {
   const t = tree();
   return Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace])).flatMap(([sid]) => instances(sid).map(i => ({
     path: `${named(t, sid)}/${i.label}`,
-    entries: i.log.filter(e => e.at >= since && ((e.op === 'done' && e.error) || e.op === 'comment' || (isPerson(e) && ['upload', 'close', 'abandon', 'delete'].includes(e.op)))).map(e => ({
+    entries: i.doc.status === 'deleted' && !i.hole ? [] : i.log.filter(e => e.at >= since && ((e.op === 'done' && e.error) || e.op === 'comment' || (isPerson(e) && ['upload', 'close', 'abandon', 'delete'].includes(e.op)))).map(e => ({
       at: e.at, by: e.by, op: e.op, ...(e.op === 'comment' && { text: e.text }), ...(e.op === 'upload' && { file: e.file }), ...(e.op === 'done' && { run: e.run, error: e.error }),
     })),
   })).filter(b => b.entries.length));
@@ -769,6 +769,7 @@ function pullable(me: Me, path: string) {
       const at = `${w.name}/${s.name}/${l.label}`, dir = instanceDir(l.id), inst = instance(l.id);
       if (!near(at)) continue;
       inst.syncLog();
+      if (inst.doc.status === 'deleted' && !inst.hole) continue;
       if (inst.hole) {
         add(`${at}/instance.json`, join(dir, 'instance.json'), { text: text(join(dir, 'instance.json')) });
         add(`${at}/screen.json`, join(dir, 'screen.json'), { text: JSON.stringify(inst.doc) });
@@ -1143,22 +1144,35 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'correct'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
-  // Bind URL-addressed Close, Abandon, new-instance creation, and request acceptance to their pre-body admission authority.
+  // Bind authority-bearing requests to their pre-body admission snapshot so ownership or workspace access cannot be acquired mid-body.
+  const admittedAuthGen = authorityGeneration(), admittedAccessGen = accessGeneration();
+  const checkAdmittedAuthority = (sid: string, wid: string) => {
+    if (!run && (seriesAuthorityGeneration(seriesDir(sid)) > admittedAuthGen || seriesAccessGeneration(sid, wid) > admittedAccessGen))
+      throw new HttpError(409, 'series ownership or workspace changed while reading request — retry');
+  };
   let earlyCloseAuth: ReturnType<typeof mustOwnSeries> | undefined;
   let earlySeriesAuth: ReturnType<typeof mustOwnSeries> | undefined;
   let earlyRequestAuth: (ReturnType<typeof mustOwnSeries> & { series: string }) | undefined;
-  if (!run && req.method === 'POST' && id && !other && !rest.length) {
-    if (kind === 'instances' && (action === 'close' || action === 'abandon')) {
+  if (!run && id && !other && !rest.length) {
+    if (req.method === 'POST' && kind === 'instances' && (action === 'close' || action === 'abandon')) {
       const tEarly = tree(), earlyInst = instance(id), sEarly = tEarly.series[earlyInst.seriesId];
       if (!sEarly) throw new HttpError(404, 'not found');
       mustSee(me, tEarly.workspaces[sEarly.workspace]);
       earlyCloseAuth = mustOwnSeries(me, earlyInst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', tEarly);
-    } else if (kind === 'series' && (!action || action === 'instances')) {
+    } else if (req.method === 'POST' && kind === 'instances' && ['comment', 'signoff', 'reject'].includes(action)) {
+      const tEarly = tree(), earlyInst = instance(id), sEarly = tEarly.series[earlyInst.seriesId];
+      if (!sEarly) throw new HttpError(404, 'not found');
+      mustSee(me, tEarly.workspaces[sEarly.workspace]);
+    } else if (req.method === 'PUT' && kind === 'wakes' && !action) {
+      const tEarly = tree(), wSid = tEarly.series[id] ? id : instance(id).seriesId, sEarly = tEarly.series[wSid];
+      if (!sEarly) throw new HttpError(404, 'not found');
+      mustSee(me, tEarly.workspaces[sEarly.workspace]);
+    } else if (req.method === 'POST' && kind === 'series' && (!action || action === 'instances')) {
       const tEarly = tree(), sEarly = tEarly.series[id];
       if (!sEarly) throw new HttpError(404, 'not found');
       mustSee(me, tEarly.workspaces[sEarly.workspace]);
       earlySeriesAuth = mustOwnSeries(me, id, 'start a new instance', tEarly);
-    } else if (kind === 'requests' && !action) {
+    } else if (req.method === 'POST' && kind === 'requests' && !action) {
       const tEarly = tree(), rEarly = wakes().requests[id];
       if (!rEarly) throw new HttpError(404, `no request ${id}`);
       const sEarly = tEarly.series[rEarly.series];
@@ -1654,6 +1668,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (starts && labels(to).some(l => l.label === starts && instance(l.id).hole)) throw new HttpError(409, `${starts} was deleted, and its label stays with it: choose another`);
     if (!run && check && !can(me, 'wake-check'))
       throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
+    checkAdmittedAuthority(sid, t.series[sid].workspace);
     const created = setWake(to, {
       at: first.toISOString(), from: run ? `${named(t, run.inst.seriesId)}/${run.inst.label}` : by, ...(run && { inst: run.inst.id }),
       ...(starts && { label: starts }), ...(days !== undefined && { days: weekly(String(days), first, starts) }), ...(text?.trim() && { text: text.trim() }),
@@ -1684,9 +1699,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if ('logins' in payload) throw new HttpError(410, 'request credentials were removed; the owner selects the series credentials separately');
         if (!settings.consent || settings.consent.by !== by || settings.consent.workspace !== after.workspace) throw new HttpError(403, 'the owner must explicitly select series credentials first, including an empty selection');
         let targetInst: Instance | undefined;
-        const existingId = r.target ?? labels(r.series).find(l => l.label === r.label)?.id;
-        if (existingId) {
-          targetInst = instance(existingId);
+        if (r.target) {
+          targetInst = instance(r.target);
           if (targetInst.hole) throw new HttpError(409, `${targetInst.label} was deleted`);
           if (targetInst.closing) throw new HttpError(409, `${targetInst.label} is closing: try again once it finishes`);
           if (targetInst.doc.status !== 'open') throw new HttpError(409, `${targetInst.label} is ${targetInst.doc.status}`);
@@ -1696,7 +1710,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           : startWith(r.series, r.label, by, [provenance, { from: by, quiet }]);
         dropRequest(id, by, 'started');
         see(by, inst.id, inst.log.at(-1)!.seq);
-        if (targetInst) res.setHeader('X-RF-Woke', '1');
+        if (r.target) res.setHeader('X-RF-Woke', '1');
         return send(res, 200, { id: inst.id });
       });
     }
@@ -1715,7 +1729,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (!action && !verifyOnly) see(by, inst.id, inst.log.at(-1)!.seq);
   // Each entry's standing, by its seq, a note's entry saying note too; and whether a comment of yours would start a run now.
   if (!action) {
-    const fileHistorySeq = (log: Entry[]) => log.findLast(e => ['commit', 'done', 'upload', 'point', 'close', 'abandon', 'delete', 'rename', 'duplicate'].includes(e.op))?.seq ?? 0;
+    const fileHistorySeq = (log: Entry[]) => log.findLast(e => ['commit', 'done', 'delivered', 'upload', 'point', 'close', 'abandon', 'delete', 'rename', 'duplicate'].includes(e.op))?.seq ?? 0;
     let snapDoc = inst.doc, prev: Awaited<ReturnType<typeof previous>> = null, itemSums: Record<string, string | undefined> = {}, matched = false, snapDeleted = false, snapHole = false;
     for (let attempt = 0; attempt < 5; attempt++) {
       snapHole = inst.hole;
@@ -1779,7 +1793,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       noteNotices: archived(t, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } });
   }
   // The screen: anyone who sees the instance reads it; only its own run writes it.
-  if (action === 'screen' && req.method === 'GET') return send(res, 200, inst.doc);
+  if (action === 'screen' && req.method === 'GET') return send(res, 200, inst.doc.status === 'deleted' ? { rev: inst.doc.rev, status: 'deleted', items: [] } : inst.doc);
   if (action === 'screen' && req.method === 'PUT' && run) {
     const text = (await body(req)).toString();
     if (running(run.token) !== run) throw new HttpError(409, 'its run has ended');
@@ -1913,6 +1927,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     const instOwner = { ...ownerOf(inst), workspace: t.series[inst.seriesId].workspace };
     if (!run) {
+      checkAdmittedAuthority(inst.seriesId, instOwner.workspace);
       const ws = t.workspaces[instOwner.workspace];
       if (!instOwner.by) throw new HttpError(403, `${noOwnerHint(ws)}; leave feedback or requests in Series Notes`);
       if (by !== instOwner.by) {
@@ -2070,6 +2085,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const { ws, who, mine } = recheck();
       if (ask) {
         currentProposal();
+        if (!run) checkAdmittedAuthority(inst.seriesId, tree().series[inst.seriesId].workspace);
         const note = typeof text === 'string' ? text.trim() : '';
         const decision = { thread: ask.thread, on: ask.seq, ...(note && { text: note }), ...(quiet && { quiet: true }), ...(ask.noteFor && { noteDecision: true, noteFor: ask.noteFor }) };
         if (action === 'reject') inst.append(by, 'reject', decision);
@@ -2111,6 +2127,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           const after = mustOwnSeries(liveWho, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
           if (closeBefore && (after.settings.epoch !== closeBefore.settings.epoch || after.workspace !== closeBefore.workspace))
             throw new HttpError(409, `series ownership or workspace changed while ${action === 'close' ? 'closing' : 'abandoning'}`);
+          checkAdmittedAuthority(inst.seriesId, after.workspace);
         };
         checkCloseAuthority(who);
         const allowClose = () => {

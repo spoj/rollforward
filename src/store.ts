@@ -3,8 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
-import { appendMessage, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, messagesFile, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
-import { commit, committed, pack, resolveMainSync, rollbackRef, type Who } from './git.ts';
+import { appendMessage, clearEventsDirty, deletedEntry, eventsFile, flushSeriesEvents, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, markEventsDirty, messagesAt, messagesFile, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
+import { clearPendingPub, commit, committed, pack, resolveMainSync, rollbackRef, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
 
@@ -13,11 +13,12 @@ const normalize = posix.normalize;
 
 // Writes a read-only file whole, by renaming a temporary file into place, the one a write cut short left removed first. Windows
 // refuses to rename over a read-only file, so there the old one is made writable first.
-export function replaceReadOnly(path: string, data: string | Buffer) {
+export function replaceReadOnly(path: string, data: string | Buffer, sync = false) {
   rmSync(path + '.tmp', { force: true });
-  writeFileSync(path + '.tmp', data, { mode: 0o444 });
+  writeFileSync(path + '.tmp', data, { mode: 0o444, flush: sync });
   if (process.platform === 'win32' && existsSync(path)) chmodSync(path, 0o644);
   renameSync(path + '.tmp', path);
+  if (sync) syncDirectory(dirname(path));
 }
 
 // Opens `rel` under `base` where a run may have put anything: only a regular file reached without a link, else undefined. A `rel`
@@ -329,7 +330,7 @@ export function instancesBySeries(): (seriesId: string) => Instance[] {
 }
 
 // The closed instances of its series before it, by label: the examples it rolls forward from.
-export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
+export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && !i.closing && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
 
 // A workspace's, a series' or an instance's name is a folder's in a run's view, which holds 255 bytes: one over 200 is refused, leaving
 // room for a number freeName() adds.
@@ -463,7 +464,9 @@ export class Instance {
       return m.entry;
     }
     const durable = Boolean(opts?.sync) || ['close', 'abandon'].includes(op);
+    const evPath = eventsFile(this.series(), this.id);
     if (durable) {
+      flushSeriesEvents(this.series());
       let fd: number | undefined;
       try {
         fd = openSync(messagesFile(this.series()), 'r');
@@ -474,7 +477,9 @@ export class Instance {
         if (fd !== undefined) closeSync(fd);
       }
     }
-    appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, durable);
+    appendLine(evPath, safeEntryJson(e), 0o600, durable);
+    if (durable) clearEventsDirty(this.series(), evPath);
+    else markEventsDirty(this.series(), evPath);
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
     this.projection.update(e);
     this.mutated++;
@@ -482,9 +487,9 @@ export class Instance {
     return e;
   }
 
-  save() {
+  save(sync = false) {
     const rev = this.doc.rev + 1;
-    replaceReadOnly(join(this.dir, 'screen.json'), JSON.stringify({ ...this.doc, rev }, null, 1));
+    replaceReadOnly(join(this.dir, 'screen.json'), JSON.stringify({ ...this.doc, rev }, null, 1), sync);
     this.doc.rev = rev;
     this.mutated++;
     try { changes.emit('change', this.id); } catch (err) { console.error('change listener failed', err); }
@@ -529,16 +534,33 @@ export class Instance {
     this.doc.status = 'closed';
     this.closing = true;
     let prevHead = '', hash = '', finalized = false;
+    const rollbackClose = () => {
+      if (!hash || this.hole) return;
+      try {
+        rollbackRef(this.dir, prevHead, hash);
+        clearPendingPub(this.dir);
+      } catch (rbErr) {
+        console.error(`failed to roll back close on ${this.dir}; WAL retained for recovery`, rbErr);
+      }
+    };
     try {
       await committed(this.dir);
       prevHead = resolveMainSync(this.dir);
+      const dirsToSync = new Set<string>([this.dir]);
       for (const i of this.doc.items) if (i.file !== null) {
         const fd = openFile(this.dir, i.file);
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
-        closeSync(fd);
+        try { fsyncSync(fd); } finally { closeSync(fd); }
+        dirsToSync.add(dirname(join(this.dir, i.file)));
       }
+      for (const meta of ['screen.json', 'instance.json']) {
+        const fd = openFile(this.dir, meta);
+        if (fd !== undefined) try { fsyncSync(fd); } finally { closeSync(fd); }
+      }
+      for (const d of dirsToSync) syncDirectory(d);
       let snapMut = this.mutated;
       hash = await commit(this.dir, by, `Close ${this.label}`, undefined, {
+        keepWal: true,
         beforeStage: () => { snapMut = this.mutated; },
         allow: () => {
           if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
@@ -546,25 +568,21 @@ export class Instance {
           allow?.();
         },
       });
-      await pack(this.dir);
-      if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
       try {
+        await pack(this.dir);
+        if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
         if (this.mutated !== snapMut) throw new HttpError(409, `${this.label} changed while closing — retry`);
         allow?.();
-      } catch (e) {
-        if (hash) try { rollbackRef(this.dir, prevHead, hash); } catch {}
-        throw e;
-      }
-      // Persist the terminal audit event durably before screen.json: once logged, the close is final and never rolls back or reopens.
-      try {
+        // Persist the terminal audit event durably before screen.json: once logged, the close is final and never rolls back or reopens.
         this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) }, { sync: true });
       } catch (e) {
-        if (hash) try { rollbackRef(this.dir, prevHead, hash); } catch {}
+        rollbackClose();
         throw e;
       }
+      clearPendingPub(this.dir);
       finalized = true;
       this.closing = false;
-      this.save();
+      this.save(true);
     } catch (e) {
       if (!finalized && !this.hole) this.doc.status = 'open';
       throw e;
@@ -589,7 +607,7 @@ export class Instance {
       if (!this.hole) this.doc.status = 'open';
       throw e;
     }
-    this.save();
+    this.save(true);
     return true;
   }
 

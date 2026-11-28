@@ -310,6 +310,34 @@ export function instanceProjection(dir: string, instance: string, path: string, 
   return p;
 }
 
+const dirtyEventsBySeries = new Map<string, Set<string>>();
+export function markEventsDirty(dir: string, file: string) {
+  let set = dirtyEventsBySeries.get(dir);
+  if (!set) dirtyEventsBySeries.set(dir, set = new Set());
+  set.add(file);
+}
+export function clearEventsDirty(dir: string, file: string) {
+  dirtyEventsBySeries.get(dir)?.delete(file);
+}
+export function flushSeriesEvents(dir: string, also?: string) {
+  const set = dirtyEventsBySeries.get(dir);
+  const paths = new Set<string>(set ? [...set] : []);
+  if (also) paths.add(also);
+  for (const p of paths) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(p, 'r');
+      fsyncSync(fd);
+      set?.delete(p);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') set?.delete(p);
+      else throw e;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+}
+
 export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, sync = false): StoredMessage {
   const b = book(dir), m = storedMessage(Math.max(b.floor, b.messages.at(-1)?.id ?? 0) + 1, anchor, entry);
   validateMessage(m, messagesFile(dir), true);
@@ -323,17 +351,7 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, 
   if (on !== undefined && b.notes.entries[on - 1]?.op !== 'note') throw new Error(`${dir}: verdict names no series note`);
   mkdirSync(dir, { recursive: true });
   const durable = sync || entry.op === 'signoff';
-  if (durable && anchor.instance) {
-    let fd: number | undefined;
-    try {
-      fd = openSync(eventsFile(dir, anchor.instance), 'r');
-      fsyncSync(fd);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-    }
-  }
+  if (durable) flushSeriesEvents(dir, anchor.instance ? eventsFile(dir, anchor.instance) : undefined);
   appendLine(messagesFile(dir), safeEntryJson(m), 0o600, durable);
   b.messages.push(m);
   indexMessage(b, m);

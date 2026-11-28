@@ -36,7 +36,7 @@ export function pack(dir: string) {
 // `after`, such as a run's sandbox stopping, comes first: the commit, and those queued after it, wait for it.
 // When `guard` is supplied, the commit is built on a private staging ref and published to refs/heads/main
 // synchronously only if `guard.allow()` passes, immediately followed by `guard.onPublished?.(hash)`.
-export type CommitGuard = { beforeStage?: () => void; allow: () => void; onPublished?: (hash: string) => void };
+export type CommitGuard = { beforeStage?: () => void; allow: () => void; onPublished?: (hash: string) => void; keepWal?: boolean };
 export function commit(dir: string, who: Who, message: string, after?: Promise<unknown>, guard?: CommitGuard): Promise<string> {
   if (gone.has(dir)) return Promise.reject(new Error('the instance was deleted, with its history'));
   const next = (queue.get(dir) ?? Promise.resolve()).then(() => after).then(() => {
@@ -246,6 +246,12 @@ export function rollbackRef(dir: string, parent: string, hash: string) {
   fsyncDir(join(dir, '.git', 'refs', 'heads'));
 }
 
+export function clearPendingPub(dir: string) {
+  const gitDir = join(dir, '.git');
+  rmSync(join(gitDir, PENDING_PUB), { force: true });
+  fsyncDir(gitDir, false);
+}
+
 export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) => boolean) {
   const gitDir = join(dir, '.git'), file = join(gitDir, PENDING_PUB);
   if (!existsSync(file)) return;
@@ -254,40 +260,34 @@ export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) =>
     raw = readFileSync(file, 'utf8');
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
-    console.error(`failed to read pending publication journal ${file}; retaining for recovery`, e);
-    return;
+    throw new Error(`failed to read pending publication journal ${file}: ${(e as Error).message}`);
   }
   let pending: { parent?: string; hash?: string } | undefined;
   try {
     pending = JSON.parse(raw);
   } catch (e) {
-    console.error(`invalid pending publication journal ${file}; retaining for recovery`, e);
-    return;
+    throw new Error(`invalid pending publication journal ${file}: ${(e as Error).message}`);
   }
   if (!pending?.hash || typeof pending.hash !== 'string') {
-    console.error(`malformed pending publication journal ${file}; retaining for recovery`);
-    return;
+    throw new Error(`malformed pending publication journal ${file}`);
   }
-  const head = resolveMainSync(dir);
+  const head = resolveMainSync(dir), expectedParent = pending.parent ?? '';
   if (!hasCommit(pending.hash)) {
-    if (head === pending.hash) rollbackRef(dir, pending.parent ?? '', pending.hash);
+    if (head === pending.hash) rollbackRef(dir, expectedParent, pending.hash);
+    else if (head !== expectedParent) throw new Error(`pending publication mismatch in ${dir}: unrecorded commit ${pending.hash} was superseded by ${head || 'unborn'}`);
   } else {
     let hasObj = false;
     try {
       execFileSync('git', ['cat-file', '-e', `${pending.hash}^{commit}`], { cwd: dir, env, stdio: 'ignore' });
       hasObj = true;
     } catch {}
-    if (!hasObj) {
-      console.error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but object is missing (main is ${head || 'unborn'})`);
-      return;
-    }
+    if (!hasObj) throw new Error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but object is missing`);
     if (head !== pending.hash) {
-      if (head === (pending.parent ?? '')) {
-        execFileSync('git', ['-c', 'core.fsync=all', 'update-ref', 'refs/heads/main', pending.hash, pending.parent || ZERO_OID], { cwd: dir, env });
+      if (head === expectedParent) {
+        execFileSync('git', ['-c', 'core.fsync=all', 'update-ref', 'refs/heads/main', pending.hash, expectedParent || ZERO_OID], { cwd: dir, env });
         fsyncDir(join(gitDir, 'refs', 'heads'));
       } else {
-        console.error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but main is ${head || 'unborn'}`);
-        return;
+        throw new Error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but main is ${head || 'unborn'}`);
       }
     }
   }
@@ -322,6 +322,8 @@ async function loadSeen(cache: string): Promise<Seen> {
     }
     return seen;
   }
+  // Skip oversized legacy single-line JSON caches once rather than stalling the event loop; the next commit writes the chunked format.
+  if (raw.length > 262_144) return new Map();
   let cached: unknown;
   try { cached = JSON.parse(raw); } catch { return new Map(); }
   if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return seen;
@@ -481,8 +483,10 @@ async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
       if (impRes.error) throw impRes.error;
       if (stdinErr && !['EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(stdinErr.code!)) throw stdinErr;
       if (impRes.code !== 0 || impRes.signal) throw new Error(`git fast-import failed: ${err.trim() || impRes.signal || impRes.code}`);
-      for (const line of readFileSync(marksFile, 'utf8').split('\n')) {
-        const m = line.match(/^:(\d+)\s+([0-9a-f]{40})$/);
+      const marksLines = (await readFileAsync(marksFile, 'utf8')).split('\n');
+      for (let i = 0; i < marksLines.length; i++) {
+        if ((i & 1023) === 0 && i > 0) await yieldLoop();
+        const m = marksLines[i].match(/^:(\d+)\s+([0-9a-f]{40})$/);
         if (m) marks.set(Number(m[1]), m[2]);
       }
     }
@@ -548,23 +552,21 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
       GIT_AUTHOR_NAME: authorName, GIT_AUTHOR_EMAIL: authorEmail, GIT_AUTHOR_DATE: at,
       GIT_COMMITTER_NAME: 'rollforward', GIT_COMMITTER_EMAIL: 'server@rollforward', GIT_COMMITTER_DATE: at,
     };
+    const useWal = Boolean(guard.onPublished || guard.keepWal);
     const hash = execFileSync('git', ['-c', 'core.fsync=all', 'commit-tree', treeHash, ...(parent ? ['-p', parent] : [])], { cwd: dir, env: commitEnv, input: `${message.trim()}\n`, encoding: 'utf8' }).trim();
-    if (guard.onPublished) writePendingPub(dir, parent, hash);
+    if (useWal) writePendingPub(dir, parent, hash);
     const updateArgs = ['-c', 'core.fsync=all', 'update-ref', 'refs/heads/main', hash, parent || ZERO_OID];
     try {
       execFileSync('git', updateArgs, { cwd: dir, env });
       fsyncDir(join(dir, '.git', 'refs', 'heads'));
     } catch (e) {
-      if (guard.onPublished) {
+      if (useWal) {
         try {
           const curHead = resolveMainSync(dir);
-          if (curHead === parent) {
-            rmSync(join(dir, '.git', PENDING_PUB), { force: true });
-            fsyncDir(join(dir, '.git'), false);
-          } else if (curHead === hash) {
+          if (curHead === parent) clearPendingPub(dir);
+          else if (curHead === hash) {
             rollbackRef(dir, parent, hash);
-            rmSync(join(dir, '.git', PENDING_PUB), { force: true });
-            fsyncDir(join(dir, '.git'), false);
+            clearPendingPub(dir);
           }
         } catch (rbErr) {
           console.error(`failed to reconcile ${dir} after update-ref error; WAL retained for recovery`, rbErr);
@@ -578,15 +580,13 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
       } catch (e) {
         try {
           rollbackRef(dir, parent, hash);
-          rmSync(join(dir, '.git', PENDING_PUB), { force: true });
-          fsyncDir(join(dir, '.git'), false);
+          clearPendingPub(dir);
         } catch (rbErr) {
           console.error(`failed to roll back ${dir} after publication error; WAL retained for recovery`, rbErr);
         }
         throw e;
       }
-      rmSync(join(dir, '.git', PENDING_PUB), { force: true });
-      fsyncDir(join(dir, '.git'), false);
+      if (!guard.keepWal) clearPendingPub(dir);
     }
     // Commit and authoritative log entry are now durable: cache refresh and index sync are best-effort.
     try { await saveSeen(cache, now, false); } catch {}

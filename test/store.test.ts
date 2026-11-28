@@ -198,7 +198,7 @@ test('a close whose commit succeeds but packing fails leaves the instance open, 
   const lock = join(inst.dir, '.git', 'gc.pid');
   writeFileSync(lock, `${process.pid} ${hostname()}`);
   await assert.rejects(inst.close(alex), /gc is already running/);
-  assert.equal(execFileSync('git', ['log', '-1', '--format=%s'], { cwd: inst.dir, encoding: 'utf8' }).trim(), 'Close pack-fails', 'the commit succeeded');
+  assert.equal(execFileSync('git', ['for-each-ref', '--format=%(objectname)', 'refs/heads/main'], { cwd: inst.dir, encoding: 'utf8' }).trim(), '', 'failed packing rolls back refs/heads/main');
   assert.deepEqual([inst.doc.status, JSON.parse(readFileSync(join(inst.dir, 'screen.json'), 'utf8')).status, inst.log.at(-1)!.op], ['open', 'open', 'create']);
   rmSync(lock);
   await inst.close(alex);
