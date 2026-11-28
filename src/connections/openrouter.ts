@@ -22,11 +22,8 @@ export function maxTokensCap(): number {
   const raw = process.env.RF_OPENROUTER_MAX_TOKENS?.trim();
   if (!raw) return DEFAULT_MAX_TOKENS_CAP;
   if (raw === '0') return 0;
-  if (/^\d+$/.test(raw)) {
-    const n = Number(raw);
-    if (Number.isSafeInteger(n) && n > 0) return n;
-  }
-  return DEFAULT_MAX_TOKENS_CAP;
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? n : DEFAULT_MAX_TOKENS_CAP;
 }
 
 export function check({ method, url, json, body }: Request): unknown {
@@ -36,7 +33,7 @@ export function check({ method, url, json, body }: Request): unknown {
   const cap = maxTokensCap();
   if (cap) {
     for (const field of ['max_tokens', 'max_completion_tokens', 'max_output_tokens'] as const) {
-      if (typeof out[field] === 'number' && Number.isFinite(out[field]) && out[field] > cap) out[field] = cap;
+      if (typeof out[field] === 'number' && out[field] > cap) out[field] = cap;
     }
   }
   return out;

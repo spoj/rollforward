@@ -661,7 +661,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
   if (actClass === 'sharepoint_destructive_write') {
     const spAct = safe.actions.find(a => isSharePointDestructive(safe, a))
     if (!spAct) return false
-    if (spAct.details?.bodySelectionIncomplete === true || spAct.details?.ambiguousPathEncoding === true) return false
+    if (spAct.details?.bodySelectionIncomplete === true) return false
     if (!safeHexEqual(spAct.details?.targetDigest, scope.targetDigest)) return false
     if (Array.isArray(scope.ids) && spAct.details?.selectedIdCount !== scope.ids.length) return false
     return true
@@ -885,26 +885,13 @@ export function evaluateStage1(
         : make('requireApproval', 'graph_excel_write')
     }
 
-    // Microsoft Graph / SharePoint / Outlook upload-session binary PUT chunk (granted link, prefix inspected)
-    if (act.family === 'graph' && act.op === 'graph:upload_session_chunk') {
-      if (
-        !hasDeleteVerb &&
-        !escalatedFromSafe &&
-        !writeDupKeys &&
-        safe.completeness.transport !== 'not-read' &&
-        safe.completeness.decode !== 'error'
-      ) {
-        return make('allow', 'allow_upload_session_chunk')
-      }
-    }
-
-    // Microsoft Graph file content write (PUT .../content): require strong non-* If-Match; allow governed binary/streamed upload once prefix is read!
+    // Microsoft Graph file content write (PUT .../content): allow with strong If-Match, If-None-Match: *, or brand-new file (no existing item).
     if (act.family === 'graph' && act.op === 'graph:file_write') {
-      if (act.details?.hasIfMatch === false) {
+      const guarded = act.details?.hasIfMatch === true || act.details?.hasIfNoneMatchStar === true || act.details?.newFile === true
+      if (!guarded) {
         return make('escalate', 'unguarded_overwrite_no_if_match')
       }
       if (
-        act.details?.hasIfMatch === true &&
         !hasDeleteVerb &&
         !escalatedFromSafe &&
         !writeDupKeys &&
@@ -930,7 +917,7 @@ export function evaluateStage1(
       if (act.coverage === 'opaque-batch') {
         return make('escalate', 'sharepoint_opaque_batch')
       }
-      if (safe.isWrite && (act.details?.bodySelectionIncomplete === true || act.details?.ambiguousPathEncoding === true)) {
+      if (safe.isWrite && act.details?.bodySelectionIncomplete === true) {
         return make('escalate', 'sharepoint_incomplete_selector')
       }
       if (isSharePointDestructive(safe, act)) {

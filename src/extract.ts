@@ -876,24 +876,6 @@ export function extractSharePointRestSubpath(decodedPath: string): string {
   return idx >= 0 ? decodedPath.slice(idx) : ''
 }
 
-export function isUploadSessionEndpointPath(rawPathname: string, host?: string): boolean {
-  // Reject interior empty segments (//) while preserving an optional single trailing slash!
-  const withoutTrailingSlash = rawPathname.endsWith('/') ? rawPathname.slice(0, -1) : rawPathname
-  if (withoutTrailingSlash.includes('//') || withoutTrailingSlash.endsWith('/')) return false
-  const { decodedPath, invalidEncoding } = decodePathSegmentsStrict(rawPathname)
-  if (invalidEncoding) return false
-  const p = decodedPath.toLowerCase()
-  const h = (host ?? '').trim().toLowerCase()
-  const isSpUpload = /^(?:\/(?:sites|teams)\/[^/]+)?\/_api\/v2\.[01]\/(?:drives\/[^/]+\/items\/[^/]+|me\/drive\/items\/[^/]+)\/uploadsession\/?$/i.test(p)
-  const isOutlookUpload = /^\/(?:(?:api\/)?v2\.0|v1\.0|beta)\/(?:me|users\/[^/]+)\/(?:messages\/[^/]+|mailfolders\/[^/]+\/messages\/[^/]+)\/attachmentsessions\/[^/]+\/?$/i.test(p)
-  if (h) {
-    if (/(?:^|\.)(?:sharepoint\.com|svc\.ms)$/i.test(h)) return isSpUpload
-    if (/(?:^|\.)outlook\.office(?:365)?\.com$/i.test(h)) return isOutlookUpload
-    return false
-  }
-  return isSpUpload || isOutlookUpload
-}
-
 export function computeTargetDigest(
   input: {
     surface: 'browser' | 'api'
@@ -999,6 +981,12 @@ export function hasStrongIfMatch(rawHeaders: Record<string, string | string[] | 
     if (i >= len) return false // reject trailing comma
   }
   return count > 0
+}
+
+export function hasIfNoneMatchStar(rawHeaders: Record<string, string | string[] | undefined>): boolean {
+  const raw = rawHeaders['if-none-match']
+  const val = Array.isArray(raw) ? raw.join(',') : typeof raw === 'string' ? raw : ''
+  return val.trim() === '*'
 }
 
 export const E1_MUTATING_FORM_COMMANDS = new Set([
@@ -1327,25 +1315,7 @@ export function classifySqlStatement(sql: string): SqlClassification {
   return { sqlClass: 'unknown', statements: statements.slice(0, 16), destructive, hasDropOrTruncate, hasDelete, ...extraFlags }
 }
 
-// ---- Graph API semantic helpers (domains & counts only, NEVER raw addresses/subject/body PII) ----
-
-const MAX_MIME_HEAD_BYTES = 8192
-const MAX_RECIPIENT_DOMAINS = 32
-
-function isValidEmailLocal(s: string): boolean {
-  if (!s.length || s.length > 256) return false
-  if (s.startsWith('.') || s.endsWith('.') || s.includes('..')) return false
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i)
-    const ok =
-      (c >= 65 && c <= 90) ||
-      (c >= 97 && c <= 122) ||
-      (c >= 48 && c <= 57) ||
-      c === 46 || c === 95 || c === 37 || c === 43 || c === 45
-    if (!ok) return false
-  }
-  return true
-}
+// ---- Email domain validation & case-insensitive object lookup ----
 
 export function isValidEmailDomain(s: string): boolean {
   if (!s.length || s.length > 253) return false
@@ -1378,261 +1348,12 @@ export function isValidEmailDomain(s: string): boolean {
   return labelLen > 0 && labelLen <= 63 && s.charCodeAt(labelStart) !== 45 && s.charCodeAt(s.length - 1) !== 45
 }
 
-// Strict plain ASCII addr-spec parser: rejects quoted locals, IP-literals, trailing dots, underscores, IDN, comments, etc.
-function parsePlainEmailDomain(rawAddr: string): string | null {
-  const s = rawAddr.trim()
-  if (!s || s.length > 512) return null
-  const firstAt = s.indexOf('@')
-  if (firstAt <= 0 || firstAt !== s.lastIndexOf('@') || firstAt >= s.length - 1) return null
-  const local = s.slice(0, firstAt)
-  const dom = s.slice(firstAt + 1)
-  if (!isValidEmailLocal(local) || !isValidEmailDomain(dom)) return null
-  return dom.toLowerCase()
-}
-
 function keyedCI(obj: Record<string, unknown>, lowerKey: string): unknown[] {
   const out: unknown[] = []
   for (const [k, v] of Object.entries(obj)) {
     if (k.toLowerCase() === lowerKey) out.push(v)
   }
   return out
-}
-
-function extractRecipientDomains(obj: Record<string, unknown> | undefined): { domains: string[]; count: number; complete: boolean } {
-  if (!obj) return { domains: [], count: 0, complete: false }
-  const msgVals = keyedCI(obj, 'message')
-  let complete = true
-  let msg: Record<string, unknown>
-  if (msgVals.length > 1) {
-    // Ambiguous multiple case-variants of `message`
-    complete = false
-    const firstObj = msgVals.find(v => v && typeof v === 'object' && !Array.isArray(v))
-    msg = (firstObj ?? obj) as Record<string, unknown>
-  } else if (msgVals.length === 1) {
-    if (!msgVals[0] || typeof msgVals[0] !== 'object' || Array.isArray(msgVals[0])) {
-      return { domains: [], count: 0, complete: false }
-    }
-    msg = msgVals[0] as Record<string, unknown>
-    // If top-level ALSO has recipient fields outside `message`, mark incomplete
-    if (
-      keyedCI(obj, 'torecipients').length > 0 ||
-      keyedCI(obj, 'ccrecipients').length > 0 ||
-      keyedCI(obj, 'bccrecipients').length > 0
-    ) {
-      complete = false
-    }
-  } else {
-    msg = obj
-  }
-
-  const domains = new Set<string>()
-  let count = 0
-  let resolvedCount = 0
-  const recipFieldNames = ['torecipients', 'ccrecipients', 'bccrecipients'] as const
-
-  for (const fname of recipFieldNames) {
-    const matches = keyedCI(msg, fname)
-    for (const arr of matches) {
-      if (arr === undefined || arr === null) continue
-      if (!Array.isArray(arr)) {
-        complete = false
-        continue
-      }
-      for (const item of arr) {
-        count++
-        if (!item || typeof item !== 'object' || Array.isArray(item)) {
-          complete = false
-          continue
-        }
-        const eaVals = keyedCI(item as Record<string, unknown>, 'emailaddress')
-        if (eaVals.length !== 1 || !eaVals[0] || typeof eaVals[0] !== 'object' || Array.isArray(eaVals[0])) {
-          complete = false
-          continue
-        }
-        const addrVals = keyedCI(eaVals[0] as Record<string, unknown>, 'address')
-        if (addrVals.length !== 1 || typeof addrVals[0] !== 'string' || !addrVals[0].trim()) {
-          complete = false
-          continue
-        }
-        const dom = parsePlainEmailDomain(addrVals[0])
-        if (!dom) {
-          complete = false
-          continue
-        }
-        resolvedCount++
-        if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(dom)) {
-          complete = false
-        } else {
-          domains.add(dom)
-        }
-      }
-    }
-  }
-
-  return {
-    domains: [...domains].sort(),
-    count,
-    complete: complete && count > 0 && count === resolvedCount,
-  }
-}
-
-function extractAttachmentCount(obj: Record<string, unknown> | undefined): number {
-  if (!obj) return 0
-  const msgVals = keyedCI(obj, 'message')
-  const msg = (msgVals[0] && typeof msgVals[0] === 'object' && !Array.isArray(msgVals[0])
-    ? msgVals[0]
-    : obj) as Record<string, unknown>
-  const attVals = keyedCI(msg, 'attachments')
-  let total = 0
-  for (const att of attVals) if (Array.isArray(att)) total += att.length
-  return total
-}
-
-function isPlainDisplayName(s: string): boolean {
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i)
-    const ok =
-      (c >= 65 && c <= 90) ||
-      (c >= 97 && c <= 122) ||
-      (c >= 48 && c <= 57) ||
-      c === 32 || c === 9 || c === 46 || c === 45 || c === 95 || c === 39
-    if (!ok) return false
-  }
-  return true
-}
-
-// Linear O(N) fail-closed MIME recipient header scanner (capped at 8 KiB, zero backtracking regexes).
-export function extractMimeRecipientDomains(rawText: string): { domains: string[]; count: number; complete: boolean } {
-  try {
-    // Decode up to MAX_MIME_HEAD_BYTES + 4 bytes so we can verify header termination within the 8 KiB cap.
-    const maxB64Chars = Math.ceil(((MAX_MIME_HEAD_BYTES + 4) * 4) / 3) + 8
-    let b64 = ''
-    let hitInputCap = false
-    let i = 0
-    for (; i < rawText.length; i++) {
-      const c = rawText.charCodeAt(i)
-      if (c === 32 || c === 9 || c === 13 || c === 10) continue
-      if (b64.length >= maxB64Chars) {
-        hitInputCap = true
-        break
-      }
-      const ok =
-        (c >= 65 && c <= 90) ||
-        (c >= 97 && c <= 122) ||
-        (c >= 48 && c <= 57) ||
-        c === 43 || c === 47 || c === 61
-      if (!ok) return { domains: [], count: 0, complete: false }
-      b64 += rawText[i]
-    }
-    if (!b64.length) return { domains: [], count: 0, complete: false }
-    // Align partial prefix to 4-char base64 boundary when truncated
-    const aligned = hitInputCap ? b64.slice(0, b64.length - (b64.length % 4)) : b64
-    if (!aligned.length || aligned.length % 4 !== 0) return { domains: [], count: 0, complete: false }
-    const decoded = Buffer.from(aligned, 'base64').toString('latin1')
-
-    const crlfEnd = decoded.indexOf('\r\n\r\n')
-    const lfEnd = decoded.indexOf('\n\n')
-    let headEnd = -1
-    if (crlfEnd >= 0 && lfEnd >= 0) headEnd = Math.min(crlfEnd, lfEnd)
-    else if (crlfEnd >= 0) headEnd = crlfEnd
-    else if (lfEnd >= 0) headEnd = lfEnd
-
-    // Fail closed whenever the MIME header block does not terminate with \r\n\r\n or \n\n within MAX_MIME_HEAD_BYTES!
-    let complete = headEnd >= 0 && headEnd <= MAX_MIME_HEAD_BYTES
-
-    const cut = headEnd >= 0 ? Math.min(headEnd, MAX_MIME_HEAD_BYTES) : Math.min(decoded.length, MAX_MIME_HEAD_BYTES)
-    const head = decoded.slice(0, cut)
-    const unfolded = head.replace(/\r?\n[ \t]+/g, ' ')
-    const domains = new Set<string>()
-    let parsedCount = 0
-    let resolvedCount = 0
-
-    for (const line of unfolded.split(/\r?\n/)) {
-      if (!line) continue
-      const colon = line.indexOf(':')
-      if (colon <= 0) {
-        complete = false
-        continue
-      }
-      const hdrName = line.slice(0, colon).trim().toLowerCase()
-      const isResentRecip = hdrName === 'resent-to' || hdrName === 'resent-cc' || hdrName === 'resent-bcc'
-      if (isResentRecip) {
-        complete = false
-      }
-      if (hdrName !== 'to' && hdrName !== 'cc' && hdrName !== 'bcc' && !isResentRecip) continue
-
-      const val = line.slice(colon + 1)
-      // Fail closed on RFC 5322 comments (...), quoted strings "...", group syntax : ;, encoded-words =?, or non-ASCII/control bytes
-      let hasUnsafeSyntax = false
-      for (let k = 0; k < val.length; k++) {
-        const ch = val.charCodeAt(k)
-        if (
-          ch === 34 || // "
-          ch === 40 || // (
-          ch === 41 || // )
-          ch === 58 || // :
-          ch === 59 || // ;
-          ch === 92 || // \
-          ch > 126 ||
-          (ch < 32 && ch !== 9)
-        ) {
-          hasUnsafeSyntax = true
-          break
-        }
-        if (ch === 61 && val.charCodeAt(k + 1) === 63) { // =?
-          hasUnsafeSyntax = true
-          break
-        }
-      }
-      if (hasUnsafeSyntax) {
-        complete = false
-      }
-
-      const parts = val.split(',')
-      for (const rawPart of parts) {
-        const part = rawPart.trim()
-        if (!part) {
-          complete = false
-          continue
-        }
-        parsedCount++
-        let candidate: string | null = null
-        const lt = part.indexOf('<')
-        const gt = part.indexOf('>')
-        if (lt < 0 && gt < 0) {
-          candidate = part
-        } else if (lt >= 0 && gt > lt && gt === part.length - 1 && part.indexOf('<', lt + 1) < 0 && part.indexOf('>', gt + 1) < 0) {
-          const display = part.slice(0, lt).trim()
-          if (!display || isPlainDisplayName(display)) {
-            candidate = part.slice(lt + 1, gt).trim()
-          }
-        }
-        if (!candidate) {
-          complete = false
-          continue
-        }
-        const dom = parsePlainEmailDomain(candidate)
-        if (!dom) {
-          complete = false
-          continue
-        }
-        resolvedCount++
-        if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(dom)) {
-          complete = false
-        } else {
-          domains.add(dom)
-        }
-      }
-    }
-
-    return {
-      domains: [...domains].sort(),
-      count: resolvedCount,
-      complete: complete && parsedCount > 0 && parsedCount === resolvedCount,
-    }
-  } catch {
-    return { domains: [], count: 0, complete: false }
-  }
 }
 
 export type ExtractInput = {
@@ -1642,8 +1363,9 @@ export type ExtractInput = {
   effectiveMethod: string
   kind: 'http' | 'upgrade'
   surface?: 'browser' | 'api'
-  connectionType?: 'graph' | 'databricks' | 'service' | 'link'
-  linkProvenance?: { sourceType?: string; linkKind?: 'upload_session' | 'download' | 'redirect' }
+  connectionType?: 'graph' | 'databricks' | 'service'
+  mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
+  fileExists?: boolean
   hmacKey?: Buffer
   hdr?: Record<string, string>
   rawHeaders: Record<string, string | string[] | undefined>
@@ -1712,6 +1434,29 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     }
   }
 
+  // Single rule for ambiguous/double-encoded write paths: emit unknown action & suppress body metadata/samples.
+  const decodedPathInfo = decodePathSegmentsStrict(input.url.pathname)
+  if (input.isWrite && decodedPathInfo.invalidEncoding) {
+    const decodeRes = input.decodeResult
+    return {
+      actions: [{
+        family: input.connectionType ?? (input.surface === 'api' ? 'api' : 'rest'),
+        op: 'ambiguous_path_encoding',
+        resource: input.sanitizedPath,
+        coverage: 'unknown',
+      }],
+      completeness: {
+        transport: input.transport,
+        decode: decodeRes?.decode ?? (input.decodedBuf?.length ? (input.bodyComplete ? 'complete' : 'truncated') : 'none'),
+        extract: 'opaque',
+        reasons: [...reasons, 'ambiguous-path-encoding'],
+      },
+      decodeComplete: decodeRes ? decodeRes.decodeComplete : input.bodyComplete,
+      reqOmitted: 'policy-profile',
+      vaultRedactions: 0,
+    }
+  }
+
   const isDatabricksSqlSubmit =
     input.isWrite &&
     (input.connectionType === 'databricks' || (input.surface === 'api' && input.url.hostname.toLowerCase().endsWith('.azuredatabricks.net'))) &&
@@ -1731,7 +1476,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       const actions: SemanticAction[] = isDatabricksSqlSubmit
         ? [{ family: 'databricks', op: 'databricks:sql_unknown', resource: input.sanitizedPath, details: { sqlClass: 'unknown', uninspectable: true }, coverage: 'unknown' }]
         : input.isWrite
-          ? [{ family: input.connectionType && input.connectionType !== 'link' ? input.connectionType : 'rest', op: `rest:${input.effectiveMethod}`, resource: input.sanitizedPath, coverage: 'unknown' }]
+          ? [{ family: input.connectionType ?? 'rest', op: `rest:${input.effectiveMethod}`, resource: input.sanitizedPath, coverage: 'unknown' }]
           : []
       return {
         actions,
@@ -1807,7 +1552,6 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
 
     // ---- API-native extractors (surface === 'api') ----
     const surface: 'browser' | 'api' = input.surface ?? 'browser'
-    const decodedPathInfo = decodePathSegmentsStrict(input.url.pathname)
     const decodedLowerPath = decodedPathInfo.decodedPath.toLowerCase()
     const makeTargetDigest = (resourceId?: string, bodySelector?: string, connTypeOverride?: string) =>
       computeTargetDigest({
@@ -1827,63 +1571,20 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     const isService = input.connectionType === 'service'
     // Restrict /v1.0/ and /beta/ exemption strictly to established Graph destinations (graph.microsoft.com)!
     const isGraphApiPath = isGraphHost && (decodedLowerPath.startsWith('/v1.0/') || decodedLowerPath.startsWith('/beta/'))
-    const isSharePointRoute =
-      !isGraphApiPath && (
-        decodedLowerPath.includes('/_api/') ||
-        decodedLowerPath.includes('/_vti_bin/') ||
-        (decodedPathInfo.invalidEncoding && (
-          /(?:^|\.)sharepoint\.com$/i.test(input.url.hostname) ||
-          (() => {
-            const twice = decodePathSegmentsStrict(decodedPathInfo.decodedPath).decodedPath.toLowerCase()
-            return twice.includes('/_api/') || twice.includes('/_vti_bin/')
-          })()
-        ))
-      )
-    const isUploadSessionHost = /(?:^|\.)(?:sharepoint\.com|svc\.ms|outlook\.office(?:365)?\.com)$/i.test(input.url.hostname)
+    const isSharePointRoute = !isGraphApiPath && (decodedLowerPath.includes('/_api/') || decodedLowerPath.includes('/_vti_bin/'))
     // Scope SharePoint destructive operation matching strictly to the REST endpoint portion starting at the
     // EARLIEST /_api/ or /_vti_bin/ marker in decoded path order!
     const spRestPath = extractSharePointRestSubpath(decodedLowerPath)
     const spDestructiveOp = spRestPath !== '' && /\/(?:recycle|recyclewithparameters|deleteobject|deletebyids?|deleteall|deleteallsecondstageitems|deletewithparameters)(?:\(|$|\/)/i.test(spRestPath)
     const isDeleteByIdsPath = spRestPath !== '' && /\/deletebyids(?:\(|$|\/)/i.test(spRestPath)
     const isSpBatchPath = /(?:^|\/)(?:_api|_vti_bin)(?:\/[^/]*)?\/\$batch\/?$/i.test(decodedLowerPath)
-    const isSpDeleteOrAmbiguous = isSharePointRoute && (spDestructiveOp || isSpBatchPath || decodedPathInfo.invalidEncoding)
-    // Authoritative linkKind provenance: when linkKind is known, ONLY 'upload_session' qualifies (never 'download'/'redirect');
-    // when provenance is absent, require strict host-specific upload-session endpoint structure!
-    const knownLinkKind = input.linkProvenance?.linkKind
-    const qualifiesAsUploadChunk = knownLinkKind !== undefined
-      ? knownLinkKind === 'upload_session'
-      : isUploadSessionEndpointPath(input.url.pathname, input.url.hostname)
-    const isGrantedUploadChunk =
-      !isSpDeleteOrAmbiguous &&
-      input.surface === 'api' &&
-      input.connectionType === 'link' &&
-      input.method === 'PUT' &&
-      input.effectiveMethod === 'PUT' &&
-      isUploadSessionHost &&
-      qualifiesAsUploadChunk
 
-    if (isGrantedUploadChunk) {
-      actions.push({
-        family: 'graph',
-        op: 'graph:upload_session_chunk',
-        resource: input.sanitizedPath,
-        details: {
-          uploadSession: true,
-          ...(input.linkProvenance?.sourceType && { sourceType: input.linkProvenance.sourceType }),
-          targetDigest: makeTargetDigest(),
-        },
-        coverage: isBinary || input.transport === 'truncated' ? 'complete' : defaultCov,
-      })
-      extractStatus = 'complete'
-    } else if (isSharePointRoute) {
+    if (isSharePointRoute) {
       // Classify supported SharePoint REST routes BEFORE generic Graph, Databricks, service, and E1 heuristics!
       const spResource = extractSharePointRestSubpath(input.sanitizedPath) || input.sanitizedPath
       const hasIfMatch = hasStrongIfMatch(input.rawHeaders)
       const isDeleteByIds = isDeleteByIdsPath
-      // Suppress body-derived key paths (bodyShape), raw samples (reqBody), and metadata values on DeleteByIds
-      // AND on ambiguously/double-encoded SharePoint routes BEFORE any sub-op branching!
-      const suppressSpBody = isDeleteByIds || decodedPathInfo.invalidEncoding
-      if (suppressSpBody) {
+      if (isDeleteByIds) {
         omitSampleBody = true
         bodyShape = undefined
       }
@@ -1896,7 +1597,6 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
           details: {
             hasRequestDigest: Boolean(input.rawHeaders['x-requestdigest']),
             hasIfMatch,
-            ...(decodedPathInfo.invalidEncoding && { ambiguousPathEncoding: true }),
             ...(input.isWrite && { targetDigest: makeTargetDigest(undefined, undefined, 'sharepoint') }),
           },
           coverage: 'opaque-batch',
@@ -1927,18 +1627,17 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
             }
           }
         }
-        // Keep runtime selector strings local to targetDigest computation — NEVER copy raw IDs or body metadata on DeleteByIds or ambiguous routes!
+        // Keep runtime selector strings local to targetDigest computation — NEVER copy raw IDs or body metadata on DeleteByIds!
         const details: Record<string, unknown> = {
           hasIfMatch,
           hasRequestDigest: Boolean(input.rawHeaders['x-requestdigest']),
           ...(destructiveAction && { destructiveAction: true }),
-          ...(decodedPathInfo.invalidEncoding && { ambiguousPathEncoding: true }),
           ...(bodySelectionIncomplete && { bodySelectionIncomplete: true }),
           ...(selectedIdCount !== undefined && { selectedIdCount }),
           ...(input.isWrite && !bodySelectionIncomplete && { targetDigest: makeTargetDigest(undefined, bodySelector, 'sharepoint') }),
         }
         if (input.hdr?.['x-http-method']) details.override = input.hdr['x-http-method']
-        if (!suppressSpBody) {
+        if (!isDeleteByIds) {
           const rawMetaType = (obj?.__metadata as any)?.type ?? obj?.['@odata.type']
           const metaIdent = validateStructuralIdent(rawMetaType, /^[#A-Za-z][A-Za-z0-9_.-]{0,63}$/, input.vault)
           vaultRedactions += metaIdent.vaultRedactions
@@ -1950,9 +1649,9 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
           op: destructiveAction ? 'sharepoint:delete' : `sharepoint:${input.effectiveMethod}`,
           resource: spResource,
           details,
-          coverage: decodedPathInfo.invalidEncoding || bodySelectionIncomplete ? 'unknown' : defaultCov,
+          coverage: bodySelectionIncomplete ? 'unknown' : defaultCov,
         })
-        extractStatus = decodedPathInfo.invalidEncoding || bodySelectionIncomplete ? 'opaque' : fullyIntact ? 'complete' : 'partial'
+        extractStatus = bodySelectionIncomplete ? 'opaque' : fullyIntact ? 'complete' : 'partial'
       }
     } else if (isGraph) {
       const segs = lowerPath.replace(/^\/(?:v1\.0|beta)\//, '').split('/').filter(Boolean)
@@ -1968,12 +1667,8 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       const eff = input.effectiveMethod
 
       if (input.isWrite && ['sendmail', 'send', 'reply', 'replyall', 'forward'].includes(lastSeg)) {
-        const isMime = !isJson && input.reqType === 'text/plain' && decodedText !== undefined
-        const recips = isMime ? extractMimeRecipientDomains(decodedText!) : extractRecipientDomains(obj)
-        const attachmentCount = isMime ? 0 : extractAttachmentCount(obj)
+        const recips = input.mailRecipients ?? { domains: [], count: 0, complete: false }
         const opName = lastSeg === 'sendmail' ? 'sendMail' : lastSeg === 'replyall' ? 'replyAll' : lastSeg
-        // reply / replyAll / draft send carry implicit server-side recipients not provable from request body alone!
-        const recipientsComplete = (lastSeg === 'sendmail' || lastSeg === 'forward') ? recips.complete : false
         actions.push({
           family: 'graph',
           op: `graph:${opName}`,
@@ -1981,10 +1676,9 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
           details: {
             recipientDomains: recips.domains,
             recipientCount: recips.count,
-            recipientsComplete,
-            attachmentCount,
+            recipientsComplete: recips.complete,
+            ...(recips.attachmentCount !== undefined && { attachmentCount: recips.attachmentCount }),
             targetDigest: makeTargetDigest(),
-            ...(isMime && { isMime: true }),
           },
           coverage: defaultCov,
         })
@@ -1999,19 +1693,11 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
       } else if (input.isWrite && eff === 'POST' && lastSeg === 'messages') {
-        const recips = extractRecipientDomains(obj)
-        const attachmentCount = extractAttachmentCount(obj)
         actions.push({
           family: 'graph',
           op: 'graph:draft',
           resource: input.sanitizedPath,
-          details: {
-            recipientDomains: recips.domains,
-            recipientCount: recips.count,
-            recipientsComplete: recips.complete,
-            attachmentCount,
-            targetDigest: makeTargetDigest(),
-          },
+          details: { targetDigest: makeTargetDigest() },
           coverage: defaultCov,
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
@@ -2035,11 +1721,17 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
       } else if (input.isWrite && eff === 'PUT' && lastSeg === 'content') {
+        const hasIfNoneMatch = hasIfNoneMatchStar(input.rawHeaders)
         actions.push({
           family: 'graph',
           op: 'graph:file_write',
           resource: input.sanitizedPath,
-          details: { hasIfMatch, targetDigest: makeTargetDigest() },
+          details: {
+            hasIfMatch,
+            ...(hasIfNoneMatch && { hasIfNoneMatchStar: true }),
+            ...(input.fileExists === false && { newFile: true }),
+            targetDigest: makeTargetDigest(),
+          },
           coverage: isBinary || input.transport === 'truncated' ? 'complete' : defaultCov,
         })
         extractStatus = 'complete'
@@ -2165,7 +1857,6 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     } else if (
       // Explicit E1 /jderest/ routes take precedence ahead of generic `isService` fallback!
       decodedLowerPath.includes('/jderest/') ||
-      (decodedPathInfo.invalidEncoding && decodePathSegmentsStrict(decodedPathInfo.decodedPath).decodedPath.toLowerCase().includes('/jderest/')) ||
       (!isService && !!obj && (
         (typeof obj.formName === 'string' && (Array.isArray(obj.formActions) || typeof obj.formServiceAction === 'string' || 'actionRequest' in obj || 'formRequest' in obj)) ||
         Array.isArray(obj.formRequests)
@@ -2605,8 +2296,9 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
 
 export function buildApiRequestDescriptor(opts: {
   connection: string
-  connectionType?: 'graph' | 'databricks' | 'service' | 'link'
-  linkProvenance?: { sourceType?: string; linkKind?: 'upload_session' | 'download' | 'redirect' }
+  connectionType?: 'graph' | 'databricks' | 'service'
+  mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
+  fileExists?: boolean
   hmacKey?: Buffer
   seq?: number
   method: string
@@ -2629,9 +2321,10 @@ export function buildApiRequestDescriptor(opts: {
   )
   const cl = opts.headers['content-length']
   const declaredBytes = typeof cl === 'string' && /^\d+$/.test(cl.trim()) ? Number(cl.trim()) : undefined
-  const prefixBuf = opts.rawBody ? opts.rawBody.subarray(0, MAX_PREFIX_BYTES) : Buffer.alloc(0)
+  // Whole-body extraction for buffered writes (bodyComplete: true); only streamed incomplete reads are prefix-bounded.
+  const bodyBuf = opts.rawBody ? (opts.bodyComplete ? opts.rawBody : opts.rawBody.subarray(0, MAX_PREFIX_BYTES)) : Buffer.alloc(0)
   const hasBodyOnSafeMethod = SAFE_METHODS.has(methods.wireMethod) && (
-    prefixBuf.length > 0 || (declaredBytes !== undefined && declaredBytes > 0) || opts.headers['transfer-encoding'] !== undefined
+    bodyBuf.length > 0 || (declaredBytes !== undefined && declaredBytes > 0) || opts.headers['transfer-encoding'] !== undefined
   )
   const isWrite =
     !SAFE_METHODS.has(methods.wireMethod) ||
@@ -2640,9 +2333,9 @@ export function buildApiRequestDescriptor(opts: {
     hasBodyOnSafeMethod
 
   const transport: Completeness['transport'] = opts.transport ?? (
-    opts.rawBody === undefined ? 'not-read' : (opts.bodyComplete && opts.rawBody.length <= MAX_PREFIX_BYTES ? 'complete' : 'truncated')
+    opts.rawBody === undefined ? 'not-read' : (opts.bodyComplete ? 'complete' : 'truncated')
   )
-  const effectiveComplete = opts.bodyComplete && (opts.rawBody === undefined || opts.rawBody.length <= MAX_PREFIX_BYTES)
+  const effectiveComplete = opts.bodyComplete && transport === 'complete'
 
   const extracted = extractSemantic({
     url: opts.url,
@@ -2652,12 +2345,13 @@ export function buildApiRequestDescriptor(opts: {
     kind: 'http',
     surface: 'api',
     connectionType: opts.connectionType,
-    linkProvenance: opts.linkProvenance,
+    mailRecipients: opts.mailRecipients,
+    fileExists: opts.fileExists,
     hmacKey: opts.hmacKey,
     hdr: methods.hdr,
     rawHeaders: opts.headers,
     reqType,
-    decodedBuf: prefixBuf,
+    decodedBuf: bodyBuf,
     bodyComplete: effectiveComplete,
     transport,
     transportReasons: opts.transportReasons,
@@ -2692,7 +2386,7 @@ export function buildApiRequestDescriptor(opts: {
     ...(methods.attemptedDowngrade && { overrideDowngrade: true as const }),
     ...(reqType && { reqType }),
     ...(declaredBytes !== undefined && { declaredBytes }),
-    prefixBytes: prefixBuf.length,
+    prefixBytes: bodyBuf.length,
     bodyComplete: effectiveComplete,
     decodeComplete: extracted.decodeComplete,
     completeness: extracted.completeness,

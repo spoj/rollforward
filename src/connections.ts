@@ -1,6 +1,6 @@
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, type Hash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { brotliDecompressSync, createBrotliDecompress, createGunzip, createInflate, createZstdDecompress, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { HttpError, type Instance } from './store.ts';
@@ -8,9 +8,9 @@ import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, tree, writeJson } from './system.ts';
 import { recordCost } from './costs.ts';
-import { buildApiRequestDescriptor, MAX_PREFIX_BYTES, parseSemanticMethods, type SemanticAction } from './extract.ts';
-import { compactDecision, defaultExecPolicy, loadExecPolicyConfig, POLICY_VERSION, type CompactPolicyDecision } from './execpolicy.ts';
-import { sanitizeUrl, scrubText } from './redact.ts';
+import { buildApiRequestDescriptor, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
+import { compactDecision, defaultExecPolicy, type CompactPolicyDecision } from './execpolicy.ts';
+import { scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
 import { token } from './entra.ts';
 import { lender, loginGeneration, logins, saveLogin, secret, use, type Offer } from './logins.ts';
@@ -35,6 +35,7 @@ import * as exa from './connections/exa.ts';
 // its key, which no person lends: a request is checked against its policy and has the key put in for the run's stand-in, and what
 // its answer cost adds to the run's.
 
+export type MailRecipients = { domains: string[]; count: number; complete: boolean; attachmentCount?: number };
 export type Connection = { name: string; type: string; [setting: string]: any };
 export type Request = { method: string; url: URL; headers: Record<string, string | string[] | undefined>; json?: any; body?: Buffer; target?: string };
 export type Type = {
@@ -46,7 +47,7 @@ export type Type = {
   // Location is a link (true accepts any Location, still granting only its exact URL); or a refusal.
   // A request that sends mail also reads, on asking, what goes, its recipients and its attachments' sha256s, or why that can't be read.
   // Async policy and link work checkpoints before each new outbound request, including after awaiting credentials.
-  check?(c: Connection, runner: string, ticks: string[], r: Request, checkpoint: () => void): Promise<{ offer: string; json?: unknown; redirect?: string | true; pathname?: string }> | { offer: string; json?: unknown; redirect?: string | true; pathname?: string };
+  check?(c: Connection, runner: string, ticks: string[], r: Request, checkpoint: () => void): Promise<{ offer: string; json?: unknown; redirect?: string | true; pathname?: string; mailRecipients?: MailRecipients; fileExists?: boolean }> | { offer: string; json?: unknown; redirect?: string | true; pathname?: string; mailRecipients?: MailRecipients; fileExists?: boolean };
   links?(answer: any, path: string, email: string, ticks: string[], checkpoint: () => void, method?: string, status?: number): Array<string | { url: string; kind: 'upload_session' | 'download' | 'redirect' }> | Promise<Array<string | { url: string; kind: 'upload_session' | 'download' | 'redirect' }>>;
   // What a run's environment holds for it, given the instance's ticks.
   env?(c: Connection, ticks: string[]): Record<string, string>;
@@ -126,14 +127,9 @@ export const reachable = (inst: Instance, run?: number) => {
 };
 
 // What a run, as the proxy knows it, has: its instance, its number, the links its connections' answers held, each the name of
-// the connection that gave it and the offer that allowed it, and what its calls have cost.
-export type CallRun = { inst: Instance; n: number; runner: string; links: Map<string, { name: string; offer: string }>; cost: number; estimated?: boolean; stopped?: boolean };
-const linkProvenanceByRun = new WeakMap<CallRun, Map<string, { sourceType?: string; linkKind?: 'upload_session' | 'download' | 'redirect' }>>();
-function recordLinkProvenance(a: CallRun, href: string, prov: { sourceType?: string; linkKind?: 'upload_session' | 'download' | 'redirect' }) {
-  let map = linkProvenanceByRun.get(a);
-  if (!map) linkProvenanceByRun.set(a, map = new Map());
-  map.set(href, prov);
-}
+// the connection that gave it, the offer that allowed it, and its kind, and what its calls have cost.
+export type LinkKind = 'upload_session' | 'download' | 'redirect';
+export type CallRun = { inst: Instance; n: number; runner: string; links: Map<string, { name: string; offer: string; kind?: LinkKind }>; cost: number; estimated?: boolean; stopped?: boolean };
 
 // Tests point a host at a stand-in.
 export const upstreams: Record<string, string> = {};
@@ -524,20 +520,9 @@ async function readStreamPrefix(
   });
 }
 
-function sanitizeLoggedTarget(rawTarget: string, host: string, includeOrigin = false): string {
-  const u = URL.parse(rawTarget, `https://${host}`);
-  if (u) {
-    const san = sanitizeUrl(u, { projection: 'semantic' });
-    const qIdx = san.url.indexOf('?');
-    const sanSearch = qIdx >= 0 ? san.url.slice(qIdx) : '';
-    return includeOrigin ? `${u.origin}${san.path}` : `${san.path}${sanSearch}`;
-  }
-  return sanitizeUrl(rawTarget, { projection: 'semantic' }).url;
-}
-
 export async function call(a: CallRun, host: string, req: IncomingMessage, res: ServerResponse) {
   const method = req.method!;
-  let name = host, path = sanitizeLoggedTarget(req.url!, host), offer = '';
+  let name = host, path = req.url!, offer = '';
   const checkpoint = () => {
     if (a.stopped) throw new HttpError(409, 'run stopped');
     const lent = lender(a.inst, a.n);
@@ -568,35 +553,17 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       run: a.n, name, method, path, status, bytes,
       ...(sent && { sent }),
       ...(digest && { sha256: digest.hash.copy().digest('hex'), size: digest.size }),
-      ...(auditMeta && {
-        ...(auditMeta.effectiveMethod && { effectiveMethod: auditMeta.effectiveMethod }),
-        ...(auditMeta.isWrite !== undefined && { isWrite: auditMeta.isWrite }),
-        ...(auditMeta.hdr && { hdr: auditMeta.hdr }),
-        ...(auditMeta.hdrConflict && { hdrConflict: true as const }),
-        ...(auditMeta.actions?.length && { actions: auditMeta.actions }),
-        ...(auditMeta.bodyShape && { bodyShape: auditMeta.bodyShape }),
-        ...(auditMeta.completeness && { completeness: auditMeta.completeness }),
-        ...(auditMeta.dupKeys && { dupKeys: true as const }),
-        ...(auditMeta.graphqlOp && { graphqlOp: auditMeta.graphqlOp }),
-        ...(auditMeta.policy && { policy: auditMeta.policy }),
-      }),
+      ...(auditMeta && { ...auditMeta }),
       ...more,
     });
     sending.delete(req);
   };
   let jsonApi = false;
-  let parsedUrl: URL | null = null;
-  let sanPathname: string | undefined;
-  let sanSearch: string | undefined;
   try {
-    const url = parsedUrl = URL.parse(req.url!, `https://${host}`);
-    if (!url) throw new HttpError(403, `invalid request target: ${path}`);
-    const sanParsed = sanitizeUrl(url, { projection: 'semantic' });
-    sanPathname = sanParsed.path;
-    const qIdx = sanParsed.url.indexOf('?');
-    sanSearch = qIdx >= 0 ? sanParsed.url.slice(qIdx) : '';
+    const url = URL.parse(req.url!, `https://${host}`);
+    if (!url) throw new HttpError(403, `invalid request target: ${req.url}`);
     const link = a.links.get(url.href), s = link ? undefined : own(host);
-    if (link) { name = link.name; path = sanitizeLoggedTarget(url.href, host, true); }
+    if (link) { name = link.name; path = url.origin + url.pathname; }
     // Of the connections that take the host, the one a tick names it under, as a Databricks workspace's warehouse does, or the first.
     const serving = link || s ? [] : connections().filter(c => types[c.type].hosts?.(c).some(h => covers(h, host)));
     jsonApi = !!s || serving.some(c => c.type === 'graph' || c.type === 'databricks');
@@ -605,20 +572,28 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     const c = serving.find(c => ticked.some(t => t.startsWith(`${loginOf(c).id}:${host}/`))) ?? serving[0];
     jsonApi = !!s || c?.type === 'graph' || c?.type === 'databricks';
     name = link?.name ?? c?.name ?? s?.name ?? host;
-    // Sanitize logged path with semantic query-value templating so credentials/PII/prompts in query strings never land in log.jsonl.
-    path = sanitizeLoggedTarget(url.href, host, Boolean(link));
+    path = link ? url.origin + url.pathname : url.pathname + url.search;
     // A target such as //elsewhere/… or https://elsewhere/… would take the request, and the credential put in, to another host, and
     // one such as http://HOST/… to it in the clear.
     if (url.origin !== `https://${host}`) throw new HttpError(403, `${host} takes requests for https://${host}, not ${url.origin}`);
     if (method === 'TRACE') throw new HttpError(403, 'a TRACE would echo the credential put in');
     if (link) use(a.inst, a.n, link.offer);
     if (mine?.expired) throw Object.assign(new HttpError(409, `${runner}'s own OpenRouter key is out of credits: they save another, or stop using it, on the Logins page, and the instance carries on`), { login: 'openrouter', since: loginGeneration(mine) ?? '' });
-    if (!link && !c && !s) throw new HttpError(403, `${url.origin + sanPathname} is no link a connection's answer gave this run`);
+    if (!link && !c && !s) throw new HttpError(403, `${url.origin + url.pathname} is no link a connection's answer gave this run`);
+    const parsedMethods = parseSemanticMethods(method, req.headers);
+    // Gate granted links before policy: allow GET/HEAD on any link, and PUT/DELETE only on upload_session links.
+    if (link) {
+      const cleanMethod = parsedMethods.effectiveMethod === method && !parsedMethods.invalidOrConflictingOverride && !parsedMethods.attemptedDowngrade;
+      const allowedOnLink = cleanMethod && (
+        method === 'GET' || method === 'HEAD' ||
+        (link.kind === 'upload_session' && (method === 'PUT' || method === 'DELETE'))
+      );
+      if (!allowedOnLink) throw new HttpError(403, `${method} is not allowed on this granted link`);
+    }
     // A POST's or PATCH's body, a JSON one, or any to the server's own services, is read whole, for the policy, up to 32 MB, the
     // most any of their hosts takes; a JSON body goes on as the JSON it read, as it rewrote
     // it, never as bytes another parser might read otherwise, such as a key twice. A deployment's service takes any body as bytes,
     // streamed, as a file's content is.
-    const parsedMethods = parseSemanticMethods(method, req.headers);
     const isJson = /json/i.test(String(req.headers['content-type']));
     // A file's content, PUT …/content, streams on as its bytes, a JSON file's too.
     let raw: Buffer | undefined, lastSeg = '';
@@ -643,12 +618,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     const r = { method, url, headers: req.headers, json, body: raw, target: req.url! };
     let out = json, auth: Record<string, string> = {}, as = '', ticks: string[] = [], redirect: string | true | undefined, targetPath = url.pathname;
+    let mailRecipients: MailRecipients | undefined;
+    let fileExists: boolean | undefined;
     const lent = checkpoint();
     if (c) {
       const { by, logins } = lent, checked = await types[c.type].check!(c, by, ticks = logins, r, checkpoint), login = loginOf(c) as EntraLogin;
       out = checked.json ?? json;
       redirect = checked.redirect;
       targetPath = checked.pathname ?? url.pathname;
+      mailRecipients = checked.mailRecipients;
+      fileExists = checked.fileExists;
       as = use(a.inst, a.n, offer = checked.offer).email;
       if (c.type === 'service') {
         let k = process.env[`RF_SERVICE_KEY_${c.name.toUpperCase().replaceAll('-', '_')}`];
@@ -680,69 +659,50 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     if (offer) use(a.inst, a.n, offer);
     if (link) use(a.inst, a.n, link.offer);
 
-    // Unified RequestDescriptor + semantic extraction + execpolicy admission for non-LLM API connections (never logging OpenRouter/Exa prompt bodies).
-    const connectionType = link ? 'link' as const : (c?.type as 'graph' | 'databricks' | 'service' | undefined);
-    const savedProv = link ? linkProvenanceByRun.get(a)?.get(url.href) : undefined;
-    const linkProvenance = link
-      ? {
-          sourceType: savedProv?.sourceType ?? connections().find(x => x.name === link.name)?.type,
-          linkKind: savedProv?.linkKind,
-        }
-      : undefined;
-    let isWrite = !['GET', 'HEAD', 'OPTIONS'].includes(method);
-    let prefixTee: { chunks: Buffer[]; bytes: number; truncated: boolean } | undefined;
+    // Unified RequestDescriptor + semantic extraction + execpolicy admission for non-LLM, non-link API connections.
+    const connectionType = c?.type as 'graph' | 'databricks' | 'service' | undefined;
+    const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
+    const isWrite =
+      !SAFE_METHODS.has(parsedMethods.wireMethod) ||
+      !SAFE_METHODS.has(parsedMethods.effectiveMethod) ||
+      parsedMethods.invalidOrConflictingOverride ||
+      (body !== undefined ? body.length > 0 : bodyExpected);
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
-    if (!s) {
+    if (!s && !link) {
       const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
-      const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
-      const cfg = loadExecPolicyConfig();
-      const enforceActive = cfg.mode === 'enforce' || Boolean(cfg.configError);
-      const preliminaryWrite = !['GET', 'HEAD', 'OPTIONS'].includes(method) || !['GET', 'HEAD', 'OPTIONS'].includes(parsedMethods.effectiveMethod);
-
+      // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
       let effectiveRaw: Buffer | undefined = body !== undefined ? body : (!bodyExpected ? Buffer.alloc(0) : undefined);
       let bodyComplete = effectiveRaw !== undefined;
-      let transport: 'complete' | 'truncated' | 'not-read' = effectiveRaw !== undefined
-        ? (effectiveRaw.length <= MAX_PREFIX_BYTES ? 'complete' : 'truncated')
-        : 'not-read';
+      let transport: 'complete' | 'truncated' | 'not-read' = effectiveRaw !== undefined ? 'complete' : 'not-read';
       let transportReasons: string[] | undefined;
 
-      // Spec §2.5 PrefixReader: in enforce mode, read <=64 KiB (distinguishing exact 64 KiB EOF from >64 KiB) or 10s timeout BEFORE dialing upstream!
-      if (enforceActive && body === undefined && preliminaryWrite && bodyExpected) {
+      if (body === undefined && isWrite && bodyExpected) {
         const pr = await readStreamPrefix(req, MAX_PREFIX_BYTES, 10_000);
-        if (pr.timedOut || pr.aborted) {
-          const decId = randomUUID();
-          const ruleId = pr.timedOut ? 'policy_prefix_timeout' : 'policy_error';
-          const atSeq = Array.isArray(a.inst.log) ? (a.inst.log.at(-1)?.seq ?? 0) : 0;
-          auditMeta = {
-            isWrite: true,
-            policy: {
-              decisionId: decId,
-              mode: cfg.mode,
-              action: 'deny',
-              ruleId,
-              policyVersion: POLICY_VERSION,
-              atSeq,
-            },
-          };
-          log(403, 0, { refused: `blocked by policy: ${ruleId}` });
-          if (res.headersSent) return void res.destroy();
-          if (jsonApi) res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(`${JSON.stringify({ error: { code: 'rf_policy', ruleId, decisionId: decId } })}\n`);
-          else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`blocked by policy: ${ruleId} (decisionId=${decId})\n`);
+        if (pr.aborted) {
+          if (!res.headersSent) res.destroy();
           return;
         }
         prefixChunks = pr.replayChunks;
         prefixEof = pr.eof;
-        effectiveRaw = pr.prefix;
-        bodyComplete = pr.eof;
-        transport = pr.eof ? 'complete' : 'truncated';
-        if (!pr.eof) transportReasons = ['prefix-only'];
+        if (pr.timedOut) {
+          effectiveRaw = undefined;
+          bodyComplete = false;
+          transport = 'not-read';
+          transportReasons = ['prefix-timeout'];
+        } else {
+          effectiveRaw = pr.prefix;
+          bodyComplete = pr.eof;
+          transport = pr.eof ? 'complete' : 'truncated';
+          if (!pr.eof) transportReasons = ['prefix-only'];
+        }
       }
 
       const { descriptor, methods } = buildApiRequestDescriptor({
         connection: name,
         connectionType,
-        ...(linkProvenance && { linkProvenance }),
+        mailRecipients,
+        fileExists,
         method,
         methods: parsedMethods,
         url: descUrl,
@@ -752,14 +712,13 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         transport,
         ...(transportReasons && { transportReasons }),
       });
-      isWrite = descriptor.safe.isWrite;
-      const runEntry = Array.isArray(a.inst.log) ? a.inst.log.findLast(e => e.op === 'run' && e.run === a.n) : undefined;
+      const runEntry = a.inst.log.findLast(e => e.op === 'run' && e.run === a.n);
       const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string } | undefined;
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? tree().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
-      const admissionAtSeq = Array.isArray(a.inst.log) ? (a.inst.log.at(-1)?.seq ?? 0) : 0;
+      const admissionAtSeq = a.inst.log.at(-1)?.seq ?? 0;
       const decision = defaultExecPolicy.evaluate(descriptor, {
-        log: Array.isArray(a.inst.log) ? a.inst.log : undefined,
+        log: a.inst.log,
         uptoSeq: admissionAtSeq,
         epoch: runAuth?.epoch,
         owner: instOwner,
@@ -785,9 +744,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         if (jsonApi) res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(`${JSON.stringify({ error: { code: 'rf_policy', ruleId: decision.ruleId, decisionId: decision.decisionId } })}\n`);
         else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`blocked by policy: ${decision.ruleId} (decisionId=${decision.decisionId})\n`);
         return;
-      }
-      if (body === undefined && !prefixChunks && isWrite) {
-        prefixTee = { chunks: [], bytes: 0, truncated: false };
       }
     }
 
@@ -831,32 +787,10 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     try {
       // A Location where the check lets one go, as a redirect's, is a link for this run before the run can follow it.
       const answer = await forward(`${c?.type === 'service' ? c.url : upstreams[host] ?? url.origin}${targetPath}${url.search}`, req, res, {
-        auth, body, digest, prefixTee, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
+        auth, body, digest, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
         beforeRetry: s === openrouter ? verifyModelKey : undefined,
-        location: to => { const l = URL.parse(to); if (l && (redirect === true || l.origin === redirect)) { a.links.set(l.href, { name, offer }); recordLinkProvenance(a, l.href, { sourceType: c?.type, linkKind: 'redirect' }); } },
+        location: to => { const l = URL.parse(to); if (l && (redirect === true || l.origin === redirect)) a.links.set(l.href, { name, offer, kind: 'redirect' }); },
       });
-      // For streamed non-LLM writes (e.g. service or PUT .../content), extract bodyShape/actions from the <=64KiB tee prefix.
-      if (!s && prefixTee && prefixTee.bytes > 0) {
-        const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
-        const streamedPrefix = Buffer.concat(prefixTee.chunks);
-        const { descriptor } = buildApiRequestDescriptor({
-          connection: name,
-          connectionType,
-          ...(linkProvenance && { linkProvenance }),
-          seq: (a.inst.log?.length ?? 0) + 1,
-          method,
-          url: descUrl,
-          headers: req.headers,
-          rawBody: streamedPrefix,
-          bodyComplete: !prefixTee.truncated && !answer.incomplete,
-          transport: prefixTee.truncated || answer.incomplete ? 'truncated' : 'complete',
-        });
-        auditMeta = {
-          ...auditMeta,
-          ...(descriptor.safe.actions.length && { actions: descriptor.safe.actions }),
-          ...(descriptor.safe.bodyShape && { bodyShape: descriptor.safe.bodyShape }),
-        };
-      }
       // An answer's links go through for this run; what a service's answer cost, whole, in its stream's events, from OpenRouter's
       // generation endpoint, or estimated where none could be learned, adds to the run's as it comes.
       if (c && types[c.type].links && /json/i.test(answer.type)) {
@@ -867,10 +801,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             checkpoint();
             for (const entry of links) {
               const rawUrl = typeof entry === 'string' ? entry : entry.url;
-              const linkKind: 'upload_session' | 'download' | 'redirect' = typeof entry === 'string' ? 'download' : entry.kind;
-              const href = new URL(rawUrl).href;
-              a.links.set(href, { name, offer });
-              recordLinkProvenance(a, href, { sourceType: c.type, linkKind });
+              const kind: LinkKind = typeof entry === 'string' ? 'download' : entry.kind;
+              a.links.set(new URL(rawUrl).href, { name, offer, kind });
             }
           } catch (e) { if (current()) throw e; }
         }
@@ -907,45 +839,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     // A refusal, or an expired login, is the server's answer; anything else, a failure to reach the host.
     const err = e as Error & { status?: number; login?: string; since?: string }, status = e instanceof HttpError ? err.status! : 502;
     let msg = [process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_FALLBACK_KEY, process.env.EXA_API_KEY].reduce((m, k) => k ? m.replaceAll(k, '[redacted]') : m, err.message);
-    if (parsedUrl) {
-      if (parsedUrl.search && sanSearch !== undefined && parsedUrl.search !== sanSearch) {
-        msg = msg.replaceAll(parsedUrl.search, sanSearch);
-      }
-      if (sanPathname && sanPathname !== parsedUrl.pathname) {
-        msg = msg.replaceAll(parsedUrl.pathname, sanPathname);
-        // Also replace versionless Graph bare path (e.g. /v1.0/foo -> /foo) and individually redacted segments.
-        const bareRaw = parsedUrl.pathname.replace(/^\/(?:v1\.0|beta)(?=\/|$)/i, '');
-        const bareSan = sanPathname.replace(/^\/(?:v1\.0|beta)(?=\/|$)/i, '');
-        if (bareRaw && bareSan && bareRaw !== bareSan) {
-          msg = msg.replaceAll(bareRaw, bareSan);
-          try {
-            const bareDec = decodeURIComponent(bareRaw);
-            if (bareDec && bareDec !== bareSan) msg = msg.replaceAll(bareDec, bareSan);
-          } catch {}
-        }
-        try {
-          const dec = decodeURIComponent(parsedUrl.pathname);
-          if (dec && dec !== sanPathname) msg = msg.replaceAll(dec, sanPathname);
-          const decNoSlash = dec.replace(/\/$/, '');
-          if (decNoSlash && decNoSlash !== sanPathname) msg = msg.replaceAll(decNoSlash, sanPathname.replace(/\/$/, ''));
-        } catch {}
-        const rawSegs = parsedUrl.pathname.split('/');
-        const sanSegs = sanPathname.split('/');
-        for (let i = 0; i < Math.min(rawSegs.length, sanSegs.length); i++) {
-          if (rawSegs[i] && sanSegs[i] && rawSegs[i] !== sanSegs[i]) {
-            msg = msg.replaceAll(rawSegs[i], sanSegs[i]);
-            try {
-              const decSeg = decodeURIComponent(rawSegs[i]);
-              if (decSeg && decSeg !== sanSegs[i]) msg = msg.replaceAll(decSeg, sanSegs[i]);
-            } catch {}
-          }
-        }
-      }
-    }
-    const rawTargetPath = (req.url ?? '').replace(/^https:\/\/[^/]+/i, '').split(/[?#]/, 1)[0];
-    if (sanPathname && rawTargetPath && rawTargetPath !== sanPathname) {
-      msg = msg.replaceAll(rawTargetPath, sanPathname);
-    }
     msg = scrubText(msg).text;
     if (err.login && current()) logExpired(a, err.login, err.since ?? '', byLogin(err.login) ? loginOf(byLogin(err.login)!).name : err.login, a.runner);
     log(status, 0, e instanceof HttpError ? { refused: msg } : { failed: msg });
@@ -968,7 +861,6 @@ function maxKeepBytes(): number {
 
 function forward(target: string, req: IncomingMessage, res: ServerResponse, o: {
   auth: Record<string, string>; body?: Buffer; digest?: { hash: Hash; size: number };
-  prefixTee?: { chunks: Buffer[]; bytes: number; truncated: boolean };
   prefixChunks?: Buffer[];
   prefixEof?: boolean;
   keep: boolean;
@@ -1196,27 +1088,16 @@ function forward(target: string, req: IncomingMessage, res: ServerResponse, o: {
       else {
         const recordChunk = (b: Buffer) => {
           if (o.digest) { o.digest.hash.update(b); o.digest.size += b.length; }
-          if (o.prefixTee && !o.prefixTee.truncated) {
-            const need = MAX_PREFIX_BYTES - o.prefixTee.bytes;
-            if (b.length <= need) {
-              o.prefixTee.chunks.push(Buffer.from(b));
-              o.prefixTee.bytes += b.length;
-            } else {
-              if (need > 0) {
-                o.prefixTee.chunks.push(Buffer.from(b.subarray(0, need)));
-                o.prefixTee.bytes = MAX_PREFIX_BYTES;
-              }
-              o.prefixTee.truncated = true;
-            }
-          }
         };
         const finishStreamBody = () => {
           if (up.destroyed || settled) return;
           if (o.prefixEof) {
             up.end();
           } else {
-            if (o.digest || o.prefixTee) req.on('data', recordChunk);
-            if (o.digest) up.once('close', () => req.resume());
+            if (o.digest) {
+              req.on('data', recordChunk);
+              up.once('close', () => req.resume());
+            }
             req.pipe(up);
           }
         };
