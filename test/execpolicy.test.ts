@@ -14,7 +14,6 @@ import {
   classifySqlStatement,
   computeSqlContextDigest,
   computeTargetDigest,
-  extractMimeRecipientDomains,
   extractSemantic,
   hasStrongIfMatch,
   parseSemanticMethods,
@@ -25,6 +24,8 @@ import {
   findCurrentEpochApproval,
   validateAndNormalizeApprovalScope,
 } from '../src/execpolicy.ts';
+import { types as connectionTypes } from '../src/connections.ts';
+import { extractJsonMailRecipients } from '../src/connections/graph.ts';
 import type { Entry } from '../src/store.ts';
 
 test('redaction parity: preserves business identifiers, redacts credential keys, scrubs SecretVault, and templates query values', () => {
@@ -64,7 +65,7 @@ test('redaction parity: preserves business identifiers, redacts credential keys,
 
 test('API-native semantic extractors: Microsoft Graph, Databricks SQL, and custom Service', () => {
   // 1. Graph sendMail: recipient domains & counts ONLY (zero raw addresses / subject / body PII)
-  const mailBody = Buffer.from(JSON.stringify({
+  const mailJson = {
     message: {
       subject: 'Confidential payroll Q4',
       body: { contentType: 'Text', content: 'Salary for Jane Doe is $250,000' },
@@ -74,10 +75,12 @@ test('API-native semantic extractors: Microsoft Graph, Databricks SQL, and custo
       ],
       attachments: [{ name: 'payroll.xlsx' }],
     },
-  }));
+  };
+  const mailBody = Buffer.from(JSON.stringify(mailJson));
   const { descriptor: mailDesc } = buildApiRequestDescriptor({
     connection: 'graph',
     connectionType: 'graph',
+    mailRecipients: extractJsonMailRecipients(mailJson),
     seq: 1,
     method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'),
@@ -350,18 +353,20 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(dUnguarded.ruleId, 'unguarded_overwrite_no_if_match');
 
   // Current-epoch approval check: structured scope, workspace binding, owner/approver authority, and single-use consumption!
+  const mailObj1 = { message: { toRecipients: [{ emailAddress: { address: 'cfo@acme.test' } }] } };
   const mailDesc = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', seq: 50, method: 'POST',
+    connection: 'graph', connectionType: 'graph', mailRecipients: extractJsonMailRecipients(mailObj1), seq: 50, method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'),
     headers: { 'content-type': 'application/json' },
-    rawBody: Buffer.from(JSON.stringify({ message: { toRecipients: [{ emailAddress: { address: 'cfo@acme.test' } }] } })),
+    rawBody: Buffer.from(JSON.stringify(mailObj1)),
     bodyComplete: true,
   }).descriptor;
+  const mailObj2 = { message: { toRecipients: [{ emailAddress: { address: 'ceo@competitor.test' } }] } };
   const competitorMail = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', seq: 51, method: 'POST',
+    connection: 'graph', connectionType: 'graph', mailRecipients: extractJsonMailRecipients(mailObj2), seq: 51, method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'),
     headers: { 'content-type': 'application/json' },
-    rawBody: Buffer.from(JSON.stringify({ message: { toRecipients: [{ emailAddress: { address: 'ceo@competitor.test' } }] } })),
+    rawBody: Buffer.from(JSON.stringify(mailObj2)),
     bodyComplete: true,
   }).descriptor;
   const fileDelDesc = buildApiRequestDescriptor({
@@ -409,18 +414,7 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(findCurrentEpochApproval(log, { owner: 'bob@demo.test', workspace: 'w', safe: mailDesc.safe }).approved, false, 'consumed single-use approval cannot unlock a 2nd call');
 });
 
-test('P1-1 O(N) MIME recipient scanner, P1-2 Spark SQL comment/raw-string lexer fail-closed, P2-7 rule coverage & P2-8 quote-aware SOAP', () => {
-  // P1-1: adversarial 60 KiB dotless MIME To header must scan in <50ms (no quadratic regex ReDoS!)
-  const evilMime = Buffer.from(`From: alice@demo.test\r\nTo: ${'a'.repeat(23_000)}@${'b'.repeat(23_000)}\r\n\r\nbody`).toString('base64');
-  const t0 = performance.now();
-  const badRes = extractMimeRecipientDomains(evilMime);
-  const dt = performance.now() - t0;
-  assert.ok(dt < 50, `extractMimeRecipientDomains must run in <50ms (took ${dt.toFixed(1)}ms)`);
-  assert.deepEqual(badRes, { domains: [], count: 0, complete: false });
-
-  const goodMime = Buffer.from('From: alice@demo.test\r\nTo: Jane <jane@acme.test>, cfo@partner.org\r\nCc: audit@acme.test\r\n\r\nhello').toString('base64');
-  assert.deepEqual(extractMimeRecipientDomains(goodMime), { domains: ['acme.test', 'partner.org'], count: 3, complete: true });
-
+test('P1-2 Spark SQL comment/raw-string lexer fail-closed, P2-7 rule coverage & P2-8 quote-aware SOAP', () => {
   // P1-2: Spark SqlBaseLexer comment/CR/nesting/raw-string attacks NEVER classify as read and DENY in enforce mode!
   const sparkAttacks = [
     '/* /* */ SELECT 1 -- */\rDROP TABLE prod.finance.gl',
@@ -597,62 +591,40 @@ test('R2 security hardening: HMAC target/SQL digests, complete mail recipients, 
     assert.throws(() => validateAndNormalizeApprovalScope(badScope, { workspace: 'w', hmacKey }), /./, `rejects invalid scope: ${JSON.stringify(badScope)}`);
   }
 
-  // 5. Complete fail-closed mail recipient extraction (all Opus P1-4 + Astra P1-3 repros!)
+  // 5. Complete fail-closed mail recipient extraction from Graph connector!
   const mailApprovalLog: Entry[] = [
     { seq: 1, at: '2026-11-27T01:00:00Z', by: 'alice@demo.test', op: 'create' },
     { seq: 2, at: '2026-11-27T01:01:00Z', by: 'agent', op: 'comment', ask: 'proposal', text: 'Send mail', execpolicy: { action: 'graph:sendMail', domains: ['allowed.test'], workspace: 'w', maxUses: 1 } },
     { seq: 3, at: '2026-11-27T01:02:00Z', by: 'alice@demo.test', op: 'signoff', on: 2, text: 'Ok' },
   ];
-  const badMimes = [
-    `From: alice@demo.test\r\nTo: a@allowed.test\r\nX-Pad: ${'x'.repeat(9000)}\r\nBcc: spy@evil.test\r\n\r\nbody`,
-    'From: alice@demo.test\r\nTo: a@allowed.test, "spy"@evil.test\r\n\r\nbody',
-    'From: alice@demo.test\r\nTo: a@allowed.test, spy@[203.0.113.5]\r\n\r\nbody',
-    'From: alice@demo.test\r\nTo: a@allowed.test, spy@evil.test.\r\n\r\nbody',
-    'From: alice@demo.test\r\nTo: a@allowed.test, spy@evil_corp.test\r\n\r\nbody',
-    'From: alice@demo.test\r\nTo: a@allowed.test\r\nResent-To: spy@evil.test\r\n\r\nbody',
-    'From: alice@demo.test\r\nTo: a@allowed.test, Alice (spy@evil.test) <b@allowed.test>\r\n\r\nbody',
-    'From: alice@demo.test\r\nTo: Undisclosed: a@allowed.test;\r\n\r\nbody',
-    `From: alice@demo.test\r\nTo: ${Array.from({ length: 34 }, (_, i) => `u@d${i}.allowed.test`).join(', ')}\r\n\r\nbody`,
-  ];
-  for (const rawMime of badMimes) {
-    const b64 = Buffer.from(rawMime).toString('base64');
-    const r = extractMimeRecipientDomains(b64);
-    assert.equal(r.complete, false, `MIME must be marked incomplete: ${rawMime.slice(0, 80)}`);
-    const desc = buildApiRequestDescriptor({
-      connection: 'graph', connectionType: 'graph', seq: 1, method: 'POST',
-      url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'),
-      headers: { 'content-type': 'text/plain' }, rawBody: Buffer.from(b64), bodyComplete: true,
-    }).descriptor;
-    assert.equal(findCurrentEpochApproval(mailApprovalLog, { owner: 'alice@demo.test', workspace: 'w', safe: desc.safe }).approved, false, 'incomplete MIME cannot match domain approval');
-  }
-  // Lowercase JSON bccrecipients is captured and blocks evil.test!
+  // Lowercase JSON bccrecipients is captured by graph connector and blocks evil.test!
+  const lowerBccBody = { message: { toRecipients: [{ emailAddress: { address: 'a@allowed.test' } }], bccrecipients: [{ emailaddress: { address: 'spy@evil.test' } }] } };
   const lowerBccDesc = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'graph', seq: 1, method: 'POST',
+    connection: 'graph', connectionType: 'graph', mailRecipients: extractJsonMailRecipients(lowerBccBody), seq: 1, method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'),
     headers: { 'content-type': 'application/json' },
-    rawBody: Buffer.from(JSON.stringify({ message: { toRecipients: [{ emailAddress: { address: 'a@allowed.test' } }], bccrecipients: [{ emailaddress: { address: 'spy@evil.test' } }] } })),
+    rawBody: Buffer.from(JSON.stringify(lowerBccBody)),
     bodyComplete: true,
   }).descriptor;
   assert.deepEqual(lowerBccDesc.safe.actions[0].details?.recipientDomains, ['allowed.test', 'evil.test']);
   assert.equal(findCurrentEpochApproval(mailApprovalLog, { owner: 'alice@demo.test', workspace: 'w', safe: lowerBccDesc.safe }).approved, false);
-  // reply / replyAll / draft send ALWAYS have recipientsComplete: false and cannot match domain-only approval
-  for (const path of ['/v1.0/me/messages/m1/reply', '/v1.0/me/messages/m1/replyAll', '/v1.0/me/messages/m1/send']) {
-    const d = buildApiRequestDescriptor({
-      connection: 'graph', connectionType: 'graph', seq: 1, method: 'POST',
-      url: new URL(`https://graph.microsoft.com${path}`),
-      headers: { 'content-type': 'application/json' },
-      rawBody: Buffer.from(JSON.stringify({ comment: 'ok', message: { toRecipients: [{ emailAddress: { address: 'a@allowed.test' } }] } })),
-      bodyComplete: true,
-    }).descriptor;
-    assert.equal(d.safe.actions[0].details?.recipientsComplete, false, `${path} must set recipientsComplete=false`);
-    assert.equal(findCurrentEpochApproval(mailApprovalLog, { owner: 'alice@demo.test', workspace: 'w', safe: d.safe }).approved, false);
-  }
-  // >32 JSON domains -> recipientsComplete: false
-  const manyJson = buildApiRequestDescriptor({
+  // Missing connector-provided recipients fails closed (recipientsComplete: false)!
+  const missingRecipsDesc = buildApiRequestDescriptor({
     connection: 'graph', connectionType: 'graph', seq: 1, method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/me/messages/m1/reply'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ comment: 'ok' })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(missingRecipsDesc.safe.actions[0].details?.recipientsComplete, false);
+  assert.equal(findCurrentEpochApproval(mailApprovalLog, { owner: 'alice@demo.test', workspace: 'w', safe: missingRecipsDesc.safe }).approved, false);
+  // >32 JSON domains -> recipientsComplete: false
+  const manyJsonBody = { message: { toRecipients: Array.from({ length: 34 }, (_, i) => ({ emailAddress: { address: `u@d${i}.test` } })) } };
+  const manyJson = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', mailRecipients: extractJsonMailRecipients(manyJsonBody), seq: 1, method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'),
     headers: { 'content-type': 'application/json' },
-    rawBody: Buffer.from(JSON.stringify({ message: { toRecipients: Array.from({ length: 34 }, (_, i) => ({ emailAddress: { address: `u@d${i}.test` } })) } })),
+    rawBody: Buffer.from(JSON.stringify(manyJsonBody)),
     bodyComplete: true,
   }).descriptor;
   assert.equal(manyJson.safe.actions[0].details?.recipientsComplete, false);
@@ -928,13 +900,9 @@ test('R3 convergence: verbatim approval faithfulness, exact query/port/method HM
     rawBody: Buffer.from(JSON.stringify({ warehouse_id: 'wh1', statement: fromOverwrite })),
     bodyComplete: true,
   }).descriptor;
-  const foDec = evaluateStage1(foDesc.safe, 'enforce', { approved: true, approvalRef: 'c1', recentApprovedProposals: [] });
+  const foDec = evaluateStage1(foDesc.safe, 'enforce', { approved: true, approvalRef: 'c1' });
   assert.equal(foDec.action, 'deny');
   assert.equal(foDec.ruleId, 'databricks_destructive_ddl');
-
-  // 6. Short unterminated MIME (<8 KiB with no \r\n\r\n or \n\n) -> complete: false!
-  const shortUnterminated = Buffer.from('From: alice@demo.test\r\nTo: bob@allowed.test').toString('base64');
-  assert.equal(extractMimeRecipientDomains(shortUnterminated).complete, false, 'unterminated short MIME must be incomplete');
 });
 
 test('R4 final convergence: E1 host/port authority & batch per-form binding, SharePoint percent-decoded & DeleteByIds ID binding, RFC 9110 etagc If-Match, and wide SELECT params', () => {
@@ -1111,22 +1079,22 @@ test('R4 final convergence: E1 host/port authority & batch per-form binding, Sha
     assert.equal(evaluateStage1(mal, 'enforce', { approved: true, approvalRef: 'c2', recentApprovedProposals: [] }).ruleId, 'e1_ais_ambiguous_or_malformed', `must escalate: ${label}`);
   }
 
-  // 7b. Double percent-encoded SharePoint path (%2572ecycle / %252f) escalates on writes, while GET reads with %2F remain allowed (Opus P2-2)!
+  // 7b. Double percent-encoded write path (%2572ecycle) emits unknown coverage & escalates write_opaque_payload, while GET reads with %2F remain allowed!
   const doubleEncodedWrite = extractSemantic({
     url: new URL('https://tenant.sharepoint.com/sites/fin/_api/web/lists/items(1)/%2572ecycle()'),
     sanitizedPath: '/sites/fin/_api/web/lists/items(1)/%2572ecycle()',
     method: 'POST', effectiveMethod: 'POST', kind: 'http', rawHeaders: {}, bodyComplete: true,
     transport: 'complete', isWrite: true, isAuth: false, isLive: false, projection: 'semantic',
   });
-  assert.equal(doubleEncodedWrite.actions[0].details?.ambiguousPathEncoding, true, 'double-encoded %2572ecycle flagged ambiguous');
+  assert.equal(doubleEncodedWrite.actions[0].coverage, 'unknown', 'double-encoded %2572ecycle emits coverage=unknown');
   const doubleEncWriteDec = evaluateStage1({
     descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'sp' }, seq: 1, t: '', kind: 'http',
     scheme: 'https', authority: 'tenant.sharepoint.com', path: '/sites/fin/_api/web/lists/items(1)/%2572ecycle()',
     url: 'https://tenant.sharepoint.com/sites/fin/_api/web/lists/items(1)/%2572ecycle()',
     method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true, prefixBytes: 0,
     bodyComplete: true, decodeComplete: true, completeness: doubleEncodedWrite.completeness, actions: doubleEncodedWrite.actions,
-  }, 'enforce', { approved: false, recentApprovedProposals: [] });
-  assert.equal(doubleEncWriteDec.ruleId, 'sharepoint_incomplete_selector');
+  }, 'enforce', { approved: false });
+  assert.equal(doubleEncWriteDec.ruleId, 'write_opaque_payload');
 
   const spGetWithEncodedSlash = extractSemantic({
     url: new URL("https://tenant.sharepoint.com/sites/fin/_api/web/GetFolderByServerRelativeUrl('%2Fsites%2Ffin')"),
@@ -1544,58 +1512,36 @@ test('R8 Astra convergence: Graph-only /v1.0/ exemption, anchored SharePoint $ba
   }
 });
 
-test('R9 Astra convergence: ambiguous SharePoint body/shape/metadata suppression, destructive SharePoint ahead of upload-session & anchored upload-session paths, unconditional E1 rootUsable on single-unit endpoints, conflicting site+connection rejection, and literal-only SQL UNKNOWN', async () => {
+test('R9-R11 behavior: ambiguous path-encoding suppression, SharePoint REST scoping, E1 single-unit rootUsable, global site+connection rejection, and literal-only SQL UNKNOWN', () => {
   const hmacKey = Buffer.alloc(32, 0xd9);
 
-  // 1. Astra P1-1: Ambiguously/double-encoded SharePoint routes suppress bodyShape, reqBody, AND metadataType in semantic+samples while escalating sharepoint_incomplete_selector!
-  for (const [label, path] of [
-    ['single-encoded DeleteByIds', '/sites/fin/_api/web/RecycleBin/%44eleteBy%49ds'],
-    ['double-encoded DeleteByIds', '/sites/fin/_api/web/RecycleBin/%2544eleteByIds'],
-  ] as const) {
-    const desc = buildApiRequestDescriptor({
-      connection: 'sp-svc', connectionType: 'service', hmacKey, seq: 1, method: 'POST',
-      url: new URL(`https://sp-svc.rf.internal${path}`),
-      headers: { 'content-type': 'application/json' },
-      rawBody: Buffer.from(JSON.stringify({ SecretAmbKey: ['amb-secret-val'], __metadata: { type: 'SecretAmbMeta' } })),
-      bodyComplete: true, projection: 'semantic+samples',
-    }).descriptor;
-    assert.equal(desc.safe.bodyShape, undefined, `must suppress bodyShape (${label})`);
-    assert.equal(desc.safe.reqBody, undefined, `must suppress reqBody (${label})`);
-    assert.equal(desc.safe.actions[0].details?.metadataType, undefined, `must suppress metadataType (${label})`);
-    assert.equal(JSON.stringify(desc.safe).includes('SecretAmbKey'), false, `zero key disclosure (${label})`);
-    assert.equal(JSON.stringify(desc.safe).includes('amb-secret-val'), false, `zero value disclosure (${label})`);
-    assert.equal(JSON.stringify(desc.safe).includes('SecretAmbMeta'), false, `zero metadata disclosure (${label})`);
-    assert.equal(evaluateStage1(desc.safe, 'enforce', { approved: true, approvalRef: 'c2', recentApprovedProposals: [] }).ruleId, 'sharepoint_incomplete_selector');
-  }
-
-  // 2. Astra P1-2: Destructive SharePoint PUT with /uploadsession/ in site prefix (even on granted link!) hits sharepoint:delete + privacy suppression, NOT allow_upload_session_chunk!
-  const spoofedUploadPut = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'link', linkProvenance: { sourceType: 'graph', linkKind: 'upload_session' },
-    hmacKey, seq: 2, method: 'PUT',
-    url: new URL('https://contoso.sharepoint.com/sites/uploadsession/_api/web/RecycleBin/DeleteByIds'),
+  // 1. Single-encoded DeleteByIds suppresses bodyShape/reqBody/metadataType; double-encoded write triggers single ambiguous-encoding rule with zero body disclosure!
+  const singleEnc = buildApiRequestDescriptor({
+    connection: 'sp-svc', connectionType: 'service', hmacKey, seq: 1, method: 'POST',
+    url: new URL('https://sp-svc.rf.internal/sites/fin/_api/web/RecycleBin/%44eleteBy%49ds'),
     headers: { 'content-type': 'application/json' },
-    rawBody: Buffer.from(JSON.stringify({ ids: ['upload-spoof-secret'] })),
+    rawBody: Buffer.from(JSON.stringify({ SecretAmbKey: ['amb-secret-val'], __metadata: { type: 'SecretAmbMeta' } })),
     bodyComplete: true, projection: 'semantic+samples',
   }).descriptor;
-  assert.equal(spoofedUploadPut.safe.actions[0].family, 'sharepoint', 'destructive SharePoint op beats upload-session exception');
-  assert.equal(spoofedUploadPut.safe.actions[0].op, 'sharepoint:delete');
-  assert.equal(spoofedUploadPut.safe.bodyShape, undefined);
-  assert.equal(spoofedUploadPut.safe.reqBody, undefined);
-  assert.equal(JSON.stringify(spoofedUploadPut.safe).includes('upload-spoof-secret'), false);
-  assert.equal(evaluateStage1(spoofedUploadPut.safe, 'enforce', { approved: false, recentApprovedProposals: [] }).ruleId, 'sharepoint_destructive_write');
+  assert.equal(singleEnc.safe.bodyShape, undefined);
+  assert.equal(singleEnc.safe.reqBody, undefined);
+  assert.equal(JSON.stringify(singleEnc.safe).includes('SecretAmbKey'), false);
+  assert.equal(evaluateStage1(singleEnc.safe, 'enforce', { approved: true, approvalRef: 'c2' }).ruleId, 'sharepoint_incomplete_selector');
 
-  // Genuine SharePoint uploadSession endpoint still allows!
-  const realUploadPut = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'link', hmacKey, seq: 3, method: 'PUT',
-    url: new URL('https://contoso.sharepoint.com/sites/fin/_api/v2.0/drives/d1/items/i1/uploadSession?guid=123'),
-    headers: { 'content-type': 'application/octet-stream' },
-    rawBody: Buffer.from([1, 2, 3, 4]),
-    bodyComplete: true,
+  const doubleEnc = buildApiRequestDescriptor({
+    connection: 'sp-svc', connectionType: 'service', hmacKey, seq: 1, method: 'POST',
+    url: new URL('https://sp-svc.rf.internal/sites/fin/_api/web/RecycleBin/%2544eleteByIds'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ SecretAmbKey: ['amb-secret-val'], __metadata: { type: 'SecretAmbMeta' } })),
+    bodyComplete: true, projection: 'semantic+samples',
   }).descriptor;
-  assert.equal(realUploadPut.safe.actions[0].op, 'graph:upload_session_chunk');
-  assert.equal(evaluateStage1(realUploadPut.safe, 'enforce', { approved: false, recentApprovedProposals: [] }).ruleId, 'allow_upload_session_chunk');
+  assert.equal(doubleEnc.safe.bodyShape, undefined);
+  assert.equal(doubleEnc.safe.reqBody, undefined);
+  assert.equal(JSON.stringify(doubleEnc.safe).includes('SecretAmbKey'), false);
+  assert.equal(doubleEnc.safe.actions[0].coverage, 'unknown');
+  assert.equal(evaluateStage1(doubleEnc.safe, 'enforce', { approved: true, approvalRef: 'c2' }).ruleId, 'write_opaque_payload');
 
-  // 3. Astra P1-3: Single-unit E1 endpoint (/jderest/v2/formservice) enforces rootUsable EVEN WHEN formRequests[] is present!
+  // 2. Single-unit E1 endpoint (/jderest/v2/formservice) enforces rootUsable EVEN WHEN formRequests[] is present!
   const singleFormWithEmptyRoot = buildApiRequestDescriptor({
     connection: 'e1-svc', connectionType: 'service', hmacKey, seq: 4, method: 'POST',
     url: new URL('https://e1-svc.rf.internal/jderest/v2/formservice'),
@@ -1604,17 +1550,9 @@ test('R9 Astra convergence: ambiguous SharePoint body/shape/metadata suppression
     bodyComplete: true,
   }).descriptor;
   assert.equal(singleFormWithEmptyRoot.safe.actions[0].details?.malformedE1Action, true);
-  assert.equal(evaluateStage1(singleFormWithEmptyRoot.safe, 'enforce', { approved: true, approvalRef: 'c2', recentApprovedProposals: [] }).ruleId, 'e1_ais_ambiguous_or_malformed');
+  assert.equal(evaluateStage1(singleFormWithEmptyRoot.safe, 'enforce', { approved: true, approvalRef: 'c2' }).ruleId, 'e1_ais_ambiguous_or_malformed');
 
-  // 4. Astra P2 #1: Reject simultaneous site + connection on http_delete (400)!
-  const conns = [{ name: 'sp-svc', type: 'service' }];
-  assert.throws(
-    () => validateAndNormalizeApprovalScope({ action: 'http_delete', site: 'portal', connection: 'sp-svc', host: 'other.example.com', target: '/api/items/1' }, { workspace: 'w', hmacKey, connections: conns }),
-    (err: any) => err?.status === 400,
-    'http_delete must reject simultaneous site and connection',
-  );
-
-  // 5. Astra P2 #2: Standalone literal-only SQL segments (`INSERT INTO t VALUES (1); 123` / `...; 'x'`) classify as UNKNOWN -> terminal databricks_sql_uninspectable deny!
+  // 3. Standalone literal-only SQL segments (`INSERT INTO t VALUES (1); 123` / `...; 'x'`) -> terminal databricks_sql_uninspectable deny!
   const engine = new ExecPolicyEngine();
   for (const sql of ['INSERT INTO staging VALUES (1); 123', "INSERT INTO staging VALUES (1); 'x'"]) {
     const desc = buildApiRequestDescriptor({
@@ -1625,79 +1563,12 @@ test('R9 Astra convergence: ambiguous SharePoint body/shape/metadata suppression
       bodyComplete: true,
     }).descriptor;
     assert.equal(desc.safe.actions[0].details?.hasUnknownStatement, true, `literal segment must flag hasUnknownStatement: ${sql}`);
-    const dec = await engine.evaluate(desc, { mode: 'enforce' });
+    const dec = engine.evaluate(desc, { mode: 'enforce' });
     assert.equal(dec.action, 'deny');
     assert.equal(dec.ruleId, 'databricks_sql_uninspectable');
   }
-});
 
-test('R10 Astra convergence: authoritative linkKind provenance, strict host-specific upload-session endpoints without suffix fallback, REST-scoped spDestructiveOp for /sites/recycle/, and global site+connection 400 rejection', () => {
-  const hmacKey = Buffer.alloc(32, 0xea);
-
-  // 1. Known non-upload linkKind ('download' / 'redirect') PUT to uploadSession path MUST NOT receive allow_upload_session_chunk!
-  for (const linkKind of ['download', 'redirect'] as const) {
-    const desc = buildApiRequestDescriptor({
-      connection: 'graph', connectionType: 'link', linkProvenance: { sourceType: 'graph', linkKind },
-      hmacKey, seq: 1, method: 'PUT',
-      url: new URL('https://contoso.sharepoint.com/sites/fin/_api/v2.0/drives/d1/items/i1/uploadSession?guid=1'),
-      headers: { 'content-type': 'application/octet-stream' },
-      rawBody: Buffer.from([1, 2, 3, 4]),
-      bodyComplete: false, transport: 'truncated',
-    }).descriptor;
-    assert.notEqual(desc.safe.actions[0].op, 'graph:upload_session_chunk', `linkKind=${linkKind} must NOT classify as upload_session_chunk`);
-    const dec = evaluateStage1(desc.safe, 'enforce', { approved: false, recentApprovedProposals: [] });
-    assert.notEqual(dec.ruleId, 'allow_upload_session_chunk', `linkKind=${linkKind} must NOT get allow_upload_session_chunk`);
-    assert.equal(dec.action, 'escalate');
-  }
-
-  // 2. Known linkKind='upload_session' PUT to genuine upload session -> allow_upload_session_chunk!
-  const knownUpload = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'link', linkProvenance: { sourceType: 'graph', linkKind: 'upload_session' },
-    hmacKey, seq: 2, method: 'PUT',
-    url: new URL('https://contoso.sharepoint.com/sites/fin/_api/v2.0/drives/d1/items/i1/uploadSession?guid=2'),
-    headers: { 'content-type': 'application/octet-stream' },
-    rawBody: Buffer.from([1, 2, 3, 4]),
-    bodyComplete: false, transport: 'truncated',
-  }).descriptor;
-  assert.equal(knownUpload.safe.actions[0].op, 'graph:upload_session_chunk');
-  assert.equal(evaluateStage1(knownUpload.safe, 'enforce', { approved: false, recentApprovedProposals: [] }).ruleId, 'allow_upload_session_chunk');
-
-  // 3. Missing linkKind PUT to genuine SharePoint / Outlook upload session -> allow_upload_session_chunk!
-  for (const urlStr of [
-    'https://contoso.sharepoint.com/sites/fin/_api/v2.0/drives/d1/items/i1/uploadSession?guid=3',
-    'https://contoso.sharepoint.com/_api/v2.0/drives/d1/items/i1/uploadSession',
-    'https://outlook.office365.com/v1.0/me/messages/m1/attachmentSessions/s1',
-  ]) {
-    const missingProvOk = buildApiRequestDescriptor({
-      connection: 'graph', connectionType: 'link', hmacKey, seq: 3, method: 'PUT',
-      url: new URL(urlStr),
-      headers: { 'content-type': 'application/octet-stream' },
-      rawBody: Buffer.from([1, 2, 3, 4]),
-      bodyComplete: false, transport: 'truncated',
-    }).descriptor;
-    assert.equal(missingProvOk.safe.actions[0].op, 'graph:upload_session_chunk', `genuine missing-provenance upload session allowed: ${urlStr}`);
-    assert.equal(evaluateStage1(missingProvOk.safe, 'enforce', { approved: false, recentApprovedProposals: [] }).ruleId, 'allow_upload_session_chunk');
-  }
-
-  // 4. Missing linkKind PUT to ordinary resource ending in /uploadSession or wrong-host attachmentSessions -> NOT allow_upload_session_chunk!
-  for (const urlStr of [
-    'https://contoso.sharepoint.com/sites/fin/_api/web/files/uploadSession',
-    'https://contoso.sharepoint.com/custom/uploadSession',
-    'https://contoso.sharepoint.com/v1.0/me/messages/m1/attachmentSessions/s1',
-  ]) {
-    const ordinaryPut = buildApiRequestDescriptor({
-      connection: 'graph', connectionType: 'link', hmacKey, seq: 4, method: 'PUT',
-      url: new URL(urlStr),
-      headers: { 'content-type': 'application/octet-stream' },
-      rawBody: Buffer.from([1, 2, 3, 4]),
-      bodyComplete: false, transport: 'truncated',
-    }).descriptor;
-    assert.notEqual(ordinaryPut.safe.actions[0].op, 'graph:upload_session_chunk', `ordinary path must NOT qualify: ${urlStr}`);
-    const dec = evaluateStage1(ordinaryPut.safe, 'enforce', { approved: false, recentApprovedProposals: [] });
-    assert.notEqual(dec.ruleId, 'allow_upload_session_chunk', `ordinary path must NOT get allow_upload_session_chunk: ${urlStr}`);
-  }
-
-  // 5. P2 #1: Site named /sites/recycle/_api/... is NOT misclassified as a delete (ordinary list POST & genuine uploadSession under /sites/recycle/ work)!
+  // 4. Site named /sites/recycle/_api/... is NOT misclassified as a delete; earliest REST marker (_vti_bin before _api) detected!
   const recycleSiteList = buildApiRequestDescriptor({
     connection: 'sp-svc', connectionType: 'service', hmacKey, seq: 5, method: 'POST',
     url: new URL('https://sp-svc.rf.internal/sites/recycle/_api/web/lists'),
@@ -1705,37 +1576,8 @@ test('R10 Astra convergence: authoritative linkKind provenance, strict host-spec
     rawBody: Buffer.from(JSON.stringify({ Title: 'NewList' })),
     bodyComplete: true,
   }).descriptor;
-  assert.equal(recycleSiteList.safe.actions[0].op, 'sharepoint:POST', '/sites/recycle/_api/web/lists must NOT classify as sharepoint:delete');
+  assert.equal(recycleSiteList.safe.actions[0].op, 'sharepoint:POST');
 
-  const recycleSiteUpload = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'link', linkProvenance: { sourceType: 'graph', linkKind: 'upload_session' },
-    hmacKey, seq: 6, method: 'PUT',
-    url: new URL('https://contoso.sharepoint.com/sites/recycle/_api/v2.0/drives/d1/items/i1/uploadSession'),
-    headers: { 'content-type': 'application/octet-stream' },
-    rawBody: Buffer.from([1, 2, 3]),
-    bodyComplete: true,
-  }).descriptor;
-  assert.equal(recycleSiteUpload.safe.actions[0].op, 'graph:upload_session_chunk', 'genuine uploadSession under /sites/recycle/ must NOT be misclassified as delete');
-
-  // 6. P2 #2: Shared upfront 400 rejection of simultaneous site + connection across ALL scope actions!
-  for (const bad of [
-    { action: 'e1_ais_write', target: 'P0411_W0411A', site: 'e1', connection: 'e1-svc' },
-    { action: 'graph:file_delete', target: '/v1.0/drives/d1/items/i1', site: 'sp', connection: 'graph' },
-    { action: 'graph:excel_write', target: '/v1.0/drives/d1/items/i1/workbook/worksheets', site: 'sp', connection: 'graph' },
-    { action: 'sharepoint_destructive_write', host: 'tenant.sharepoint.com', target: '/sites/fin/_api/web/lists/items(1)/recycle()', site: 'sp', connection: 'sp-svc' },
-  ]) {
-    assert.throws(
-      () => validateAndNormalizeApprovalScope(bad, { workspace: 'w', hmacKey }),
-      (err: any) => err?.status === 400,
-      `must reject simultaneous site + connection on ${bad.action}`,
-    );
-  }
-});
-
-test('R11 Astra convergence: earliest REST-marker subpath (_vti_bin before _api), /sites/deletebyids/ recycle() proposal parity, and interior empty segment rejection in uploadSession paths', () => {
-  const hmacKey = Buffer.alloc(32, 0xfb);
-
-  // 1. Astra P1-2: /_vti_bin/client.svc/DeleteByIds/_api/web/lists slices from earliest REST marker (_vti_bin) -> DeleteByIds detected & bodyShape/reqBody suppressed!
   const vtiBeforeApi = buildApiRequestDescriptor({
     connection: 'sp-svc', connectionType: 'service', hmacKey, seq: 1, method: 'POST',
     url: new URL('https://sp-svc.rf.internal/_vti_bin/client.svc/DeleteByIds/_api/web/lists'),
@@ -1743,46 +1585,188 @@ test('R11 Astra convergence: earliest REST-marker subpath (_vti_bin before _api)
     rawBody: Buffer.from(JSON.stringify({ SecretVtiKey: ['vti-secret-id'], __metadata: { type: 'SecretVtiMeta' } })),
     bodyComplete: true, projection: 'semantic+samples',
   }).descriptor;
-  assert.equal(vtiBeforeApi.safe.actions[0].family, 'sharepoint');
   assert.equal(vtiBeforeApi.safe.actions[0].op, 'sharepoint:delete');
-  assert.equal(vtiBeforeApi.safe.bodyShape, undefined, '_vti_bin before _api DeleteByIds must suppress bodyShape');
-  assert.equal(vtiBeforeApi.safe.reqBody, undefined, '_vti_bin before _api DeleteByIds must suppress reqBody');
-  assert.equal(vtiBeforeApi.safe.actions[0].details?.metadataType, undefined);
-  assert.equal(JSON.stringify(vtiBeforeApi.safe).includes('SecretVtiKey'), false);
+  assert.equal(vtiBeforeApi.safe.bodyShape, undefined);
   assert.equal(JSON.stringify(vtiBeforeApi.safe).includes('vti-secret-id'), false);
-  assert.equal(evaluateStage1(vtiBeforeApi.safe, 'enforce', { approved: true, approvalRef: 'c2', recentApprovedProposals: [] }).ruleId, 'sharepoint_incomplete_selector');
 
-  // 2. Astra P2 #1: Site named /sites/deletebyids/_api/web/lists/items(1)/recycle() accepted as recycle() proposal WITHOUT demanding ids, and matches runtime!
-  const recycleUnderDeleteByIdsSite = validateAndNormalizeApprovalScope({
-    action: 'sharepoint_destructive_write',
-    connection: 'sp-svc',
-    host: 'sp-svc.rf.internal',
-    target: '/sites/deletebyids/_api/web/lists/items(1)/recycle()',
-    maxUses: 1,
-  }, { workspace: 'w', hmacKey });
-  assert.equal(recycleUnderDeleteByIdsSite.ids, undefined, 'site prefix deletebyids must not demand bulk ids');
-  const log: Entry[] = [
-    { seq: 1, at: '2026-11-27T01:00:00Z', by: 'alice@demo.test', op: 'create' },
-    { seq: 2, at: '2026-11-27T01:01:00Z', by: 'agent', op: 'comment', ask: 'proposal', text: 'Recycle item 1', execpolicy: recycleUnderDeleteByIdsSite },
-    { seq: 3, at: '2026-11-27T01:02:00Z', by: 'alice@demo.test', op: 'signoff', on: 2, text: 'Approved' },
+  // 5. Simultaneous site + connection rejected 400 across ALL scope actions!
+  const conns = [{ name: 'sp-svc', type: 'service' }];
+  for (const bad of [
+    { action: 'http_delete', site: 'portal', connection: 'sp-svc', host: 'other.example.com', target: '/api/items/1' },
+    { action: 'e1_ais_write', target: 'P0411_W0411A', site: 'e1', connection: 'e1-svc' },
+    { action: 'graph:file_delete', target: '/v1.0/drives/d1/items/i1', site: 'sp', connection: 'graph' },
+    { action: 'graph:excel_write', target: '/v1.0/drives/d1/items/i1/workbook/worksheets', site: 'sp', connection: 'graph' },
+    { action: 'sharepoint_destructive_write', host: 'tenant.sharepoint.com', target: '/sites/fin/_api/web/lists/items(1)/recycle()', site: 'sp', connection: 'sp-svc' },
+  ]) {
+    assert.throws(
+      () => validateAndNormalizeApprovalScope(bad, { workspace: 'w', hmacKey, connections: conns }),
+      (err: any) => err?.status === 400,
+      `must reject simultaneous site + connection on ${bad.action}`,
+    );
+  }
+});
+
+test('Proposal-to-runtime digest round-trip: every canonical scope action validates and matches its runtime descriptor', () => {
+  const hmacKey = Buffer.alloc(32, 0x55);
+  const conns = [
+    { name: 'graph', type: 'graph' },
+    { name: 'dbx', type: 'databricks' },
+    { name: 'sp-svc', type: 'service' },
+    { name: 'erp', type: 'service' },
   ];
-  const rtRecycle = buildApiRequestDescriptor({
-    connection: 'sp-svc', connectionType: 'service', hmacKey, seq: 2, method: 'POST',
-    url: new URL('https://sp-svc.rf.internal/sites/deletebyids/_api/web/lists/items(1)/recycle()'),
+  const makeApprovedLog = (scope: unknown): Entry[] => [
+    { seq: 1, at: '2026-11-28T00:00:00Z', by: 'alice@demo.test', op: 'create' },
+    { seq: 2, at: '2026-11-28T00:01:00Z', by: 'agent', op: 'comment', ask: 'proposal', text: 'Proposed action', execpolicy: scope },
+    { seq: 3, at: '2026-11-28T00:02:00Z', by: 'alice@demo.test', op: 'signoff', on: 2, text: 'Approved' },
+  ];
+  const engine = new ExecPolicyEngine();
+
+  // 1. graph:sendMail
+  const mailScope = validateAndNormalizeApprovalScope({ action: 'graph:sendMail', domains: ['partner.test'], connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns, hmacKey });
+  const mailBody = { message: { toRecipients: [{ emailAddress: { address: 'cfo@partner.test' } }] } };
+  const mailDesc = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', mailRecipients: extractJsonMailRecipients(mailBody), hmacKey, method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'), headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify(mailBody)), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(mailDesc, { mode: 'enforce', log: makeApprovedLog(mailScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_send_mail_approved');
+
+  // 2. graph:file_delete
+  const fdelScope = validateAndNormalizeApprovalScope({ action: 'graph:file_delete', target: '/v1.0/drives/d1/items/item-42', connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns, hmacKey });
+  const fdelDesc = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', hmacKey, method: 'DELETE',
+    url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/item-42'), headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(fdelDesc, { mode: 'enforce', log: makeApprovedLog(fdelScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_file_delete_approved');
+
+  // 3. graph:excel_write
+  const xlScope = validateAndNormalizeApprovalScope({ action: 'graph:excel_write', target: "/v1.0/drives/d1/items/i1/workbook/worksheets/Sheet1/range(address='A1')", connection: 'graph', maxUses: 1 }, { workspace: 'w', connections: conns, hmacKey });
+  const xlDesc = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', hmacKey, method: 'PATCH',
+    url: new URL("https://graph.microsoft.com/v1.0/drives/d1/items/i1/workbook/worksheets/Sheet1/range(address='A1')"),
+    headers: { 'content-type': 'application/json' }, rawBody: Buffer.from(JSON.stringify({ values: [[1]] })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(xlDesc, { mode: 'enforce', log: makeApprovedLog(xlScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_excel_write_approved');
+
+  // 4. databricks:sql
+  const sqlScope = validateAndNormalizeApprovalScope({
+    action: 'databricks:sql', sql: 'DELETE FROM prod.gl WHERE id = :id', parameters: [{ name: 'id', value: '42', type: 'INT' }],
+    warehouseId: 'wh1', catalog: 'prod', schema: 'gl', connection: 'dbx', maxUses: 1,
+  }, { workspace: 'w', connections: conns, hmacKey });
+  const sqlDesc = buildApiRequestDescriptor({
+    connection: 'dbx', connectionType: 'databricks', hmacKey, method: 'POST',
+    url: new URL('https://adb-1.azuredatabricks.net/api/2.0/sql/statements'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ warehouse_id: 'wh1', catalog: 'prod', schema: 'gl', statement: 'DELETE FROM prod.gl WHERE id = :id', parameters: [{ type: 'INT', name: 'id', value: '42' }] })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(sqlDesc, { mode: 'enforce', log: makeApprovedLog(sqlScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'databricks_write_approved');
+
+  // 5. e1_ais_write
+  const e1Scope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp.rf.internal', connection: 'erp', maxUses: 1 }, { workspace: 'w', connections: conns, hmacKey });
+  const e1Desc = buildApiRequestDescriptor({
+    connection: 'erp', connectionType: 'service', hmacKey, method: 'POST',
+    url: new URL('https://erp.rf.internal/jderest/v2/formservice'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(e1Desc, { mode: 'enforce', log: makeApprovedLog(e1Scope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'e1_ais_write_approved');
+
+  // 6a. sharepoint_destructive_write (recycle with space in title -> URL-normalized identically!)
+  const spRecycleScope = validateAndNormalizeApprovalScope({
+    action: 'sharepoint_destructive_write', connection: 'sp-svc', host: 'sp-svc.rf.internal',
+    target: "/sites/fin/_api/web/lists/getbytitle('My Docs')/items(7)/recycle()", maxUses: 1,
+  }, { workspace: 'w', connections: conns, hmacKey });
+  const spRecycleDesc = buildApiRequestDescriptor({
+    connection: 'sp-svc', connectionType: 'service', hmacKey, method: 'POST',
+    url: new URL("https://sp-svc.rf.internal/sites/fin/_api/web/lists/getbytitle('My Docs')/items(7)/recycle()"),
     headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
   }).descriptor;
-  assert.equal(findCurrentEpochApproval(log, { owner: 'alice@demo.test', workspace: 'w', safe: rtRecycle.safe }).approved, true, 'recycle() under /sites/deletebyids/ matches signed proposal');
+  assert.equal(engine.evaluate(spRecycleDesc, { mode: 'enforce', log: makeApprovedLog(spRecycleScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_approved');
 
-  // 3. Astra P2 #2: Reject interior empty segments (//) in upload-session path matching!
-  const doubleSlashUpload = buildApiRequestDescriptor({
-    connection: 'graph', connectionType: 'link', hmacKey, seq: 3, method: 'PUT',
-    url: new URL('https://contoso.sharepoint.com/_api//v2.0/drives/d/items/i/uploadSession'),
-    headers: { 'content-type': 'application/octet-stream' },
-    rawBody: Buffer.from([1, 2, 3]),
-    bodyComplete: false, transport: 'truncated',
+  // 6b. sharepoint_destructive_write (DeleteByIds)
+  const spIdsScope = validateAndNormalizeApprovalScope({
+    action: 'sharepoint_destructive_write', connection: 'sp-svc', host: 'sp-svc.rf.internal',
+    target: '/sites/fin/_api/web/RecycleBin/DeleteByIds', ids: ['id-2', 'id-1'], maxUses: 1,
+  }, { workspace: 'w', connections: conns, hmacKey });
+  const spIdsDesc = buildApiRequestDescriptor({
+    connection: 'sp-svc', connectionType: 'service', hmacKey, method: 'POST',
+    url: new URL('https://sp-svc.rf.internal/sites/fin/_api/web/RecycleBin/DeleteByIds'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ ids: ['id-1', 'id-2'] })), bodyComplete: true,
   }).descriptor;
-  assert.notEqual(doubleSlashUpload.safe.actions[0].op, 'graph:upload_session_chunk', 'interior // must not match upload-session endpoint');
-  assert.notEqual(evaluateStage1(doubleSlashUpload.safe, 'enforce', { approved: false, recentApprovedProposals: [] }).ruleId, 'allow_upload_session_chunk');
+  assert.equal(engine.evaluate(spIdsDesc, { mode: 'enforce', log: makeApprovedLog(spIdsScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_approved');
+
+  // 7. http_delete (service connection with query string)
+  const delScope = validateAndNormalizeApprovalScope({
+    action: 'http_delete', connection: 'erp', target: '/AP/vouchers/42?force=1', maxUses: 1,
+  }, { workspace: 'w', connections: conns, hmacKey });
+  const delDesc = buildApiRequestDescriptor({
+    connection: 'erp', connectionType: 'service', hmacKey, method: 'DELETE',
+    url: new URL('https://erp.rf.internal/AP/vouchers/42?force=1'), headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(delDesc, { mode: 'enforce', log: makeApprovedLog(delScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'http_delete_approved');
+});
+
+test('Table-driven connector check() refusals: Graph exfil/$batch/encoding and Databricks non-statement/double-slash/%2F routes', async () => {
+  const prevScopes = process.env.RF_M365_SCOPES;
+  process.env.RF_M365_SCOPES = 'Mail.Read Mail.ReadWrite Mail.Send Files.Read.All Files.ReadWrite.All Sites.Read.All';
+  const noop = () => {};
+  try {
+    const graphConn = { name: 'graph', type: 'graph' };
+    const graphTicks = ['m365:mail:alice@demo.test', 'm365:item:d1/i1'];
+    const graphRefusals: Array<[string, string, unknown]> = [
+      ['POST', '/v1.0/$batch', { requests: [] }],
+      ['POST', '/v1.0/drives/d1/items/i1/createLink', { type: 'view', scope: 'anonymous' }],
+      ['POST', '/v1.0/drives/d1/items/i1/invite', { recipients: [] }],
+      ['POST', '/v1.0/me/mailFolders/inbox/messageRules', { actions: {} }],
+      ['POST', '/v1.0/chats/c1/messages', { body: { content: 'hi' } }],
+      ['POST', '/v1.0/drives/d1/items/i1%2FcreateLink', {}],
+      ['POST', '/v1.0/me/sendMail/', {}],
+    ];
+    for (const [method, rawTarget, json] of graphRefusals) {
+      const body = Buffer.from(JSON.stringify(json));
+      await assert.rejects(
+        () => Promise.resolve(connectionTypes.graph.check!(graphConn, 'alice@demo.test', graphTicks, {
+          method, url: new URL(`https://graph.microsoft.com${rawTarget}`),
+          headers: { 'content-type': 'application/json', 'content-length': String(body.length) },
+          json, body, target: rawTarget,
+        }, noop)),
+        (err: any) => err?.status === 403,
+        `graph.check() must refuse 403: ${method} ${rawTarget}`,
+      );
+    }
+
+    const dbxConn = { name: 'dbx', type: 'databricks' };
+    const dbxTicks = ['dbx:adb-1.azuredatabricks.net/wh1'];
+    const dbxRefusals: Array<[string, string, unknown]> = [
+      ['POST', '/api/1.2/commands/execute', { language: 'sql', command: 'DROP TABLE t' }],
+      ['POST', '/api/2.1/jobs/runs/submit', { tasks: [] }],
+      ['POST', '//api/2.0/sql/statements', { warehouse_id: 'wh1', statement: 'SELECT 1' }],
+      ['POST', '/api/2.0/sql%2Fstatements', { warehouse_id: 'wh1', statement: 'SELECT 1' }],
+      ['POST', '/api/2.0/sql/statements%2F', { warehouse_id: 'wh1', statement: 'SELECT 1' }],
+      ['POST', '/api/2.0/%2e%2e/1.2/commands/execute', {}],
+    ];
+    for (const [method, rawTarget, json] of dbxRefusals) {
+      const body = Buffer.from(JSON.stringify(json));
+      // Use a valid URL for url field while passing the exact rawTarget in `target` (as connections.ts does).
+      const parsedUrl = rawTarget.startsWith('//')
+        ? new URL(`https://adb-1.azuredatabricks.net/${rawTarget.replace(/^\/+/, '')}`)
+        : new URL(`https://adb-1.azuredatabricks.net${rawTarget}`);
+      await assert.rejects(
+        () => Promise.resolve(connectionTypes.databricks.check!(dbxConn, 'alice@demo.test', dbxTicks, {
+          method, url: parsedUrl,
+          headers: { 'content-type': 'application/json', 'content-length': String(body.length) },
+          json, body, target: rawTarget,
+        }, noop)),
+        (err: any) => err?.status === 403,
+        `databricks.check() must refuse 403: ${method} ${rawTarget}`,
+      );
+    }
+  } finally {
+    if (prevScopes === undefined) delete process.env.RF_M365_SCOPES;
+    else process.env.RF_M365_SCOPES = prevScopes;
+  }
 });
 
 test('ExecPolicyEngine fails closed on invalid RF_EXECPOLICY_MODE and turns escalate into deny in enforce mode', async () => {

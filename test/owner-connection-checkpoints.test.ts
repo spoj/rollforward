@@ -229,7 +229,7 @@ test('authorized Graph policy, links and renewal retain the original owner authe
   const pending = request('/v1.0/drives/source/items/child');
   await pending.done;
   assert.equal(pending.res.statusCode, 200);
-  assert.deepEqual([...run.links], [['https://sp.synthetic.test/download', { name: 'm365', offer: ticks[0] }]]);
+  assert.deepEqual([...run.links], [['https://sp.synthetic.test/download', { name: 'm365', offer: ticks[0], kind: 'download' }]]);
   assert.equal(sent.filter(s => s.path === '/token').length, 1);
   assert.equal(sent.find(s => s.path === '/token')!.refresh, 'synthetic-alice-refresh');
   assert.ok(sent.filter(s => s.path.startsWith('/v1.0')).every(s => s.auth === 'Bearer synthetic-alice'));

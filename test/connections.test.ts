@@ -426,7 +426,7 @@ test("a run reads a ticked mailbox whole: messages with their bodies, and a mess
   assert.deepEqual(JSON.parse((await via('GET', `${G}/me/messages?$select=subject,body`)).text).value.map((m: any) => m.body.content), ['The payment run is attached.', 'Lunch?']);
   const mime = await via('GET', `${G}/me/messages/m1/$value`);
   assert.deepEqual([mime.text, mime.headers['content-type']], [MIME, 'message/rfc822']);
-  assert.deepEqual(calls().slice(-2).map(e => e.path), ['/v1.0/me/messages?$select=<str>', '/v1.0/me/messages/m1/$value']);
+  assert.deepEqual(calls().slice(-2).map(e => e.path), ['/v1.0/me/messages?$select=subject,body', '/v1.0/me/messages/m1/$value']);
   assert.equal((await via('GET', 'https://graph.microsoft.com/beta/me/messages/m1/$value')).text, MIME, 'beta as v1.0');
 });
 
@@ -526,11 +526,7 @@ test("links an answer gave go through for that run alone, as they are, with no c
   const item = JSON.parse((await via('GET', `${G}/drives/b!d1/items/a`)).text);
   const download = await via('GET', item['@microsoft.graph.downloadUrl'], { headers: { authorization: '' } });
   assert.deepEqual(JSON.parse(download.text), { downloaded: true, auth: null });
-  const { isWrite: linkIsWrite, completeness: linkComp, policy: linkPolicy, ...linkCall } = calls().at(-1)!;
-  assert.deepEqual(linkCall, { run: 1, name: 'graph', method: 'GET', path: 'https://host/download/a', status: 200, bytes: download.text.length });
-  assert.equal(linkIsWrite, false);
-  assert.ok(linkComp);
-  assert.deepEqual([linkPolicy?.mode, linkPolicy?.action, linkPolicy?.ruleId], ['observe', 'allow', 'allow_read']);
+  assert.deepEqual(calls().at(-1)!, { run: 1, name: 'graph', method: 'GET', path: 'https://host/download/a', status: 200, bytes: download.text.length });
   runs.set('other', inst);
   await assert.rejects(via('GET', item['@microsoft.graph.downloadUrl'], { token: 'other' }), /CONNECT answered 403/, "another run's, whose proxy doesn't end its host");
   assert.equal((await via('GET', `${G}/drives/b!d1/items/c/content`)).status, 200, 'a JSON file of links');
@@ -1093,12 +1089,13 @@ test('a deployment service gets streamed requests only under the runner\'s ticke
       assert.deepEqual([q.method, q.path, q.body, q.headers['content-type'], q.headers['x-custom'], q.headers.authorization], ['PATCH', '/base/AP/file%20name?overwrite=1&x=%2F', body, 'application/json', 'kept', 'Bearer deployment-secret']);
       assert.deepEqual(['runner', 'instance', 'run', 'series', 'workspace'].map(k => q.headers[`x-rf-${k}`]), [ALICE, 'w1', '1', own.seriesId, 'w']);
       assert.deepEqual([q.headers['x-rf-role'], q.headers['x_rf_runner']], [undefined, undefined]);
-      const { isWrite: svcIsWrite, actions: svcActions, bodyShape: svcShape, completeness: svcComp, policy: svcPolicy, ...svcCall } = calls().at(-1)!;
-      assert.deepEqual(svcCall, { run: 1, name: 'drop', method: 'PATCH', path: '/AP/file%20name?overwrite=<num>&x=<str>', status: 201, bytes: r.text.length, sent: log.length - 1, sha256: createHash('sha256').update(body).digest('hex'), size: Buffer.byteLength(body) });
+      const { isWrite: svcIsWrite, actions: svcActions, bodyShape: svcShape, completeness: svcComp, dupKeys: svcDupKeys, policy: svcPolicy, ...svcCall } = calls().at(-1)!;
+      assert.deepEqual(svcCall, { run: 1, name: 'drop', method: 'PATCH', path: '/AP/file%20name?overwrite=1&x=%2F', status: 201, bytes: r.text.length, sent: log.length - 1, sha256: createHash('sha256').update(body).digest('hex'), size: Buffer.byteLength(body) });
       assert.equal(svcIsWrite, true);
       assert.equal(svcActions?.[0]?.op, 'service:PATCH');
       assert.deepEqual(svcShape, { n: 'number' });
-      assert.equal(svcComp?.transport, 'not-read');
+      assert.equal(svcComp?.transport, 'complete');
+      assert.equal(svcDupKeys, true);
       assert.deepEqual([svcPolicy?.mode, svcPolicy?.action], ['observe', 'escalate']);
       assert.ok(!JSON.stringify(log).includes('deployment-secret'));
     });

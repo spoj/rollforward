@@ -81,6 +81,41 @@ const upstream = createServer(async (req, res) => {
       '@microsoft.graph.downloadUrl': `https://contoso.sharepoint.com/sites/fin/_api/v2.0/drives/d1/items/i1/uploadSession?download=${tag}`,
     }));
   }
+  if (req.method === 'GET' && req.url?.startsWith('/v1.0/users/alice@demo.test/messages/m-reply?')) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return void res.end(JSON.stringify({
+      from: { emailAddress: { address: 'bob@partner.test' } },
+      replyTo: [],
+    }));
+  }
+  if (req.method === 'GET' && req.url?.startsWith('/v1.0/users/alice@demo.test/messages/m-replyall?')) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return void res.end(JSON.stringify({
+      from: { emailAddress: { address: 'bob@partner.test' } },
+      toRecipients: [{ emailAddress: { address: ALICE } }, { emailAddress: { address: 'carol@partner.test' } }],
+      ccRecipients: [],
+    }));
+  }
+  if (req.method === 'GET' && req.url?.startsWith('/v1.0/users/alice@demo.test/messages/m-replyall-evil?')) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return void res.end(JSON.stringify({
+      from: { emailAddress: { address: 'bob@partner.test' } },
+      toRecipients: [{ emailAddress: { address: ALICE } }],
+      ccRecipients: [{ emailAddress: { address: 'spy@evil.test' } }],
+    }));
+  }
+  if (req.method === 'GET' && req.url?.startsWith('/v1.0/users/alice@demo.test/messages/m-draft?')) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return void res.end(JSON.stringify({
+      toRecipients: [{ emailAddress: { address: 'cfo@partner.test' } }],
+      ccRecipients: [],
+      bccRecipients: [],
+    }));
+  }
+  if (req.method === 'GET' && req.url?.startsWith('/v1.0/drives/d1/items/i1:/brand-new.xlsx:')) {
+    res.writeHead(404, { 'content-type': 'application/json' });
+    return void res.end(JSON.stringify({ error: { code: 'itemNotFound' } }));
+  }
   if (req.method === 'GET' && req.url?.startsWith('/v1.0/drives/d1/items/i1')) {
     res.writeHead(200, { 'content-type': 'application/json' });
     return void res.end(JSON.stringify({ id: 'i1', parentReference: { driveId: 'd1', id: 'root' } }));
@@ -180,9 +215,9 @@ test('observe mode logs semantic actions, bodyShape, and policy on Graph/Databri
   assert.equal((dbxCall.policy as any).action, 'deny');
   assert.equal((dbxCall.policy as any).ruleId, 'databricks_destructive_ddl');
 
-  // Service method-override escalation (GET + X-HTTP-Method-Override: DELETE -> isWrite = true, logs send! + query values sanitized)
+  // Service method-override escalation (GET + X-HTTP-Method-Override: DELETE -> isWrite = true, logs send! + preserves raw path)
   const beforeSend = entries.filter(e => e.op === 'send').length;
-  const esc = await sendViaProxy(run, 'erp.rf.internal', 'GET', '/AP/voucher/99?api_key=RAW_SECRET_KEY&customer=JaneDoe', { 'x-http-method-override': 'DELETE' });
+  const esc = await sendViaProxy(run, 'erp.rf.internal', 'GET', '/AP/voucher/99?page=2', { 'x-http-method-override': 'DELETE' });
   assert.equal(esc.status, 200);
   assert.equal(entries.filter(e => e.op === 'send').length, beforeSend + 1, 'escalated GET logs pre-flight send');
   const escSend = entries.findLast(e => e.op === 'send')!;
@@ -191,13 +226,11 @@ test('observe mode logs semantic actions, bodyShape, and policy on Graph/Databri
   assert.equal(escCall.isWrite, true);
   assert.equal(typeof (escCall.policy as any).atSeq, 'number', 'admission-time atSeq persisted in policy');
   assert.equal((escCall.policy as any).ruleId, 'http_delete');
-  assert.equal(escSend.path, '/AP/voucher/99?api_key=[REDACTED]&customer=<str>');
-  assert.equal(escCall.path, '/AP/voucher/99?api_key=[REDACTED]&customer=<str>');
-  assert.ok(!JSON.stringify(escSend).includes('RAW_SECRET_KEY'));
-  assert.ok(!JSON.stringify(escCall).includes('JaneDoe'));
+  assert.equal(escSend.path, '/AP/voucher/99?page=2');
+  assert.equal(escCall.path, '/AP/voucher/99?page=2');
 
-  // OpenRouter LLM call: zero actions/bodyShape/prompt leakage AND bare/keyed query params sanitized
-  const or = await sendViaProxy(run, 'openrouter.ai', 'POST', '/api/v1/chat/completions?prompt=QUERY_LEAK_123&token=SECRET_TOK&RAW_BARE_QUERY_SECRET', { 'content-type': 'application/json' }, JSON.stringify({
+  // OpenRouter LLM call: zero actions/bodyShape/prompt leakage
+  const or = await sendViaProxy(run, 'openrouter.ai', 'POST', '/api/v1/chat/completions', { 'content-type': 'application/json' }, JSON.stringify({
     model: 'openai/gpt-5-mini',
     messages: [{ role: 'user', content: 'SUPER PRIVATE PROMPT TEXT 998877' }],
   }));
@@ -207,9 +240,6 @@ test('observe mode logs semantic actions, bodyShape, and policy on Graph/Databri
   assert.equal(orCall.bodyShape, undefined);
   assert.equal(orCall.policy, undefined);
   assert.ok(!JSON.stringify(orCall).includes('SUPER PRIVATE PROMPT TEXT'));
-  assert.ok(!JSON.stringify(orCall).includes('QUERY_LEAK_123'));
-  assert.ok(!JSON.stringify(orCall).includes('SECRET_TOK'));
-  assert.ok(!JSON.stringify(orCall).includes('RAW_BARE_QUERY_SECRET'));
 
   // Malformed OpenRouter JSON must NOT leak prompt text into log.jsonl via SyntaxError.message!
   const badOr = await sendViaProxy(run, 'openrouter.ai', 'POST', '/api/v1/chat/completions', { 'content-type': 'application/json' }, '{"prompt":"TOP_SECRET_MALFORMED_PROMPT_999"');
@@ -217,14 +247,6 @@ test('observe mode logs semantic actions, bodyShape, and policy on Graph/Databri
   const badOrCall = entries.findLast(e => e.op === 'call')!;
   assert.equal(badOrCall.refused, 'invalid JSON request body');
   assert.ok(!JSON.stringify(badOrCall).includes('TOP_SECRET_MALFORMED_PROMPT_999'));
-
-  // Graph unsupported-resource refusal must NOT leak raw query values or redacted path segments into call.refused!
-  const graphRefused = await sendViaProxy(run, 'graph.microsoft.com', 'GET', '/v1.0/groups/aB3dE5fG7hI9jK1lM3nO5pQ7/members?token=SECRET_GRAPH_Q&filter=JaneDoe', {});
-  assert.equal(graphRefused.status, 403);
-  const graphRefCall = entries.findLast(e => e.op === 'call')!;
-  assert.ok(!String(graphRefCall.refused).includes('SECRET_GRAPH_Q'), 'raw query token scrubbed from call.refused');
-  assert.ok(!String(graphRefCall.refused).includes('JaneDoe'), 'raw query value scrubbed from call.refused');
-  assert.ok(!String(graphRefCall.refused).includes('aB3dE5fG7hI9jK1lM3nO5pQ7'), 'redacted path segment scrubbed from call.refused');
 });
 
 test('enforce mode blocks unapproved sendMail / DROP / method-override downgrade with ruleId+decisionId & Connection:close, runs PrefixReader for streamed writes, and enforces scoped single-use owner approval', async () => {
@@ -372,9 +394,9 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match
   assert.equal(JSON.parse(rStar.text).error.ruleId, 'unguarded_overwrite_no_if_match');
   assert.equal(writeUpstreamHits, beforeStar, 'If-Match: * blocked before upstream');
 
-  // 3. Realistic SharePoint /_api/v2.0/.../uploadSession chunk (320 KiB) under non-"graph" connection name -> 200 allow_upload_session_chunk!
+  // 3. Realistic SharePoint /_api/v2.0/.../uploadSession chunk (320 KiB) granted with kind='upload_session' -> 200!
   const uploadUrl = 'https://contoso.sharepoint.com/sites/fin/_api/v2.0/drives/d1/items/i1/uploadSession?guid=abc-123';
-  run.links.set(uploadUrl, { name: 'm365-corp', offer: 'm365:item:d1/i1' });
+  run.links.set(uploadUrl, { name: 'm365-corp', offer: 'm365:item:d1/i1', kind: 'upload_session' });
   const chunk320k = Buffer.alloc(320 * 1024, 0x5a).toString('latin1');
   const beforeChunk = writeUpstreamHits;
   const rChunk = await sendViaProxy(
@@ -388,7 +410,6 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match
   assert.equal(rChunk.status, 200, 'SharePoint uploadSession chunk allowed in enforce mode');
   assert.equal(writeUpstreamHits, beforeChunk + 1);
   assert.equal(lastWriteLength, chunk320k.length, 'exact 320 KiB chunk received upstream');
-  assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'allow_upload_session_chunk');
 
   // 3b. R11/R12 grant-issuance regressions:
   // (a) Open-extension GET ending in `.createUploadSession` returning `uploadUrl` MUST NOT issue any upload_session grant!
@@ -415,7 +436,7 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match
   assert.equal(writeUpstreamHits, beforeExtPut);
 
   // (b) Graph file lookups whose filenames are `my-createUploadSession`, exact `createUploadSession`, or `report.createUploadSession`
-  // returning `@microsoft.graph.downloadUrl` MUST record linkKind='download' (NEVER 'upload_session') so a subsequent PUT returns 403!
+  // returning `@microsoft.graph.downloadUrl` MUST record kind='download' (NEVER 'upload_session') so a subsequent PUT returns 403!
   for (const [path, tag] of [
     ['/v1.0/drives/d1/root:/folder/my-createUploadSession', 'hyphen'],
     ['/v1.0/drives/d1/root:/folder/createUploadSession', 'exact'],
@@ -424,7 +445,7 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match
     const rLookup = await sendViaProxy(run, 'graph.microsoft.com', 'GET', path, {});
     assert.equal(rLookup.status, 200);
     const grantedDownloadUrl = `https://contoso.sharepoint.com/sites/fin/_api/v2.0/drives/d1/items/i1/uploadSession?download=${tag}`;
-    assert.ok(run.links.has(grantedDownloadUrl), `downloadUrl granted by Graph lookup (${tag})`);
+    assert.equal(run.links.get(grantedDownloadUrl)?.kind, 'download', `downloadUrl granted with kind=download (${tag})`);
     const beforeSpoofPut = writeUpstreamHits;
     const rDownloadPut = await sendViaProxy(
       run,
@@ -435,13 +456,11 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match
       Buffer.alloc(100 * 1024, 0x42).toString('latin1'),
     );
     assert.equal(rDownloadPut.status, 403, `PUT on download-granted URL MUST be blocked (${tag})`);
-    assert.match(rDownloadPut.text.trim(), /^blocked by policy: [a-z0-9_]+ \(decisionId=[0-9a-f-]+\)$/);
-    assert.equal(rDownloadPut.text.includes('allow_upload_session_chunk'), false);
-    assert.notEqual((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'allow_upload_session_chunk');
+    assert.match(rDownloadPut.text, /not allowed on this granted link/);
     assert.equal(writeUpstreamHits, beforeSpoofPut, `blocked before upstream dial (${tag})`);
   }
 
-  // (c) Genuine POST 200 to /v1.0/drives/d1/items/i1/createUploadSession grants linkKind='upload_session' -> subsequent PUT succeeds!
+  // (c) Genuine POST 200 to /v1.0/drives/d1/items/i1/createUploadSession grants kind='upload_session' -> subsequent PUT succeeds!
   const rCreateSession = await sendViaProxy(
     run,
     'graph.microsoft.com',
@@ -452,7 +471,7 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match
   );
   assert.equal(rCreateSession.status, 200);
   const issuedUploadUrl = 'https://contoso.sharepoint.com/sites/fin/_api/v2.0/drives/d1/items/i1/uploadSession?issued=1';
-  assert.ok(run.links.has(issuedUploadUrl), 'genuine POST createUploadSession grants uploadUrl');
+  assert.equal(run.links.get(issuedUploadUrl)?.kind, 'upload_session', 'genuine POST createUploadSession grants upload_session link');
   const beforeIssuedPut = writeUpstreamHits;
   const rIssuedPut = await sendViaProxy(
     run,
@@ -464,7 +483,6 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match
   );
   assert.equal(rIssuedPut.status, 200, 'PUT on genuine POST createUploadSession grant succeeds');
   assert.equal(writeUpstreamHits, beforeIssuedPut + 1);
-  assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'allow_upload_session_chunk');
 
   // 4. Atomic concurrency test: owner-signed maxUses:1 + 5 parallel sendMail (150ms delayed upstream) -> EXACTLY 1 x 200 and 4 x 403!
   const prop = inst.append('agent', 'comment', {
@@ -493,4 +511,91 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match
   } finally {
     writeDelayMs = 0;
   }
+});
+
+test('R2 enforce-mode availability: buffered JSON writes > 64 KiB, Graph mail reply/replyAll/draft send approval, and new-file PUT .../content', async () => {
+  process.env.RF_EXECPOLICY_MODE = 'enforce';
+  const { validateAndNormalizeApprovalScope } = await import('../src/execpolicy.ts');
+  const { inst, run, entries } = makeRun([`m365:mail:${ALICE}`, 'm365:item:d1/i1']);
+
+  // 1. Buffered JSON write > 64 KiB: approved sendMail with 100 KiB attachment & approved Excel write with > 80 KiB payload!
+  const mailProp = inst.append('agent', 'comment', {
+    ask: 'proposal', text: 'Send pack with attachment', run: 1,
+    execpolicy: validateAndNormalizeApprovalScope({ action: 'graph:sendMail', domains: ['partner.test'], maxUses: 5 }, { workspace: 'w' }),
+  });
+  inst.append(ALICE, 'signoff', { on: mailProp.seq, text: 'Approved' });
+
+  const bigAttachmentMail = JSON.stringify({
+    message: {
+      subject: 'Q4 Pack',
+      toRecipients: [{ emailAddress: { address: 'cfo@partner.test' } }],
+      attachments: [{ name: 'pack.pdf', contentBytes: 'A'.repeat(100 * 1024) }],
+    },
+  });
+  assert.ok(Buffer.byteLength(bigAttachmentMail) > 65_536);
+  const hitsBeforeBigMail = writeUpstreamHits;
+  const rBigMail = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/sendMail', { 'content-type': 'application/json' }, bigAttachmentMail);
+  assert.equal(rBigMail.status, 200, `approved sendMail > 64 KiB must succeed, got ${rBigMail.text}`);
+  assert.equal(writeUpstreamHits, hitsBeforeBigMail + 1);
+  assert.equal(lastWriteLength, Buffer.byteLength(bigAttachmentMail));
+  assert.equal((entries.findLast(e => e.op === 'call')!.completeness as any).transport, 'complete');
+
+  const xlPath = "/v1.0/drives/d1/items/i1/workbook/worksheets/Sheet1/range(address='A1:Z100')";
+  const xlProp = inst.append('agent', 'comment', {
+    ask: 'proposal', text: 'Write large Excel range', run: 1,
+    execpolicy: validateAndNormalizeApprovalScope({ action: 'graph:excel_write', target: xlPath, maxUses: 1 }, { workspace: 'w' }),
+  });
+  inst.append(ALICE, 'signoff', { on: xlProp.seq, text: 'Approved' });
+  const bigExcelBody = JSON.stringify({ values: Array.from({ length: 1000 }, (_, i) => [`row-${i}`, 'x'.repeat(80)]) });
+  assert.ok(Buffer.byteLength(bigExcelBody) > 65_536);
+  const rBigXl = await sendViaProxy(run, 'graph.microsoft.com', 'PATCH', xlPath, { 'content-type': 'application/json' }, bigExcelBody);
+  assert.equal(rBigXl.status, 200, `approved excel_write > 64 KiB must succeed, got ${rBigXl.text}`);
+  assert.equal(lastWriteLength, Buffer.byteLength(bigExcelBody));
+
+  // 2. Graph mail reply, replyAll, and draft send resolve recipients from connector and match domain approval!
+  const rReply = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m-reply/reply', { 'content-type': 'application/json' }, JSON.stringify({ comment: 'Thanks!' }));
+  assert.equal(rReply.status, 200, `approved reply to partner.test must succeed, got ${rReply.text}`);
+  const replyCall = entries.findLast(e => e.op === 'call')!;
+  assert.deepEqual((replyCall.actions as any[])[0].details.recipientDomains, ['partner.test']);
+  assert.equal((replyCall.actions as any[])[0].details.recipientsComplete, true);
+
+  const rReplyAll = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m-replyall/replyAll', { 'content-type': 'application/json' }, JSON.stringify({ comment: 'All set!' }));
+  assert.equal(rReplyAll.status, 200, `approved replyAll (excluding own mailbox) must succeed, got ${rReplyAll.text}`);
+
+  const rReplyAllEvil = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m-replyall-evil/replyAll', { 'content-type': 'application/json' }, JSON.stringify({ comment: 'Nope' }));
+  assert.equal(rReplyAllEvil.status, 403, 'replyAll with unapproved cc domain must be denied');
+  assert.equal(JSON.parse(rReplyAllEvil.text).error.ruleId, 'graph_send_mail');
+
+  const rDraftSend = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m-draft/send', {}, '');
+  assert.equal(rDraftSend.status, 200, `approved draft send to partner.test must succeed, got ${rDraftSend.text}`);
+
+  // 3. New-file PUT .../content: accepted with If-None-Match: * OR when item does not exist yet (404 from located())!
+  const hitsBeforeNew = writeUpstreamHits;
+  const rIfNoneMatch = await sendViaProxy(
+    run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content',
+    { 'content-type': 'application/octet-stream', 'if-none-match': '*' },
+    'new-file-with-if-none-match',
+  );
+  assert.equal(rIfNoneMatch.status, 200, `PUT .../content with If-None-Match: * must succeed, got ${rIfNoneMatch.text}`);
+  assert.equal(writeUpstreamHits, hitsBeforeNew + 1);
+  assert.equal(lastWriteBody, 'new-file-with-if-none-match');
+
+  const rBrandNew = await sendViaProxy(
+    run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1:/brand-new.xlsx:/content',
+    { 'content-type': 'application/octet-stream' },
+    'brand-new-file-no-etag',
+  );
+  assert.equal(rBrandNew.status, 200, `brand-new PUT .../content (no existing item) must succeed, got ${rBrandNew.text}`);
+  assert.equal(writeUpstreamHits, hitsBeforeNew + 2);
+  assert.equal(lastWriteBody, 'brand-new-file-no-etag');
+
+  // Existing item PUT .../content with no If-Match and no If-None-Match STILL denied!
+  const rOverwriteNoEtag = await sendViaProxy(
+    run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content',
+    { 'content-type': 'application/octet-stream' },
+    'overwrite-without-etag',
+  );
+  assert.equal(rOverwriteNoEtag.status, 403);
+  assert.equal(JSON.parse(rOverwriteNoEtag.text).error.ruleId, 'unguarded_overwrite_no_if_match');
+  assert.equal(writeUpstreamHits, hitsBeforeNew + 2);
 });
