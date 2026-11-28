@@ -328,18 +328,13 @@ function fsyncExistingFile(path: string) {
 export function markEventsDirty(file: string) { dirtyEvents.add(file); }
 export function clearEventsDirty(file: string) { dirtyEvents.delete(file); }
 
-export function resetStartupDirty(loaded: Map<string, Book>, openIds: Set<string>) {
+export function syncStartupStreams(loaded: Map<string, Book>, liveIds: Set<string>) {
   dirtyEvents.clear();
   dirtyInstanceMessages.clear();
   for (const [dir, b] of loaded) {
+    fsyncExistingFile(messagesFile(dir));
     for (const id of b.live.keys()) {
-      if (!openIds.has(id)) continue;
-      dirtyEvents.add(eventsFile(dir, id));
-      if (b.byInstance.get(id)?.length) {
-        let set = dirtyInstanceMessages.get(dir);
-        if (!set) dirtyInstanceMessages.set(dir, set = new Set());
-        set.add(id);
-      }
+      if (liveIds.has(id)) fsyncExistingFile(eventsFile(dir, id));
     }
   }
 }

@@ -4,8 +4,8 @@ import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
-import { appendMessage, clearEventsDirty, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, markEventsDirty, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, resetStartupDirty, safeEntryJson, startMessageStore, syncMessagesIfDirty, type Book, type Projection, type TornTails } from './message-store.ts';
-import { clearPendingPub, commit, committed, pack, resolveMainSync, rollbackRef, type Who } from './git.ts';
+import { appendMessage, clearEventsDirty, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, markEventsDirty, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, syncMessagesIfDirty, syncStartupStreams, type Book, type Projection, type TornTails } from './message-store.ts';
+import { clearPendingPub, commit, committed, pack, refreshIndex, refused, resolveMainSync, rollbackRef, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
 
@@ -275,13 +275,13 @@ export function openStore(dataRoot: string, beforeRepair?: () => void) {
   index = metas;
   cache.clear();
   installMessageBooks(loaded);
-  const openIds = new Set<string>();
+  const liveIds = new Set<string>();
   for (const [id, state] of replayed) {
     const inst = new Instance(instanceDir(id), state);
     cache.set(id, inst);
-    if (!inst.hole && inst.doc.status === 'open') openIds.add(id);
+    if (!inst.hole) liveIds.add(id);
   }
-  resetStartupDirty(loaded, openIds);
+  syncStartupStreams(loaded, liveIds);
   for (const inst of cache.values()) {
     if (inst.hole) inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single);
     else {
@@ -541,7 +541,7 @@ export class Instance {
       }
     };
     const syncWorkingTree = async (rootDir: string) => {
-      const sepBuf = Buffer.from(sep), gitName = Buffer.from('.git');
+      const sepBuf = Buffer.from(sep);
       const rootBuf = Buffer.from(rootDir), dirs: Buffer[] = [rootBuf];
       const yieldTick = () => new Promise<void>(resolve => setImmediate(resolve));
       let ops = 0;
@@ -553,7 +553,7 @@ export class Instance {
         for (const d of entries) {
           if (++ops >= 64) { ops = 0; await yieldTick(); }
           const name = d.name as unknown as Buffer;
-          if (i === 0 && name.equals(gitName)) continue;
+          if (refused(name.toString('latin1'), d.isSymbolicLink())) continue;
           if (d.isSymbolicLink()) continue;
           const p = Buffer.concat([cur, sepBuf, name]);
           if (d.isDirectory()) {
@@ -621,6 +621,7 @@ export class Instance {
       this.closing = false;
       try { clearPendingPub(this.dir); }
       catch (err) { console.error(`failed to remove close WAL for ${this.dir}; startup will reconcile`, err); }
+      await refreshIndex(this.dir, hash);
       this.save(true);
     } catch (e) {
       if (!finalized && !this.hole) this.doc.status = 'open';

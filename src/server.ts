@@ -1714,8 +1714,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (typeof payload.label === 'string') {
             if (payload.label !== targetInst.label)
               throw new HttpError(409, `${payload.label} was renamed to ${targetInst.label} — refresh and retry`);
-          } else if (r.label !== targetInst.label) {
-            throw new HttpError(409, `${r.label} was renamed to ${targetInst.label} — pass --label ${targetInst.label} to confirm or dismiss`);
+          } else if (targetInst.log.some(e => e.op === 'rename' && e.at >= r.at)) {
+            throw new HttpError(409, `target was renamed to ${targetInst.label} since this request was created — pass --label ${targetInst.label} to confirm or dismiss`);
           }
         }
         const quiet = !!payload.quiet, provenance = { from: r.from, text: r.text, inst: r.inst, note: true, quiet };
@@ -1903,6 +1903,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const after = mustOwnSeries(me, inst.seriesId, 'attach files to this instance — attach files in Series Notes instead');
       if (after.settings.epoch !== before.settings.epoch || after.workspace !== before.workspace)
         throw new HttpError(409, 'series ownership or workspace changed during upload — retry');
+      checkAdmittedAuthority(inst.seriesId, after.workspace);
       const file = inst.keep(url.searchParams.get('name') ?? 'file', tmp, 'upload/attachments');
       // No entry of the instance's names it until a comment does: the system's log records it, and it's committed at once in its
       // person's name, unless a run of the instance is going, whose end commits it.
@@ -1923,6 +1924,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const after = mustOwnSeries(me, inst.seriesId, 'upload files to this instance — attach files in Series Notes instead');
       if (after.settings.epoch !== before.settings.epoch || after.workspace !== before.workspace)
         throw new HttpError(409, 'series ownership or workspace changed during upload — retry');
+      checkAdmittedAuthority(inst.seriesId, after.workspace);
       const up = inst.upload(by, url.searchParams.get('name') ?? 'file', tmp, hash.digest('hex'), pane, url.searchParams.get('onto'), quiet);
       // What starts no run, quiet or a note, is committed at once in its person's name; a run going commits it as it ends.
       if (!standing(inst, up)!.starts && active.get(inst.seriesId)?.inst !== inst) commit(inst.dir, me, `Upload ${up.file}`).catch(err => inst.append('server', 'commit', { cause: up.seq, error: err.message }));
@@ -2152,6 +2154,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         };
         try {
           await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by, () => { allowClose(); return true; }));
+        } catch (err) {
+          const wantStatus = action === 'close' ? 'closed' : 'abandoned';
+          if (inst.doc.status === wantStatus && inst.log.at(-1)?.op === action) {
+            console.error(`screen.json save failed after durable ${action} on ${inst.id}; startup will repair`, err);
+          } else {
+            throw err;
+          }
         } finally {
           if (inst.doc.status === 'closed' || inst.doc.status === 'abandoned') cancelWakes([inst.id]);
         }

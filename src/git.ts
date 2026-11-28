@@ -177,6 +177,7 @@ async function* stream(dir: string, who: Who, message: string, parent: string, s
 
 const PENDING_PUB = 'rf-pending-pub.json';
 const ZERO_OID = '0'.repeat(40);
+const taintedWal = new Set<string>();
 
 function fsyncDir(path: string, strict = true) {
   let fd: number | undefined;
@@ -193,7 +194,12 @@ function fsyncDir(path: string, strict = true) {
 }
 
 export function resolveMainSync(dir: string): string {
-  if (!existsSync(join(dir, '.git'))) return '';
+  try {
+    lstatSync(join(dir, '.git'));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw e;
+  }
   return execFileSync('git', ['for-each-ref', '--format=%(objectname)', 'refs/heads/main'], { cwd: dir, env, encoding: 'utf8' }).trim();
 }
 
@@ -253,8 +259,18 @@ export function rollbackRef(dir: string, parent: string, hash: string) {
 
 export function clearPendingPub(dir: string) {
   const gitDir = join(dir, '.git');
-  rmSync(join(gitDir, PENDING_PUB), { force: true });
-  fsyncDir(gitDir, true);
+  try {
+    rmSync(join(gitDir, PENDING_PUB), { force: true });
+    fsyncDir(gitDir, true);
+    taintedWal.delete(dir);
+  } catch (e) {
+    taintedWal.add(dir);
+    throw e;
+  }
+}
+
+export async function refreshIndex(dir: string, hash: string) {
+  try { await git(dir, 'read-tree', hash); } catch {}
 }
 
 export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) => boolean) {
@@ -297,6 +313,7 @@ export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) =>
   }
   rmSync(file, { force: true });
   fsyncDir(gitDir, true);
+  taintedWal.delete(dir);
 }
 
 async function loadSeen(cache: string): Promise<Seen> {
@@ -535,6 +552,7 @@ async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
 }
 
 async function snapshot(dir: string, who: Who, message: string, guard?: CommitGuard): Promise<string> {
+  if (taintedWal.has(dir)) throw new Error(`unresolved pending publication journal cleanup in ${dir}; refusing further commits until reconciled`);
   let hasGit = false;
   try {
     lstatSync(join(dir, '.git'));
