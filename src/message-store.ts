@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
 import type { Entry } from './store.ts';
 import { appendLine, changes, replaceFile } from './system.ts';
@@ -310,49 +310,7 @@ export function instanceProjection(dir: string, instance: string, path: string, 
   return p;
 }
 
-const dirtyEvents = new Set<string>();
-const dirtyInstanceMessages = new Map<string, Set<string>>();
-
-function fsyncExistingFile(path: string) {
-  let fd: number | undefined;
-  try {
-    fd = openSync(path, 'r');
-    fsyncSync(fd);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
-
-export function markEventsDirty(file: string) { dirtyEvents.add(file); }
-export function clearEventsDirty(file: string) { dirtyEvents.delete(file); }
-
-export function syncStartupStreams(loaded: Map<string, Book>, liveIds: Set<string>) {
-  dirtyEvents.clear();
-  dirtyInstanceMessages.clear();
-  for (const [dir, b] of loaded) {
-    for (const id of b.live.keys()) {
-      if (liveIds.has(id)) fsyncExistingFile(eventsFile(dir, id));
-    }
-    fsyncExistingFile(messagesFile(dir));
-  }
-}
-
-export function syncEventsIfDirty(file: string) {
-  if (!dirtyEvents.has(file)) return;
-  fsyncExistingFile(file);
-  dirtyEvents.delete(file);
-}
-
-export function syncMessagesIfDirty(dir: string, instanceId: string) {
-  const set = dirtyInstanceMessages.get(dir);
-  if (!set?.has(instanceId)) return;
-  fsyncExistingFile(messagesFile(dir));
-  dirtyInstanceMessages.delete(dir);
-}
-
-export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, sync = false): StoredMessage {
+export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry): StoredMessage {
   const b = book(dir), m = storedMessage(Math.max(b.floor, b.messages.at(-1)?.id ?? 0) + 1, anchor, entry);
   validateMessage(m, messagesFile(dir), true);
   const target = anchor.instance ? b.live.get(anchor.instance) : undefined;
@@ -364,21 +322,11 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, 
   const on = verdictTarget(entry);
   if (on !== undefined && b.notes.entries[on - 1]?.op !== 'note') throw new Error(`${dir}: verdict names no series note`);
   mkdirSync(dir, { recursive: true });
-  // Preserve cross-file sequence monotonicity: before writing seq S to messages.jsonl, ensure any dirty prior seq < S in this instance's events.jsonl is durable.
-  if (anchor.instance && instanceMessage(entry)) syncEventsIfDirty(eventsFile(dir, anchor.instance));
-  const durable = sync || entry.op === 'signoff';
-  appendLine(messagesFile(dir), safeEntryJson(m), 0o600, durable);
-  if (durable) dirtyInstanceMessages.delete(dir);
-  else if (anchor.instance && instanceMessage(entry)) {
-    let set = dirtyInstanceMessages.get(dir);
-    if (!set) dirtyInstanceMessages.set(dir, set = new Set());
-    set.add(anchor.instance);
-  }
+  appendLine(messagesFile(dir), safeEntryJson(m), 0o600);
   b.messages.push(m);
   indexMessage(b, m);
   p?.update(entry);
-  try { changes.emit('change', instanceMessage(entry) ? anchor.instance : 'tree'); }
-  catch (err) { console.error('change listener failed', err); }
+  changes.emit('change', instanceMessage(entry) ? anchor.instance : 'tree');
   return m;
 }
 

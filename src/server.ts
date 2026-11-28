@@ -13,7 +13,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, authenticate, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { accessGeneration, act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, saveTree, see, seen, seriesAccessGeneration, tree, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, saveTree, see, seen, tree, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -27,9 +27,9 @@ import { offer } from './connections/graph.ts';
 import { addWarehouse } from './connections/databricks.ts';
 import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
 import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './monitor.ts';
-import { authorityGeneration, saveSeriesSettings, seriesAuthorityGeneration, seriesSettings, type SeriesSettings } from './series.ts';
+import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
-import { answered as askAnswered, commentAt, currentMessage, isPerson, messageAuthority, notices, openNotes, post, qualifiedNamedAnswer, qualifiedNamedDecision, waitsOn, type ScopedNote } from './messages.ts';
+import { answered as askAnswered, commentAt, currentMessage, isPerson, notices, openNotes, post, qualifiedNamedAnswer, qualifiedNamedDecision, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage } from './message-store.ts';
 import { active, archived, byToken, cancelPendingOom, cancelWake, cancelWakes, correct, deliver, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
@@ -251,15 +251,10 @@ function watched(me: Me, id: string, site: string): { browsers: Browsers; id: st
   return { browsers: a!.browsers!, id: b };
 }
 
-function waits(inst: Instance, workspace: string, settings = seriesSettings(inst.series()), wsObj?: Workspace, us?: Record<string, User>): { who: string; e: Entry }[] {
+function waits(inst: Instance, workspace: string, settings = seriesSettings(inst.series())): { who: string; e: Entry }[] {
   if (inst.doc.status !== 'open') return [];
-  const by = settings.owner ?? '', a = active.get(inst.seriesId), ws = wsObj ?? tree().workspaces[workspace];
-  return waitsOn(inst, by, seen(by).at[inst.id] ?? 0, a?.inst === inst ? a.seen : 0, { epoch: settings.epoch, workspace })
-    .filter(({ who, e }) => {
-      if (e.by !== 'agent' || !e.ask || who === by) return true;
-      const p = asPerson(who, us ? us[who] : undefined);
-      return !!p && (!ws || canSee(p, ws));
-    });
+  const by = settings.owner ?? '', a = active.get(inst.seriesId);
+  return waitsOn(inst, by, seen(by).at[inst.id] ?? 0, a?.inst === inst ? a.seen : 0, { epoch: settings.epoch, workspace });
 }
 
 function asked(r: Request): string | null {
@@ -307,14 +302,12 @@ const estimatedOf = (i: Instance) => i.log.slice(i.log.findLastIndex(e => e.op =
 
 // The page lists every instance after each step of a run, so this reads the owner from the series' settings, which a listing reads
 // once for all of a series' instances, not ownerOf's whole tree.json.
-function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8), wsObj?: Workspace, us?: Record<string, User>) {
-  const email = me.email, by = settings.owner ?? '', ws = wsObj ?? tree().workspaces[workspace];
-  const recipState = [...new Set(i.log.filter(e => e.by === 'agent' && e.ask && typeof e.to === 'string' && e.to !== by).map(e => e.to as string))]
-    .sort().map(to => { const p = asPerson(to, us ? us[to] : undefined); return `${to}:${p && (!ws || canSee(p, ws)) ? 1 : 0}`; }).join(',');
-  const key = `${i.log.length}:${i.doc.rev}:${JSON.stringify(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}:${recipState}`;
+function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
+  const email = me.email, by = settings.owner ?? '';
+  const key = `${i.log.length}:${i.doc.rev}:${JSON.stringify(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
   const news = i.log.findLast(e => e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)), s = seen(email);
   let k = kept.get(i);
-  if (k?.key !== key) kept.set(i, k = { key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings, ws, us).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note', ...(isPerson(e) && { from: e.by, started: e.op === 'create' }) })), owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i), corrections: i.log.filter(e => e.op === 'correction').length,
+  if (k?.key !== key) kept.set(i, k = { key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note', ...(isPerson(e) && { from: e.by, started: e.op === 'create' }) })), owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i), corrections: i.log.filter(e => e.op === 'correction').length,
     wrong: i.log.filter(e => e.op === 'correction' && e.kind === 'wrong').map(e => e.at),
     refused: i.log.filter(e => e.op === 'browser' && e.hosts).map(e => ({ at: e.at, run: e.run as number, site: e.site as string, login: e.login as string, ...(typeof e.siteId === 'string' && { siteId: e.siteId }), hosts: e.hosts as Record<string, number> })) });
   return {
@@ -409,7 +402,7 @@ function listing(me: Me) {
         requests: Object.entries(w8.requests).filter(([, r]) => r.series === sid).map(([id, r]) => ({
           id, ...r, label: r.target ? (() => { try { return instance(r.target).label; } catch { return r.label; } })() : r.label, who: asked(r),
         })),
-        instances: periods.map(i => summary(i, me, id, w8, settings, wakesFor, w, us)),
+        instances: periods.map(i => summary(i, me, id, w8, settings, wakesFor)),
       };
     });
 
@@ -521,7 +514,7 @@ function activity(me: Me, since: string) {
   const t = tree();
   return Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace])).flatMap(([sid]) => instances(sid).map(i => ({
     path: `${named(t, sid)}/${i.label}`,
-    entries: i.doc.status === 'deleted' && !i.hole ? [] : i.log.filter(e => e.at >= since && ((e.op === 'done' && e.error) || e.op === 'comment' || (isPerson(e) && ['upload', 'close', 'abandon', 'delete'].includes(e.op)))).map(e => ({
+    entries: i.log.filter(e => e.at >= since && ((e.op === 'done' && e.error) || e.op === 'comment' || (isPerson(e) && ['upload', 'close', 'abandon', 'delete'].includes(e.op)))).map(e => ({
       at: e.at, by: e.by, op: e.op, ...(e.op === 'comment' && { text: e.text }), ...(e.op === 'upload' && { file: e.file }), ...(e.op === 'done' && { run: e.run, error: e.error }),
     })),
   })).filter(b => b.entries.length));
@@ -773,7 +766,6 @@ function pullable(me: Me, path: string) {
       const at = `${w.name}/${s.name}/${l.label}`, dir = instanceDir(l.id), inst = instance(l.id);
       if (!near(at)) continue;
       inst.syncLog();
-      if (inst.doc.status === 'deleted' && !inst.hole) continue;
       if (inst.hole) {
         add(`${at}/instance.json`, join(dir, 'instance.json'), { text: text(join(dir, 'instance.json')) });
         add(`${at}/screen.json`, join(dir, 'screen.json'), { text: JSON.stringify(inst.doc) });
@@ -1148,44 +1140,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'correct'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
-  // Bind authority-bearing requests to their pre-body admission snapshot so ownership or workspace access cannot be acquired mid-body.
-  const admittedAuthGen = authorityGeneration(), admittedAccessGen = accessGeneration();
-  const checkAdmittedAuthority = (sid: string, wid: string) => {
-    if (!run && (seriesAuthorityGeneration(seriesDir(sid)) > admittedAuthGen || seriesAccessGeneration(sid, wid) > admittedAccessGen))
-      throw new HttpError(409, 'series ownership or workspace changed while reading request — retry');
-  };
-  let earlyCloseAuth: ReturnType<typeof mustOwnSeries> | undefined;
-  let earlySeriesAuth: ReturnType<typeof mustOwnSeries> | undefined;
-  let earlyRequestAuth: (ReturnType<typeof mustOwnSeries> & { series: string }) | undefined;
-  if (!run && id && !other && !rest.length) {
-    if (req.method === 'POST' && kind === 'instances' && (action === 'close' || action === 'abandon')) {
-      const tEarly = tree(), earlyInst = instance(id), sEarly = tEarly.series[earlyInst.seriesId];
-      if (!sEarly) throw new HttpError(404, 'not found');
-      mustSee(me, tEarly.workspaces[sEarly.workspace]);
-      earlyCloseAuth = mustOwnSeries(me, earlyInst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', tEarly);
-    } else if (req.method === 'POST' && kind === 'instances' && ['comment', 'signoff', 'reject'].includes(action)) {
-      const tEarly = tree(), earlyInst = instance(id), sEarly = tEarly.series[earlyInst.seriesId];
-      if (!sEarly) throw new HttpError(404, 'not found');
-      mustSee(me, tEarly.workspaces[sEarly.workspace]);
-    } else if (req.method === 'PUT' && kind === 'wakes' && !action) {
-      const tEarly = tree(), wSid = tEarly.series[id] ? id : instance(id).seriesId, sEarly = tEarly.series[wSid];
-      if (!sEarly) throw new HttpError(404, 'not found');
-      mustSee(me, tEarly.workspaces[sEarly.workspace]);
-    } else if (req.method === 'POST' && kind === 'series' && (!action || action === 'instances')) {
-      const tEarly = tree(), sEarly = tEarly.series[id];
-      if (!sEarly) throw new HttpError(404, 'not found');
-      mustSee(me, tEarly.workspaces[sEarly.workspace]);
-      earlySeriesAuth = mustOwnSeries(me, id, 'start a new instance', tEarly);
-    } else if (req.method === 'POST' && kind === 'requests' && !action) {
-      const tEarly = tree(), rEarly = wakes().requests[id];
-      if (!rEarly) throw new HttpError(404, `no request ${id}`);
-      const sEarly = tEarly.series[rEarly.series];
-      if (!sEarly) throw new HttpError(404, 'not found');
-      mustSee(me, tEarly.workspaces[sEarly.workspace]);
-      const reqAuth = mustOwnSeries(me, rEarly.series, 'start requests', tEarly);
-      earlyRequestAuth = { series: rEarly.series, ...reqAuth };
-    }
-  }
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
   const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
   if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
@@ -1272,14 +1226,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   const restore = req.method === 'PUT' && !action && kind !== 'instances' && Object.keys(payload).join() === 'archived' && payload.archived === false
     && (kind === 'workspaces' ? shut === within : shut === about && !within?.archived);
   if (shut && req.method !== 'GET' && !restore && !(kind === 'instances' && action === 'delete')) {
-    if (!run) {
-      mustSee(me, within);
-      const targetSid = kind === 'series' ? id : kind === 'instances' ? instance(id).seriesId : kind === 'requests' ? wakes().requests[id]?.series : undefined;
-      const isInstanceWrite = kind === 'instances' || (kind === 'series' && req.method === 'POST' && (!action || action === 'instances')) || (kind === 'requests' && req.method === 'POST');
-      if (targetSid && isInstanceWrite && !seriesSettings(seriesDir(targetSid)).owner) {
-        throw new HttpError(403, `${noOwnerHint(within)}; leave feedback or requests in Series Notes`);
-      }
-    }
+    if (!run) mustSee(me, within);
     throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
   }
   if (action === 'note-state') {
@@ -1512,7 +1459,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         return send(res, 200, 'ok');
       } else {
         if (settings.owner !== by) throw new HttpError(403, 'only the series owner selects credentials');
-        checkAdmittedAuthority(id, tree().series[id].workspace);
         if (!Array.isArray(payload.logins) || typeof payload.autonomous !== 'boolean') throw new HttpError(400, 'select logins explicitly, including [], and an autonomous boolean');
         const { schedules, scheduleRevision } = seriesOwnerSchedules(id, tree().series[id].name);
         if (payload.autonomous && schedules.length > 0 && (payload.expectedEpoch !== settings.epoch || payload.expectedSchedules !== scheduleRevision)) {
@@ -1587,16 +1533,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       return send(res, 200, run ? `noted n${e.seq} on ${named(t, id)}, which its runs read` : { id: `n${e.seq}` });
     }
     if (req.method === 'POST') {
-      const before = earlySeriesAuth;
-      if (!before) throw new HttpError(403, 'series authority was not established at admission');
       if (s.single) throw new HttpError(400, `${s.name} is a task with one instance; promote it before creating more periods`);
+      mustOwnSeries(me, id, 'start a new instance', t);
       return inOrder(id, async () => {
         recheckRequest(req);
         mustUnarchived(by, id, me);
-        const after = mustOwnSeries(me, id, 'start a new instance');
-        if (after.settings.epoch !== before.settings.epoch || after.workspace !== before.workspace)
-          throw new HttpError(409, 'series ownership or workspace changed while queued — retry');
-        checkAdmittedAuthority(id, after.workspace);
+        mustOwnSeries(me, id, 'start a new instance');
         if (tree().series[id]?.single) throw new HttpError(400, `${s.name} is a task with one instance; promote it before creating more periods`);
         if ('logins' in payload) throw new HttpError(410, 'instance credentials were removed; only the owner selects the series credentials');
         return send(res, 200, { id: startWith(id, String(payload.label ?? ''), by, payload.quiet ? [] : [{ from: by }]).id });
@@ -1675,7 +1617,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (starts && labels(to).some(l => l.label === starts && instance(l.id).hole)) throw new HttpError(409, `${starts} was deleted, and its label stays with it: choose another`);
     if (!run && check && !can(me, 'wake-check'))
       throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
-    checkAdmittedAuthority(sid, t.series[sid].workspace);
     const created = setWake(to, {
       at: first.toISOString(), from: run ? `${named(t, run.inst.seriesId)}/${run.inst.label}` : by, ...(run && { inst: run.inst.id }),
       ...(starts && { label: starts }), ...(days !== undefined && { days: weekly(String(days), first, starts) }), ...(text?.trim() && { text: text.trim() }),
@@ -1693,31 +1634,20 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (!r) throw new HttpError(404, `no request ${id}`);
     mustSee(me, t.workspaces[t.series[r.series].workspace]);
     if (req.method === 'POST') {
-      const before = earlyRequestAuth;
-      if (!before || before.series !== r.series) throw new HttpError(403, 'request authority was not established at admission');
+      mustOwnSeries(me, r.series, 'start requests', t);
       return inOrder(r.series, async () => {
         recheckRequest(req);
         mustUnarchived(by, r.series, me);
-        const after = mustOwnSeries(me, r.series, 'start requests');
-        if (after.settings.epoch !== before.settings.epoch || after.workspace !== before.workspace)
-          throw new HttpError(409, 'series ownership or workspace changed while queued — retry');
-        checkAdmittedAuthority(r.series, after.workspace);
-        const settings = after.settings;
+        const { settings, workspace } = mustOwnSeries(me, r.series, 'start requests');
         if (!wakes().requests[id]) throw new HttpError(404, `no request ${id}`);
         if ('logins' in payload) throw new HttpError(410, 'request credentials were removed; the owner selects the series credentials separately');
-        if (!settings.consent || settings.consent.by !== by || settings.consent.workspace !== after.workspace) throw new HttpError(403, 'the owner must explicitly select series credentials first, including an empty selection');
+        if (!settings.consent || settings.consent.by !== by || settings.consent.workspace !== workspace) throw new HttpError(403, 'the owner must explicitly select series credentials first, including an empty selection');
         let targetInst: Instance | undefined;
         if (r.target) {
           targetInst = instance(r.target);
           if (targetInst.hole) throw new HttpError(409, `${targetInst.label} was deleted`);
           if (targetInst.closing) throw new HttpError(409, `${targetInst.label} is closing: try again once it finishes`);
           if (targetInst.doc.status !== 'open') throw new HttpError(409, `${targetInst.label} is ${targetInst.doc.status}`);
-          if (typeof payload.label === 'string') {
-            if (payload.label !== targetInst.label)
-              throw new HttpError(409, `${payload.label} was renamed to ${targetInst.label} — refresh and retry`);
-          } else if (targetInst.log.some(e => (e.op === 'rename' || e.op === 'move') && e.at >= r.at)) {
-            throw new HttpError(409, `target was renamed or moved to ${targetInst.label} since this request was created — pass --label ${targetInst.label} to confirm or dismiss`);
-          }
         }
         const quiet = !!payload.quiet, provenance = { from: r.from, text: r.text, inst: r.inst, note: true, quiet };
         const inst = targetInst ? wakeWith(targetInst, [provenance, { from: by, quiet }])
@@ -1743,55 +1673,38 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (!action && !verifyOnly) see(by, inst.id, inst.log.at(-1)!.seq);
   // Each entry's standing, by its seq, a note's entry saying note too; and whether a comment of yours would start a run now.
   if (!action) {
-    const fileHistorySeq = (log: Entry[]) => log.findLast(e => ['commit', 'done', 'delivered', 'upload', 'point', 'close', 'abandon', 'delete', 'rename', 'duplicate'].includes(e.op))?.seq ?? 0;
-    let snapDoc = inst.doc, prev: Awaited<ReturnType<typeof previous>> = null, itemSums: Record<string, string | undefined> = {}, matched = false, snapDeleted = false, snapHole = false;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      snapHole = inst.hole;
-      snapDeleted = inst.doc.status === 'deleted' || snapHole;
-      const snapFileSeq = fileHistorySeq(inst.log);
-      snapDoc = snapDeleted ? { rev: inst.doc.rev, status: 'deleted', items: [] } : structuredClone(inst.doc);
-      itemSums = snapDeleted ? {} : Object.fromEntries(await Promise.all(snapDoc.items.filter(i => i.file).map(async i => [i.id, await sha256(inst.dir, i.file!)])));
-      prev = snapDeleted ? null : await previous(inst, snapDoc.items, itemSums);
-      // Revalidate credential and current workspace visibility immediately after async file/history reads.
-      if (!run) {
-        recheckRequest(req);
-        const checkTree = tree(), checkSeries = checkTree.series[inst.seriesId];
-        if (!checkSeries) throw new HttpError(404, 'not found');
-        mustSee(me, checkTree.workspaces[checkSeries.workspace]);
-      }
-      const deletedAfter = inst.doc.status === 'deleted' || inst.hole;
-      if (inst.doc.rev === snapDoc.rev && deletedAfter === snapDeleted && inst.hole === snapHole
-        && (snapDeleted || (inst.doc.status === snapDoc.status && inst.doc.items.length === snapDoc.items.length && fileHistorySeq(inst.log) === snapFileSeq))) {
-        matched = true;
-        break;
-      }
+    const items = inst.doc.items;
+    const itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst.dir, i.file!)])));
+    const prev = await previous(inst, items, itemSums);
+    if (!run) {
+      recheckRequest(req);
+      const checkTree = tree(), checkSeries = checkTree.series[inst.seriesId];
+      if (!checkSeries) throw new HttpError(404, 'not found');
+      mustSee(me, checkTree.workspaces[checkSeries.workspace]);
     }
-    if (!matched) throw new HttpError(409, 'instance changed while reading; retry');
-    // Build the entire instance detail payload from one synchronous snapshot after async file/history reads.
     const liveTree = tree(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), liveMine = liveActive?.inst === inst ? liveActive : undefined;
-    const openNow = snapDoc.status === 'open';
+    const openNow = inst.doc.status === 'open';
     const who = owner(inst), current = { ...who, workspace: s.workspace };
-    const snapLog = snapDeleted ? (snapHole ? inst.log : []) : inst.log;
-    const said = snapDeleted ? new Map<number, string>() : new Map(snapLog.flatMap(e => { const st = standing(inst, e); return st ? [[e.seq, st.word]] : []; }));
-    const discussion = snapDeleted ? { notes: [], dismissed: new Set<string>() } : seriesConversation(inst.seriesId, undefined, who.epoch);
+    const said = new Map(inst.log.flatMap(e => { const st = standing(inst, e); return st ? [[e.seq, st.word]] : []; }));
+    const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id), own = discussion.notes.filter(n => !n.anchor || n.anchor.inst === inst.id);
     const ownerDecidable = (e: Entry) => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
-      && e.seq > inst.copied && currentMessage(snapLog, e, current) && !askAnswered(snapLog, e, snapLog.length, who.by)
+      && e.seq > inst.copied && currentMessage(inst.log, e, current) && !askAnswered(inst.log, e, inst.log.length, who.by)
       && (!e.noteFor || (e.noteEpoch === who.epoch && discussion.notes.some(n => n.id === e.noteFor && (n.anchor?.inst ?? inst.id) === inst.id && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === e.seq)));
-    return send(res, 200, { doc: snapDoc, wakeCheck: snapDeleted ? null : wakeCheckStatus(inst), log: snapLog.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
-      starts: openNow && Boolean(standing(inst, { seq: snapLog.length + 1, at: '', by, op: 'comment' })?.starts),
-      run: !snapDeleted && liveMine ? { n: liveMine.n, cost: +liveMine.cost.toFixed(6), ...(liveMine.estimated && { estimated: true }), browsers: [...(liveMine.browsers?.watchable().keys() ?? [])], yours: liveMine.browsers?.yours(by) ?? [] } : null,
-      queued: !snapDeleted && !!queued(inst), owner: who, previous: prev, sums: itemSums,
-      waiting: snapDeleted ? [] : waits(inst, s.workspace).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
-      staleProposals: snapDeleted ? [] : snapLog.filter(e => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
-        && !currentMessage(snapLog, e, current)).map(e => e.seq),
+    return send(res, 200, { doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
+      starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
+      run: liveMine ? { n: liveMine.n, cost: +liveMine.cost.toFixed(6), ...(liveMine.estimated && { estimated: true }), browsers: [...(liveMine.browsers?.watchable().keys() ?? [])], yours: liveMine.browsers?.yours(by) ?? [] } : null,
+      queued: !!queued(inst), owner: who, previous: prev, sums: itemSums,
+      waiting: waits(inst, s.workspace).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
+      staleProposals: inst.log.filter(e => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
+        && !currentMessage(inst.log, e, current)).map(e => e.seq),
       decidableProposals: openNow && who.by
-        ? snapLog.filter(e => by === who.by ? ownerDecidable(e) : qualifiedNamedDecision(snapLog, inst.copied, by, e, current)).map(e => e.seq) : [],
+        ? inst.log.filter(e => by === who.by ? ownerDecidable(e) : qualifiedNamedDecision(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
       answerableAsks: openNow && who.by && by !== who.by
-        ? snapLog.filter(e => qualifiedNamedAnswer(snapLog, inst.copied, by, e, current)).map(e => e.seq) : [],
+        ? inst.log.filter(e => qualifiedNamedAnswer(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
       noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(own, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
-      held: snapDeleted ? [] : [...new Set(snapLog.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by)) });
+      held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by)) });
   }
   if (action === 'trace') return send(res, 200, trace(inst));
   if (action === 'browser-audit' && req.method === 'GET' && !run) {
@@ -1807,7 +1720,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       noteNotices: archived(t, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } });
   }
   // The screen: anyone who sees the instance reads it; only its own run writes it.
-  if (action === 'screen' && req.method === 'GET') return send(res, 200, inst.doc.status === 'deleted' ? { rev: inst.doc.rev, status: 'deleted', items: [] } : inst.doc);
+  if (action === 'screen' && req.method === 'GET') return send(res, 200, inst.doc);
   if (action === 'screen' && req.method === 'PUT' && run) {
     const text = (await body(req)).toString();
     if (running(run.token) !== run) throw new HttpError(409, 'its run has ended');
@@ -1815,12 +1728,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (action === 'screen') throw new HttpError(405, "GET, or PUT by the instance's own run");
   if (req.method !== 'POST') throw new HttpError(405, 'POST only');
-  if (inst.doc.status === 'deleted') {
-    if (!run && action !== 'delete' && !seriesSettings(seriesDir(inst.seriesId)).owner) {
-      throw new HttpError(403, `${noOwnerHint(t.workspaces[t.series[inst.seriesId].workspace])}; leave feedback or requests in Series Notes`);
-    }
-    throw new HttpError(409, `${inst.label} was deleted: nothing is left of it but its place in its series`);
-  }
+  if (inst.doc.status === 'deleted') throw new HttpError(409, `${inst.label} was deleted: nothing is left of it but its place in its series`);
   if (action === 'delete') {
     // Whoever manages its workspace deletes an instance, in any status, people only: what's going for it is cut, and all the server
     // holds of it goes, but its id, label and place in its series, and who deleted it and when, with what its runs cost, for the
@@ -1837,8 +1745,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (action === 'rename') {
     // In any status, and mid-run: a run keeps the names it started with (view()).
-    const ws = t.workspaces[t.series[inst.seriesId].workspace];
-    if (!seriesSettings(seriesDir(inst.seriesId)).owner) throw new HttpError(403, `${noOwnerHint(ws)}; assign an owner before renaming this instance`);
     mustSteer(me, inst.seriesId, 'rename this instance', t);
     if (inst.closing) throw new HttpError(409, `${inst.label} is closing: try again once it finishes`);
     const from = inst.label, s = t.series[inst.seriesId], to = folderName(url.searchParams.get('as') ?? '');
@@ -1857,8 +1763,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (run) {
       if (run.inst.seriesId !== inst.seriesId) throw new HttpError(403, 'a run can only correct closed instances of its own series');
     } else {
-      const ws = t.workspaces[t.series[inst.seriesId].workspace];
-      if (!seriesSettings(seriesDir(inst.seriesId)).owner) throw new HttpError(403, `${noOwnerHint(ws)}; assign an owner before correcting a closed instance`);
       mustSteer(me, inst.seriesId, 'correct a closed instance', t);
     }
     const { kind: k, item, ref, text, thread } = payload, see = run ? run.inst : payload.see ? instance(String(payload.see)) : undefined;
@@ -1895,16 +1799,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   const quiet = action === 'upload' ? url.searchParams.has('quiet') : !!payload.quiet;
   if (action === 'attach') {
     // A comment's attachment, kept in upload/attachments/ and named in the comment that follows; it starts nothing by itself.
-    const before = mustOwnSeries(me, inst.seriesId, 'attach files to this instance — attach files in Series Notes instead', t);
+    mustOwnSeries(me, inst.seriesId, 'attach files to this instance — attach files in Series Notes instead', t);
     const tmp = join(tmpDir, randomUUID());
     try {
       await pipeline(req, capped, createWriteStream(tmp));
       recheckRequest(req);
       mustUnarchived(by, inst.seriesId, me, !!run);
-      const after = mustOwnSeries(me, inst.seriesId, 'attach files to this instance — attach files in Series Notes instead');
-      if (after.settings.epoch !== before.settings.epoch || after.workspace !== before.workspace)
-        throw new HttpError(409, 'series ownership or workspace changed during upload — retry');
-      checkAdmittedAuthority(inst.seriesId, after.workspace);
+      mustOwnSeries(me, inst.seriesId, 'attach files to this instance — attach files in Series Notes instead');
       const file = inst.keep(url.searchParams.get('name') ?? 'file', tmp, 'upload/attachments');
       // No entry of the instance's names it until a comment does: the system's log records it, and it's committed at once in its
       // person's name, unless a run of the instance is going, whose end commits it.
@@ -1916,16 +1817,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
   }
   if (action === 'upload') {
-    const before = mustOwnSeries(me, inst.seriesId, 'upload files to this instance — attach files in Series Notes instead', t);
+    mustOwnSeries(me, inst.seriesId, 'upload files to this instance — attach files in Series Notes instead', t);
     const pane = url.searchParams.get('pane') === 'out' ? 'out' : 'in', tmp = join(tmpDir, randomUUID()), hash = createHash('sha256');
     try {
       await pipeline(req, capped, async function* (chunks: AsyncIterable<Buffer>) { for await (const c of chunks) { hash.update(c); yield c; } }, createWriteStream(tmp));
       recheckRequest(req);
       mustUnarchived(by, inst.seriesId, me, !!run);
-      const after = mustOwnSeries(me, inst.seriesId, 'upload files to this instance — attach files in Series Notes instead');
-      if (after.settings.epoch !== before.settings.epoch || after.workspace !== before.workspace)
-        throw new HttpError(409, 'series ownership or workspace changed during upload — retry');
-      checkAdmittedAuthority(inst.seriesId, after.workspace);
+      mustOwnSeries(me, inst.seriesId, 'upload files to this instance — attach files in Series Notes instead');
       const up = inst.upload(by, url.searchParams.get('name') ?? 'file', tmp, hash.digest('hex'), pane, url.searchParams.get('onto'), quiet);
       // What starts no run, quiet or a note, is committed at once in its person's name; a run going commits it as it ends.
       if (!standing(inst, up)!.starts && active.get(inst.seriesId)?.inst !== inst) commit(inst.dir, me, `Upload ${up.file}`).catch(err => inst.append('server', 'commit', { cause: up.seq, error: err.message }));
@@ -1943,7 +1841,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     const instOwner = { ...ownerOf(inst), workspace: t.series[inst.seriesId].workspace };
     if (!run) {
-      checkAdmittedAuthority(inst.seriesId, instOwner.workspace);
       const ws = t.workspaces[instOwner.workspace];
       if (!instOwner.by) throw new HttpError(403, `${noOwnerHint(ws)}; leave feedback or requests in Series Notes`);
       if (by !== instOwner.by) {
@@ -1952,6 +1849,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         }
         if (Array.isArray(files) && files.length) {
           throw new HttpError(403, 'only the series owner attaches files to an instance — attach files in Series Notes and reference them in your answer');
+        }
+        if (ask !== undefined || to !== undefined || request !== undefined || noteFor !== undefined || execpolicy !== undefined) {
+          throw new HttpError(403, 'a named answer can only include thread, text, and quiet');
         }
       }
     }
@@ -1986,8 +1886,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const fields = { ...(under ? { thread: under.thread, parent: under.seq } : { thread: `c${seq}`, item: item ?? null, ref: ref ?? null }),
       text: text.trim(), ...(files.length && { files }), ...(quiet && { quiet: true }) };
     const word = !run && standing(inst, { seq, at: '', by, op: 'comment', ...fields })?.word;
-    const informs = Boolean(word === 'note');
-    if (request !== undefined && (typeof request !== 'boolean' || request && !informs)) throw new HttpError(400, 'only an informing comment can be a request');
+    if (request !== undefined && (typeof request !== 'boolean' || request)) throw new HttpError(400, 'only a series note can be a request');
     let linked: ScopedNote | undefined;
     if (noteFor !== undefined) {
       if (typeof noteFor !== 'string' || !/^[cn][1-9]\d*$/.test(noteFor) || !run || ask !== 'proposal' || (who && who !== run.runner))
@@ -1995,7 +1894,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       linked = seriesConversation(inst.seriesId).notes.find(n => n.id === noteFor && (n.anchor?.inst ?? inst.id) === inst.id);
       if (!linked || linked.settled || linked.proposal) throw new HttpError(409, `${noteFor} is not an open note without a pending proposal`);
     }
-    const said = post({ op: 'comment', inst, by, text, under, item, ref, files, quiet, ask, to: who, run, word: word || undefined, request, noteFor: linked?.id, execpolicy: validatedScope });
+    const said = post({ op: 'comment', inst, by, text, under, item, ref, files, quiet, ask, to: who, run, word: word || undefined, noteFor: linked?.id, execpolicy: validatedScope });
     if (run) return send(res, 200, `${{ question: 'asked', proposal: 'proposed' }[ask as string] ?? 'said'} c${said.seq}${under ? `, under ${thread}` : ''}`);
     res.setHeader('X-RF-Comment-Seq', said.seq);
     // Until a task is renamed, its owner's first root prompt's opening words name it.
@@ -2017,26 +1916,19 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     inst.append('agent', 'commit', { run: run.n, message, commit: hash });
     return send(res, 200, `committed ${hash}`);
   } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close', 'abandon'].includes(action)) {
-    const closeBefore = !run && (action === 'close' || action === 'abandon') ? earlyCloseAuth : undefined;
-    if (!run && (action === 'close' || action === 'abandon') && !closeBefore)
-      throw new HttpError(403, 'close authority was not established at admission');
     const out = await inOrder(inst.id, async () => {
       const recheck = () => {
         recheckRequest(req);
         if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
         const { ws, who } = mustUnarchived(by, inst.seriesId, me, !!run);
-              if (inst.doc.status !== 'open') throw new HttpError(409, `instance is ${inst.doc.status}`);
+        if (inst.doc.status !== 'open') throw new HttpError(409, `instance is ${inst.doc.status}`);
         const cur = active.get(inst.seriesId);
         return { ws, who, mine: cur?.inst === inst ? cur : undefined };
       };
       const before = recheck();
       if (['signoff', 'close', 'abandon'].includes(action)) {
         if (before.mine) throw new HttpError(409, 'wait for the run to end');
-        if (action !== 'signoff') {
-          const cur = mustOwnSeries(before.who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
-          if (closeBefore && (cur.settings.epoch !== closeBefore.settings.epoch || cur.workspace !== closeBefore.workspace))
-            throw new HttpError(409, `series ownership or workspace changed while queued — retry`);
-        }
+        if (action !== 'signoff') mustOwnSeries(before.who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
       }
       const { thread, text, approved } = payload;
       const target = action === 'signoff' || action === 'reject' ? commentAt(inst.log, thread) : undefined;
@@ -2044,19 +1936,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const currentProposal = () => {
         if (!ask) return;
         const liveTree = tree(), s = seriesSettings(inst.series()), workspace = liveTree.series[inst.seriesId].workspace;
-        if (!s.owner) throw new HttpError(403, `${noOwnerHint(liveTree.workspaces[workspace])}; assign an owner before deciding proposals`);
+        if (!s.owner) throw new HttpError(403, `${noOwnerHint(liveTree.workspaces[workspace])}; leave feedback or requests in Series Notes`);
         if (!currentMessage(inst.log, ask, { by: s.owner, epoch: s.epoch, workspace }))
           throw new HttpError(409, 'the proposal is from an earlier series authority');
-        if (by !== s.owner) {
-          if (ask.execpolicy) throw new HttpError(403, 'only the current series owner can decide a scoped execution proposal');
-          if (ask.noteFor) throw new HttpError(403, 'only the current series owner can decide a proposal linked to a note');
-          if (ask.ask !== 'proposal') throw new HttpError(403, `only the series owner, ${s.owner}, can decide a legacy ask`);
-          if (by !== ask.to) {
-            throw new HttpError(403, ask.to
-              ? `only the series owner, ${s.owner}, or ${ask.to} can decide this proposal`
-              : `only the series owner, ${s.owner}, can decide this proposal`);
-          }
-        } else if (ask.noteFor) {
+        if (by === s.owner && ask.noteFor) {
           if (ask.noteEpoch !== s.epoch) throw new HttpError(403, 'only the current series owner can decide a proposal linked to a note');
           if (!seriesConversation(inst.seriesId).notes.some(n => n.id === ask.noteFor && (n.anchor?.inst ?? inst.id) === inst.id
             && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === ask.seq)) throw new HttpError(409, `${ask.noteFor} no longer waits for this proposal`);
@@ -2068,10 +1951,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (closed) throw new HttpError(409, `${thread} was accepted as done at the close, by ${closed.by}`);
         if (ask.seq <= inst.copied) throw new HttpError(409, `${thread} is from before this instance was copied`);
         if (askAnswered(inst.log, ask, inst.log.length, s.owner)) throw new HttpError(409, `${thread} is already resolved`);
-        if (by !== s.owner) {
-          const proof = messageAuthority(inst.log, ask);
-          if (!proof.explicit || proof.stale || proof.epoch !== s.epoch || proof.owner !== s.owner || (proof.workspace !== undefined && proof.workspace !== workspace))
-            throw new HttpError(409, 'the proposal is from an earlier or unverified series authority');
+        if (by !== s.owner && !qualifiedNamedDecision(inst.log, inst.copied, by, ask, { by: s.owner, epoch: s.epoch, workspace })) {
+          const allowedTarget = ask.ask === 'proposal' && !ask.execpolicy && !ask.noteFor && by === ask.to;
+          throw new HttpError(allowedTarget ? 409 : 403, allowedTarget
+            ? 'the proposal is from an earlier or unverified series authority'
+            : ask.to && !ask.execpolicy && !ask.noteFor && ask.ask === 'proposal'
+              ? `only the series owner, ${s.owner}, or ${ask.to} can decide this proposal`
+              : `only the series owner, ${s.owner}, can decide this proposal`);
         }
       };
       if (action === 'signoff' || action === 'reject') {
@@ -2081,8 +1967,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         // the note its message, with their Signed-off-by. Non-quiet decisions start a run under current consent. rf 0.12's reject, a
         // sign-off with approved false, is refused.
         if (approved === false) throw new HttpError(400, 'a sign-off approves; to say no, reject it, on the page or with rf reject');
-        const liveTree = tree(), s = seriesSettings(inst.series()), workspace = liveTree.series[inst.seriesId].workspace;
-        if (!s.owner) throw new HttpError(403, `${noOwnerHint(liveTree.workspaces[workspace])}; assign an owner before deciding proposals`);
         if (!ask) throw new HttpError(409, `${thread} is no proposal of the agent's`);
         currentProposal();
       }
@@ -2101,21 +1985,16 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const { ws, who, mine } = recheck();
       if (ask) {
         currentProposal();
-        if (!run) checkAdmittedAuthority(inst.seriesId, tree().series[inst.seriesId].workspace);
         const note = typeof text === 'string' ? text.trim() : '';
         const decision = { thread: ask.thread, on: ask.seq, ...(note && { text: note }), ...(quiet && { quiet: true }), ...(ask.noteFor && { noteDecision: true, noteFor: ask.noteFor }) };
         if (action === 'reject') inst.append(by, 'reject', decision);
         else {
           if (mine) throw new HttpError(409, 'wait for the run to end');
           const scopeLine = ask.execpolicy ? `ExecPolicy-Scope: ${JSON.stringify(ask.execpolicy)}` : '';
-          let snapMut = inst.mutated;
           await commit(inst.dir, who, [ask.text, scopeLine, note, `Signed-off-by: ${who.name} <${who.email}>`].filter(Boolean).join('\n\n'), undefined, {
-            beforeStage: () => { snapMut = inst.mutated; },
             allow: () => {
               if (recheck().mine) throw new HttpError(409, 'wait for the run to end');
               currentProposal();
-              if (!run) checkAdmittedAuthority(inst.seriesId, tree().series[inst.seriesId].workspace);
-              if (inst.mutated !== snapMut) throw new HttpError(409, 'instance changed while signing off — retry');
             },
             onPublished: hash => {
               inst.append(by, 'signoff', { ...decision, commit: hash });
@@ -2140,35 +2019,16 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       }
       if (action === 'close' || action === 'abandon') {
         if (mine) throw new HttpError(409, 'wait for the run to end');
-        const checkCloseAuthority = (liveWho: Me) => {
-          const after = mustOwnSeries(liveWho, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
-          if (closeBefore && (after.settings.epoch !== closeBefore.settings.epoch || after.workspace !== closeBefore.workspace))
-            throw new HttpError(409, `series ownership or workspace changed while ${action === 'close' ? 'closing' : 'abandoning'}`);
-          checkAdmittedAuthority(inst.seriesId, after.workspace);
-        };
-        checkCloseAuthority(who);
+        mustOwnSeries(who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
         const allowClose = () => {
           recheckRequest(req);
           mustUnarchived(by, inst.seriesId, who);
           const aNow = active.get(inst.seriesId);
           if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
-          checkCloseAuthority(who);
+          mustOwnSeries(who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
         };
-        try {
-          await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by, () => { allowClose(); return true; }));
-        } catch (err) {
-          const wantStatus = action === 'close' ? 'closed' : 'abandoned';
-          if (inst.doc.status === wantStatus && inst.log.at(-1)?.op === action) {
-            console.error(`screen.json save failed after durable ${action} on ${inst.id}; startup will repair`, err);
-          } else {
-            throw err;
-          }
-        } finally {
-          if (inst.doc.status === 'closed' || inst.doc.status === 'abandoned') {
-            try { cancelWakes([inst.id]); }
-            catch (err) { console.error(`failed to cancel wakes after terminal ${action} on ${inst.id}; startup will prune`, err); }
-          }
-        }
+        await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by, () => { allowClose(); return true; }));
+        cancelWakes([inst.id]);
         return 'ok';
       }
       throw new HttpError(404, `no action ${action}`);

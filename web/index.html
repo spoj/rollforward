@@ -390,7 +390,7 @@ function renderSide() {
     const series = sorted(w.series.filter(s => !s.single && listed(s, cur?.s?.id === s.id)), sAct, s => s.name).map(s => [s, wHit || hit(s.name) ? null : s.instances.filter(i => hit(i.label))]).filter(([, found]) => !found || found.length);
     const tasks = sorted(w.series.filter(s => s.single && listed(s, cur?.s?.id === s.id)).flatMap(s => s.instances.map(i => ({ ...i, notes: s.notes, _s: s }))), recent, i => i.label).filter(i => wHit || hit(i.label));
     const reqRow = (s, r) => `<div class="row req"><span class="nm" title="${esc(`${r.from} asks to ${r.target ? 'wake' : 'start'} ${r.label}${r.text ? `: ${r.text}` : ''}`)}"><span class="l">${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span></span>`
-      + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}"${r.target ? ` data-target="${r.target}" data-label="${esc(r.label)}"` : ''} title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
+      + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}"${r.target ? ` data-target="${r.target}"` : ''} title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
     if (!wHit && !series.length && !tasks.length) continue;
     shown++;
     if (!wHit) opened.add(w.id);
@@ -449,7 +449,7 @@ function renderSide() {
 
 function lastDone() { return data.log.findLast(e => e.op === 'done'); }
 // A deleted instance's delete entry, the only one its log keeps.
-function gone() { return data?.doc.status === 'deleted' ? (data.log.find(e => e.op === 'delete') ?? { by: '', at: '' }) : null; }
+function gone() { return data?.doc.status === 'deleted' ? data.log[0] : null; }
 
 const stepText = s => `${s.do}${s.target ? ` ${s.target}` : ''}${s.value !== undefined ? ` = "${s.value}"` : ''}`;
 
@@ -461,7 +461,7 @@ function renderBar() {
   h += `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'open note')) : 'Notes'}</button>` : ''}</div><h1>${data && !gone() ? `<span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}` : esc(cur?.i?.label ?? 'No instance')}${data && !gone() ? owner() + `<span class="reacts">${reactHtml()}</span>` : ''}</h1></div>`;
   if (data) {
     const d = lastDone(), talk = data.waiting.length;
-    const state = gone() ? (gone().by ? `Deleted by ${esc(nameOf(gone().by))} · ${when(gone().at)}` : 'Deleting…')
+    const state = gone() ? `Deleted by ${esc(nameOf(gone().by))} · ${when(gone().at)}`
       : archived() ? 'Archived · read-only' : data.doc.status !== 'open' ? `${data.doc.status === 'closed' ? 'Closed' : 'Abandoned'} · read-only`
       : data.run ? `<span class="spin"></span>Agent working · run ${data.run.n}${steers() ? '<button class="quiet" data-act="interrupt">Interrupt</button>' : ''}`
       : data.queued ? '\u29D7 Queued' : d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
@@ -659,9 +659,7 @@ function logText(e) {
   }[e.op]?.() ?? `${w} ${esc(e.op)}`;
 }
 
-const canDecideProposal = e => ownsInst()
-  ? (data.decidableProposals ? data.decidableProposals.includes(e.seq) : !data.staleProposals?.includes(e.seq))
-  : !!data.decidableProposals?.includes(e.seq);
+const canDecideProposal = e => !!data.decidableProposals?.includes(e.seq);
 
 // Threads and expired logins that need you, with nonblocking note notices alongside.
 function renderNeeds() {
@@ -943,10 +941,7 @@ function postHtml(t, p, depth, flat = false) {
   const kids = flat ? [] : t.posts.filter(k => k.under === p.seq), open = editable(), off = data.run ? ' disabled title="Available when the run ends"' : '';
   // An ask from before questions and proposals, ask true, may have been either.
   const proposal = p.ask === 'proposal' || p.ask === true, kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
-  const serverKnown = Array.isArray(data.decidableProposals);
-  const decided = !serverKnown && (t.posts.some(k => k.on === p.seq)
-    || data.log.some(k => k.seq > p.seq && k.thread === p.thread && k.parent === undefined && k.on === undefined && (k.op === 'resolve' || k.op === 'signoff')));
-  const decides = open && proposal && canDecideProposal(p) && p.seq > copied() && !p.withdrawn && !decided, since = decides && data.log.filter(e => e.op === 'run' && e.seq > p.seq).length;
+  const decides = open && proposal && canDecideProposal(p) && p.seq > copied() && !p.withdrawn, since = decides && data.log.filter(e => e.op === 'run' && e.seq > p.seq).length;
   const chip = `<span class="note-state">${noteChip(data.noteStates?.[`c${p.seq}`])}</span>`;
   const long = !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12), all = n => t.posts.filter(k => k.under === n).reduce((c, k) => c + 1 + all(k.seq), 0);
   const end = q => flat ? q.seq : Math.max(q.seq, ...t.posts.filter(k => k.under === q.seq).map(end)), head = `<b class="${p.by === 'agent' ? '' : 'p'}">${p.see ? agentOf(p) : who(p.by)}</b> <span class="tm">`;
@@ -1618,7 +1613,7 @@ function waiting() {
       if (i.wrong && i.owner === me.email) { out.push(`<div class="wt">${at(w, s, i)}: ${plural(i.wrong, 'correction')} say${i.wrong > 1 ? '' : 's'} it's wrong</div>`); actionable++; }
     }
     for (const r of s.requests.filter(() => s.owner === me.email)) {
-      out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}"${r.target ? ` data-target="${esc(r.target)}" data-label="${esc(r.label)}"` : ''}>${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
+      out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}"${r.target ? ` data-target="${esc(r.target)}"` : ''}>${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
       actionable++;
     }
   }
@@ -2106,7 +2101,7 @@ async function onAct(act, el) {
     pv = { title: `Wakes of ${cur.i.label}`, settings: { kind: 'wakes' } };
     renderPv();
   }
-  if (act === 'req-start') go((await api(`/api/requests/${el.dataset.id}`, { method: 'POST', body: JSON.stringify(el.dataset.label ? { label: el.dataset.label } : {}) })).id);
+  if (act === 'req-start') go((await api(`/api/requests/${el.dataset.id}`, { method: 'POST', body: '{}' })).id);
   if (act === 'propose') {
     const series = $('#mvwhat').value;
     await api(`/api/proposals/${cur.w.id}`, { method: 'PUT', body: JSON.stringify({ kind: series ? 'move' : 'merge', series, to: $('#mvto').value }) });

@@ -127,15 +127,15 @@ export function waitsOn(inst: History, owner: string, opened: number, runSeen: n
     ...inst.log.filter(e => e.op === 'done').map(e => (e.seen as number | undefined) ?? 0),
     inst.log.findLast(e => e.by === owner && ['create', 'comment', 'upload', 'attach', 'signoff', 'reject', 'react', 'rename', 'interrupt', 'promote'].includes(e.op))?.seq ?? 0);
   const now = { ...current, by: owner };
+  const qualifiedFor = (e: Entry) => Boolean(current && typeof e.to === 'string' && e.to !== owner
+    && (e.ask === 'question' ? qualifiedNamedAnswer(inst.log, inst.copied, e.to, e, now) : qualifiedNamedDecision(inst.log, inst.copied, e.to, e, now)));
   return inst.log.filter(e => e.seq > inst.copied && (e.by === 'agent'
     ? e.op === 'comment' && (e.ask
-      ? (current && typeof e.to === 'string' && e.to !== owner
-        ? (e.ask === 'question' ? qualifiedNamedAnswer(inst.log, inst.copied, e.to, e, now) : qualifiedNamedDecision(inst.log, inst.copied, e.to, e, now))
-        : currentMessage(inst.log, e, now) && !answered(inst.log, e, inst.log.length, owner))
+      ? (qualifiedFor(e) || (currentMessage(inst.log, e, now) && !answered(inst.log, e, inst.log.length, owner)))
       : e.note && !current && !answered(inst.log, e, inst.log.length, owner))
     : e.seq > read && e.by !== owner && isPerson(e) && ['create', 'comment', 'upload'].includes(e.op) &&
       (e.op !== 'comment' || !e.informs && (!current || answers(inst, e, now)?.to === e.by))))
-    .map(e => ({ who: e.by === 'agent' ? (e.to as string | undefined) ?? owner : owner, e })).filter(({ who }) => !!who);
+    .map(e => ({ who: e.by === 'agent' ? (qualifiedFor(e) ? e.to as string : (typeof e.to === 'string' && !current ? e.to : owner)) : owner, e })).filter(({ who }) => !!who);
 }
 
 export type NoteId = `c${number}` | `n${number}`;

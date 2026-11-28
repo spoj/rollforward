@@ -1,11 +1,10 @@
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
-import { open as openAsync, readdir as readdirAsync } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
-import { appendMessage, clearEventsDirty, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, markEventsDirty, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, syncMessagesIfDirty, syncStartupStreams, type Book, type Projection, type TornTails } from './message-store.ts';
-import { clearPendingPub, commit, committed, pack, refreshIndex, refused, resolveMainSync, rollbackRef, type Who } from './git.ts';
+import { appendMessage, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
+import { commit, committed, pack, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
 
@@ -14,12 +13,11 @@ const normalize = posix.normalize;
 
 // Writes a read-only file whole, by renaming a temporary file into place, the one a write cut short left removed first. Windows
 // refuses to rename over a read-only file, so there the old one is made writable first.
-export function replaceReadOnly(path: string, data: string | Buffer, sync = false) {
+export function replaceReadOnly(path: string, data: string | Buffer) {
   rmSync(path + '.tmp', { force: true });
-  writeFileSync(path + '.tmp', data, { mode: 0o444, flush: sync });
+  writeFileSync(path + '.tmp', data, { mode: 0o444 });
   if (process.platform === 'win32' && existsSync(path)) chmodSync(path, 0o644);
   renameSync(path + '.tmp', path);
-  if (sync) syncDirectory(dirname(path));
 }
 
 // Opens `rel` under `base` where a run may have put anything: only a regular file reached without a link, else undefined. A `rel`
@@ -230,10 +228,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void) {
     if (!lstatSync(screen).isFile() || readFileSync(screen, 'utf8') !== initialScreen) throw invalid;
     // Even a torn second row could be history; don't pass the tail repair map.
     const events = readEntries(source), [e] = events;
-    if (events.length !== 1 || e.seq !== 1 || e.op !== 'create'
-      || !Object.keys(e).every(k => ['seq', 'at', 'by', 'op', 'inst', 'schedule'].includes(k))
-      || (e.inst !== undefined && (typeof e.inst !== 'string' || !e.inst))
-      || (e.schedule !== undefined && (typeof e.schedule !== 'string' || !e.schedule))) throw invalid;
+    if (events.length !== 1 || e.seq !== 1 || e.op !== 'create' || Object.keys(e).length !== 4) throw invalid;
     if (projection) {
       const path = join(stage, projection);
       if (!lstatSync(path).isFile()) throw invalid;
@@ -275,13 +270,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void) {
   index = metas;
   cache.clear();
   installMessageBooks(loaded);
-  const liveIds = new Set<string>();
-  for (const [id, state] of replayed) {
-    const inst = new Instance(instanceDir(id), state);
-    cache.set(id, inst);
-    if (!inst.hole) liveIds.add(id);
-  }
-  syncStartupStreams(loaded, liveIds);
+  for (const [id, state] of replayed) cache.set(id, new Instance(instanceDir(id), state));
   for (const inst of cache.values()) {
     if (inst.hole) inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single);
     else {
@@ -377,9 +366,7 @@ export function keep(dir: string, folder: string, name: string, tmp: string): st
 function setMeta(id: string, meta: Meta) {
   replaceReadOnly(join(instanceDir(id), 'instance.json'), JSON.stringify(meta));
   index.set(id, meta);
-  const live = cache.get(id);
-  if (live) live.mutated++;
-  try { changes.emit('change', 'tree'); } catch (err) { console.error('change listener failed', err); }
+  changes.emit('change', 'tree');
 }
 
 function freeLabel(seriesId: string, label: string): string {
@@ -389,14 +376,14 @@ function freeLabel(seriesId: string, label: string): string {
 }
 
 // A new instance starts empty. Its creator is recorded separately from its series owner.
-export function createInstance(seriesId: string, label: string, by: string, createdBy?: { inst?: string; schedule?: string }): Instance {
+export function createInstance(seriesId: string, label: string, by: string): Instance {
   const name = freeLabel(seriesId, label), id = newId(), stage = join(root, '.tmp', id), dir = instanceDir(id), meta = { label: name, series: seriesId };
   const book = seriesDir(seriesId), source = eventsFile(book, id), events = dirname(dirname(source)), scratch = dirname(stage);
   if (!existsSync(book)) startMessageStore(book);
   messagesAt(book);
   mkdirSync(scratch, { recursive: true });
   mkdirSync(stage);
-  const create = jsonLines([{ seq: 1, at: new Date().toISOString(), by, op: 'create', ...(createdBy?.inst && { inst: createdBy.inst }), ...(createdBy?.schedule && { schedule: createdBy.schedule }) }]);
+  const create = jsonLines([{ seq: 1, at: new Date().toISOString(), by, op: 'create' }]);
   try {
     for (const name of createFolders) mkdirSync(join(stage, name));
     writeFileSync(join(stage, 'instance.json'), JSON.stringify(meta), { mode: 0o444, flush: true });
@@ -419,8 +406,8 @@ export function createInstance(seriesId: string, label: string, by: string, crea
   const inst = new Instance(dir);
   inst.syncLog();
   cache.set(id, inst);
-  try { changes.emit('change', 'tree'); } catch (err) { console.error('change listener failed', err); }
-  try { changes.emit('change', id); } catch (err) { console.error('change listener failed', err); }
+  changes.emit('change', 'tree');
+  changes.emit('change', id);
   return inst;
 }
 
@@ -438,7 +425,6 @@ export class Instance {
   // of a log thousands long.
   private copiedSeq: number;
   closing = false;
-  mutated = 0;
 
   constructor(dir: string, state?: { doc: Doc; log: Entry[] }) {
     this.dir = dir;
@@ -460,44 +446,30 @@ export class Instance {
     return this.log[0]?.op === 'delete';
   }
 
-  append(by: string, op: string, fields: Record<string, unknown> = {}, opts?: { sync?: boolean }): Entry {
+  append(by: string, op: string, fields: Record<string, unknown> = {}): Entry {
     // Nothing more is said of a deleted instance, such as by a run its deletion cut, as it ends.
     if (this.hole) return { seq: 0, at: new Date().toISOString(), by, op, ...fields };
     const s = ['upload', 'comment', 'signoff', 'reject'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
     const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === tree().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
-    if (instanceMessage(e)) {
-      const m = appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e);
-      this.mutated++;
-      return m.entry;
-    }
-    const durable = Boolean(opts?.sync) || ['close', 'abandon'].includes(op);
-    const evPath = eventsFile(this.series(), this.id);
-    // Preserve cross-file sequence monotonicity: before writing seq S to events.jsonl, ensure any dirty prior seq < S in series messages.jsonl is durable.
-    syncMessagesIfDirty(this.series(), this.id);
-    appendLine(evPath, safeEntryJson(e), 0o600, durable);
-    if (durable) clearEventsDirty(evPath);
-    else markEventsDirty(evPath);
+    if (instanceMessage(e)) return appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;
+    appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, ['close', 'abandon'].includes(op));
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
     this.projection.update(e);
-    this.mutated++;
-    try { changes.emit('change', this.id); } catch (err) { console.error('change listener failed', err); }
+    changes.emit('change', this.id);
     return e;
   }
 
-  save(sync = false) {
+  save() {
     const rev = this.doc.rev + 1;
-    replaceReadOnly(join(this.dir, 'screen.json'), JSON.stringify({ ...this.doc, rev }, null, 1), sync);
+    replaceReadOnly(join(this.dir, 'screen.json'), JSON.stringify({ ...this.doc, rev }, null, 1));
     this.doc.rev = rev;
-    this.mutated++;
-    try { changes.emit('change', this.id); } catch (err) { console.error('change listener failed', err); }
+    changes.emit('change', this.id);
   }
 
   // Keeps a person's file under folder/ of upload/, read-only, under its own name made unique; answers its path in the instance.
   keep(name: string, tmp: string, folder = 'upload'): string {
     if (this.doc.status !== 'open') throw new HttpError(409, 'the instance was closed during the upload');
-    const file = keep(this.dir, folder, name, tmp);
-    this.mutated++;
-    return file;
+    return keep(this.dir, folder, name, tmp);
   }
 
   upload(by: string, name: string, tmp: string, sha256: string, pane: 'in' | 'out', onto: string | null, quiet: boolean): Entry {
@@ -530,99 +502,28 @@ export class Instance {
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.doc.status = 'closed';
     this.closing = true;
-    let prevHead = '', hash = '', finalized = false;
-    const rollbackClose = () => {
-      if (!hash || this.hole) return;
-      try {
-        rollbackRef(this.dir, prevHead, hash);
-        clearPendingPub(this.dir);
-      } catch (rbErr) {
-        console.error(`failed to roll back close on ${this.dir}; WAL retained for recovery`, rbErr);
-      }
-    };
-    const syncWorkingTree = async (rootDir: string) => {
-      const sepBuf = Buffer.from(sep);
-      const rootBuf = Buffer.from(rootDir), dirs: Buffer[] = [rootBuf];
-      const yieldTick = () => new Promise<void>(resolve => setImmediate(resolve));
-      let ops = 0;
-      for (let i = 0; i < dirs.length; i++) {
-        const cur = dirs[i];
-        let entries;
-        try { entries = await readdirAsync(cur, { withFileTypes: true, encoding: 'buffer' }); }
-        catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; throw e; }
-        for (const d of entries) {
-          if (++ops >= 64) { ops = 0; await yieldTick(); }
-          const name = d.name as unknown as Buffer;
-          if (d.isDirectory() && refused(name.toString('latin1'), false)) continue;
-          if (d.isSymbolicLink()) continue;
-          const p = Buffer.concat([cur, sepBuf, name]);
-          if (d.isDirectory()) {
-            dirs.push(p);
-          } else if (d.isFile()) {
-            let fh;
-            try {
-              fh = await openAsync(p, constants.O_RDONLY | constants.O_NOFOLLOW);
-              await fh.sync();
-            } catch (e) {
-              const code = (e as NodeJS.ErrnoException).code;
-              if (code !== 'ENOENT' && code !== 'ELOOP') throw e;
-            } finally {
-              if (fh) await fh.close();
-            }
-          }
-        }
-      }
-      // Sync directories bottom-up so every nested file path and parent entry is durable.
-      for (let i = dirs.length - 1; i >= 0; i--) {
-        if (++ops >= 64) { ops = 0; await yieldTick(); }
-        let dfh;
-        try {
-          dfh = await openAsync(dirs[i], constants.O_RDONLY | constants.O_DIRECTORY);
-          await dfh.sync();
-        } catch (e) {
-          const code = (e as NodeJS.ErrnoException).code;
-          if (code !== 'ENOENT' && code !== 'EINVAL' && code !== 'ENOTSUP' && code !== 'EROFS') throw e;
-        } finally {
-          if (dfh) await dfh.close();
-        }
-      }
-    };
+    let finalized = false;
     try {
       await committed(this.dir);
-      prevHead = resolveMainSync(this.dir);
       for (const i of this.doc.items) if (i.file !== null) {
         const fd = openFile(this.dir, i.file);
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
         closeSync(fd);
       }
-      let snapMut = this.mutated;
-      hash = await commit(this.dir, by, `Close ${this.label}`, undefined, {
-        keepWal: true,
-        beforeStage: () => { snapMut = this.mutated; },
+      const hash = await commit(this.dir, by, `Close ${this.label}`, undefined, allow ? {
         allow: () => {
           if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-          if (this.mutated !== snapMut) throw new HttpError(409, `${this.label} changed while closing — retry`);
-          allow?.();
+          allow();
         },
-      });
-      try {
-        await pack(this.dir);
-        await syncWorkingTree(this.dir);
-        if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-        if (this.mutated !== snapMut) throw new HttpError(409, `${this.label} changed while closing — retry`);
-        allow?.();
-        // Persist the terminal audit event durably before screen.json: once logged, the close is final and never rolls back or reopens.
-        this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) }, { sync: true });
-      } catch (e) {
-        rollbackClose();
-        throw e;
-      }
+      } : undefined);
+      await pack(this.dir);
+      if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
+      allow?.();
+      // Persist the terminal audit event durably before screen.json: once logged, the close is final.
+      this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) });
       finalized = true;
       this.closing = false;
-      try { clearPendingPub(this.dir); }
-      catch (err) { console.error(`failed to remove close WAL for ${this.dir}; startup will reconcile`, err); }
-      await refreshIndex(this.dir, hash);
-      this.save(true);
+      this.save();
     } catch (e) {
       if (!finalized && !this.hole) this.doc.status = 'open';
       throw e;
@@ -642,12 +543,12 @@ export class Instance {
     if (guard && !guard()) return false;
     this.doc.status = 'abandoned';
     try {
-      this.append(by, 'abandon', {}, { sync: true });
+      this.append(by, 'abandon', {});
     } catch (e) {
       if (!this.hole) this.doc.status = 'open';
       throw e;
     }
-    this.save(true);
+    this.save();
     return true;
   }
 
@@ -657,7 +558,6 @@ export class Instance {
     replaceFile(eventsFile(this.series(), this.id), jsonLines([e]), true);
     this.copiedSeq = 0;
     this.doc = { rev: this.doc.rev, status: 'deleted', items: [] };
-    this.mutated++;
     this.projection.update([e]);
     purgeMessages(this.series(), this.id, this.label, !!tree().series[this.seriesId]?.single);
     return e;

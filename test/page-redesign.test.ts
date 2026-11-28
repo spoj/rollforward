@@ -92,7 +92,7 @@ test('only the current owner sees controls for a request-linked proposal, includ
   const { page, series, responses, requests } = await openWebsiteTicks(true);
   try {
     const at = series.since, detail = responses['/api/instances/i1'] as {
-      log: object[]; owner: { by: string }; waiting: { who: string; seq: number }[];
+      log: object[]; owner: { by: string }; waiting: { who: string; seq: number }[]; decidableProposals?: number[];
     };
     detail.log.push(
       { seq: 2, at, by: 'agent', op: 'comment', thread: 'c2', ask: 'proposal', noteFor: 'n1', text: 'Do what the note requests.' },
@@ -100,6 +100,7 @@ test('only the current owner sees controls for a request-linked proposal, includ
       { seq: 4, at, by: 'agent', op: 'comment', thread: 'c4', ask: 'proposal', text: 'Unaddressed proposal.' },
     );
     detail.waiting = [{ who: person, seq: 2 }];
+    detail.decidableProposals = [2, 3, 4];
     responses['/api/messages'] = 'ok';
     await page.evaluate(() => refresh());
     const controls = '#conv .post[data-seq="2"] > .pa', draft = '#conv .post[data-seq="2"] > .reply[data-mode=reject] textarea';
@@ -118,7 +119,7 @@ test('only the current owner sees controls for a request-linked proposal, includ
     assert.equal(await page.locator('#conv .post[data-seq="4"] > .pa [data-mode=approve]').isVisible(), false, 'unaddressed proposals are owner-only');
 
     detail.owner.by = series.owner = detail.waiting[0].who = person;
-    delete (detail as { decidableProposals?: number[] }).decidableProposals;
+    detail.decidableProposals = [2, 3, 4];
     await page.evaluate(() => refresh());
     assert.equal(await page.inputValue(draft), 'A rejection draft');
     await page.click(controls + ' [data-mode=approve]');

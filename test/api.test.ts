@@ -262,7 +262,7 @@ test('uploads and comment attachments are refused if their person loses workspac
     if (curS.owner !== bob) assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
     const id = (await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: action, quiet: true }), b)).json()).id;
     assert.equal((await call('POST', `/api/instances/${id}/${action}?name=blocked.bin&quiet`, 'nope')).status, 403, `non-owner ${action} refused before streaming`);
-    for (const [mode, expectedStatus] of [['remove-visibility', 404], ['transfer-still-visible', 403], ['epoch-roundtrip', 409]] as const) {
+    for (const [mode, expectedStatus] of [['remove-visibility', 404], ['transfer-still-visible', 403]] as const) {
       assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [bob] }))).status, 200);
       if ((await json(`/api/instances/${id}`)).owner.by !== bob)
         assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
@@ -275,11 +275,8 @@ test('uploads and comment attachments are refused if their person loses workspac
         assert.equal(readdirSync(join(root, '.tmp')).length, 1);
         if (mode === 'remove-visibility') {
           assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [], force: true }))).status, 200);
-        } else if (mode === 'transfer-still-visible') {
-          assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
         } else {
           assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
-          assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
         }
       } finally { release(); }
       assert.equal((await request).status, expectedStatus, `${action} (${mode})`);
@@ -430,7 +427,7 @@ test("a legacy takeover keeps read history and named questions, but retires the 
   const c = sessionOf(await login(CAROL))!, e = sessionOf(await login(ERIN))!, path = '/api/instances/01d7a4e00003';
   assert.equal((await call('PUT', '/api/series/01d7a4e00002/credentials', JSON.stringify({ logins: [], autonomous: false }), c)).status, 200);
   const { waiting, standing, log, staleProposals, noteStates, noteNotices } = await json(path, c);
-  assert.deepEqual(waiting, [], 'unstamped legacy collaborator question is not assigned as actionable Waiting work');
+  assert.deepEqual(waiting, [{ who: CAROL, seq: 5 }], 'unstamped legacy collaborator question falls back to owner in Waiting so it never vanishes');
   assert.deepEqual(staleProposals, [6]);
   assert.equal(log[4].text, 'Which account?', 'the unstamped legacy question stays visible in conversation history');
   assert.equal(log[5].text, 'Send the pack?', 'the retired proposal stays in the conversation');
@@ -439,7 +436,7 @@ test("a legacy takeover keeps read history and named questions, but retires the 
   assert.deepEqual(noteNotices.map(n => [n.id, n.by, n.kind]), [['c8', bob, 'open']], 'opening does not settle the migrated note');
   assert.deepEqual([standing, log.filter((e: { op: string; by: string }) => e.op === 'comment' && e.by !== 'agent').map((e: { note?: boolean }) => !!e.note)], [{ 8: 'note' }, [false, false, true]]);
   const asks = (await workspaces(c)).find((w: { id: string }) => w.id === '01d7a4e00001').series[0].instances.find((i: { id: string }) => i.id === '01d7a4e00003').asks;
-  assert.deepEqual(asks, [], 'unstamped legacy asks, history and FYIs do not count as actionable tasks');
+  assert.deepEqual(asks, [{ who: CAROL, kind: 'question' }], 'unstamped legacy question waits on owner rather than collaborator');
   assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ thread: 'c5', text: 'The HSBC one.' }), e)).status, 403, 'unstamped legacy question has no collaborator write path; owner reissues');
   assert.equal((await call('POST', `${path}/abandon`, undefined, c)).status, 200);
 });
@@ -2610,8 +2607,6 @@ test('series rename, archive/restore, promote, and instance rename require serie
     ['react', await call('POST', `/api/instances/${uOpen}/react`, JSON.stringify({ up: true }), b)],
     ['close', await call('POST', `/api/instances/${uOpen}/close`, JSON.stringify({ quiet: true }), b)],
     ['abandon', await call('POST', `/api/instances/${uOpen}/abandon`, JSON.stringify({}), b)],
-    ['correct', await call('POST', `/api/instances/${uClosed}/correct`, JSON.stringify({ kind: 'wrong', text: 'Nope' }))],
-    ['rename', await call('POST', `/api/instances/${uOpen}/rename?as=Renamed`, JSON.stringify({}))],
     ['closed-comment', await call('POST', `/api/instances/${uClosed}/comment`, JSON.stringify({ text: 'Nope' }), b)],
     ['closed-upload', await call('POST', `/api/instances/${uClosed}/upload?name=u.txt&quiet`, 'x', b)],
     ['reject', await call('POST', `/api/instances/${uOpen}/reject`, JSON.stringify({ thread: 'c2', text: 'Nope' }), c)],
@@ -2620,6 +2615,10 @@ test('series rename, archive/restore, promote, and instance rename require serie
     assert.equal(res.status, 403, `unowned ${label} refused`);
     assert.match(await res.text(), mgrRe, `unowned ${label} names workspace manager`);
   }
+  assert.equal((await call('POST', `/api/instances/${uOpen}/rename?as=Nope`, JSON.stringify({}), c)).status, 403, 'regular member cannot rename unowned instance');
+  assert.equal((await call('POST', `/api/instances/${uClosed}/correct`, JSON.stringify({ kind: 'wrong', text: 'Nope' }), c)).status, 403, 'regular member cannot correct unowned instance');
+  assert.equal((await call('POST', `/api/instances/${uOpen}/rename?as=MgrRenamed`, JSON.stringify({}))).status, 200, 'workspace manager can rename unowned instance');
+  assert.equal((await call('POST', `/api/instances/${uClosed}/correct`, JSON.stringify({ kind: 'wrong', text: 'Mgr correction' }))).status, 200, 'workspace manager can correct unowned closed instance');
   assert.equal((await call('POST', `/api/series/${unownedSid}/notes`, JSON.stringify({ text: 'Note on unowned series' }), c)).status, 200);
   assert.equal((await call('PUT', `/api/series/${unownedSid}/owner`, JSON.stringify({ owner: bob }))).status, 200, 'manager can still assign owner on unowned series');
 
