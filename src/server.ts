@@ -20,7 +20,7 @@ import { checkLogins } from './entra.ts';
 import { answered as callsAnswered, byLogin, call, connections, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
 import { validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, Browsers, categories, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, passAllowed, passUpgrade, profiles, readBrowserAudit, reap, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setSite, siteIdentity, siteRevision, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, Browsers, categories, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, passAllowed, passUpgrade, profiles, readBrowserAudit, reap, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setSite, siteIdentity, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -332,7 +332,7 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings 
         const hosts = unreached(e.login, e.site, Object.keys(e.hosts)).filter(h => Object.hasOwn(checks, h) && ['high', 'internal'].includes(checks[h].verdict));
         if (!hosts.length) continue;
         for (const h of hosts) {
-          const n = Math.max(1, Number(e.hosts[h]) || 1), rev = siteRevision(e.login, e.site, w, h);
+          const n = Math.max(1, Number(e.hosts[h]) || 1), rev = siteIdentity(w);
           const key = `${e.login}\0${e.site}\0${h}`, prev = byHost.get(key);
           if (!prev) byHost.set(key, { at: e.at, t, run: e.run, site: e.site, rev, login: e.login, host: h, count: n, why: checks[h].why });
           else {

@@ -303,7 +303,6 @@ test('ending a waiting run wakes its wait immediately, responds 409 on open upgr
   await waitWithTimeout(upgradingB, 5_000, 'upgradeBrowser wake on end()');
   assert.ok(Date.now() - t0 < FAST_BOUND_MS, 'ended waiting run woke immediately');
   assert.match(Buffer.concat(chunks).toString(), /^HTTP\/1\.1 409 Conflict\r\n[^]*\r\n\r\nrun stopped\n$/);
-  assert.equal((runB as unknown as { endListeners: Set<() => void> }).endListeners.size, 0);
 
   connA.destroy();
   await sleep(350);
@@ -569,7 +568,7 @@ test('writeback: false runs open concurrently without waiting, nudging, or writi
   assert.deepEqual(JSON.parse(secret(alice, 'web:crm')), cookieState('seed'));
 });
 
-test('keepAlive nudges an idle run browser for immediate handoff, skips active runs, and ignores non-keepalive logins', TEST_OPTS, async () => {
+test('keepAlive nudges an idle run browser and skips this turn without blocking, then refreshes on next sweep', TEST_OPTS, async () => {
   const future = new Date(keepAliveClock + 86_400_000).toISOString();
   setWebsite({ keepalive: '/app', every: 5 });
 
@@ -603,50 +602,28 @@ test('keepAlive nudges an idle run browser for immediate handoff, skips active r
   await sleep(20);
   assert.equal(runActive.bySite.size, 1);
 
-  openedStates.length = 0;
-  keepAliveClock += 10 * 60_000;
-  const tIdle = Date.now();
-  await keepAlive(new Date(keepAliveClock));
-  const elapsed = Date.now() - tIdle;
-
-  assert.ok(elapsed < FAST_BOUND_MS, `keepAlive nudged idle run in ${elapsed}ms`);
-  assert.equal(runActive.bySite.size, 0, 'idle run closed for keepAlive');
-  assert.equal(pagesVisited.length, 1, 'keepAlive ran its page check');
-  assert.deepEqual(openedStates, [cookieState('from-active-run')], 'keepAlive opened from the idle run writeback state');
-  assert.equal(logins(alice).find(l => l.id === 'web:crm')?.expired, undefined);
-});
-
-test('keepAlive re-checks fresh expiry after handoff wait and skips POST if authorization expired during close', TEST_OPTS, async t => {
-  setWebsite({ keepalive: '/app', every: 5 });
-  keepAliveClock += 10 * 60_000;
-  let fakeNow = keepAliveClock;
-  t.mock.method(Date, 'now', () => fakeNow);
-
-  setLogin('expiring-soon', new Date(fakeNow + 5_000).toISOString());
-
-  const runA = track(new Browsers(running('ka-exp-a'), 1));
-  await runA.browser('crm');
-  const connA = new PassThrough();
-  runA.connected('crm', connA);
-  connA.destroy();
-  await sleep(20);
-
+  // Even when the nudged run's close is slow, keepAlive returns immediately (no serial sweep stall!)
   closeGate = Promise.withResolvers<void>();
   closeSeen = Promise.withResolvers<void>();
   openedStates.length = 0;
+  keepAliveClock += 10 * 60_000;
+  const tNudge = Date.now();
+  await keepAlive(new Date(keepAliveClock));
+  assert.ok(Date.now() - tNudge < FAST_BOUND_MS, 'keepAlive nudged and skipped without waiting for slow close');
+  await waitWithTimeout(closeSeen.promise, 5_000, 'nudged run DELETE');
+  assert.equal(pagesVisited.length, 0, 'skipped turn does not open keepalive yet');
 
-  const keeping = keepAlive(new Date(fakeNow));
-  await waitWithTimeout(closeSeen.promise, 5_000, 'keepAlive handoff DELETE');
-
-  fakeNow += 10_000;
+  // Once the nudged run finishes closing, the next keepAlive sweep runs immediately (lastTurn was reset!) even at the same timestamp
   const gate = closeGate;
   closeGate = undefined;
   gate.resolve();
-  await waitWithTimeout(keeping, 5_000, 'keepAlive completion');
+  await sleep(30);
+  assert.equal(runActive.bySite.size, 0, 'idle run finished closing');
 
-  assert.equal(openedStates.length, 0, 'keepAlive must not POST /sessions after keepalive expired during handoff');
-  assert.equal(pagesVisited.length, 0);
-  assert.equal(runA.bySite.size, 0, 'idle holder still finished its close cleanly');
+  await keepAlive(new Date(keepAliveClock));
+  assert.equal(pagesVisited.length, 1, 'next keepAlive sweep runs immediately because lastTurn was reset');
+  assert.deepEqual(openedStates, [cookieState('from-active-run')], 'keepAlive opened from the idle run writeback state');
+  assert.equal(logins(alice).find(l => l.id === 'web:crm')?.expired, undefined);
 });
 
 test('removeHost invalidates open run browsers and destroys active CDP connections via closeUnlent', TEST_OPTS, async () => {

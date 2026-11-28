@@ -82,8 +82,8 @@ export const PRINT = 'print';
 const printer = async () => (await browserJson('POST', '/sessions', { site: { hosts: [], public: true }, ttl_s: 1800 })).id as string;
 
 const allowedHosts = (w: Website) => {
-  const ex = except(), let_ = letIn();
-  return reached(w).filter(h => (!w.checks?.[h] || w.checks[h].verdict === 'pass') && !ex.some(x => covers(h, x) || covers(x, h)) && (throughVpn(w, h) || !!let_[h] || !internalRevocations.has(h)));
+  const ex = except();
+  return reached(w).filter(h => (!w.checks?.[h] || w.checks[h].verdict === 'pass') && !ex.some(x => covers(h, x) || covers(x, h)));
 };
 
 export async function sessionHosts(w: Website): Promise<{ hosts: string[]; public?: true }> {
@@ -242,21 +242,15 @@ export const categories = ['company', 'vendor', 'bank', 'government', 'general']
 type Classification = { what: string; category: typeof categories[number]; risk: typeof risks[number] };
 export type Profile = (Classification & { flags: string[]; curated?: true }) | { error: string };
 export const profiles = () => readJson<Record<string, Classification & { by: string; at: string }>>('profiles.json', {});
-export type Website = { url: string; hosts: string[]; writeback: boolean; via?: string; header?: string; keepalive?: string; every?: number; profile?: Profile; checks?: Record<string, { verdict: 'pass' | 'refused' | 'high' | 'internal'; why: string }>; hostRevs?: Record<string, number>; added: string; generation?: number };
+export type Website = { url: string; hosts: string[]; writeback: boolean; via?: string; header?: string; keepalive?: string; every?: number; profile?: Profile; checks?: Record<string, { verdict: 'pass' | 'refused' | 'high' | 'internal'; why: string }>; added: string; generation?: number };
 const websiteGenerations = new Map<string, number>();
-const internalRevocations = new Map<string, number>();
-const processNonce = randomBytes(16).toString('hex');
-const bumpHostRevs = (prev: Record<string, number> | undefined, hosts: string[]) => {
-  const next: Record<string, number> = Object.assign(Object.create(null), prev);
-  for (const h of hosts) next[h] = (next[h] ?? 0) + 1;
-  return next;
-};
 export const siteIdentity = (w: Pick<Website, 'url' | 'added'>) =>
   createHash('sha256').update(JSON.stringify([w.url, w.added])).digest('hex').slice(0, 16);
-export const siteRevision = (email: string, site: string, w: Website, host = '') => {
-  const h = host.trim().toLowerCase();
-  return createHash('sha256').update(JSON.stringify([processNonce, w.url, w.via ?? '', w.added, w.generation ?? 0, h ? (Object.hasOwn(w.hostRevs ?? {}, h) ? w.hostRevs![h] : 0) : 0, websiteGenerations.get(`${email} ${site}`) ?? 0, h ? (internalRevocations.get(h) ?? 0) : 0])).digest('hex').slice(0, 16);
-};
+function assertWaitingDecision(site: string, w: Website, h: string, expectedRev: string) {
+  if (siteIdentity(w) !== expectedRev) throw new HttpError(409, `${site} was replaced or changed; refresh and retry`);
+  if (reached(w).some(p => covers(p, h)) || !Object.hasOwn(w.checks ?? {}, h) || !['high', 'internal'].includes(w.checks![h].verdict))
+    throw new HttpError(409, `${h} is no longer waiting on a decision; refresh and retry`);
+}
 const sitesFile = (email: string) => join(personDir(email), 'websites.json');
 // By name, a person's: none is Object's, such as constructor.
 export const websitesOf = (email: string): Record<string, Website> => Object.assign(Object.create(null), existsSync(sitesFile(email)) ? JSON.parse(readFileSync(sitesFile(email), 'utf8')) : {});
@@ -278,38 +272,8 @@ function website(email: string, name: string): Website {
 // it. It is sealed with their login as they save it, and used again when they sign in again without a new one; never sent for a
 // run's browser.
 
-type SignIn = { email: string; site: string; name: string; token?: string; since: number; expires: number; website: Website; websiteGeneration?: number; generation: number; loginSince?: string; hosts: Set<string> };
-const signIns = new Map<string, SignIn>(), signInGenerations = new Map<string, number>(), signInHostUpdates = new Map<string, Promise<void>>();
-
-function syncSignInHosts(id: string, opts: { reload?: boolean; closeOnError?: boolean } = {}) {
-  const run = async () => {
-    const s = signIns.get(id);
-    if (!s) return;
-    let cur: Website;
-    try { cur = currentSignIn(s); } catch (e) {
-      if (e instanceof HttpError && e.status === 409) {
-        await endSignIn(s.email, id, false);
-        return;
-      }
-      if (opts.closeOnError) await endSignIn(s.email, id, false);
-      throw e;
-    }
-    const nextHosts = internalHosts(cur);
-    for (const h of nextHosts) s.hosts.add(h);
-    try {
-      await browserJson('PUT', `/sessions/${id}/hosts`, { hosts: nextHosts });
-      s.hosts = new Set(nextHosts);
-      if (opts.reload && signIns.has(id)) await browserJson('POST', `/sessions/${id}/reload`);
-    } catch (e) {
-      if (opts.closeOnError) await endSignIn(s.email, id, false);
-      else throw e;
-    }
-  };
-  const next = (signInHostUpdates.get(id) ?? Promise.resolve()).catch(() => {}).then(run);
-  const tail = next.catch(() => {}).finally(() => { if (signInHostUpdates.get(id) === tail) signInHostUpdates.delete(id); });
-  signInHostUpdates.set(id, tail);
-  return next;
-}
+type SignIn = { email: string; site: string; name: string; token?: string; since: number; expires: number; website: Website; websiteGeneration?: number; generation: number; loginSince?: string };
+const signIns = new Map<string, SignIn>(), signInGenerations = new Map<string, number>();
 
 function currentSignIn(s: SignIn) {
   const key = `${s.email} ${s.site}`, w = websitesOf(s.email)[s.site];
@@ -331,7 +295,7 @@ export async function startSignIn(email: string, site: string, given: string, ca
   signInGenerations.set(key, generation);
   changes.emit('change', 'tree');
   const ttl_s = Number(process.env.RF_SIGNIN_S ?? 600), since = Date.now();
-  const signing: SignIn = { email, site, name: site, token, since, expires: since + ttl_s * 1000, website: w, websiteGeneration, generation, loginSince, hosts: new Set() };
+  const signing: SignIn = { email, site, name: site, token, since, expires: since + ttl_s * 1000, website: w, websiteGeneration, generation, loginSince };
   await checkHost(new URL(w.url).hostname, !!w.via);
   const via = await vpnVia(email, w, caller);
   recheck?.();
@@ -341,7 +305,6 @@ export async function startSignIn(email: string, site: string, given: string, ca
   recheck?.();
   const current = currentSignIn(signing);
   const openedInternal = internalHosts(current);
-  signing.hosts = new Set(openedInternal);
   const id = (await browserJson('POST', '/sessions', { site: { hosts: openedInternal, open: true, except: except(), start_url: current.url, via, ...(token && { headers: { [current.header!]: token } }) }, ttl_s })).id;
   try {
     recheck?.();
@@ -371,7 +334,6 @@ export async function addSite(email: string, name: string, url: string, header =
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name === PRINT) throw new HttpError(400, `a website's name is lowercase letters, digits and dashes, and not ${PRINT}, the runs' own print browser`);
   if (!/^https:\/\/[^/]/.test(url) || !URL.canParse(url)) throw new HttpError(400, 'url: an https address, where its sign-in starts');
   if (header && !/^[a-z0-9-]+$/i.test(header)) throw new HttpError(400, 'header: the name of a header its sign-in needs, such as x-bot-token');
-  if (websitesOf(email)[name]) throw new HttpError(409, `you have a website ${name} already: name this one otherwise`);
   await checkHost(new URL(url).hostname, true);
   if (websitesOf(email)[name]) throw new HttpError(409, `you have a website ${name} already: name this one otherwise`);
   saveWebsites(email, { ...websitesOf(email), [name]: { url, hosts: [], writeback: true, ...(header && { header }), added: new Date().toISOString() } });
@@ -401,7 +363,7 @@ export async function setSite(by: Me, name: string, change: Record<string, unkno
   saveWebsites(person, { ...websitesOf(person), [name]: { url: w.url, hosts: w.hosts, writeback: x.writeback !== false && x.writeback !== 'false', added: w.added, generation: viaChanged ? (w.generation ?? 0) + 1 : w.generation,
     ...(x.header && { header: String(x.header) }), ...(x.via && { via: String(x.via) }),
     ...(x.keepalive !== undefined && { keepalive: String(x.keepalive) }), ...(every && { every: Number(every[1]) * (every[2] === 'h' ? 60 : 1) }),
-    ...(w.profile && { profile: w.profile }), ...(w.hostRevs && { hostRevs: w.hostRevs }), ...(w.checks && { checks: viaChanged ? Object.fromEntries(Object.entries(w.checks).filter(([h, c]) => c.verdict === 'refused' || !vpnHosts(w.url).some(p => covers(p, h)))) : w.checks }) } });
+    ...(w.profile && { profile: w.profile }), ...(w.checks && { checks: viaChanged ? Object.fromEntries(Object.entries(w.checks).filter(([h, c]) => c.verdict === 'refused' || !vpnHosts(w.url).some(p => covers(p, h)))) : w.checks }) } });
   if (viaChanged) {
     const key = `${person} ${name}`;
     websiteGenerations.set(key, (websiteGenerations.get(key) ?? 0) + 1);
@@ -410,37 +372,35 @@ export async function setSite(by: Me, name: string, change: Record<string, unkno
   if (change.internal === undefined) return;
   const next = website(person, name), let_ = change.internal === true || change.internal === 'true', siteKey = `${person} ${name}`, beforeGen = websiteGenerations.get(siteKey);
   const candidates = [...new Set([...reached(next), ...Object.keys(next.checks ?? {})])].filter(h => !throughVpn(next, h) && !h.startsWith('*.'));
-  const beforeHostRevs = Object.fromEntries(candidates.map(h => [h, Object.hasOwn(next.hostRevs ?? {}, h) ? next.hostRevs![h] : 0]));
-  const beforeRevokes = Object.fromEntries(candidates.map(h => [h, internalRevocations.get(h) ?? 0]));
   const hosts = let_ ? (await Promise.all(candidates.map(async h => await resolvesInternal(h) && h))).filter(h => h) as string[] : candidates.filter(h => letIn()[h]);
   recheck?.();
   const latest = website(person, name);
   if (latest.url !== next.url || latest.via !== next.via || latest.added !== next.added || (latest.generation ?? 0) !== (next.generation ?? 0) || websiteGenerations.get(siteKey) !== beforeGen)
     throw new HttpError(409, `${name} changed while updating internal access; retry`);
-  const hostRev = (h: string) => Object.hasOwn(latest.hostRevs ?? {}, h) ? latest.hostRevs![h] : 0;
-  const effective = let_ ? hosts.filter(h => !throughVpn(latest, h) && hostRev(h) === beforeHostRevs[h] && (internalRevocations.get(h) ?? 0) === beforeRevokes[h] && (reached(latest).includes(h) || latest.checks?.[h]?.verdict === 'internal')) : hosts;
+  const effective = let_ ? hosts.filter(h => !throughVpn(latest, h) && (reached(latest).includes(h) || latest.checks?.[h]?.verdict === 'internal')) : hosts;
   setLetIn(effective, by.email, let_);
   if (!let_ && effective.length) onMutated?.();
-  let auditErr: unknown;
-  try { act(by.email, { op: 'internal', person, site: name, hosts: effective, let: let_ }); } catch (e) { auditErr = e; }
-  if (!let_) await revokeInternalHosts(effective);
-  else {
+  if (!let_) {
+    try { await revokeInternalHosts(effective); } finally { act(by.email, { op: 'internal', person, site: name, hosts: effective, let: let_ }); }
+  } else {
+    act(by.email, { op: 'internal', person, site: name, hosts: effective, let: let_ });
     const passed = effective.filter(h => latest.checks?.[h]?.verdict === 'internal');
     if (passed.length) {
       changeWebsite(person, name, {
         hosts: [...new Set([...latest.hosts, ...passed.filter(h => h !== new URL(latest.url).hostname)])],
         checks: { ...latest.checks, ...Object.fromEntries(passed.map(h => [h, { verdict: 'pass' as const, why: 'An admin allowed this internal host.' }])) },
-        hostRevs: bumpHostRevs(latest.hostRevs, passed),
       });
       changes.emit('change', 'tree');
     }
   }
-  if (auditErr) throw auditErr;
 }
 
 export async function revokeInternalHosts(hosts: string[]) {
   if (!hosts.length) return;
-  for (const h of hosts) internalRevocations.set(h, (internalRevocations.get(h) ?? 0) + 1);
+  const targets = [...signIns].filter(([, s]) => {
+    const cur = websitesOf(s.email)[s.site];
+    return [s.website, ...(cur ? [cur] : [])].some(w => hosts.some(h => !throughVpn(w, h) && reached(w).includes(h)));
+  });
   const dir = join(rfDir(), 'people');
   const folders = new Set([...[...Object.keys(users()), ...[...signIns.values()].map(s => s.email)].map(personDir), ...(existsSync(dir) ? readdirSync(dir).map(f => join(dir, f)) : [])]);
   let firstError: unknown;
@@ -452,15 +412,11 @@ export async function revokeInternalHosts(hosts: string[]) {
       let changed = false;
       for (const [site, w] of Object.entries(all)) {
         const hit = hosts.filter(h => !throughVpn(w, h) && (reached(w).includes(h) || w.checks?.[h]?.verdict === 'pass'));
-        const bumped = [...new Set([...hit, ...hosts.filter(h => !throughVpn(w, h) && Object.hasOwn(w.checks ?? {}, h) && ['internal', 'high'].includes(w.checks![h].verdict))])];
-        if (!bumped.length) continue;
+        if (!hit.length) continue;
         all[site] = {
           ...w,
-          ...(hit.length && {
-            hosts: w.hosts.filter(h => !hit.includes(h)),
-            checks: { ...w.checks, ...Object.fromEntries(hit.map(h => [h, { verdict: 'internal' as const, why: 'It is at an internal address.' }])) },
-          }),
-          hostRevs: bumpHostRevs(w.hostRevs, bumped),
+          hosts: w.hosts.filter(h => !hit.includes(h)),
+          checks: { ...w.checks, ...Object.fromEntries(hit.map(h => [h, { verdict: 'internal' as const, why: 'It is at an internal address.' }])) },
         };
         changed = true;
       }
@@ -469,9 +425,10 @@ export async function revokeInternalHosts(hosts: string[]) {
       firstError ??= e;
     }
   }
-  const targets = [...signIns].filter(([, s]) => hosts.some(h => s.hosts.has(h))).map(([id]) => id);
-  const revoked = await Promise.allSettled(targets.map(id => syncSignInHosts(id, { closeOnError: true })));
-  for (const result of revoked) if (result.status === 'rejected') firstError ??= result.reason;
+  const closed = await Promise.allSettled(targets.map(([id, s]) => endSignIn(s.email, id, false)));
+  for (const result of closed) {
+    if (result.status === 'rejected' && !(result.reason instanceof HttpError && result.reason.status === 404)) firstError ??= result.reason;
+  }
   if (firstError) throw firstError;
 }
 
@@ -519,21 +476,16 @@ export function removeSite(email: string, name: string) {
 // Admins may override a host verdict, including an exact internal host for everyone's websites.
 export async function allowHost(by: Me, site: string, host: string, email = by.email, recheck?: () => void, expectedRev?: string) {
   if (by.role !== 'admin') throw new HttpError(403, 'admins allow website hosts');
-  const before = website(email, site), h = host.trim().toLowerCase(), beforeRev = siteRevision(email, site, before, h), beforeRevoke = internalRevocations.get(h) ?? 0;
-  if (expectedRev !== undefined) {
-    if (beforeRev !== expectedRev) throw new HttpError(409, `${site} was replaced or changed; refresh and retry`);
-    if (reached(before).some(p => covers(p, h)) || !Object.hasOwn(before.checks ?? {}, h) || !['high', 'internal'].includes(before.checks![h].verdict))
-      throw new HttpError(409, `${h} is no longer waiting on a decision; refresh and retry`);
-  }
+  const before = website(email, site), h = host.trim().toLowerCase(), beforeId = siteIdentity(before), siteKey = `${email} ${site}`, beforeSiteGen = websiteGenerations.get(siteKey);
+  if (expectedRev !== undefined) assertWaitingDecision(site, before, h, expectedRev);
   const routed = throughVpn(before, h), inside = !routed && await resolvesInternal(h);
   await checkHost(h, routed || inside);
   recheck?.();
   const w = website(email, site);
-  if (siteRevision(email, site, w, h) !== beforeRev || (internalRevocations.get(h) ?? 0) !== beforeRevoke)
+  if (siteIdentity(w) !== beforeId || w.via !== before.via || (w.generation ?? 0) !== (before.generation ?? 0) || websiteGenerations.get(siteKey) !== beforeSiteGen)
     throw new HttpError(409, `${site} was replaced or changed while deciding ${h}; retry`);
-  if (expectedRev !== undefined && (reached(w).some(p => covers(p, h)) || !Object.hasOwn(w.checks ?? {}, h) || !['high', 'internal'].includes(w.checks![h].verdict)))
-    throw new HttpError(409, `${h} is no longer waiting on a decision; refresh and retry`);
-  changeWebsite(email, site, { hosts: [...new Set([...w.hosts, h])], checks: { ...w.checks, [h]: { verdict: 'pass', why: 'An admin allowed it.' } }, hostRevs: bumpHostRevs(w.hostRevs, [h]) });
+  if (expectedRev !== undefined) assertWaitingDecision(site, w, h, expectedRev);
+  changeWebsite(email, site, { hosts: [...new Set([...w.hosts, h])], checks: { ...w.checks, [h]: { verdict: 'pass', why: 'An admin allowed it.' } } });
   if (inside && !letIn()[h]) {
     setLetIn([h], by.email, true);
     act(by.email, { op: 'internal', person: email, site, hosts: [h], let: true });
@@ -541,28 +493,26 @@ export async function allowHost(by: Me, site: string, host: string, email = by.e
   changes.emit('change', 'tree');
   const id = [...signIns].find(([, s]) => s.email === email && s.site === site)?.[0];
   if (!id) return;
-  await syncSignInHosts(id, { reload: true });
+  const cur = websitesOf(email)[site];
+  if (!cur) return;
+  await browserJson('PUT', `/sessions/${id}/hosts`, { hosts: internalHosts(cur) });
+  if (signIns.has(id)) await browserJson('POST', `/sessions/${id}/reload`);
 }
 
 // Admins may keep a high-risk or internal host blocked so it stays refused and leaves Waiting on you.
 export async function refuseHost(by: Me, site: string, host: string, email = by.email, recheck?: () => void, expectedRev?: string) {
   if (by.role !== 'admin') throw new HttpError(403, 'admins decide website hosts');
-  const before = website(email, site), h = host.trim().toLowerCase(), beforeRev = siteRevision(email, site, before, h);
-  if (expectedRev !== undefined) {
-    if (beforeRev !== expectedRev) throw new HttpError(409, `${site} was replaced or changed; refresh and retry`);
-    if (!Object.hasOwn(before.checks ?? {}, h) || !['high', 'internal'].includes(before.checks![h].verdict))
-      throw new HttpError(409, `${h} is no longer waiting on a decision; refresh and retry`);
-  }
+  const before = website(email, site), h = host.trim().toLowerCase(), beforeId = siteIdentity(before), siteKey = `${email} ${site}`, beforeSiteGen = websiteGenerations.get(siteKey);
+  if (expectedRev !== undefined) assertWaitingDecision(site, before, h, expectedRev);
   if (!h || h.startsWith('*.')) throw new HttpError(400, `${h || '(empty)'}: name an exact host to keep blocked`);
   if (!Object.hasOwn(before.checks ?? {}, h)) await checkHost(h, true);
   recheck?.();
   const w = website(email, site);
-  if (siteRevision(email, site, w, h) !== beforeRev)
+  if (siteIdentity(w) !== beforeId || w.via !== before.via || (w.generation ?? 0) !== (before.generation ?? 0) || websiteGenerations.get(siteKey) !== beforeSiteGen)
     throw new HttpError(409, `${site} was replaced or changed while deciding ${h}; retry`);
-  if (expectedRev !== undefined && (!Object.hasOwn(w.checks ?? {}, h) || !['high', 'internal'].includes(w.checks![h].verdict)))
-    throw new HttpError(409, `${h} is no longer waiting on a decision; refresh and retry`);
+  if (expectedRev !== undefined) assertWaitingDecision(site, w, h, expectedRev);
   if (reached(w).some(p => covers(p, h))) throw new HttpError(409, `${site} already reaches ${h}`);
-  changeWebsite(email, site, { checks: { ...w.checks, [h]: { verdict: 'refused', why: 'An admin kept it blocked.' } }, hostRevs: bumpHostRevs(w.hostRevs, [h]) });
+  changeWebsite(email, site, { checks: { ...w.checks, [h]: { verdict: 'refused', why: 'An admin kept it blocked.' } } });
   changes.emit('change', 'tree');
 }
 
@@ -570,10 +520,10 @@ export async function refuseHost(by: Me, site: string, host: string, email = by.
 export async function removeHost(email: string, site: string, host: string, onMutated?: () => void) {
   const w = website(email, site);
   if (!w.hosts.includes(host)) throw new HttpError(404, `${site} doesn't reach ${host}: beyond its address it reaches ${w.hosts.join(', ') || 'no host'}`);
-  changeWebsite(email, site, { hosts: w.hosts.filter(h => h !== host), checks: { ...w.checks, [host]: { verdict: 'refused', why: 'Its person removed it.' } }, hostRevs: bumpHostRevs(w.hostRevs, [host]) });
+  changeWebsite(email, site, { hosts: w.hosts.filter(h => h !== host), checks: { ...w.checks, [host]: { verdict: 'refused', why: 'Its person removed it.' } } });
   onMutated?.();
   const id = [...signIns].find(([, s]) => s.email === email && s.site === site)?.[0];
-  if (id) await syncSignInHosts(id, { closeOnError: true });
+  if (id) await endSignIn(email, id, false).catch(() => {});
 }
 
 // The hosts a person's website doesn't reach, of those asked for.
@@ -655,23 +605,12 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
 
 // The run holding each person's browser on a website that writes its state back, by person and website, or none for a keepalive's
 // turn or a browser a restart left, and its release.
-type Held = { run?: Browsers; by?: string; released: boolean; onRelease: Set<() => void>; release(): void; waiters: number; closing?: boolean; nudge?: () => boolean };
+type Held = { run?: Browsers; by?: string; released: Promise<void>; release(): void; waiters: number; closing?: boolean; nudge?: () => boolean };
 const held = new Map<string, Held>();
 function hold(extra: Partial<Pick<Held, 'run' | 'by' | 'closing' | 'nudge'>> = {}): Held {
-  const onRelease = new Set<() => void>();
-  const h: Held = {
-    ...extra,
-    released: false,
-    onRelease,
-    waiters: 0,
-    release() {
-      if (h.released) return;
-      h.released = true;
-      for (const wake of onRelease) wake();
-      onRelease.clear();
-    },
-  };
-  return h;
+  let release!: () => void;
+  const released = new Promise<void>(ok => { release = ok; });
+  return { ...extra, released, release, waiters: 0 };
 }
 const IDLE_MS = Number(process.env.RF_BROWSER_IDLE_MS ?? 5 * 60_000);
 
@@ -1735,11 +1674,13 @@ export class Browsers {
   private conns = new Map<Duplex, string>();
   private ended = false;
   private cutted = false;
-  private endListeners = new Set<() => void>();
+  private endedPromise: Promise<void>;
+  private resolveEnd!: () => void;
   shots = 0;
   constructor(inst: Instance, run: number) {
     this.inst = inst;
     this.run = run;
+    this.endedPromise = new Promise<void>(ok => { this.resolveEnd = ok; });
   }
 
   private logExpired(login: string, since: string, site: string, runner: string) {
@@ -1801,23 +1742,15 @@ export class Browsers {
         if (!waited) this.inst.append('server', 'browser', { run: this.run, site, login: email, action: 'wait', held: other.run ? `${tree().series[other.run.inst.seriesId]?.name}/${other.run.inst.label}` : other.by ?? 'keepalive' });
         other.waiters++;
         other.nudge?.();
-        let wake: (() => void) | undefined, onClose: (() => void) | undefined;
+        let onClose: (() => void) | undefined;
         try {
-          await new Promise<void>(ok => {
-            if (other.released || this.ended || conn?.destroyed) return ok();
-            wake = ok;
-            other.onRelease.add(ok);
-            this.endListeners.add(ok);
-            if (conn) {
-              onClose = ok;
-              conn.once('close', ok);
-            }
-          });
+          const connClose = conn ? new Promise<void>(ok => {
+            if (conn.destroyed) return ok();
+            onClose = ok;
+            conn.once('close', ok);
+          }) : undefined;
+          await Promise.race(connClose ? [other.released, this.endedPromise, connClose] : [other.released, this.endedPromise]);
         } finally {
-          if (wake) {
-            other.onRelease.delete(wake);
-            this.endListeners.delete(wake);
-          }
           if (conn && onClose) conn.off('close', onClose);
           other.waiters--;
         }
@@ -1911,16 +1844,11 @@ export class Browsers {
     }, 0);
   }
 
-  private wakeEnd() {
-    for (const wake of this.endListeners) wake();
-    this.endListeners.clear();
-  }
-
   // A stop cuts every connection to the run's browsers; the browsers stay open for the next start to close (reap()).
   cut() {
     this.ended = true;
     this.cutted = true;
-    this.wakeEnd();
+    this.resolveEnd();
     for (const b of this.bySite.values()) {
       clearTimeout(b.idle);
       b.idle = undefined;
@@ -2028,7 +1956,7 @@ export class Browsers {
   // The run ended: its browsers close, and a connection still waiting for its person's browser on a website gets none.
   end() {
     this.ended = true;
-    this.wakeEnd();
+    this.resolveEnd();
     this.close();
     return Promise.all([...this.closing, ...[...this.opening.values()].map(p => p.catch(() => {}))]);
   }
@@ -2160,8 +2088,7 @@ export class Browsers {
 const lastTurn = new Map<string, number>();
 
 export async function keepAlive(now?: Date) {
-  const started = Date.now(), sweep = now ? now.getTime() : started;
-  const atNow = () => new Date(sweep + Math.max(0, Date.now() - started)).toISOString();
+  const sweep = now ? now.getTime() : Date.now(), at = new Date(sweep).toISOString();
   const root = rfDir(), keeping = Object.entries(users()).filter(([email, u]) => { const p = asPerson(email, u); return p && can(p, 'keepalive'); }).map(([email]) => email);
   for (const email of keeping) for (const [site, w] of Object.entries(websitesOf(email))) {
     const key = `${email} ${site}`;
@@ -2172,25 +2099,13 @@ export async function keepAlive(now?: Date) {
     const current = () => {
       const p = asPerson(email), next = websitesOf(email)[site], after = logins(email).find(l => l.id === login.id);
       return rfDir() === root && !!p && can(p, 'keepalive') && !!next && next.url === w.url && next.via === w.via && next.added === w.added && (next.generation ?? 0) === (w.generation ?? 0)
-        && after?.since === login.since && !after.expired && (after.keepalive ?? '') > atNow() && approved(site, email);
+        && after?.since === login.since && !after.expired && (after.keepalive ?? '') > at && approved(site, email);
     };
     if (!current()) continue;
     const other = held.get(key);
     if (other) {
-      other.waiters++;
-      let wake: (() => void) | undefined;
-      try {
-        if (!other.nudge?.()) continue;
-        await new Promise<void>(ok => {
-          if (other.released) return ok();
-          wake = ok;
-          other.onRelease.add(ok);
-        });
-      } finally {
-        if (wake) other.onRelease.delete(wake);
-        other.waiters--;
-      }
-      if (held.has(key) || !current()) continue;
+      if (other.nudge?.()) lastTurn.delete(key);
+      continue;
     }
     const h = w.writeback ? hold() : undefined;
     if (h) held.set(key, h);
