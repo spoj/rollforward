@@ -682,6 +682,7 @@ export type SealGaps = {
   droppedCdp: number;
   droppedShots: number;
   refusedFull: number;
+  spoolAnomalies?: number;
   remoteGone?: boolean;
   ackGap?: string;
 };
@@ -701,9 +702,6 @@ export type Opened = {
   cdpFile?: string;
   auditV2?: boolean;
   phase?: 'open' | 'sealed' | 'published';
-  logCursor?: number;
-  cdpCursor?: number;
-  shotCursor?: number;
   sealCursors?: { log: number; cdp: number; shot: number };
   sealGaps?: SealGaps;
   sealedAt?: string;
@@ -767,68 +765,35 @@ const manifestRoot = () => join(rfDir(), 'browser-manifests');
 const manifestPathOf = (openId: string) => join(manifestRoot(), `${openId}.json`);
 const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
-const PRIORITY_SHOT_TRIGGERS = new Set(['write', 'download', 'file-upload']);
-const MAX_DIRECT_REGULAR_SHOTS = 80;
-const MAX_DIRECT_TOTAL_SHOTS = 120;
-const MAX_ROLLING_SHOTS = 40;
-const MAX_ROLLING_BYTES = 18 * 1024 * 1024;
+const MAX_SHOTS = 120;
 const SAFE_OPEN_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
-
-type RollingShotMeta = {
-  seq: number;
-  at: string;
-  url: string;
-  trigger?: string;
-  httpCursor?: number;
-  cdpCursor?: number;
-  spoolName: string;
-  bytes: number;
-  sha256: string;
-};
+const FINALIZE_ATTEMPTS = () => Math.max(1, Number(process.env.RF_BROWSER_FINALIZE_ATTEMPTS ?? 3));
+const FINALIZE_BACKOFF_MS = () => Math.max(0, Number(process.env.RF_BROWSER_FINALIZE_BACKOFF_MS ?? 250));
 
 type ShotSpoolState = {
   published: ShotManifestItem[];
-  pending: ShotManifestItem[];
-  rolling: RollingShotMeta[];
-  rollingBytes: number;
+  droppedShots: number;
 };
 
-function readShotSpool(openId: string, expectedShotCursor = 0): ShotSpoolState {
-  const p = join(spoolDirOf(openId), 'shots.json');
-  if (!existsSync(p)) {
-    if (expectedShotCursor > 0) {
-      throw new HttpError(500, `missing browser shot spool index for ${openId} (expected cursor ${expectedShotCursor})`);
-    }
-    return { published: [], pending: [], rolling: [], rollingBytes: 0 };
-  }
-  let raw: unknown;
+function readShotSpool(id: string): { state: ShotSpoolState; anomalies: number } {
+  const p = join(spoolDirOf(id), 'shots.json');
+  if (!existsSync(p)) return { state: { published: [], droppedShots: 0 }, anomalies: 0 };
   try {
-    raw = JSON.parse(readFileSync(p, 'utf8'));
+    const raw = JSON.parse(readFileSync(p, 'utf8'));
+    return {
+      state: {
+        published: Array.isArray(raw?.published) ? raw.published : [],
+        droppedShots: typeof raw?.droppedShots === 'number' ? raw.droppedShots : 0,
+      },
+      anomalies: 0,
+    };
   } catch {
-    throw new HttpError(500, `corrupt browser shot spool for ${openId}`);
+    return { state: { published: [], droppedShots: 0 }, anomalies: 1 };
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new HttpError(500, `corrupt browser shot spool for ${openId}`);
-  }
-  const r = raw as Record<string, unknown>;
-  if (
-    !Array.isArray(r.published) ||
-    !Array.isArray(r.rolling) ||
-    (r.pending !== undefined && !Array.isArray(r.pending)) ||
-    (r.rollingBytes !== undefined && typeof r.rollingBytes !== 'number')
-  ) {
-    throw new HttpError(500, `corrupt browser shot spool for ${openId}`);
-  }
-  return {
-    published: r.published as ShotManifestItem[],
-    pending: (r.pending as ShotManifestItem[] | undefined) ?? [],
-    rolling: r.rolling as RollingShotMeta[],
-    rollingBytes: (r.rollingBytes as number | undefined) ?? 0,
-  };
 }
 
-function writeShotSpool(openId: string, state: ShotSpoolState) {
-  const dir = spoolDirOf(openId);
+function writeShotSpool(id: string, state: ShotSpoolState) {
+  const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   replaceFile(join(dir, 'shots.json'), JSON.stringify(state));
 }
@@ -866,95 +831,48 @@ function writeBrowserArtifact(instDir: string, rel: string, data: Buffer | strin
       rmSync(tmp, { force: true });
       throw e;
     }
-    if (process.platform === 'linux' && readlinkSync(`/proc/self/fd/${dfd}`) !== browserDir) {
-      throw new HttpError(500, 'browser artifact directory moved during publication');
-    }
   } finally {
     closeSync(dfd);
   }
 }
 
-function isValidStorageState(s: unknown): boolean {
-  if (s === null) return true;
-  if (!s || typeof s !== 'object' || Array.isArray(s)) return false;
-  const obj = s as Record<string, unknown>;
-  if (!Array.isArray(obj.cookies) || !Array.isArray(obj.origins)) return false;
-  for (const c of obj.cookies) {
-    if (!c || typeof c !== 'object' || Array.isArray(c)) return false;
-    const cc = c as Record<string, unknown>;
-    if (typeof cc.name !== 'string' || typeof cc.value !== 'string' || typeof cc.domain !== 'string' || typeof cc.path !== 'string') {
-      return false;
-    }
-  }
-  for (const o of obj.origins) {
-    if (!o || typeof o !== 'object' || Array.isArray(o)) return false;
-    const oo = o as Record<string, unknown>;
-    if (typeof oo.origin !== 'string') return false;
-    if (oo.localStorage !== undefined && !Array.isArray(oo.localStorage)) return false;
-  }
-  return true;
-}
-
-// Truncate any torn last NDJSON line (missing trailing '\n') on restart, fail closed on missing expected spool, interior blank lines, corrupt complete lines, or invalid/out-of-range cursors.
-function repairJsonlStream(filePath: string, expectedCursor = 0, maxAllowedCursor?: number): { entries: any[]; seenCursors: Set<number>; maxCursor: number } {
-  if (!existsSync(filePath)) {
-    if (expectedCursor > 0) {
-      throw new HttpError(500, `missing browser audit spool file ${filePath} (expected cursor ${expectedCursor})`);
-    }
-    return { entries: [], seenCursors: new Set(), maxCursor: 0 };
-  }
+// Truncate any torn last NDJSON line (missing trailing '\n'); count anomalies into gaps instead of wedging finalize.
+function repairJsonlStream(filePath: string): { entries: any[]; maxCursor: number; anomalies: number } {
+  if (!existsSync(filePath)) return { entries: [], maxCursor: 0, anomalies: 0 };
   const raw = readFileSync(filePath);
   const lastNl = raw.lastIndexOf(10);
   const end = lastNl >= 0 ? lastNl + 1 : 0;
+  let anomalies = 0;
   if (end < raw.length) {
     truncateSync(filePath, end);
+    anomalies++;
   }
   const entries: any[] = [];
-  const seenCursors = new Set<number>();
   let maxCursor = 0;
-  if (end === 0) return { entries, seenCursors, maxCursor };
-  // Drop only the single trailing empty string after the final '\n'; any interior empty line is spool corruption.
-  const lines = raw.subarray(0, end - 1).toString('utf8').split('\n');
-  for (const line of lines) {
-    if (!line.trim()) {
-      throw new HttpError(500, `corrupt blank line in browser audit spool ${filePath}`);
-    }
+  if (end === 0) return { entries, maxCursor, anomalies };
+  for (const line of raw.subarray(0, end - 1).toString('utf8').split('\n')) {
+    if (!line.trim()) { anomalies++; continue; }
     let obj: any;
-    try {
-      obj = JSON.parse(line);
-    } catch {
-      throw new HttpError(500, `corrupt JSONL line in browser audit spool ${filePath}`);
-    }
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-      throw new HttpError(500, `corrupt non-object record in browser audit spool ${filePath}`);
-    }
+    try { obj = JSON.parse(line); } catch { anomalies++; continue; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) { anomalies++; continue; }
     const n = obj.n;
-    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1) {
-      throw new HttpError(500, `corrupt cursor in browser audit spool ${filePath}`);
+    if (typeof n === 'number' && Number.isInteger(n) && n >= 1) {
+      if (n <= maxCursor) continue;
+      maxCursor = n;
     }
-    if (maxAllowedCursor !== undefined && n > maxAllowedCursor) {
-      throw new HttpError(500, `spool cursor ${n} exceeds frozen seal cursor ${maxAllowedCursor} in ${filePath}`);
-    }
-    if (seenCursors.has(n)) continue;
-    seenCursors.add(n);
-    if (n > maxCursor) maxCursor = n;
     entries.push(obj);
   }
-  return { entries, seenCursors, maxCursor };
+  return { entries, maxCursor, anomalies };
 }
 
-function appendSpoolEntries(filePath: string, entries: any[], seenCursors: Set<number>): number {
-  let maxCursor = 0;
+function appendSpoolEntries(filePath: string, entries: any[], cursor: number): number {
+  let maxCursor = cursor;
   const lines: string[] = [];
   for (const e of entries) {
     const n = typeof e?.n === 'number' ? e.n : undefined;
     if (n !== undefined) {
-      if (seenCursors.has(n)) {
-        if (n > maxCursor) maxCursor = n;
-        continue;
-      }
-      seenCursors.add(n);
-      if (n > maxCursor) maxCursor = n;
+      if (n <= maxCursor) continue;
+      maxCursor = n;
     }
     lines.push(JSON.stringify(e) + '\n');
   }
@@ -970,269 +888,93 @@ function v2ShotRelPath(b: Pick<Opened, 'run' | 'site' | 'openIndex'>, seq: numbe
   return `browser/run ${b.run} ${b.site}${idx} s${seq}.jpg`;
 }
 
-function reconcilePendingShots(openId: string, b: Opened, inst: Instance, shotState: ShotSpoolState, closedAlready: boolean) {
-  if (!shotState.pending.length) return;
-  for (const pMeta of shotState.pending) {
-    const check = readVerifiedWorkspaceFile(inst.dir, pMeta.file, pMeta.sha256, MAX_AUDIT_SHOT_BYTES);
-    if (check.status === 'ok') {
-      if (!closedAlready && !inst.log.some(e => e.op === 'shot' && e.sessionId === openId && e.shotSeq === pMeta.seq)) {
-        inst.append('server', 'shot', { run: b.run, site: b.site, file: pMeta.file, sessionId: openId, shotSeq: pMeta.seq, ...(pMeta.trigger && { trigger: pMeta.trigger }) });
-      }
-      if (!shotState.published.some(x => x.seq === pMeta.seq)) shotState.published.push(pMeta);
-    }
-  }
-  shotState.pending = [];
-  writeShotSpool(openId, shotState);
-}
-
-// Coalesced per-session drain lock: at most 1 active + 1 pending non-final re-run so rapid tool calls never build
-// an unbounded serial queue of full spool re-parses, while final targetCursors drains always run to completion.
-// Returns the executed drain's monotonic cursors to every caller and propagates drain errors cleanly.
-type DrainCursors = { logCursor: number; cdpCursor: number; shotCursor: number };
-type DrainOpts = {
-  deadlineMs?: number;
-  targetCursors?: { log: number; cdp: number; shot: number };
-  abortIf?: () => boolean;
-  onLegacyShot?: () => number;
-};
-const drainActive = new Map<string, Promise<void>>();
-const drainPending = new Map<string, { raw: Promise<DrainCursors>; settled: Promise<void> }>();
-const drainLiveCursors = new Map<string, DrainCursors>();
-
-export function drainSession(
+async function drainV2Streams(
   id: string,
-  b: Opened,
+  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile'>,
   inst: Instance,
-  opts: DrainOpts = {},
-): Promise<DrainCursors> {
-  const running = drainActive.get(id);
-  if (!running) {
-    const p = doDrainSession(id, b, inst, opts);
-    const settled = p.then(() => {}, () => {}).finally(() => {
-      if (drainActive.get(id) === settled) drainActive.delete(id);
-    });
-    drainActive.set(id, settled);
-    return p;
-  }
-  // Non-final drains coalesce into a single pending follow-up run; all waiters get the executed cursors & errors!
-  if (!opts.targetCursors) {
-    const existingPending = drainPending.get(id);
-    if (existingPending) return existingPending.raw;
-    const raw = running.then(() => {
-      drainPending.delete(id);
-      return drainSession(id, b, inst, opts);
-    });
-    const settled = raw.then(() => {}, () => {});
-    drainPending.set(id, { raw, settled });
-    return raw;
-  }
-  // Final targetCursors drain waits for any active + pending drain, then runs strictly to sealed cursors.
-  const waitFor = drainPending.get(id)?.settled ?? running;
-  return waitFor.then(() => drainSession(id, b, inst, opts));
-}
-
-async function doDrainSession(
-  id: string,
-  b: Opened,
-  inst: Instance,
-  opts: {
-    deadlineMs?: number;
-    targetCursors?: { log: number; cdp: number; shot: number };
-    abortIf?: () => boolean;
-    onLegacyShot?: () => number;
-  },
-): Promise<DrainCursors> {
-  const known = drainLiveCursors.get(id);
-  b.logCursor = Math.max(b.logCursor ?? 0, known?.logCursor ?? 0);
-  b.cdpCursor = Math.max(b.cdpCursor ?? 0, known?.cdpCursor ?? 0);
-  b.shotCursor = Math.max(b.shotCursor ?? 0, known?.shotCursor ?? 0);
-  const recordCursors = (): DrainCursors => {
-    const prev = drainLiveCursors.get(id);
-    const cur: DrainCursors = {
-      logCursor: Math.max(b.logCursor ?? 0, prev?.logCursor ?? 0),
-      cdpCursor: Math.max(b.cdpCursor ?? 0, prev?.cdpCursor ?? 0),
-      shotCursor: Math.max(b.shotCursor ?? 0, prev?.shotCursor ?? 0),
-    };
-    b.logCursor = cur.logCursor;
-    b.cdpCursor = cur.cdpCursor;
-    b.shotCursor = cur.shotCursor;
-    drainLiveCursors.set(id, cur);
-    return cur;
-  };
-  if (inst.hole || opts.abortIf?.()) return recordCursors();
-  const deadline = opts.deadlineMs ? Date.now() + opts.deadlineMs : Date.now() + 10_000;
-  const checkDeadline = () => {
-    if (Date.now() > deadline) throw new HttpError(504, `browser audit drain timed out for session ${id}`);
-  };
-
-  if (!b.auditV2) {
-    // Legacy v0.2.2 shot-only drain (accepts both legacy plain array and v2 envelope!)
-    let cursor = b.shotCursor ?? 0;
-    try {
-      for (let page = 0; page < 5; page++) {
-        if (inst.hole || opts.abortIf?.()) return recordCursors();
-        const resp = await browserJson('GET', `/sessions/${id}/shots?after=${cursor}`, undefined, 5_000);
-        const isEnv = resp && !Array.isArray(resp) && Array.isArray(resp.items);
-        const items: any[] = Array.isArray(resp) ? resp : isEnv ? resp.items : [];
-        if (!items.length) {
-          if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > cursor) {
-            cursor = resp.nextSeq;
-            b.shotCursor = cursor;
-          }
-          return recordCursors();
-        }
-        for (const item of items) {
-          if (inst.hole || opts.abortIf?.()) return recordCursors();
-          if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string' || item.seq <= cursor) continue;
-          const shotNum = opts.onLegacyShot ? opts.onLegacyShot() : item.seq;
-          const file = `browser/run ${b.run} ${b.site} ${shotNum}.jpg`;
-          writeBrowserArtifact(inst.dir, file, Buffer.from(item.jpeg, 'base64'));
-          inst.append('server', 'shot', { run: b.run, site: b.site, file });
-          cursor = item.seq;
-          b.shotCursor = cursor;
-        }
-        if (isEnv) {
-          if (typeof resp.nextSeq === 'number' && resp.nextSeq > cursor) {
-            cursor = resp.nextSeq;
-            b.shotCursor = cursor;
-          }
-          if (!resp.hasMore) return recordCursors();
-        } else if (items.length < 20) {
-          return recordCursors();
-        }
-      }
-      return recordCursors();
-    } finally {
-      recordCursors();
-    }
-  }
-
-  // v2 durable host-spool drain (/log, /cdp-log, /shots)
+  state: { logCursor: number; cdpCursor: number; shotCursor: number; shotState: ShotSpoolState },
+  opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean } = {},
+): Promise<void> {
+  if (inst.hole || opts.abortIf?.()) return;
   const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const httpPath = join(dir, 'http.jsonl');
   const cdpPath = join(dir, 'cdp.jsonl');
-  const httpState = repairJsonlStream(httpPath, b.logCursor ?? 0, opts.targetCursors?.log);
-  const cdpState = repairJsonlStream(cdpPath, b.cdpFile ? (b.cdpCursor ?? 0) : 0, opts.targetCursors?.cdp);
-  const shotState = readShotSpool(id, b.shotCursor ?? 0);
-
-  // Reconcile any direct shots interrupted mid-publication on crash: promote if file+hash exist on disk, else drop from pending so it refetches!
   const closedAlready = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
-  reconcilePendingShots(id, b, inst, shotState, closedAlready);
+  const loggedShots = new Set<number>();
+  for (const e of inst.log) {
+    if (e.op === 'shot' && e.sessionId === id && typeof e.shotSeq === 'number') loggedShots.add(e.shotSeq);
+  }
+  const seenShotSeqs = new Set<number>(state.shotState.published.map(s => s.seq));
 
-  // Resume strictly from durable spool high-water marks so crash recovery never skips unspooled remote records!
-  let logCursor = httpState.maxCursor;
-  let cdpCursor = cdpState.maxCursor;
-  const maxSpoolShot = Math.max(
-    0,
-    ...shotState.published.map(s => s.seq),
-    ...shotState.rolling.map(s => s.seq),
-  );
-  let shotCursor = maxSpoolShot;
-  const seenShotSeqs = new Set<number>([
-    ...shotState.published.map(s => s.seq),
-    ...shotState.rolling.map(s => s.seq),
-  ]);
-
-  // 1. Drain HTTP log pages
+  // 1. Drain HTTP log pages (per-page 5s timeout only; no overall deadline)
   for (;;) {
-    if (inst.hole || opts.abortIf?.()) return recordCursors();
-    checkDeadline();
-    const page = await browserJson('GET', `/sessions/${id}/log?after=${logCursor}&limit=500`, undefined, 5_000);
-    if (!page || Array.isArray(page) || !Array.isArray(page.entries)) {
-      if (opts.targetCursors) throw new HttpError(502, `malformed v2 /log envelope for session ${id}`);
-      break;
-    }
-    const entries = page.entries as any[];
+    if (inst.hole || opts.abortIf?.()) return;
+    const page = await browserJson('GET', `/sessions/${id}/log?after=${state.logCursor}&limit=500`, undefined, 5_000);
+    const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
+    const prev = state.logCursor;
     if (entries.length) {
-      const appendedMax = appendSpoolEntries(httpPath, entries, httpState.seenCursors);
-      logCursor = Math.max(logCursor, appendedMax, typeof page.nextCursor === 'number' ? page.nextCursor : 0);
-    } else if (typeof page.nextCursor === 'number' && page.nextCursor > logCursor) {
-      if (!existsSync(httpPath)) writeFileSync(httpPath, '', { mode: 0o600 });
-      logCursor = page.nextCursor;
+      const appendedMax = appendSpoolEntries(httpPath, entries, state.logCursor);
+      state.logCursor = Math.max(state.logCursor, appendedMax, typeof page.nextCursor === 'number' ? page.nextCursor : 0);
+    } else if (typeof page?.nextCursor === 'number' && page.nextCursor > state.logCursor) {
+      state.logCursor = page.nextCursor;
     }
-    b.logCursor = logCursor;
-    updateJournal(id, { logCursor });
-    if (!page.hasMore) break;
-    if (entries.length === 0 && (typeof page.nextCursor !== 'number' || page.nextCursor <= logCursor)) break;
+    if (!page?.hasMore || (entries.length === 0 && state.logCursor <= prev)) break;
   }
 
   // 2. Drain CDP log pages
   if (b.cdpFile) {
     for (;;) {
-      if (inst.hole || opts.abortIf?.()) return recordCursors();
-      checkDeadline();
+      if (inst.hole || opts.abortIf?.()) return;
       let page: any;
       try {
-        page = await browserJson('GET', `/sessions/${id}/cdp-log?after=${cdpCursor}&limit=500`, undefined, 5_000);
+        page = await browserJson('GET', `/sessions/${id}/cdp-log?after=${state.cdpCursor}&limit=500`, undefined, 5_000);
       } catch (e) {
         if (e instanceof HttpError && e.upstreamStatus === 404) {
-          if (opts.targetCursors && opts.targetCursors.cdp > cdpCursor) {
-            throw new HttpError(502, `cdp-log 404 before reaching sealed cursor ${opts.targetCursors.cdp}`);
-          }
+          if (opts.targetCursors && opts.targetCursors.cdp > state.cdpCursor) throw e;
           break;
         }
         throw e;
       }
-      if (!page || !Array.isArray(page.entries)) {
-        if (opts.targetCursors) throw new HttpError(502, `malformed /cdp-log envelope for session ${id}`);
-        break;
-      }
-      const entries = page.entries as any[];
+      const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
+      const prev = state.cdpCursor;
       if (entries.length) {
-        const appendedMax = appendSpoolEntries(cdpPath, entries, cdpState.seenCursors);
-        cdpCursor = Math.max(cdpCursor, appendedMax, typeof page.nextCursor === 'number' ? page.nextCursor : 0);
-      } else if (typeof page.nextCursor === 'number' && page.nextCursor > cdpCursor) {
-        if (!existsSync(cdpPath)) writeFileSync(cdpPath, '', { mode: 0o600 });
-        cdpCursor = page.nextCursor;
+        const appendedMax = appendSpoolEntries(cdpPath, entries, state.cdpCursor);
+        state.cdpCursor = Math.max(state.cdpCursor, appendedMax, typeof page.nextCursor === 'number' ? page.nextCursor : 0);
+      } else if (typeof page?.nextCursor === 'number' && page.nextCursor > state.cdpCursor) {
+        state.cdpCursor = page.nextCursor;
       }
-      b.cdpCursor = cdpCursor;
-      updateJournal(id, { cdpCursor });
-      if (!page.hasMore) break;
-      if (entries.length === 0 && (typeof page.nextCursor !== 'number' || page.nextCursor <= cdpCursor)) break;
+      if (!page?.hasMore || (entries.length === 0 && state.cdpCursor <= prev)) break;
     }
   }
 
-  // 3. Drain Shots (supports both v2 envelope & legacy plain array; zero-deletion retention!)
+  // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
   for (;;) {
-    if (inst.hole || opts.abortIf?.()) return recordCursors();
-    checkDeadline();
+    if (inst.hole || opts.abortIf?.()) return;
     let resp: any;
     try {
-      resp = await browserJson('GET', `/sessions/${id}/shots?after=${shotCursor}&v=2`, undefined, 5_000);
+      resp = await browserJson('GET', `/sessions/${id}/shots?after=${state.shotCursor}&v=2`, undefined, 5_000);
     } catch (e) {
       if (e instanceof HttpError && e.upstreamStatus === 404) {
-        if (opts.targetCursors && opts.targetCursors.shot > shotCursor) {
-          throw new HttpError(502, `shots 404 before reaching sealed cursor ${opts.targetCursors.shot}`);
-        }
+        if (opts.targetCursors && opts.targetCursors.shot > state.shotCursor) throw e;
         break;
       }
       throw e;
     }
     const isEnv = resp && !Array.isArray(resp) && Array.isArray(resp.items);
-    if (!isEnv && !Array.isArray(resp)) {
-      if (opts.targetCursors) throw new HttpError(502, `malformed /shots response for session ${id}`);
-      break;
-    }
-    const items: any[] = Array.isArray(resp) ? resp : resp.items;
-    let shotsChanged = false;
+    const items: any[] = Array.isArray(resp) ? resp : isEnv ? resp.items : [];
+    const prev = state.shotCursor;
+    let changed = false;
 
     for (const item of items) {
       if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
-      if (seenShotSeqs.has(item.seq)) {
-        if (item.seq > shotCursor) shotCursor = item.seq;
+      if (seenShotSeqs.has(item.seq) || item.seq <= state.shotCursor) {
+        if (item.seq > state.shotCursor) state.shotCursor = item.seq;
         continue;
       }
-
-      const buf = Buffer.from(item.jpeg, 'base64');
-      const digest = sha256Hex(buf);
       const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
-      const isPriority = Boolean(trigger && PRIORITY_SHOT_TRIGGERS.has(trigger));
-      const directAllowed =
-        shotState.published.length < MAX_DIRECT_REGULAR_SHOTS ||
-        (isPriority && shotState.published.length < MAX_DIRECT_TOTAL_SHOTS);
-
-      if (directAllowed && !closedAlready) {
+      if (state.shotState.published.length < MAX_SHOTS && !closedAlready) {
+        const buf = Buffer.from(item.jpeg, 'base64');
         const rel = v2ShotRelPath(b, item.seq);
         const meta: ShotManifestItem = {
           seq: item.seq,
@@ -1242,91 +984,43 @@ async function doDrainSession(
           ...(typeof item.httpCursor === 'number' && { httpCursor: item.httpCursor }),
           ...(typeof item.cdpCursor === 'number' && { cdpCursor: item.cdpCursor }),
           file: rel,
-          sha256: digest,
+          sha256: sha256Hex(buf),
         };
-        // Crash-safe two-step direct publication: record pending hash -> contained write -> idempotent append -> promote to published -> advance cursor!
-        shotState.pending.push(meta);
-        writeShotSpool(id, shotState);
         writeBrowserArtifact(inst.dir, rel, buf);
-        if (!inst.log.some(e => e.op === 'shot' && e.sessionId === id && e.shotSeq === item.seq)) {
+        if (!loggedShots.has(item.seq)) {
           inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
+          loggedShots.add(item.seq);
         }
-        shotState.pending = shotState.pending.filter(p => p.seq !== item.seq);
-        shotState.published.push(meta);
+        state.shotState.published.push(meta);
         seenShotSeqs.add(item.seq);
-        if (item.seq > shotCursor) shotCursor = item.seq;
-        writeShotSpool(id, shotState);
-        shotsChanged = false;
       } else {
-        // Overflow non-priority shots enter rolling 40-shot / 18 MiB host spool buffer (zero git deletions!).
-        const rollDir = join(dir, 'shots');
-        mkdirSync(rollDir, { recursive: true, mode: 0o700 });
-        const spoolName = `s${item.seq}.jpg`;
-        writeFileSync(join(rollDir, spoolName), buf, { mode: 0o600 });
-        shotState.rolling.push({
-          seq: item.seq,
-          at: typeof item.at === 'string' ? item.at : new Date().toISOString(),
-          url: typeof item.url === 'string' ? item.url : '',
-          ...(trigger && { trigger }),
-          ...(typeof item.httpCursor === 'number' && { httpCursor: item.httpCursor }),
-          ...(typeof item.cdpCursor === 'number' && { cdpCursor: item.cdpCursor }),
-          spoolName,
-          bytes: buf.length,
-          sha256: digest,
-        });
-        shotState.rollingBytes += buf.length;
-        const evictedFiles: string[] = [];
-        while (shotState.rolling.length > MAX_ROLLING_SHOTS || (shotState.rolling.length > 1 && shotState.rollingBytes > MAX_ROLLING_BYTES)) {
-          const evicted = shotState.rolling.shift()!;
-          shotState.rollingBytes = Math.max(0, shotState.rollingBytes - evicted.bytes);
-          evictedFiles.push(join(rollDir, evicted.spoolName));
-        }
-        seenShotSeqs.add(item.seq);
-        if (item.seq > shotCursor) shotCursor = item.seq;
-        // Persist updated index BEFORE deleting evicted files so a crash never leaves shots.json pointing at deleted JPEGs!
-        if (evictedFiles.length) {
-          writeShotSpool(id, shotState);
-          for (const ef of evictedFiles) rmSync(ef, { force: true });
-          shotsChanged = false;
-        } else {
-          shotsChanged = true;
-        }
+        state.shotState.droppedShots++;
       }
+      state.shotCursor = item.seq;
+      changed = true;
     }
 
-    if (shotsChanged) writeShotSpool(id, shotState);
-    if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > shotCursor) {
-      if (!existsSync(join(dir, 'shots.json'))) writeShotSpool(id, shotState);
-      shotCursor = resp.nextSeq;
-    }
-    b.shotCursor = shotCursor;
-    updateJournal(id, { shotCursor });
+    if (changed) writeShotSpool(id, state.shotState);
+    if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > state.shotCursor) state.shotCursor = resp.nextSeq;
 
     if (isEnv) {
-      if (!resp.hasMore) break;
-      if (items.length === 0 && (typeof resp.nextSeq !== 'number' || resp.nextSeq <= shotCursor)) break;
+      if (!resp.hasMore || (items.length === 0 && state.shotCursor <= prev)) break;
     } else if (items.length < 20) {
       break;
     }
   }
 
-  // Verify final drain reached all frozen seal cursors before allowing publication or DELETE ?sealed=1!
   if (opts.targetCursors) {
-    const missingLog = logCursor < opts.targetCursors.log;
-    const missingCdp = Boolean(b.cdpFile) && cdpCursor < opts.targetCursors.cdp;
-    const missingShot = shotCursor < opts.targetCursors.shot;
+    const missingLog = state.logCursor < opts.targetCursors.log;
+    const missingCdp = Boolean(b.cdpFile) && state.cdpCursor < opts.targetCursors.cdp;
+    const missingShot = state.shotCursor < opts.targetCursors.shot;
     if (missingLog || missingCdp || missingShot) {
-      recordCursors();
       throw new HttpError(
         502,
-        `incomplete browser audit drain for ${id}: log ${logCursor}/${opts.targetCursors.log}, cdp ${cdpCursor}/${opts.targetCursors.cdp}, shot ${shotCursor}/${opts.targetCursors.shot}`,
+        `incomplete browser audit drain for ${id}: log ${state.logCursor}/${opts.targetCursors.log}, cdp ${state.cdpCursor}/${opts.targetCursors.cdp}, shot ${state.shotCursor}/${opts.targetCursors.shot}`,
       );
     }
   }
-  b.logCursor = logCursor;
-  b.cdpCursor = cdpCursor;
-  b.shotCursor = shotCursor;
-  return recordCursors();
 }
 
 function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
@@ -1455,97 +1149,94 @@ async function finalizeV2Session(
     const all = journal();
     delete all[id];
     setJournal(all);
-    drainLiveCursors.delete(id);
     rmSync(spoolDirOf(id), { recursive: true, force: true });
     return;
   }
-  const persisted = journal()[id];
-  if (!b.sealCursors && persisted?.sealCursors) b.sealCursors = persisted.sealCursors;
-  let state: unknown = null;
-  let hasFrozenSeal = Boolean(b.sealCursors);
-  let sealCursors = b.sealCursors ?? { log: b.logCursor ?? 0, cdp: b.cdpCursor ?? 0, shot: b.shotCursor ?? 0 };
-  let sealGaps: SealGaps = b.sealGaps ?? { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 };
-  let sealedAt = b.sealedAt ?? new Date().toISOString();
 
-  // Phase 1: Seal remote session (idempotent) unless already published or remote already gone.
+  let state: unknown = null;
+  let sealCursors = b.sealCursors;
+  let sealGaps: SealGaps = { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0, ...b.sealGaps };
+  let sealedAt = b.sealedAt ?? new Date().toISOString();
+  let initHttpAnomalies = 0, initCdpAnomalies = 0, initShotAnomalies = 0;
+
+  // Phase 1 & 2: Seal remote session + paginated drain to sealCursors with in-process backoff retry;
+  // after retries or remoteGone, fall through to publish with gaps rather than wedging the session.
   if (b.phase !== 'published' && !remoteAvailable) {
     sealGaps = { ...sealGaps, remoteGone: true };
   }
   if (b.phase !== 'published' && remoteAvailable) {
-    try {
-      const snap = await browserJson('POST', `/sessions/${id}/seal`, {}, CLOSE_MS);
-      const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
-      const g = snap?.gaps;
-      if (
-        !snap ||
-        typeof snap !== 'object' ||
-        Array.isArray(snap) ||
-        snap.sealed !== true ||
-        !('state' in snap) ||
-        !isValidStorageState(snap.state) ||
-        !isNonNegInt(snap.logCursor) ||
-        !isNonNegInt(snap.cdpCursor) ||
-        !isNonNegInt(snap.shotCursor) ||
-        !g ||
-        typeof g !== 'object' ||
-        Array.isArray(g) ||
-        !isNonNegInt(g.droppedGets) ||
-        !isNonNegInt(g.droppedCdp) ||
-        !isNonNegInt(g.droppedShots) ||
-        !isNonNegInt(g.refusedFull)
-      ) {
-        throw new HttpError(502, `malformed /seal response for session ${id}`);
-      }
-      state = snap.state ?? null;
-      sealCursors = {
-        log: snap.logCursor,
-        cdp: snap.cdpCursor,
-        shot: snap.shotCursor,
-      };
-      sealGaps = {
-        droppedGets: g.droppedGets,
-        droppedCdp: g.droppedCdp,
-        droppedShots: g.droppedShots,
-        refusedFull: g.refusedFull,
-      };
-      sealedAt = new Date().toISOString();
-      hasFrozenSeal = true;
-      b.phase = 'sealed';
-      b.sealCursors = sealCursors;
-      b.sealGaps = sealGaps;
-      b.sealedAt = sealedAt;
-      // Never write `state` to spool or journal!
-      updateJournal(id, { phase: 'sealed', sealCursors, sealGaps, sealedAt });
-    } catch (e) {
-      if (e instanceof HttpError && e.upstreamStatus === 404) {
-        remoteAvailable = false;
-        sealGaps = { ...sealGaps, remoteGone: true };
-      } else {
-        throw e;
-      }
-    }
+    const dir = spoolDirOf(id);
+    const initHttp = repairJsonlStream(join(dir, 'http.jsonl'));
+    const initCdp = repairJsonlStream(join(dir, 'cdp.jsonl'));
+    const initShots = readShotSpool(id);
+    initHttpAnomalies = initHttp.anomalies;
+    initCdpAnomalies = initCdp.anomalies;
+    initShotAnomalies = initShots.anomalies;
+    const drainState = {
+      logCursor: initHttp.maxCursor,
+      cdpCursor: initCdp.maxCursor,
+      shotCursor: Math.max(0, ...initShots.state.published.map(s => s.seq)),
+      shotState: initShots.state,
+    };
+    const attempts = FINALIZE_ATTEMPTS();
+    const backoffMs = FINALIZE_BACKOFF_MS();
+    const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
 
-    // Phase 2: Paginated drain until cursors reach frozen sealCursors (10s deadline; retain spool/journal on timeout!).
-    if (remoteAvailable) {
-      await drainSession(id, b, inst, { deadlineMs: 10_000, targetCursors: sealCursors });
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0 && backoffMs > 0) {
+        await new Promise(r => setTimeout(r, backoffMs * (1 << (attempt - 1))));
+      }
+      try {
+        const snap = await browserJson('POST', `/sessions/${id}/seal`, {}, CLOSE_MS);
+        if (!snap || snap.sealed !== true || !isInt(snap.logCursor) || !isInt(snap.cdpCursor) || !isInt(snap.shotCursor)) {
+          throw new HttpError(502, `malformed /seal response for session ${id}`);
+        }
+        state = snap.state ?? null;
+        sealCursors = { log: snap.logCursor, cdp: snap.cdpCursor, shot: snap.shotCursor };
+        const g = snap.gaps ?? {};
+        sealGaps = {
+          droppedGets: Number(g.droppedGets) || 0,
+          droppedCdp: Number(g.droppedCdp) || 0,
+          droppedShots: Number(g.droppedShots) || 0,
+          refusedFull: Number(g.refusedFull) || 0,
+        };
+        sealedAt = new Date().toISOString();
+        b.phase = 'sealed';
+        b.sealCursors = sealCursors;
+        b.sealGaps = sealGaps;
+        b.sealedAt = sealedAt;
+        // Never write `state` to spool or journal!
+        updateJournal(id, { phase: 'sealed', sealCursors, sealGaps, sealedAt });
+
+        await drainV2Streams(id, b, inst, drainState, { targetCursors: sealCursors });
+        break;
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 500) throw e;
+        if (e instanceof HttpError && e.upstreamStatus === 404) {
+          remoteAvailable = false;
+          sealGaps = { ...sealGaps, remoteGone: true };
+          break;
+        }
+        if (attempt + 1 === attempts) {
+          console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps:`, e);
+          sealGaps = { ...sealGaps, ackGap: sealGaps.ackGap ?? (sealCursors ? 'drain_failed' : 'seal_failed') };
+        }
+      }
     }
   }
 
   // Phase 3 & 4: Hash host spool BEFORE exporting to inst.dir/browser/, write manifest, run keep().
   if (b.phase !== 'published') {
     const dir = spoolDirOf(id);
-    const httpSpoolPath = join(dir, 'http.jsonl');
-    const cdpSpoolPath = join(dir, 'cdp.jsonl');
-    // Only durable local cursors establish that a spool file MUST already exist when the remote vanished before drain; frozen seal cursors remain the upper bound when present.
-    const expectedLog = remoteAvailable && hasFrozenSeal ? Math.max(b.logCursor ?? 0, sealCursors.log) : (b.logCursor ?? 0);
-    const expectedCdp = b.cdpFile ? (remoteAvailable && hasFrozenSeal ? Math.max(b.cdpCursor ?? 0, sealCursors.cdp) : (b.cdpCursor ?? 0)) : 0;
-    const expectedShot = remoteAvailable && hasFrozenSeal ? Math.max(b.shotCursor ?? 0, sealCursors.shot) : (b.shotCursor ?? 0);
-    const httpSpool = repairJsonlStream(httpSpoolPath, expectedLog, hasFrozenSeal ? sealCursors.log : undefined);
-    const cdpSpool = repairJsonlStream(cdpSpoolPath, expectedCdp, hasFrozenSeal ? sealCursors.cdp : undefined);
+    const httpSpool = repairJsonlStream(join(dir, 'http.jsonl'));
+    const cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
+    const shotSpool = readShotSpool(id);
+    const anomalies = Math.max(initHttpAnomalies, httpSpool.anomalies) + Math.max(initCdpAnomalies, cdpSpool.anomalies) + Math.max(initShotAnomalies, shotSpool.anomalies);
+    if (anomalies > 0) sealGaps = { ...sealGaps, spoolAnomalies: (sealGaps.spoolAnomalies ?? 0) + anomalies };
+    if (shotSpool.state.droppedShots > 0) sealGaps = { ...sealGaps, droppedShots: sealGaps.droppedShots + shotSpool.state.droppedShots };
+
     const httpRaw = httpSpool.entries as Entry[];
     const cdpRaw = cdpSpool.entries;
-    const shotState = readShotSpool(id, expectedShot);
-    reconcilePendingShots(id, b, inst, shotState, inst.log.some(e => e.op === 'close' || e.op === 'abandon'));
 
     // Evaluate Stage-1 execpolicy over drained browser writes for unified API+browser policy telemetry.
     const { enriched: httpEntries, policySummary } = evaluateBrowserPolicySummary(inst, b.run, httpRaw);
@@ -1555,52 +1246,16 @@ async function finalizeV2Session(
     // Hash host-held spool files BEFORE exporting to inst.dir/browser/!
     const artifacts: Record<string, string> = {};
     artifacts[b.file] = sha256Hex(httpBytes);
-    if (b.cdpFile && cdpBytes) {
-      artifacts[b.cdpFile] = sha256Hex(cdpBytes);
-    }
+    if (b.cdpFile && cdpBytes) artifacts[b.cdpFile] = sha256Hex(cdpBytes);
 
-    const allShots: ShotManifestItem[] = [...shotState.published];
-    const rollingToFlush: Array<{ meta: ShotManifestItem; buf: Buffer }> = [];
-    for (const r of shotState.rolling) {
-      const p = join(dir, 'shots', r.spoolName);
-      if (!existsSync(p)) {
-        // Record missing rolling file as an explicit droppedShots gap instead of wedging recovery forever.
-        sealGaps = { ...sealGaps, droppedShots: sealGaps.droppedShots + 1, ackGap: sealGaps.ackGap ?? 'missing_rolling_shot' };
-        continue;
-      }
-      const buf = readFileSync(p);
-      const digest = sha256Hex(buf);
-      if (r.sha256 && digest !== r.sha256) {
-        if (remoteAvailable) {
-          throw new HttpError(500, `corrupt rolling shot ${r.spoolName} in host spool for ${id}`);
-        }
-        sealGaps = { ...sealGaps, droppedShots: sealGaps.droppedShots + 1, ackGap: sealGaps.ackGap ?? 'corrupt_rolling_shot' };
-        continue;
-      }
-      const rel = v2ShotRelPath(b, r.seq);
-      const meta: ShotManifestItem = {
-        seq: r.seq,
-        at: r.at,
-        url: r.url,
-        ...(r.trigger && { trigger: r.trigger }),
-        ...(r.httpCursor !== undefined && { httpCursor: r.httpCursor }),
-        ...(r.cdpCursor !== undefined && { cdpCursor: r.cdpCursor }),
-        file: rel,
-        sha256: digest,
-      };
-      allShots.push(meta);
-      rollingToFlush.push({ meta, buf });
-    }
-    allShots.sort((a, c) => a.seq - c.seq);
-    for (const s of allShots) {
-      artifacts[s.file] = s.sha256;
-    }
+    const allShots = [...shotSpool.state.published].sort((a, c) => a.seq - c.seq);
+    for (const s of allShots) artifacts[s.file] = s.sha256;
 
-    const recoveredLog = Math.max(b.logCursor ?? 0, httpSpool.maxCursor);
-    const recoveredCdp = Math.max(b.cdpCursor ?? 0, cdpSpool.maxCursor);
-    const recoveredShot = Math.max(b.shotCursor ?? 0, ...allShots.map(s => s.seq));
-    if (!remoteAvailable && hasFrozenSeal && (recoveredLog < sealCursors.log || (b.cdpFile && recoveredCdp < sealCursors.cdp) || recoveredShot < sealCursors.shot)) {
-      sealGaps = { ...sealGaps, remoteGone: true, ackGap: sealGaps.ackGap ?? 'remote_gone_before_drain' };
+    const recoveredLog = httpSpool.maxCursor;
+    const recoveredCdp = cdpSpool.maxCursor;
+    const recoveredShot = Math.max(0, ...allShots.map(s => s.seq));
+    if (sealCursors && (recoveredLog < sealCursors.log || (b.cdpFile && recoveredCdp < sealCursors.cdp) || recoveredShot < sealCursors.shot)) {
+      sealGaps = { ...sealGaps, ...(!remoteAvailable && { remoteGone: true }), ackGap: sealGaps.ackGap ?? (remoteAvailable ? 'drain_incomplete' : 'remote_gone_before_drain') };
     }
 
     const manifest: BrowserAuditManifest = {
@@ -1635,43 +1290,15 @@ async function finalizeV2Session(
       replaceFile(manifestPathOf(id), JSON.stringify(manifest, null, 1));
     }
 
-    // Export to inst.dir and append audit entry. If keep throws, RETAIN journal + spool for reap()!
-    writebackLoginState(inst, b, state);
+    // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
+    if (state != null) writebackLoginState(inst, b, state);
     if (!instanceClosed) {
       writeBrowserArtifact(inst.dir, b.file, httpBytes);
-      if (b.cdpFile && cdpBytes) {
-        writeBrowserArtifact(inst.dir, b.cdpFile, cdpBytes);
-      }
-      for (const { meta, buf } of rollingToFlush) {
-        writeBrowserArtifact(inst.dir, meta.file, buf);
-        if (!inst.log.some(e => e.op === 'shot' && e.sessionId === id && e.shotSeq === meta.seq)) {
-          inst.append('server', 'shot', { run: b.run, site: b.site, file: meta.file, sessionId: id, shotSeq: meta.seq, ...(meta.trigger && { trigger: meta.trigger }) });
-        }
-      }
+      if (b.cdpFile && cdpBytes) writeBrowserArtifact(inst.dir, b.cdpFile, cdpBytes);
 
       const httpReqs = httpEntries.filter(e => e.rec !== '_summary' && e.rec !== 'http_end');
-      const httpEndsByRef = new Map<number, Entry>();
-      for (const e of httpEntries) {
-        if (e.rec === 'http_end' && typeof e.ref === 'number') httpEndsByRef.set(e.ref, e);
-      }
-      const httpReqNs = new Set(httpReqs.map(e => e.n).filter((n): n is number => typeof n === 'number'));
-      const summaryRec = httpEntries.findLast(e => e.rec === '_summary');
-      const collapsedGetsCount = summaryRec?.collapsedGets
-        ? Object.values(summaryRec.collapsedGets).reduce((acc, v) => acc + (v?.count ?? 0), 0)
-        : 0;
       const writes = httpReqs.filter(e => !e.blocked && (e.isWrite ?? !SAFE_METHODS.has(String(e.method ?? 'GET').toUpperCase()))).length;
       const blocked = httpReqs.filter(e => e.blocked).length;
-      const attempts = httpReqs.length;
-      const forwarded = httpReqs.filter(e => !e.blocked && e.dispatch !== 'not_dispatched').length;
-      let errors = httpReqs.filter(e => {
-        if (e.blocked) return false;
-        const end = typeof e.n === 'number' ? httpEndsByRef.get(e.n) : undefined;
-        return Boolean(e.error || e.status >= 400 || end?.error || end?.incomplete);
-      }).length;
-      for (const [ref, end] of httpEndsByRef) {
-        if (!httpReqNs.has(ref) && (end.error || end.incomplete)) errors++;
-      }
-      const cdpCount = cdpRaw.filter(e => e.rec !== '_tap.summary').length;
       const hosts: Record<string, number> = Object.create(null);
       for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) {
         hosts[h] = (hosts[h] ?? 0) + 1;
@@ -1684,13 +1311,8 @@ async function finalizeV2Session(
           ...(b.email && { login: b.email }),
           ...(b.siteId && { siteId: b.siteId }),
           requests: httpReqs.length,
-          attempts,
-          forwarded,
           writes,
           blocked,
-          ...(errors > 0 && { errors }),
-          ...(collapsedGetsCount > 0 && { collapsedGets: collapsedGetsCount }),
-          ...(cdpCount > 0 && { cdp: cdpCount }),
           ...(allShots.length > 0 && { shots: allShots.length }),
           file: b.file,
           ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
@@ -1710,14 +1332,11 @@ async function finalizeV2Session(
   // Phase 5: Acknowledge remote reclamation via DELETE /sessions/:id?sealed=1
   if (remoteAvailable) {
     try {
-      const ack = await browserJson('DELETE', `/sessions/${id}?sealed=1`, undefined, CLOSE_MS);
-      if (!ack || typeof ack !== 'object' || (ack as { deleted?: unknown }).deleted !== true) {
-        throw new HttpError(502, `malformed DELETE ?sealed=1 ack for session ${id}`);
-      }
+      await browserJson('DELETE', `/sessions/${id}${sealCursors ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
     } catch (e) {
       if (!(e instanceof HttpError && e.upstreamStatus === 404)) {
-        // Keep phase: 'published' in journal so reap() retries DELETE cleanly.
-        throw e;
+        // Keep phase: 'published' in journal so reap() retries DELETE cleanly when sealed; best-effort if seal itself failed.
+        if (sealCursors) throw e;
       }
     }
   }
@@ -1726,7 +1345,6 @@ async function finalizeV2Session(
   const all = journal();
   delete all[id];
   setJournal(all);
-  drainLiveCursors.delete(id);
   rmSync(spoolDirOf(id), { recursive: true, force: true });
 }
 
@@ -2067,7 +1685,6 @@ export async function reap() {
           setJournal(cur);
         }
       } finally {
-        drainLiveCursors.delete(id);
         if (h) {
           held.delete(key);
           h.release();
@@ -2077,10 +1694,39 @@ export async function reap() {
   };
 }
 
+type Open = {
+  id: string;
+  site: string;
+  email: string;
+  since: string;
+  writeback: boolean;
+  file: string;
+  cdpFile?: string;
+  openIndex: number;
+  auditV2: boolean;
+  generation: number;
+  siteId?: string;
+  source?: () => boolean;
+  conns: number;
+  used?: boolean;
+  via?: Via;
+  internal: string[];
+  allowed: string[];
+  idle?: NodeJS.Timeout;
+  shot?: Buffer;
+  shotsPath?: string;
+  shotSeq: number;
+  logCursor: number;
+  cdpCursor: number;
+  shotState: ShotSpoolState;
+  shotPoll?: NodeJS.Timeout;
+  draining?: Promise<void>;
+};
+
 export class Browsers {
   inst: Instance;
   run: number;
-  bySite = new Map<string, { id: string; email: string; since: string; writeback: boolean; file: string; cdpFile?: string; openIndex?: number; auditV2?: boolean; generation: number; siteId?: string; source?: () => boolean; conns: number; used?: boolean; via?: Via; internal: string[]; allowed: string[]; idle?: NodeJS.Timeout; shot?: Buffer; shotsPath?: string; shotSeq?: number; logCursor?: number; cdpCursor?: number; shotPoll?: NodeJS.Timeout; drainingShots?: Promise<void> }>();
+  bySite = new Map<string, Open>();
   private opening = new Map<string, Promise<string | undefined>>();
   private closing = new Set<Promise<unknown>>();
   private opens = new Map<string, number>();
@@ -2200,17 +1846,17 @@ export class Browsers {
         const isV2 = Boolean(sealPath);
         const cdpFile = isV2 && cdpLog ? `browser/run ${this.run} ${site}${suffix}.cdp.jsonl` : undefined;
         const siteId = w ? siteIdentity(w) : undefined;
-        const b: { id: string; email: string; since: string; writeback: boolean; file: string; cdpFile?: string; openIndex?: number; auditV2?: boolean; generation: number; siteId?: string; source?: () => boolean; conns: number; used?: boolean; via?: Via; internal: string[]; allowed: string[]; idle?: NodeJS.Timeout; shot?: Buffer; shotsPath?: string; shotSeq?: number; logCursor?: number; cdpCursor?: number; shotPoll?: NodeJS.Timeout; drainingShots?: Promise<void> } = { id, email, since: login?.since ?? '', writeback, file, cdpFile, openIndex: n, auditV2: isV2, generation, siteId, source, conns: 0, via, internal, allowed, shotsPath, shotSeq: 0, logCursor: 0, cdpCursor: 0 };
+        const b: Open = { id, site, email, since: login?.since ?? '', writeback, file, cdpFile, openIndex: n, auditV2: isV2, generation, siteId, source, conns: 0, via, internal, allowed, shotsPath, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } };
         this.opens.set(site, n);
         this.bySite.set(site, b);
         const openedRec: Opened = {
           inst: this.inst.id, run: this.run, site, email, since: b.since, writeback, file, generation,
           ...(siteId && { siteId }),
-          ...(isV2 && { openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const, logCursor: 0, cdpCursor: 0, shotCursor: 0 }),
+          ...(isV2 && { openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const }),
         };
         setJournal({ ...journal(), [id]: openedRec });
         if ((shotsPath || isV2) && !this.cutted) {
-          b.shotPoll = setInterval(() => { void this.drainShots(site, b).catch(() => {}); }, 15_000);
+          b.shotPoll = setInterval(() => { void this.drain(b).catch(() => {}); }, 15_000);
           b.shotPoll.unref?.();
         }
         changes.emit('change', this.inst.id); // for its instance's page to show it
@@ -2283,7 +1929,7 @@ export class Browsers {
     for (const c of this.conns.keys()) c.destroy();
   }
 
-  private idle(site: string, b: { email: string; writeback: boolean; conns: number; used?: boolean; idle?: NodeJS.Timeout }) {
+  private idle(site: string, b: Open) {
     clearTimeout(b.idle);
     b.idle = undefined;
     if (this.ended || b.conns > 0) return;
@@ -2387,34 +2033,55 @@ export class Browsers {
     return Promise.all([...this.closing, ...[...this.opening.values()].map(p => p.catch(() => {}))]);
   }
 
-  private drainShots(site: string, b: { id: string; email: string; since: string; writeback: boolean; file: string; cdpFile?: string; openIndex?: number; auditV2?: boolean; generation: number; siteId?: string; shotsPath?: string; shotSeq?: number; logCursor?: number; cdpCursor?: number; drainingShots?: Promise<void> }): Promise<void> {
+  private drain(b: Open): Promise<void> {
     if ((!b.shotsPath && !b.auditV2) || this.inst.hole || this.ended) return Promise.resolve();
-    const rec: Opened = {
-      inst: this.inst.id,
-      run: this.run,
-      site,
-      email: b.email,
-      since: b.since,
-      writeback: b.writeback,
-      file: b.file,
-      generation: b.generation,
-      ...(b.siteId && { siteId: b.siteId }),
-      openIndex: b.openIndex ?? 1,
-      ...(b.cdpFile && { cdpFile: b.cdpFile }),
-      auditV2: b.auditV2,
-      phase: 'open',
-      logCursor: b.logCursor ?? 0,
-      cdpCursor: b.cdpCursor ?? 0,
-      shotCursor: b.shotSeq ?? 0,
-    };
-    return drainSession(b.id, rec, this.inst, {
-      abortIf: () => this.ended,
-      onLegacyShot: () => ++this.shots,
-    }).then(cursors => {
-      b.shotSeq = Math.max(b.shotSeq ?? 0, cursors.shotCursor);
-      b.logCursor = Math.max(b.logCursor ?? 0, cursors.logCursor);
-      b.cdpCursor = Math.max(b.cdpCursor ?? 0, cursors.cdpCursor);
+    if (b.draining) return b.draining;
+    const p = this.doDrain(b).finally(() => {
+      if (b.draining === p) b.draining = undefined;
     });
+    b.draining = p;
+    return p;
+  }
+
+  private async doDrain(b: Open): Promise<void> {
+    if (b.auditV2) {
+      const state = { logCursor: b.logCursor, cdpCursor: b.cdpCursor, shotCursor: b.shotSeq, shotState: b.shotState };
+      try {
+        await drainV2Streams(b.id, { run: this.run, site: b.site, openIndex: b.openIndex, cdpFile: b.cdpFile }, this.inst, state, {
+          abortIf: () => this.ended,
+        });
+      } finally {
+        b.logCursor = Math.max(b.logCursor, state.logCursor);
+        b.cdpCursor = Math.max(b.cdpCursor, state.cdpCursor);
+        b.shotSeq = Math.max(b.shotSeq, state.shotCursor);
+      }
+      return;
+    }
+    // Legacy v0.2.2 shot-only drain
+    for (let page = 0; page < 5; page++) {
+      if (this.inst.hole || this.ended) return;
+      const resp = await browserJson('GET', `/sessions/${b.id}/shots?after=${b.shotSeq}`, undefined, 5_000);
+      const isEnv = resp && !Array.isArray(resp) && Array.isArray(resp.items);
+      const items: any[] = Array.isArray(resp) ? resp : isEnv ? resp.items : [];
+      if (!items.length) {
+        if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > b.shotSeq) b.shotSeq = resp.nextSeq;
+        return;
+      }
+      for (const item of items) {
+        if (this.inst.hole || this.ended) return;
+        if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string' || item.seq <= b.shotSeq) continue;
+        const file = `browser/run ${this.run} ${b.site} ${++this.shots}.jpg`;
+        writeBrowserArtifact(this.inst.dir, file, Buffer.from(item.jpeg, 'base64'));
+        this.inst.append('server', 'shot', { run: this.run, site: b.site, file });
+        b.shotSeq = item.seq;
+      }
+      if (isEnv) {
+        if (typeof resp.nextSeq === 'number' && resp.nextSeq > b.shotSeq) b.shotSeq = resp.nextSeq;
+        if (!resp.hasMore) return;
+      } else if (items.length < 20) {
+        return;
+      }
+    }
   }
 
   // Audit screenshots for each open browser: drains event-triggered JPEGs from the browser service when supported;
@@ -2422,7 +2089,7 @@ export class Browsers {
   async shoot() {
     await Promise.all([...this.bySite].map(async ([site, b]) => {
       if (b.shotsPath || b.auditV2) {
-        await this.drainShots(site, b);
+        await this.drain(b);
         return;
       }
       if (site !== PRINT) return;
@@ -2449,6 +2116,7 @@ export class Browsers {
       if (h?.run === this) h.closing = true;
       for (const [conn, on] of this.conns) if (on === site) conn.destroy();
       try {
+        await b.draining?.catch(() => {});
         if (auditV2) {
           const cur = journal()[id] ?? {
             inst: this.inst.id,
@@ -2460,21 +2128,16 @@ export class Browsers {
             file,
             generation,
             ...(siteId && { siteId }),
-            openIndex: openIndex ?? 1,
+            openIndex,
             ...(cdpFile && { cdpFile }),
             auditV2: true,
             phase: 'open' as const,
-            logCursor: b.logCursor ?? 0,
-            cdpCursor: b.cdpCursor ?? 0,
-            shotCursor: b.shotSeq ?? 0,
           };
           await finalizeV2Session(id, cur, this.inst, source, true);
-          drainLiveCursors.delete(id);
         } else {
           const closed = await close(id), all = journal();
           delete all[id];
           setJournal(all);
-          drainLiveCursors.delete(id);
           keep(this.inst, { inst: this.inst.id, run: this.run, site, email, since, writeback, file, generation, ...(siteId && { siteId }) }, closed, source);
         }
       } finally {

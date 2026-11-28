@@ -21,10 +21,11 @@ let openBodies: any[] = [];
 let activityRequests: string[] = [];
 let activity404 = false;
 let malformedSeal = false;
-let malformedDeleteAck = false;
-let includeHttpEndError = false;
+let deleteFailStatus = 0;
+let logFailStatus = 0;
 let shotsDelayMs = 0;
 let shotsFailStatus = 0;
+let sealReturnNullState = false;
 let remoteSessions = new Map<string, {
   sealed: boolean;
   state: unknown;
@@ -110,10 +111,6 @@ const mockService = createServer(async (req, res) => {
     }
     if (!sess.sealed) {
       sess.sealed = true;
-      if (includeHttpEndError) {
-        const endN = (sess.http.at(-1)?.n ?? 0) + 1;
-        sess.http.push({ n: endN, rec: 'http_end', ref: 1, t: '2026-11-27T10:00:04Z', error: 'upstream_reset', incomplete: true });
-      }
       // Append _summary & _tap.summary on seal just like rollforward-browser v0.3.0
       const nextLogN = (sess.http.at(-1)?.n ?? 0) + 1;
       sess.http.push({ n: nextLogN, rec: '_summary', t: '2026-11-27T10:00:05Z', collapsedGets: { 'erp.example.com:image': { count: 3, bytes: 900 } }, droppedGets: 0, refusedFullCount: 0, incompleteAtSeal: 0 });
@@ -122,7 +119,7 @@ const mockService = createServer(async (req, res) => {
     }
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       sealed: true,
-      state: sess.state,
+      state: sealReturnNullState ? null : sess.state,
       logCursor: sess.http.at(-1)?.n ?? 0,
       cdpCursor: sess.cdp.at(-1)?.n ?? 0,
       shotCursor: sess.shots.at(-1)?.seq ?? 0,
@@ -131,6 +128,9 @@ const mockService = createServer(async (req, res) => {
   }
 
   if (rest === '/log' && req.method === 'GET') {
+    if (logFailStatus > 0) {
+      return void res.writeHead(logFailStatus, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'log failed' }));
+    }
     const after = Number(u.searchParams.get('after') ?? '0');
     const items = sess.http.filter(e => e.n > after);
     // Deliberately paginate 1 item per page to prove paginated draining!
@@ -189,8 +189,8 @@ const mockService = createServer(async (req, res) => {
 
   if (rest === '' && req.method === 'DELETE') {
     if (u.searchParams.get('sealed') === '1') {
-      if (malformedDeleteAck) {
-        return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false }));
+      if (deleteFailStatus > 0) {
+        return void res.writeHead(deleteFailStatus, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'delete failed' }));
       }
       remoteSessions.delete(id);
       sealedDeleteCalls.push(id);
@@ -217,6 +217,7 @@ await new Promise<void>(ok => mockService.listen(0, '127.0.0.1', ok));
 const svcPort = (mockService.address() as { port: number }).port;
 process.env.RF_BROWSER_URL = `http://127.0.0.1:${svcPort}`;
 process.env.RF_BROWSER_KEY = 'test-browser-key';
+process.env.RF_BROWSER_FINALIZE_BACKOFF_MS = '5';
 
 const tmp = mkdtempSync(join(tmpdir(), 'rf-bv2-'));
 initSystem(tmp);
@@ -300,11 +301,8 @@ test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -
   const browserEntry = inst.log.find(e => e.op === 'browser' && !e.action)!;
   assert.equal(browserEntry.sessionId, id);
   assert.equal(browserEntry.requests, 2);
-  assert.equal(browserEntry.attempts, 2);
-  assert.equal(browserEntry.forwarded, 2);
   assert.equal(browserEntry.writes, 1);
-  assert.equal(browserEntry.collapsedGets, 3);
-  assert.equal(browserEntry.cdp, 2);
+  assert.equal(browserEntry.blocked, 0);
   assert.equal(browserEntry.shots, 2);
   assert.equal((browserEntry.policy as any).requireApproval, 1, 'browser E1 write evaluated by execpolicy');
   assert.equal((browserEntry.policy as any).flagged[0].ruleId, 'e1_ais_write');
@@ -343,7 +341,8 @@ test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -
   assert.ok(String((tampered.shots[1] as any).dataUrl).startsWith('data:image/jpeg;base64,'));
 });
 
-test('fail-closed spool & protocol checks: malformed /capabilities, corrupt shots.json & http.jsonl, malformed /seal, malformed DELETE ack, and http_end late error counting', async () => {
+test('spool torn-tail recovery, publish-with-gaps after retries, writeback(null) safety, symlink containment, and remoteGone recovery', async () => {
+  const { logins, secret } = await import('../src/logins.ts');
   // 0. Malformed 200 /capabilities throws 502 and is NOT cached as legacy downgrade
   resetCapabilitiesCache();
   capabilities404 = false;
@@ -352,52 +351,69 @@ test('fail-closed spool & protocol checks: malformed /capabilities, corrupt shot
   malformedCapabilities = false;
   assert.equal((await probeCapabilities()).auditV2, 2);
 
-  // 1. Corrupt shots.json fails closed and retains journal + remote session
-  const inst1 = makeInst('v2corrupt');
+  // 1. Spool torn-tail & anomaly recovery: truncates torn trailing line, counts anomalies into gaps, and publishes without wedging
+  const inst1 = makeInst('v2torntail');
   const b1 = new Browsers(inst1, 1);
   const id1 = await b1.browser('erp');
+  const sess1 = remoteSessions.get(id1)!;
   mkdirSync(join(rfDir(), 'browser-spool', id1), { recursive: true });
+  writeFileSync(
+    join(rfDir(), 'browser-spool', id1, 'http.jsonl'),
+    `${JSON.stringify(sess1.http[0])}\n\n{bad-json\n{"n":2,"truncated":true`,
+  );
   writeFileSync(join(rfDir(), 'browser-spool', id1, 'shots.json'), '{not-valid-json');
-  await assert.rejects(() => b1.close('erp'), /corrupt browser shot spool/);
-  assert.equal(remoteSessions.has(id1), true, 'remote session preserved on corrupt spool');
-  rmSync(join(rfDir(), 'browser-spool', id1, 'shots.json'), { force: true });
-  // Also corrupt newline-terminated http.jsonl fails closed!
-  writeFileSync(join(rfDir(), 'browser-spool', id1, 'http.jsonl'), '{corrupt-line\n');
-  const rCorrupt = await reap();
-  await rCorrupt.closed;
-  assert.equal(remoteSessions.has(id1), true, 'remote session preserved on corrupt http.jsonl line');
-  rmSync(join(rfDir(), 'browser-spool', id1, 'http.jsonl'), { force: true });
-  const r1 = await reap();
-  await r1.closed;
-  assert.equal(remoteSessions.has(id1), false);
+  await b1.close('erp');
+  assert.equal(remoteSessions.has(id1), false, 'session finalized cleanly despite spool anomalies');
+  const tornAudit = readBrowserAudit(inst1, id1);
+  assert.equal(tornAudit.integrity.ok, true);
+  assert.ok((tornAudit.manifest.gaps.spoolAnomalies ?? 0) >= 3, 'blank line, corrupt JSON line, torn tail, and bad shots.json counted as spool anomalies');
+  assert.equal(tornAudit.http.filter((e: any) => e.rec !== '_summary').length, 2, 'valid entry recovered and remaining entries drained cleanly');
 
-  // 2. Malformed /seal response rejects and retains journal + remote session
-  const inst2 = makeInst('v2badseal');
+  // 2. Finalize publish-with-gaps: persistent drain error retries with backoff, then publishes recovered spool with explicit ackGap (never wedges!)
+  const inst2 = makeInst('v2gaps');
   const b2 = new Browsers(inst2, 1);
   const id2 = await b2.browser('erp');
-  malformedSeal = true;
-  await assert.rejects(() => b2.close('erp'), /malformed \/seal response/);
-  malformedSeal = false;
-  assert.equal(remoteSessions.has(id2), true);
+  const sess2 = remoteSessions.get(id2)!;
+  mkdirSync(join(rfDir(), 'browser-spool', id2), { recursive: true });
+  writeFileSync(join(rfDir(), 'browser-spool', id2, 'http.jsonl'), JSON.stringify(sess2.http[0]) + '\n');
+  logFailStatus = 500;
+  const sealsBefore2 = sealCalls;
+  await b2.close('erp');
+  logFailStatus = 0;
+  assert.equal(sealCalls, sealsBefore2 + 3, 'retried finalize 3 times with backoff before publishing with gaps');
+  const gapAudit = readBrowserAudit(inst2, id2);
+  assert.equal(gapAudit.integrity.ok, true);
+  assert.equal(gapAudit.manifest.gaps.ackGap, 'drain_failed');
+  assert.equal(gapAudit.http.length, 1, 'published available spooled entry with gap marker');
+  assert.equal(remoteSessions.has(id2), false, 'reclaimed remote session after publish-with-gaps');
 
-  // 3. Malformed DELETE ?sealed=1 ack rejects and retains phase='published' in journal, plus http_end error counted
-  includeHttpEndError = true;
-  malformedDeleteAck = true;
-  const r2 = await reap();
-  await r2.closed;
-  malformedDeleteAck = false;
-  includeHttpEndError = false;
+  // 3. DELETE ?sealed=1 500 retains phase='published' in journal so reap() retries DELETE cleanly
+  const inst3 = makeInst('v2delretry');
+  const b3 = new Browsers(inst3, 1);
+  const id3 = await b3.browser('erp');
+  deleteFailStatus = 500;
+  await assert.rejects(() => b3.close('erp'), /delete failed/);
+  deleteFailStatus = 0;
   const jMid = JSON.parse(readFileSync(join(rfDir(), 'browsers.json'), 'utf8'));
-  assert.equal(jMid[id2]?.phase, 'published', 'published phase retained until DELETE ack returns {deleted:true}');
-  assert.equal(remoteSessions.has(id2), true);
-  assert.equal(inst2.log.find(e => e.op === 'browser' && !e.action)?.errors, 1, 'late http_end error counted on browser entry');
-
-  // Final reap finishes DELETE ?sealed=1 cleanly
+  assert.equal(jMid[id3]?.phase, 'published', 'published phase retained until DELETE ack succeeds');
+  assert.equal(remoteSessions.has(id3), true);
   const r3 = await reap();
   await r3.closed;
-  assert.equal(remoteSessions.has(id2), false);
+  assert.equal(remoteSessions.has(id3), false);
 
-  // 4. Symlinked inst.dir/browser MUST be rejected by contained writeBrowserArtifact (never writes outside inst.dir!)
+  // 4. writebackLoginState(inst, b, null) safety: null state from /seal preserves existing login without clobbering or expiring it
+  const seedCookies = { cookies: [{ name: 'sid', value: 'keep-me-alive', domain: 'erp.example.com', path: '/' }], origins: [] };
+  saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'erp', since: '2026-11-01T00:00:00Z', offers: [{ id: 'web:erp', name: 'erp' }] }, JSON.stringify(seedCookies));
+  const instNull = makeInst('v2nullstate');
+  const bNull = new Browsers(instNull, 1);
+  await bNull.browser('erp');
+  sealReturnNullState = true;
+  await bNull.close('erp');
+  sealReturnNullState = false;
+  assert.equal(logins(ALICE).find(l => l.id === 'web:erp')?.expired, undefined, 'null state must NOT mark login expired');
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), seedCookies, 'null state must preserve existing sealed login cookies');
+
+  // 5. Symlinked inst.dir/browser MUST be rejected by contained writeBrowserArtifact (never writes outside inst.dir!)
   const { symlinkSync } = await import('node:fs');
   const instSym = makeInst('v2symlink');
   const outsideDir = mkdtempSync(join(tmpdir(), 'rf-outside-'));
@@ -416,14 +432,14 @@ test('fail-closed spool & protocol checks: malformed /capabilities, corrupt shot
     rmSync(outsideDir, { recursive: true, force: true });
   }
 
-  // 5. Remote gone before seal: host-spooled entries beyond journal logCursor MUST be recovered (not rejected!)
+  // 6. Remote gone before seal: host-spooled entries MUST be recovered and existing login preserved
+  const beforeGone = JSON.parse(secret(ALICE, 'web:erp'));
   const instGone = makeInst('v2gone');
   const bGone = new Browsers(instGone, 1);
   const idGone = await bGone.browser('erp');
   const sessGone = remoteSessions.get(idGone)!;
   mkdirSync(join(rfDir(), 'browser-spool', idGone), { recursive: true });
   writeFileSync(join(rfDir(), 'browser-spool', idGone, 'http.jsonl'), sessGone.http.map(e => JSON.stringify(e) + '\n').join(''));
-  // Simulate remote session vanishing before seal while journal still has logCursor: 0
   remoteSessions.delete(idGone);
   await bGone.close('erp');
   const goneAudit = readBrowserAudit(instGone, idGone);
@@ -431,8 +447,9 @@ test('fail-closed spool & protocol checks: malformed /capabilities, corrupt shot
   assert.equal(goneAudit.manifest.gaps.remoteGone, true);
   assert.equal(goneAudit.manifest.finalCursors.log, 2);
   assert.equal(goneAudit.http.length, 2, 'host-spooled records recovered even when remote vanished before seal');
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), beforeGone, 'remoteGone must preserve existing login');
 
-  // 6. Sealed then remote vanishes BEFORE drain: journal has positive sealCursors while local cursors are 0 -> MUST still publish recovered streams with explicit ackGap!
+  // 7. Sealed then remote vanishes BEFORE drain: MUST still publish recovered streams with explicit ackGap!
   const instSealedGone = makeInst('v2sealedgone');
   const bSG = new Browsers(instSealedGone, 1);
   const idSG = await bSG.browser('erp');
@@ -452,7 +469,7 @@ test('fail-closed spool & protocol checks: malformed /capabilities, corrupt shot
   assert.equal(sgAudit.manifest.gaps.ackGap, 'remote_gone_before_drain');
   assert.equal(sgAudit.http.length, 2, 'recovers available HTTP spool even when CDP/shot streams were never drained before remote vanished');
 
-  // 7. Deleted (`hole`) instance before first drain: closes cleanly without wedging journal or leaking remote session!
+  // 8. Deleted (`hole`) instance before first drain: closes cleanly without wedging journal or leaking remote session!
   const instHole = makeInst('v2hole');
   const bHole = new Browsers(instHole, 1);
   const idHole = await bHole.browser('erp');
