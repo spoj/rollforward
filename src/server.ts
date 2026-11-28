@@ -63,7 +63,7 @@ changes.on('change', (id: string, actor?: string) => {
   for (const [sid, s] of Object.entries(t.series)) {
     const settings = seriesSettings(seriesDir(sid)), next = authorityKey(settings.epoch, s.workspace), previous = authorityBoundaries.get(sid);
     authorityBoundaries.set(sid, next);
-    if (previous !== undefined && previous !== next) for (const i of instances(sid)) if (i.doc.status === 'open' || i.closing)
+    if (previous !== undefined && previous !== next) for (const i of instances(sid)) if (i.doc.status === 'open')
       i.append(actor ?? 'server', 'authority', { owner: settings.owner, epoch: settings.epoch, workspace: s.workspace });
   }
 });
@@ -1646,8 +1646,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (r.target) {
           targetInst = instance(r.target);
           if (targetInst.hole) throw new HttpError(409, `${targetInst.label} was deleted`);
-          if (targetInst.closing) throw new HttpError(409, `${targetInst.label} is closing: try again once it finishes`);
-          if (targetInst.doc.status !== 'open') throw new HttpError(409, `${targetInst.label} is ${targetInst.doc.status}`);
+          if (targetInst.doc.status !== 'open' || targetInst.closing) throw new HttpError(409, `${targetInst.label} is ${targetInst.closing ? 'closing: try again once it finishes' : targetInst.doc.status}`);
         }
         const quiet = !!payload.quiet, provenance = { from: r.from, text: r.text, inst: r.inst, note: true, quiet };
         const inst = targetInst ? wakeWith(targetInst, [provenance, { from: by, quiet }])
@@ -1743,7 +1742,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (action === 'rename') {
     // In any status, and mid-run: a run keeps the names it started with (view()).
     mustSteer(me, inst.seriesId, 'rename this instance', t);
-    if (inst.closing) throw new HttpError(409, `${inst.label} is closing: try again once it finishes`);
     const from = inst.label, s = t.series[inst.seriesId], to = folderName(url.searchParams.get('as') ?? '');
     // A task's name is its label.
     if (s.single && to !== s.name && Object.values(t.series).some(x => x.workspace === s.workspace && x.name === to)) throw new HttpError(409, `${to} exists`);
@@ -1763,11 +1761,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       mustSteer(me, inst.seriesId, 'correct a closed instance', t);
     }
     const { kind: k, item, ref, text, thread } = payload, see = run ? run.inst : payload.see ? instance(String(payload.see)) : undefined;
-    if (inst.closing) throw new HttpError(409, `${inst.label} is closing: try again once it finishes`);
     if (inst.doc.status !== 'closed') throw new HttpError(409, `${inst.label} is ${inst.doc.status}: only a closed instance takes corrections, as nothing else changes it`);
     if (see && !run) mustSee(me, t.workspaces[t.series[see.seriesId].workspace]);
     if (see?.hole) throw new HttpError(409, `${see.label} was deleted`);
-    if (see?.closing) throw new HttpError(409, `${see.label} is closing: try again once it finishes`);
     if (see && !run && (see.seriesId !== inst.seriesId || see === inst)) throw new HttpError(400, `${see.label} is not another instance in ${t.series[inst.seriesId].name}`);
     if (!['wrong', 'superseded'].includes(k) || typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'a correction is {"kind": "wrong" or "superseded", "text", "item", "ref", "see", "thread"}');
     if (item != null && !inst.doc.items.some(i => i.id === item)) throw new HttpError(400, `no item ${item}; ${inst.label}'s items: ${inst.doc.items.map(i => i.id).join(', ')}`);
@@ -1791,7 +1787,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       throw new HttpError(403, `${noOwnerHint(ws)}; leave feedback or requests in Series Notes`);
     }
   }
-  if (inst.doc.status !== 'open') throw new HttpError(409, `instance is ${inst.doc.status}`);
+  if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
   // A quiet act, by quiet in its body or, for an upload, in its query, starts nothing: its entry says so, and its next run reads it.
   const quiet = action === 'upload' ? url.searchParams.has('quiet') : !!payload.quiet;
   if (action === 'attach') {
@@ -1918,7 +1914,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         recheckRequest(req);
         if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
         const { ws, who } = mustUnarchived(by, inst.seriesId, me, !!run);
-        if (inst.doc.status !== 'open') throw new HttpError(409, `instance is ${inst.doc.status}`);
+        if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
         const cur = active.get(inst.seriesId);
         return { ws, who, mine: cur?.inst === inst ? cur : undefined };
       };

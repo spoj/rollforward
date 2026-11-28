@@ -69,7 +69,6 @@ function seenBefore(inst: Instance): number {
 }
 
 const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?: string } | undefined)?.reason === 'oom';
-const isOpenOrClosing = (i: Instance) => i.doc.status === 'open' || i.closing;
 
 // Human acts carry the owner/epoch at append time; autonomous entries carry an immutable lease.
 export type Standing = { word: 'runner' | 'answer' | 'note'; starts: boolean };
@@ -119,7 +118,7 @@ function stopped(inst: Instance): number {
   }
   return cut;
 }
-const due = (inst: Instance) => inst.doc.status === 'open' && pending(inst, Math.max(seenBefore(inst), stopped(inst))).length > 0
+const due = (inst: Instance) => inst.doc.status === 'open' && !inst.closing && pending(inst, Math.max(seenBefore(inst), stopped(inst))).length > 0
   && !archived(tree(), inst.seriesId);
 
 // What a run is told of: people's acts, other instances' agents' notes, and the server's wakes, expired logins, uploads made items,
@@ -651,7 +650,7 @@ export function correct(inst: Instance, by: string, c: { kind: string; item?: st
   const f = c.see?.append(by, 'corrected', { ...run, inst: inst.id, label: inst.label, seq: e.seq, kind: c.kind, ...(c.item && { item: c.item }) });
   const who = by === 'agent' ? AGENT : { name: users()[by]?.name ?? by, email: by };
   for (const [i, m, x] of [[inst, `Correction: ${c.item ?? inst.label} is ${c.kind}${c.see ? `, see ${c.see.label}` : ''}`, e], [c.see, `Corrected: ${inst.label}${c.item ? ` ${c.item}` : ''} is ${c.kind}`, f]] as const)
-    if (i?.doc.status === 'closed' && !i.closing) commit(i.dir, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
+    if (i?.doc.status === 'closed') commit(i.dir, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
   return e;
 }
 
@@ -880,13 +879,14 @@ export function dropRequest(id: string, by: string, how: 'started' | 'dismissed'
 
 // Creation records its real actor; only an authorized wake can initiate execution.
 export function startWith(seriesId: string, label: string, by: string, wakes: Woken[]): Instance {
-  if (instances(seriesId).filter(isOpenOrClosing).length >= MAX_OPEN) throw new HttpError(409, `${MAX_OPEN} instances of ${tree().series[seriesId].name} are open: a new one waits until one closes`);
+  if (instances(seriesId).filter(i => i.doc.status === 'open').length >= MAX_OPEN) throw new HttpError(409, `${MAX_OPEN} instances of ${tree().series[seriesId].name} are open: a new one waits until one closes`);
   return wakeWith(createInstance(seriesId, label, by), wakes);
 }
 
 // Wakes an instance, each wake logged with who set it and its text, a note unless it's the owner's word (standing()).
 type Woken = { from: string; immediate?: boolean; text?: string; inst?: string; sourceRun?: number; quiet?: boolean; note?: boolean; authority?: Authority; initiator?: string; schedule?: string; check?: string; closed?: { inst: string; seq: number }; skippedChecks?: SkippedChecks };
 export function wakeWith(inst: Instance, wakes: Woken[]): Instance {
+  if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}`);
   for (const wake of wakes) {
     const r = ownerOf(inst);
     const lease = wake.authority ?? (!wake.inst && wake.from === r.by && r.consent ? authority(inst) : undefined);
@@ -952,7 +952,7 @@ function currentCheck(c: Check, w = wakes(), t = tree()) {
   if (inst) {
     if (inst.doc.status !== 'open' || inst.closing || (t.series[c.wake.target] && inst.label !== c.wake.label)) return false;
   } else {
-    if (instances(seriesId).filter(isOpenOrClosing).length >= MAX_OPEN) return false;
+    if (instances(seriesId).filter(i => i.doc.status === 'open').length >= MAX_OPEN) return false;
     // If any instance with the target label now exists (open, closing, closed, abandoned, or deleted),
     // invalidate this missing-target check so fire() re-resolves against the real instance.
     if (c.label && labels(seriesId).some(l => l.label === c.label)) return false;
@@ -1083,10 +1083,10 @@ async function checkWake(c: Check, from: string) {
       const wakeEntry = { ...scheduled(liveWake, id, from, lease, text), ...(!forced && { check: liveWake.check, note: true }), ...(skippedChecks && { skippedChecks }) };
       if (inst) {
         wakeWith(inst, [wakeEntry]);
-      } else if (instances(seriesId).filter(isOpenOrClosing).length < MAX_OPEN) {
+      } else if (instances(seriesId).filter(i => i.doc.status === 'open').length < MAX_OPEN) {
         startWith(seriesId, c.label!, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
       } else {
-        w.requests[newId()] = { series: seriesId, label: c.label!, from, at: now, ...(liveWake.inst && { inst: liveWake.inst }), ...(liveWake.text && { text: liveWake.text }) };
+        addRequest(w, { series: seriesId, label: c.label!, from, at: now, ...(liveWake.inst && { inst: liveWake.inst }), ...(liveWake.text && { text: liveWake.text }) }, !!liveWake.days);
       }
     }
     saveWakes(w);
@@ -1106,6 +1106,11 @@ async function checkWake(c: Check, from: string) {
   }
 }
 
+function addRequest(w: Wakes, r: Request, coalesce: boolean, id = newId()) {
+  if (coalesce && Object.values(w.requests).some(x => x.series === r.series && (r.target ? x.target === r.target : !x.target && x.label === r.label))) return;
+  w.requests[id] = r;
+}
+
 export function fire() {
   if (stopping) return;
   startWaiting();
@@ -1114,90 +1119,92 @@ export function fire() {
     .filter(k => k.at <= now).sort((a, b) => a.at.localeCompare(b.at));
   let changed = false;
   for (const { id, wake } of ready) {
-    const { days } = wake, target = wake.deadlineTarget ?? wake.target, label = wake.deadlineTarget ? undefined : (wake.deadlineLabel ?? wake.label);
-    const deadline = !!wake.deadline && wake.deadline <= now, backstop = deadline && (wake.deadlineTarget || wake.deadlineLabel || wake.at <= wake.deadline!);
-    const backstopHrs = wakeBackstopHours(wake.backstopHours);
-    const recurringDue = !!days && !deadline && !!wake.skipCount && !!wake.skipSince
-      && (Date.parse(now) - Date.parse(wake.skipSince) >= backstopHrs * 3_600_000);
-    if (!wake.immediate && !backstop && !recurringDue && Date.parse(w.fired[target] ?? '1970-01-01') + SPACING_MS > Date.parse(now)) continue;
-    // One a person set goes only while they may see its workspace, and a run's only for its own series.
-    const targetSeries = t.series[target] ? target : instance(target).seriesId, wsId = t.series[targetSeries].workspace, ws = t.workspaces[wsId];
-    if (checking.get(targetSeries)?.id === id) continue;
-    if (wake.inst) {
+    try {
+      const { days } = wake, target = wake.deadlineTarget ?? wake.target, label = wake.deadlineTarget ? undefined : (wake.deadlineLabel ?? wake.label);
+      const deadline = !!wake.deadline && wake.deadline <= now, backstop = deadline && (wake.deadlineTarget || wake.deadlineLabel || wake.at <= wake.deadline!);
+      const backstopHrs = wakeBackstopHours(wake.backstopHours);
+      const recurringDue = !!days && !deadline && !!wake.skipCount && !!wake.skipSince
+        && (Date.parse(now) - Date.parse(wake.skipSince) >= backstopHrs * 3_600_000);
+      if (!wake.immediate && !backstop && !recurringDue && Date.parse(w.fired[target] ?? '1970-01-01') + SPACING_MS > Date.parse(now)) continue;
+      // One a person set goes only while they may see its workspace, and a run's only for its own series.
+      const targetSeries = t.series[target] ? target : instance(target).seriesId, wsId = t.series[targetSeries].workspace, ws = t.workspaces[wsId];
+      if (checking.get(targetSeries)?.id === id) continue;
       let src: Instance | undefined;
-      try { src = instance(wake.inst); } catch {}
-      if (!src || src.seriesId !== targetSeries || t.series[src.seriesId]?.workspace !== wsId) {
+      if (wake.inst) {
+        try { src = instance(wake.inst); } catch {}
+        if (!src || src.seriesId !== targetSeries || t.series[src.seriesId]?.workspace !== wsId) {
+          delete w.pending[id];
+          changed = true;
+          console.log(`a wake for ${named(t, targetSeries)} went unfired, as the instance that set it is in another series`);
+          continue;
+        }
+      }
+      const setter = asPerson(wake.from);
+      if (wake.request && !wake.inst && wake.from.includes('@') && !(setter && canSee(setter, ws))) {
         delete w.pending[id];
         changed = true;
-        console.log(`a wake for ${named(t, targetSeries)} went unfired, as the instance that set it is in another series`);
+        console.log(`a wake ${wake.from} set went unfired, as they can no longer see ${ws.name}`);
         continue;
       }
-    }
-    const setter = asPerson(wake.from);
-    if (wake.request && !wake.inst && wake.from.includes('@') && !(setter && canSee(setter, ws))) {
-      delete w.pending[id];
-      changed = true;
-      console.log(`a wake ${wake.from} set went unfired, as they can no longer see ${ws.name}`);
-      continue;
-    }
-    const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
-    const known = t.series[target] ? labels(target).find(l => l.label === label)?.id : target, knownInst = known ? instance(known) : undefined;
-    // Defer without consuming or advancing the wake while a close/abandon is still committing or packing.
-    if (knownInst?.closing) continue;
-    // Where the run that set it is now, though it was renamed or moved since.
-    const from = wake.inst ? `${named(t, instance(wake.inst).seriesId)}/${instance(wake.inst).label}` : wake.from;
-    const siblingWake = Boolean(wake.inst && known && known !== wake.inst);
-    const authorized = !siblingWake && wake.request === false && !!s.consent && s.consent.by === s.owner && s.consent.workspace === wsId
-      && !!owner && canSee(owner, ws)
-      && (s.consent.autonomous || (!!wake.immediate && !wake.inst && wake.from === s.owner));
-    if (!authorized) {
+      const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
+      const known = t.series[target] ? labels(target).find(l => l.label === label)?.id : target, knownInst = known ? instance(known) : undefined;
+      // Defer without consuming or advancing the wake while a close/abandon is still committing or packing.
+      if (knownInst?.closing) continue;
+      // Where the run that set it is now, though it was renamed or moved since.
+      const from = src ? `${named(t, src.seriesId)}/${src.label}` : wake.from;
+      const siblingWake = Boolean(wake.inst && known && known !== wake.inst);
+      const authorized = !siblingWake && wake.request === false && !!s.consent && s.consent.by === s.owner && s.consent.workspace === wsId
+        && !!owner && canSee(owner, ws)
+        && (s.consent.autonomous || (!!wake.immediate && !wake.inst && wake.from === s.owner));
+      if (!authorized) {
+        advanceWake(w, id, wake);
+        changed = true;
+        if (knownInst && knownInst.doc.status !== 'open') {
+          console.log(`a wake for ${named(t, knownInst.seriesId)}/${knownInst.label} found it ${knownInst.doc.status}, so it woke nothing`);
+          continue;
+        }
+        const reqTarget = known ?? (t.series[target] ? undefined : target);
+        const reqLabel = knownInst ? knownInst.label : (label ?? instance(target).label);
+        addRequest(w, { series: targetSeries, label: reqLabel, ...(reqTarget && { target: reqTarget }), from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) }, !!days, days ? newId() : id);
+        continue;
+      }
+      const lease = authority(targetSeries);
+      const inst = knownInst;
+      if (inst && wake.skipSince && inst.log.some(e => e.op === 'run' && Date.parse(e.at) > Date.parse(wake.skipSince!))) {
+        delete wake.skipCount;
+        delete wake.skipSince;
+        delete wake.lastSkipAt;
+        delete wake.lastSkipMessage;
+        changed = true;
+      }
+      const recurringBackstop = !!days && !deadline && !!wake.skipCount && !!wake.skipSince
+        && (Date.parse(now) - Date.parse(wake.skipSince) >= backstopHrs * 3_600_000);
+      const canStart = inst ? inst.doc.status === 'open' : instances(target).filter(i => i.doc.status === 'open').length < MAX_OPEN;
+      if (canStart && wake.check && !deadline && !recurringBackstop && !wake.immediate && can(owner, 'wake-check') && (!inst || active.get(targetSeries)?.inst !== inst && !due(inst))) {
+        if (busy(targetSeries) || full() || [...retiring].some(a => a.inst.seriesId === targetSeries)) continue;
+        // Do not create a new open instance before the check decides `continue`: a `stop` leaves zero empty instances on disk.
+        const c: Check = { id, wake, seriesId: targetSeries, label: inst?.label ?? label, inst, authority: lease, token: randomUUID(), cancel: new AbortController() };
+        checking.set(targetSeries, c);
+        c.ended = checkWake(c, from).catch(e => console.error(`a wake check for ${inst?.id ?? targetSeries} failed to settle`, e));
+        continue;
+      }
       advanceWake(w, id, wake);
       changed = true;
-      if (knownInst && knownInst.doc.status !== 'open') {
-        console.log(`a wake for ${named(t, knownInst.seriesId)}/${knownInst.label} found it ${knownInst.doc.status}, so it woke nothing`);
-        continue;
+      w.fired[target] = now;
+      if (!canStart) {
+        if (inst) console.log(`a wake found ${named(t, inst.seriesId)}/${inst.label} ${inst.doc.status}, so it woke nothing`);
+        else addRequest(w, { series: target, label: label!, from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) }, !!days);
+      } else {
+        const skippedChecks = skippedOf(wake, now);
+        const wakeText = recurringBackstop
+          ? `recurring wake-check backstop reached after ${backstopHrs}h / ${wake.skipCount} skipped ${wake.skipCount === 1 ? 'check' : 'checks'}${wake.text ? `: ${wake.text}` : ''}`
+          : wake.text;
+        const entry = { ...scheduled(wake, id, from, lease, wakeText), ...(skippedChecks && { skippedChecks }) };
+        if (inst) wakeWith(inst, [entry]);
+        else startWith(target, label!, wake.inst ? 'agent' : wake.from, [entry]);
       }
-      const reqTarget = known ?? (t.series[target] ? undefined : target);
-      const reqLabel = knownInst ? knownInst.label : (label ?? instance(target).label);
-      const dup = !!days && Object.values(w.requests).some(r => r.series === targetSeries && (reqTarget ? r.target === reqTarget : !r.target && r.label === reqLabel));
-      if (!dup) w.requests[days ? newId() : id] = { series: targetSeries, label: reqLabel, ...(reqTarget && { target: reqTarget }), from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) };
-      continue;
-    }
-    const lease = authority(targetSeries);
-    const inst = knownInst;
-    if (inst && wake.skipSince && inst.log.some(e => e.op === 'run' && Date.parse(e.at) > Date.parse(wake.skipSince!))) {
-      delete wake.skipCount;
-      delete wake.skipSince;
-      delete wake.lastSkipAt;
-      delete wake.lastSkipMessage;
-      changed = true;
-    }
-    const recurringBackstop = !!days && !deadline && !!wake.skipCount && !!wake.skipSince
-      && (Date.parse(now) - Date.parse(wake.skipSince) >= backstopHrs * 3_600_000);
-    const canStart = inst ? inst.doc.status === 'open' : instances(target).filter(isOpenOrClosing).length < MAX_OPEN;
-    if (canStart && wake.check && !deadline && !recurringBackstop && !wake.immediate && can(owner, 'wake-check') && (!inst || active.get(targetSeries)?.inst !== inst && !due(inst))) {
-      if (busy(targetSeries) || full() || [...retiring].some(a => a.inst.seriesId === targetSeries) || inst?.closing) continue;
-      // Do not create a new open instance before the check decides `continue`: a `stop` leaves zero empty instances on disk.
-      const c: Check = { id, wake, seriesId: targetSeries, label: inst?.label ?? label, inst, authority: lease, token: randomUUID(), cancel: new AbortController() };
-      checking.set(targetSeries, c);
-      c.ended = checkWake(c, from).catch(e => console.error(`a wake check for ${inst?.id ?? targetSeries} failed to settle`, e));
-      continue;
-    }
-    advanceWake(w, id, wake);
-    changed = true;
-    w.fired[target] = now;
-    if (!canStart) {
-      if (inst) console.log(`a wake found ${named(t, inst.seriesId)}/${inst.label} ${inst.doc.status}, so it woke nothing`);
-      else if (!days || !Object.values(w.requests).some(r => r.series === target && !r.target && r.label === label!))
-        w.requests[newId()] = { series: target, label: label!, from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) };
-    } else {
-      const skippedChecks = skippedOf(wake, now);
-      const wakeText = recurringBackstop
-        ? `recurring wake-check backstop reached after ${backstopHrs}h / ${wake.skipCount} skipped ${wake.skipCount === 1 ? 'check' : 'checks'}${wake.text ? `: ${wake.text}` : ''}`
-        : wake.text;
-      const entry = { ...scheduled(wake, id, from, lease, wakeText), ...(skippedChecks && { skippedChecks }) };
-      if (inst) wakeWith(inst, [entry]);
-      else startWith(target, label!, wake.inst ? 'agent' : wake.from, [entry]);
+    } catch (e) {
+      console.error(`wake ${id} failed to fire`, e);
     }
   }
   if (changed) saveWakes(w);

@@ -454,7 +454,7 @@ test('close and abandon persist their terminal audit event before screen.json, r
     setWake(raceInst.id, { at: wakeAt, from: owner, text: 'must survive failed close' });
     const closingPromise = raceInst.close(who);
     assert.equal(raceInst.closing, true, 'instance is mid-close');
-    assert.equal(raceInst.doc.status, 'closed', 'in-memory status is closed while packing');
+    assert.equal(raceInst.doc.status, 'open', 'in-memory status stays open while packing');
     fire();
     assert.equal(wakesOf(raceInst.id).length, 1, 'fire() defers and does NOT consume due wake while inst.closing is true');
     rmSync(itemFile);

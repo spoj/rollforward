@@ -972,13 +972,11 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   w0.pending[sibSched.id].at = past;
   writeJson('wakes.json', w0);
   sib.closing = true;
-  sib.doc.status = 'closed';
   try {
     fire();
     assert.ok(wakes().pending[sibSched.id], 'provisional close defers sibling wake without consuming it');
   } finally {
     sib.closing = false;
-    sib.doc.status = 'open';
   }
   fire();
   assert.equal(wakes().pending[sibSched.id], undefined, 'sibling wake consumed once provisional close clears');
@@ -1048,7 +1046,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
     byToken.delete(fakeTok2);
   }
 
-  // 7. Provisionally closing instance still occupies a MAX_OPEN slot.
+  // 7. Closing instance keeps status open and still occupies a MAX_OPEN slot.
   saveTree({ ...tree(), series: { ...tree().series, scap: { name: 'CapSeries', workspace: 'w' } } });
   mkdirSync(join(tmp, 'series', 'scap'), { recursive: true });
   ownSeries('scap', alice, [], true);
@@ -1056,12 +1054,10 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   createInstance('scap', 'P2', alice);
   createInstance('scap', 'P3', alice);
   c1.closing = true;
-  c1.doc.status = 'closed';
   try {
-    assert.throws(() => startWith('scap', 'P4', alice, []), /3 instances.*open/, 'provisional closing period counts against MAX_OPEN');
+    assert.throws(() => startWith('scap', 'P4', alice, []), /3 instances.*open/, 'closing period counts against MAX_OPEN');
   } finally {
     c1.closing = false;
-    c1.doc.status = 'open';
   }
 
   // 7. Run prompt attributes unstamped legacy collaborator questions to the series owner instead of dropping them.
