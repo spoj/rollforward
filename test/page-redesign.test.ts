@@ -35,7 +35,7 @@ async function open(role: string, grants: object[] = []) {
     series: [] as object[], grants: grants.filter(g => ['pending', 'approved'].includes((g as { state: string }).state)), reads: [], readers: [], moved: [], agents: '' };
   const responses: Record<string, unknown> = {
     '/me': { email: person, name: 'Bob', role, can: ['keepalive'], browsers: true, brand: {}, names: { [person]: 'Bob' } },
-    '/api': [workspace], '/connections': [], '/grants': grants,
+    '/api': [workspace], '/api/status': { refused: [] }, '/connections': [], '/grants': grants,
     '/logins': [{ id: 'web:portal', kind: 'website', name: 'portal', since: '2026-11-01T00:00:00Z', expired: false, offers: [], missing: [] }],
     '/logins/sites': { portal: { url: 'https://portal.test/start', hosts: ['cdn.portal.test'], checks: { 'cdn.portal.test': { verdict: 'pass', why: 'Its CDN.' } } } },
   };
@@ -112,16 +112,18 @@ test('only the current owner sees controls for a request-linked proposal, includ
     detail.waiting[0].who = series.owner;
     detail.decidableProposals = [3];
     await page.evaluate(() => refresh());
+    assert.equal(await page.locator('#needs [data-mode=approve]').count(), 0);
+    assert.equal(await page.inputValue(draft), 'A rejection draft', 'active draft holds conversation still');
+    await page.fill(draft, '');
+    await page.evaluate(() => refresh());
     assert.equal(await page.locator(controls + ' [data-mode=approve]').isVisible(), false);
     assert.equal(await page.locator(draft).isVisible(), false);
-    assert.equal(await page.locator('#needs [data-mode=approve]').count(), 0);
     assert.equal(await page.locator('#conv .post[data-seq="3"] > .pa [data-mode=approve]').isVisible(), true, 'named ordinary proposals stay decidable by addressee');
     assert.equal(await page.locator('#conv .post[data-seq="4"] > .pa [data-mode=approve]').isVisible(), false, 'unaddressed proposals are owner-only');
 
     detail.owner.by = series.owner = detail.waiting[0].who = person;
     detail.decidableProposals = [2, 3, 4];
     await page.evaluate(() => refresh());
-    assert.equal(await page.inputValue(draft), 'A rejection draft');
     await page.click(controls + ' [data-mode=approve]');
     await page.click('#conv .post[data-seq="2"] [data-act=approve]');
     await page.waitForFunction(() => !document.querySelector('#conv .post[data-seq="2"] [data-act=approve][aria-busy]'));
@@ -538,13 +540,16 @@ test('grant cards disclose scope, profile, flags, admin decisions, usage and leg
 
 test('only admins see the server-filtered high and internal host decisions in Waiting', async () => {
   for (const role of ['user', 'admin']) {
-    const { page, requests } = await open(role, [{ ...grant, adminOnly: true, adminWhy: 'A general-purpose website', profile: { ...grant.profile, category: 'general' } }]);
+    const { page, requests, responses } = await open(role, [{ ...grant, adminOnly: true, adminWhy: 'A general-purpose website', profile: { ...grant.profile, category: 'general' } }]);
     try {
       await page.evaluate(() => {
-        tree[0].series = [{ id: 's1', name: 'Ledger', single: false, archived: false, requests: [], instances: [{ id: 'i1', label: 'November', asks: [], refused: [
-          { run: 1, login: 'bob@demo.test', site: 'portal', hosts: ['files.other.test', 'internal.test'], why: { 'files.other.test': 'High risk: can share files.', 'internal.test': 'An internal address.' } },
-        ] }] }];
+        tree[0].series = [{ id: 's1', name: 'Ledger', single: false, archived: false, requests: [], instances: [{ id: 'i1', label: 'November', asks: [] }] }];
+        refused = [
+          { run: 1, login: 'bob@demo.test', site: 'portal', host: 'files.other.test', count: 1, inst: 'i1', why: 'High risk: can share files.' },
+          { run: 1, login: 'bob@demo.test', site: 'portal', host: 'internal.test', count: 1, inst: 'i1', why: 'An internal address.' },
+        ];
       });
+      responses['/api/status'] = { refused: [] };
       await page.click('[data-act=waiting]');
       assert.equal(await page.locator('[data-act=allow-host]').count(), role === 'admin' ? 2 : 0);
       assert.equal(await page.locator('[data-act=refuse-host]').count(), role === 'admin' ? 2 : 0);
@@ -1360,14 +1365,17 @@ test('non-owner sees view-only strip and text-only Reply solely on qualified ans
     await page.waitForFunction(() => !document.querySelector('#conv .post[data-seq="2"] [data-act=reply-post][aria-busy]'));
     assert.ok(requests.some(r => r.path === '/api/messages' && r.method === 'POST' && JSON.stringify(r.body) === JSON.stringify({ instance: 'i1', thread: 'c2', text: 'Confirmed at 120k', files: [] })), 'text-only non-owner reply posts cleanly without file input');
 
-    // Live draft permission invalidation: withdrawing seq 2 while non-owner has an open draft removes Reply controls immediately.
+    // Withdrawing seq 2 removes Reply controls once not drafting (while drafting holds the conversation still).
     await page.click('#conv .post[data-seq="2"] > .pa [data-act=reply]');
     await page.fill('#conv .post[data-seq="2"] > .reply textarea', 'Draft before withdraw');
     detail.answerableAsks = [];
     detail.waiting = detail.waiting.filter(w => w.seq !== 2);
     detail.log.push({ seq: 4, at, by: 'agent', op: 'withdraw', thread: 'c2', on: 2, text: 'No longer needed' });
     await page.evaluate(() => refresh());
-    assert.equal(await page.locator('#conv .post[data-seq="2"] > .reply').count(), 0, 'withdrawn ask removes obsolete reply box even while drafting');
+    assert.equal(await page.locator('#conv .post[data-seq="2"] > .reply textarea').inputValue(), 'Draft before withdraw', 'active draft holds conversation still');
+    await page.fill('#conv .post[data-seq="2"] > .reply textarea', '');
+    await page.evaluate(() => refresh());
+    assert.equal(await page.locator('#conv .post[data-seq="2"] > .reply').count(), 0, 'withdrawn ask removes obsolete reply box once not drafting');
     assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa [data-act=reply]').count(), 0);
   } finally { await page.close(); }
 });

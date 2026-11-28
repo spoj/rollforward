@@ -507,8 +507,8 @@ input[type=checkbox] { accent-color: var(--ink); }
 .conv .compose { position: sticky; bottom: 0; z-index: 1; margin: auto -20px 0; padding: 10px 20px 16px; display: grid; gap: 8px; background: var(--sheet); border-top: 1px solid var(--rule); }
 .conv textarea { font: inherit; padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); resize: vertical; width: 100%; }
 .conv input[type=file] { font-size: 12px; color: var(--ink-3); }
-.compose .row2, .note-request { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.note-request { font-size: 12px; color: var(--ink-3); }
+.compose .row2, .note-request, .stage-quiet { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.note-request, .stage-quiet { font-size: 12px; color: var(--ink-3); }
 .note-chip { display: inline-block; margin-inline-start: 6px; padding: 0 5px; border: 1px solid var(--rule); border-radius: 8px; color: var(--ink-3); font-size: 11px; }
 .thumbs { display: flex; flex-wrap: wrap; gap: 6px; }
 .thumbs img { max-width: 120px; max-height: 72px; border: 1px solid var(--rule); border-radius: var(--r1); }

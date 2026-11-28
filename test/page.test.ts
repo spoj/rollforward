@@ -1395,13 +1395,10 @@ test('grant decisions say who can do what, why an admin is needed, owner concern
 test('only admins see Allow and Keep blocked for deduplicated refused hosts in Waiting, never in a sign-in', async () => {
   const t1 = new Date(Date.now() - 3000).toISOString(), t2 = new Date(Date.now() - 2000).toISOString(), t3 = new Date(Date.now() - 1000).toISOString();
   const decisions: [string, { host: string; allow?: boolean }][] = [];
-  let instIds: string[] = [];
+  const all = await (await page.request.get(new URL('/api', page.url()).href)).json();
+  const instIds: string[] = all.find((w: any) => !w.archived).series.filter((s: any) => !s.archived).flatMap((s: any) => s.instances).map((i: any) => i.id);
   await page.route('**/api/status', async r => {
     const res = await r.fetch(), status = await res.json();
-    if (!instIds.length) {
-      const all = await (await fetch(`${origin}/api`, { headers: { cookie: await page.evaluate(() => document.cookie) } })).json();
-      instIds = all.find((w: any) => !w.archived).series.filter((s: any) => !s.archived).flatMap((s: any) => s.instances).map((i: any) => i.id);
-    }
     const rows = [
       { login: 'bob@demo.test', site: 'gg', host: 'files.example.net', count: 5, at: t2, run: 5, inst: instIds[1], why: 'A file-sharing site.', rev: 'rev-gg-1' },
       { login: 'bob@demo.test', site: 'gg', host: 'late.example.net', count: 1, at: t3, run: 1, inst: instIds[0], why: 'Late host.', rev: 'rev-gg-1' },
@@ -2900,7 +2897,7 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
     (window as any).__origCompose = orig;
   });
   assert.ok(await page.$('#comment-quiet'));
-  assert.match((await page.textContent('.compose .note-request'))?.trim() ?? '', /Stage without starting a run/);
+  assert.match((await page.textContent('.compose .stage-quiet'))?.trim() ?? '', /Stage without starting a run/);
 
   // Non-owner view of the same instance: sees view-only strip with Open Series Notes button, no composer or upload buttons.
   await page.evaluate(() => {
@@ -3123,7 +3120,7 @@ test('strict executive instances: owner quiet staging works for comments and upl
     // Positive control: owner sees sidebar + (new-instance) for their series.
     assert.equal(await owner.locator(`[data-act=new-instance][data-id="${sid}"]`).count(), 1, 'owner has + New instance button');
 
-    // Stage an upload via #ins Add files WITHOUT re-checking #comment-quiet (must stay checked across staged comment) -> sends quiet=1.
+    // Pane uploads via #ins Add files ignore the composer's #comment-quiet checkbox (which stays checked for comments).
     assert.equal(await owner.locator('#comment-quiet').isChecked(), true, 'Stage without starting a run stays checked after staged comment');
     const [fc] = await Promise.all([
       owner.waitForEvent('filechooser'),
@@ -3134,7 +3131,7 @@ test('strict executive instances: owner quiet staging works for comments and upl
       fc.setFiles({ name: 'staged.csv', mimeType: 'text/csv', buffer: Buffer.from('a,b\n1,2\n') }),
     ]);
     await owner.waitForSelector('#ins .tile .fn:text-is("staged.csv")');
-    assert.match(uploadReq.url(), /[?&]quiet=1(&|$)/, 'checked Stage without starting a run passes quiet=1 on upload');
+    assert.doesNotMatch(uploadReq.url(), /[?&]quiet=1(&|$)/, 'pane uploads do not inherit composer #comment-quiet');
 
     // Non-owner sees no sidebar +, no Add files, view-only compose with Open Series Notes, and read-only reactions.
     await viewer.goto(`${origin}/#/${iid}`);

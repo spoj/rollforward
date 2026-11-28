@@ -200,7 +200,7 @@ What there is
   proposal missing information should be rejected with feedback, so the agent can revise and propose again. Generic comments
   are not proposal decisions. rf ls says how many asks wait in each instance. Reactions, thumbs up or down, are
   quiet signals kept for later. Only the series owner or the person a proposal names (--to) may approve or reject it; approval commits the instance's folder to its
-  history, .git in it, as it is then, as closing does. Whose approval counts, and for what, is the series' call.
+  history, .git in it, as it is then, as closing does.
 
 What rf pull copies, the folders as the agent sees them
   AGENTS.md                  the company's conventions; <workspace>/AGENTS.md the workspace's
@@ -665,11 +665,10 @@ if (cmd === 'login' && url) {
     if (r.wakeCheck) console.log(`  Wake check stopped: ${clip(r.wakeCheck.message.replace(/[\x00-\x1f\x7f-\x9f]/g, ' '), TEXT_COLS)}`);
     for (const k of r.wakes) console.log(`  wake ${k.id} ${k.at}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : ''}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`);
   }
+} else if (cmd === 'waiting' && flags['dismiss-settled'] && !args.length) {
+  const res = await (await post('/api/messages', { dismissAll: 'settled' })).json();
+  console.log(flags.json ? JSON.stringify(res, null, 1) : `dismissed ${res.dismissed} settled note notice${res.dismissed === 1 ? '' : 's'}`);
 } else if (cmd === 'waiting' && !args.length) {
-  if (flags['dismiss-settled']) {
-    const res = await (await post('/api/messages', { dismissAll: 'settled' })).json();
-    console.log(flags.json ? JSON.stringify(res, null, 1) : `dismissed ${res.dismissed} settled note notice${res.dismissed === 1 ? '' : 's'}`);
-  } else {
   const [me, s, all] = await Promise.all([get('/me'), get('/api/status'), get('/api')]), mine = (who: string | null) => (who ?? me.email) === me.email;
   const series = all.flatMap(w => w.series.map(x => ({ ...x, path: `${w.name}/${x.name}` })));
   const rows = [
@@ -691,7 +690,6 @@ if (cmd === 'login' && url) {
   else console.log(rows.map(r => r.kind === 'open' || r.kind === 'settled'
     ? `note ${r.kind}  ${r.path}#${r.id} by ${r.by} at ${when(r.at)}: ${gist(r.text, 120)}`
     : `${r.kind}  ${r.path ?? r.login}${r.since ? ` since ${when(r.since)}` : ''}${r.id ? `, ${r.kind === 'grant' ? 'grant' : 'request'} ${r.id}` : ''}: ${r.kind === 'grant' ? r.text : r.text.split('\n')[0].slice(0, 120)}`).join('\n') || 'Nothing waits on you.');
-  }
 } else if (cmd === 'show' && args.length === 1) {
   const { inst, at } = await instanceAt(args[0]), { doc, log, run, queued, owner, waiting: w } = await get(at);
   const waiting = w.map(({ who, seq }) => {
