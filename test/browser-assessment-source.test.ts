@@ -25,9 +25,19 @@ const service = createServer(async (req, res) => {
     await gate.release.promise;
   }
   res.setHeader('content-type', 'application/json');
-  if (u.pathname === '/sessions' && req.method === 'POST') return void res.end('{"id":"browser"}');
+  if (u.pathname === '/capabilities' && req.method === 'GET') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (u.pathname === '/sessions' && req.method === 'POST') return void res.end('{"id":"browser","seal":"/sessions/browser/seal","logV2":"/sessions/browser/log","cdpLog":"/sessions/browser/cdp-log"}');
   if (u.pathname === '/sessions' && req.method === 'GET') return void res.end('[{"id":"browser"}]');
-  if (req.method === 'DELETE') return void res.end(JSON.stringify({ state: { cookies: [{ domain: 'vendor.review.test', value: 'refreshed' }], origins: [] }, log: [
+  if (req.method === 'POST' && u.pathname.endsWith('/seal')) return void res.end(JSON.stringify({ sealed: true, state: { cookies: [{ domain: 'vendor.review.test', value: 'refreshed' }], origins: [] }, logCursor: 2, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
+  if (req.method === 'GET' && u.pathname.endsWith('/log')) {
+    const after = Number(u.searchParams.get('after') ?? '0');
+    const all = [
+      { n: 1, method: 'GET', url: 'https://vendor.review.test/private?token=secret', status: 200 },
+      { n: 2, method: 'GET', url: 'https://cdn.external.test/asset', status: 403, blocked: 'host not on the list' },
+    ];
+    return void res.end(JSON.stringify({ oldestCursor: 1, nextCursor: 2, hasMore: false, dropped: 0, entries: all.filter(e => e.n > after) }));
+  }
+  if (req.method === 'DELETE') return void res.end(u.searchParams.get('sealed') === '1' ? '{"deleted":true}' : JSON.stringify({ state: { cookies: [{ domain: 'vendor.review.test', value: 'refreshed' }], origins: [] }, log: [
     { method: 'GET', url: 'https://vendor.review.test/private?token=secret', status: 200 },
     { method: 'GET', url: 'https://cdn.external.test/asset', status: 403, blocked: 'host not on the list' },
   ] }));
@@ -108,7 +118,7 @@ async function invalidate(kind: typeof invalidations[number], inst: ReturnType<t
       break;
   }
 }
-for (const path of ['DELETE /sessions/browser', 'GET /blocked', 'POST /api/v1/chat/completions', 'POST /search']) {
+for (const path of ['POST /sessions/browser/seal', 'GET /blocked', 'POST /api/v1/chat/completions', 'POST /search']) {
   for (const kind of invalidations) test(`${kind} during ${path} fences browser-close assessment`, { timeout: 5000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const { inst, browsers } = await running();
@@ -127,7 +137,7 @@ for (const path of ['DELETE /sessions/browser', 'GET /blocked', 'POST /api/v1/ch
     assert.deepEqual(websitesOf(email), before, 'no stale profile or verdict publication');
     assert.equal(inst.log.some(e => e.op === 'browser' && e.action === 'allowed'), false);
     assert.equal(inst.log.filter(e => e.op === 'browser' && e.file).length, 1, 'close accounting survives');
-    if (path.startsWith('POST ')) {
+    if (path === 'POST /api/v1/chat/completions' || path === 'POST /search') {
       const costs = readFileSync(join(rfDir(), 'costs.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
       assert.equal(costs.length, path === 'POST /search' ? 2 : 1, 'already-issued calls remain accounted');
     }

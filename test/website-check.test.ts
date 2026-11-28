@@ -42,15 +42,27 @@ const service = createServer(async (req, res) => {
     const hosts = Object.fromEntries(evidence.unchecked.filter((h: string) => mode !== 'partial' || !h.startsWith('later.')).map((h: string) => [h, { verdict: h.startsWith('metrics.') ? 'refused' : h.startsWith('upload.') ? 'high' : 'pass', why: 'Its role was checked.' }]));
     return void res.end(JSON.stringify({ choices: [{ message: { content: `\`\`\`json\n${JSON.stringify({ profile, hosts })}\n\`\`\`` } }], ...(mode !== 'no-cost' && { usage: { cost: 0.003 } }) }));
   }
+  if (req.method === 'GET' && url.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
   if (req.method === 'POST' && url.pathname === '/sessions') {
     openings.push(JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString()));
-    return void res.writeHead(201).end(JSON.stringify({ id: `b${++serial}` }));
+    const id = `b${++serial}`;
+    return void res.writeHead(201).end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
+  }
+  if (req.method === 'POST' && url.pathname.endsWith('/seal')) {
+    return void res.end(JSON.stringify({ sealed: true, state, logCursor: log.length, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
   }
   if (req.method === 'DELETE') {
     deleted.push(url.pathname);
-    return void res.end(JSON.stringify({ state, log }));
+    return void res.end(url.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state, log }));
   }
-  if (url.pathname.endsWith('/log')) return void res.end(JSON.stringify(log));
+  if (url.pathname.endsWith('/log')) {
+    if (url.searchParams.has('after')) {
+      const after = Number(url.searchParams.get('after') ?? '0');
+      const entries = log.map((e, i) => ({ n: i + 1, ...e })).filter(e => e.n > after);
+      return void res.end(JSON.stringify({ oldestCursor: log.length ? 1 : 0, nextCursor: log.length, hasMore: false, dropped: 0, entries }));
+    }
+    return void res.end(JSON.stringify(log));
+  }
   if (url.pathname.endsWith('/page')) return void res.end(JSON.stringify({ url: 'https://erp.company.test/', password: false }));
   res.end('{}');
 });

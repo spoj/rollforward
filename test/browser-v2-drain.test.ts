@@ -11,9 +11,10 @@ import { startMessageStore } from '../src/message-store.ts';
 import { authority, personDir, saveLogin } from '../src/logins.ts';
 import { saveSeriesSettings } from '../src/series.ts';
 
-// Mock rollforward-browser v0.3.0 (switchable to legacy v0.2.2)
+// Mock rollforward-browser v0.3.1
 let capabilities404 = false;
 let malformedCapabilities = false;
+let customCapabilities: Record<string, unknown> | null = null;
 let sealCalls = 0;
 let sealedDeleteCalls: string[] = [];
 let legacyDeleteCalls: string[] = [];
@@ -38,8 +39,9 @@ const mockService = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://127.0.0.1');
   if (u.pathname === '/capabilities' && req.method === 'GET') {
     if (capabilities404) return void res.writeHead(404).end('{"error":"no such route"}');
-    if (malformedCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.0' }));
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.0', auditV2: 2, seal: true, activity: true }));
+    if (malformedCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1' }));
+    if (customCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(customCapabilities));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
   }
   if (u.pathname === '/sessions' && req.method === 'GET') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...remoteSessions.keys()].map(id => ({ id }))));
@@ -166,17 +168,14 @@ const mockService = createServer(async (req, res) => {
     }
     const after = Number(u.searchParams.get('after') ?? '0');
     const items = sess.shots.filter(s => s.seq > after);
-    if (u.searchParams.get('v') === '2') {
-      const page = items.slice(0, 1);
-      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-        oldestSeq: sess.shots[0]?.seq ?? 0,
-        nextSeq: page.length ? page.at(-1).seq : after,
-        hasMore: items.length > 1,
-        dropped: 0,
-        items: page,
-      }));
-    }
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(items));
+    const page = items.slice(0, 1);
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      oldestSeq: sess.shots[0]?.seq ?? 0,
+      nextSeq: page.length ? page.at(-1).seq : after,
+      hasMore: items.length > 1,
+      dropped: 0,
+      items: page,
+    }));
   }
 
   if (rest === '/view/activity' && req.method === 'GET') {
@@ -236,14 +235,17 @@ writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
 saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'erp', since: '2026-11-01T00:00:00Z', offers: [{ id: 'web:erp', name: 'erp' }] }, JSON.stringify({ cookies: [], origins: [] }));
 
 const {
+  BrowserIncompatibleError,
   Browsers,
+  judgeBrowserSession,
   listBrowserAudits,
+  migrateBrowserManifests,
   passUpgrade,
   probeCapabilities,
+  purgeBrowserManifests,
   readBrowserAudit,
   readBrowserAuditShot,
   reap,
-  resetCapabilitiesCache,
   viewActivity,
 } = await import('../src/browsers.ts');
 
@@ -266,11 +268,10 @@ after(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -> host SHA-256 manifest -> keep -> DELETE ?sealed=1, and manifest tamper detection', async () => {
-  resetCapabilitiesCache();
+test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -> host SHA-256 manifest -> keep -> DELETE ?sealed=1, and manifest tamper detection', async () => {
   capabilities404 = false;
   const caps = await probeCapabilities();
-  assert.deepEqual(caps, { version: '0.3.0', auditV2: 2, seal: true, activity: true });
+  assert.deepEqual(caps, { version: '0.3.1', auditV2: 2, seal: true, activity: true });
 
   const inst = makeInst('v2full');
   const b = new Browsers(inst, 1);
@@ -307,13 +308,18 @@ test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -
   assert.equal(browserEntry.writes, 1);
   assert.equal(browserEntry.blocked, 0);
   assert.equal(browserEntry.shots, 2);
-  assert.equal((browserEntry.policy as any).requireApproval, 1, 'browser E1 write evaluated by execpolicy');
-  assert.equal((browserEntry.policy as any).flagged[0].ruleId, 'e1_ais_write');
 
-  // Verify manifest, integrity check, server-side http_end merge, paging, and lazy shot URLs (NO base64 dataUrl bloat!)
+  // Verify manifest, sidecar policy summary, integrity check, server-side http_end merge, paging, and lazy shot URLs
   const manifests = listBrowserAudits(inst.id);
   assert.equal(manifests.length, 1);
   const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.policy?.requireApproval, 1, 'browser E1 write evaluated in sidecar');
+  assert.equal(audit.policy?.flagged[0].ruleId, 'e1_ais_write');
+  assert.equal(audit.manifest.policySummary?.requireApproval, 1, 'sidecar summary exposed on audit.manifest.policySummary');
+  assert.equal(audit.http[1].policy?.ruleId, 'e1_ais_write', 'sidecar decision merged onto http entry in memory');
+  // Verify on-disk http.jsonl was NEVER mutated with server-derived policy fields!
+  const rawDiskLines = readFileSync(join(inst.dir, manifests[0].file), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(rawDiskLines.some((r: any) => 'policy' in r), false, 'http.jsonl on disk is never mutated with policy labels');
   assert.equal(audit.integrity.ok, true);
   assert.equal(audit.integrity.checked, 4); // http.jsonl + cdp.jsonl + 2 shots
   assert.equal(audit.http.length, 2, 'server filters _summary and merges http_end into http records');
@@ -362,8 +368,7 @@ test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -
 
 test('spool torn-tail recovery, publish-with-gaps after retries, writeback(null) safety, symlink containment, and remoteGone recovery', async () => {
   const { logins, secret } = await import('../src/logins.ts');
-  // 0. Malformed 200 /capabilities throws 502 and is NOT cached as legacy downgrade
-  resetCapabilitiesCache();
+  // 0. Malformed 200 /capabilities throws 502
   capabilities404 = false;
   malformedCapabilities = true;
   await assert.rejects(() => probeCapabilities(), /malformed \/capabilities/);
@@ -500,7 +505,6 @@ test('spool torn-tail recovery, publish-with-gaps after retries, writeback(null)
 });
 
 test('crash-safe keep() failure retains journal + spool and reap() resumes idempotently to completion', async () => {
-  resetCapabilitiesCache();
   capabilities404 = false;
   const inst = makeInst('v2crash');
   const b = new Browsers(inst, 1);
@@ -531,25 +535,55 @@ test('crash-safe keep() failure retains journal + spool and reap() resumes idemp
   assert.equal(readBrowserAudit(inst, id).integrity.ok, true);
 });
 
-test('graceful fallback to legacy v0.2.2 when /capabilities returns 404, and passUpgrade strips x-rf-* headers', async () => {
-  resetCapabilitiesCache();
+test('S1 browser floor: reap() rejects 404, auditV2 < 2, or !seal; migrates pre-v2 journal entries; sends internalHosts without DNS fan-out; passUpgrade strips x-rf-*', async () => {
+  // 1. /capabilities 404 throws BrowserIncompatibleError
   capabilities404 = true;
-  const caps = await probeCapabilities();
-  assert.equal(caps.auditV2, 0);
-  assert.equal(caps.seal, false);
+  await assert.rejects(() => probeCapabilities(), e => e instanceof BrowserIncompatibleError && /0\.3\.1/.test(e.message));
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError);
+  capabilities404 = false;
 
-  const inst = makeInst('legacy');
-  const b = new Browsers(inst, 1);
-  const id = await b.browser('erp');
-  assert.ok(id);
-  const opened = openBodies.at(-1);
-  assert.equal(opened.audit, true, 'legacy still sends audit: true for screenshots');
-  assert.equal(opened.auditV2, undefined, 'legacy omits auditV2');
+  // 2. auditV2 < 2 or !seal throws BrowserIncompatibleError
+  customCapabilities = { version: '0.3.0', auditV2: 1, seal: true, activity: true };
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /auditV2=1/.test(e.message));
+  customCapabilities = { version: '0.3.0', auditV2: 2, seal: false, activity: true };
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /seal=false/.test(e.message));
+  customCapabilities = null;
 
-  await b.close('erp');
-  assert.ok(legacyDeleteCalls.includes(id), 'legacy falls back to DELETE /sessions/:id');
+  // 3. One-shot legacy journal migration on reap(): pre-v2 entries lacking auditV2 are closed and dropped
+  remoteSessions.set('legacy-live', { sealed: false, state: null, http: [], cdp: [], shots: [] });
+  chmodSync(join(rfDir(), 'browsers.json'), 0o644);
+  writeFileSync(join(rfDir(), 'browsers.json'), JSON.stringify({
+    'legacy-live': { inst: 'gone', run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0 },
+    'legacy-gone': { inst: 'gone', run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0 },
+  }));
+  const r = await reap();
+  await r.closed;
+  assert.ok(legacyDeleteCalls.includes('legacy-live'), 'legacy live session best-effort closed during migration');
+  assert.equal(remoteSessions.has('legacy-live'), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(rfDir(), 'browsers.json'), 'utf8')), {}, 'pre-v2 journal entries dropped');
 
-  // Verify passUpgrade strips all x-rf-* headers
+  // 4. POST /sessions sends exact internalHosts (no wildcards) computed from admin letIn()
+  const { setLetIn } = await import('../src/connections.ts');
+  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+    erp: { url: 'https://erp.example.com/app', hosts: ['10.20.30.40', '*.erp.example.com'], writeback: true, added: '2026-11-01T00:00:00Z' },
+  }));
+  setLetIn(['10.20.30.40', '*.erp.example.com'], ALICE, true);
+  try {
+    const instInt = makeInst('v2internal');
+    const bInt = new Browsers(instInt, 1);
+    await bInt.browser('erp');
+    const openedInt = openBodies.at(-1);
+    assert.deepEqual(openedInt.internalHosts, ['10.20.30.40'], 'exact internal host sent without wildcards');
+    assert.equal(openedInt.site.public, undefined);
+    await bInt.close('erp');
+  } finally {
+    setLetIn(['10.20.30.40', '*.erp.example.com'], ALICE, false);
+    writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+      erp: { url: 'https://erp.example.com/app', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' },
+    }));
+  }
+
+  // 5. Verify passUpgrade strips all x-rf-* headers
   const { PassThrough } = await import('node:stream');
   const fakeSock = new PassThrough();
   const fakeReq = {
@@ -570,11 +604,10 @@ test('graceful fallback to legacy v0.2.2 when /capabilities returns 404, and pas
   assert.ok(String(upgradeHeadersSeen.authorization).startsWith('Bearer '));
 });
 
-test('legacy v0.2.2 drain coalescing maintains monotonic shotSeq with zero duplicate shots across 3 overlapping shoot() calls and propagates errors', async () => {
-  resetCapabilitiesCache();
-  capabilities404 = true;
+test('v2 drain coalescing maintains monotonic shotSeq with zero duplicate shots across 3 overlapping shoot() calls and propagates errors', async () => {
+  capabilities404 = false;
 
-  const inst = makeInst('legacy-coalesce');
+  const inst = makeInst('v2-coalesce');
   const b = new Browsers(inst, 1);
   const id = await b.browser('erp');
   const sess = remoteSessions.get(id)!;
@@ -605,4 +638,146 @@ test('legacy v0.2.2 drain coalescing maintains monotonic shotSeq with zero dupli
     shotsFailStatus = 0;
     await b.close('erp');
   }
+});
+
+test('S2 per-instance manifests: writes under browser-manifests/<inst>/<id>.json, migrates flat legacy manifests on startup, and purges on instance deletion', async () => {
+  const instA = makeInst('s2-inst-a');
+  const instB = makeInst('s2-inst-b');
+
+  // 1. Live session publishes manifest under browser-manifests/<inst>/<id>.json (never flat)
+  const bA = new Browsers(instA, 1);
+  const idA = await bA.browser('erp');
+  assert.ok(idA);
+  await bA.close('erp');
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', `${idA}.json`)), false, 'flat manifest path is not used');
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', instA.id, `${idA}.json`)), true, 'manifest stored in per-instance directory');
+
+  // 2. Legacy flat manifest is migrated on startup (migrateBrowserManifests / reap) into <inst>/<id>.json
+  const flatId = 'legacyflat1';
+  const flatPath = join(rfDir(), 'browser-manifests', `${flatId}.json`);
+  const flatManifest = {
+    version: 1,
+    sessionId: flatId,
+    openId: flatId,
+    inst: instB.id,
+    run: 1,
+    site: 'erp',
+    openIndex: 1,
+    email: ALICE,
+    file: 'browser/run 1 erp.jsonl',
+    descV: 1,
+    redactV: 1,
+    extractorV: 1,
+    sealedAt: '2026-11-27T10:00:05Z',
+    finalCursors: { log: 0, cdp: 0, shot: 0 },
+    gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+    artifacts: {},
+    shots: [],
+  };
+  mkdirSync(join(rfDir(), 'browser-manifests'), { recursive: true });
+  writeFileSync(flatPath, JSON.stringify(flatManifest));
+  const moved = migrateBrowserManifests();
+  assert.equal(moved, 1, 'migrated 1 flat manifest');
+  assert.equal(existsSync(flatPath), false, 'flat file removed after atomic rename');
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', instB.id, `${flatId}.json`)), true);
+  assert.equal(listBrowserAudits(instB.id).length, 1);
+  assert.equal(readBrowserAudit(instB, flatId).manifest.sessionId, flatId);
+
+  // Place a sidecar file in instA's manifest dir to verify directory cleanup purges sidecars too
+  const sidecarPath = join(rfDir(), 'browser-manifests', instA.id, `${idA}.policy.json`);
+  writeFileSync(sidecarPath, JSON.stringify({ version: 1, sessionId: idA }));
+  assert.equal(listBrowserAudits(instA.id).length, 1, 'listBrowserAudits ignores .policy.json sidecar');
+
+  // 3. Instance deletion (markDeleted + clear) purges browser-manifests/<instA>/ including sidecars while preserving instB!
+  instA.markDeleted(ALICE, { cost: 0, runs: [] });
+  instA.clear();
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', instA.id)), false, 'instance manifest directory purged on clear()');
+  assert.equal(existsSync(sidecarPath), false, 'sidecar purged with instance manifest directory');
+  assert.equal(listBrowserAudits(instA.id).length, 0);
+  assert.equal(listBrowserAudits(instB.id).length, 1, 'other instances retain their manifests');
+
+  // purgeBrowserManifests also cleans up directly
+  purgeBrowserManifests(instB.id);
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', instB.id)), false);
+});
+
+test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <id>.policy.json written beside manifest, and decide runs on Stage-1 escalate entries', async () => {
+  const inst = makeInst('s6-stage2');
+  const decideCalls: Array<{ decisionId: string; ruleId: string; task: string; req: any }> = [];
+  const decide = async (q: { decisionId: string; ruleId: string; task: string; req: any }, signal: AbortSignal) => {
+    assert.ok(signal instanceof AbortSignal, 'passes AbortSignal to decider');
+    decideCalls.push(q);
+    if (q.req.path === '/graphql-fail') throw new Error('simulated decider outage');
+    return { action: 'allow' as const, reason: 'matches routine reconciliation query' };
+  };
+
+  const b = new Browsers(inst, 1, decide);
+  const id = await b.browser('erp');
+  assert.ok(id);
+  const sess = remoteSessions.get(id)!;
+  // Inject two Stage-1 escalate writes alongside the existing E1 requireApproval write and GET read:
+  sess.http.push(
+    {
+      n: 3, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 3,
+      t: '2026-11-27T10:00:03Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/graphql', url: 'https://erp.example.com/graphql',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      prefixBytes: 64, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'partial' },
+      actions: [{ family: 'graphql', op: 'graphql:persisted', resource: '/graphql', coverage: 'persisted-query-unknown' }],
+      graphqlOp: 'persisted',
+      status: 200, dispatch: 'dispatched',
+    },
+    {
+      n: 4, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 4,
+      t: '2026-11-27T10:00:03.500Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/graphql-fail', url: 'https://erp.example.com/graphql-fail',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      prefixBytes: 64, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'partial' },
+      actions: [{ family: 'graphql', op: 'graphql:persisted', resource: '/graphql-fail', coverage: 'persisted-query-unknown' }],
+      graphqlOp: 'persisted',
+      status: 200, dispatch: 'dispatched',
+    },
+  );
+
+  await b.close('erp');
+
+  const manifestPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.json`);
+  const sidecarPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`);
+  assert.equal(existsSync(manifestPath), true, 'manifest written');
+  assert.equal(existsSync(sidecarPath), true, '<id>.policy.json sidecar written beside manifest');
+
+  // Verify http.jsonl bytes BEFORE and AFTER an explicit re-run of judgeBrowserSession are byte-for-byte identical!
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const httpLogPath = join(inst.dir, manifest.file);
+  const bytesBefore = readFileSync(httpLogPath);
+  const shaBefore = createHash('sha256').update(bytesBefore).digest('hex');
+  assert.equal(shaBefore, manifest.artifacts[manifest.file], 'published http.jsonl matches manifest sha256');
+  assert.equal(bytesBefore.toString('utf8').includes('"policy"'), false, 'http.jsonl contains zero mutated policy fields');
+
+  // Verify decide ran ONLY on the 2 escalate entries (not on GET or E1 requireApproval)
+  assert.equal(decideCalls.length, 2, 'decide called only for Stage-1 escalate writes');
+  assert.deepEqual(decideCalls.map(c => c.ruleId), ['graphql_persisted_unknown', 'graphql_persisted_unknown']);
+
+  const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
+  assert.equal(sidecar.mode, 'observe');
+  assert.equal(sidecar.totalWrites, 3);
+  assert.equal(sidecar.requireApproval, 1);
+  assert.equal(sidecar.escalate, 2);
+  assert.deepEqual(sidecar.decisions['3'].stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
+  assert.deepEqual(sidecar.decisions['4'].stage2, { action: 'deny', reason: 'stage2_error' });
+
+  // Re-running judgeBrowserSession directly leaves http.jsonl byte-for-byte unchanged
+  await judgeBrowserSession(inst, manifest, { decide });
+  const bytesAfter = readFileSync(httpLogPath);
+  assert.equal(Buffer.compare(bytesBefore, bytesAfter), 0, 'http.jsonl is byte-for-byte unchanged after judgeBrowserSession');
+
+  // readBrowserAudit exposes sidecar summary and per-entry Stage-2 verdicts without mutating disk
+  const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.integrity.ok, true);
+  assert.equal(audit.policy?.escalate, 2);
+  assert.equal(audit.manifest.policySummary?.escalate, 2);
+  assert.deepEqual(audit.http.find((e: any) => e.n === 3)?.policy?.stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
+  assert.deepEqual(audit.http.find((e: any) => e.n === 4)?.policy?.stage2, { action: 'deny', reason: 'stage2_error' });
 });

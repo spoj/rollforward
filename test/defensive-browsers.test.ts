@@ -22,31 +22,45 @@ let deleteGate: PromiseWithResolvers<void> | undefined;
 let deleteEntered: PromiseWithResolvers<void> | undefined;
 
 const browserSvc = createServer(async (req, res) => {
-  if (req.method === 'PUT' && req.url?.endsWith('/hosts')) {
+  const u = new URL(req.url!, 'http://b.test');
+  if (req.method === 'GET' && u.pathname === '/capabilities') {
+    return res.writeHead(200).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  }
+  if (req.method === 'PUT' && u.pathname.endsWith('/hosts')) {
     if (putHostsError) return res.writeHead(503).end('{"error":"hosts update failed"}');
     return res.writeHead(200).end('{}');
   }
-  if (req.method === 'POST' && req.url === '/sessions') {
+  if (req.method === 'POST' && u.pathname === '/sessions') {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
     openedBodies.push(body);
-    return res.writeHead(201).end(JSON.stringify({ id: nextSessionId }));
+    return res.writeHead(201).end(JSON.stringify({ id: nextSessionId, seal: `/sessions/${nextSessionId}/seal`, logV2: `/sessions/${nextSessionId}/log`, cdpLog: `/sessions/${nextSessionId}/cdp-log` }));
   }
-  if (req.url?.startsWith('/sessions/') && req.url.endsWith('/log')) {
+  if (req.method === 'POST' && u.pathname.endsWith('/seal')) {
+    const id = u.pathname.split('/')[2];
+    if (id === closeErrorSession) return res.writeHead(503).end('{"error":"close failed"}');
+    return res.writeHead(200).end(JSON.stringify({ sealed: true, state: closeState, logCursor: closeLog.length, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
+  }
+  if (u.pathname.startsWith('/sessions/') && u.pathname.endsWith('/log')) {
+    if (u.searchParams.has('after')) {
+      const after = Number(u.searchParams.get('after') ?? '0');
+      const entries = closeLog.map((e, i) => ({ n: i + 1, ...e })).filter(e => e.n > after);
+      return res.writeHead(200).end(JSON.stringify({ oldestCursor: closeLog.length ? 1 : 0, nextCursor: closeLog.length, hasMore: false, dropped: 0, entries }));
+    }
     return res.writeHead(200).end(JSON.stringify([{ method: 'GET', url: 'https://portal.vendor.com/login', status: 200, live: true }]));
   }
-  if (req.url?.startsWith('/blocked?')) {
-    const hosts = new URL(req.url, 'http://b.test').searchParams.getAll('host');
+  if (u.pathname === '/blocked') {
+    const hosts = u.searchParams.getAll('host');
     return res.writeHead(200).end(JSON.stringify(Object.fromEntries(hosts.map(h => [h, false]))));
   }
-  if (req.method === 'DELETE' && req.url?.startsWith('/sessions/')) {
-    const id = req.url.split('/')[2];
+  if (req.method === 'DELETE' && u.pathname.startsWith('/sessions/')) {
+    const id = u.pathname.split('/')[2];
     deleteEntered?.resolve();
     await deleteGate?.promise;
     deletedSessions.push(id);
     if (id === closeErrorSession) return res.writeHead(503).end('{"error":"close failed"}');
-    return res.writeHead(200).end(JSON.stringify({ state: closeState, log: closeLog }));
+    return res.writeHead(200).end(u.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state: closeState, log: closeLog }));
   }
-  if (req.method === 'GET' && req.url === '/sessions') {
+  if (req.method === 'GET' && u.pathname === '/sessions') {
     return res.writeHead(200).end('[]');
   }
   res.writeHead(404).end('{}');
@@ -109,7 +123,7 @@ test('endSignIn and checkRefused handle unparseable request URLs in browser prox
   saveSeriesSettings(join(tmp, 'series', 's'), { version: 1, owner: USER, epoch: 1, since: '', consent: { by: USER, at: '', workspace: 'w', logins: ['web:portal'], autonomous: false } });
   const inst = createInstance('s', 'malformed-refused', USER);
   inst.append('server', 'run', { run: 1, runner: USER, initiator: USER, authority: authority(inst) });
-  const br = new Browsers(inst, 1, 'tok-malformed');
+  const br = new Browsers(inst, 1);
   nextSessionId = 'bs-malformed-run';
   closeLog = [
     { method: 'GET', url: 'https://cdn.vendor.com/app.js', status: 403, blocked: 'host not on the list' },
@@ -240,7 +254,7 @@ test('run browser writeback excludes cookies scoped to bare private PSL suffixes
   saveSeriesSettings(join(tmp, 'series', 's'), { version: 1, owner: USER, epoch: 1, since: '', consent: { by: USER, at: '', workspace: 'w', logins: ['web:pages'], autonomous: false } });
   const inst = createInstance('s', 'psl-check', USER);
   inst.append('server', 'run', { run: 1, runner: USER, initiator: USER, authority: authority(inst) });
-  const br = new Browsers(inst, 1, 'tok-psl');
+  const br = new Browsers(inst, 1);
   nextSessionId = 'bs-psl';
   closeState = {
     cookies: [
@@ -279,7 +293,7 @@ test('run browser open and writeback exclude hosts covered by connections added 
   saveSeriesSettings(join(tmp, 'series', 's'), { version: 1, owner: USER, epoch: 1, since: '', consent: { by: USER, at: '', workspace: 'w', logins: ['web:mixed'], autonomous: false } });
   const inst = createInstance('s', 'except-check', USER);
   inst.append('server', 'run', { run: 1, runner: USER, initiator: USER, authority: authority(inst) });
-  const br = new Browsers(inst, 1, 'tok-except');
+  const br = new Browsers(inst, 1);
   openedBodies.length = 0;
   nextSessionId = 'bs-except';
   closeState = {

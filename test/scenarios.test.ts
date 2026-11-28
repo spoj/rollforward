@@ -32,19 +32,33 @@ let browserLog: { method: string; url: string; status: number; dest?: string; fr
 let browserState: { cookies: { domain: string; name: string; value: string }[]; origins: { origin: string; localStorage: { name: string; value: string }[] }[] } = { cookies: [], origins: [] };
 const told: string[] = [], openings: { site: { hosts: string[]; open?: boolean; public?: boolean; except?: string[]; start_url?: string }; state?: unknown; ttl_s: number }[] = [];
 const service = createServer(async (req, res) => {
+  const u = new URL(req.url!, 'http://browser');
   const blocked = refused.map(url => ({ method: 'GET', url, status: 403, blocked: 'host not on the list' })), log = [...browserLog, ...blocked];
-  if (req.method === 'GET' && new URL(req.url!, 'http://browser').pathname === '/capabilities') return void res.writeHead(404).end('{"error":"no such route"}');
-  if (req.method === 'GET' && new URL(req.url!, 'http://browser').pathname === '/blocked') return void res.end('{}');
-  if (req.method === 'POST' && req.url === '/sessions') {
+  if (req.method === 'GET' && u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (req.method === 'GET' && u.pathname === '/blocked') return void res.end('{}');
+  if (req.method === 'POST' && u.pathname === '/sessions') {
     openings.push(JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString()));
-    return void res.writeHead(201).end(JSON.stringify({ id: `b${++sessions}` }));
+    const id = `b${++sessions}`;
+    return void res.writeHead(201).end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
+  }
+  if (req.method === 'POST' && u.pathname.endsWith('/seal')) {
+    if (closeDelayMs) await new Promise(r => setTimeout(r, closeDelayMs));
+    return void res.end(JSON.stringify({ sealed: true, state: browserState, logCursor: log.length, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
   }
   if (req.method === 'PUT' || req.method === 'POST') return void res.end((told.push(`${req.method} ${req.url} ${Buffer.concat(await Array.fromAsync(req)).toString()}`), '{}'));
   if (req.method === 'DELETE') {
-    if (closeDelayMs) await new Promise(r => setTimeout(r, closeDelayMs));
-    return void res.end(JSON.stringify({ state: browserState, log }));
+    if (closeDelayMs && u.searchParams.get('sealed') !== '1') await new Promise(r => setTimeout(r, closeDelayMs));
+    return void res.end(u.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state: browserState, log }));
   }
-  res.end(req.url === '/sessions' ? '[]' : req.url!.endsWith('/log') ? JSON.stringify([{ live: true }, ...log]) : req.url!.endsWith('/view') ? 'the live view' : '');
+  if (u.pathname.endsWith('/log')) {
+    if (u.searchParams.has('after')) {
+      const after = Number(u.searchParams.get('after') ?? '0');
+      const entries = log.map((e, i) => ({ n: i + 1, ...e })).filter(e => e.n > after);
+      return void res.end(JSON.stringify({ oldestCursor: log.length ? 1 : 0, nextCursor: log.length, hasMore: false, dropped: 0, entries }));
+    }
+    return void res.end(JSON.stringify([{ live: true }, ...log]));
+  }
+  res.end(u.pathname === '/sessions' ? '[]' : u.pathname.endsWith('/view') ? 'the live view' : '');
 }).on('upgrade', (req, socket) => {
   if (holdCdp && req.url!.endsWith('/cdp')) {
     cdpOpened++;

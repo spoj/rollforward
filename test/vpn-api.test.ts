@@ -26,6 +26,7 @@ const browser = createServer(async (req, res) => {
   serviceAuth.push(`browser ${req.headers.authorization}`);
   const u = new URL(req.url!, 'http://browser.test'), parts = u.pathname.split('/'), id = parts[2];
   const send = (data: unknown, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+  if (u.pathname === '/capabilities') return void send({ version: '0.3.1', auditV2: 2, seal: true, activity: true });
   if (u.pathname === '/blocked') return void send(Object.fromEntries(u.searchParams.getAll('host').map(h => [h, false])));
   if (u.pathname === '/sessions' && req.method === 'GET') return void send([...sessions.keys()].map(id => ({ id })));
   if (u.pathname === '/sessions' && req.method === 'POST') {
@@ -35,17 +36,27 @@ const browser = createServer(async (req, res) => {
     const id = `b${++browserSerial}`;
     sessions.set(id, { body: data, cookies: structuredClone(nextCookies), expires: Date.now() + (data.ttl_s ?? 3600) * 1000 });
     await browserOpenGate;
-    return void send({ id, view: `/sessions/${id}/view`, cdp: `/sessions/${id}/cdp` }, 201);
+    return void send({ id, view: `/sessions/${id}/view`, cdp: `/sessions/${id}/cdp`, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }, 201);
   }
   const session = sessions.get(id);
   if (!session) return void send({ error: 'no such session' }, 404);
   const log = [{ method: 'GET', url: session.body.site.start_url, status: 200, live: true }];
+  if (req.method === 'POST' && parts[3] === 'seal') {
+    return void send({ sealed: true, state: { cookies: session.cookies, origins: [] }, logCursor: log.length, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } });
+  }
   if (req.method === 'DELETE') {
     browserDeleted.push(id);
     sessions.delete(id);
-    return void send({ state: { cookies: session.cookies, origins: [] }, log });
+    return void send(u.searchParams.get('sealed') === '1' ? { deleted: true } : { state: { cookies: session.cookies, origins: [] }, log });
   }
-  if (parts[3] === 'log') return void send(log);
+  if (parts[3] === 'log') {
+    if (u.searchParams.has('after')) {
+      const after = Number(u.searchParams.get('after') ?? '0');
+      const entries = log.map((e, i) => ({ n: i + 1, ...e })).filter(e => e.n > after);
+      return void send({ oldestCursor: 1, nextCursor: log.length, hasMore: false, dropped: 0, entries });
+    }
+    return void send(log);
+  }
   if (parts[3] === 'view') {
     if (Date.now() >= session.expires) return void send({ error: 'session closed' }, 410);
     return void res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Take control</title>');
