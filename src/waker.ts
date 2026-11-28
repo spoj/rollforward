@@ -71,31 +71,98 @@ function seenBefore(inst: Instance): number {
 const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?: string } | undefined)?.reason === 'oom';
 const isOpenOrClosing = (i: Instance) => i.doc.status === 'open' || i.closing;
 
-function isSiblingOriginated(inst: Instance, entry: Entry, depth = 0): boolean {
-  if (depth > 32) return false;
-  if (entry.op === 'wake') {
-    if (entry.inst && entry.inst !== inst.id) {
-      return !(entry.seq === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent');
+// Trace recovery/run provenance iteratively (visiting each seq at most once) and fail closed when an origin is disallowed
+// (sibling-instance wake, disallowed collaborator write such as a file-bearing reply, or unresolvable recovery ancestry).
+function disallowedOrigin(inst: Instance, start: Entry): boolean {
+  const r = ownerOf(inst), visited = new Set<number>(), stack: Entry[] = [start];
+  while (stack.length) {
+    const e = stack.pop()!;
+    if (visited.has(e.seq)) continue;
+    visited.add(e.seq);
+    if (e.op === 'wake') {
+      if (e.inst && e.inst !== inst.id) {
+        if (!(e.seq === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent')) return true;
+        continue;
+      }
+      const rec = e.recovery as { run?: number; login?: string } | undefined;
+      if (rec) {
+        let traced = false;
+        if (rec.run !== undefined) {
+          const prevRun = inst.log.find(x => x.op === 'run' && x.run === rec.run);
+          if (!prevRun) return true;
+          stack.push(prevRun);
+          traced = true;
+        }
+        if (typeof e.cause === 'number') {
+          const c = inst.log[e.cause - 1];
+          if (!c) return true;
+          stack.push(c);
+          traced = true;
+        } else if (rec.login !== undefined && rec.run === undefined) {
+          const hit = inst.log.findLast(x => x.seq < e.seq && x.op === 'expired' && x.login === rec.login);
+          if (!hit) return true;
+          stack.push(hit);
+          traced = true;
+        }
+        if (!traced) return true;
+      }
+      continue;
     }
-    const rec = entry.recovery as { run?: number } | undefined;
-    if (rec?.run !== undefined) {
-      const prevRun = inst.log.find(r => r.op === 'run' && r.run === rec.run);
-      if (prevRun) return isSiblingOriginated(inst, prevRun, depth + 1);
+    if (e.op === 'expired') {
+      let traced = false;
+      if (typeof e.cause === 'number') {
+        const c = inst.log[e.cause - 1];
+        if (!c) return true;
+        stack.push(c);
+        traced = true;
+      }
+      if (e.run !== undefined) {
+        const prevRun = inst.log.find(x => x.op === 'run' && x.run === e.run);
+        if (!prevRun) return true;
+        stack.push(prevRun);
+        traced = true;
+      }
+      if (!traced) {
+        if (e.initiator !== e.runner) return true;
+        // Legacy expired entry with no cause/run: inspect the latest prior wake/comment/upload/run before it.
+        const prior = inst.log.findLast(x => x.seq < e.seq && ['wake', 'run', 'comment', 'upload', 'signoff', 'reject'].includes(x.op));
+        if (prior && prior.by !== r.by) stack.push(prior);
+      }
+      continue;
     }
-    return false;
-  }
-  if (entry.op === 'run') {
-    const prov = entry.provenance as { cause?: number; inst?: string; recovery?: { run?: number } } | undefined;
-    if (prov?.inst && prov.inst !== inst.id) {
-      if (!(prov.cause === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent')) return true;
+    if (e.op === 'done') {
+      if (e.run !== undefined) {
+        const prevRun = inst.log.find(x => x.op === 'run' && x.run === e.run);
+        if (!prevRun) return true;
+        stack.push(prevRun);
+      }
+      continue;
     }
-    if (prov?.cause !== undefined) {
-      const cause = inst.log[prov.cause - 1];
-      if (cause && isSiblingOriginated(inst, cause, depth + 1)) return true;
+    if (e.op === 'run') {
+      const prov = e.provenance as { cause?: number; inst?: string; recovery?: { run?: number } } | undefined;
+      if (prov?.inst && prov.inst !== inst.id) {
+        if (!(prov.cause === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent')) return true;
+      }
+      let traced = false;
+      if (typeof prov?.cause === 'number') {
+        const c = inst.log[prov.cause - 1];
+        if (!c) return true;
+        stack.push(c);
+        traced = true;
+      }
+      if (prov?.recovery?.run !== undefined) {
+        const prevRun = inst.log.find(x => x.op === 'run' && x.run === prov.recovery.run);
+        if (!prevRun) return true;
+        stack.push(prevRun);
+        traced = true;
+      }
+      if (!traced && e.initiator !== e.runner) return true;
+      continue;
     }
-    if (prov?.recovery?.run !== undefined) {
-      const prevRun = inst.log.find(r => r.op === 'run' && r.run === prov.recovery.run);
-      if (prevRun && isSiblingOriginated(inst, prevRun, depth + 1)) return true;
+    if (isPerson(e) && e.by !== r.by) {
+      if (e.op === 'upload') return true;
+      if (e.op === 'comment' && Array.isArray(e.files) && e.files.length > 0) return true;
+      if (['comment', 'signoff', 'reject'].includes(e.op) && binds(inst, e, r.by, r) === 'note') return true;
     }
   }
   return false;
@@ -113,11 +180,11 @@ export function standing(inst: Instance, e: Entry, upto = inst.log.length): Stan
   const stale = e.op === 'wake' ? !lease || !sameAuthority(inst, lease) : epoch !== r.epoch;
   if ((e.seq < line && e.seq <= readAt(inst, line)) || (stale && e.seq <= seenBefore(inst))) return undefined;
   const sameSeries = !e.inst || (() => { try { return instance(e.inst as string).seriesId === inst.seriesId; } catch { return false; } })();
-  const siblingRunWake = e.op === 'wake' && isSiblingOriginated(inst, e);
-  const word = e.seq < line || e.note || e.informs || stale || siblingRunWake ? 'note'
+  const blockedOrigin = e.op === 'wake' && disallowedOrigin(inst, e);
+  const word = e.seq < line || e.note || e.informs || stale || blockedOrigin ? 'note'
     : e.op !== 'wake' ? binds(inst, e, owner, r)
     : lease && (e.recovery || e.initiator === lease.owner) && sameSeries ? 'runner' : 'note';
-  const valid = e.op === 'wake' ? !stale && sameSeries && !siblingRunWake && (!(e.recovery || (e.schedule && !e.immediate)) || (!!lease?.autonomous && !!r.consent?.autonomous))
+  const valid = e.op === 'wake' ? !stale && sameSeries && !blockedOrigin && (!(e.recovery || (e.schedule && !e.immediate)) || (!!lease?.autonomous && !!r.consent?.autonomous))
     : epoch === r.epoch && owner === r.by;
   return { word, starts: !!r.by && !!r.consent && valid && !e.quiet && e.seq > Math.max(line, inst.copied) && (word !== 'note' || (e.op === 'wake' && !!e.schedule && !!e.check)) };
 }
@@ -213,10 +280,11 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
       return false;
     } finally { closeSync(fd); }
   });
-  const curAuth = { by, epoch: lease.epoch, workspace: lease.workspace };
+  const curAuth = { by, epoch: lease.epoch, workspace: lease.workspace }, ws = lease.workspace ? tree().workspaces[lease.workspace] : undefined;
+  const recipientCanSee = (email: string) => { const p = asPerson(email); return !!p && (!ws || canSee(p, ws)); };
   const asks = first ? inst.asking(by).filter(e =>
     typeof e.to === 'string' && e.to !== by
-      ? (e.ask === 'question'
+      ? recipientCanSee(e.to) && (e.ask === 'question'
         ? qualifiedNamedAnswer(inst.log, inst.copied, e.to, e, curAuth)
         : qualifiedNamedDecision(inst.log, inst.copied, e.to, e, curAuth))
       : currentMessage(inst.log, e, curAuth),
@@ -513,7 +581,7 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
   // On a confirmed kernel OOM kill, wake at most 1 consecutive fresh run under current autonomous consent.
   if (allowOomRetry && !a.interrupted && !a.cut && a.run && a.inst.doc.status === 'open' && !a.inst.closing && !archived(tree(), series) && sees(a.inst)
     && a.authority.autonomous && ownerOf(a.inst).consent?.autonomous && sameAuthority(a.inst, a.authority) && !prevDone?.oom
-    && !(thisRun && isSiblingOriginated(a.inst, thisRun))) {
+    && !(thisRun && disallowedOrigin(a.inst, thisRun))) {
     a.inst.append('server', 'wake', {
       reason: `Run ${a.n} hit the memory limit and was killed by the kernel; check working/ and logs to see what already ran before continuing, and stream or chunk large files instead of loading them into memory.`,
       from: 'server', cause: done.seq, initiator: a.runner,
@@ -593,7 +661,7 @@ function cut(a: Active, why: string) {
     if (!done) return;
     const thisRun = a.inst.log.find(e => e.op === 'run' && e.run === a.n);
     if (a.authority.autonomous && ownerOf(a.inst).consent?.autonomous && sameAuthority(a.inst, a.authority)
-      && !(thisRun && isSiblingOriginated(a.inst, thisRun))) {
+      && !(thisRun && disallowedOrigin(a.inst, thisRun))) {
       a.inst.append('server', 'wake', { reason: `Run ${a.n} was cut: ${why}; carry on`, from: 'server', cause: done.seq, initiator: a.runner, authority: a.authority, recovery: { run: a.n, reason: why } });
       kick(a.inst);
     }
@@ -1403,7 +1471,7 @@ export function recover() {
       const done = inst.append('server', 'done', { run: run.run, aborted: true, seen: seenBefore(inst), cost: +cost.toFixed(6), estimated, error: CUT.restart });
       const held = Math.max(inst.log.findLast(e => e.op === 'authority')?.seq ?? 0, inst.log.findLast(e => e.op === 'interrupt')?.seq ?? 0);
       const lease = run.authority as Authority | undefined;
-      if (lease?.autonomous && ownerOf(inst).consent?.autonomous && sameAuthority(inst, lease) && !isSiblingOriginated(inst, run) && (held < run.seq || pending(inst, held).length)) inst.append('server', 'wake', { reason: `A restart cut run ${run.run}; carry on`, from: 'server', cause: done.seq, initiator: run.initiator, authority: lease, recovery: { run: run.run, reason: CUT.restart } });
+      if (lease?.autonomous && ownerOf(inst).consent?.autonomous && sameAuthority(inst, lease) && !disallowedOrigin(inst, run) && (held < run.seq || pending(inst, held).length)) inst.append('server', 'wake', { reason: `A restart cut run ${run.run}; carry on`, from: 'server', cause: done.seq, initiator: run.initiator, authority: lease, recovery: { run: run.run, reason: CUT.restart } });
       commit(inst.dir, AGENT, `Run ${run.run}: ${CUT.restart}`).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
     }
     kick(inst);
@@ -1428,8 +1496,9 @@ changes.on('login', (email: string, id: string, name: string) => {
     if (!held(inst, id, email, id !== 'openrouter')) continue;
     const hit = inst.log.findLast(e => e.op === 'expired' && !e.left && e.login === id && e.runner === email)!, run = inst.log.find(e => e.op === 'run' && e.run === hit.run);
     const lease = (hit.authority ?? run?.authority) as Authority;
-    const autonomous = !!lease.autonomous && !!ownerOf(inst).consent?.autonomous && !(run && isSiblingOriginated(inst, run));
-    inst.append('server', 'wake', { ...(!autonomous && { quiet: true }), reason: id === 'openrouter' && !logins(email).find(l => l.id === 'openrouter')?.enabled ? `${email} stopped using their OpenRouter key` : `${email} signed in to ${name} again`, from: email, login: id, authority: hit.authority ?? run!.authority, initiator: hit.initiator ?? run!.initiator, recovery: { run: run?.run, login: id } });
+    const blockedOrigin = disallowedOrigin(inst, hit) || (!!run && disallowedOrigin(inst, run));
+    const autonomous = !!lease.autonomous && !!ownerOf(inst).consent?.autonomous && !blockedOrigin;
+    inst.append('server', 'wake', { ...(!autonomous && { quiet: true }), reason: id === 'openrouter' && !logins(email).find(l => l.id === 'openrouter')?.enabled ? `${email} stopped using their OpenRouter key` : `${email} signed in to ${name} again`, from: email, login: id, cause: hit.seq, authority: hit.authority ?? run!.authority, initiator: hit.initiator ?? run!.initiator, recovery: { run: run?.run, login: id } });
     if (autonomous) kick(inst);
   }
 });

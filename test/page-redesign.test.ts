@@ -118,7 +118,7 @@ test('only the current owner sees controls for a request-linked proposal, includ
     assert.equal(await page.locator('#conv .post[data-seq="4"] > .pa [data-mode=approve]').isVisible(), false, 'unaddressed proposals are owner-only');
 
     detail.owner.by = series.owner = detail.waiting[0].who = person;
-    detail.decidableProposals = [];
+    delete (detail as { decidableProposals?: number[] }).decidableProposals;
     await page.evaluate(() => refresh());
     assert.equal(await page.inputValue(draft), 'A rejection draft');
     await page.click(controls + ' [data-mode=approve]');

@@ -1004,7 +1004,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   deliver(sib);
   assert.equal(active.has('sstrict'), false, 'deliver() never starts a run when idle');
 
-  // 5. Restart recovery traces sibling-originated runs back through provenance and refuses to continue them.
+  // 5. Recovery traces sibling-originated AND file-bearing-answer runs AND pre-run login expiries back through provenance and refuses to continue them.
   const { recover } = await import('../src/waker.ts');
   const recInst = createInstance('sstrict', '2026-09', alice);
   const recSibWake = recInst.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'old-sib' });
@@ -1012,33 +1012,62 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   const recAlready = recInst.append('server', 'wake', { from: 'server', authority: lease, initiator: alice, recovery: { run: 1, reason: 'restart' } });
   assert.deepEqual(standing(recInst, recAlready), { word: 'note', starts: false }, 'already-logged recovery wake from sibling-originated run cannot execute');
   assert.equal(recRun.op, 'run');
-  // Also test recover() directly on a cut sibling-originated run: appends done (aborted), NEVER appends a recovery wake!
+  // Pre-run Entra expiry (no run number, only expired.cause -> sibling wake) also blocks login recovery wake!
+  const expInst = createInstance('sstrict', '2026-07', alice);
+  const expSibWake = expInst.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'old-exp' });
+  const expEntry = expInst.append('server', 'expired', { cause: expSibWake.seq, login: 'entra', name: 'rollforward', runner: alice, authority: lease, initiator: alice });
+  const expRecWake = expInst.append('server', 'wake', { from: alice, login: 'entra', cause: expEntry.seq, authority: lease, initiator: alice, recovery: { login: 'entra' } });
+  assert.deepEqual(standing(expInst, expRecWake), { word: 'note', starts: false }, 'login recovery wake from pre-run sibling expiry cannot execute');
+  // Pre-upgrade file-bearing collaborator answer that already logged a run cannot restart via recover().
+  const fileInst = createInstance('sstrict', '2026-06', alice);
+  const fAsk = fileInst.append('agent', 'comment', { thread: 'c2', text: 'Need figure?', ask: 'question', to: 'bob@demo.test', authorityOwner: alice, authorityEpoch: lease.epoch });
+  const fAns = fileInst.append('bob@demo.test', 'comment', { thread: 'c2', parent: fAsk.seq, text: 'See file', files: ['upload/attachments/a.txt'], authorityOwner: alice, authorityEpoch: lease.epoch });
+  fileInst.append('server', 'run', { run: 1, runner: alice, initiator: 'bob@demo.test', authority: lease, provenance: { cause: fAns.seq } });
+  // Cut sibling-originated run also gets no recovery wake on recover().
   const recCut = createInstance('sstrict', '2026-08', alice);
   const cutSibWake = recCut.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'old-sib-2' });
   recCut.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: lease, provenance: { cause: cutSibWake.seq, inst: src.id } });
   recover();
   assert.equal(recCut.log.at(-1)?.op, 'done', 'recover() closes cut sibling-originated run without appending a recovery wake');
   assert.equal(recCut.log.filter(e => e.op === 'wake' && e.recovery).length, 0, 'recover() appends no restart wake for sibling-originated run');
+  assert.equal(fileInst.log.at(-1)?.op, 'done', 'recover() closes cut file-bearing-answer run without appending a recovery wake');
+  assert.equal(fileInst.log.filter(e => e.op === 'wake' && e.recovery).length, 0, 'recover() appends no restart wake for file-bearing-answer run');
 
-  // 6. Future vacant-label schedule from a run never overwrites human owner's pending schedule; weekly schedule stays request:false across sibling occurrence.
-  const ownerFuture = setWake('sstrict', { at: future1, label: '2027-01', from: alice, text: 'owner future' });
+  // 6. Future vacant-label schedule from a run never overwrites human owner's pending schedule; weekly schedule with dated label demotes sibling occurrence #1 and executes vacant occurrence #2!
+  saveTree({ ...tree(), series: { ...tree().series, sweekly: { name: 'WeeklyStrict', workspace: 'w' } } });
+  mkdirSync(join(tmp, 'series', 'sweekly'), { recursive: true });
+  ownSeries('sweekly', alice, [], true);
+  const wSrc = createInstance('sweekly', '2026-11-27', alice);
+  const wSib = createInstance('sweekly', '2026-11-28', alice);
+  const wLease = authority(wSrc);
+  const ownerFuture = setWake('sweekly', { at: future1, label: '2027-01-15', from: alice, text: 'owner future' });
   const fakeTok2 = 'tok-sibling-test-2';
-  const fakeRun2 = { inst: src, n: 2, runner: alice, authority: lease, workspace: 'w', token: fakeTok2, cost: 0, sent: 0, noted: 0, seen: 0, process: '', texts: new Map(), view: view(src) } as unknown as Parameters<typeof active.set>[1];
-  active.set('sstrict', fakeRun2);
+  const fakeRun2 = { inst: wSrc, n: 2, runner: alice, authority: wLease, workspace: 'w', token: fakeTok2, cost: 0, sent: 0, noted: 0, seen: 0, process: '', texts: new Map(), view: view(wSrc) } as unknown as Parameters<typeof active.set>[1];
+  active.set('sweekly', fakeRun2);
   byToken.set(fakeTok2, fakeRun2);
   try {
-    const runFuture = setWake('sstrict', { at: future2, label: '2027-01', from: 'Acme/StrictWakes/2026-10-renamed', inst: src.id, text: 'run future' });
+    const runFuture = setWake('sweekly', { at: future2, label: '2027-01-15', from: 'Acme/WeeklyStrict/2026-11-27', inst: wSrc.id, text: 'run future' });
     assert.notEqual(runFuture.id, ownerFuture.id, 'run future-label wake does not displace human owner schedule');
     assert.equal(wakes().pending[ownerFuture.id]?.text, 'owner future');
-    const weeklyRun = setWake('sstrict', { at: future1, label: '2026-11', days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], from: 'Acme/StrictWakes/2026-10-renamed', inst: src.id, text: 'weekly run' });
+    const weeklyRun = setWake('sweekly', { at: '2026-11-28T09:00:00.000Z', label: '2026-11-28', days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], from: 'Acme/WeeklyStrict/2026-11-27', inst: wSrc.id, text: 'weekly run' });
     assert.equal(weeklyRun.request, false, 'weekly series schedule preserves setter authority instead of permanent demotion');
     const wWk = readJson<ReturnType<typeof wakes>>('wakes.json', { pending: {}, fired: {}, requests: {} });
-    wWk.pending[weeklyRun.id].at = past;
+    wWk.pending[weeklyRun.id].at = '2026-11-28T09:00:00.000Z';
     writeJson('wakes.json', wWk);
     fire();
-    assert.equal(wakes().pending[weeklyRun.id]?.request, false, 'advanced weekly occurrence keeps request:false for future periods');
+    assert.ok(Object.values(wakes().requests).some(r => r.series === 'sweekly' && r.target === wSib.id), 'occurrence #1 targeting existing sibling demotes to pending owner request');
+    assert.equal(wakes().pending[weeklyRun.id]?.request, false, 'advanced weekly occurrence keeps request:false');
+    assert.equal(wakes().pending[weeklyRun.id]?.label, '2026-11-29', 'weekly label advanced to next vacant dated period');
+    // Fire occurrence #2: genuinely vacant period 2026-11-29 is created and woken autonomously!
+    const wWk2 = readJson<ReturnType<typeof wakes>>('wakes.json', { pending: {}, fired: {}, requests: {} });
+    wWk2.pending[weeklyRun.id].at = past;
+    writeJson('wakes.json', wWk2);
+    fire();
+    const createdNext = labels('sweekly').find(l => l.label === '2026-11-29');
+    assert.ok(createdNext, 'occurrence #2 for genuinely vacant dated period creates and wakes new instance autonomously');
+    assert.equal(standing(instance(createdNext!.id), instance(createdNext!.id).log[1])?.starts, true);
   } finally {
-    active.delete('sstrict');
+    active.delete('sweekly');
     byToken.delete(fakeTok2);
   }
 
@@ -1064,7 +1093,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   const firstPrompt = message(promptInst, 1, promptInst.log, true, [], authority(promptInst));
   assert.doesNotMatch(firstPrompt, /Unstamped legacy\?/, 'run prompt omits unanswerable legacy collaborator questions');
 
-  // 9. Guarded git commit leaves refs/heads/main untouched and cleans up staging ref when allow() throws.
+  // 9. Guarded git commit creates ZERO refs and ZERO signed commit objects in .git when allow() throws, and rolls back main if onPublished throws.
   const { commit: gitCommit } = await import('../src/git.ts');
   const { execFileSync: execGit } = await import('node:child_process');
   const baseHash = await gitCommit(promptInst.dir, { name: 'Alice', email: alice }, 'Initial commit');
@@ -1075,11 +1104,22 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
     /revoked mid-commit/,
   );
   assert.equal(execGit('git', ['rev-parse', 'refs/heads/main'], { cwd: promptInst.dir, encoding: 'utf8' }).trim(), baseHash, 'refused guarded commit leaves refs/heads/main unchanged');
-  assert.equal(execGit('git', ['for-each-ref', 'refs/rf-staging'], { cwd: promptInst.dir, encoding: 'utf8' }).trim(), '', 'refused guarded commit deletes staging ref');
+  assert.equal(execGit('git', ['for-each-ref'], { cwd: promptInst.dir, encoding: 'utf8' }).trim().split('\n').length, 1, 'no extra staging ref exists');
+  assert.equal(execGit('git', ['rev-list', '--all', '--grep=Refused signoff'], { cwd: promptInst.dir, encoding: 'utf8' }).trim(), '', 'refused guarded commit creates no reachable signed commit');
+  // If onPublished throws after update-ref, refs/heads/main rolls back to baseHash!
+  await assert.rejects(
+    gitCommit(promptInst.dir, { name: 'Bob', email: 'bob@demo.test' }, 'Append fail\n\nSigned-off-by: Bob <bob@demo.test>', undefined, {
+      allow: () => {},
+      onPublished: () => { throw new Error('log append failed'); },
+    }),
+    /log append failed/,
+  );
+  assert.equal(execGit('git', ['rev-parse', 'refs/heads/main'], { cwd: promptInst.dir, encoding: 'utf8' }).trim(), baseHash, 'failed onPublished rolls back refs/heads/main');
 
   // Archive the test series so no deferred timer fires after temp dir teardown.
   const tEnd = tree();
   tEnd.series.sstrict.archived = true;
+  tEnd.series.sweekly.archived = true;
   tEnd.series.scap.archived = true;
   saveTree(tEnd);
 });

@@ -1,7 +1,8 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -174,6 +175,123 @@ async function* stream(dir: string, who: Who, message: string, parent: string, s
   yield Buffer.from('done\n');
 }
 
+async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
+  const holes = { left: HOLES };
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-git-'));
+  const marksFile = join(tmp, 'marks'), indexFile = join(tmp, 'index');
+  const entries: { mode: string; path: Buffer; sha?: string; mark?: number; cacheKey?: string; cacheStat?: string }[] = [];
+  let nextMark = 1;
+  try {
+    let p: ReturnType<typeof spawn> | undefined, err = '', exit: Promise<unknown[]> | undefined;
+    const ensureImporter = () => {
+      if (p) return p;
+      p = spawn('git', ['fast-import', '--quiet', '--done', `--export-marks=${marksFile}`], { cwd: dir, env, stdio: ['pipe', 'ignore', 'pipe'] });
+      p.stderr!.on('data', c => (err += c));
+      exit = once(p, 'close');
+      return p;
+    };
+    const writeChunk = async (chunk: Buffer) => {
+      const imp = ensureImporter();
+      if (!imp.stdin!.write(chunk)) await once(imp.stdin!, 'drain');
+    };
+    let dfd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY);
+    try {
+      const stack = [{
+        rel: Buffer.alloc(0),
+        entries: readdirSync(`/proc/self/fd/${dfd}`, { withFileTypes: true, encoding: 'buffer' }).reverse(),
+        stat: fstatSync(dfd),
+        inModules: false,
+      }];
+      while (stack.length) {
+        const frame = stack.at(-1)!, d = frame.entries.pop();
+        if (!d) {
+          if (stack.length === 1) break;
+          const child = stack.pop()!, parent = read(child.rel, () => openSync(`/proc/self/fd/${dfd}/..`, constants.O_RDONLY | constants.O_DIRECTORY));
+          try {
+            const st = fstatSync(parent), expected = stack.at(-1)!.stat;
+            if (st.dev !== expected.dev || st.ino !== expected.ino) throw new Error('a folder moved as it was committed');
+          } catch (e) { closeSync(parent); throw e; }
+          closeSync(dfd);
+          dfd = parent;
+          continue;
+        }
+        const name = d.name as unknown as Buffer, path = frame.rel.length ? Buffer.concat([frame.rel, SLASH, name]) : name, raw = name.toString('latin1');
+        if (refused(raw, d.isSymbolicLink()) || (frame.inModules && d.isSymbolicLink())) continue;
+        const at = Buffer.concat([Buffer.from(`/proc/self/fd/${dfd}/`), name]);
+        if (d.isDirectory()) {
+          const sub = open(path, at, constants.O_RDONLY | constants.O_DIRECTORY, 0o500);
+          let subEntries, stat;
+          try {
+            subEntries = read(path, () => readdirSync(`/proc/self/fd/${sub}`, { withFileTypes: true, encoding: 'buffer' })).reverse();
+            stat = fstatSync(sub);
+          } catch (e) { closeSync(sub); throw e; }
+          stack.push({ rel: path, entries: subEntries, stat, inModules: frame.inModules || refused(raw, true) });
+          closeSync(dfd);
+          dfd = sub;
+        } else if (d.isSymbolicLink()) {
+          const to = read(path, () => readlinkSync(at, { encoding: 'buffer' }));
+          const mark = nextMark++;
+          await writeChunk(Buffer.concat([Buffer.from(`blob\nmark :${mark}\ndata ${to.length}\n`), to, Buffer.from('\n')]));
+          entries.push({ mode: '120000', path, mark });
+        } else if (d.isFile()) {
+          const fd = open(path, at, constants.O_RDONLY | constants.O_NONBLOCK, 0o400), st = fstatSync(fd, { bigint: true });
+          const mode = st.mode & 0o111n ? '100755' : '100644', key = path.toString('latin1'), stat = `${st.ino} ${st.size} ${st.mtimeNs} ${st.ctimeNs} ${mode}`;
+          const was = seen.get(key), size = Number(st.size), fresh = st.ctimeNs > BigInt(Date.now() - 1000) * 1_000_000n;
+          if (!st.isFile() || !size || was?.[0] === stat) closeSync(fd);
+          if (!st.isFile()) throw new Error(`${path} changed as it was committed`);
+          if (was?.[0] === stat) {
+            now.set(key, was);
+            entries.push({ mode, path, sha: was[1] });
+            continue;
+          }
+          if ((holes.left -= st.size > st.blocks * 512n ? st.size - st.blocks * 512n : 0n) < 0n) {
+            if (size) closeSync(fd);
+            throw new Error(`${path} has holes, as a sparse file does, and the folder's files have over ${HOLES >> 30n} GB of them in all, which a commit would read in full: remove it`);
+          }
+          const mark = nextMark++;
+          let owned = size > 0;
+          try {
+            await writeChunk(Buffer.from(`blob\nmark :${mark}\ndata ${size}\n`));
+            let sent = 0;
+            if (size) {
+              owned = false;
+              for await (const c of createReadStream('', { fd, end: size - 1 })) { sent += c.length; await writeChunk(c); }
+            }
+            if (sent !== size) throw new Error(`${path} changed as it was committed`);
+            await writeChunk(Buffer.from('\n'));
+            entries.push({ mode, path, mark, ...(!fresh && { cacheKey: key, cacheStat: stat }) });
+          } finally { if (owned) closeSync(fd); }
+        }
+      }
+    } finally { closeSync(dfd); }
+    const marks = new Map<number, string>();
+    if (p) {
+      await writeChunk(Buffer.from('done\n'));
+      p.stdin!.end();
+      const [code] = await exit!;
+      if (code) throw new Error(`git fast-import failed: ${err.trim()}`);
+      for (const line of readFileSync(marksFile, 'utf8').split('\n')) {
+        const m = line.match(/^:(\d+)\s+([0-9a-f]{40})$/);
+        if (m) marks.set(Number(m[1]), m[2]);
+      }
+    }
+    const idxEnv = { ...env, GIT_INDEX_FILE: indexFile };
+    if (entries.length) {
+      const chunks: Buffer[] = [];
+      for (const e of entries) {
+        const sha = e.sha ?? marks.get(e.mark!);
+        if (!sha) throw new Error('missing blob sha for staged tree entry');
+        if (e.cacheKey && e.cacheStat) now.set(e.cacheKey, [e.cacheStat, sha]);
+        chunks.push(Buffer.from(`${e.mode} ${sha}\t`), e.path, Buffer.from('\0'));
+      }
+      execFileSync('git', ['update-index', '-z', '--index-info'], { cwd: dir, env: idxEnv, input: Buffer.concat(chunks) });
+    }
+    return execFileSync('git', ['write-tree'], { cwd: dir, env: idxEnv, encoding: 'utf8' }).trim();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 async function snapshot(dir: string, who: Who, message: string, guard?: CommitGuard): Promise<string> {
   if (!existsSync(join(dir, '.git'))) {
     await git(dir, 'init', '-q', '-b', 'main');
@@ -189,27 +307,50 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   }
   const seen: Seen = new Map(cached && typeof cached === 'object' && !Array.isArray(cached)
     ? Object.entries(cached).filter((e): e is [string, [string, string]] => Array.isArray(e[1]) && e[1].length === 2 && typeof e[1][0] === 'string' && typeof e[1][1] === 'string') : []);
-  const targetRef = guard ? `refs/rf-staging/${randomUUID()}` : 'refs/heads/main';
+  if (guard) {
+    // Build only blobs and an unsigned tree object (no commit object, no ref in .git/refs/) before authorization.
+    const treeHash = await stageTree(dir, seen, now);
+    // Synchronous critical section: authorize, mint commit object, advance refs/heads/main, and record authoritative log entry.
+    guard.allow();
+    const authorEmail = who.email.replace(/[<>\n]/g, ''), authorName = who.name.replace(/[<>\n]/g, '').trim() || authorEmail;
+    const at = `${Math.floor(Date.now() / 1000)} +0000`;
+    const commitEnv = {
+      ...env,
+      GIT_AUTHOR_NAME: authorName, GIT_AUTHOR_EMAIL: authorEmail, GIT_AUTHOR_DATE: at,
+      GIT_COMMITTER_NAME: 'rollforward', GIT_COMMITTER_EMAIL: 'server@rollforward', GIT_COMMITTER_DATE: at,
+    };
+    const hash = execFileSync('git', ['commit-tree', treeHash, ...(parent ? ['-p', parent] : [])], { cwd: dir, env: commitEnv, input: `${message.trim()}\n`, encoding: 'utf8' }).trim();
+    const updateArgs = parent ? ['update-ref', 'refs/heads/main', hash, parent] : ['update-ref', 'refs/heads/main', hash];
+    execFileSync('git', updateArgs, { cwd: dir, env });
+    try {
+      guard.onPublished?.(hash);
+    } catch (e) {
+      try {
+        const rollbackArgs = parent ? ['update-ref', 'refs/heads/main', parent, hash] : ['update-ref', '-d', 'refs/heads/main', hash];
+        execFileSync('git', rollbackArgs, { cwd: dir, env });
+      } catch {}
+      throw e;
+    }
+    // Commit and authoritative log entry are now durable: cache refresh and index sync are best-effort.
+    try {
+      writeFileSync(`${cache}.tmp`, JSON.stringify(Object.fromEntries(now)), 'latin1');
+      renameSync(`${cache}.tmp`, cache);
+    } catch {
+      rmSync(`${cache}.tmp`, { force: true });
+    }
+    try { await git(dir, 'read-tree', hash); } catch {}
+    return hash;
+  }
   const p = spawn('git', ['fast-import', '--quiet', '--done'], { cwd: dir, env, stdio: ['pipe', 'ignore', 'pipe'] });
   let err = '';
   p.stderr.on('data', c => (err += c));
   const exit = once(p, 'close');
-  const fed = await pipeline(stream(dir, who, message, parent, seen, now, targetRef), p.stdin).then(() => undefined, (e: NodeJS.ErrnoException) => e);
+  const fed = await pipeline(stream(dir, who, message, parent, seen, now), p.stdin).then(() => undefined, (e: NodeJS.ErrnoException) => e);
   const [code] = await exit;
   // A pipe broken or closed early means git stopped reading, and says why.
   if (fed && !['EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(fed.code!)) throw fed;
   if (code) throw new Error(`git fast-import failed: ${err.trim()}`);
-  const hash = await git(dir, 'rev-parse', targetRef);
-  if (guard) {
-    try {
-      guard.allow();
-      const args = parent ? ['update-ref', 'refs/heads/main', hash, parent] : ['update-ref', 'refs/heads/main', hash];
-      execFileSync('git', args, { cwd: dir, env });
-      guard.onPublished?.(hash);
-    } finally {
-      try { execFileSync('git', ['update-ref', '-d', targetRef], { cwd: dir, env }); } catch {}
-    }
-  }
+  const hash = await git(dir, 'rev-parse', 'refs/heads/main');
   try {
     writeFileSync(`${cache}.tmp`, JSON.stringify(Object.fromEntries(now)), 'latin1');
     renameSync(`${cache}.tmp`, cache);

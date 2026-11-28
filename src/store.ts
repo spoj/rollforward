@@ -502,7 +502,7 @@ export class Instance {
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.doc.status = 'closed';
     this.closing = true;
-    let hash: string;
+    let published = false;
     try {
       await committed(this.dir);
       for (const i of this.doc.items) if (i.file !== null) {
@@ -510,23 +510,25 @@ export class Instance {
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
         closeSync(fd);
       }
-      hash = await commit(this.dir, by, `Close ${this.label}`, undefined, allow ? { allow } : undefined);
-      await pack(this.dir);
-      allow?.();
+      await commit(this.dir, by, `Close ${this.label}`, undefined, {
+        allow: () => {
+          if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
+          allow?.();
+        },
+        onPublished: hash => {
+          this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) });
+          this.save();
+          published = true;
+        },
+      });
     } catch (e) {
-      if (!this.hole) this.doc.status = 'open';
+      if (!published && !this.hole) this.doc.status = 'open';
       throw e;
     } finally {
       this.closing = false;
     }
-    if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-    try {
-      this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) });
-    } catch (e) {
-      if (!this.hole) this.doc.status = 'open';
-      throw e;
-    }
-    this.save();
+    // Packing runs after the close commit and log entry are durable so pack errors never desync or reopen a closed record.
+    await pack(this.dir).catch(() => {});
   }
 
   async abandon(by: string, guard?: () => boolean): Promise<boolean> {

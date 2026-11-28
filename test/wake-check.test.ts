@@ -630,13 +630,14 @@ test('series-level wake-check stop retention is isolated per series across works
 });
 
 test('run-originated series wake-check whose target sibling appears mid-check retries through fire() and demotes to a pending owner request instead of waking the sibling', async () => {
-  const { sid, iid: authorId, check } = await fixture('RunMidSibling', `import json, os, time
-time.sleep(0.7)
+  await json('/capabilities', 'PUT', { cap: 'wake-check', add: [admin] });
+  const { sid, iid: authorId, check } = await fixture('RunMidSibling', `import json
 print(json.dumps({'decision': 'continue', 'message': 'run check finished'}))
 `, 'py', '2026-07-01');
-  // Seed a run-originated series wake (inst: authorId, request: false) for vacant label 2026-07-08.
-  const started = Promise.withResolvers<void>();
-  nextConfirmation = async () => { started.resolve(); };
+  // Seed a run-originated series wake (inst: authorId, request: false) for vacant label 2026-07-08,
+  // and pause deterministically inside confirm() while creating the real sibling 2026-07-08.
+  const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  nextConfirmation = async () => { started.resolve(); await resume.promise; };
   const wakesFile = join(root, '.rf', 'wakes.json');
   const w = JSON.parse(readFileSync(wakesFile, 'utf8'));
   w.pending['run_late_sib'] = {
@@ -645,9 +646,9 @@ print(json.dumps({'decision': 'continue', 'message': 'run check finished'}))
   };
   writeFileSync(wakesFile, JSON.stringify(w, null, 1));
   await started.promise;
-  await nap(150);
-  // While the check is running for the vacant label, create the real sibling 2026-07-08.
+  // While the check is in-flight for the vacant label, create the real sibling 2026-07-08, then release confirm().
   const { id: sibId } = await json(`/api/series/${sid}`, 'POST', { label: '2026-07-08', quiet: true });
+  resume.resolve();
   // Check invalidates, retries through fire(), detects siblingWake, and demotes to a pending owner request without waking sibId.
   const pendingReq = await until('run-originated late-sibling demotes to pending owner request', async () => {
     const curW = JSON.parse(readFileSync(wakesFile, 'utf8'));

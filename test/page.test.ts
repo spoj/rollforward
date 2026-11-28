@@ -755,7 +755,9 @@ test("an ask from before questions and proposals shows the files it links and th
   // Uninvited non-owner sees no Approve/Reject buttons, while a named --to addressee does.
   await page.evaluate(() => {
     (window as any).__origOwner = data.owner;
+    (window as any).__origDecidable = data.decidableProposals;
     data.owner = { ...data.owner, by: 'bob@demo.test' };
+    data.decidableProposals = [];
     render();
   });
   assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), [], 'uninvited non-owner sees no Approve/Reject or interactive reaction buttons');
@@ -769,7 +771,8 @@ test("an ask from before questions and proposals shows the files it links and th
   assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026'], 'named --to addressee sees Approve/Reject');
   await page.evaluate(() => {
     delete data.log[1].to;
-    data.decidableProposals = [];
+    data.decidableProposals = (window as any).__origDecidable;
+    delete (window as any).__origDecidable;
     data.owner = (window as any).__origOwner;
     delete (window as any).__origOwner;
     threads = threadsOf();

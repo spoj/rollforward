@@ -283,9 +283,11 @@ test('uploads and comment attachments are refused if their person loses workspac
         }
       } finally { release(); }
       assert.equal((await request).status, expectedStatus, `${action} (${mode})`);
+      await new Promise(r => setTimeout(r, 150));
       assert.deepEqual(readdirSync(join(root, '.tmp')), []);
       assert.deepEqual(readdirSync(join(root, 'instances', id, 'upload')), []);
-      assert.equal(existsSync(join(root, 'instances', id, '.git', 'refs', 'heads', 'main')), false, `${action} (${mode}) leaves no git commit`);
+      const head = spawnSync('git', ['rev-parse', '-q', '--verify', 'refs/heads/main'], { cwd: join(root, 'instances', id), encoding: 'utf8' });
+      assert.notEqual(head.status, 0, `${action} (${mode}) leaves no git HEAD commit (loose or packed)`);
       assert.equal((await json(`/api/instances/${id}`)).log.some((e: { op: string }) => e.op === 'upload' || e.op === 'attach'), false);
     }
   });

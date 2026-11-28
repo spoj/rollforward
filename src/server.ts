@@ -91,11 +91,12 @@ async function sha256(dir: string, file: string): Promise<string | undefined> {
 
 // The series' latest closed instance before this one, by label, and whether each of this one's files is new since it, changed or
 // the same, by content, as its item of the same id had it.
-async function previous(inst: Instance, items = inst.doc.items) {
+async function previous(inst: Instance, items = inst.doc.items, currentSums?: Record<string, string | undefined>) {
   const prev = closedBefore(inst).at(-1);
   if (!prev) return null;
   return { label: prev.label, changed: Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => {
-    const was = prev.doc.items.find(p => p.id === i.id)?.file, now = was && await sha256(inst.dir, i.file!);
+    const was = prev.doc.items.find(p => p.id === i.id)?.file;
+    const now = was && (currentSums ? currentSums[i.id] : await sha256(inst.dir, i.file!));
     return [i.id, !was ? 'new' : now && now === await sha256(prev.dir, was) ? 'same' : 'changed'];
   }))) };
 }
@@ -252,8 +253,13 @@ function watched(me: Me, id: string, site: string): { browsers: Browsers; id: st
 
 function waits(inst: Instance, workspace: string, settings = seriesSettings(inst.series())): { who: string; e: Entry }[] {
   if (inst.doc.status !== 'open') return [];
-  const by = settings.owner ?? '', a = active.get(inst.seriesId);
-  return waitsOn(inst, by, seen(by).at[inst.id] ?? 0, a?.inst === inst ? a.seen : 0, { epoch: settings.epoch, workspace });
+  const by = settings.owner ?? '', a = active.get(inst.seriesId), ws = tree().workspaces[workspace];
+  return waitsOn(inst, by, seen(by).at[inst.id] ?? 0, a?.inst === inst ? a.seen : 0, { epoch: settings.epoch, workspace })
+    .filter(({ who, e }) => {
+      if (e.by !== 'agent' || !e.ask || who === by) return true;
+      const p = asPerson(who);
+      return !!p && (!ws || canSee(p, ws));
+    });
 }
 
 function asked(r: Request): string | null {
@@ -1219,7 +1225,14 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   const restore = req.method === 'PUT' && !action && kind !== 'instances' && Object.keys(payload).join() === 'archived' && payload.archived === false
     && (kind === 'workspaces' ? shut === within : shut === about && !within?.archived);
   if (shut && req.method !== 'GET' && !restore && !(kind === 'instances' && action === 'delete')) {
-    if (!run) mustSee(me, within);
+    if (!run) {
+      mustSee(me, within);
+      const targetSid = kind === 'series' ? id : kind === 'instances' ? instance(id).seriesId : kind === 'requests' ? wakes().requests[id]?.series : undefined;
+      const isInstanceWrite = kind === 'instances' || (kind === 'series' && req.method === 'POST' && !action) || (kind === 'requests' && req.method === 'POST');
+      if (targetSid && isInstanceWrite && !seriesSettings(seriesDir(targetSid)).owner) {
+        throw new HttpError(403, `${noOwnerHint(within)}; leave feedback or requests in Series Notes`);
+      }
+    }
     throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
   }
   if (action === 'note-state') {
@@ -1374,10 +1387,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (req.method !== 'POST') throw new HttpError(405, 'GET it, POST {"owners", "members"} to accept it, or DELETE to withdraw or decline it');
     const shut = [a, b, p.kind === 'move' ? t.series[a.proposal!.series!] : undefined].find(x => x?.archived);
     if (shut) throw new HttpError(409, `${shut.name} is archived`);
-    for (const sid of moving) {
-      const closing = instances(sid).find(i => i.closing);
-      if (closing) throw new HttpError(409, `${named(t, sid)}/${closing.label} is closing: try again once it finishes`);
-    }
     // Moving withdraws workspace-bound consent before waiting for retirement; the owner must consent again there.
     const [owners, members] = people(payload);
     const retirements = moving.map(sid => {
@@ -1452,8 +1461,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         const to = typeof payload.owner === 'string' ? payload.owner.toLowerCase() : '', p = asPerson(to);
         if (!p || !canSee(p, ws)) throw new HttpError(400, 'the owner must be enabled and see the workspace');
         if (to === settings.owner) throw new HttpError(409, `${to} already owns this series`);
-        const closing = instances(id).find(i => i.closing);
-        if (closing) throw new HttpError(409, `${named(tree(), id)}/${closing.label} is closing: try again once it finishes`);
         await changeAuthority(id, { version: 1, owner: to, epoch: settings.epoch + 1, since: at }, by);
         return send(res, 200, 'ok');
       } else {
@@ -1680,8 +1687,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     let snapDoc = inst.doc, prev: Awaited<ReturnType<typeof previous>> = null, itemSums: Record<string, string | undefined> = {};
     for (let attempt = 0; attempt < 5; attempt++) {
       snapDoc = structuredClone(inst.doc);
-      prev = await previous(inst, snapDoc.items);
       itemSums = Object.fromEntries(await Promise.all(snapDoc.items.filter(i => i.file).map(async i => [i.id, await sha256(inst.dir, i.file!)])));
+      prev = await previous(inst, snapDoc.items, itemSums);
       // Revalidate credential and current workspace visibility immediately after async file/history reads.
       if (!run) {
         recheckRequest(req);
@@ -1693,23 +1700,28 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     // Build the entire instance detail payload from one synchronous snapshot after async file/history reads.
     const liveTree = tree(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), liveMine = liveActive?.inst === inst ? liveActive : undefined;
+    const openNow = inst.doc.status === 'open';
+    if (snapDoc.status !== inst.doc.status) snapDoc.status = inst.doc.status;
     const who = owner(inst), current = { ...who, workspace: s.workspace };
     const said = new Map(inst.log.flatMap(e => { const st = standing(inst, e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id), own = discussion.notes.filter(n => !n.anchor || n.anchor.inst === inst.id);
+    const ownerDecidable = (e: Entry) => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
+      && e.seq > inst.copied && currentMessage(inst.log, e, current) && !askAnswered(inst.log, e, inst.log.length, who.by)
+      && (!e.noteFor || (e.noteEpoch === who.epoch && discussion.notes.some(n => n.id === e.noteFor && (n.anchor?.inst ?? inst.id) === inst.id && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === e.seq)));
     return send(res, 200, { doc: snapDoc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
-      starts: snapDoc.status === 'open' && standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })!.starts,
+      starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
       run: liveMine ? { n: liveMine.n, cost: +liveMine.cost.toFixed(6), ...(liveMine.estimated && { estimated: true }), browsers: [...(liveMine.browsers?.watchable().keys() ?? [])], yours: liveMine.browsers?.yours(by) ?? [] } : null,
       queued: !!queued(inst), owner: who, previous: prev, sums: itemSums,
       waiting: waits(inst, s.workspace).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
       staleProposals: inst.log.filter(e => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
         && !currentMessage(inst.log, e, current)).map(e => e.seq),
-      decidableProposals: snapDoc.status === 'open' && who.by && by !== who.by
-        ? inst.log.filter(e => qualifiedNamedDecision(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
-      answerableAsks: snapDoc.status === 'open' && who.by && by !== who.by
+      decidableProposals: openNow && who.by
+        ? inst.log.filter(e => by === who.by ? ownerDecidable(e) : qualifiedNamedDecision(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
+      answerableAsks: openNow && who.by && by !== who.by
         ? inst.log.filter(e => qualifiedNamedAnswer(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
-      noteNotices: snapDoc.status === 'open' && !archived(liveTree, inst.seriesId) ? notices(own, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
+      noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(own, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
       held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by)) });
   }
   if (action === 'trace') return send(res, 200, trace(inst));
@@ -1734,7 +1746,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (action === 'screen') throw new HttpError(405, "GET, or PUT by the instance's own run");
   if (req.method !== 'POST') throw new HttpError(405, 'POST only');
-  if (inst.doc.status === 'deleted') throw new HttpError(409, `${inst.label} was deleted: nothing is left of it but its place in its series`);
+  if (inst.doc.status === 'deleted') {
+    if (!run && action !== 'delete' && !seriesSettings(seriesDir(inst.seriesId)).owner) {
+      throw new HttpError(403, `${noOwnerHint(t.workspaces[t.series[inst.seriesId].workspace])}; leave feedback or requests in Series Notes`);
+    }
+    throw new HttpError(409, `${inst.label} was deleted: nothing is left of it but its place in its series`);
+  }
   if (action === 'delete') {
     // Whoever manages its workspace deletes an instance, in any status, people only: what's going for it is cut, and all the server
     // holds of it goes, but its id, label and place in its series, and who deleted it and when, with what its runs cost, for the
@@ -1926,6 +1943,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     inst.append('agent', 'commit', { run: run.n, message, commit: hash });
     return send(res, 200, `committed ${hash}`);
   } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close', 'abandon'].includes(action)) {
+    const closeBefore = !run && (action === 'close' || action === 'abandon')
+      ? mustOwnSeries(me, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', t)
+      : undefined;
     const out = await inOrder(inst.id, async () => {
       const recheck = () => {
         recheckRequest(req);
@@ -1938,7 +1958,11 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const before = recheck();
       if (['signoff', 'close', 'abandon'].includes(action)) {
         if (before.mine) throw new HttpError(409, 'wait for the run to end');
-        if (action !== 'signoff') mustOwnSeries(before.who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+        if (action !== 'signoff') {
+          const cur = mustOwnSeries(before.who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+          if (closeBefore && (cur.settings.epoch !== closeBefore.settings.epoch || cur.workspace !== closeBefore.workspace))
+            throw new HttpError(409, `series ownership or workspace changed while queued — retry`);
+        }
       }
       const { thread, text, approved } = payload;
       const target = action === 'signoff' || action === 'reject' ? commentAt(inst.log, thread) : undefined;
@@ -2037,15 +2061,18 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       }
       if (action === 'close' || action === 'abandon') {
         if (mine) throw new HttpError(409, 'wait for the run to end');
-        const closeBefore = mustOwnSeries(who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+        const checkCloseAuthority = (liveWho: Me) => {
+          const after = mustOwnSeries(liveWho, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+          if (closeBefore && (after.settings.epoch !== closeBefore.settings.epoch || after.workspace !== closeBefore.workspace))
+            throw new HttpError(409, `series ownership or workspace changed while ${action === 'close' ? 'closing' : 'abandoning'}`);
+        };
+        checkCloseAuthority(who);
         const allowClose = () => {
           recheckRequest(req);
           mustUnarchived(by, inst.seriesId, who);
           const aNow = active.get(inst.seriesId);
           if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
-          const after = mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
-          if (after.settings.epoch !== closeBefore.settings.epoch || after.workspace !== closeBefore.workspace)
-            throw new HttpError(409, 'series ownership or workspace changed while closing');
+          checkCloseAuthority(who);
         };
         await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by));
         cancelWakes([inst.id]);
