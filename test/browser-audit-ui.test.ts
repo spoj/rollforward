@@ -148,6 +148,20 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
                 maxUses: 1,
               },
             },
+            {
+              seq: 8, at: '2026-11-27T10:00:10Z', by: 'agent', op: 'call', run: 1, name: 'graph', method: 'PUT',
+              path: '/v1.0/drives/d1/items/i1/content', status: 403, bytes: 0, refused: 'blocked by policy: unguarded_overwrite_no_if_match',
+              policy: { decisionId: 'dec-inline', mode: 'enforce', action: 'escalate', ruleId: 'unguarded_overwrite_no_if_match', stage2: { action: 'deny', reason: 'Overwrite lacks ETag' } },
+            },
+            {
+              seq: 9, at: '2026-11-27T10:00:11Z', by: 'agent', op: 'call', run: 1, name: 'graph', method: 'POST',
+              path: '/v1.0/drives/d1/items/i1/copy', status: 200, bytes: 12,
+              policy: { decisionId: 'dec-async', mode: 'shadow', action: 'escalate', ruleId: 'graph_unknown_write' },
+            },
+            {
+              seq: 10, at: '2026-11-27T10:00:12Z', by: 'server', op: 'verdict', run: 1,
+              decisionId: 'dec-async', ruleId: 'graph_unknown_write', verdict: { action: 'allow', reason: 'Copy matches monthly close' }, elapsedMs: 120,
+            },
           ],
           standing: {},
           starts: true,
@@ -184,6 +198,11 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   await auditBtn.click();
   const btn = page.locator('button[data-act="browser-audit"]').last();
   await btn.waitFor({ state: 'visible' });
+  const auditFeedText = await page.locator('#audit').textContent() ?? '';
+  assert.match(auditFeedText, /stage2: deny/);
+  assert.match(auditFeedText, /Overwrite lacks ETag/);
+  assert.match(auditFeedText, /stage2: allow/);
+  assert.match(auditFeedText, /Copy matches monthly close/);
   assert.equal(await page.locator('#log img[src*="/files/"]').count(), 0, 'v2 shot event in instance feed must NOT load unverified /files/ image');
   await btn.click();
 
@@ -255,6 +274,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   assert.match(allScopesText, /Approval scope/);
   assert.match(allScopesText, /graph:sendMail/);
   assert.match(allScopesText, /partner\.test/);
+  assert.match(allScopesText, /Mail approval binds recipient domains and use count only/);
   assert.match(allScopesText, /\/v1\.0\/drives\/d1\/items\/01BYE5RZ6QN3K4L8M9N2P5Q7/, 'verbatim unredacted target rendered on card');
   assert.match(allScopesText, /DELETE FROM staging WHERE id = :id/, 'verbatim SQL rendered on card');
   assert.match(allScopesText, /"value":"42"/, 'verbatim SQL parameters rendered on card');
