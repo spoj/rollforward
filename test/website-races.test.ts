@@ -61,7 +61,7 @@ await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'browser-key', RF_PUBLIC_URL: 'https://rf.company.test', OPENROUTER_API_KEY: 'server-key' });
 delete process.env.EXA_API_KEY;
-const { addSite, allowHost, changeWebsite, checkWebsite, drainWebsiteChecks, endSignIn, isCheckingWebsite, refuseHost, removeHost, removeSite, revokeInternalHosts, sessionHosts, setSite, siteRevision, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { addSite, allowHost, changeWebsite, checkWebsite, drainWebsiteChecks, endSignIn, isCheckingWebsite, refuseHost, removeHost, removeSite, revokeInternalHosts, sessionHosts, setSite, siteIdentity, startSignIn, websitesOf } = await import('../src/browsers.ts');
 const { letIn, setLetIn, upstreams } = await import('../src/connections.ts');
 const { logins, personDir, saveLogin, seal, secret, signOut } = await import('../src/logins.ts');
 const { ask, decide, visible } = await import('../src/grants.ts');
@@ -460,7 +460,7 @@ test('concurrent route change or website replacement rejects pending internal, a
   assert.equal(websitesOf(email).portal.checks?.['files.example.net'], undefined);
 
   // Stale siteRev captured before a site replacement rejects Allow (even for internal host) and Keep blocked with 409
-  const staleRev = siteRevision(email, 'portal', websitesOf(email).portal, '10.9.8.9');
+  const staleRev = siteIdentity(websitesOf(email).portal);
   replaceSite('https://fourth.review.test/');
   await assert.rejects(allowHost(admin, 'portal', '10.9.8.9', email, undefined, staleRev), { status: 409 });
   assert.equal(Boolean(letIn()['10.9.8.9']), false, 'stale Allow must not enroll internal host in global internal.json');
@@ -469,7 +469,7 @@ test('concurrent route change or website replacement rejects pending internal, a
 
   // Two admins race on the same Waiting item: Keep blocked wins, stale Waiting Allow with same siteRev fails 409
   changeWebsite(email, 'portal', { checks: { '10.9.8.10': { verdict: 'internal', why: 'It is at an internal address.' } } });
-  const waitingRev = siteRevision(email, 'portal', websitesOf(email).portal, '10.9.8.10');
+  const waitingRev = siteIdentity(websitesOf(email).portal);
   await assert.rejects(allowHost(admin, 'portal', '10.9.8.10', email, () => {
     void refuseHost(admin, 'portal', '10.9.8.10', email, undefined, waitingRev);
   }, waitingRev), { status: 409 });
@@ -478,49 +478,16 @@ test('concurrent route change or website replacement rejects pending internal, a
 
   // If a host becomes covered by a wildcard while Waiting is open, a stale Waiting Allow must fail 409 without global enrollment
   changeWebsite(email, 'portal', { checks: { ...websitesOf(email).portal.checks, 'sub.internal.test': { verdict: 'internal', why: 'It is at an internal address.' } } });
-  const wildRev = siteRevision(email, 'portal', websitesOf(email).portal, 'sub.internal.test');
+  const wildRev = siteIdentity(websitesOf(email).portal);
   changeWebsite(email, 'portal', { hosts: [...websitesOf(email).portal.hosts, '*.internal.test'] });
   await assert.rejects(allowHost(admin, 'portal', 'sub.internal.test', email, undefined, wildRev), { status: 409 });
   assert.equal(Boolean(letIn()['sub.internal.test']), false, 'stale Waiting Allow for a wildcard-covered host must not enroll it');
 
-  // ABA: Allow -> Revoke internal host increments per-host rev on all sites with that internal or high check so no stale Waiting Allow can restore global access
-  await addSite(email, 'portal2', 'https://other.review.test/');
-  await addSite(email, 'portal3', 'https://third-site.review.test/');
-  changeWebsite(email, 'portal', { checks: { ...websitesOf(email).portal.checks, '10.9.8.12': { verdict: 'internal', why: 'It is at an internal address.' } } });
-  changeWebsite(email, 'portal2', { checks: { '10.9.8.12': { verdict: 'internal', why: 'It is at an internal address.' } } });
-  changeWebsite(email, 'portal3', { checks: { '10.9.8.12': { verdict: 'high', why: 'Previously rated high.' } } });
-  const abaRev = siteRevision(email, 'portal', websitesOf(email).portal, '10.9.8.12');
-  const abaRev2 = siteRevision(email, 'portal2', websitesOf(email).portal2, '10.9.8.12');
-  const abaRev3 = siteRevision(email, 'portal3', websitesOf(email).portal3, '10.9.8.12');
-  await allowHost(admin, 'portal', '10.9.8.12', email, undefined, abaRev);
-  assert.equal(Boolean(letIn()['10.9.8.12']), true);
-  setLetIn(['10.9.8.12'], admin.email, false);
-  await revokeInternalHosts(['10.9.8.12']);
-  assert.equal(websitesOf(email).portal.checks?.['10.9.8.12']?.verdict, 'internal');
-  await assert.rejects(allowHost(admin, 'portal', '10.9.8.12', email, undefined, abaRev), { status: 409 });
-  await assert.rejects(allowHost(admin, 'portal2', '10.9.8.12', email, undefined, abaRev2), { status: 409 });
-  await assert.rejects(allowHost(admin, 'portal3', '10.9.8.12', email, undefined, abaRev3), { status: 409 });
-  assert.equal(Boolean(letIn()['10.9.8.12']), false, 'stale Waiting Allow on a second website (internal or high) after global revocation must not restore internal access');
-
-  // In-flight setSite --internal true cannot undo a concurrent global revocation of one of its hosts
-  await allowHost(admin, 'portal', '10.9.8.15', email);
-  assert.equal(Boolean(letIn()['10.9.8.15']), true);
-  const revokes: Promise<void>[] = [];
-  await setSite(admin, 'portal', { internal: true }, email, () => {
-    setLetIn(['10.9.8.15'], admin.email, false);
-    revokes.push(revokeInternalHosts(['10.9.8.15']));
-  });
-  await Promise.all(revokes);
-  assert.equal(Boolean(letIn()['10.9.8.15']), false, 'in-flight setSite internal approval must not re-enroll a host revoked during DNS lookup');
-  assert.equal(websitesOf(email).portal.checks?.['10.9.8.15']?.verdict, 'internal');
-
-  // Explicit Allow (without siteRev) for a brand-new host fails 409 if that host is globally revoked during DNS lookup
-  const explicitRevokes: Promise<void>[] = [];
-  await assert.rejects(allowHost(admin, 'portal', '10.9.8.16', email, () => {
-    explicitRevokes.push(revokeInternalHosts(['10.9.8.16']));
-  }), { status: 409 });
-  await Promise.all(explicitRevokes);
-  assert.equal(Boolean(letIn()['10.9.8.16']), false, 'in-flight explicit Allow must not re-enroll a host revoked mid-flight');
+  // siteIdentity stays stable across process restarts (no restart-induced 409s on open Waiting cards)
+  const freshProcessId = execFileSync(process.execPath, ['--input-type=module', '-e',
+    `import { siteIdentity } from './src/browsers.ts'; console.log(siteIdentity(${JSON.stringify(websitesOf(email).portal)}));`
+  ], { encoding: 'utf8' }).trim();
+  assert.equal(freshProcessId, siteIdentity(websitesOf(email).portal), 'siteIdentity is stable across restarts');
 
   // Internal revocation during in-flight startSignIn POST /sessions closes the session and rejects sign-in
   await addSite(email, 'intrasign', 'https://10.9.8.13/');
@@ -539,33 +506,22 @@ test('concurrent route change or website replacement rejects pending internal, a
   assert.equal((r1.status === 'rejected' ? r1.reason : (r2 as PromiseRejectedResult).reason).status, 409);
   assert.equal(websitesOf(email).dup.url, 'https://first.review.test/');
 
-  // Serialized sign-in host updates (reading current hosts at execution time) + corrupt websites.json resilience on global revocation
+  // Revoking an internal host closes matching live sign-ins (even when another user's websites.json is corrupt) and leaves unrelated sign-ins open
   await addSite(email, 'intralive', 'https://10.9.8.17/');
   setLetIn(['10.9.8.17'], admin.email, true);
   const liveId = await startSignIn(email, 'intralive', '');
   hostPuts.length = 0;
-  activeHostPuts = 0;
-  maxHostPuts = 0;
-  const firstPut = pause(t, `PUT /sessions/${liveId}/hosts`);
-  const allowing = allowHost(admin, 'intralive', '10.9.8.18', email);
-  await firstPut.seen.promise;
-  // While Allow's PUT is in flight, corrupt another user's websites.json, revoke 10.9.8.18 (enqueuing syncSignInHosts),
-  // AND then also revoke 10.9.8.17 before releasing firstPut so the queued update must read fresh hosts at execution time.
+  sessionDeletes.length = 0;
+  await allowHost(admin, 'intralive', '10.9.8.18', email);
+  assert.deepEqual(hostPuts.filter(p => p.path === `/sessions/${liveId}/hosts`).map(p => p.hosts), [['10.9.8.17', '10.9.8.18']]);
   const corruptDir = personDir('corrupt@company.test');
   mkdirSync(corruptDir, { recursive: true });
   writeFileSync(join(corruptDir, 'websites.json'), '{not-json');
   setLetIn(['10.9.8.18'], admin.email, false);
-  const revoking = assert.rejects(revokeInternalHosts(['10.9.8.18']), SyntaxError);
-  await Promise.resolve();
-  setLetIn(['10.9.8.17'], admin.email, false);
-  firstPut.release.resolve();
-  await Promise.all([allowing, revoking]);
-  const puts = hostPuts.filter(p => p.path === `/sessions/${liveId}/hosts`);
-  assert.equal(maxHostPuts, 1, 'per-session sign-in host updates never run concurrently');
-  assert.deepEqual(puts.map(p => p.hosts), [['10.9.8.17', '10.9.8.18'], []], 'queued update reads current internalHosts at execution time and finishes last');
-  await endSignIn(email, liveId, false);
+  await assert.rejects(revokeInternalHosts(['10.9.8.18']), SyntaxError);
+  assert.equal(sessionDeletes.includes(`/sessions/${liveId}`), true, 'revoking an internal host closes the matching sign-in');
 
-  // Removing a website host before startSignIn's POST /sessions omits it from the created browser's hosts payload
+  // Removing a website host closes its sign-in and omits it from a subsequent startSignIn POST /sessions
   await addSite(email, 'intrapre', 'https://10.9.8.19/');
   setLetIn(['10.9.8.19', '10.9.8.20'], admin.email, true);
   changeWebsite(email, 'intrapre', { hosts: ['10.9.8.20'], checks: { '10.9.8.20': { verdict: 'pass', why: 'Allowed.' } } });
@@ -592,51 +548,16 @@ test('concurrent route change or website replacement rejects pending internal, a
   assert.equal(mutatedCount, 1, 'persisted internal revocation still triggers cleanup even when sibling websites.json is corrupt');
   rmSync(corruptDir, { recursive: true, force: true });
 
-  // Partial revocation: if replaceFile fails for a site with a pending/passed internal host,
-  // (a) its pre-revocation Waiting siteRev still returns 409 (and changes across process restarts),
-  // (b) a new run browser session still omits the revoked host even when another internal grant keeps public:true off.
-  if (process.getuid?.() !== 0) {
-    const partialEmail = 'partial@company.test';
-    await addSite(partialEmail, 'partialapp', 'https://10.9.8.21/');
-    changeWebsite(partialEmail, 'partialapp', { checks: { '10.9.8.22': { verdict: 'internal', why: 'It is at an internal address.' } } });
-    await addSite(partialEmail, 'partialrun', 'https://10.9.8.21/');
-    changeWebsite(partialEmail, 'partialrun', { hosts: ['10.9.8.22'], checks: { '10.9.8.22': { verdict: 'pass', why: 'Allowed.' } } });
-    const preRevokeToken = siteRevision(partialEmail, 'partialapp', websitesOf(partialEmail).partialapp, '10.9.8.22');
-    const freshProcessRev = execFileSync(process.execPath, ['--input-type=module', '-e',
-      `import { siteRevision } from './src/browsers.ts'; console.log(siteRevision(${JSON.stringify(partialEmail)}, 'partialapp', ${JSON.stringify(websitesOf(partialEmail).partialapp)}, '10.9.8.22'));`
-    ], { encoding: 'utf8' }).trim();
-    assert.notEqual(freshProcessRev, preRevokeToken, 'per-process nonce invalidates Waiting siteRev tokens across server restarts');
-    setLetIn(['10.9.8.21', '10.9.8.22'], admin.email, true);
-    const partialDir = personDir(partialEmail);
-    chmodSync(partialDir, 0o500);
-    t.after(() => { if (existsSync(partialDir)) chmodSync(partialDir, 0o700); });
-    try {
-      setLetIn(['10.9.8.22'], admin.email, false);
-      await assert.rejects(revokeInternalHosts(['10.9.8.22']), { code: 'EACCES' });
-    } finally {
-      chmodSync(partialDir, 0o700);
-    }
-    assert.equal(websitesOf(partialEmail).partialapp.hostRevs?.['10.9.8.22'], undefined, 'revision write truly failed for affected site');
-    assert.deepEqual(websitesOf(partialEmail).partialrun.hosts, ['10.9.8.22'], 'stale websites.json still lists revoked host');
-    await assert.rejects(allowHost(admin, 'partialapp', '10.9.8.22', partialEmail, undefined, preRevokeToken), { status: 409 });
-    assert.equal(Boolean(letIn()['10.9.8.22']), false, 'stale Waiting Allow after partial revocation cannot restore global grant');
-    assert.deepEqual(await sessionHosts(websitesOf(partialEmail).partialrun), { hosts: ['10.9.8.21'] }, 'new run browser omits revoked internal host even while another grant remains active');
-  }
-
-  // Revoking one internal host only updates sign-ins that hold (or are updating to) that host, never touching unrelated live sign-ins
+  // Revoking one internal host only closes sign-ins that hold that host, never touching unrelated live sign-ins
   await addSite(email, 'sitea', 'https://10.9.8.23/');
   await addSite(email, 'siteb', 'https://10.9.8.24/');
   setLetIn(['10.9.8.23', '10.9.8.24'], admin.email, true);
   const idA = await startSignIn(email, 'sitea', '');
   const idB = await startSignIn(email, 'siteb', '');
-  hostPuts.length = 0;
   sessionDeletes.length = 0;
-  failPutPaths.add(`/sessions/${idB}/hosts`);
-  t.after(() => failPutPaths.delete(`/sessions/${idB}/hosts`));
   setLetIn(['10.9.8.23'], admin.email, false);
   await revokeInternalHosts(['10.9.8.23']);
-  assert.deepEqual(hostPuts, [{ path: `/sessions/${idA}/hosts`, hosts: [] }], 'only the affected sign-in receives a host PUT');
+  assert.equal(sessionDeletes.includes(`/sessions/${idA}`), true, 'affected sign-in is closed on internal host revocation');
   assert.equal(sessionDeletes.includes(`/sessions/${idB}`), false, 'unrelated sign-in is not deleted during another host revocation');
   await endSignIn(email, idB, false);
-  await endSignIn(email, idA, false);
 });

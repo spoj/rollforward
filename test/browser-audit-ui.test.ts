@@ -49,6 +49,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
       {
         n: 1, t: '2026-11-27T10:00:01Z', method: 'GET', effectiveMethod: 'GET', isWrite: false, status: 200,
         url: 'https://erp.example.com/app/home', actions: [],
+        error: 'upstream_reset', incomplete: true,
       },
       {
         n: 2, t: '2026-11-27T10:00:03Z', method: 'POST', effectiveMethod: 'DELETE', isWrite: true, status: 200,
@@ -58,16 +59,18 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
         dupKeys: true,
         policy: { decisionId: 'd1', mode: 'observe', action: 'requireApproval', ruleId: 'e1_ais_write', policyVersion: 'v1' },
       },
-      {
-        n: 3, rec: 'http_end', ref: 1, t: '2026-11-27T10:00:04.500Z', error: 'upstream_reset', incomplete: true,
-      },
     ],
+    httpTotal: 2,
     cdp: [
       { n: 1, t: '2026-11-27T10:00:02Z', conn: 1, method: 'Runtime.callFunctionOn', severity: 'high', summary: { exprLen: 256 } },
-      { n: 2, rec: '_tap.summary', t: '2026-11-27T10:00:05Z', methodCounts: { 'Runtime.callFunctionOn': 1 } },
     ],
+    cdpTotal: 1,
+    cdpSummary: { n: 2, rec: '_tap.summary', t: '2026-11-27T10:00:05Z', methodCounts: { 'Runtime.callFunctionOn': 1 } },
+    offset: 0,
+    limit: 500,
+    hasMore: false,
     shots: [
-      { seq: 1, at: '2026-11-27T10:00:04Z', url: 'https://erp.example.com/form', trigger: 'write', file: 'browser/run 1 erp s1.jpg', integrity: 'ok', dataUrl: `data:image/jpeg;base64,${tinyJpeg.toString('base64')}` },
+      { seq: 1, at: '2026-11-27T10:00:04Z', url: 'https://erp.example.com/form', trigger: 'write', file: 'browser/run 1 erp s1.jpg', integrity: 'ok', imageUrl: `/api/instances/${instId}/browser-audit?session=${sessionId}&shot=1` },
       { seq: 2, at: '2026-11-27T10:00:04.200Z', url: 'https://erp.example.com/tampered', trigger: 'nav', file: 'browser/run 1 erp s2.jpg', integrity: 'tampered' },
     ],
   };
@@ -164,6 +167,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
       return r.fulfill({ json: [] });
     }
     if (p === `/api/instances/${instId}/browser-audit`) {
+      if (u.searchParams.get('shot')) return r.fulfill({ contentType: 'image/jpeg', body: tinyJpeg });
       return r.fulfill({ json: auditPayload });
     }
     if (p.startsWith(`/files/${instId}/`)) {
@@ -191,16 +195,16 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   const kinds = await page.locator('#ba-list .ba-card').evaluateAll(els => els.map(e => e.getAttribute('data-kind')));
   assert.deepEqual(kinds, ['http', 'cdp', 'http', 'shot', 'shot']);
 
-  // Verified shot uses data: URL (never /files/...) and tampered shot renders ZERO <img> with withheld warning
+  // Verified shot uses verified browser-audit shot URL (never /files/... and never inline base64 dataUrl) and tampered shot renders ZERO <img> with withheld warning
   const imgSrcs = await page.locator('#ba-list .ba-shot img').evaluateAll(els => els.map(e => e.getAttribute('src')));
   assert.equal(imgSrcs.length, 1);
-  assert.ok(imgSrcs[0]?.startsWith('data:image/jpeg;base64,'), 'verified shot uses verified dataUrl');
+  assert.equal(imgSrcs[0], `/api/instances/${instId}/browser-audit?session=${sessionId}&shot=1`, 'verified shot uses lazy verified shot URL');
 
-  // Clicking verified shot zooms using in-memory dataUrl (ZERO /files/... fetch) and returns to timeline cleanly
+  // Clicking verified shot zooms using verified shot URL (ZERO /files/... fetch) and returns to timeline cleanly
   await page.locator('#ba-list .ba-shot img').first().click();
   await page.locator('[data-act="ba-shot-unzoom"]').waitFor({ state: 'visible' });
   const zoomedSrc = await page.locator('#pv .img img').getAttribute('src');
-  assert.ok(zoomedSrc?.startsWith('data:image/jpeg;base64,'), 'enlarged view uses verified dataUrl');
+  assert.equal(zoomedSrc, `/api/instances/${instId}/browser-audit?session=${sessionId}&shot=1`, 'enlarged view uses verified shot URL');
   assert.equal(filesRequests.length, 0, 'zero unverified /files/ requests for v2 shots');
   await page.locator('[data-act="ba-shot-unzoom"]').click();
   await page.locator('#ba-list').waitFor({ state: 'visible' });

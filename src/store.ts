@@ -106,9 +106,11 @@ export type Entry = { seq: number; at: string; by: string; op: string; [k: strin
 
 export class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  upstreamStatus?: number;
+  constructor(status: number, message: string, upstreamStatus?: number) {
     super(message);
     this.status = status;
+    if (upstreamStatus !== undefined) this.upstreamStatus = upstreamStatus;
   }
 }
 

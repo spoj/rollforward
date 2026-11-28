@@ -1121,26 +1121,10 @@ function browserAuditItems(ba) {
   for (const s of ba.shots ?? []) {
     items.push({ kind: 'shot', t: s.at ?? '', seq: s.seq ?? 0, data: s });
   }
-  const endsByRef = new Map();
-  for (const e of ba.http ?? []) {
-    if (e && e.rec === 'http_end' && typeof e.ref === 'number') endsByRef.set(e.ref, e);
-  }
   for (const e of ba.http ?? []) {
     if (!e || e.rec === '_summary' || e.rec === 'http_end') continue;
-    const end = typeof e.n === 'number' ? endsByRef.get(e.n) : undefined;
-    const merged = end ? {
-      ...e,
-      ...(end.error && !e.error ? { error: end.error } : {}),
-      ...(end.incomplete ? { incomplete: true } : {}),
-      ...(end.liveAtEnd ? { liveAtEnd: true } : {}),
-      ...(typeof end.status === 'number' && !e.status ? { status: end.status } : {}),
-      ...(typeof end.reqBytes === 'number' ? { reqBytes: end.reqBytes } : {}),
-      ...(typeof end.resBytes === 'number' ? { resBytes: end.resBytes } : {}),
-      ...(typeof end.ms === 'number' ? { ms: end.ms } : {}),
-      ...(end.policy && !e.policy ? { policy: end.policy } : {}),
-    } : e;
-    const isWrite = merged.isWrite === true || !['GET', 'HEAD', 'OPTIONS'].includes(String(merged.method ?? 'GET').toUpperCase());
-    items.push({ kind: 'http', isWrite, t: merged.t ?? '', seq: merged.n ?? merged.seq ?? 0, data: merged });
+    const isWrite = e.isWrite === true || !['GET', 'HEAD', 'OPTIONS'].includes(String(e.method ?? 'GET').toUpperCase());
+    items.push({ kind: 'http', isWrite, t: e.t ?? '', seq: e.n ?? e.seq ?? 0, data: e });
   }
   for (const c of ba.cdp ?? []) {
     if (!c || c.rec === '_tap.summary') continue;
@@ -1165,7 +1149,7 @@ function browserAuditRowsHtml(ba) {
     if (filter === 'shots' && it.kind !== 'shot') return false;
     if (filter === 'cdp' && it.kind !== 'cdp') return false;
     if (q) {
-      const searchable = it.kind === 'shot' ? { ...it.data, dataUrl: undefined } : it.data;
+      const searchable = it.kind === 'shot' ? { ...it.data, imageUrl: undefined } : it.data;
       const hay = JSON.stringify(searchable).toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -1176,9 +1160,9 @@ function browserAuditRowsHtml(ba) {
     const ts = it.t ? `<span class="ba-t">${esc(it.t.slice(11, 19))}</span>` : '';
     if (it.kind === 'shot') {
       const s = it.data;
-      const verified = (!s.integrity || s.integrity === 'ok') && typeof s.dataUrl === 'string' && s.dataUrl.startsWith('data:image/');
+      const verified = (!s.integrity || s.integrity === 'ok') && typeof s.imageUrl === 'string' && s.imageUrl.startsWith('/api/instances/');
       const imgHtml = verified
-        ? `<div class="ba-shot-img"><img src="${s.dataUrl}" loading="lazy" alt="" data-act="ba-shot-zoom" data-seq="${esc(String(s.seq))}"></div>`
+        ? `<div class="ba-shot-img"><img src="${esc(s.imageUrl)}" loading="lazy" alt="" data-act="ba-shot-zoom" data-seq="${esc(String(s.seq))}"></div>`
         : `<div class="ba-sub"><span class="ba-pill ba-warn">Shot ${esc(s.integrity ?? 'unverified')} \u2014 image withheld</span></div>`;
       return `<div class="ba-card ba-shot" data-kind="shot"><div class="ba-hdr">${ts}<span class="ba-pill">shot #${esc(String(s.seq))}</span>${s.trigger ? `<span class="ba-pill">${esc(s.trigger)}</span>` : ''}${s.integrity && s.integrity !== 'ok' ? `<span class="ba-pill ba-warn">${esc(s.integrity)}</span>` : ''}<span class="ba-url">${esc(s.url || '')}</span></div>${imgHtml}</div>`;
     }
@@ -1209,12 +1193,12 @@ function browserAuditRowsHtml(ba) {
 }
 
 function browserAuditHtml(ba) {
-  if (ba.zoom && typeof ba.zoom.dataUrl === 'string' && ba.zoom.dataUrl.startsWith('data:image/')) {
-    return `<div class="ba-wrap"><div class="sub" style="padding:8px 0"><a data-act="ba-shot-unzoom">\u2190 Back to timeline</a> \u00b7 shot #${esc(String(ba.zoom.seq))}${ba.zoom.url ? ` \u00b7 ${esc(ba.zoom.url)}` : ''}</div><div class="img"><img src="${ba.zoom.dataUrl}" alt=""></div></div>`;
+  if (ba.zoom && typeof ba.zoom.imageUrl === 'string' && ba.zoom.imageUrl.startsWith('/api/instances/')) {
+    return `<div class="ba-wrap"><div class="sub" style="padding:8px 0"><a data-act="ba-shot-unzoom">\u2190 Back to timeline</a> \u00b7 shot #${esc(String(ba.zoom.seq))}${ba.zoom.url ? ` \u00b7 ${esc(ba.zoom.url)}` : ''}</div><div class="img"><img src="${esc(ba.zoom.imageUrl)}" alt=""></div></div>`;
   }
   const m = ba.manifest ?? {}, integ = ba.integrity ?? { ok: true, checked: 0, tampered: [], missing: [] };
   const filter = ba.filter ?? 'all';
-  const tapSum = (ba.cdp ?? []).findLast(c => c?.rec === '_tap.summary');
+  const tapSum = ba.cdpSummary ?? (ba.cdp ?? []).findLast(c => c?.rec === '_tap.summary');
   const filters = [['all', 'All'], ['key', 'Key'], ['writes', 'Writes'], ['blocked', 'Blocked / Errors'], ['shots', 'Shots'], ['cdp', 'CDP']];
   const mismatchMsg = [...(integ.tampered ?? []).map(f => `tampered ${f}`), ...(integ.missing ?? []).map(f => `missing ${f}`)].join(', ');
   return `<div class="ba-wrap"><div class="ba-meta">`
@@ -1222,6 +1206,7 @@ function browserAuditHtml(ba) {
     + `<div class="ba-links">${m.file ? `<a href="${fileUrl(m.file)}">Download HTTP log</a>` : ''}${m.cdpFile ? ` · <a href="${fileUrl(m.cdpFile)}">Download CDP log</a>` : ''}${m.policySummary ? ` · Policy: ${esc(String(m.policySummary.totalWrites))} writes (${esc(String(m.policySummary.flagged?.length ?? 0))} flagged)` : ''}</div>`
     + `<div class="ba-bar"><span class="seg">${filters.map(([k, lbl]) => `<button class="${filter === k ? 'sel' : ''}" data-act="ba-filter" data-filter="${k}">${lbl}</button>`).join('')}</span><input type="text" id="ba-q" placeholder="Filter URL, action, method…" value="${esc(ba.q ?? '')}"></div>`
     + `</div><div class="ba-list" id="ba-list">${browserAuditRowsHtml(ba)}</div>`
+    + (ba.hasMore ? `<div class="sub" style="padding:8px 0"><button class="btn" data-act="ba-more">Load more</button></div>` : '')
     + (tapSum?.methodCounts ? `<details class="ba-summary"><summary>CDP method counts</summary><pre>${esc(JSON.stringify(tapSum.methodCounts, null, 2))}</pre></details>` : '')
     + `</div>`;
 }
@@ -2148,7 +2133,17 @@ async function onAct(act, el) {
   if (act === 'browser-audit') {
     const sid = el.dataset.session;
     const res = await api(`${instPath()}/browser-audit?session=${encodeURIComponent(sid)}`);
-    pv = { title: `Browser audit \u00b7 ${res.manifest?.site ?? sid} (run ${res.manifest?.run ?? ''})`, browserAudit: { ...res, filter: 'all', q: '' } };
+    pv = { title: `Browser audit \u00b7 ${res.manifest?.site ?? sid} (run ${res.manifest?.run ?? ''})`, browserAudit: { ...res, sid, filter: 'all', q: '' } };
+    renderPv();
+    return;
+  }
+  if (act === 'ba-more' && pv?.browserAudit) {
+    const ba = pv.browserAudit, nextOffset = (ba.offset ?? 0) + (ba.limit ?? 500), limit = ba.limit ?? 500;
+    const res = await api(`${instPath()}/browser-audit?session=${encodeURIComponent(ba.sid)}&offset=${nextOffset}&limit=${limit}`);
+    ba.http = [...(ba.http ?? []), ...(res.http ?? [])];
+    ba.cdp = [...(ba.cdp ?? []), ...(res.cdp ?? [])];
+    ba.offset = res.offset ?? nextOffset;
+    ba.hasMore = Boolean(res.hasMore);
     renderPv();
     return;
   }
@@ -2159,7 +2154,7 @@ async function onAct(act, el) {
   }
   if (act === 'ba-shot-zoom' && pv?.browserAudit) {
     const seq = Number(el.dataset.seq);
-    const shot = (pv.browserAudit.shots ?? []).find(s => s.seq === seq && (!s.integrity || s.integrity === 'ok') && typeof s.dataUrl === 'string' && s.dataUrl.startsWith('data:image/'));
+    const shot = (pv.browserAudit.shots ?? []).find(s => s.seq === seq && (!s.integrity || s.integrity === 'ok') && typeof s.imageUrl === 'string' && s.imageUrl.startsWith('/api/instances/'));
     if (shot) {
       pv.browserAudit.zoom = shot;
       renderPv();
