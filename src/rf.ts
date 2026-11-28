@@ -21,7 +21,7 @@ rf comment --mine [--json]
   In your own instance, --ask asks for information and --propose asks for approval to act. Either waits on --to EMAIL,
   else the series owner. --scope JSON attaches a structured execpolicy approval scope (action, exact target/domains/sql,
   maxUses) to a proposal; the server validates it and shows the exact terms to the human signer.
-  A collaborator's approval records content approval, not execution authority. Before acting on an approval, use git diff
+  Before acting on an approval, use git diff
   against the signoff commit to check that what you use is unchanged. Comments are not proposal decisions.
   --request marks a series-level request to propose, not authority to act. --for links a proposal to the note it addresses.
   Without TEXT, list a series' notes; --mine lists your own notes.`,

@@ -1395,22 +1395,17 @@ test('grant decisions say who can do what, why an admin is needed, owner concern
 test('only admins see Allow and Keep blocked for deduplicated refused hosts in Waiting, never in a sign-in', async () => {
   const t1 = new Date(Date.now() - 3000).toISOString(), t2 = new Date(Date.now() - 2000).toISOString(), t3 = new Date(Date.now() - 1000).toISOString();
   const decisions: [string, { host: string; allow?: boolean }][] = [];
-  // inst0 run 1 saw files.example.net at t1 and late.example.net at t3 (row.at = t3, per-host ats preserves t1 vs t3).
-  // inst1 run 5 saw files.example.net at t2 (t1 < t2 < t3), so files.example.net must link to inst1 run 5, not inst0 run 1!
-  const refused1 = [{ at: t3, run: 1, site: 'gg', siteRev: 'rev-gg-1', login: 'bob@demo.test', hosts: ['files.example.net', 'late.example.net'],
-    counts: { 'files.example.net': 2, 'late.example.net': 1 }, ats: { 'files.example.net': t1, 'late.example.net': t3 },
-    why: { 'files.example.net': 'A file-sharing site.', 'late.example.net': 'Late host.' } },
-    { at: t1, run: 2, site: 'portal', siteRev: 'rev-portal-1', login: 'admin@demo.test', hosts: ['sso.other.test'], why: {} }];
-  const refused2 = [{ at: t2, run: 5, site: 'gg', siteRev: 'rev-gg-1', login: 'bob@demo.test', hosts: ['files.example.net'],
-    counts: { 'files.example.net': 3 }, ats: { 'files.example.net': t2 }, why: { 'files.example.net': 'A file-sharing site.' } }];
-  const kept = (list: typeof refused1) => list.map(e => ({ ...e, hosts: e.hosts.filter(h => !decisions.some(([, b]) => b.host === h)) })).filter(e => e.hosts.length);
-  // The server's answer, with refused hosts across two instances until each is allowed or kept blocked.
-  await page.route('**/api', async r => {
-    const res = await r.fetch(), all = await res.json();
-    const insts = all.find((w: any) => !w.archived).series.filter((s: any) => !s.archived).flatMap((s: any) => s.instances);
-    insts[0].refused = kept(refused1);
-    insts[1].refused = kept(refused2);
-    await r.fulfill({ response: res, json: all });
+  const all = await (await page.request.get(new URL('/api', page.url()).href)).json();
+  const instIds: string[] = all.find((w: any) => !w.archived).series.filter((s: any) => !s.archived).flatMap((s: any) => s.instances).map((i: any) => i.id);
+  await page.route('**/api/status', async r => {
+    const res = await r.fetch(), status = await res.json();
+    const rows = [
+      { login: 'bob@demo.test', site: 'gg', host: 'files.example.net', count: 5, at: t2, run: 5, inst: instIds[1], why: 'A file-sharing site.', rev: 'rev-gg-1' },
+      { login: 'bob@demo.test', site: 'gg', host: 'late.example.net', count: 1, at: t3, run: 1, inst: instIds[0], why: 'Late host.', rev: 'rev-gg-1' },
+      { login: 'admin@demo.test', site: 'portal', host: 'sso.other.test', count: 1, at: t1, run: 2, inst: instIds[0], why: '', rev: 'rev-portal-1' },
+    ];
+    status.refused = rows.filter(e => !decisions.some(([, b]) => b.host === e.host));
+    await r.fulfill({ response: res, json: status });
   });
   await page.route('**/logins/web/*/hosts?*', r => (decisions.push([new URL(r.request().url()).pathname + new URL(r.request().url()).search, r.request().postDataJSON()]), r.fulfill({ body: 'ok' })));
   await page.reload();
@@ -1419,7 +1414,7 @@ test('only admins see Allow and Keep blocked for deduplicated refused hosts in W
   await page.evaluate(() => { me.role = 'user'; renderPv(); });
   assert.equal(await page.locator('#pv [data-act=allow-host], #pv [data-act=refuse-host]').count(), 0, 'a person never gets Allow or Keep blocked, even if a cached response contains refused hosts');
   await page.evaluate(() => { me.role = 'admin'; renderPv(); });
-  assert.equal(await lines.count(), 3, 'per-host timestamps link files.example.net to run 5 while late.example.net stays on run 1');
+  assert.equal(await lines.count(), 3, 'server-deduped refused hosts render one row per host');
   const texts = await lines.allInnerTexts();
   assert.ok(texts.some(t => /: run 5's browser on Bob( <bob@demo\.test>)?'s gg was refused files\.example\.net 5× A file-sharing site\. Allow · Keep blocked$/.test(t)), `unexpected rows: ${texts.join(' | ')}`);
   assert.ok(texts.some(t => /: run 1's browser on Bob( <bob@demo\.test>)?'s gg was refused late\.example\.net Late host\. Allow · Keep blocked$/.test(t)), `unexpected rows: ${texts.join(' | ')}`);
@@ -1432,7 +1427,7 @@ test('only admins see Allow and Keep blocked for deduplicated refused hosts in W
     ['/logins/web/gg/hosts?person=bob%40demo.test', { host: 'files.example.net', allow: false, siteRev: 'rev-gg-1' }],
     ['/logins/web/portal/hosts?person=admin%40demo.test', { host: 'sso.other.test', siteRev: 'rev-portal-1' }],
   ]);
-  await page.unroute('**/api');
+  await page.unroute('**/api/status');
   await page.unroute('**/logins/web/*/hosts?*');
   await page.mouse.click(5, 5);
 });
@@ -2902,7 +2897,7 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
     (window as any).__origCompose = orig;
   });
   assert.ok(await page.$('#comment-quiet'));
-  assert.match((await page.textContent('.compose .note-request'))?.trim() ?? '', /Stage without starting a run/);
+  assert.match((await page.textContent('.compose .stage-quiet'))?.trim() ?? '', /Stage without starting a run/);
 
   // Non-owner view of the same instance: sees view-only strip with Open Series Notes button, no composer or upload buttons.
   await page.evaluate(() => {
@@ -3043,22 +3038,25 @@ test('Waiting on you separates red actionable count from FYI note notices and of
     assert.equal(await writer.locator('.row.waits .q').count(), 0, 'FYIs alone never show a red actionable badge');
     assert.equal((await writer.locator('.row.waits .fyi').innerText()).trim(), '3');
 
-    // 2. Add grouped actionable decisions: 2 questions on 1 instance + 2 refused hosts on 1 run + 1 request = 5 decisions (not 3 rows!), alongside 3 FYIs
+    // 2. Add actionable rows: asks on 1 instance + 2 refused hosts + 1 request = 4 actionable rows, alongside 3 FYIs
     await writer.evaluate(([s2, i1, email]) => {
       const s = tree.flatMap(w => w.series).find(x => x.id === s2);
       const inst = tree.flatMap(w => w.series).flatMap(x => x.instances).find(x => x.id === i1);
       s.requests = [{ id: 'req1', from: 'note-batch-owner@demo.test', label: 'Feb', at: new Date().toISOString() }];
       inst.asks = [{ who: email, kind: 'question' }, { who: email, kind: 'proposal' }];
       me.role = 'admin';
-      inst.refused = [{ at: new Date().toISOString(), run: 1, site: 'portal', login: 'bob@demo.test', hosts: ['a.example.test', 'b.example.test'], why: {} }];
+      refused = [
+        { at: new Date().toISOString(), run: 1, site: 'portal', login: 'bob@demo.test', host: 'a.example.test', count: 1, inst: i1, why: '' },
+        { at: new Date().toISOString(), run: 1, site: 'portal', login: 'bob@demo.test', host: 'b.example.test', count: 1, inst: i1, why: '' },
+      ];
       renderSide();
     }, [s2, i1, noteWriter]);
-    assert.equal((await writer.locator('.row.waits .q').innerText()).trim(), '5', 'red badge counts each underlying actionable decision, never FYIs or grouped row count');
+    assert.equal((await writer.locator('.row.waits .q').innerText()).trim(), '4', 'red badge counts actionable rows, never FYIs');
     assert.equal((await writer.locator('.row.waits .fyi').innerText()).trim(), '· 3', 'FYIs show separately in muted style');
     await writer.evaluate(([s2, i1]) => {
       const s = tree.flatMap(w => w.series).find(x => x.id === s2);
       const inst = tree.flatMap(w => w.series).flatMap(x => x.instances).find(x => x.id === i1);
-      s.requests = []; inst.asks = []; inst.refused = []; me.role = 'user';
+      s.requests = []; inst.asks = []; refused = []; me.role = 'user';
       renderSide();
     }, [s2, i1]);
 
@@ -3122,7 +3120,7 @@ test('strict executive instances: owner quiet staging works for comments and upl
     // Positive control: owner sees sidebar + (new-instance) for their series.
     assert.equal(await owner.locator(`[data-act=new-instance][data-id="${sid}"]`).count(), 1, 'owner has + New instance button');
 
-    // Stage an upload via #ins Add files WITHOUT re-checking #comment-quiet (must stay checked across staged comment) -> sends quiet=1.
+    // Pane uploads via #ins Add files ignore the composer's #comment-quiet checkbox (which stays checked for comments).
     assert.equal(await owner.locator('#comment-quiet').isChecked(), true, 'Stage without starting a run stays checked after staged comment');
     const [fc] = await Promise.all([
       owner.waitForEvent('filechooser'),
@@ -3133,7 +3131,7 @@ test('strict executive instances: owner quiet staging works for comments and upl
       fc.setFiles({ name: 'staged.csv', mimeType: 'text/csv', buffer: Buffer.from('a,b\n1,2\n') }),
     ]);
     await owner.waitForSelector('#ins .tile .fn:text-is("staged.csv")');
-    assert.match(uploadReq.url(), /[?&]quiet=1(&|$)/, 'checked Stage without starting a run passes quiet=1 on upload');
+    assert.doesNotMatch(uploadReq.url(), /[?&]quiet=1(&|$)/, 'pane uploads do not inherit composer #comment-quiet');
 
     // Non-owner sees no sidebar +, no Add files, view-only compose with Open Series Notes, and read-only reactions.
     await viewer.goto(`${origin}/#/${iid}`);

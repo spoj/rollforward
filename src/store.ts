@@ -328,7 +328,7 @@ export function instancesBySeries(): (seriesId: string) => Instance[] {
 }
 
 // The closed instances of its series before it, by label: the examples it rolls forward from.
-export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && !i.closing && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
+export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
 
 // A workspace's, a series' or an instance's name is a folder's in a run's view, which holds 255 bytes: one over 200 is refused, leaving
 // room for a number freeName() adds.
@@ -470,7 +470,7 @@ export class Instance {
 
   // Keeps a person's file under folder/ of upload/, read-only, under its own name made unique; answers its path in the instance.
   keep(name: string, tmp: string, folder = 'upload'): string {
-    if (this.doc.status !== 'open') throw new HttpError(409, 'the instance was closed during the upload');
+    if (this.doc.status !== 'open' || this.closing) throw new HttpError(409, 'the instance was closed during the upload');
     return keep(this.dir, folder, name, tmp);
   }
 
@@ -498,13 +498,11 @@ export class Instance {
   }
 
   // Closing makes the instance the period's record and an example for the next, approving nothing: the asks still waiting are
-  // accepted as the agent said it did them. It commits the folder in the series owner's name. The instance is closed meanwhile, so nothing
-  // changes it, but saved only once committed and packed: either failing, or a restart, leaves it open.
+  // accepted as the agent said it did them. It commits the folder in the series owner's name. Status stays 'open' while `closing`
+  // holds the write lock, and flips to 'closed' only once the durable close event lands.
   async close(by: Who, quiet = false, allow?: () => void) {
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
-    this.doc.status = 'closed';
     this.closing = true;
-    let finalized = false;
     try {
       await committed(this.dir);
       for (const i of this.doc.items) if (i.file !== null) {
@@ -512,23 +510,14 @@ export class Instance {
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
         closeSync(fd);
       }
-      const hash = await commit(this.dir, by, `Close ${this.label}`, undefined, allow ? {
-        allow: () => {
-          if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-          allow();
-        },
-      } : undefined);
+      const hash = await commit(this.dir, by, `Close ${this.label}`);
       await pack(this.dir);
       if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
       allow?.();
       // Persist the terminal audit event durably before screen.json: once logged, the close is final.
       this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) });
-      finalized = true;
-      this.closing = false;
+      this.doc.status = 'closed';
       this.save();
-    } catch (e) {
-      if (!finalized && !this.hole) this.doc.status = 'open';
-      throw e;
     } finally {
       this.closing = false;
     }
@@ -545,7 +534,7 @@ export class Instance {
     if (guard && !guard()) return false;
     this.doc.status = 'abandoned';
     try {
-      this.append(by, 'abandon', {});
+      this.append(by, 'abandon');
     } catch (e) {
       if (!this.hole) this.doc.status = 'open';
       throw e;

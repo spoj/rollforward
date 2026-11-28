@@ -29,9 +29,9 @@ import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
 import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './monitor.ts';
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
-import { answered as askAnswered, commentAt, currentMessage, isPerson, notices, openNotes, post, qualifiedNamedAnswer, qualifiedNamedDecision, waitsOn, type ScopedNote } from './messages.ts';
+import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, openNotes, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage } from './message-store.ts';
-import { active, archived, byToken, cancelPendingOom, cancelWake, cancelWakes, correct, deliver, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
+import { active, archived, byToken, cancelPendingOom, cancelWake, cancelWakes, correct, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -63,7 +63,7 @@ changes.on('change', (id: string, actor?: string) => {
   for (const [sid, s] of Object.entries(t.series)) {
     const settings = seriesSettings(seriesDir(sid)), next = authorityKey(settings.epoch, s.workspace), previous = authorityBoundaries.get(sid);
     authorityBoundaries.set(sid, next);
-    if (previous !== undefined && previous !== next) for (const i of instances(sid)) if (i.doc.status === 'open' || i.closing)
+    if (previous !== undefined && previous !== next) for (const i of instances(sid)) if (i.doc.status === 'open')
       i.append(actor ?? 'server', 'authority', { owner: settings.owner, epoch: settings.epoch, workspace: s.workspace });
   }
 });
@@ -261,6 +261,8 @@ function asked(r: Request): string | null {
   return seriesSettings(seriesDir(r.series)).owner ?? null;
 }
 
+const requestLabel = (r: Request) => r.target ? labels(r.series).find(l => l.id === r.target)?.label ?? r.label : r.label;
+
 function hidden(t: Tree, us: Record<string, User>): string[] {
   return Object.entries(t.series).flatMap(([sid, s]) => {
     const by = seriesSettings(seriesDir(sid)).owner, p = by && asPerson(by, us[by]);
@@ -275,8 +277,7 @@ function guard(before: string[], after: string[], force: unknown) {
 }
 
 // The cached sidebar projection also depends on series authority, including consent additions that keep the same epoch.
-const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string; from?: string; started?: boolean }[]; owner: string; acted: string[]; cost: number; estimated: boolean; corrections: number; wrong: string[];
-  refused: { at: string; run: number; site: string; login: string; siteId?: string; hosts: Record<string, number> }[] }>();
+const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string }[]; owner: string; acted: string[]; cost: number; estimated: boolean; corrections: number; wrong: string[] }>();
 function owner(inst: Instance) {
   const r = ownerOf(inst), offers = logins(r.by).flatMap(l => l.offers);
   return { ...r, name: users()[r.by]?.name ?? r.by, since: seriesSettings(inst.series()).since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
@@ -307,9 +308,8 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings 
   const key = `${i.log.length}:${i.doc.rev}:${JSON.stringify(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
   const news = i.log.findLast(e => e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)), s = seen(email);
   let k = kept.get(i);
-  if (k?.key !== key) kept.set(i, k = { key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note', ...(isPerson(e) && { from: e.by, started: e.op === 'create' }) })), owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i), corrections: i.log.filter(e => e.op === 'correction').length,
-    wrong: i.log.filter(e => e.op === 'correction' && e.kind === 'wrong').map(e => e.at),
-    refused: i.log.filter(e => e.op === 'browser' && e.hosts).map(e => ({ at: e.at, run: e.run as number, site: e.site as string, login: e.login as string, ...(typeof e.siteId === 'string' && { siteId: e.siteId }), hosts: e.hosts as Record<string, number> })) });
+  if (k?.key !== key) kept.set(i, k = { key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })), owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i), corrections: i.log.filter(e => e.op === 'correction').length,
+    wrong: i.log.filter(e => e.op === 'correction' && e.kind === 'wrong').map(e => e.at) });
   return {
     id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.get(i.seriesId)?.inst === i, queued: !!queued(i),
     asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost: k.cost, ...(k.estimated && { estimated: true }), active: k.active,
@@ -318,46 +318,45 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings 
     deleted: i.hole ? { by: i.log[0].by, at: i.log[0].at } : null,
     // Corrections wait on the owner for a week; they are never withdrawn.
     wrong: k.wrong.filter(fresh).length,
-    // Only admins decide hosts: those rated high or internal, with why, for a week, deduplicated per (login, site, host).
-    refused: (() => {
-      if (me.role !== 'admin') return [];
-      const byHost = new Map<string, { at: string; t: number; run: number; site: string; rev: string; login: string; host: string; count: number; why: string }>();
-      for (const e of k.refused) {
-        if (!fresh(e.at) || !e.login) continue;
-        const w = websitesOf(e.login)[e.site];
-        if (!w) continue;
-        const t = Date.parse(e.at) || 0;
-        if (e.siteId ? siteIdentity(w) !== e.siteId : (w.added && t < (Date.parse(w.added) || 0))) continue;
-        const checks = w.checks ?? {};
-        const hosts = unreached(e.login, e.site, Object.keys(e.hosts)).filter(h => Object.hasOwn(checks, h) && ['high', 'internal'].includes(checks[h].verdict));
-        if (!hosts.length) continue;
-        for (const h of hosts) {
-          const n = Math.max(1, Number(e.hosts[h]) || 1), rev = siteIdentity(w);
-          const key = `${e.login}\0${e.site}\0${h}`, prev = byHost.get(key);
-          if (!prev) byHost.set(key, { at: e.at, t, run: e.run, site: e.site, rev, login: e.login, host: h, count: n, why: checks[h].why });
-          else {
-            prev.count += n;
-            if (t > prev.t || (t === prev.t && e.run >= prev.run)) { prev.at = e.at; prev.t = t; prev.run = e.run; }
-            prev.why = checks[h].why;
-            prev.rev = rev;
+  };
+}
+
+// Only admins decide hosts: those rated high or internal, with why, for a week, globally deduplicated per (login, site, host).
+function refusedHosts(me: Me) {
+  if (me.role !== 'admin') return [];
+  const t = tree(), bySeries = instancesBySeries();
+  const byHost = new Map<string, { login: string; site: string; host: string; count: number; at: string; t: number; run: number; inst: string; path: string; why: string; rev: string }>();
+  for (const [wid, w] of Object.entries(t.workspaces)) {
+    if (w.archived || !canSee(me, w)) continue;
+    for (const [sid, s] of Object.entries(t.series)) {
+      if (s.workspace !== wid || s.archived) continue;
+      for (const i of bySeries(sid)) {
+        for (const e of i.log) {
+          if (e.op !== 'browser' || !e.hosts || !fresh(e.at) || typeof e.login !== 'string' || !e.login) continue;
+          const site = e.site as string, siteObj = websitesOf(e.login)[site];
+          if (!siteObj) continue;
+          const ts = Date.parse(e.at) || 0;
+          if (typeof e.siteId === 'string' ? siteIdentity(siteObj) !== e.siteId : (siteObj.added && ts < (Date.parse(siteObj.added) || 0))) continue;
+          const checks = siteObj.checks ?? {};
+          const hosts = unreached(e.login, site, Object.keys(e.hosts as Record<string, number>)).filter(h => Object.hasOwn(checks, h) && ['high', 'internal'].includes(checks[h].verdict));
+          for (const h of hosts) {
+            const n = Math.max(1, Number((e.hosts as Record<string, number>)[h]) || 1), rev = siteIdentity(siteObj);
+            const key = `${e.login}\0${site}\0${h}`, prev = byHost.get(key);
+            if (!prev) byHost.set(key, { login: e.login, site, host: h, count: n, at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}`, why: checks[h].why, rev });
+            else {
+              prev.count += n;
+              if (ts > prev.t || (ts === prev.t && (e.run as number) >= prev.run)) {
+                Object.assign(prev, { at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}` });
+              }
+              prev.why = checks[h].why;
+              prev.rev = rev;
+            }
           }
         }
       }
-      const byRow = new Map<string, { at: string; t: number; run: number; site: string; login: string; hosts: string[]; why: Record<string, string>; counts: Record<string, number>; ats: Record<string, string>; revs: Record<string, string> }>();
-      for (const h of byHost.values()) {
-        const key = `${h.login}\0${h.site}\0${h.run}`;
-        let row = byRow.get(key);
-        if (!row) byRow.set(key, row = { at: h.at, t: h.t, run: h.run, site: h.site, login: h.login, hosts: [], why: {}, counts: {}, ats: {}, revs: {} });
-        else if (h.t > row.t) { row.at = h.at; row.t = h.t; }
-        row.hosts.push(h.host);
-        row.why[h.host] = h.why;
-        row.counts[h.host] = h.count;
-        row.ats[h.host] = h.at;
-        row.revs[h.host] = h.rev;
-      }
-      return [...byRow.values()].map(({ t: _, ...r }) => ({ ...r, count: Math.max(...Object.values(r.counts)) }));
-    })(),
-  };
+    }
+  }
+  return [...byHost.values()].map(({ t: _, ...r }) => r);
 }
 
 // A proposal lapses, and a series moved out stops showing where it was, a week on.
@@ -400,7 +399,7 @@ function listing(me: Me) {
         wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: openNotes(discussion.notes).length,
         noteNotices: s.archived || w.archived ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
         requests: Object.entries(w8.requests).filter(([, r]) => r.series === sid).map(([id, r]) => ({
-          id, ...r, label: r.target ? (() => { try { return instance(r.target).label; } catch { return r.label; } })() : r.label, who: asked(r),
+          id, ...r, label: requestLabel(r), who: asked(r),
         })),
         instances: periods.map(i => summary(i, me, id, w8, settings, wakesFor)),
       };
@@ -652,7 +651,7 @@ async function status(me: Me) {
     ownership: listed.filter(w => w.manage && !w.archived).flatMap(w => w.series.filter(s => !s.archived && s.ownerUnavailable).map(s => ({ id: s.id, path: `${w.name}/${s.name}`, text: s.owner ? `${users()[s.owner]?.name ?? s.owner} can no longer run ${s.name}` : `${s.name} has no owner` }))),
     noteNotices,
     asks: [
-      ...open.flatMap(i => waits(i, t.series[i.seriesId].workspace).map(({ who, e }) => ({ who, path: path(i), since: e.at, text: isPerson(e) ? `${users()[e.by]?.name ?? e.by} ${e.op === 'create' ? 'started' : 'added a note to'} ${t.series[i.seriesId].name} · ${i.label}` : e.text as string, note: e.by !== 'agent' || !e.ask }))),
+      ...open.flatMap(i => waits(i, t.series[i.seriesId].workspace).map(({ who, e }) => ({ who, path: path(i), since: e.at, text: e.text as string, note: e.by !== 'agent' || !e.ask }))),
       // rf 0.19.2 reads only asks; projected notices are not actionable asks.
       ...noteNotices.filter(n => n.kind === 'open').map(n => ({ who: me.email, path: n.path, since: n.at, text: n.text, note: true, legacyNotice: true })),
     ],
@@ -661,8 +660,9 @@ async function status(me: Me) {
       holding: open.filter(i => held(i, l.id, who)).map(path),
     }))),
     requests: Object.values(w8.requests).filter(r => seen.some(([sid]) => sid === r.series)).map(r => ({
-      who: asked(r), path: named(t, r.series), label: r.target ? (() => { try { return instance(r.target).label; } catch { return r.label; } })() : r.label, from: r.from, at: r.at, ...(r.target && { target: r.target }),
+      who: asked(r), path: named(t, r.series), label: requestLabel(r), from: r.from, at: r.at, ...(r.target && { target: r.target }),
     })),
+    refused: refusedHosts(me),
     proposals: proposals(t).filter(p => [p.id, p.into].some(x => canSee(me, t.workspaces[x]))),
     failed: open.filter(i => active.get(i.seriesId)?.inst !== i).flatMap(i => {
       const d = i.log.findLast(e => e.op === 'done');
@@ -1533,13 +1533,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       return send(res, 200, run ? `noted n${e.seq} on ${named(t, id)}, which its runs read` : { id: `n${e.seq}` });
     }
     if (req.method === 'POST') {
-      if (s.single) throw new HttpError(400, `${s.name} is a task with one instance; promote it before creating more periods`);
-      mustOwnSeries(me, id, 'start a new instance', t);
       return inOrder(id, async () => {
         recheckRequest(req);
         mustUnarchived(by, id, me);
         mustOwnSeries(me, id, 'start a new instance');
-        if (tree().series[id]?.single) throw new HttpError(400, `${s.name} is a task with one instance; promote it before creating more periods`);
+        const live = tree().series[id];
+        if (live?.single) throw new HttpError(400, `${live.name} is a task with one instance; promote it before creating more periods`);
         if ('logins' in payload) throw new HttpError(410, 'instance credentials were removed; only the owner selects the series credentials');
         return send(res, 200, { id: startWith(id, String(payload.label ?? ''), by, payload.quiet ? [] : [{ from: by }]).id });
       });
@@ -1634,7 +1633,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (!r) throw new HttpError(404, `no request ${id}`);
     mustSee(me, t.workspaces[t.series[r.series].workspace]);
     if (req.method === 'POST') {
-      mustOwnSeries(me, r.series, 'start requests', t);
       return inOrder(r.series, async () => {
         recheckRequest(req);
         mustUnarchived(by, r.series, me);
@@ -1646,8 +1644,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (r.target) {
           targetInst = instance(r.target);
           if (targetInst.hole) throw new HttpError(409, `${targetInst.label} was deleted`);
-          if (targetInst.closing) throw new HttpError(409, `${targetInst.label} is closing: try again once it finishes`);
-          if (targetInst.doc.status !== 'open') throw new HttpError(409, `${targetInst.label} is ${targetInst.doc.status}`);
+          if (targetInst.doc.status !== 'open' || targetInst.closing) throw new HttpError(409, `${targetInst.label} is ${targetInst.closing ? 'closing: try again once it finishes' : targetInst.doc.status}`);
         }
         const quiet = !!payload.quiet, provenance = { from: r.from, text: r.text, inst: r.inst, note: true, quiet };
         const inst = targetInst ? wakeWith(targetInst, [provenance, { from: by, quiet }])
@@ -1668,40 +1665,27 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (kind !== 'instances') throw new HttpError(404, 'not found');
   const inst = instance(id);
   if (!run) mustSee(me, t.workspaces[t.series[inst.seriesId].workspace]);
-  const a = active.get(inst.seriesId);
-  const mine = a?.inst === inst ? a : undefined;
-  if (!action && !verifyOnly) see(by, inst.id, inst.log.at(-1)!.seq);
   // Each entry's standing, by its seq, a note's entry saying note too; and whether a comment of yours would start a run now.
   if (!action) {
     const items = inst.doc.items;
     const itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst.dir, i.file!)])));
     const prev = await previous(inst, items, itemSums);
-    if (!run) {
-      recheckRequest(req);
-      const checkTree = tree(), checkSeries = checkTree.series[inst.seriesId];
-      if (!checkSeries) throw new HttpError(404, 'not found');
-      mustSee(me, checkTree.workspaces[checkSeries.workspace]);
-    }
-    const liveTree = tree(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), liveMine = liveActive?.inst === inst ? liveActive : undefined;
+    if (!verifyOnly) see(by, inst.id, inst.log.at(-1)!.seq);
+    const liveTree = tree(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
     const openNow = inst.doc.status === 'open';
     const who = owner(inst), current = { ...who, workspace: s.workspace };
     const said = new Map(inst.log.flatMap(e => { const st = standing(inst, e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id), own = discussion.notes.filter(n => !n.anchor || n.anchor.inst === inst.id);
-    const ownerDecidable = (e: Entry) => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
-      && e.seq > inst.copied && currentMessage(inst.log, e, current) && !askAnswered(inst.log, e, inst.log.length, who.by)
-      && (!e.noteFor || (e.noteEpoch === who.epoch && discussion.notes.some(n => n.id === e.noteFor && (n.anchor?.inst ?? inst.id) === inst.id && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === e.seq)));
     return send(res, 200, { doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
-      run: liveMine ? { n: liveMine.n, cost: +liveMine.cost.toFixed(6), ...(liveMine.estimated && { estimated: true }), browsers: [...(liveMine.browsers?.watchable().keys() ?? [])], yours: liveMine.browsers?.yours(by) ?? [] } : null,
+      run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], yours: mine.browsers?.yours(by) ?? [] } : null,
       queued: !!queued(inst), owner: who, previous: prev, sums: itemSums,
       waiting: waits(inst, s.workspace).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
-      staleProposals: inst.log.filter(e => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
-        && !currentMessage(inst.log, e, current)).map(e => e.seq),
       decidableProposals: openNow && who.by
-        ? inst.log.filter(e => by === who.by ? ownerDecidable(e) : qualifiedNamedDecision(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
+        ? inst.log.filter(e => decidable(inst, e, by, current, discussion.notes)).map(e => e.seq) : [],
       answerableAsks: openNow && who.by && by !== who.by
-        ? inst.log.filter(e => qualifiedNamedAnswer(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
+        ? inst.log.filter(e => e.ask === 'question' && askWaitsOn(inst.log, inst.copied, e, current) === by).map(e => e.seq) : [],
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
       noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(own, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
       held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by)) });
@@ -1758,7 +1742,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (action === 'rename') {
     // In any status, and mid-run: a run keeps the names it started with (view()).
     mustSteer(me, inst.seriesId, 'rename this instance', t);
-    if (inst.closing) throw new HttpError(409, `${inst.label} is closing: try again once it finishes`);
     const from = inst.label, s = t.series[inst.seriesId], to = folderName(url.searchParams.get('as') ?? '');
     // A task's name is its label.
     if (s.single && to !== s.name && Object.values(t.series).some(x => x.workspace === s.workspace && x.name === to)) throw new HttpError(409, `${to} exists`);
@@ -1778,11 +1761,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       mustSteer(me, inst.seriesId, 'correct a closed instance', t);
     }
     const { kind: k, item, ref, text, thread } = payload, see = run ? run.inst : payload.see ? instance(String(payload.see)) : undefined;
-    if (inst.closing) throw new HttpError(409, `${inst.label} is closing: try again once it finishes`);
     if (inst.doc.status !== 'closed') throw new HttpError(409, `${inst.label} is ${inst.doc.status}: only a closed instance takes corrections, as nothing else changes it`);
     if (see && !run) mustSee(me, t.workspaces[t.series[see.seriesId].workspace]);
     if (see?.hole) throw new HttpError(409, `${see.label} was deleted`);
-    if (see?.closing) throw new HttpError(409, `${see.label} is closing: try again once it finishes`);
     if (see && !run && (see.seriesId !== inst.seriesId || see === inst)) throw new HttpError(400, `${see.label} is not another instance in ${t.series[inst.seriesId].name}`);
     if (!['wrong', 'superseded'].includes(k) || typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'a correction is {"kind": "wrong" or "superseded", "text", "item", "ref", "see", "thread"}');
     if (item != null && !inst.doc.items.some(i => i.id === item)) throw new HttpError(400, `no item ${item}; ${inst.label}'s items: ${inst.doc.items.map(i => i.id).join(', ')}`);
@@ -1800,13 +1781,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     inst.append(by, 'react', { ...(on !== undefined && { on }), up });
     return send(res, 200, 'ok');
   }
-  if (!run && ['attach', 'upload', 'comment', 'signoff', 'reject', 'close', 'abandon'].includes(action)) {
-    if (!seriesSettings(seriesDir(inst.seriesId)).owner) {
-      const ws = t.workspaces[t.series[inst.seriesId].workspace];
-      throw new HttpError(403, `${noOwnerHint(ws)}; leave feedback or requests in Series Notes`);
-    }
-  }
-  if (inst.doc.status !== 'open') throw new HttpError(409, `instance is ${inst.doc.status}`);
+  if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
   // A quiet act, by quiet in its body or, for an upload, in its query, starts nothing: its entry says so, and its next run reads it.
   const quiet = action === 'upload' ? url.searchParams.has('quiet') : !!payload.quiet;
   if (action === 'attach') {
@@ -1856,7 +1831,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const ws = t.workspaces[instOwner.workspace];
       if (!instOwner.by) throw new HttpError(403, `${noOwnerHint(ws)}; leave feedback or requests in Series Notes`);
       if (by !== instOwner.by) {
-        if (!qualifiedNamedAnswer(inst.log, inst.copied, by, under, instOwner)) {
+        if (!namedTo(inst.log, inst.copied, by, under, instOwner, 'question')) {
           throw new HttpError(403, `only the series owner, ${instOwner.by}, comments here — leave feedback or requests in Series Notes`);
         }
         if (Array.isArray(files) && files.length) {
@@ -1898,7 +1873,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const fields = { ...(under ? { thread: under.thread, parent: under.seq } : { thread: `c${seq}`, item: item ?? null, ref: ref ?? null }),
       text: text.trim(), ...(files.length && { files }), ...(quiet && { quiet: true }) };
     const word = !run && standing(inst, { seq, at: '', by, op: 'comment', ...fields })?.word;
-    if (request !== undefined && (typeof request !== 'boolean' || request)) throw new HttpError(400, 'only a series note can be a request');
+    if (request !== undefined) throw new HttpError(400, 'only a series note can be a request');
     let linked: ScopedNote | undefined;
     if (noteFor !== undefined) {
       if (typeof noteFor !== 'string' || !/^[cn][1-9]\d*$/.test(noteFor) || !run || ask !== 'proposal' || (who && who !== run.runner))
@@ -1911,8 +1886,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     res.setHeader('X-RF-Comment-Seq', said.seq);
     // Until a task is renamed, its owner's first root prompt's opening words name it.
     const s = t.series[inst.seriesId], words = text.trim().split(/\s+/).slice(0, 6).join(' ').replace(/^\.+/, '').slice(0, 60);
-    const since = inst.log.findLastIndex(e => e.op === 'authority' || e.op === 'owner');
-    if (s.single && !under && by === instOwner.by && words && words !== 'AGENTS.md' && !inst.log.some((e, idx) => e.op === 'rename' || (idx > since && e.op === 'comment' && e !== said && !e.informs && !e.note && !e.parent && (!e.thread || e.thread === `c${e.seq}`) && e.by === instOwner.by))) {
+    if (s.single && !under && words && words !== 'AGENTS.md' && !inst.log.some(e => e.op === 'rename' || (e.op === 'comment' && e !== said && isPerson(e) && !e.parent))) {
       const from = inst.label;
       s.name = freeName(t, s.workspace, folderName(words));
       saveTree(t);
@@ -1933,7 +1907,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         recheckRequest(req);
         if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
         const { ws, who } = mustUnarchived(by, inst.seriesId, me, !!run);
-        if (inst.doc.status !== 'open') throw new HttpError(409, `instance is ${inst.doc.status}`);
+        if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
         const cur = active.get(inst.seriesId);
         return { ws, who, mine: cur?.inst === inst ? cur : undefined };
       };
@@ -1949,13 +1923,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (!ask) return;
         const liveTree = tree(), s = seriesSettings(inst.series()), workspace = liveTree.series[inst.seriesId].workspace;
         if (!s.owner) throw new HttpError(403, `${noOwnerHint(liveTree.workspaces[workspace])}; leave feedback or requests in Series Notes`);
-        if (!currentMessage(inst.log, ask, { by: s.owner, epoch: s.epoch, workspace }))
-          throw new HttpError(409, 'the proposal is from an earlier series authority');
-        if (by === s.owner && ask.noteFor) {
-          if (ask.noteEpoch !== s.epoch) throw new HttpError(403, 'only the current series owner can decide a proposal linked to a note');
-          if (!seriesConversation(inst.seriesId).notes.some(n => n.id === ask.noteFor && (n.anchor?.inst ?? inst.id) === inst.id
-            && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === ask.seq)) throw new HttpError(409, `${ask.noteFor} no longer waits for this proposal`);
-        }
+        const current = { by: s.owner, epoch: s.epoch, workspace };
+        const notes = ask.noteFor ? seriesConversation(inst.seriesId).notes : [];
+        if (decidable(inst, ask, by, current, notes)) return;
+        if (!currentMessage(inst.log, ask, current)) throw new HttpError(409, 'the proposal is from an earlier series authority');
         if (inst.log.some(e => e.op === 'withdraw' && e.on === ask.seq)) throw new HttpError(409, `the agent withdrew ${thread}`);
         const decided = inst.log.find(e => e.on === ask.seq && (e.op === 'signoff' || e.op === 'reject'));
         if (decided) throw new HttpError(409, `${thread} was ${decided.op === 'signoff' ? 'approved' : 'rejected'} already, by ${decided.by}`);
@@ -1963,14 +1934,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (closed) throw new HttpError(409, `${thread} was accepted as done at the close, by ${closed.by}`);
         if (ask.seq <= inst.copied) throw new HttpError(409, `${thread} is from before this instance was copied`);
         if (askAnswered(inst.log, ask, inst.log.length, s.owner)) throw new HttpError(409, `${thread} is already resolved`);
-        if (by !== s.owner && !qualifiedNamedDecision(inst.log, inst.copied, by, ask, { by: s.owner, epoch: s.epoch, workspace })) {
-          const allowedTarget = ask.ask === 'proposal' && !ask.execpolicy && !ask.noteFor && by === ask.to;
-          throw new HttpError(allowedTarget ? 409 : 403, allowedTarget
-            ? 'the proposal is from an earlier or unverified series authority'
-            : ask.to && !ask.execpolicy && !ask.noteFor && ask.ask === 'proposal'
-              ? `only the series owner, ${s.owner}, or ${ask.to} can decide this proposal`
-              : `only the series owner, ${s.owner}, can decide this proposal`);
+        if (by === s.owner && ask.noteFor) {
+          if (ask.noteEpoch !== s.epoch) throw new HttpError(403, 'only the current series owner can decide a proposal linked to a note');
+          throw new HttpError(409, `${ask.noteFor} no longer waits for this proposal`);
         }
+        const canBeNamed = ask.ask === 'proposal' && !ask.execpolicy && !ask.noteFor;
+        if (canBeNamed && by === ask.to) throw new HttpError(409, 'the proposal is from an earlier or unverified series authority');
+        throw new HttpError(403, `only the series owner, ${s.owner},${canBeNamed && ask.to ? ` or ${ask.to}` : ''} can decide this proposal`);
       };
       if (action === 'signoff' || action === 'reject') {
         // Only the series owner or the proposal's named --to addressee approves a proposal of the agent's, which `thread` names as cN,
@@ -2047,8 +2017,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     });
     if (out !== undefined) return send(res, 200, out);
   } else throw new HttpError(404, `no action ${action}`);
-  if (quiet) deliver(inst);
-  else kick(inst);
+  kick(inst, quiet);
   send(res, 200, 'ok');
 }
 
@@ -2260,10 +2229,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         const host = decodeURIComponent(url.pathname.split('/')[2]).toLowerCase();
         if (!letIn()[host]) throw new HttpError(404, `${host} isn't one admins let websites reach: they are ${Object.keys(letIn()).join(', ') || 'none'}`);
         setLetIn([host], me.email, false);
-        let auditErr: unknown;
-        try { act(me.email, { op: 'internal', hosts: [host], let: false }); } catch (e) { auditErr = e; }
-        try { await revokeInternalHosts([host]); } finally { await closeUnlent(); }
-        if (auditErr) throw auditErr;
+        try { await revokeInternalHosts([host]); } finally { await closeUnlent().finally(() => act(me.email, { op: 'internal', hosts: [host], let: false })); }
       } else if (req.method !== 'GET') throw new HttpError(405, 'GET lists them, DELETE /internal/HOST takes one out');
       send(res, 200, letIn());
     } else if (url.pathname === '/brand' && req.method === 'PUT') {
@@ -2366,9 +2332,8 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/logins\/sites\/[^/]+$/.test(url.pathname) && req.method === 'PATCH') {
       const change = await json(req);
-      let closeNeeded = false;
-      try { await setSite(me, decodeURIComponent(url.pathname.split('/')[3]), change, url.searchParams.get('person') ?? me.email, () => recheckRequest(req), () => { closeNeeded = true; }); }
-      finally { if (closeNeeded) await closeUnlent(); }
+      try { await setSite(me, decodeURIComponent(url.pathname.split('/')[3]), change, url.searchParams.get('person') ?? me.email, () => recheckRequest(req)); }
+      finally { await closeUnlent(); }
       send(res, 200, 'ok');
     }
     else if (/^\/logins\/sites\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') send(res, 200, (removeSite(me.email, decodeURIComponent(url.pathname.split('/')[3])), await closeUnlent(), 'ok'));
@@ -2397,9 +2362,8 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       send(res, 200, 'ok');
     }
     else if (/^\/logins\/web\/[^/]+\/hosts\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
-      let closeNeeded = false;
-      try { await removeHost(me.email, decodeURIComponent(url.pathname.split('/')[3]), decodeURIComponent(url.pathname.split('/')[5]), () => { closeNeeded = true; }); }
-      finally { if (closeNeeded) await closeUnlent(); }
+      try { await removeHost(me.email, decodeURIComponent(url.pathname.split('/')[3]), decodeURIComponent(url.pathname.split('/')[5])); }
+      finally { await closeUnlent(); }
       send(res, 200, 'ok');
     }
     else if (/^\/logins\/web\/[^/]+$/.test(url.pathname) && req.method === 'POST') {

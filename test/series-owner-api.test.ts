@@ -323,7 +323,7 @@ test('transfer clears consent, updates all projections and retains immutable exe
   const after = await json('/api/instances/historical', bob);
   assert.deepEqual(after.log, held.log, 'a stale legacy proposal records no decision');
   assert.deepEqual(after.waiting, []);
-  assert.deepEqual(after.staleProposals, [4]);
+  assert.deepEqual(after.decidableProposals, []);
   assert.equal(after.queued, false);
   await ok('PUT', '/api/series/history/owner', { owner: alice }, bob);
   assert.equal(settings('history').epoch, epoch + 2);

@@ -211,7 +211,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
       execFileSync('git', args, { cwd: dir, env });
       guard.onPublished?.(hash);
     } finally {
-      try { execFileSync('git', ['update-ref', '-d', 'refs/rf/staged'], { cwd: dir, env }); } catch {}
+      execFileSync('git', ['update-ref', '-d', 'refs/rf/staged'], { cwd: dir, env });
     }
   }
   try {
@@ -219,9 +219,9 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
     renameSync(`${cache}.tmp`, cache);
   } catch (e) {
     rmSync(`${cache}.tmp`, { force: true });
-    if (!guard) throw e;
+    console.error(`failed to update ${cache}`, e);
   }
   // An index of the commit, so a run's git diff and git status show what changed since.
-  try { await git(dir, 'read-tree', hash); } catch (e) { if (!guard) throw e; }
+  try { await git(dir, 'read-tree', hash); } catch (e) { console.error(`git read-tree failed in ${dir}`, e); }
   return hash;
 }

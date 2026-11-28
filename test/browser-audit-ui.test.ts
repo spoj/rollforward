@@ -83,6 +83,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
     if (p === '/me') return r.fulfill({ json: { email: me, name: 'Alice', role: 'admin', can: [], browsers: true, brand: {}, names: { [me]: 'Alice' } } });
     if (p === '/connections' || p === '/grants' || p === '/logins') return r.fulfill({ json: [] });
     if (p === '/logins/sites') return r.fulfill({ json: {} });
+    if (p === '/api/status') return r.fulfill({ json: { refused: [] } });
     if (p === '/api') {
       return r.fulfill({
         json: [{

@@ -767,14 +767,20 @@ test('rf waiting deduplicates refused hosts with per-host timestamps and counts;
     calls.push({ method: req.method!, url: req.url!, body: raw ? JSON.parse(raw) : undefined });
     res.setHeader('content-type', 'application/json');
     if (req.url === '/me') return void res.end(JSON.stringify({ email: 'admin@demo.test', role: 'admin', can: [] }));
-    if (req.url === '/api/status') return void res.end(JSON.stringify({ ownership: [], asks: [], expired: [], noteNotices: [] }));
+    if (req.url === '/api/status') return void res.end(JSON.stringify({
+      ownership: [], asks: [], expired: [], noteNotices: [],
+      refused: [
+        { login: 'bob@demo.test', site: 'portal', host: 'a.test', count: 7, at: t2, run: 4, inst: 'i2', path: 'WS/Ser/Feb', why: 'File sharing.', rev: 'rev-a-1' },
+        { login: 'bob@demo.test', site: 'portal', host: 'b.test', count: 1, at: t3, run: 1, inst: 'i1', path: 'WS/Ser/Jan', why: 'Internal.', rev: 'rev-b-1' },
+      ],
+    }));
     if (req.url === '/api') return void res.end(JSON.stringify([{
       id: 'w1', name: 'WS', archived: false, manage: true, grants: [],
       series: [{
         id: 's1', name: 'Ser', archived: false, requests: [],
         instances: [
-          { id: 'i1', label: 'Jan', owner: 'admin@demo.test', wrong: 2, active: t3, refused: [{ at: t3, run: 1, site: 'portal', revs: { 'a.test': 'rev-a-1', 'b.test': 'rev-b-1' }, login: 'bob@demo.test', hosts: ['a.test', 'b.test'], counts: { 'a.test': 2, 'b.test': 1 }, ats: { 'a.test': t1, 'b.test': t3 }, why: { 'a.test': 'File sharing.', 'b.test': 'Internal.' } }] },
-          { id: 'i2', label: 'Feb', owner: 'bob@demo.test', wrong: 1, active: t2, refused: [{ at: t2, run: 4, site: 'portal', revs: { 'a.test': 'rev-a-1' }, login: 'bob@demo.test', hosts: ['a.test'], counts: { 'a.test': 5 }, ats: { 'a.test': t2 }, why: { 'a.test': 'File sharing.' } }] },
+          { id: 'i1', label: 'Jan', owner: 'admin@demo.test', wrong: 2, active: t3 },
+          { id: 'i2', label: 'Feb', owner: 'bob@demo.test', wrong: 1, active: t2 },
         ],
       }],
     }]));
@@ -793,23 +799,23 @@ test('rf waiting deduplicates refused hosts with per-host timestamps and counts;
   assert.equal(w.code, 0, w.stderr);
   const rows = JSON.parse(w.stdout);
   assert.equal(rows.length, 3);
-  const aRow = rows.find((r: any) => r.kind === 'refused' && r.hosts.includes('a.test'));
-  const bRow = rows.find((r: any) => r.kind === 'refused' && r.hosts.includes('b.test'));
+  const aRow = rows.find((r: any) => r.kind === 'refused' && r.host === 'a.test');
+  const bRow = rows.find((r: any) => r.kind === 'refused' && r.host === 'b.test');
   const cRow = rows.find((r: any) => r.kind === 'correction');
-  assert.equal(aRow.path, 'WS/Ser/Feb', 'per-host ats links a.test to Feb (t2 > t1)');
-  assert.equal(aRow.revs['a.test'], 'rev-a-1', 'rf waiting --json preserves per-host revs');
-  assert.equal(aRow.counts['a.test'], 7, 'counts sum across instances (2 + 5)');
+  assert.equal(aRow.path, 'WS/Ser/Feb', 'server-deduped row links a.test to Feb (t2 > t1)');
+  assert.equal(aRow.rev, 'rev-a-1', 'rf waiting --json preserves rev');
+  assert.equal(aRow.count, 7, 'count reflects server total (2 + 5)');
   assert.match(aRow.text, /a\.test \(7×, File sharing\.\)/);
   assert.equal(bRow.path, 'WS/Ser/Jan', 'b.test stays linked to Jan (t3)');
   assert.equal(cRow.path, 'WS/Ser/Jan', 'only the owner’s wrong corrections appear in rf waiting');
   assert.equal(cRow.count, 2);
 
-  const ref = await runRf(home, ['logins', 'refuse', 'portal', 'a.test', '--person', 'bob@demo.test', '--rev', aRow.revs['a.test']]);
+  const ref = await runRf(home, ['logins', 'refuse', 'portal', 'a.test', '--person', 'bob@demo.test', '--rev', aRow.rev]);
   assert.equal(ref.code, 0, ref.stderr);
   assert.match(ref.stdout, /portal keeps a\.test blocked/);
   assert.deepEqual(calls.at(-1), { method: 'POST', url: '/logins/web/portal/hosts?person=bob%40demo.test', body: { host: 'a.test', allow: false, siteRev: 'rev-a-1' } });
 
-  const allow = await runRf(home, ['logins', 'allow', 'portal', 'b.test', '--person', 'bob@demo.test', '--rev', bRow.revs['b.test']]);
+  const allow = await runRf(home, ['logins', 'allow', 'portal', 'b.test', '--person', 'bob@demo.test', '--rev', bRow.rev]);
   assert.equal(allow.code, 0, allow.stderr);
   assert.deepEqual(calls.at(-1), { method: 'POST', url: '/logins/web/portal/hosts?person=bob%40demo.test', body: { host: 'b.test', siteRev: 'rev-b-1' } });
 

@@ -44,25 +44,28 @@ export function currentMessage(log: readonly Entry[], e: Entry, current: Current
   return !proof.stale && !conflicts(proof, { owner: current.by || null, epoch: current.epoch, workspace: current.workspace });
 }
 
-function hasCurrentExplicitAuthority(log: readonly Entry[], e: Entry, current: Current): boolean {
-  if (!current.by || current.epoch === undefined) return false;
-  const proof = messageAuthority(log, e);
-  if (!proof.explicit || proof.stale || proof.epoch !== current.epoch) return false;
-  if (proof.owner !== current.by) return false;
-  if (proof.workspace !== undefined && current.workspace !== undefined && proof.workspace !== current.workspace) return false;
-  return true;
+export function namedTo(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current, kind: 'question' | 'proposal', upto = log.length): boolean {
+  if (!current.by || current.epoch === undefined || !ask || ask.op !== 'comment' || ask.by !== 'agent') return false;
+  if (ask.ask !== kind || ask.to !== by || ask.seq <= copied) return false;
+  if (kind === 'proposal' && (ask.noteFor || ask.execpolicy)) return false;
+  const proof = messageAuthority(log, ask);
+  return proof.explicit && proof.owner === current.by && currentMessage(log, ask, current) && !answered(log, ask, upto, current.by);
 }
 
-export function qualifiedNamedAnswer(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current): boolean {
-  if (!current.by || !ask || ask.op !== 'comment' || ask.by !== 'agent') return false;
-  if (ask.ask !== 'question' || ask.to !== by || ask.seq <= copied) return false;
-  return hasCurrentExplicitAuthority(log, ask, current) && !answered(log, ask, log.length, current.by);
+export function askWaitsOn(log: readonly Entry[], copied: number, e: Entry, current: Current): string | undefined {
+  if (e.op !== 'comment' || e.by !== 'agent' || !e.ask || e.seq <= copied) return undefined;
+  const to = typeof e.to === 'string' ? e.to : undefined;
+  if (to && to !== current.by && current.epoch !== undefined && namedTo(log, copied, to, e, current, e.ask === 'question' ? 'question' : 'proposal')) return to;
+  if (!currentMessage(log, e, current) || answered(log, e, log.length, current.by)) return undefined;
+  return (to && current.epoch === undefined ? to : current.by) || undefined;
 }
 
-export function qualifiedNamedDecision(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current): boolean {
-  if (!current.by || !ask || ask.op !== 'comment' || ask.by !== 'agent') return false;
-  if (ask.ask !== 'proposal' || ask.to !== by || ask.noteFor || ask.execpolicy || ask.seq <= copied) return false;
-  return hasCurrentExplicitAuthority(log, ask, current) && !answered(log, ask, log.length, current.by);
+export function decidable(inst: Pick<Instance, 'id' | 'log' | 'copied'>, e: Entry, by: string, current: Current, notes: readonly ScopedNote[]): boolean {
+  if (!current.by || e.op !== 'comment' || e.by !== 'agent' || (e.ask !== 'proposal' && e.ask !== true) || e.seq <= inst.copied) return false;
+  if (by !== current.by) return namedTo(inst.log, inst.copied, by, e, current, 'proposal');
+  return currentMessage(inst.log, e, current) && !answered(inst.log, e, inst.log.length, current.by)
+    && (!e.noteFor || (e.noteEpoch === current.epoch && notes.some(n => n.id === e.noteFor && (n.anchor?.inst ?? inst.id) === inst.id
+      && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === e.seq)));
 }
 
 function replyTarget(log: readonly Entry[], e: Entry) {
@@ -101,9 +104,8 @@ export function answers(inst: History, e: Entry, current?: Current): Entry | und
     if (ask.ask === 'question' || asked.stale || replied.stale || conflicts(asked, replied)) return undefined;
   }
   if (current && e.by !== current.by) {
-    if (!hasCurrentExplicitAuthority(log, ask, current)) return undefined;
-    if (e.op === 'comment' && (ask.ask !== 'question' || (Array.isArray(e.files) && e.files.length > 0))) return undefined;
-    if (e.op !== 'comment' && (ask.ask !== 'proposal' || ask.noteFor || ask.execpolicy)) return undefined;
+    if (e.op === 'comment' && Array.isArray(e.files) && e.files.length > 0) return undefined;
+    if (!namedTo(log, copied, e.by, ask, current, e.op === 'comment' ? 'question' : 'proposal', e.seq - 1)) return undefined;
   }
   return (!current || currentMessage(log, ask, current) && currentMessage(log, e, current)) &&
     !answered(log, ask, e.seq - 1, current?.by) ? ask : undefined;
@@ -127,15 +129,20 @@ export function waitsOn(inst: History, owner: string, opened: number, runSeen: n
     ...inst.log.filter(e => e.op === 'done').map(e => (e.seen as number | undefined) ?? 0),
     inst.log.findLast(e => e.by === owner && ['create', 'comment', 'upload', 'attach', 'signoff', 'reject', 'react', 'rename', 'interrupt', 'promote'].includes(e.op))?.seq ?? 0);
   const now = { ...current, by: owner };
-  const qualifiedFor = (e: Entry) => Boolean(current && typeof e.to === 'string' && e.to !== owner
-    && (e.ask === 'question' ? qualifiedNamedAnswer(inst.log, inst.copied, e.to, e, now) : qualifiedNamedDecision(inst.log, inst.copied, e.to, e, now)));
-  return inst.log.filter(e => e.seq > inst.copied && (e.by === 'agent'
-    ? e.op === 'comment' && (e.ask
-      ? (qualifiedFor(e) || (currentMessage(inst.log, e, now) && !answered(inst.log, e, inst.log.length, owner)))
-      : e.note && !current && !answered(inst.log, e, inst.log.length, owner))
-    : e.seq > read && e.by !== owner && isPerson(e) && ['create', 'comment', 'upload'].includes(e.op) &&
-      (e.op !== 'comment' || !e.informs && (!current || answers(inst, e, now)?.to === e.by))))
-    .map(e => ({ who: e.by === 'agent' ? (qualifiedFor(e) ? e.to as string : (typeof e.to === 'string' && !current ? e.to : owner)) : owner, e })).filter(({ who }) => !!who);
+  const out: { who: string; e: Entry }[] = [];
+  for (const e of inst.log) {
+    if (e.seq <= inst.copied) continue;
+    if (e.by === 'agent') {
+      if (e.op !== 'comment') continue;
+      const who = e.ask ? askWaitsOn(inst.log, inst.copied, e, now)
+        : e.note && !current && !answered(inst.log, e, inst.log.length, owner) ? ((typeof e.to === 'string' ? e.to : owner) || undefined) : undefined;
+      if (who) out.push({ who, e });
+    } else if (owner && e.seq > read && e.by !== owner && isPerson(e) && e.op === 'comment'
+      && !e.informs && (!current || answers(inst, e, now)?.to === e.by)) {
+      out.push({ who: owner, e });
+    }
+  }
+  return out;
 }
 
 export type NoteId = `c${number}` | `n${number}`;
@@ -212,7 +219,7 @@ export function addNote(dir: string, by: string, op: 'note' | 'taken' | 'aside',
 
 type FromRun = { inst: Instance; n: number; runner: string; thread?: string; authority?: { epoch: number } };
 type Post = { by: string; text: string } & (
-  | { op: 'comment'; inst: Instance; under?: Entry; item?: string | null; ref?: string | null; files: string[]; ask?: 'question' | 'proposal'; to?: string; quiet: boolean; run?: FromRun; word?: 'runner' | 'answer' | 'note'; request?: boolean; noteFor?: NoteId; execpolicy?: ApprovalScope }
+  | { op: 'comment'; inst: Instance; under?: Entry; item?: string | null; ref?: string | null; files: string[]; ask?: 'question' | 'proposal'; to?: string; quiet: boolean; run?: FromRun; word?: 'runner' | 'answer' | 'note'; noteFor?: NoteId; execpolicy?: ApprovalScope }
   | { op: 'withdraw'; inst: Instance; on: Entry; see?: Entry; run: FromRun }
   | { op: 'note'; book: string; files: string[]; run?: FromRun; request?: boolean }
   | { op: 'taken' | 'aside'; book: string; inst?: Instance; on: Entry; thread?: string | null; run?: FromRun }
@@ -221,27 +228,22 @@ type Post = { by: string; text: string } & (
 export function post(p: Post): Entry {
   const { by, run } = p, text = p.text.trim();
   if (p.op === 'withdraw') return p.inst.append(by, p.op, { thread: p.on.thread, on: p.on.seq, text, ...(p.see && { see: p.see.seq }), run: p.run.n });
-
-  const away = p.op === 'comment' && run && run.inst !== p.inst;
-  const thread = p.op === 'taken' || p.op === 'aside' ? p.thread ?? undefined : run?.thread || undefined;
-  const from = run && (p.op !== 'comment' || away) && {
-    runner: run.runner,
-    see: { inst: run.inst.id, label: run.inst.label, ...(thread !== undefined && { thread }) },
-  };
   if (p.op === 'comment') {
     const { inst, under, item, ref, files, ask, to, quiet, execpolicy } = p;
-    const said = inst.append(by, 'comment', {
+    return inst.append(by, 'comment', {
       ...(under ? { thread: under.thread, parent: under.seq } : { thread: `c${inst.log.length + 1}`, item: item ?? null, ref: ref ?? null }),
       text, ...(files.length && { files }), ...(quiet && { quiet: true }),
-      ...((away || p.word === 'note') && { informs: true }), ...(p.request && { request: true }),
+      ...(p.word === 'note' && { informs: true }),
       ...(p.word === 'runner' && under && { settlesNote: under.seq }),
       ...(run && { run: run.n, ...(ask && { ask, ...(to && { to }), ...(ask === 'proposal' && execpolicy && { execpolicy }), ...(run.authority && { authorityOwner: run.runner, authorityEpoch: run.authority.epoch }) }) }),
       ...(p.noteFor && { noteFor: p.noteFor, noteEpoch: run?.authority?.epoch }),
-      ...(away && { ...from, note: true }),
     });
-    if (away) run.inst.append('agent', 'said', { run: run.n, inst: inst.id, label: inst.label, seq: said.seq, thread: said.thread });
-    return said;
   }
+  const thread = p.op === 'taken' || p.op === 'aside' ? p.thread ?? undefined : run?.thread || undefined;
+  const from = run && {
+    runner: run.runner,
+    see: { inst: run.inst.id, label: run.inst.label, ...(thread !== undefined && { thread }) },
+  };
   const fields = { ...(p.op !== 'note' && { on: p.on.seq }), text,
     ...(p.op === 'note' && { ...(p.files.length && { files: p.files }), ...(p.request && { request: true }) }), ...(run && { run: run.n, ...from }) };
   return p.op !== 'note' && p.inst ? p.inst.append(by, 'settle', { ...fields, how: p.op }) : addNote(p.book, by, p.op, fields);

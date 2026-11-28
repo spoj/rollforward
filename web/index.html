@@ -70,8 +70,8 @@ const ext = f => (f && f.includes('.') ? f.split('.').pop() : '').toUpperCase();
 
 let cardPv = null;
 // showClosed holds the series, and the workspaces for their Ungrouped tasks, whose closed instances the sidebar lists.
-let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), showArchived = false, pv = null, me = null;
-let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, threads = [];
+let tree = [], refused = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), showArchived = false, pv = null, me = null;
+let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, threads = [], publishedV2 = new Set();
 // Each instance keeps its conversation's boxes, picked files and place to comment while the page stays open.
 const drafts = new Map();
 let draft = null;
@@ -183,10 +183,13 @@ async function refresh() {
   let [w, s, i] = found ?? [sorted(ws, wAct, w => w.name)[0]];
   s ??= w?.series.filter(s => !s.archived).sort(byAct(sAct))[0];
   i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
-  const path = i ? `/api/instances/${i.id}` : '', [d, st] = path ? await fetchInstance(path) : [null, null];
+  const path = i ? `/api/instances/${i.id}` : '', [[d, st], statusData] = await Promise.all([
+    path ? fetchInstance(path) : [null, null],
+    who.role === 'admin' ? api('/api/status').catch(() => null) : null,
+  ]);
   if (n !== refreshes) return;
   if ((!found || at) && w) history.replaceState(null, '', `#/${(i ?? s ?? w).id}`);
-  [tree, me] = [t, who];
+  [tree, me, refused] = [t, who, statusData?.refused ?? []];
   applyLogins(mine);
   land(w && { w, s, i }, path, d, st);
   if (at && i) showComment(+at.slice(1));
@@ -252,7 +255,7 @@ async function fetchInstance(path) {
 let checkDelete = null;
 
 function land(next, path, d, st) {
-  const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !archived(), open = d?.doc.status === 'open' && !archived(next?.w, next?.s), wasWorkspace = cur?.w.archived, wasSeries = cur?.s?.archived, wasOwner = cur?.s?.owner, wasManage = cur?.w.manage;
+  const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !archived(), open = d?.doc.status === 'open' && !archived(next?.w, next?.s), wasWorkspace = cur?.w.archived, wasSeries = cur?.s?.archived, wasManage = cur?.w.manage;
   // A new selection opens its rows in the sidebar; from then on only their chevrons fold and open them.
   if (next?.w && next.w.id !== cur?.w.id) expandRow(next.w.id, true);
   if (next?.s && next.s.id !== cur?.s?.id) expandRow(next.s.id, true);
@@ -270,44 +273,18 @@ function land(next, path, d, st) {
     $('#conv').replaceWith(open ? draft.el : draft.el.cloneNode(false));
   }
   [cur, data, shown] = [next, d, path];
+  publishedV2 = new Set((data?.log ?? []).filter(x => x.op === 'browser' && !x.action && x.sessionId).map(x => x.sessionId));
   checkDelete?.();
   if (pv?.settings?.kind === 'workspace' && cur?.w?.id === pv.settings.id && (wasWorkspace !== cur.w.archived || wasManage !== cur.w.manage)) {
     Object.assign(pv.settings, cur.w);
     renderPv();
   }
-  if (pv?.settings?.kind === 'series' && cur?.s?.id === pv.settings.id && (wasWorkspace !== cur.w.archived || wasSeries !== cur.s.archived || wasManage !== cur.w.manage || wasOwner !== cur.s.owner || pv.settings.owner !== cur.s.owner)) {
-    const prevEpoch = pv.settings.epoch, prevSched = pv.settings.scheduleRevision;
-    if ($('#autonomous') && !$('#autonomous').disabled) { pv.on = ticked(); pv.autonomous = $('#autonomous').checked; }
+  if (pv?.settings?.kind === 'series' && cur?.s?.id === pv.settings.id && (wasWorkspace !== cur.w.archived || wasSeries !== cur.s.archived)) {
     Object.assign(pv.settings, cur.s);
-    if (pv.on !== undefined && prevEpoch !== undefined) { pv.settings.epoch = prevEpoch; if (prevSched !== undefined) pv.settings.scheduleRevision = prevSched; }
     renderPv();
   }
-  if (pv?.settings?.kind === 'notes') {
-    const nw = tree.find(w => w.series.some(s => s.id === pv.settings.id)), ns = nw?.series.find(s => s.id === pv.settings.id);
-    if (nw && ns) {
-      const changed = pv.settings.s?.owner !== ns.owner || archived(pv.settings.w, pv.settings.s) !== archived(nw, ns) || pv.settings.w?.manage !== nw.manage;
-      Object.assign(pv.settings, { w: nw, s: ns });
-      if (changed) {
-        const text = $('#notetext')?.value ?? pv.settings.draft?.text, checked = $('#note-request')?.checked ?? pv.settings.draft?.checked, files = $('#notefiles')?.files?.length ? $('#notefiles').files : pv.settings.draft?.files;
-        const busy = pv.settings.posting || $('#pv [data-act=note-post]')?.hasAttribute('aria-busy');
-        const liveSettles = [...document.querySelectorAll('#pv .note .row2')].map(r => [r.querySelector('[data-seq]')?.dataset.seq, r.querySelector('input')?.value]).filter(([q, v]) => q && v);
-        const settles = liveSettles.length ? liveSettles : (pv.settings.draft?.settles ?? []);
-        pv.settings.draft = (text || checked || files?.length || settles.length) ? { text, checked, files, settles } : null;
-        renderPv();
-        let restoredSettles = false;
-        for (const [q, v] of settles) { const inp = $(`#pv [data-seq="${q}"]`)?.closest('.row2')?.querySelector('input'); if (inp) { inp.value = v; restoredSettles = true; } }
-        if ($('#notetext')) {
-          if (text) $('#notetext').value = text;
-          if (checked && $('#note-request')) $('#note-request').checked = true;
-          if (files?.length && $('#notefiles')) $('#notefiles').files = files;
-          if (busy) $('#pv [data-act=note-post]')?.setAttribute('aria-busy', 'true');
-        }
-        if ($('#notetext') && (!settles.length || restoredSettles)) pv.settings.draft = null;
-      }
-    }
-  }
 
-  if (cur?.i) Object.assign(cur.i, { unread: false, asks: cur.i.asks.filter(a => !a.from || a.who !== me.email) });
+  if (cur?.i) cur.i.unread = false;
   threads = threadsOf();
   if (st) [lines, linesKey] = st;
   const done = data && lastDone();
@@ -457,7 +434,7 @@ function renderBar() {
   if (editing) return;
   const open = editable();
   let h = `<button class="menu" data-act="menu">☰</button>`;
-  const canRen = !archived() && !!data?.owner?.by && steers();
+  const canRen = !archived() && steers();
   h += `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'open note')) : 'Notes'}</button>` : ''}</div><h1>${data && !gone() ? `<span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}` : esc(cur?.i?.label ?? 'No instance')}${data && !gone() ? owner() + `<span class="reacts">${reactHtml()}</span>` : ''}</h1></div>`;
   if (data) {
     const d = lastDone(), talk = data.waiting.length;
@@ -602,7 +579,7 @@ const actor = (by, at, run) => {
 const labelOf = (id, then) => tree.flatMap(w => w.series.flatMap(s => s.instances.filter(i => i.id === id).map(i => s.single ? i.label : `${s.name} \u00b7 ${i.label}`)))[0] ?? then;
 // Another instance's agent, which left a note here or on the series, and whom it acted for.
 const agentOf = e => `Agent of <a href="#/${esc(e.see.inst)}">${esc(labelOf(e.see.inst, e.see.label))}</a>, for ${person(e.runner)}`;
-const isPublishedV2Session = sid => Boolean(sid && data?.log?.some(x => x.op === 'browser' && !x.action && x.sessionId === sid));
+const isPublishedV2Session = sid => Boolean(sid && publishedV2.has(sid));
 const shotsHtml = es => `<div class="shots">${es.filter(e => !isPublishedV2Session(e.sessionId)).map(e => `<img src="${fileUrl(e.file)}" loading="lazy" alt="" title="${esc(e.site)} \u00b7 ${hhmm(e.at)}" data-act="preview" data-file="${esc(e.file)}">`).join('')}</div>`;
 
 function logText(e) {
@@ -703,7 +680,6 @@ function renderLog(force = false) {
   if (ui.open && data && !$('#log').classList.contains('open')) $('#log').dataset.end = 'yes';
   $('#log').className = 'log' + (ui.open && data ? ' open' : '');
   if (!data || !ui.open) return;
-  $('#log').classList.toggle('not-owner', data.owner.by !== me.email);
   // A half-written comment or reply holds the conversation still, but note states and ownership still update.
   const shown = s => [...$('#conv').querySelectorAll(s)].filter(f => !f.closest('.reply[hidden]'));
   const drafting = shown('textarea, input[type=text]').some(t => t.value.trim()) || shown('input[type=file]').some(f => f.files.length);
@@ -713,39 +689,8 @@ function renderLog(force = false) {
     + (!ui.audit ? `<span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span>` : '')
     + '<button class="x" data-act="panel" title="Close">\u00D7</button>');
   $('#conv').hidden = ui.audit;
-  const permSig = JSON.stringify([
-    canExec(),
-    Boolean(data.run),
-    data.owner.by ?? '',
-    data.doc.status,
-    data.answerableAsks ?? [],
-    data.decidableProposals ?? [],
-    data.staleProposals ?? [],
-    data.waiting.filter(w => w.who === me.email).map(w => w.seq),
-    data.log.filter(e => e.op === 'withdraw' || e.op === 'signoff' || e.op === 'reject').map(e => `${e.op}:${e.on}`),
-  ]);
-  const permsChanged = $('#conv').dataset.perms !== permSig;
-  if (!draft.posting && (force || !drafting || permsChanged)) {
-    if (drafting && permsChanged) keepConvDrafts();
-    put($('#conv'), conversationHtml());
-    $('#conv').dataset.perms = permSig;
-  } else if (!draft.posting) {
-    for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
-    const comp = $('#conv > .compose');
-    if (comp && ownsInst()) {
-      const sub = comp.querySelector(':scope > .sub'), box = comp.querySelector('#newcomment'), row = comp.querySelector('.row2'), qlbl = comp.querySelector('.note-request');
-      if (data.starts) {
-        sub?.remove();
-        if (!qlbl && row) row.insertAdjacentHTML('beforeend', `<label class="note-request"><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Stage without starting a run</label>`);
-      } else {
-        const msg = 'Save series credentials to start runs';
-        if (sub) sub.textContent = msg;
-        else comp.querySelector('h3')?.insertAdjacentHTML('afterend', `<div class="sub">${esc(msg)}</div>`);
-        qlbl?.remove();
-      }
-      if (box) box.placeholder = !data.starts ? "Comment (won't start a run until you save series credentials)" : !data.log.some(e => e.op === 'run') ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread';
-    }
-  }
+  if (force || !drafting) put($('#conv'), conversationHtml());
+  else for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
   for (const [k, v] of Object.entries(draft.kept)) {
     const [seq, mode] = k.split(':'), box = mode ? $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"] textarea`) : $(`#${k}`);
     if (box) { box.value = v; delete draft.kept[k]; }
@@ -766,6 +711,7 @@ function renderLog(force = false) {
 function renderAudit() {
   $('#audit').hidden = !(ui.audit && data);
   if ($('#audit').hidden) return;
+  publishedV2 = new Set(data.log.filter(x => x.op === 'browser' && !x.action && x.sessionId).map(x => x.sessionId));
   const res = s => s.result === undefined ? (data.run ? '<span class="spin"></span>' : 'no result') : s.error ? `<span class="bad">${esc(firstLine(s.result) || 'failed')}</span>`
     : s.kind === 'read' ? `${s.lines} lines` : firstLine(s.result) ? esc(firstLine(s.result)) + (s.lines > 1 ? ` +${s.lines - 1} lines` : '') : 'no output';
   const steps = lines.filter(s => s.kind !== 'user').map(s => ({ at: s.at, html: s.kind === 'say' ? `${actor('agent', s.at)} said ${esc(firstLine(s.text))}`
@@ -910,7 +856,7 @@ function noteChip(state) {
 
 // Verbatim HTML-escaped rendering of a validated proposal execpolicy approval scope so the signer sees exact terms.
 function execPolicyScopeHtml(s) {
-  if (!s || typeof s !== 'object' || !s.action) return '';
+  if (!s?.action) return '';
   const rows = [
     ['Action', s.action],
     ...(Array.isArray(s.domains) && s.domains.length ? [['Domains', s.domains.join(', ')]] : []),
@@ -924,10 +870,7 @@ function execPolicyScopeHtml(s) {
     ...(s.connection ? [['Connection', s.connection]] : []),
     ...(s.host ? [['Host', s.port ? `${s.host}:${s.port}` : s.host]] : []),
     ...(s.site ? [['Site', s.site]] : []),
-    ...(s.workspace ? [['Workspace', s.workspace]] : []),
     ['Max uses', String(s.maxUses ?? 1)],
-    ...(s.targetDigest ? [['Target digest', s.targetDigest]] : []),
-    ...(s.sqlContextDigest ? [['SQL context digest', s.sqlContextDigest]] : []),
   ];
   return `<div class="ep-scope"><div class="ep-scope-h">Approval scope</div>${rows.map(([k, v]) => `<div><span class="ep-k">${esc(k)}:</span> <code>${esc(String(v))}</code></div>`).join('')}</div>`;
 }
@@ -1006,9 +949,9 @@ function conversationHtml() {
   const first = mine && !runs.length;
   if (open && mine) h += `<div class="compose"><h3>${draft.on ? `Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}` : 'Comment on the instance'}</h3>`
     + (!data.starts ? '<div class="sub">Save series credentials to start runs</div>' : '')
-    + `<textarea id="newcomment" rows="3" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread'}"></textarea><input type="file" id="newfiles" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button>${data.starts ? `<label class="note-request"><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Stage without starting a run</label>` : ''}</div></div>`;
+    + `<textarea id="newcomment" rows="3" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread'}"></textarea><input type="file" id="newfiles" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button>${data.starts ? `<label class="stage-quiet"><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Stage without starting a run</label>` : ''}</div></div>`;
   else if (open) h += `<div class="compose view-only"><div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. View-only here — leave feedback or requests in Series Notes.` : 'No series owner selected. Leave feedback or requests in Series Notes.'}</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Open Series Notes</button></div></div>`;
-  if (data.doc.status === 'closed' && !archived() && data.owner.by && steers()) h += '<div class="compose"><div><button class="btn" data-act="correct">Add a correction</button></div></div>';
+  if (data.doc.status === 'closed' && !archived() && steers()) h += '<div class="compose"><div><button class="btn" data-act="correct">Add a correction</button></div></div>';
   return h;
 }
 
@@ -1048,7 +991,7 @@ function renderCard() {
   if (item.file) h += `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button><a class="btn" href="${fileUrl(item.file)}">Download</a>`;
   if (canExec() && !wide) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">Upload…</button>`;
   if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
-  if (data.doc.status === 'closed' && !archived() && data.owner.by && steers()) h += `<button class="btn" data-act="correct" data-item="${esc(item.id)}">Correct\u2026</button>`;
+  if (data.doc.status === 'closed' && !archived() && steers()) h += `<button class="btn" data-act="correct" data-item="${esc(item.id)}">Correct\u2026</button>`;
   h += `<button class="btn primary" data-act="uncard" style="margin-left:auto">Close</button></div>`;
   put(card, h);
   card.hidden = false;
@@ -1570,54 +1513,30 @@ function noteNoticeHtml(s, n) {
 function waiting() {
   const out = tree.filter(w => !w.archived && w.manage && w.proposal?.into === w.id).map(({ proposal: p }) => `<div class="wt">${person(p.by)} proposes ${proposalText(p)}`
     + ` <button class="btn" data-act="accept" data-id="${p.id}">Accept…</button><button class="btn" data-act="proposal-drop" data-id="${p.id}">Decline</button></div>`), at = (w, s, i) => `<a href="#/${i?.id ?? w.id}">${esc(w.name)}${s.single ? '' : ' · ' + esc(s.name)}${i ? ' · ' + esc(i.label) : ''}</a>`;
-  let actionable = out.length;
-  const openNotices = [], settledNotices = [], refusedByHost = new Map();
+  const openNotices = [], settledNotices = [];
   for (const w of tree.filter(w => !w.archived)) for (const s of w.series.filter(s => !s.archived)) {
     for (const n of s.noteNotices ?? []) (n.kind === 'settled' ? settledNotices : openNotices).push(noteNoticeHtml(s, n));
-    if (w.manage && s.ownerUnavailable) { out.push(ownershipHtml(w, s)); actionable++; }
+    if (w.manage && s.ownerUnavailable) out.push(ownershipHtml(w, s));
     for (const i of s.instances) {
-      const n = ['question', 'proposal', 'ask', 'note'].map(k => [k, i.asks.filter(a => a.who === me.email && a.kind === k && !a.from).length]).filter(([, c]) => c);
-      if (n.length) {
-        out.push(`<div class="wt">${at(w, s, i)}: ${n.map(([k, c]) => plural(c, k)).join(', ')} for you</div>`);
-        actionable += n.reduce((sum, [, c]) => sum + c, 0);
-      }
-      for (const a of i.asks.filter(a => a.who === me.email && a.from)) {
-        out.push(`<div class="wt"><a href="#/${i.id}">${person(a.from)} ${a.started ? 'started' : 'added a note to'} ${esc(s.name)} · ${esc(i.label)}</a></div>`);
-        actionable++;
-      }
-
-      if (me.role === 'admin') for (const r of i.refused ?? []) for (const x of r.hosts ?? []) {
-        const key = `${r.login}\0${r.site}\0${x}`, c = r.counts?.[x] ?? r.count ?? 1, hostAt = r.ats?.[x] ?? r.at ?? '', t = Date.parse(hostAt) || 0, rev = r.revs?.[x] ?? r.siteRev ?? '';
-        const prev = refusedByHost.get(key);
-        if (!prev) refusedByHost.set(key, { w, s, i, run: r.run, at: hostAt, t, login: r.login, site: r.site, siteRev: rev, host: x, why: r.why?.[x] ?? '', count: c });
-        else {
-          prev.count += c;
-          if (t > prev.t || (t === prev.t && (r.run ?? 0) >= (prev.run ?? 0))) Object.assign(prev, { w, s, i, run: r.run, at: hostAt, t, siteRev: rev || prev.siteRev, why: r.why?.[x] || prev.why });
-        }
-      }
-      if (i.wrong && i.owner === me.email) { out.push(`<div class="wt">${at(w, s, i)}: ${plural(i.wrong, 'correction')} say${i.wrong > 1 ? '' : 's'} it's wrong</div>`); actionable++; }
+      const n = ['question', 'proposal', 'ask', 'note'].map(k => [k, i.asks.filter(a => a.who === me.email && a.kind === k).length]).filter(([, c]) => c);
+      if (n.length) out.push(`<div class="wt">${at(w, s, i)}: ${n.map(([k, c]) => plural(c, k)).join(', ')} for you</div>`);
+      if (i.wrong && i.owner === me.email) out.push(`<div class="wt">${at(w, s, i)}: ${plural(i.wrong, 'correction')} say${i.wrong > 1 ? '' : 's'} it's wrong</div>`);
     }
     for (const r of s.requests.filter(() => s.owner === me.email)) {
       out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}"${r.target ? ` data-target="${esc(r.target)}"` : ''}>${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
-      actionable++;
     }
   }
-  const refusedRows = new Map();
-  for (const h of refusedByHost.values()) {
-    const rowKey = `${h.login}\0${h.site}\0${h.i.id}\0${h.run}`;
-    let row = refusedRows.get(rowKey);
-    if (!row) refusedRows.set(rowKey, row = { w: h.w, s: h.s, i: h.i, run: h.run, login: h.login, site: h.site, hosts: [] });
-    row.hosts.push(h);
+  if (me.role === 'admin') for (const r of refused) {
+    const w = tree.find(w => w.series.some(s => s.instances.some(i => i.id === r.inst)));
+    const s = w?.series.find(s => s.instances.some(i => i.id === r.inst));
+    const i = s?.instances.find(i => i.id === r.inst);
+    const loc = w && s && i ? at(w, s, i) : `<a href="#/${esc(r.inst)}">${esc(r.path ?? r.inst)}</a>`;
+    out.push(`<div class="wt">${loc}: run ${r.run}'s browser on ${r.login === me.email ? '' : `${person(r.login)}'s `}${esc(r.site)} was refused`
+      + ` <span class="creds">${esc(r.host)}${r.count > 1 ? ` <span class="sub">${r.count}\u00D7</span>` : ''}${r.why ? ` <span class="sub">${esc(r.why)}</span>` : ''} <a data-act="allow-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Allow</a> \u00b7 <a data-act="refuse-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Keep blocked</a></span></div>`);
   }
-  for (const r of refusedRows.values()) {
-    out.push(`<div class="wt">${at(r.w, r.s, r.i)}: run ${r.run}'s browser on ${r.login === me.email ? '' : `${person(r.login)}'s `}${esc(r.site)} was refused`
-      + r.hosts.map(x => ` <span class="creds">${esc(x.host)}${x.count > 1 ? ` <span class="sub">${x.count}\u00D7</span>` : ''}${x.why ? ` <span class="sub">${esc(x.why)}</span>` : ''} <a data-act="allow-host" data-site="${esc(r.site)}" data-host="${esc(x.host)}" data-person="${esc(r.login)}"${x.siteRev ? ` data-rev="${esc(x.siteRev)}"` : ''}>Allow</a> \u00b7 <a data-act="refuse-host" data-site="${esc(r.site)}" data-host="${esc(x.host)}" data-person="${esc(r.login)}"${x.siteRev ? ` data-rev="${esc(x.siteRev)}"` : ''}>Keep blocked</a></span>`).join('') + '</div>');
-    actionable += r.hosts.length;
-  }
-  for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) { out.push(grantHtml(g, 'wt')); actionable++; }
+  for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) out.push(grantHtml(g, 'wt'));
   out.push(...expired.map(l => `<div class="wt">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}. ${signInHtml(l.id, l.name)}</div>`));
-  actionable += expired.length;
-  const fyi = openNotices.length + settledNotices.length;
+  const actionable = out.length, fyi = openNotices.length + settledNotices.length;
   const settledHtml = settledNotices.length ? `<div class="wt-head"><span class="sub">Settled notes (${settledNotices.length})</span><button class="quiet" data-act="note-dismiss-all">Dismiss all</button></div>` + settledNotices.join('') : '';
   return { html: out.join('') + openNotices.join('') + settledHtml, count: actionable + fyi, actionable, fyi };
 }
@@ -1798,14 +1717,14 @@ async function preview(path, item) {
 }
 
 async function upload(files, pane, onto) {
-  const path = instPath(), qEl = $('#comment-quiet'), quiet = !!(qEl ? qEl.checked : draft.quiet), mine = files.map(f => ({ f, pane, path, pct: 0 })), before = new Set(data.doc.items.map(i => i.file));
+  const path = instPath(), mine = files.map(f => ({ f, pane, path, pct: 0 })), before = new Set(data.doc.items.map(i => i.file));
   uploads.push(...mine);
   renderPanes();
   for (const u of mine) {
     let failed = false;
     await new Promise((ok, fail) => {
       const x = new XMLHttpRequest();
-      x.open('POST', `${path}/upload?pane=${pane}&name=${enc(u.f.name)}${onto ? '&onto=' + enc(onto) : ''}${quiet ? '&quiet=1' : ''}`);
+      x.open('POST', `${path}/upload?pane=${pane}&name=${enc(u.f.name)}${onto ? '&onto=' + enc(onto) : ''}`);
       x.upload.onprogress = e => { u.pct = 100 * e.loaded / e.total; renderPanes(); };
       x.onload = () => (x.status < 300 ? ok() : fail(new Error(x.responseText)));
       x.onerror = () => fail(new Error(`${u.f.name} didn't upload`));
@@ -1920,19 +1839,11 @@ async function onAct(act, el) {
   }
   if (act === 'note-post') {
     const p = pv, { id } = p.settings, text = $('#notetext').value.trim(), wanted = !!$('#note-request')?.checked, files = [];
-    if (!text || p.settings.posting) return;
-    p.settings.posting = true;
-    try {
-      for (const f of $('#notefiles').files) files.push((await api(`/api/series/${id}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
-      const live = tree.flatMap(w => w.series).find(s => s.id === id) ?? p.settings.s, request = wanted && live?.owner !== me.email;
-      await writeMessage({ series: id, text, files, ...(request && { request: true }) });
-      p.settings.draft = null;
-      if (pv === p) await openNotes(id);
-      await refresh();
-    } finally {
-      p.settings.posting = false;
-      if (pv === p) $('#pv [data-act=note-post]')?.removeAttribute('aria-busy');
-    }
+    if (!text) return;
+    for (const f of $('#notefiles').files) files.push((await api(`/api/series/${id}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
+    await writeMessage({ series: id, text, files, ...(wanted && { request: true }) });
+    if (pv === p) await openNotes(id);
+    await refresh();
   }
   if (act === 'note-taken' || act === 'note-aside') {
     const p = pv, series = p.settings.id, box = el.closest('.row2').querySelector('input'), text = box.value.trim();
@@ -1944,29 +1855,18 @@ async function onAct(act, el) {
   if (act === 'comment' || act === 'reply-post') {
     const at = act === 'comment' ? null : el.closest('.reply'), box = at ? at.querySelector('textarea') : $('#newcomment'), text = box.value.trim();
     const picked = at ? at.querySelector('input[type=file]') : $('#newfiles');
-    if (!text || draft.posting) return;
+    if (!text) return;
     const instance = cur.i.id, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
     const qEl = $('#comment-quiet'), quiet = ownsInst() && !!(qEl ? qEl.checked : own.quiet);
-    own.posting = at ? `reply:${el.dataset.seq}` : 'comment';
-    box.disabled = true;
-    if (picked) picked.disabled = true;
-    try {
-      if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
-      await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
-      if (box.value.trim() === text) box.value = '';
-      if (picked) thumbs(picked, new DataTransfer().files);
-      const liveBox = own === draft ? (at ? $(`#conv .post[data-seq="${el.dataset.seq}"] > .reply textarea`) : $('#newcomment')) : null;
-      if (liveBox && liveBox !== box && liveBox.value.trim() === text) liveBox.value = '';
-      if (at) at.hidden = true;
-      delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
-      if (own.keptFiles) delete own.keptFiles[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newfiles'];
-      own.replying.delete(+el.dataset.seq);
-      own.on = own.ref = null;
-    } finally {
-      box.disabled = false;
-      if (picked) picked.disabled = false;
-      own.posting = null;
-    }
+    if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
+    await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
+    if (box.value.trim() === text) box.value = '';
+    if (picked) thumbs(picked, new DataTransfer().files);
+    if (at) at.hidden = true;
+    delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
+    if (own.keptFiles) delete own.keptFiles[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newfiles'];
+    own.replying.delete(+el.dataset.seq);
+    own.on = own.ref = null;
     await refresh();
   }
   if (act === 'approve' || act === 'reject') {
