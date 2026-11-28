@@ -1182,7 +1182,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const sEarly = tEarly.series[rEarly.series];
       if (!sEarly) throw new HttpError(404, 'not found');
       mustSee(me, tEarly.workspaces[sEarly.workspace]);
-      earlyRequestAuth = { series: rEarly.series, ...mustOwnSeries(me, rEarly.series, 'start requests', tEarly) };
+      const reqAuth = mustOwnSeries(me, rEarly.series, 'start requests', tEarly);
+      earlyRequestAuth = { series: rEarly.series, ...reqAuth };
     }
   }
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
@@ -1594,6 +1595,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         const after = mustOwnSeries(me, id, 'start a new instance');
         if (after.settings.epoch !== before.settings.epoch || after.workspace !== before.workspace)
           throw new HttpError(409, 'series ownership or workspace changed while queued — retry');
+        checkAdmittedAuthority(id, after.workspace);
         if (tree().series[id]?.single) throw new HttpError(400, `${s.name} is a task with one instance; promote it before creating more periods`);
         if ('logins' in payload) throw new HttpError(410, 'instance credentials were removed; only the owner selects the series credentials');
         return send(res, 200, { id: startWith(id, String(payload.label ?? ''), by, payload.quiet ? [] : [{ from: by }]).id });
@@ -1698,6 +1700,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         const after = mustOwnSeries(me, r.series, 'start requests');
         if (after.settings.epoch !== before.settings.epoch || after.workspace !== before.workspace)
           throw new HttpError(409, 'series ownership or workspace changed while queued — retry');
+        checkAdmittedAuthority(r.series, after.workspace);
         const settings = after.settings;
         if (!wakes().requests[id]) throw new HttpError(404, `no request ${id}`);
         if ('logins' in payload) throw new HttpError(410, 'request credentials were removed; the owner selects the series credentials separately');
@@ -1708,8 +1711,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (targetInst.hole) throw new HttpError(409, `${targetInst.label} was deleted`);
           if (targetInst.closing) throw new HttpError(409, `${targetInst.label} is closing: try again once it finishes`);
           if (targetInst.doc.status !== 'open') throw new HttpError(409, `${targetInst.label} is ${targetInst.doc.status}`);
-          if (typeof payload.label === 'string' && payload.label !== targetInst.label)
-            throw new HttpError(409, `${payload.label} was renamed to ${targetInst.label} — refresh and retry`);
+          if (typeof payload.label === 'string') {
+            if (payload.label !== targetInst.label)
+              throw new HttpError(409, `${payload.label} was renamed to ${targetInst.label} — refresh and retry`);
+          } else if (r.label !== targetInst.label) {
+            throw new HttpError(409, `${r.label} was renamed to ${targetInst.label} — pass --label ${targetInst.label} to confirm or dismiss`);
+          }
         }
         const quiet = !!payload.quiet, provenance = { from: r.from, text: r.text, inst: r.inst, note: true, quiet };
         const inst = targetInst ? wakeWith(targetInst, [provenance, { from: by, quiet }])

@@ -936,7 +936,7 @@ else if (cmd === 'comment' && args.length < 2) {
     console.log(`dropped request ${args[1]}`);
   } else {
     if (flags.creds !== undefined || flags.clear) throw new Error('request credentials were removed: use rf series credentials SERIES');
-    const r = await post(`/api/requests/${args[1]}`, { quiet: !flags.wake });
+    const r = await post(`/api/requests/${args[1]}`, { quiet: !flags.wake, ...(flags.label !== undefined && { label: String(flags.label) }) });
     const woke = r.headers.get('X-RF-Woke') === '1', { id } = await r.json();
     console.log(`${woke ? 'woke' : 'made'} ${await pathOf(id)}; series owner and credentials unchanged`);
   }

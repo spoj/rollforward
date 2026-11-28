@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
-import { appendMessage, clearEventsDirty, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, markEventsDirty, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, syncMessagesIfDirty, type Book, type Projection, type TornTails } from './message-store.ts';
+import { appendMessage, clearEventsDirty, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, markEventsDirty, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, resetStartupDirty, safeEntryJson, startMessageStore, syncMessagesIfDirty, type Book, type Projection, type TornTails } from './message-store.ts';
 import { clearPendingPub, commit, committed, pack, resolveMainSync, rollbackRef, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
@@ -275,7 +275,13 @@ export function openStore(dataRoot: string, beforeRepair?: () => void) {
   index = metas;
   cache.clear();
   installMessageBooks(loaded);
-  for (const [id, state] of replayed) cache.set(id, new Instance(instanceDir(id), state));
+  const openIds = new Set<string>();
+  for (const [id, state] of replayed) {
+    const inst = new Instance(instanceDir(id), state);
+    cache.set(id, inst);
+    if (!inst.hole && inst.doc.status === 'open') openIds.add(id);
+  }
+  resetStartupDirty(loaded, openIds);
   for (const inst of cache.values()) {
     if (inst.hole) inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single);
     else {
@@ -467,7 +473,7 @@ export class Instance {
     const durable = Boolean(opts?.sync) || ['close', 'abandon'].includes(op);
     const evPath = eventsFile(this.series(), this.id);
     // Preserve cross-file sequence monotonicity: before writing seq S to events.jsonl, ensure any dirty prior seq < S in series messages.jsonl is durable.
-    syncMessagesIfDirty(this.series());
+    syncMessagesIfDirty(this.series(), this.id);
     appendLine(evPath, safeEntryJson(e), 0o600, durable);
     if (durable) clearEventsDirty(evPath);
     else markEventsDirty(evPath);
@@ -535,19 +541,21 @@ export class Instance {
       }
     };
     const syncWorkingTree = async (rootDir: string) => {
-      const dirs: string[] = [rootDir];
+      const sepBuf = Buffer.from(sep), gitName = Buffer.from('.git');
+      const rootBuf = Buffer.from(rootDir), dirs: Buffer[] = [rootBuf];
       const yieldTick = () => new Promise<void>(resolve => setImmediate(resolve));
       let ops = 0;
       for (let i = 0; i < dirs.length; i++) {
         const cur = dirs[i];
         let entries;
-        try { entries = await readdirAsync(cur, { withFileTypes: true }); }
+        try { entries = await readdirAsync(cur, { withFileTypes: true, encoding: 'buffer' }); }
         catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; throw e; }
         for (const d of entries) {
           if (++ops >= 64) { ops = 0; await yieldTick(); }
-          if (cur === rootDir && d.name === '.git') continue;
+          const name = d.name as unknown as Buffer;
+          if (i === 0 && name.equals(gitName)) continue;
           if (d.isSymbolicLink()) continue;
-          const p = join(cur, d.name);
+          const p = Buffer.concat([cur, sepBuf, name]);
           if (d.isDirectory()) {
             dirs.push(p);
           } else if (d.isFile()) {

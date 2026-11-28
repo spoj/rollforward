@@ -244,12 +244,17 @@ export function rollbackRef(dir: string, parent: string, hash: string) {
   const args = ['-c', 'core.fsync=all', 'update-ref', ...(parent ? ['refs/heads/main', parent, hash] : ['-d', 'refs/heads/main', hash])];
   execFileSync('git', args, { cwd: dir, env });
   fsyncDir(join(dir, '.git', 'refs', 'heads'));
+  if (parent) {
+    try { execFileSync('git', ['read-tree', parent], { cwd: dir, env }); } catch {}
+  } else {
+    rmSync(join(dir, '.git', 'index'), { force: true });
+  }
 }
 
 export function clearPendingPub(dir: string) {
   const gitDir = join(dir, '.git');
   rmSync(join(gitDir, PENDING_PUB), { force: true });
-  fsyncDir(gitDir, false);
+  fsyncDir(gitDir, true);
 }
 
 export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) => boolean) {
@@ -291,7 +296,7 @@ export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) =>
     }
   }
   rmSync(file, { force: true });
-  fsyncDir(gitDir, false);
+  fsyncDir(gitDir, true);
 }
 
 async function loadSeen(cache: string): Promise<Seen> {
@@ -530,7 +535,14 @@ async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
 }
 
 async function snapshot(dir: string, who: Who, message: string, guard?: CommitGuard): Promise<string> {
-  if (!existsSync(join(dir, '.git'))) {
+  let hasGit = false;
+  try {
+    lstatSync(join(dir, '.git'));
+    hasGit = true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+  if (!hasGit) {
     await git(dir, 'init', '-q', '-b', 'main');
     await git(dir, 'config', 'core.bigFileThreshold', '64m');
     await git(dir, 'config', 'gc.auto', '0');
@@ -592,11 +604,14 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
         }
         throw e;
       }
-      if (!guard.keepWal) clearPendingPub(dir);
+      if (!guard.keepWal) {
+        try { clearPendingPub(dir); }
+        catch (err) { console.error(`failed to remove publication WAL for ${dir}; startup will reconcile`, err); }
+      }
     }
     // Commit and authoritative log entry are now durable: cache refresh and index sync are best-effort.
     try { await saveSeen(cache, now, false); } catch {}
-    try { await git(dir, 'read-tree', hash); } catch {}
+    if (!guard.keepWal) try { await git(dir, 'read-tree', hash); } catch {}
     return hash;
   }
   const p = spawn('git', ['fast-import', '--quiet', '--done'], { cwd: dir, env, stdio: ['pipe', 'ignore', 'pipe'] });

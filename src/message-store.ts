@@ -311,7 +311,7 @@ export function instanceProjection(dir: string, instance: string, path: string, 
 }
 
 const dirtyEvents = new Set<string>();
-const dirtyMessages = new Set<string>();
+const dirtyInstanceMessages = new Map<string, Set<string>>();
 
 function fsyncExistingFile(path: string) {
   let fd: number | undefined;
@@ -328,16 +328,33 @@ function fsyncExistingFile(path: string) {
 export function markEventsDirty(file: string) { dirtyEvents.add(file); }
 export function clearEventsDirty(file: string) { dirtyEvents.delete(file); }
 
+export function resetStartupDirty(loaded: Map<string, Book>, openIds: Set<string>) {
+  dirtyEvents.clear();
+  dirtyInstanceMessages.clear();
+  for (const [dir, b] of loaded) {
+    for (const id of b.live.keys()) {
+      if (!openIds.has(id)) continue;
+      dirtyEvents.add(eventsFile(dir, id));
+      if (b.byInstance.get(id)?.length) {
+        let set = dirtyInstanceMessages.get(dir);
+        if (!set) dirtyInstanceMessages.set(dir, set = new Set());
+        set.add(id);
+      }
+    }
+  }
+}
+
 export function syncEventsIfDirty(file: string) {
   if (!dirtyEvents.has(file)) return;
   fsyncExistingFile(file);
   dirtyEvents.delete(file);
 }
 
-export function syncMessagesIfDirty(dir: string) {
-  if (!dirtyMessages.has(dir)) return;
+export function syncMessagesIfDirty(dir: string, instanceId: string) {
+  const set = dirtyInstanceMessages.get(dir);
+  if (!set?.has(instanceId)) return;
   fsyncExistingFile(messagesFile(dir));
-  dirtyMessages.delete(dir);
+  dirtyInstanceMessages.delete(dir);
 }
 
 export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, sync = false): StoredMessage {
@@ -353,11 +370,15 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, 
   if (on !== undefined && b.notes.entries[on - 1]?.op !== 'note') throw new Error(`${dir}: verdict names no series note`);
   mkdirSync(dir, { recursive: true });
   // Preserve cross-file sequence monotonicity: before writing seq S to messages.jsonl, ensure any dirty prior seq < S in this instance's events.jsonl is durable.
-  if (anchor.instance) syncEventsIfDirty(eventsFile(dir, anchor.instance));
+  if (anchor.instance && instanceMessage(entry)) syncEventsIfDirty(eventsFile(dir, anchor.instance));
   const durable = sync || entry.op === 'signoff';
   appendLine(messagesFile(dir), safeEntryJson(m), 0o600, durable);
-  if (durable) dirtyMessages.delete(dir);
-  else dirtyMessages.add(dir);
+  if (durable) dirtyInstanceMessages.delete(dir);
+  else if (anchor.instance && instanceMessage(entry)) {
+    let set = dirtyInstanceMessages.get(dir);
+    if (!set) dirtyInstanceMessages.set(dir, set = new Set());
+    set.add(anchor.instance);
+  }
   b.messages.push(m);
   indexMessage(b, m);
   p?.update(entry);
