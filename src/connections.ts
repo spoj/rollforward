@@ -142,6 +142,10 @@ export function setExecPolicyDecider(fn: Decide | undefined) {
   customDecider = fn;
 }
 
+export function getExecPolicyDecider(): Decide | undefined {
+  return customDecider ?? configDecider;
+}
+
 export function configureExecPolicy(cfg: ExecPolicyConfig) {
   if (cfg.decide) {
     configDeciderModel = cfg.decide.model;

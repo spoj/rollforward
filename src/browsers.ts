@@ -16,7 +16,7 @@ import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, forgetGrants, unapproved } from './grants.ts';
 import { act, changes, readJson, readLines, replaceFile, rfDir, tree } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, evaluateStage1, type CompactPolicyDecision } from './execpolicy.ts';
+import { compactDecision, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { REDACT_V } from './redact.ts';
 
@@ -654,13 +654,15 @@ export type ShotManifestItem = {
   sha256: string;
 };
 
-export type BrowserDecideVerdict = { action: 'allow' | 'deny'; reason: string };
-export type BrowserDecideInput = { decisionId: string; ruleId: string; task: string; req: SafeRequestProjection };
-export type BrowserDecide = (q: BrowserDecideInput, signal: AbortSignal) => Promise<BrowserDecideVerdict>;
+export type BrowserDecideVerdict = Verdict;
+export type BrowserDecideInput = DecideInput;
+export type BrowserDecide = Decide;
 
 let defaultBrowserDecide: BrowserDecide | undefined;
-export function setBrowserDecide(fn?: BrowserDecide) {
+let defaultBrowserDecideDeadlineMs = 8_000;
+export function setBrowserDecide(fn?: BrowserDecide, deadlineMs?: number) {
   defaultBrowserDecide = fn;
+  defaultBrowserDecideDeadlineMs = deadlineMs && deadlineMs > 0 ? deadlineMs : 8_000;
 }
 
 export type BrowserPolicyFlagged = {
@@ -1070,7 +1072,7 @@ export async function judgeBrowserSession(
   if (res.status !== 'ok' || !res.buf) return undefined;
 
   const decide = opts.decide ?? defaultBrowserDecide;
-  const deadlineMs = opts.deadlineMs ?? BROWSER_DECIDE_DEADLINE_MS;
+  const deadlineMs = opts.deadlineMs ?? defaultBrowserDecideDeadlineMs;
   const task = opts.task ?? `${tree().series[inst.seriesId]?.name ?? inst.seriesId}/${inst.label} run ${manifest.run} (${manifest.site})`;
 
   const sidecar: BrowserPolicySidecar = {
@@ -1102,7 +1104,7 @@ export async function judgeBrowserSession(
     if (!isV2 || !isWrite || entry.blocked) continue;
 
     const safe = entry as unknown as SafeRequestProjection;
-    const decision = evaluateStage1(safe, 'observe', { approved: false });
+    const decision = stage1(safe, undefined, { mode: 'observe' });
     const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision(decision);
 
     if (decision.action === 'escalate' && decide && stage2Calls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
