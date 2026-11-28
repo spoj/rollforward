@@ -11,9 +11,10 @@ import { startMessageStore } from '../src/message-store.ts';
 import { authority, personDir, saveLogin } from '../src/logins.ts';
 import { saveSeriesSettings } from '../src/series.ts';
 
-// Mock rollforward-browser v0.3.0 (switchable to legacy v0.2.2)
+// Mock rollforward-browser v0.3.1
 let capabilities404 = false;
 let malformedCapabilities = false;
+let customCapabilities: Record<string, unknown> | null = null;
 let sealCalls = 0;
 let sealedDeleteCalls: string[] = [];
 let legacyDeleteCalls: string[] = [];
@@ -38,8 +39,9 @@ const mockService = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://127.0.0.1');
   if (u.pathname === '/capabilities' && req.method === 'GET') {
     if (capabilities404) return void res.writeHead(404).end('{"error":"no such route"}');
-    if (malformedCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.0' }));
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.0', auditV2: 2, seal: true, activity: true }));
+    if (malformedCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1' }));
+    if (customCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(customCapabilities));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
   }
   if (u.pathname === '/sessions' && req.method === 'GET') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...remoteSessions.keys()].map(id => ({ id }))));
@@ -166,17 +168,14 @@ const mockService = createServer(async (req, res) => {
     }
     const after = Number(u.searchParams.get('after') ?? '0');
     const items = sess.shots.filter(s => s.seq > after);
-    if (u.searchParams.get('v') === '2') {
-      const page = items.slice(0, 1);
-      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-        oldestSeq: sess.shots[0]?.seq ?? 0,
-        nextSeq: page.length ? page.at(-1).seq : after,
-        hasMore: items.length > 1,
-        dropped: 0,
-        items: page,
-      }));
-    }
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(items));
+    const page = items.slice(0, 1);
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      oldestSeq: sess.shots[0]?.seq ?? 0,
+      nextSeq: page.length ? page.at(-1).seq : after,
+      hasMore: items.length > 1,
+      dropped: 0,
+      items: page,
+    }));
   }
 
   if (rest === '/view/activity' && req.method === 'GET') {
@@ -236,6 +235,7 @@ writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
 saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'erp', since: '2026-11-01T00:00:00Z', offers: [{ id: 'web:erp', name: 'erp' }] }, JSON.stringify({ cookies: [], origins: [] }));
 
 const {
+  BrowserIncompatibleError,
   Browsers,
   listBrowserAudits,
   passUpgrade,
@@ -243,7 +243,6 @@ const {
   readBrowserAudit,
   readBrowserAuditShot,
   reap,
-  resetCapabilitiesCache,
   viewActivity,
 } = await import('../src/browsers.ts');
 
@@ -266,11 +265,10 @@ after(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -> host SHA-256 manifest -> keep -> DELETE ?sealed=1, and manifest tamper detection', async () => {
-  resetCapabilitiesCache();
+test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -> host SHA-256 manifest -> keep -> DELETE ?sealed=1, and manifest tamper detection', async () => {
   capabilities404 = false;
   const caps = await probeCapabilities();
-  assert.deepEqual(caps, { version: '0.3.0', auditV2: 2, seal: true, activity: true });
+  assert.deepEqual(caps, { version: '0.3.1', auditV2: 2, seal: true, activity: true });
 
   const inst = makeInst('v2full');
   const b = new Browsers(inst, 1);
@@ -362,8 +360,7 @@ test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -
 
 test('spool torn-tail recovery, publish-with-gaps after retries, writeback(null) safety, symlink containment, and remoteGone recovery', async () => {
   const { logins, secret } = await import('../src/logins.ts');
-  // 0. Malformed 200 /capabilities throws 502 and is NOT cached as legacy downgrade
-  resetCapabilitiesCache();
+  // 0. Malformed 200 /capabilities throws 502
   capabilities404 = false;
   malformedCapabilities = true;
   await assert.rejects(() => probeCapabilities(), /malformed \/capabilities/);
@@ -500,7 +497,6 @@ test('spool torn-tail recovery, publish-with-gaps after retries, writeback(null)
 });
 
 test('crash-safe keep() failure retains journal + spool and reap() resumes idempotently to completion', async () => {
-  resetCapabilitiesCache();
   capabilities404 = false;
   const inst = makeInst('v2crash');
   const b = new Browsers(inst, 1);
@@ -531,25 +527,55 @@ test('crash-safe keep() failure retains journal + spool and reap() resumes idemp
   assert.equal(readBrowserAudit(inst, id).integrity.ok, true);
 });
 
-test('graceful fallback to legacy v0.2.2 when /capabilities returns 404, and passUpgrade strips x-rf-* headers', async () => {
-  resetCapabilitiesCache();
+test('S1 browser floor: reap() rejects 404, auditV2 < 2, or !seal; migrates pre-v2 journal entries; sends internalHosts without DNS fan-out; passUpgrade strips x-rf-*', async () => {
+  // 1. /capabilities 404 throws BrowserIncompatibleError
   capabilities404 = true;
-  const caps = await probeCapabilities();
-  assert.equal(caps.auditV2, 0);
-  assert.equal(caps.seal, false);
+  await assert.rejects(() => probeCapabilities(), e => e instanceof BrowserIncompatibleError && /0\.3\.1/.test(e.message));
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError);
+  capabilities404 = false;
 
-  const inst = makeInst('legacy');
-  const b = new Browsers(inst, 1);
-  const id = await b.browser('erp');
-  assert.ok(id);
-  const opened = openBodies.at(-1);
-  assert.equal(opened.audit, true, 'legacy still sends audit: true for screenshots');
-  assert.equal(opened.auditV2, undefined, 'legacy omits auditV2');
+  // 2. auditV2 < 2 or !seal throws BrowserIncompatibleError
+  customCapabilities = { version: '0.3.0', auditV2: 1, seal: true, activity: true };
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /auditV2=1/.test(e.message));
+  customCapabilities = { version: '0.3.0', auditV2: 2, seal: false, activity: true };
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /seal=false/.test(e.message));
+  customCapabilities = null;
 
-  await b.close('erp');
-  assert.ok(legacyDeleteCalls.includes(id), 'legacy falls back to DELETE /sessions/:id');
+  // 3. One-shot legacy journal migration on reap(): pre-v2 entries lacking auditV2 are closed and dropped
+  remoteSessions.set('legacy-live', { sealed: false, state: null, http: [], cdp: [], shots: [] });
+  chmodSync(join(rfDir(), 'browsers.json'), 0o644);
+  writeFileSync(join(rfDir(), 'browsers.json'), JSON.stringify({
+    'legacy-live': { inst: 'gone', run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0 },
+    'legacy-gone': { inst: 'gone', run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0 },
+  }));
+  const r = await reap();
+  await r.closed;
+  assert.ok(legacyDeleteCalls.includes('legacy-live'), 'legacy live session best-effort closed during migration');
+  assert.equal(remoteSessions.has('legacy-live'), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(rfDir(), 'browsers.json'), 'utf8')), {}, 'pre-v2 journal entries dropped');
 
-  // Verify passUpgrade strips all x-rf-* headers
+  // 4. POST /sessions sends exact internalHosts (no wildcards) computed from admin letIn()
+  const { setLetIn } = await import('../src/connections.ts');
+  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+    erp: { url: 'https://erp.example.com/app', hosts: ['10.20.30.40', '*.erp.example.com'], writeback: true, added: '2026-11-01T00:00:00Z' },
+  }));
+  setLetIn(['10.20.30.40', '*.erp.example.com'], ALICE, true);
+  try {
+    const instInt = makeInst('v2internal');
+    const bInt = new Browsers(instInt, 1);
+    await bInt.browser('erp');
+    const openedInt = openBodies.at(-1);
+    assert.deepEqual(openedInt.internalHosts, ['10.20.30.40'], 'exact internal host sent without wildcards');
+    assert.equal(openedInt.site.public, undefined);
+    await bInt.close('erp');
+  } finally {
+    setLetIn(['10.20.30.40', '*.erp.example.com'], ALICE, false);
+    writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+      erp: { url: 'https://erp.example.com/app', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' },
+    }));
+  }
+
+  // 5. Verify passUpgrade strips all x-rf-* headers
   const { PassThrough } = await import('node:stream');
   const fakeSock = new PassThrough();
   const fakeReq = {
@@ -570,11 +596,10 @@ test('graceful fallback to legacy v0.2.2 when /capabilities returns 404, and pas
   assert.ok(String(upgradeHeadersSeen.authorization).startsWith('Bearer '));
 });
 
-test('legacy v0.2.2 drain coalescing maintains monotonic shotSeq with zero duplicate shots across 3 overlapping shoot() calls and propagates errors', async () => {
-  resetCapabilitiesCache();
-  capabilities404 = true;
+test('v2 drain coalescing maintains monotonic shotSeq with zero duplicate shots across 3 overlapping shoot() calls and propagates errors', async () => {
+  capabilities404 = false;
 
-  const inst = makeInst('legacy-coalesce');
+  const inst = makeInst('v2-coalesce');
   const b = new Browsers(inst, 1);
   const id = await b.browser('erp');
   const sess = remoteSessions.get(id)!;

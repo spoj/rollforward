@@ -86,12 +86,10 @@ const allowedHosts = (w: Website) => {
   return reached(w).filter(h => (!w.checks?.[h] || w.checks[h].verdict === 'pass') && !ex.some(x => covers(h, x) || covers(x, h)));
 };
 
-export async function sessionHosts(w: Website): Promise<{ hosts: string[]; public?: true }> {
-  const hasInternal = internalOf(w), let_ = letIn();
-  let hosts = allowedHosts(w);
-  if (hasInternal) hosts = (await Promise.all(hosts.map(async h => (throughVpn(w, h) || let_[h] || h.startsWith('*.') || !(await resolvesInternal(h))) ? h : ''))).filter(Boolean);
-  return { hosts, ...(!hasInternal && { public: true as const }) };
-}
+const exactInternalHosts = (w: Website) => {
+  const let_ = letIn();
+  return [...new Set(allowedHosts(w).filter(h => !throughVpn(w, h) && !h.startsWith('*.') && !!let_[h]))];
+};
 
 export type BrowserCapabilities = {
   version: string;
@@ -100,48 +98,49 @@ export type BrowserCapabilities = {
   activity: boolean;
 };
 
-const LEGACY_CAPS: BrowserCapabilities = { version: '0.2.2', auditV2: 0, seal: false, activity: false };
-let cachedCaps: { at: number; caps: BrowserCapabilities } | undefined;
-
-export function resetCapabilitiesCache() {
-  cachedCaps = undefined;
+export class BrowserIncompatibleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BrowserIncompatibleError';
+  }
 }
 
 export async function probeCapabilities(): Promise<BrowserCapabilities> {
-  if (cachedCaps && Date.now() - cachedCaps.at < 60_000) return cachedCaps.caps;
+  let raw: any;
   try {
-    const raw = await browserJson('GET', '/capabilities', undefined, 5_000);
-    if (
-      !raw ||
-      typeof raw !== 'object' ||
-      Array.isArray(raw) ||
-      typeof raw.version !== 'string' ||
-      !raw.version ||
-      typeof raw.auditV2 !== 'number' ||
-      !Number.isInteger(raw.auditV2) ||
-      raw.auditV2 < 0 ||
-      typeof raw.seal !== 'boolean' ||
-      typeof raw.activity !== 'boolean'
-    ) {
-      throw new HttpError(502, 'browser service: malformed /capabilities response');
-    }
-    const caps: BrowserCapabilities = {
-      version: raw.version,
-      auditV2: raw.auditV2,
-      seal: raw.seal,
-      activity: raw.activity,
-    };
-    cachedCaps = { at: Date.now(), caps };
-    return caps;
+    raw = await browserJson('GET', '/capabilities', undefined, 5_000);
   } catch (e) {
-    const upstreamStatus = e instanceof HttpError ? e.upstreamStatus : undefined;
-    // Only 404 indicates legacy v0.2.2; transient errors (timeout, 5xx, auth) must propagate rather than silently downgrading auditing.
-    if (upstreamStatus === 404) {
-      cachedCaps = { at: Date.now(), caps: LEGACY_CAPS };
-      return LEGACY_CAPS;
+    if (e instanceof HttpError && e.upstreamStatus === 404) {
+      throw new BrowserIncompatibleError(`browser service at ${base} does not expose /capabilities: rollforward-browser >= 0.3.1 required`);
     }
     throw e;
   }
+  if (
+    !raw ||
+    typeof raw !== 'object' ||
+    Array.isArray(raw) ||
+    typeof raw.version !== 'string' ||
+    !raw.version ||
+    typeof raw.auditV2 !== 'number' ||
+    !Number.isInteger(raw.auditV2) ||
+    raw.auditV2 < 0 ||
+    typeof raw.seal !== 'boolean' ||
+    typeof raw.activity !== 'boolean'
+  ) {
+    throw new HttpError(502, 'browser service: malformed /capabilities response');
+  }
+  const caps: BrowserCapabilities = {
+    version: raw.version,
+    auditV2: raw.auditV2,
+    seal: raw.seal,
+    activity: raw.activity,
+  };
+  if (caps.auditV2 < 2 || !caps.seal) {
+    throw new BrowserIncompatibleError(
+      `browser service at ${base} (version ${caps.version}, auditV2=${caps.auditV2}, seal=${caps.seal}) is incompatible: rollforward-browser >= 0.3.1 required`,
+    );
+  }
+  return caps;
 }
 
 export async function viewActivity(id: string, after = 0): Promise<unknown> {
@@ -162,34 +161,27 @@ const openSession = async (
   audit = false,
   intent?: { run: number; series?: string },
 ): Promise<{ id: string; shots?: string; seal?: string; logV2?: string; cdpLog?: string; activity?: string }> => {
-  let auditV2: Record<string, unknown> | undefined;
-  if (audit) {
-    const caps = await probeCapabilities();
-    if (caps.auditV2 >= 2 && caps.seal) {
-      auditV2 = {
+  const hosts = allowedHosts(w);
+  const internal = exactInternalHosts(w);
+  return browserJson('POST', '/sessions', {
+    site: { hosts, ...(!internal.length && { public: true as const }), start_url: w.url, via },
+    internalHosts: internal,
+    state,
+    ttl_s,
+    ...(audit && {
+      audit: true,
+      auditV2: {
         v: 2,
         projection: 'semantic',
         cdp: true,
         hud: true,
         ...(intent && { intent }),
-      };
-    }
-  }
-  return browserJson('POST', '/sessions', {
-    site: { ...(await sessionHosts(w)), start_url: w.url, via },
-    state,
-    ttl_s,
-    ...(audit && { audit: true }),
-    ...(auditV2 && { auditV2 }),
+      },
+    }),
   });
 };
 const open = async (w: Website, ttl_s: number, state?: unknown, via?: Via): Promise<string> => (await openSession(w, ttl_s, state, via)).id;
 const throughVpn = (w: Website, host: string) => !!w.via && vpnHosts(w.url).some(p => covers(p, host));
-// Whether one of the website's exact hosts has an admin's internal-address permission.
-const internalOf = (w: Website) => {
-  const let_ = letIn();
-  return reached(w).some(h => !throughVpn(w, h) && !!let_[h]);
-};
 const internalHosts = (w: Website) => [...new Set([...reached(w).filter(h => !throughVpn(w, h) && !h.startsWith('*.') && letIn()[h]), ...(w.via ? vpnHosts(w.url) : [])])];
 type Entry = {
   n?: number;
@@ -305,7 +297,12 @@ export async function startSignIn(email: string, site: string, given: string, ca
   recheck?.();
   const current = currentSignIn(signing);
   const openedInternal = internalHosts(current);
-  const id = (await browserJson('POST', '/sessions', { site: { hosts: openedInternal, open: true, except: except(), start_url: current.url, via, ...(token && { headers: { [current.header!]: token } }) }, ttl_s })).id;
+  const exactInternal = openedInternal.filter(h => !h.startsWith('*.') && !throughVpn(current, h));
+  const id = (await browserJson('POST', '/sessions', {
+    site: { hosts: openedInternal, open: true, except: except(), start_url: current.url, via, ...(token && { headers: { [current.header!]: token } }) },
+    internalHosts: exactInternal,
+    ttl_s,
+  })).id;
   try {
     recheck?.();
     const now = currentSignIn(signing);
@@ -833,7 +830,7 @@ function v2ShotRelPath(b: Pick<Opened, 'run' | 'site' | 'openIndex'>, seq: numbe
 
 async function drainV2Streams(
   id: string,
-  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile'>,
+  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile'> & { hasShots?: boolean },
   inst: Instance,
   state: { logCursor: number; cdpCursor: number; shotCursor: number; shotState: ShotSpoolState },
   opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean } = {},
@@ -851,7 +848,7 @@ async function drainV2Streams(
   const seenShotSeqs = new Set<number>(state.shotState.published.map(s => s.seq));
 
   // 1. Drain HTTP log pages (per-page 5s timeout only; no overall deadline)
-  for (;;) {
+  if (!opts.targetCursors || opts.targetCursors.log > state.logCursor) for (;;) {
     if (inst.hole || opts.abortIf?.()) return;
     const page = await browserJson('GET', `/sessions/${id}/log?after=${state.logCursor}&limit=500`, undefined, 5_000);
     const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
@@ -866,7 +863,7 @@ async function drainV2Streams(
   }
 
   // 2. Drain CDP log pages
-  if (b.cdpFile) {
+  if (b.cdpFile && (!opts.targetCursors || opts.targetCursors.cdp > state.cdpCursor)) {
     for (;;) {
       if (inst.hole || opts.abortIf?.()) return;
       let page: any;
@@ -892,69 +889,66 @@ async function drainV2Streams(
   }
 
   // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
-  for (;;) {
-    if (inst.hole || opts.abortIf?.()) return;
-    let resp: any;
-    try {
-      resp = await browserJson('GET', `/sessions/${id}/shots?after=${state.shotCursor}&v=2`, undefined, 5_000);
-    } catch (e) {
-      if (e instanceof HttpError && e.upstreamStatus === 404) {
-        if (opts.targetCursors && opts.targetCursors.shot > state.shotCursor) throw e;
-        break;
-      }
-      throw e;
-    }
-    const isEnv = resp && !Array.isArray(resp) && Array.isArray(resp.items);
-    const items: any[] = Array.isArray(resp) ? resp : isEnv ? resp.items : [];
-    const prev = state.shotCursor;
-    let changed = false;
-
-    for (const item of items) {
-      if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
-      if (seenShotSeqs.has(item.seq) || item.seq <= state.shotCursor) {
-        if (item.seq > state.shotCursor) state.shotCursor = item.seq;
-        continue;
-      }
-      const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
-      if (state.shotState.published.length < MAX_SHOTS && !closedAlready) {
-        const buf = Buffer.from(item.jpeg, 'base64');
-        const rel = v2ShotRelPath(b, item.seq);
-        const meta: ShotManifestItem = {
-          seq: item.seq,
-          at: typeof item.at === 'string' ? item.at : new Date().toISOString(),
-          url: typeof item.url === 'string' ? item.url : '',
-          ...(trigger && { trigger }),
-          ...(typeof item.httpCursor === 'number' && { httpCursor: item.httpCursor }),
-          ...(typeof item.cdpCursor === 'number' && { cdpCursor: item.cdpCursor }),
-          file: rel,
-          sha256: sha256Hex(buf),
-        };
-        writeBrowserArtifact(inst.dir, rel, buf);
-        if (!loggedShots.has(item.seq)) {
-          inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
-          loggedShots.add(item.seq);
+  if (opts.targetCursors ? opts.targetCursors.shot > state.shotCursor : b.hasShots !== false) {
+    for (;;) {
+      if (inst.hole || opts.abortIf?.()) return;
+      let resp: any;
+      try {
+        resp = await browserJson('GET', `/sessions/${id}/shots?after=${state.shotCursor}`, undefined, 5_000);
+      } catch (e) {
+        if (e instanceof HttpError && e.upstreamStatus === 404) {
+          if (opts.targetCursors && opts.targetCursors.shot > state.shotCursor) throw e;
+          break;
         }
-        state.shotState.published.push(meta);
-        seenShotSeqs.add(item.seq);
-      } else {
-        state.shotState.droppedShots++;
+        throw e;
       }
-      state.shotCursor = item.seq;
-      state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, item.seq);
-      changed = true;
-    }
+      const items: any[] = Array.isArray(resp?.items) ? resp.items : [];
+      const prev = state.shotCursor;
+      let changed = false;
 
-    if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > state.shotCursor) {
-      state.shotCursor = resp.nextSeq;
-      state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, resp.nextSeq);
-      changed = true;
-    }
-    if (changed) writeShotSpool(id, state.shotState);
+      for (const item of items) {
+        if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
+        if (seenShotSeqs.has(item.seq) || item.seq <= state.shotCursor) {
+          if (item.seq > state.shotCursor) state.shotCursor = item.seq;
+          continue;
+        }
+        const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
+        if (state.shotState.published.length < MAX_SHOTS && !closedAlready) {
+          const buf = Buffer.from(item.jpeg, 'base64');
+          const rel = v2ShotRelPath(b, item.seq);
+          const meta: ShotManifestItem = {
+            seq: item.seq,
+            at: typeof item.at === 'string' ? item.at : new Date().toISOString(),
+            url: typeof item.url === 'string' ? item.url : '',
+            ...(trigger && { trigger }),
+            ...(typeof item.httpCursor === 'number' && { httpCursor: item.httpCursor }),
+            ...(typeof item.cdpCursor === 'number' && { cdpCursor: item.cdpCursor }),
+            file: rel,
+            sha256: sha256Hex(buf),
+          };
+          writeBrowserArtifact(inst.dir, rel, buf);
+          if (!loggedShots.has(item.seq)) {
+            inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
+            loggedShots.add(item.seq);
+          }
+          state.shotState.published.push(meta);
+          seenShotSeqs.add(item.seq);
+        } else {
+          state.shotState.droppedShots++;
+        }
+        state.shotCursor = item.seq;
+        state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, item.seq);
+        changed = true;
+      }
 
-    if (isEnv) {
-      if (!resp.hasMore || (items.length === 0 && state.shotCursor <= prev)) break;
-    } else if (items.length < 20) {
-      break;
+      if (typeof resp?.nextSeq === 'number' && resp.nextSeq > state.shotCursor) {
+        state.shotCursor = resp.nextSeq;
+        state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, resp.nextSeq);
+        changed = true;
+      }
+      if (changed) writeShotSpool(id, state.shotState);
+
+      if (!resp?.hasMore || (items.length === 0 && state.shotCursor <= prev)) break;
     }
   }
 
@@ -999,20 +993,6 @@ function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
     };
     saveLogin(b.email, login, JSON.stringify(trimmed));
   }
-}
-
-// A run's browser closed (legacy v0.2.2 path): its request log kept in its instance's browser/, logged as browser with the hosts its pages were refused, and,
-// where its website writes it back, its state its person's login again, unless they signed out or in anew since it opened.
-function keep(inst: Instance, b: Opened, { state, log }: { state: unknown; log: Entry[] }, source?: () => boolean) {
-  if (inst.hole) return;
-  writebackLoginState(inst, b, state);
-  if (inst.log.some(e => e.op === 'close' || e.op === 'abandon')) return;
-  writeBrowserArtifact(inst.dir, b.file, log.map(e => JSON.stringify(e) + '\n').join(''));
-  const writes = log.filter(e => !e.blocked && !['GET', 'HEAD', 'OPTIONS'].includes(e.method)).length, hosts: Record<string, number> = Object.create(null);
-  for (const h of log.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) hosts[h] = (hosts[h] ?? 0) + 1;
-  inst.append('server', 'browser', { run: b.run, site: b.site, ...(b.email && { login: b.email }), ...(b.siteId && { siteId: b.siteId }), requests: log.length, writes, blocked: log.filter(e => e.blocked).length, file: b.file,
-    ...(Object.keys(hosts).length && { hosts }) });
-  if (Object.keys(hosts).length && source?.()) checkRefused(inst, b.run, b.email, b.site, log, source).catch(e => console.error(`checking the hosts ${b.site} was refused:`, e));
 }
 
 function evaluateBrowserPolicySummary(inst: Instance, runNum: number, httpEntries: Entry[]): { enriched: Entry[]; policySummary?: BrowserPolicySummary } {
@@ -1641,19 +1621,25 @@ async function checkRefused(inst: Instance, run: number, email: string, site: st
   act('server', { op: 'hosts', person: email, site, inst: inst.id, run, allowed: why });
 }
 
-// As the server starts, before any browser of its own opens: reconciles the union of .rf/browsers.json, .rf/browser-spool/, and
-// remote GET /sessions, resuming v2 sessions idempotently from phase ('open' | 'sealed' | 'published') and closing legacy/sign-in
-// sessions cleanly.
+// As the server starts, before any browser of its own opens: asserts the browser service floor, then reconciles the union of
+// .rf/browsers.json, .rf/browser-spool/, and remote GET /sessions, resuming v2 sessions idempotently from phase ('open' | 'sealed' | 'published')
+// and closing leftover sign-in sessions cleanly.
 export async function reap() {
+  await probeCapabilities();
   const left = journal();
   const sessions: { id: string }[] = await browserJson('GET', '/sessions', undefined, 10_000);
   const remoteIds = new Set(sessions.map(o => o.id));
   const spoolIds = new Set<string>(existsSync(spoolRoot()) ? readdirSync(spoolRoot()).filter(n => SAFE_OPEN_ID_RE.test(n)) : []);
 
-  // Remove stale legacy journal entries whose remote session is gone; retain v2 journal entries so their spool can still finalize!
+  // One-shot migration (delete in 0.13): best-effort close and drop pre-v2 journal entries lacking `auditV2`.
   const all = journal();
-  for (const id in left) {
-    if (!remoteIds.has(id) && !left[id].auditV2) delete all[id];
+  for (const [id, b] of Object.entries(left)) {
+    if (!b.auditV2) {
+      if (remoteIds.has(id)) await close(id).catch(() => {});
+      delete all[id];
+      delete left[id];
+      remoteIds.delete(id);
+    }
   }
   setJournal(all);
 
@@ -1665,7 +1651,7 @@ export async function reap() {
     }
   }
 
-  const unionIds = [...new Set([...sessions.map(s => s.id), ...Object.keys(left).filter(id => left[id].auditV2)])];
+  const unionIds = [...new Set([...remoteIds, ...Object.keys(left)])];
 
   return {
     closed: Promise.all(unionIds.map(async id => {
@@ -1674,23 +1660,23 @@ export async function reap() {
       const h = key ? hold({ by: 'restart', closing: true }) : undefined;
       if (h) held.set(key, h);
       try {
-        if (b?.auditV2) {
-          await finalizeV2Session(id, b, instance(b.inst), undefined, remoteIds.has(id));
+        if (b) {
+          let inst: Instance | undefined;
+          try { inst = instance(b.inst); } catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
+          if (!inst) {
+            if (remoteIds.has(id)) await close(id).catch(() => {});
+            const cur = journal();
+            delete cur[id];
+            setJournal(cur);
+            rmSync(spoolDirOf(id), { recursive: true, force: true });
+          } else {
+            await finalizeV2Session(id, b, inst, undefined, remoteIds.has(id));
+          }
         } else {
-          const closed = await close(id);
-          if (b) keep(instance(b.inst), b, closed);
-          const cur = journal();
-          delete cur[id];
-          setJournal(cur);
+          await close(id);
         }
       } catch (e) {
         console.error(`the browser service: browser ${id}, left open by a restart, did not close cleanly`, e);
-        // For legacy sessions, keep existing behavior (drop journal entry on close error); for v2, retain journal+spool for retry!
-        if (!b?.auditV2) {
-          const cur = journal();
-          delete cur[id];
-          setJournal(cur);
-        }
       } finally {
         if (h) {
           held.delete(key);
@@ -1710,7 +1696,7 @@ type Open = {
   file: string;
   cdpFile?: string;
   openIndex: number;
-  auditV2: boolean;
+  hasShots: boolean;
   generation: number;
   siteId?: string;
   source?: () => boolean;
@@ -1721,7 +1707,6 @@ type Open = {
   allowed: string[];
   idle?: NodeJS.Timeout;
   shot?: Buffer;
-  shotsPath?: string;
   shotSeq: number;
   logCursor: number;
   cdpCursor: number;
@@ -1840,23 +1825,23 @@ export class Browsers {
         }
       } : undefined;
       const internal = w ? internalHosts(w) : [], allowed = w ? allowedHosts(w) : [], opening = w ? openSession(w, 7200, state, via, this.run > 0, { run: this.run, series: this.inst.seriesId }) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined }));
-      const ready = opening.then(async ({ id, shots: shotsPath, seal: sealPath, cdpLog }) => {
+      const ready = opening.then(async ({ id, shots: shotsPath, cdpLog }) => {
         const n = (this.opens.get(site) ?? 0) + 1;
         const suffix = n > 1 ? ` ${n}` : '';
         const file = `browser/run ${this.run} ${site}${suffix}.jsonl`;
-        const isV2 = Boolean(sealPath);
-        const cdpFile = isV2 && cdpLog ? `browser/run ${this.run} ${site}${suffix}.cdp.jsonl` : undefined;
+        const hasShots = Boolean(shotsPath);
+        const cdpFile = cdpLog ? `browser/run ${this.run} ${site}${suffix}.cdp.jsonl` : undefined;
         const siteId = w ? siteIdentity(w) : undefined;
-        const b: Open = { id, site, email, since: login?.since ?? '', writeback, file, cdpFile, openIndex: n, auditV2: isV2, generation, siteId, source, conns: 0, via, internal, allowed, shotsPath, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } };
+        const b: Open = { id, site, email, since: login?.since ?? '', writeback, file, cdpFile, openIndex: n, hasShots, generation, siteId, source, conns: 0, via, internal, allowed, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } };
         this.opens.set(site, n);
         this.bySite.set(site, b);
         const openedRec: Opened = {
           inst: this.inst.id, run: this.run, site, email, since: b.since, writeback, file, generation,
           ...(siteId && { siteId }),
-          ...(isV2 && { openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const }),
+          openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const,
         };
         setJournal({ ...journal(), [id]: openedRec });
-        if ((shotsPath || isV2) && !this.cutted) {
+        if (w && !this.cutted) {
           b.shotPoll = setInterval(() => { void this.drain(b).catch(() => {}); }, 15_000);
           b.shotPoll.unref?.();
         }
@@ -2030,7 +2015,7 @@ export class Browsers {
   }
 
   private drain(b: Open): Promise<void> {
-    if ((!b.shotsPath && !b.auditV2) || this.inst.hole || this.ended) return Promise.resolve();
+    if (this.inst.hole || this.ended) return Promise.resolve();
     if (b.draining) return b.draining;
     const p = this.doDrain(b).finally(() => {
       if (b.draining === p) b.draining = undefined;
@@ -2040,62 +2025,33 @@ export class Browsers {
   }
 
   private async doDrain(b: Open): Promise<void> {
-    if (b.auditV2) {
-      const state = { logCursor: b.logCursor, cdpCursor: b.cdpCursor, shotCursor: b.shotSeq, shotState: b.shotState };
-      try {
-        await drainV2Streams(b.id, { run: this.run, site: b.site, openIndex: b.openIndex, cdpFile: b.cdpFile }, this.inst, state, {
-          abortIf: () => this.ended,
-        });
-      } finally {
-        b.logCursor = Math.max(b.logCursor, state.logCursor);
-        b.cdpCursor = Math.max(b.cdpCursor, state.cdpCursor);
-        b.shotSeq = Math.max(b.shotSeq, state.shotCursor);
-      }
-      return;
-    }
-    // Legacy v0.2.2 shot-only drain
-    for (let page = 0; page < 5; page++) {
-      if (this.inst.hole || this.ended) return;
-      const resp = await browserJson('GET', `/sessions/${b.id}/shots?after=${b.shotSeq}`, undefined, 5_000);
-      const isEnv = resp && !Array.isArray(resp) && Array.isArray(resp.items);
-      const items: any[] = Array.isArray(resp) ? resp : isEnv ? resp.items : [];
-      if (!items.length) {
-        if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > b.shotSeq) b.shotSeq = resp.nextSeq;
-        return;
-      }
-      for (const item of items) {
-        if (this.inst.hole || this.ended) return;
-        if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string' || item.seq <= b.shotSeq) continue;
-        const file = `browser/run ${this.run} ${b.site} ${++this.shots}.jpg`;
-        writeBrowserArtifact(this.inst.dir, file, Buffer.from(item.jpeg, 'base64'));
-        this.inst.append('server', 'shot', { run: this.run, site: b.site, file });
-        b.shotSeq = item.seq;
-      }
-      if (isEnv) {
-        if (typeof resp.nextSeq === 'number' && resp.nextSeq > b.shotSeq) b.shotSeq = resp.nextSeq;
-        if (!resp.hasMore) return;
-      } else if (items.length < 20) {
-        return;
-      }
+    const state = { logCursor: b.logCursor, cdpCursor: b.cdpCursor, shotCursor: b.shotSeq, shotState: b.shotState };
+    try {
+      await drainV2Streams(b.id, { run: this.run, site: b.site, openIndex: b.openIndex, cdpFile: b.cdpFile, hasShots: b.hasShots }, this.inst, state, {
+        abortIf: () => this.ended,
+      });
+    } finally {
+      b.logCursor = Math.max(b.logCursor, state.logCursor);
+      b.cdpCursor = Math.max(b.cdpCursor, state.cdpCursor);
+      b.shotSeq = Math.max(b.shotSeq, state.shotCursor);
     }
   }
 
-  // Audit screenshots for each open browser: drains event-triggered JPEGs from the browser service when supported;
-  // offline print browsers still capture via /screenshot, while website browsers skip capture if /shots is absent.
+  // Audit screenshots for each open browser: drains event-triggered JPEGs from the browser service for audited website runs;
+  // offline print browsers capture via /screenshot.
   async shoot() {
     await Promise.all([...this.bySite].map(async ([site, b]) => {
-      if (b.shotsPath || b.auditV2) {
-        await this.drain(b);
+      if (site === PRINT) {
+        const png = await call('GET', `/sessions/${b.id}/screenshot`);
+        if (this.ended || this.inst.hole || b.shot?.equals(png)) return;
+        b.shot = png;
+        const file = `browser/run ${this.run} ${site} ${++this.shots}.png`;
+        mkdirSync(join(this.inst.dir, 'browser'), { recursive: true });
+        replaceReadOnly(join(this.inst.dir, file), png);
+        this.inst.append('server', 'shot', { run: this.run, site, file });
         return;
       }
-      if (site !== PRINT) return;
-      const png = await call('GET', `/sessions/${b.id}/screenshot`);
-      if (this.ended || this.inst.hole || b.shot?.equals(png)) return;
-      b.shot = png;
-      const file = `browser/run ${this.run} ${site} ${++this.shots}.png`;
-      mkdirSync(join(this.inst.dir, 'browser'), { recursive: true });
-      replaceReadOnly(join(this.inst.dir, file), png);
-      this.inst.append('server', 'shot', { run: this.run, site, file });
+      if (b.hasShots) await this.drain(b);
     }));
   }
 
@@ -2104,7 +2060,7 @@ export class Browsers {
   // overwrite, and lets the next run have its person's browser there.
   close(only?: string) {
     const closing = Promise.all([...this.bySite].filter(([site]) => !only || site === only).map(async ([site, b]) => {
-      const { id, email, since, writeback, file, cdpFile, openIndex, auditV2, generation, siteId, source, idle, shotPoll } = b;
+      const { id, email, since, writeback, file, cdpFile, openIndex, generation, siteId, source, idle, shotPoll } = b;
       this.bySite.delete(site);
       clearTimeout(idle);
       clearInterval(shotPoll);
@@ -2113,29 +2069,22 @@ export class Browsers {
       for (const [conn, on] of this.conns) if (on === site) conn.destroy();
       try {
         await b.draining?.catch(() => {});
-        if (auditV2) {
-          const cur = journal()[id] ?? {
-            inst: this.inst.id,
-            run: this.run,
-            site,
-            email,
-            since,
-            writeback,
-            file,
-            generation,
-            ...(siteId && { siteId }),
-            openIndex,
-            ...(cdpFile && { cdpFile }),
-            auditV2: true,
-            phase: 'open' as const,
-          };
-          await finalizeV2Session(id, cur, this.inst, source, true);
-        } else {
-          const closed = await close(id), all = journal();
-          delete all[id];
-          setJournal(all);
-          keep(this.inst, { inst: this.inst.id, run: this.run, site, email, since, writeback, file, generation, ...(siteId && { siteId }) }, closed, source);
-        }
+        const cur = journal()[id] ?? {
+          inst: this.inst.id,
+          run: this.run,
+          site,
+          email,
+          since,
+          writeback,
+          file,
+          generation,
+          ...(siteId && { siteId }),
+          openIndex: openIndex ?? 1,
+          ...(cdpFile && { cdpFile }),
+          auditV2: true,
+          phase: 'open' as const,
+        };
+        await finalizeV2Session(id, cur, this.inst, source, true);
       } finally {
         if (writeback) this.release(`${email} ${site}`);
       }

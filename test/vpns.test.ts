@@ -35,6 +35,7 @@ const browser = createServer(async (req, res) => {
   res.setHeader('content-type', 'application/json');
   if (req.headers.authorization !== 'Bearer browser-key') return void res.writeHead(401).end('{"error":"bad browser key"}');
   if (browserError) return void res.writeHead(503).end(JSON.stringify({ error: browserError }));
+  if (url.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
   if (url.pathname === '/blocked') return void res.end(JSON.stringify(Object.fromEntries(url.searchParams.getAll('host').map(h => [h, blocked.has(h)]))));
   if (url.pathname === '/sessions' && req.method === 'POST') {
     const id = `b${++serial}`;
@@ -42,17 +43,20 @@ const browser = createServer(async (req, res) => {
     const gate = openGate;
     openGate = undefined; onOpen?.(); onOpen = undefined;
     await gate;
-    return void res.writeHead(201).end(JSON.stringify({ id }));
+    return void res.writeHead(201).end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
   }
   if (url.pathname === '/sessions') return void res.end(JSON.stringify([...sessions.keys()].map(id => ({ id }))));
   const id = url.pathname.split('/')[2], session = sessions.get(id);
   if (!session) return void res.writeHead(404).end('{"error":"no session"}');
+  if (req.method === 'POST' && url.pathname.endsWith('/seal')) {
+    return void res.end(JSON.stringify({ sealed: true, state: back, logCursor: 0, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
+  }
   if (req.method === 'DELETE') {
     sessions.delete(id);
     const state = back, gate = closeGate;
     closeGate = undefined; onClose?.(); onClose = undefined;
     await gate;
-    return void res.end(JSON.stringify({ state, log: [] }));
+    return void res.end(url.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state, log: [] }));
   }
   if (url.pathname.endsWith('/page')) return void res.end(JSON.stringify({ url: session.site.start_url, password: false }));
   if (url.pathname.endsWith('/log')) return void res.end(JSON.stringify([{ method: 'GET', url: session.site.start_url, status: 200, live: true }]));

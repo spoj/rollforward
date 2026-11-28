@@ -12,17 +12,22 @@ const GROUP = '00000000-0000-0000-0000-000000000001', OTHER = '00000000-0000-000
 const sessions = new Map<string, unknown>(), tunnels = new Map<string, unknown>();
 let serial = 0;
 const browserService = createServer(async (req, res) => {
-  const path = new URL(req.url!, 'http://browser.test').pathname, id = path.split('/')[2];
+  const u = new URL(req.url!, 'http://browser.test'), path = u.pathname, id = path.split('/')[2];
   res.setHeader('content-type', 'application/json');
-  if (path === '/capabilities') return res.writeHead(404).end('{"error":"no such route"}');
+  if (path === '/capabilities') return res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
   if (path === '/sessions' && req.method === 'POST') {
     const id = `b${++serial}`;
     sessions.set(id, JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString()));
-    return res.end(JSON.stringify({ id }));
+    return res.end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
+  }
+  if (req.method === 'POST' && path.endsWith('/seal')) {
+    return res.end(JSON.stringify({ sealed: true, state: { cookies: [{ name: 'SVPNCOOKIE', value: 'synthetic', domain: 'vpn.customer.test', path: '/', expires: -1 }], origins: [] }, logCursor: 0, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
   }
   if (req.method === 'DELETE') {
     sessions.delete(id);
-    return res.end(JSON.stringify({ state: { cookies: [{ name: 'SVPNCOOKIE', value: 'synthetic', domain: 'vpn.customer.test', path: '/', expires: -1 }], origins: [] }, log: [] }));
+    return res.end(u.searchParams.get('sealed') === '1'
+      ? JSON.stringify({ deleted: true })
+      : JSON.stringify({ state: { cookies: [{ name: 'SVPNCOOKIE', value: 'synthetic', domain: 'vpn.customer.test', path: '/', expires: -1 }], origins: [] }, log: [] }));
   }
   res.end('{}');
 });

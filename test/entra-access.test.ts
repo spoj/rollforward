@@ -15,17 +15,23 @@ const sessions = new Map<string, any>(), tunnels = new Map<string, any>();
 let serial = 0, base: string, admin: string, proc: ChildProcess, entra: Awaited<ReturnType<typeof idp>>;
 const body = async (req: IncomingMessage) => JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString() || '{}');
 const browser = createServer(async (req, res) => {
-  const path = new URL(req.url!, 'http://browser.test').pathname, id = path.split('/')[2];
+  const u = new URL(req.url!, 'http://browser.test'), path = u.pathname, id = path.split('/')[2];
   const send = (data: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+  if (path === '/capabilities' && req.method === 'GET') return void send({ version: '0.3.1', auditV2: 2, seal: true, activity: true });
   if (path === '/sessions' && req.method === 'GET') return void send([...sessions.keys()].map(id => ({ id })));
   if (path === '/sessions' && req.method === 'POST') {
     const id = `b${++serial}`;
     sessions.set(id, await body(req));
-    return void send({ id, view: `/sessions/${id}/view`, cdp: `/sessions/${id}/cdp` });
+    return void send({ id, view: `/sessions/${id}/view`, cdp: `/sessions/${id}/cdp`, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` });
+  }
+  if (req.method === 'POST' && path.endsWith('/seal')) {
+    return void send({ sealed: true, state: { cookies: [{ name: 'SVPNCOOKIE', value: 'cookie', domain: 'vpn.customer.test', path: '/', expires: -1, secure: true, httpOnly: true, sameSite: 'Lax' }], origins: [] }, logCursor: 0, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } });
   }
   if (req.method === 'DELETE') {
     sessions.delete(id);
-    return void send({ state: { cookies: [{ name: 'SVPNCOOKIE', value: 'cookie', domain: 'vpn.customer.test', path: '/', expires: -1, secure: true, httpOnly: true, sameSite: 'Lax' }], origins: [] }, log: [] });
+    return void send(u.searchParams.get('sealed') === '1'
+      ? { deleted: true }
+      : { state: { cookies: [{ name: 'SVPNCOOKIE', value: 'cookie', domain: 'vpn.customer.test', path: '/', expires: -1, secure: true, httpOnly: true, sameSite: 'Lax' }], origins: [] }, log: [] });
   }
   send({});
 });

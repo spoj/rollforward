@@ -16,21 +16,26 @@ let Browsers: typeof RunBrowsers, addSite: typeof import('../src/browsers.ts').a
 let opening = Promise.resolve(), closing = Promise.resolve(), screenshot = Promise.resolve(), closeFail = false, sessionSeq = 0;
 let opened = Promise.withResolvers<void>(), closed = Promise.withResolvers<void>(), shot = Promise.withResolvers<void>();
 const service = createServer(async (req, res) => {
-  if (req.url === '/capabilities') return void res.writeHead(404).end('{"error":"no such route"}');
-  if (req.url!.startsWith('/blocked?')) {
-    const hosts = new URL(req.url!, 'http://browser.test').searchParams.getAll('host');
+  const u = new URL(req.url!, 'http://browser.test');
+  if (u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (u.pathname === '/blocked') {
+    const hosts = u.searchParams.getAll('host');
     return void res.end(JSON.stringify(Object.fromEntries(hosts.map(h => [h, false]))));
+  }
+  if (req.method === 'POST' && u.pathname.endsWith('/seal')) {
+    return void res.end(JSON.stringify({ sealed: true, state: null, logCursor: 0, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
   }
   if (req.method === 'POST') {
     opened.resolve();
     await opening;
-    return void res.end(JSON.stringify({ id: `s${++sessionSeq}` }));
+    const id = `s${++sessionSeq}`;
+    return void res.end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
   }
   if (req.method === 'DELETE') {
     closed.resolve();
     await closing;
     if (closeFail) return void res.writeHead(500).end(JSON.stringify({ error: 'remote close failed' }));
-    return void res.end(JSON.stringify({ state: null, log: [] }));
+    return void res.end(u.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state: null, log: [] }));
   }
   shot.resolve();
   await screenshot;

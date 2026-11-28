@@ -39,12 +39,16 @@ let blocked: Record<string, boolean> = {};
 const toldHosts: { path: string; hosts: string[] }[] = [];
 let nextId = 'b9', refuseClose = false, dropClose = false, hangClose = false, oversizeClose = false, oversizeStatus = 200, openGate: Promise<void> | undefined, auditShots: { seq: number; at: string; url: string; jpeg: string }[] | null = null, auditFail = false;
 const service = createServer(async (req, res) => {
+  const u = new URL(req.url!, 'http://browser.test'), path = u.pathname;
+  if (req.method === 'GET' && path === '/capabilities') {
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  }
   if (req.method === 'PUT') {
     toldHosts.push({ path: req.url!, ...JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString()) });
     return res.end('{}');
   }
   if (req.method === 'DELETE') {
-    if (req.url === '/sessions/malformed-state') return res.end('{"state":{"cookies":[{"name":"session","value":"private-cookie-never-logged"}]');
+    if (path === '/sessions/malformed-state') return res.end('{"state":{"cookies":[{"name":"session","value":"private-cookie-never-logged"}]');
     if (hangClose) return;
     if (oversizeClose) {
       res.writeHead(oversizeStatus);
@@ -58,11 +62,25 @@ const service = createServer(async (req, res) => {
       return setTimeout(() => res.destroy(), 10);
     }
     if (refuseClose) return res.writeHead(404).end('{"error":"session gone"}');
-    deleted.push(req.url!.split('/')[2]);
+    deleted.push(path.split('/')[2]);
     await closeGate;
-    return res.writeHead(200).end(JSON.stringify({ state: back, log: requested }));
+    return res.writeHead(200).end(u.searchParams.get('sealed') === '1'
+      ? JSON.stringify({ deleted: true })
+      : JSON.stringify({ state: back, log: requested }));
   }
-  if (req.method === 'POST' && req.url!.endsWith('/reload')) return res.writeHead(200).end('{}');
+  if (req.method === 'POST' && path.endsWith('/reload')) return res.writeHead(200).end('{}');
+  if (req.method === 'POST' && path.endsWith('/seal')) {
+    if (path === '/sessions/malformed-state/seal') return res.end('{"state":{"cookies":[{"name":"session","value":"private-cookie-never-logged"}]');
+    if (refuseClose) return res.writeHead(404).end('{"error":"session gone"}');
+    return res.writeHead(200).end(JSON.stringify({
+      sealed: true,
+      state: oversizeClose ? null : back,
+      logCursor: requested.length,
+      cdpCursor: 0,
+      shotCursor: auditShots?.at(-1)?.seq ?? 0,
+      gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+    }));
+  }
   if (req.method === 'POST') {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString()), { state, site } = body;
     opened.push(body);
@@ -72,22 +90,48 @@ const service = createServer(async (req, res) => {
     publics.push(!!site.public);
     if (state?.cookies?.[0]?.value === 'refused') return res.writeHead(500).end('{"error":"refused"}');
     await openGate;
-    return res.writeHead(201).end(JSON.stringify({ id: nextId, ...(body.audit && auditShots !== null && { shots: `/sessions/${nextId}/shots` }) }));
+    return res.writeHead(201).end(JSON.stringify({
+      id: nextId,
+      seal: `/sessions/${nextId}/seal`,
+      logV2: `/sessions/${nextId}/log`,
+      cdpLog: `/sessions/${nextId}/cdp-log`,
+      ...(body.audit && auditShots !== null && { shots: `/sessions/${nextId}/shots` }),
+    }));
   }
-  if (req.url!.startsWith('/sessions/') && req.url!.includes('/shots')) {
+  if (path.startsWith('/sessions/') && path.endsWith('/shots')) {
     if (auditFail) return res.writeHead(500).end('{"error":"boom"}');
-    const after = Number(new URL(req.url!, 'http://browser.test').searchParams.get('after') ?? '0');
-    return res.writeHead(200).end(JSON.stringify((auditShots ?? []).filter(s => s.seq > after)));
+    const after = Number(u.searchParams.get('after') ?? '0');
+    const items = (auditShots ?? []).filter(s => s.seq > after);
+    return res.writeHead(200).end(JSON.stringify({
+      oldestSeq: auditShots?.[0]?.seq ?? 0,
+      nextSeq: items.at(-1)?.seq ?? after,
+      hasMore: false,
+      dropped: 0,
+      items,
+    }));
   }
-  if (req.url!.startsWith('/blocked?')) {
-    const hosts = new URL(req.url!, 'http://browser.test').searchParams.getAll('host');
+  if (path === '/blocked') {
+    const hosts = u.searchParams.getAll('host');
     return res.writeHead(200).end(JSON.stringify(Object.fromEntries(hosts.map(h => [h, blocked[h] ?? false]))));
   }
-  if (req.url === '/sessions') return res.writeHead(200).end(JSON.stringify(listed.map(id => ({ id }))));
-  if (req.url === '/sessions/b9/page') return res.writeHead(200).end(JSON.stringify(shown));
-  if (req.url === '/sessions/b9/log') return res.writeHead(200).end('[{"live":true}]');
-  if (req.url!.startsWith('/sessions/b9/files/')) return res.writeHead(200).end(`file at ${req.url}`);
-  res.writeHead(req.url === '/sessions/b1/screenshot' ? 200 : 404).end(page);
+  if (path === '/sessions') return res.writeHead(200).end(JSON.stringify(listed.map(id => ({ id }))));
+  if (path === '/sessions/b9/page') return res.writeHead(200).end(JSON.stringify(shown));
+  if (path.startsWith('/sessions/') && path.endsWith('/log')) {
+    if (u.searchParams.has('after')) {
+      const after = Number(u.searchParams.get('after') ?? '0');
+      const entries = requested.map((e, i) => ({ n: i + 1, ...e })).filter(e => e.n > after);
+      return res.writeHead(200).end(JSON.stringify({
+        oldestCursor: requested.length ? 1 : 0,
+        nextCursor: requested.length,
+        hasMore: false,
+        dropped: 0,
+        entries,
+      }));
+    }
+    return res.writeHead(200).end('[{"live":true}]');
+  }
+  if (path.startsWith('/sessions/b9/files/')) return res.writeHead(200).end(`file at ${req.url}`);
+  res.writeHead(path === '/sessions/b1/screenshot' ? 200 : 404).end(page);
 }).on('upgrade', (req, socket) => socket.end(`HTTP/1.1 101 Switching Protocols\r\n\r\nservice got ${req.url}`));
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 Object.assign(process.env, { RF_BROWSER_URL: `http://127.0.0.1:${(service.address() as { port: number }).port}`, RF_BROWSER_IDLE_MS: '300', RF_BROWSER_CLOSE_MS: '500' });
@@ -427,7 +471,7 @@ test("a close the browser service never answers fails after RF_BROWSER_CLOSE_MS 
   await waiting;
   hangClose = false;
   await next.close();
-  writeJson('browsers.json', { [nextId]: { inst: first.inst.id, run: 1, site: 'crm', email: alice, since: 't1', writeback: true, file: 'browser/run 1 crm.jsonl' } });
+  writeJson('browsers.json', { [nextId]: { inst: first.inst.id, run: 1, site: 'crm', email: alice, since: 't1', writeback: true, file: 'browser/run 1 crm.jsonl', auditV2: true, phase: 'open' } });
   listed = [nextId];
   hangClose = true;
   const { closed } = await reap();
@@ -507,8 +551,13 @@ test("a browser that writes its state back is released once no connection has be
   assert.equal(one.bySite.size, 0);
   assert.deepEqual(one.inst.log.filter(e => e.op === 'browser').map(e => e.file), ['browser/run 1 crm.jsonl']);
   assert.deepEqual(JSON.parse(secret(alice, 'web:crm')), state('after a while'));
-  await one.browser('crm');
-  await one.close();
+  nextId = 'b10';
+  try {
+    await one.browser('crm');
+    await one.close();
+  } finally {
+    nextId = 'b9';
+  }
   assert.deepEqual(one.inst.log.filter(e => e.op === 'browser').map(e => e.file), ['browser/run 1 crm.jsonl', 'browser/run 1 crm 2.jsonl'], 'a browser opened again keeps its own log');
   assert.equal(two.bySite.size, 0, 'nothing opened for the connection that went');
 });
@@ -731,6 +780,7 @@ test('the server takes requests once the browser service lists the browsers a re
     return { base, ready };
   };
   const { base, ready } = await start(async (req, res) => {
+    if (req.url === '/capabilities') return res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
     if (req.method !== 'GET') return sawClose();
     sawList();
     await listing;
@@ -755,14 +805,14 @@ test("as the server starts, the browsers a restart left open on the service clos
   await cut.browser('crm');
   clearTimeout(cut.bySite.get('crm')!.idle);
   // One whose instance is gone closes all the same, and the rest after it.
-  writeJson('browsers.json', { ...JSON.parse(readFileSync(join(tmp, '.rf', 'browsers.json'), 'utf8')), lost: { inst: 'gone', run: 1, site: 'crm', email: alice, since: '', writeback: false, file: 'browser/run 1 crm.jsonl' } });
+  writeJson('browsers.json', { ...JSON.parse(readFileSync(join(tmp, '.rf', 'browsers.json'), 'utf8')), lost: { inst: 'gone', run: 1, site: 'crm', email: alice, since: '', writeback: false, file: 'browser/run 1 crm.jsonl', auditV2: true } });
   [listed, back] = [['lost', 'b9', 'signin'], state('as it was cut')];
   deleted.length = 0;
   t.mock.method(console, 'error', () => {});
   await (await reap()).closed;
-  assert.deepEqual(deleted, ['lost', 'b9', 'signin']);
+  assert.deepEqual(deleted.sort(), ['b9', 'lost', 'signin']);
   assert.deepEqual(inst.log.filter(e => e.op === 'browser').map(e => [e.run, e.site, e.requests, e.writes, e.file]), [[4, 'crm', 1, 0, 'browser/run 4 crm.jsonl']]);
-  assert.equal(readFileSync(join(inst.dir, 'browser/run 4 crm.jsonl'), 'utf8'), `${JSON.stringify(plain[0])}\n`);
+  assert.equal(readFileSync(join(inst.dir, 'browser/run 4 crm.jsonl'), 'utf8'), `${JSON.stringify({ n: 1, ...plain[0] })}\n`);
   assert.deepEqual(JSON.parse(secret(alice, 'web:crm')), state('as it was cut'));
   assert.deepEqual(JSON.parse(readFileSync(join(tmp, '.rf', 'browsers.json'), 'utf8')), {}, 'nothing left to reap');
 });
@@ -1230,9 +1280,9 @@ test('real runs opt into audit shots, drain JPEGs incrementally and before close
     await run.shoot();
     await run.close();
     const shots = inst.log.filter(e => e.op === 'shot');
-    assert.deepEqual(shots.map(e => [e.run, e.site, e.file]), [[2, 'crm', 'browser/run 2 crm 1.jpg'], [2, 'crm', 'browser/run 2 crm 2.jpg']]);
-    assert.deepEqual(readFileSync(join(inst.dir, 'browser/run 2 crm 2.jpg')), Buffer.from(jpg2, 'base64'));
-    assert.equal(statSync(join(inst.dir, 'browser/run 2 crm 1.jpg')).mode & 0o222, 0);
+    assert.deepEqual(shots.map(e => [e.run, e.site, e.file]), [[2, 'crm', 'browser/run 2 crm s1.jpg'], [2, 'crm', 'browser/run 2 crm s2.jpg']]);
+    assert.deepEqual(readFileSync(join(inst.dir, 'browser/run 2 crm s2.jpg')), Buffer.from(jpg2, 'base64'));
+    assert.equal(statSync(join(inst.dir, 'browser/run 2 crm s1.jpg')).mode & 0o222, 0);
 
     // Website browsers skip legacy /screenshot when the service does not expose attested /shots
     auditShots = null;

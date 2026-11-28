@@ -20,21 +20,35 @@ const sessions = new Set<string>();
 const closed: string[] = [], received: { auth: string | undefined; runner: string | undefined; path: string }[] = [];
 const service = createServer(async (req, res) => {
   const body = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString();
-  if (req.method === 'GET' && req.url === '/capabilities') return res.writeHead(404).end('{"error":"no such route"}');
-  if (req.method === 'GET' && req.url === '/sessions') return res.end(JSON.stringify([...sessions].map(id => ({ id }))));
-  if (req.method === 'POST' && req.url === '/sessions') {
+  const u = new URL(req.url!, 'http://browser.test'), path = u.pathname;
+  if (req.method === 'GET' && path === '/capabilities') return res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (req.method === 'GET' && path === '/sessions') return res.end(JSON.stringify([...sessions].map(id => ({ id }))));
+  if (req.method === 'POST' && path === '/sessions') {
     const id = `synthetic-${++session}`;
     sessions.add(id);
     opened.resolve();
     await openGate;
-    return res.end(JSON.stringify({ id }));
+    return res.end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
   }
-  if (req.method === 'DELETE' && req.url!.startsWith('/sessions/')) {
-    closed.push(req.url!);
-    sessions.delete(req.url!.split('/')[2]);
+  if (req.method === 'POST' && path.endsWith('/seal')) {
     closing.resolve();
     await closeGate;
-    return res.end(JSON.stringify({ state: returned, log: [{ method: 'GET', url: 'https://portal.example.com/', status: 200 }] }));
+    return res.end(JSON.stringify({ sealed: true, state: returned, logCursor: 1, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
+  }
+  if (req.method === 'GET' && path.endsWith('/log')) {
+    const after = Number(u.searchParams.get('after') ?? '0');
+    const entries = after < 1 ? [{ n: 1, method: 'GET', url: 'https://portal.example.com/', status: 200 }] : [];
+    return res.end(JSON.stringify({ oldestCursor: 1, nextCursor: 1, hasMore: false, dropped: 0, entries }));
+  }
+  if (req.method === 'DELETE' && path.startsWith('/sessions/')) {
+    const id = path.split('/')[2];
+    closed.push(`/sessions/${id}`);
+    sessions.delete(id);
+    closing.resolve();
+    await closeGate;
+    return res.end(u.searchParams.get('sealed') === '1'
+      ? JSON.stringify({ deleted: true })
+      : JSON.stringify({ state: returned, log: [{ method: 'GET', url: 'https://portal.example.com/', status: 200 }] }));
   }
   received.push({ auth: req.headers.authorization, runner: req.headers['x-rf-runner'] as string | undefined, path: req.url! });
   sent.resolve();
@@ -383,7 +397,7 @@ test('a waiting writer cannot open after its owner epoch ends', async () => {
 test('restart browser writeback is checked against the original run epoch', async () => {
   const inst = running();
   sessions.add('restart-synthetic');
-  writeJson('browsers.json', { 'restart-synthetic': { inst: inst.id, run: 1, site: 'portal', email: ALICE, since: 'original', writeback: true, generation: 0, file: 'browser/restart.jsonl' } });
+  writeJson('browsers.json', { 'restart-synthetic': { inst: inst.id, run: 1, site: 'portal', email: ALICE, since: 'original', writeback: true, generation: 0, file: 'browser/restart.jsonl', auditV2: true, phase: 'open' } });
   consent(['web:portal'], BOB, 2);
   await (await reap()).closed;
   assert.equal(JSON.parse(secret(ALICE, 'web:portal')).cookies[0].value, ALICE);

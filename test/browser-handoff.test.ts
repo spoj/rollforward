@@ -42,28 +42,37 @@ const closedIds: string[] = [];
 const pagesVisited: string[] = [];
 
 const service = createServer(async (req, res) => {
-  if (req.method === 'GET' && req.url === '/sessions') {
+  const u = new URL(req.url!, 'http://browser.test');
+  if (req.method === 'GET' && u.pathname === '/capabilities') {
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  }
+  if (req.method === 'GET' && u.pathname === '/sessions') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...openSessions].map(id => ({ id }))));
   }
-  if (req.method === 'POST' && req.url === '/sessions') {
+  if (req.method === 'POST' && u.pathname === '/sessions') {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
     openedStates.push(body.state);
     openSeen?.resolve();
     await openGate?.promise;
     const id = `s${++seq}`;
     openSessions.add(id);
-    return void res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ id }));
+    return void res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
   }
-  if (req.method === 'DELETE' && req.url?.startsWith('/sessions/')) {
-    const id = req.url.split('/')[2];
+  if (req.method === 'POST' && u.pathname.endsWith('/seal')) {
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ sealed: true, state: backState, logCursor: 0, cdpCursor: 0, shotCursor: 0, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 } }));
+  }
+  if (req.method === 'DELETE' && u.pathname.startsWith('/sessions/')) {
+    const id = u.pathname.split('/')[2];
     openSessions.delete(id);
     closedIds.push(id);
     closeSeen?.resolve();
     await closeGate?.promise;
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ state: backState, log: [] }));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(
+      u.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state: backState, log: [] }),
+    );
   }
-  if (req.method === 'GET' && req.url?.endsWith('/page')) {
-    const id = req.url.split('/')[2];
+  if (req.method === 'GET' && u.pathname.endsWith('/page')) {
+    const id = u.pathname.split('/')[2];
     pagesVisited.push(id);
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ url: 'https://crm.example.com/app', password: false }));
   }
