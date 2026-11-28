@@ -53,20 +53,6 @@ export type Completeness = {
 
 export type GraphqlOp = 'query' | 'mutation' | 'subscription' | 'mixed' | 'persisted'
 
-export type PolicyDecision = {
-  decisionId: string
-  mode: 'observe' | 'shadow' | 'enforce'
-  stage: 1 | 2
-  action: 'allow' | 'deny' | 'escalate' | 'requireApproval'
-  ruleId: string
-  policyVersion: string
-  surface?: 'browser' | 'api'
-  family?: string
-  reason?: string
-  ms: number
-  approvalRef?: string
-}
-
 export type SafeRequestProjection = {
   descV: 1
   redactV: 1
@@ -116,22 +102,6 @@ export type RequestDescriptor = {
     rawBodyText?: string
     declaredBytes?: number
   }
-}
-
-export type PolicyContext = {
-  decisionId: string
-  signal: AbortSignal
-  deadlineMs: number
-  intent?: { run: number; series?: string; taskSummary?: string }
-  recentCdpCursor?: number
-  recentHttpCursor?: number
-}
-
-export type PolicyHookConfig = {
-  mode: 'shadow' | 'enforce'
-  liveMode?: 'enforce' | 'shadow' | 'allow'
-  deadlineMs?: number
-  evaluate: (d: RequestDescriptor, ctx: PolicyContext) => PolicyDecision | Promise<PolicyDecision>
 }
 
 export type SemanticMethodInfo = {

@@ -466,7 +466,6 @@ async function readStreamPrefix(
   req: IncomingMessage,
   maxBytes = MAX_PREFIX_BYTES,
   timeoutMs = 10_000,
-  signal?: AbortSignal,
 ): Promise<{ prefix: Buffer; replayChunks: Buffer[]; eof: boolean; timedOut: boolean; aborted: boolean }> {
   return new Promise(resolve => {
     const prefixChunks: Buffer[] = [];
@@ -483,7 +482,6 @@ async function readStreamPrefix(
       req.off('end', onEnd);
       req.off('error', onAbort);
       req.off('close', onClose);
-      signal?.removeEventListener('abort', onAbort);
       if (!eof && !aborted) req.pause();
       const prefix = prefixChunks.length === 1
         ? prefixChunks[0]
@@ -515,11 +513,9 @@ async function readStreamPrefix(
     const onEnd = () => finish(true, false, false);
     const onAbort = () => finish(false, false, true);
     const onClose = () => { if (!req.readableEnded) finish(false, false, true); };
-    if (signal?.aborted) return finish(false, false, true);
     if (req.readableEnded) return finish(true, false, false);
     timer = setTimeout(() => finish(false, true, false), timeoutMs);
     timer.unref?.();
-    signal?.addEventListener('abort', onAbort, { once: true });
     req.on('data', onData);
     req.once('end', onEnd);
     req.once('error', onAbort);
@@ -704,9 +700,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const cfg = loadExecPolicyConfig();
       const enforceActive = cfg.mode === 'enforce' || Boolean(cfg.configError);
       const preliminaryWrite = !['GET', 'HEAD', 'OPTIONS'].includes(method) || !['GET', 'HEAD', 'OPTIONS'].includes(parsedMethods.effectiveMethod);
-      const ac = new AbortController();
-      const onResClose = () => ac.abort();
-      res.once('close', onResClose);
 
       let effectiveRaw: Buffer | undefined = body !== undefined ? body : (!bodyExpected ? Buffer.alloc(0) : undefined);
       let bodyComplete = effectiveRaw !== undefined;
@@ -717,9 +710,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
 
       // Spec §2.5 PrefixReader: in enforce mode, read <=64 KiB (distinguishing exact 64 KiB EOF from >64 KiB) or 10s timeout BEFORE dialing upstream!
       if (enforceActive && body === undefined && preliminaryWrite && bodyExpected) {
-        const pr = await readStreamPrefix(req, MAX_PREFIX_BYTES, 10_000, ac.signal);
+        const pr = await readStreamPrefix(req, MAX_PREFIX_BYTES, 10_000);
         if (pr.timedOut || pr.aborted) {
-          res.off('close', onResClose);
           const decId = randomUUID();
           const ruleId = pr.timedOut ? 'policy_prefix_timeout' : 'policy_error';
           const atSeq = Array.isArray(a.inst.log) ? (a.inst.log.at(-1)?.seq ?? 0) : 0;
@@ -767,21 +759,14 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? tree().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
       const admissionAtSeq = Array.isArray(a.inst.log) ? (a.inst.log.at(-1)?.seq ?? 0) : 0;
-      let decision;
-      try {
-        decision = await defaultExecPolicy.evaluate(descriptor, {
-          log: Array.isArray(a.inst.log) ? a.inst.log : undefined,
-          uptoSeq: admissionAtSeq,
-          epoch: runAuth?.epoch,
-          owner: instOwner,
-          workspace: instWorkspace,
-          instKey: a.inst.dir,
-          intent: { run: a.n, series: a.inst.seriesId },
-          signal: ac.signal,
-        });
-      } finally {
-        res.off('close', onResClose);
-      }
+      const decision = await defaultExecPolicy.evaluate(descriptor, {
+        log: Array.isArray(a.inst.log) ? a.inst.log : undefined,
+        uptoSeq: admissionAtSeq,
+        epoch: runAuth?.epoch,
+        owner: instOwner,
+        workspace: instWorkspace,
+        instKey: a.inst.dir,
+      });
       if (decision.reservationKey) {
         reservedApproval = { key: decision.reservationKey, decisionId: decision.decisionId };
       }

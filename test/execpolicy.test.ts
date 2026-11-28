@@ -1,8 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import {
   SecretVault,
   buildBodyShape,
@@ -24,10 +21,8 @@ import {
 } from '../src/extract.ts';
 import {
   ExecPolicyEngine,
-  compactDecision,
   evaluateStage1,
   findCurrentEpochApproval,
-  replayExecPolicy,
   validateAndNormalizeApprovalScope,
 } from '../src/execpolicy.ts';
 import type { Entry } from '../src/store.ts';
@@ -1314,12 +1309,10 @@ test('R6 Astra convergence: DeleteByIds sample omission & numeric rawJSON parity
     bodyComplete: true,
   }).descriptor;
   assert.ok(deepDropDesc.safe.completeness.reasons?.includes('json-parse-failed'), 'deep nesting must actually trigger parseJsonSafe failure');
-  let stage2Called = false;
-  const permissiveEngine = new ExecPolicyEngine(() => { stage2Called = true; return { action: 'allow' }; });
-  const deepDropDec = await permissiveEngine.evaluate(deepDropDesc, { mode: 'enforce' });
+  const engine = new ExecPolicyEngine();
+  const deepDropDec = await engine.evaluate(deepDropDesc, { mode: 'enforce' });
   assert.equal(deepDropDec.action, 'deny', 'uninspectable deeply-nested SQL submission must be a terminal Stage-1 deny');
   assert.equal(deepDropDec.ruleId, 'databricks_sql_uninspectable');
-  assert.equal(stage2Called, false, 'permissive Stage-2 hook MUST NOT be called on terminal uninspectable SQL deny');
 
   const truncSqlDesc = buildApiRequestDescriptor({
     connection: 'dbx', connectionType: 'databricks', hmacKey, seq: 2, method: 'POST',
@@ -1328,10 +1321,9 @@ test('R6 Astra convergence: DeleteByIds sample omission & numeric rawJSON parity
     rawBody: Buffer.from(JSON.stringify({ warehouse_id: 'wh1', statement: 'SELECT 1' })),
     bodyComplete: false,
   }).descriptor;
-  const truncSqlDec = await permissiveEngine.evaluate(truncSqlDesc, { mode: 'enforce' });
+  const truncSqlDec = await engine.evaluate(truncSqlDesc, { mode: 'enforce' });
   assert.equal(truncSqlDec.action, 'deny');
   assert.equal(truncSqlDec.ruleId, 'databricks_sql_uninspectable');
-  assert.equal(stage2Called, false, 'Stage-2 MUST NOT be called on truncated SQL deny');
 });
 
 test('R7 Astra convergence: DeleteByIds bodyShape/metadataType suppression, SharePoint ahead of Graph fallback, non-empty E1 batches & minimum entry shape, strict host rejection on Graph/http_delete, and terminal deny on blank/ambiguous SQL', async () => {
@@ -1411,9 +1403,8 @@ test('R7 Astra convergence: DeleteByIds bodyShape/metadataType suppression, Shar
     );
   }
 
-  // 5. Astra P1-5: Blank whitespace SQL & lexer-ambiguous SQL return terminal Stage-1 deny (databricks_sql_uninspectable) — Stage-2 NEVER invoked!
-  let stage2Called = false;
-  const permissiveEngine = new ExecPolicyEngine(() => { stage2Called = true; return { action: 'allow' }; });
+  // 5. Astra P1-5: Blank whitespace SQL & lexer-ambiguous SQL return terminal Stage-1 deny (databricks_sql_uninspectable)
+  const engine = new ExecPolicyEngine();
   for (const [label, statement] of [
     ['whitespace-only SQL', '   \t\n  '],
     ['backslash-newline ambiguous comment SQL', '-- a\\\nSELECT 1'],
@@ -1427,10 +1418,9 @@ test('R7 Astra convergence: DeleteByIds bodyShape/metadataType suppression, Shar
       rawBody: Buffer.from(JSON.stringify({ warehouse_id: 'wh1', statement })),
       bodyComplete: true,
     }).descriptor;
-    const dec = await permissiveEngine.evaluate(desc, { mode: 'enforce' });
+    const dec = await engine.evaluate(desc, { mode: 'enforce' });
     assert.equal(dec.action, 'deny', `must deny unconditionally: ${label}`);
     assert.equal(dec.ruleId, 'databricks_sql_uninspectable', `expected databricks_sql_uninspectable: ${label}`);
-    assert.equal(stage2Called, false, `permissive Stage-2 MUST NOT be invoked: ${label}`);
   }
 });
 
@@ -1515,8 +1505,7 @@ test('R8 Astra convergence: Graph-only /v1.0/ exemption, anchored SharePoint $ba
   }
 
   // 4. Astra P1-4: Multi-statement SQL mixing non-destructive INSERT + UNKNOWN verb denies terminally (databricks_sql_uninspectable), while DROP + UNKNOWN keeps databricks_destructive_ddl!
-  let stage2Called = false;
-  const permissiveEngine = new ExecPolicyEngine(() => { stage2Called = true; return { action: 'allow' }; });
+  const engine = new ExecPolicyEngine();
   const mixedUnknownDesc = buildApiRequestDescriptor({
     connection: 'dbx', connectionType: 'databricks', hmacKey, seq: 6, method: 'POST',
     url: new URL('https://adb-1.azuredatabricks.net/api/2.0/sql/statements'),
@@ -1525,10 +1514,9 @@ test('R8 Astra convergence: Graph-only /v1.0/ exemption, anchored SharePoint $ba
     bodyComplete: true,
   }).descriptor;
   assert.equal(mixedUnknownDesc.safe.actions[0].details?.hasUnknownStatement, true);
-  const mixedDec = await permissiveEngine.evaluate(mixedUnknownDesc, { mode: 'enforce' });
+  const mixedDec = await engine.evaluate(mixedUnknownDesc, { mode: 'enforce' });
   assert.equal(mixedDec.action, 'deny');
   assert.equal(mixedDec.ruleId, 'databricks_sql_uninspectable');
-  assert.equal(stage2Called, false, 'Stage-2 MUST NOT run on multi-statement UNKNOWN SQL');
 
   const dropPlusUnknown = buildApiRequestDescriptor({
     connection: 'dbx', connectionType: 'databricks', hmacKey, seq: 7, method: 'POST',
@@ -1627,8 +1615,7 @@ test('R9 Astra convergence: ambiguous SharePoint body/shape/metadata suppression
   );
 
   // 5. Astra P2 #2: Standalone literal-only SQL segments (`INSERT INTO t VALUES (1); 123` / `...; 'x'`) classify as UNKNOWN -> terminal databricks_sql_uninspectable deny!
-  let stage2Called = false;
-  const permissiveEngine = new ExecPolicyEngine(() => { stage2Called = true; return { action: 'allow' }; });
+  const engine = new ExecPolicyEngine();
   for (const sql of ['INSERT INTO staging VALUES (1); 123', "INSERT INTO staging VALUES (1); 'x'"]) {
     const desc = buildApiRequestDescriptor({
       connection: 'dbx', connectionType: 'databricks', hmacKey, seq: 5, method: 'POST',
@@ -1638,10 +1625,9 @@ test('R9 Astra convergence: ambiguous SharePoint body/shape/metadata suppression
       bodyComplete: true,
     }).descriptor;
     assert.equal(desc.safe.actions[0].details?.hasUnknownStatement, true, `literal segment must flag hasUnknownStatement: ${sql}`);
-    const dec = await permissiveEngine.evaluate(desc, { mode: 'enforce' });
+    const dec = await engine.evaluate(desc, { mode: 'enforce' });
     assert.equal(dec.action, 'deny');
     assert.equal(dec.ruleId, 'databricks_sql_uninspectable');
-    assert.equal(stage2Called, false);
   }
 });
 
@@ -1799,7 +1785,7 @@ test('R11 Astra convergence: earliest REST-marker subpath (_vti_bin before _api)
   assert.notEqual(evaluateStage1(doubleSlashUpload.safe, 'enforce', { approved: false, recentApprovedProposals: [] }).ruleId, 'allow_upload_session_chunk');
 });
 
-test('Stage-2 TriageHook: shadow adds zero latency, enforce fails closed on throw/timeout, and Stage-2 never overrides Stage-1 deny', async () => {
+test('ExecPolicyEngine fails closed on invalid RF_EXECPOLICY_MODE and turns escalate into deny in enforce mode', async () => {
   const unguarded = buildApiRequestDescriptor({
     connection: 'graph', connectionType: 'graph', seq: 1, method: 'PUT',
     url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1:/pack.xlsx:/content'),
@@ -1808,158 +1794,23 @@ test('Stage-2 TriageHook: shadow adds zero latency, enforce fails closed on thro
     bodyComplete: true,
   }).descriptor;
 
-  // 1. Shadow mode: slow 150ms hook returns immediately (<50ms) and invokes onShadowDecision asynchronously with ONLY safe view
-  let receivedInput: any;
-  const shadowDone = Promise.withResolvers<any>();
-  const shadowEngine = new ExecPolicyEngine(async input => {
-    receivedInput = input;
-    await new Promise(r => setTimeout(r, 120));
-    return { action: 'allow', ruleId: 'stage2_ok', reason: 'matches intent' };
-  });
-  const t0 = performance.now();
-  const res = await shadowEngine.evaluate(unguarded, {
-    mode: 'shadow',
-    intent: { run: 1, series: 's1', taskSummary: 'update pack' },
-    onShadowDecision: d => shadowDone.resolve(d),
-  });
-  const elapsed = performance.now() - t0;
-  assert.equal(res.action, 'escalate');
-  assert.ok(elapsed < 60, `shadow mode must not delay live request (took ${elapsed}ms)`);
-  const shadowDec = await shadowDone.promise;
-  assert.equal(shadowDec.stage, 2);
-  assert.equal(shadowDec.action, 'allow');
-  assert.equal(shadowDec.ruleId, 'stage2_allow', 'Stage-2 ruleId mapped strictly to host-owned closed set');
-  assert.equal('raw' in receivedInput, false, 'TriageHook receives ONLY safe projection, never raw');
+  const engine = new ExecPolicyEngine();
+  const obsDec = await engine.evaluate(unguarded, { mode: 'observe' });
+  assert.equal(obsDec.action, 'escalate');
+  const enfDec = await engine.evaluate(unguarded, { mode: 'enforce' });
+  assert.equal(enfDec.action, 'deny');
+  assert.equal(enfDec.ruleId, 'unguarded_overwrite_no_if_match');
 
-  // 1b. Shadow hook that ignores AbortSignal still releases its worker slot at deadlineMs!
-  const stuckShadow = new ExecPolicyEngine(() => new Promise(() => {}));
-  await stuckShadow.evaluate(unguarded, { mode: 'shadow', deadlineMs: 30 });
-  await new Promise(r => setTimeout(r, 80));
-  assert.equal(stuckShadow.shadowPending, 0, 'timed-out shadow hook releases worker slot even when ignoring AbortSignal');
-
-  // 2. Enforce mode: hook throw -> fail-closed deny with ruleId policy_error
-  const throwingEngine = new ExecPolicyEngine(() => { throw new Error('model down'); });
-  const errDec = await throwingEngine.evaluate(unguarded, { mode: 'enforce' });
-  assert.equal(errDec.action, 'deny');
-  assert.equal(errDec.ruleId, 'policy_error');
-
-  // 2b. Enforce mode: Stage-2 hook returning custom ruleId text is clamped to host-owned stage2_deny (no reasoning oracle)
-  const oracleEngine = new ExecPolicyEngine(() => ({ action: 'deny', ruleId: 'secret prompt leak explanation', reason: 'internal details' }));
-  const clamped = await oracleEngine.evaluate(unguarded, { mode: 'enforce' });
-  assert.equal(clamped.action, 'deny');
-  assert.equal(clamped.ruleId, 'stage2_deny');
-
-  // 2c. Invalid RF_EXECPOLICY_MODE fails closed with policy_config_error instead of downgrading to observe!
+  // Invalid RF_EXECPOLICY_MODE fails closed with policy_config_error instead of downgrading to observe!
   const prevMode = process.env.RF_EXECPOLICY_MODE;
   process.env.RF_EXECPOLICY_MODE = 'enforc-typo';
   try {
-    const cfgFail = await shadowEngine.evaluate(unguarded);
+    const cfgFail = await engine.evaluate(unguarded);
     assert.equal(cfgFail.mode, 'enforce');
     assert.equal(cfgFail.action, 'deny');
     assert.equal(cfgFail.ruleId, 'policy_config_error');
   } finally {
     if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
     else process.env.RF_EXECPOLICY_MODE = prevMode;
-  }
-
-  // 3. Enforce mode: hook timeout -> fail-closed deny with ruleId policy_error
-  const slowEngine = new ExecPolicyEngine(async (_input, ctx) => {
-    await new Promise(r => setTimeout(r, 300));
-    return ctx.signal.aborted ? { action: 'deny' } : { action: 'allow' };
-  });
-  const timeoutDec = await slowEngine.evaluate(unguarded, { mode: 'enforce', deadlineMs: 40 });
-  assert.equal(timeoutDec.action, 'deny');
-  assert.equal(timeoutDec.ruleId, 'policy_error');
-
-  // 4. Enforce mode: Stage-2 hook is NEVER called on Stage-1 deny (cannot override deny!)
-  let called = false;
-  const allowAllEngine = new ExecPolicyEngine(() => { called = true; return { action: 'allow' }; });
-  const dropDesc = buildApiRequestDescriptor({
-    connection: 'dbx', connectionType: 'databricks', seq: 2, method: 'POST',
-    url: new URL('https://adb-1.azuredatabricks.net/api/2.0/sql/statements'),
-    headers: { 'content-type': 'application/json' },
-    rawBody: Buffer.from(JSON.stringify({ warehouse_id: 'w1', statement: 'DROP TABLE t' })),
-    bodyComplete: true,
-  }).descriptor;
-  const dropDec = await allowAllEngine.evaluate(dropDesc, { mode: 'enforce' });
-  assert.equal(dropDec.action, 'deny');
-  assert.equal(called, false, 'Stage-2 must never override Stage-1 deny');
-});
-
-test('replayExecPolicy deterministically replays saved log.jsonl + browser/*.jsonl and flags insufficient_evidence on capped/legacy writes', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rf-replay-'));
-  try {
-    mkdirSync(join(dir, 'browser'), { recursive: true });
-    const mailDesc = buildApiRequestDescriptor({
-      connection: 'graph', connectionType: 'graph', seq: 1, method: 'POST',
-      url: new URL('https://graph.microsoft.com/v1.0/me/sendMail'),
-      headers: { 'content-type': 'application/json' },
-      rawBody: Buffer.from(JSON.stringify({ message: { toRecipients: [{ emailAddress: { address: 'a@b.test' } }] } })),
-      bodyComplete: true,
-    }).descriptor;
-    const pol1 = compactDecision(evaluateStage1(mailDesc.safe, 'observe', { approved: false, recentApprovedProposals: [] }));
-    const logLines = [
-      { seq: 1, at: '2026-11-27T01:00:00Z', by: 'alice@demo.test', op: 'create' },
-      // send at seq 2, signoff arrives mid-flight at seq 4, call finishes at seq 5 -> replay MUST cut off at sent - 1 (seq 1) so signoff does NOT retroactively approve!
-      { seq: 2, at: '2026-11-27T01:01:00Z', by: 'agent', op: 'send', run: 1, name: 'graph', method: 'POST', path: '/v1.0/me/sendMail' },
-      { seq: 3, at: '2026-11-27T01:02:00Z', by: 'agent', op: 'comment', ask: 'proposal', text: 'Approve E1 post', run: 1, execpolicy: { action: 'e1_ais_write', target: 'P0411_W0411A', site: 'e1', maxUses: 1 } },
-      { seq: 4, at: '2026-11-27T01:03:00Z', by: 'alice@demo.test', op: 'signoff', on: 3, text: 'Approved' },
-      { seq: 5, at: '2026-11-27T01:03:05Z', by: 'agent', op: 'call', run: 1, name: 'graph', method: 'POST', path: '/v1.0/me/sendMail', isWrite: true, sent: 2, status: 202, bytes: 0, actions: mailDesc.safe.actions, completeness: mailDesc.safe.completeness, policy: pol1 },
-      // Legacy API write without actions -> insufficient_evidence
-      { seq: 6, at: '2026-11-27T01:04:00Z', by: 'agent', op: 'call', run: 1, name: 'graph', method: 'POST', path: '/v1.0/me/messages', status: 201, bytes: 10 },
-    ];
-    writeFileSync(join(dir, 'log.jsonl'), logLines.map(l => JSON.stringify(l)).join('\n') + '\n');
-
-    const browserLines = [
-      // E1 write AFTER signoff -> allow with approvalRef c3
-      {
-        n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'e1' }, seq: 1,
-        t: '2026-11-27T01:03:30Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
-        path: '/jderest/v2/formservice', url: 'https://erp.example.com/jderest/v2/formservice',
-        method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-        prefixBytes: 80, bodyComplete: true, decodeComplete: true,
-        completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-        actions: [{ family: 'e1-ais', op: 'formservice:W', resource: 'P0411_W0411A', details: { action: 'W' }, coverage: 'complete' }],
-        status: 200, dispatch: 'dispatched',
-        policy: { decisionId: 'd-e1', mode: 'observe', action: 'allow', ruleId: 'e1_ais_write_approved', policyVersion: 'v1', approvalRef: 'c3' },
-      },
-      // Log-capped write -> insufficient_evidence
-      {
-        n: 2, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'e1' }, seq: 2,
-        t: '2026-11-27T01:03:40Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
-        path: '/api/x', url: 'https://erp.example.com/api/x',
-        method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-        prefixBytes: 0, bodyComplete: false, decodeComplete: false,
-        completeness: { transport: 'not-read', decode: 'none', extract: 'none' },
-        actions: [], status: 200, dispatch: 'dispatched', logCapped: true,
-      },
-    ];
-    writeFileSync(join(dir, 'browser', 'run 1 e1.jsonl'), browserLines.map(l => JSON.stringify(l)).join('\n') + '\n');
-
-    const summary = await replayExecPolicy(dir);
-    assert.equal(summary.apiCount, 2);
-    assert.equal(summary.browserCount, 2);
-    assert.equal(summary.agreements, 2);
-    assert.equal(summary.disagreements, 0);
-    assert.equal(summary.counts.requireApproval, 1);
-    assert.equal(summary.counts.allow, 1);
-    assert.equal(summary.counts.insufficient_evidence, 2);
-
-    // When host manifests exist, replay MUST verify SHA-256 and reject tampered/unmanifested files as insufficient_evidence!
-    const manifestsDir = join(dir, 'manifests');
-    mkdirSync(manifestsDir, { recursive: true });
-    writeFileSync(join(manifestsDir, 'sess1.json'), JSON.stringify({
-      version: 1, inst: 'inst-replay', file: 'browser/run 1 e1.jsonl',
-      artifacts: { 'browser/run 1 e1.jsonl': '0000000000000000000000000000000000000000000000000000000000000000' },
-    }));
-    const tamperedReplay = await replayExecPolicy(dir, { instId: 'inst-replay', manifestsDir });
-    assert.ok(tamperedReplay.results.some(r => r.insufficientReason === 'browser_log_manifest_mismatch'));
-
-    // Malformed non-object (`null`) line in log.jsonl does NOT crash replay and emits insufficient_evidence!
-    writeFileSync(join(dir, 'log.jsonl'), `${logLines.map(l => JSON.stringify(l)).join('\n')}\nnull\n`);
-    const nullLineReplay = await replayExecPolicy(dir);
-    assert.ok(nullLineReplay.results.some(r => r.insufficientReason === 'malformed_instance_log_line'));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
 });

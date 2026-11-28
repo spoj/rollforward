@@ -1,10 +1,8 @@
 import crypto from 'node:crypto'
-import { closeSync, existsSync, fstatSync, readdirSync, readFileSync, readSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
-  DESC_V,
   E1_MUTATING_FORM_COMMANDS,
-  EXTRACTOR_V,
   SAFE_METHODS,
   canonicalizeJsonValue,
   canonicalizeTargetPath,
@@ -15,16 +13,15 @@ import {
   effectiveAuthority,
   extractSharePointRestSubpath,
   isValidEmailDomain,
-  parseSemanticMethods,
   validateSharePointDeleteIds,
   type RequestDescriptor,
   type SafeRequestProjection,
   type SemanticAction,
 } from './extract.ts'
-import { REDACT_V, sanitizeUrl, scrubText } from './redact.ts'
+import { scrubText } from './redact.ts'
 import { isPerson, messageAuthority } from './messages.ts'
-import { HttpError, openFile, type Entry } from './store.ts'
-import { readJson, rfDir } from './system.ts'
+import { HttpError, type Entry } from './store.ts'
+import { rfDir } from './system.ts'
 
 export const POLICY_VERSION = 'v1'
 
@@ -86,28 +83,8 @@ export type ApprovalContext = {
 
 export type ExecPolicyConfig = {
   mode: ExecPolicyMode
-  deadlineMs: number
-  maxConcurrentShadow: number
-  maxShadowQueue: number
   configError?: string
 }
-
-export type TriageInput = {
-  safe: SafeRequestProjection
-  stage1: ExecPolicyDecision
-  intent?: { run: number; series?: string; taskSummary?: string }
-  recentApprovedProposals: ApprovalContext['recentApprovedProposals']
-  cdpCursor?: number
-  httpCursor?: number
-}
-
-export type TriageVerdict = {
-  action: 'allow' | 'deny' | 'escalate' | 'requireApproval'
-  ruleId?: string
-  reason?: string
-}
-
-export type TriageHook = (input: TriageInput, ctx: { decisionId: string; signal: AbortSignal; deadlineMs: number }) => Promise<TriageVerdict> | TriageVerdict
 
 export type EvaluateOptions = {
   mode?: ExecPolicyMode
@@ -119,20 +96,9 @@ export type EvaluateOptions = {
   workspace?: string
   instKey?: string
   priorBrowserUses?: ReadonlyMap<string, number>
-  intent?: { run: number; series?: string; taskSummary?: string }
-  signal?: AbortSignal
-  deadlineMs?: number
-  triageHook?: TriageHook
-  onShadowDecision?: (decision: ExecPolicyDecision) => void
 }
 
 const VALID_MODES = new Set<ExecPolicyMode>(['observe', 'shadow', 'enforce'])
-const STAGE2_HOST_RULE_IDS: Record<ExecPolicyAction, string> = {
-  allow: 'stage2_allow',
-  deny: 'stage2_deny',
-  escalate: 'stage2_escalate',
-  requireApproval: 'stage2_require_approval',
-}
 
 export function loadExecPolicyConfig(): ExecPolicyConfig {
   let fileCfg: Record<string, unknown> = {}
@@ -169,16 +135,7 @@ export function loadExecPolicyConfig(): ExecPolicyConfig {
     mode = rawMode as ExecPolicyMode
   }
 
-  const deadlineMs = typeof fileCfg.deadlineMs === 'number' && Number.isFinite(fileCfg.deadlineMs) && fileCfg.deadlineMs > 0
-    ? Math.floor(fileCfg.deadlineMs)
-    : 20_000
-  const maxConcurrentShadow = typeof fileCfg.maxConcurrentShadow === 'number' && fileCfg.maxConcurrentShadow > 0
-    ? Math.floor(fileCfg.maxConcurrentShadow)
-    : 4
-  const maxShadowQueue = typeof fileCfg.maxShadowQueue === 'number' && fileCfg.maxShadowQueue > 0
-    ? Math.floor(fileCfg.maxShadowQueue)
-    : 64
-  return { mode, deadlineMs, maxConcurrentShadow, maxShadowQueue, ...(configError && { configError }) }
+  return { mode, ...(configError && { configError }) }
 }
 
 const HEX_64_RE = /^[a-f0-9]{64}$/i
@@ -1147,24 +1104,9 @@ export function compactDecision(d: ExecPolicyDecision): CompactPolicyDecision {
   }
 }
 
-// Pluggable Stage-1 + Stage-2 ExecPolicy Engine with bounded async shadow execution,
-// synchronous atomic approval reservation, and fail-closed enforce mode.
+// Stage-1 ExecPolicy engine with fail-closed enforce mode.
 export class ExecPolicyEngine {
-  private triageHook?: TriageHook
-  private shadowActive = 0
-  private shadowQueue: Array<() => Promise<void>> = []
   private approvalReservations = new Map<string, Set<string>>()
-  shadowDropped = 0
-  shadowCompleted = 0
-  shadowErrors = 0
-
-  constructor(triageHook?: TriageHook) {
-    this.triageHook = triageHook
-  }
-
-  setTriageHook(hook?: TriageHook) {
-    this.triageHook = hook
-  }
 
   releaseApprovalReservation(reservationKey: string | undefined, decisionId: string) {
     if (!reservationKey) return
@@ -1174,47 +1116,13 @@ export class ExecPolicyEngine {
     if (set.size === 0) this.approvalReservations.delete(reservationKey)
   }
 
-  get shadowPending(): number {
-    return this.shadowActive + this.shadowQueue.length
-  }
-
-  private enqueueShadow(job: () => Promise<void>, maxConcurrent: number, maxQueue: number): boolean {
-    if (this.shadowActive < maxConcurrent) {
-      this.runShadow(job, maxConcurrent)
-      return true
-    }
-    if (this.shadowQueue.length >= maxQueue) {
-      this.shadowDropped++
-      return false
-    }
-    this.shadowQueue.push(job)
-    return true
-  }
-
-  private runShadow(job: () => Promise<void>, maxConcurrent: number) {
-    this.shadowActive++
-    // Defer to macrotask turn (setImmediate) so synchronous hook startup never delays live request forwarding.
-    // Keep setImmediate ref'd so libuv sets poll timeout = 0 and dispatches immediately on the next tick.
-    setImmediate(() => {
-      void Promise.resolve()
-        .then(job)
-        .then(() => { this.shadowCompleted++ })
-        .catch(() => { this.shadowErrors++ })
-        .finally(() => {
-          this.shadowActive--
-          const next = this.shadowQueue.shift()
-          if (next && this.shadowActive < maxConcurrent) this.runShadow(next, maxConcurrent)
-        })
-    })
-  }
-
   async evaluate(descriptor: RequestDescriptor, opts: EvaluateOptions = {}): Promise<ExecPolicyDecision> {
     const cfg = loadExecPolicyConfig()
     const decisionId = crypto.randomUUID()
     const start = performance.now()
     const family = primaryFamily(descriptor.safe)
 
-    // Fail closed if policy configuration is invalid/corrupt (unless caller explicitly overrides mode for offline replay/tests).
+    // Fail closed if policy configuration is invalid/corrupt (unless caller explicitly overrides mode for tests).
     if (cfg.configError && opts.mode === undefined) {
       return {
         decisionId,
@@ -1246,8 +1154,6 @@ export class ExecPolicyEngine {
         inFlightReservations: this.approvalReservations,
       })
       stage1 = evaluateStage1(descriptor.safe, mode, approval, decisionId)
-      // Synchronously reserve approval use BEFORE any async yield so concurrent parallel requests
-      // can never double-spend a single-use or bounded-use approval!
       if (stage1.action === 'allow' && stage1.approvalRef && approval.reservationKey && opts.instKey) {
         let set = this.approvalReservations.get(approval.reservationKey)
         if (!set) {
@@ -1271,638 +1177,15 @@ export class ExecPolicyEngine {
       }
     }
 
-    const hook = opts.triageHook ?? this.triageHook
-    const deadlineMs = opts.deadlineMs ?? cfg.deadlineMs
-
-    // Stage-2 never overrides Stage-1 deny or missing human approval!
-    const needsTriage = Boolean(hook) && stage1.action === 'escalate'
-
-    if (mode === 'observe') {
-      return stage1
-    }
-
-    if (mode === 'shadow') {
-      if (needsTriage && hook) {
-        // Strictly async zero-latency shadow triage: NEVER blocks or delays the live request!
-        const safeCopy: SafeRequestProjection = structuredClone(descriptor.safe)
-        const triageInput: TriageInput = {
-          safe: safeCopy,
-          stage1,
-          ...(opts.intent && { intent: opts.intent }),
-          recentApprovedProposals: approval.recentApprovedProposals,
-          ...(safeCopy.cdpCursor !== undefined && { cdpCursor: safeCopy.cdpCursor }),
-          ...(safeCopy.httpCursor !== undefined && { httpCursor: safeCopy.httpCursor }),
-        }
-        this.enqueueShadow(async () => {
-          const ac = new AbortController()
-          let timer: NodeJS.Timeout | undefined
-          try {
-            // Race against deadlineMs so a hook that ignores AbortSignal still releases its shadow worker slot!
-            const verdict = await Promise.race<TriageVerdict>([
-              Promise.resolve().then(() => hook(triageInput, { decisionId, signal: ac.signal, deadlineMs })),
-              new Promise<never>((_, reject) => {
-                timer = setTimeout(() => {
-                  ac.abort()
-                  reject(new Error('shadow_timeout'))
-                }, deadlineMs)
-                timer.unref?.()
-              }),
-            ])
-            if (ac.signal.aborted) return
-            // Stage 2 cannot override a Stage-1 deny or requireApproval (already guarded above, double-checked here)
-            const finalAction: ExecPolicyAction = ['allow', 'deny', 'escalate', 'requireApproval'].includes(verdict?.action) ? verdict.action : 'deny'
-            const shadowDecision: ExecPolicyDecision = {
-              decisionId,
-              mode: 'shadow',
-              stage: 2,
-              action: finalAction,
-              ruleId: STAGE2_HOST_RULE_IDS[finalAction],
-              policyVersion: POLICY_VERSION,
-              surface: safeCopy.surface,
-              family,
-              ...(verdict.reason && { reason: verdict.reason }),
-              ms: +(performance.now() - start).toFixed(3),
-            }
-            opts.onShadowDecision?.(shadowDecision)
-          } finally {
-            if (timer) clearTimeout(timer)
-          }
-        }, cfg.maxConcurrentShadow, cfg.maxShadowQueue)
-      }
-      return stage1
-    }
-
-    // mode === 'enforce'
-    if (stage1.action === 'deny' || stage1.action === 'allow' || stage1.action === 'requireApproval') {
-      return stage1
-    }
-
-    // stage1.action === 'escalate' in enforce mode
-    if (!hook) {
-      // Fail closed when escalated without a Stage-2 triage hook
+    if (mode === 'enforce' && stage1.action === 'escalate') {
       return {
         ...stage1,
         action: 'deny',
-        ruleId: stage1.ruleId,
         ms: +(performance.now() - start).toFixed(3),
       }
     }
-
-    const safeCopy: SafeRequestProjection = structuredClone(descriptor.safe)
-    const triageInput: TriageInput = {
-      safe: safeCopy,
-      stage1,
-      ...(opts.intent && { intent: opts.intent }),
-      recentApprovedProposals: approval.recentApprovedProposals,
-      ...(safeCopy.cdpCursor !== undefined && { cdpCursor: safeCopy.cdpCursor }),
-      ...(safeCopy.httpCursor !== undefined && { httpCursor: safeCopy.httpCursor }),
-    }
-
-    const ac = new AbortController()
-    const onParentAbort = () => ac.abort()
-    if (opts.signal) {
-      if (opts.signal.aborted) ac.abort()
-      else opts.signal.addEventListener('abort', onParentAbort, { once: true })
-    }
-
-    let timer: NodeJS.Timeout | undefined
-    try {
-      const verdict = await Promise.race<TriageVerdict>([
-        Promise.resolve().then(() => hook(triageInput, { decisionId, signal: ac.signal, deadlineMs })),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            ac.abort()
-            reject(new Error('policy_timeout'))
-          }, deadlineMs)
-          timer.unref?.()
-        }),
-      ])
-      if (ac.signal.aborted) throw new Error('policy_aborted')
-      if (!verdict || !['allow', 'deny', 'escalate', 'requireApproval'].includes(verdict.action)) {
-        throw new Error('policy_invalid_verdict')
-      }
-      return {
-        decisionId,
-        mode: 'enforce',
-        stage: 2,
-        action: verdict.action,
-        ruleId: STAGE2_HOST_RULE_IDS[verdict.action],
-        policyVersion: POLICY_VERSION,
-        surface: safeCopy.surface,
-        family,
-        ...(verdict.reason && { reason: verdict.reason }),
-        ms: +(performance.now() - start).toFixed(3),
-      }
-    } catch {
-      return {
-        decisionId,
-        mode: 'enforce',
-        stage: 2,
-        action: 'deny',
-        ruleId: 'policy_error',
-        policyVersion: POLICY_VERSION,
-        surface: safeCopy.surface,
-        family,
-        ms: +(performance.now() - start).toFixed(3),
-      }
-    } finally {
-      if (timer) clearTimeout(timer)
-      opts.signal?.removeEventListener('abort', onParentAbort)
-    }
+    return stage1
   }
 }
 
 export const defaultExecPolicy = new ExecPolicyEngine()
-
-// ---- Offline deterministic replay over saved instDir/log.jsonl + instDir/browser/*.jsonl ----
-
-export type ReplayVerdict = ExecPolicyAction | 'insufficient_evidence'
-
-export type ReplayRecordResult = {
-  source: 'api' | 'browser'
-  file: string
-  index: number
-  t: string
-  method: string
-  effectiveMethod: string
-  url: string
-  verdict: ReplayVerdict
-  ruleId: string
-  recordedAction?: ExecPolicyAction
-  recordedRuleId?: string
-  agreed: boolean | null
-  insufficientReason?: string
-}
-
-export type ReplaySummary = {
-  instDir: string
-  total: number
-  apiCount: number
-  browserCount: number
-  counts: Record<ReplayVerdict, number>
-  agreements: number
-  disagreements: number
-  results: ReplayRecordResult[]
-}
-
-const MAX_REPLAY_LOG_BYTES = 12 * 1024 * 1024
-
-function parseJsonlBuffer(rawBuf: Buffer): { entries: any[]; malformedLines: number[] } {
-  if (rawBuf.length === 0) return { entries: [], malformedLines: [] }
-  const raw = rawBuf.toString('utf8')
-  const entries: any[] = []
-  const malformedLines: number[] = []
-  const lines = raw.endsWith('\n') ? raw.slice(0, -1).split('\n') : raw.split('\n')
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (line.length === 0 || /^[ \t\r]+$/.test(line)) {
-      malformedLines.push(i + 1)
-      continue
-    }
-    try {
-      const parsed = JSON.parse(line)
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        malformedLines.push(i + 1)
-        continue
-      }
-      entries.push(parsed)
-    } catch {
-      malformedLines.push(i + 1)
-    }
-  }
-  return { entries, malformedLines }
-}
-
-function readJsonlStrict(filePath: string): { entries: any[]; malformedLines: number[]; rawBuf?: Buffer } {
-  if (!existsSync(filePath)) return { entries: [], malformedLines: [] }
-  const rawBuf = readFileSync(filePath)
-  const { entries, malformedLines } = parseJsonlBuffer(rawBuf)
-  return { entries, malformedLines, rawBuf }
-}
-
-function readFdBounded(fd: number, maxBytes: number): Buffer | undefined {
-  const st = fstatSync(fd)
-  if (st.size > maxBytes) return undefined
-  const chunks: Buffer[] = []
-  let total = 0
-  const chunkSize = 64 * 1024
-  for (;;) {
-    const remaining = maxBytes + 1 - total
-    const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining))
-    const n = readSync(fd, buf, 0, buf.length, null)
-    if (n === 0) break
-    total += n
-    if (total > maxBytes) return undefined
-    chunks.push(n === buf.length ? buf : buf.subarray(0, n))
-  }
-  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total)
-}
-
-function readContainedFileOnce(baseDir: string, relFile: string, maxBytes: number): { status: 'ok' | 'missing' | 'oversize'; buf?: Buffer } {
-  const fd = openFile(baseDir, relFile)
-  if (fd === undefined) return { status: 'missing' }
-  try {
-    const buf = readFdBounded(fd, maxBytes)
-    if (!buf) return { status: 'oversize' }
-    return { status: 'ok', buf }
-  } finally {
-    closeSync(fd)
-  }
-}
-
-function loadHostBrowserManifestHashes(instId: string, manifestsDir?: string): Map<string, string> | undefined {
-  let dir = manifestsDir
-  if (!dir) {
-    try { dir = join(rfDir(), 'browser-manifests') } catch { return undefined }
-  }
-  if (!dir || !existsSync(dir)) return undefined
-  const hashes = new Map<string, string>()
-  let foundAny = false
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.json')) continue
-    try {
-      const m = JSON.parse(readFileSync(join(dir, name), 'utf8')) as { inst?: string; file?: string; artifacts?: Record<string, string> }
-      if (m?.inst === instId && m.file && typeof m.artifacts?.[m.file] === 'string') {
-        foundAny = true
-        hashes.set(m.file, m.artifacts[m.file])
-      }
-    } catch {}
-  }
-  return foundAny ? hashes : undefined
-}
-
-function reconstructSafeFromApiCall(e: Entry, seq: number): { safe?: SafeRequestProjection; insufficientReason?: string } {
-  const name = typeof e.name === 'string' ? e.name : 'unknown'
-  const method = typeof e.method === 'string' ? e.method.toUpperCase() : 'GET'
-  const effectiveMethod = typeof e.effectiveMethod === 'string' ? e.effectiveMethod.toUpperCase() : method
-  const pathStr = typeof e.path === 'string' ? e.path : '/'
-  const actions = Array.isArray(e.actions) ? (e.actions as SemanticAction[]) : undefined
-  if (!actions) {
-    if (SAFE_METHODS.has(method) && SAFE_METHODS.has(effectiveMethod)) {
-      const san = sanitizeUrl(pathStr.startsWith('http') ? pathStr : `https://${name}${pathStr.startsWith('/') ? '' : '/'}${pathStr}`, { projection: 'semantic' })
-      return {
-        safe: {
-          descV: DESC_V,
-          redactV: REDACT_V,
-          extractorV: EXTRACTOR_V,
-          surface: 'api',
-          target: { connection: name },
-          seq,
-          t: e.at,
-          kind: 'http',
-          scheme: san.scheme,
-          authority: san.authority,
-          path: san.path,
-          url: san.url,
-          method,
-          effectiveMethod,
-          methodSource: 'wire',
-          isWrite: false,
-          prefixBytes: 0,
-          bodyComplete: true,
-          decodeComplete: true,
-          completeness: { transport: 'not-read', decode: 'none', extract: 'none' },
-          actions: [],
-        },
-      }
-    }
-    return { insufficientReason: 'legacy_api_call_without_actions' }
-  }
-
-  const san = sanitizeUrl(pathStr.startsWith('http') ? pathStr : `https://${name}${pathStr.startsWith('/') ? '' : '/'}${pathStr}`, { projection: 'semantic' })
-  const isWrite = typeof e.isWrite === 'boolean' ? e.isWrite : (!SAFE_METHODS.has(method) || !SAFE_METHODS.has(effectiveMethod))
-  const storedComp = e.completeness as SafeRequestProjection['completeness'] | undefined
-  if (isWrite && !storedComp) {
-    return { insufficientReason: 'api_call_missing_completeness' }
-  }
-  const comp: SafeRequestProjection['completeness'] = storedComp ?? { transport: 'not-read', decode: 'none', extract: 'complete' }
-  return {
-    safe: {
-      descV: DESC_V,
-      redactV: REDACT_V,
-      extractorV: EXTRACTOR_V,
-      surface: 'api',
-      target: { connection: name },
-      seq,
-      t: e.at,
-      kind: 'http',
-      scheme: san.scheme,
-      authority: san.authority,
-      path: san.path,
-      url: san.url,
-      method,
-      effectiveMethod,
-      methodSource: 'wire',
-      isWrite,
-      prefixBytes: 0,
-      bodyComplete: comp.transport === 'complete',
-      decodeComplete: comp.decode === 'complete' || comp.decode === 'none',
-      completeness: comp,
-      actions,
-      ...(e.bodyShape && typeof e.bodyShape === 'object' ? { bodyShape: e.bodyShape as Record<string, string> } : {}),
-      ...(e.hdr && typeof e.hdr === 'object' ? { hdr: e.hdr as Record<string, string> } : {}),
-      ...(e.hdrConflict ? { hdrConflict: true as const } : {}),
-      ...(e.dupKeys ? { dupKeys: true as const } : {}),
-      ...(typeof e.graphqlOp === 'string' ? { graphqlOp: e.graphqlOp as SafeRequestProjection['graphqlOp'] } : {}),
-    },
-  }
-}
-
-export async function replayExecPolicy(
-  instDir: string,
-  opts?: { triageHook?: TriageHook; mode?: ExecPolicyMode; instId?: string; manifestsDir?: string },
-): Promise<ReplaySummary> {
-  const mode = opts?.mode ?? 'observe'
-  const engine = new ExecPolicyEngine(opts?.triageHook)
-  const instLogParsed = readJsonlStrict(join(instDir, 'log.jsonl'))
-  const instLog = instLogParsed.entries as Entry[]
-  const results: ReplayRecordResult[] = []
-  const counts: Record<ReplayVerdict, number> = {
-    allow: 0,
-    deny: 0,
-    escalate: 0,
-    requireApproval: 0,
-    insufficient_evidence: 0,
-  }
-  let apiCount = 0
-  let browserCount = 0
-  let agreements = 0
-  let disagreements = 0
-
-  for (const badLine of instLogParsed.malformedLines) {
-    apiCount++
-    counts.insufficient_evidence++
-    results.push({
-      source: 'api',
-      file: 'log.jsonl',
-      index: badLine,
-      t: '',
-      method: 'UNKNOWN',
-      effectiveMethod: 'UNKNOWN',
-      url: '',
-      verdict: 'insufficient_evidence',
-      ruleId: 'insufficient_evidence',
-      agreed: null,
-      insufficientReason: 'malformed_instance_log_line',
-    })
-  }
-
-  // 1. Replay API proxy `call` entries from instDir/log.jsonl
-  for (let i = 0; i < instLog.length; i++) {
-    const e = instLog[i]
-    if (e.op !== 'call') continue
-    if (e.name === 'openrouter' || e.name === 'exa') continue
-    apiCount++
-    const recorded = e.policy as CompactPolicyDecision | undefined
-    const recon = reconstructSafeFromApiCall(e, e.seq)
-    if (!recon.safe) {
-      counts.insufficient_evidence++
-      results.push({
-        source: 'api',
-        file: 'log.jsonl',
-        index: e.seq,
-        t: e.at,
-        method: String(e.method ?? 'GET'),
-        effectiveMethod: String(e.effectiveMethod ?? e.method ?? 'GET'),
-        url: String(e.path ?? ''),
-        verdict: 'insufficient_evidence',
-        ruleId: 'insufficient_evidence',
-        recordedAction: recorded?.action,
-        recordedRuleId: recorded?.ruleId,
-        agreed: null,
-        insufficientReason: recon.insufficientReason,
-      })
-      continue
-    }
-
-    // Bound approval lookup strictly to the persisted admission-time cursor (`policy.atSeq`), falling back to `sent - 1` or `seq - 1`.
-    const uptoSeq = typeof recorded?.atSeq === 'number'
-      ? recorded.atSeq
-      : typeof e.sent === 'number'
-        ? Math.max(0, e.sent - 1)
-        : Math.max(0, e.seq - 1)
-    const decision = await engine.evaluate({ safe: recon.safe }, { mode, log: instLog, uptoSeq })
-    const agreed = recorded ? decision.action === recorded.action : null
-    if (agreed === true) agreements++
-    else if (agreed === false) disagreements++
-    counts[decision.action]++
-    results.push({
-      source: 'api',
-      file: 'log.jsonl',
-      index: e.seq,
-      t: e.at,
-      method: recon.safe.method,
-      effectiveMethod: recon.safe.effectiveMethod,
-      url: recon.safe.url,
-      verdict: decision.action,
-      ruleId: decision.ruleId,
-      recordedAction: recorded?.action,
-      recordedRuleId: recorded?.ruleId,
-      agreed,
-    })
-  }
-
-  // 2. Replay browser/*.jsonl (excluding *.cdp.jsonl), verifying host SHA-256 manifests when present
-  const browserDir = join(instDir, 'browser')
-  const instId = opts?.instId ?? basename(instDir)
-  const manifestHashes = loadHostBrowserManifestHashes(instId, opts?.manifestsDir)
-  const diskFiles = existsSync(browserDir)
-    ? readdirSync(browserDir).filter(f => f.endsWith('.jsonl') && !f.endsWith('.cdp.jsonl')).sort()
-    : []
-  const allRelFiles = new Set<string>(diskFiles.map(f => `browser/${f}`))
-  if (manifestHashes) {
-    for (const rel of manifestHashes.keys()) allRelFiles.add(rel)
-  }
-
-  const browserApprovalUses = new Map<string, number>()
-  for (const relFile of [...allRelFiles].sort()) {
-    if (manifestHashes && !manifestHashes.has(relFile)) {
-      // Extra unmanifested workspace file cannot inject entries into replay
-      browserCount++
-      counts.insufficient_evidence++
-      results.push({
-        source: 'browser', file: relFile, index: 0, t: '', method: 'UNKNOWN', effectiveMethod: 'UNKNOWN', url: '',
-        verdict: 'insufficient_evidence', ruleId: 'insufficient_evidence', agreed: null,
-        insufficientReason: 'unmanifested_browser_log_file',
-      })
-      continue
-    }
-
-    // Open ONCE via contained openFile() and hash + parse that single buffer (zero TOCTOU / symlink escape!)
-    const readRes = readContainedFileOnce(instDir, relFile, MAX_REPLAY_LOG_BYTES)
-    if (readRes.status === 'missing') {
-      if (manifestHashes) {
-        browserCount++
-        counts.insufficient_evidence++
-        results.push({
-          source: 'browser', file: relFile, index: 0, t: '', method: 'UNKNOWN', effectiveMethod: 'UNKNOWN', url: '',
-          verdict: 'insufficient_evidence', ruleId: 'insufficient_evidence', agreed: null,
-          insufficientReason: 'missing_manifested_browser_log',
-        })
-      }
-      continue
-    }
-    if (readRes.status === 'oversize' || !readRes.buf) {
-      browserCount++
-      counts.insufficient_evidence++
-      results.push({
-        source: 'browser', file: relFile, index: 0, t: '', method: 'UNKNOWN', effectiveMethod: 'UNKNOWN', url: '',
-        verdict: 'insufficient_evidence', ruleId: 'insufficient_evidence', agreed: null,
-        insufficientReason: 'browser_log_manifest_mismatch',
-      })
-      continue
-    }
-
-    if (manifestHashes) {
-      const expectedSha = manifestHashes.get(relFile)!
-      const actualSha = crypto.createHash('sha256').update(readRes.buf).digest('hex')
-      if (actualSha !== expectedSha) {
-        browserCount++
-        counts.insufficient_evidence++
-        results.push({
-          source: 'browser', file: relFile, index: 0, t: '', method: 'UNKNOWN', effectiveMethod: 'UNKNOWN', url: '',
-          verdict: 'insufficient_evidence', ruleId: 'insufficient_evidence', agreed: null,
-          insufficientReason: 'browser_log_manifest_mismatch',
-        })
-        continue
-      }
-    }
-
-    const parsed = parseJsonlBuffer(readRes.buf)
-    for (const badLine of parsed.malformedLines) {
-      browserCount++
-      counts.insufficient_evidence++
-      results.push({
-        source: 'browser', file: relFile, index: badLine, t: '', method: 'UNKNOWN', effectiveMethod: 'UNKNOWN', url: '',
-        verdict: 'insufficient_evidence', ruleId: 'insufficient_evidence', agreed: null,
-        insufficientReason: 'malformed_browser_jsonl_line',
-      })
-    }
-    const records = parsed.entries
-    for (let idx = 0; idx < records.length; idx++) {
-        const r = records[idx]
-        if (!r || r.rec === '_summary' || r.rec === 'http_end') continue
-        browserCount++
-        const recorded = r.policy as CompactPolicyDecision | undefined
-        const method = typeof r.method === 'string' ? r.method.toUpperCase() : 'GET'
-        const effectiveMethod = typeof r.effectiveMethod === 'string' ? r.effectiveMethod.toUpperCase() : method
-        const url = typeof r.url === 'string' ? r.url : ''
-        const t = typeof r.t === 'string' ? r.t : ''
-
-        // Check for missing v2 descriptor or capped/incomplete evidence on writes
-        const isV2 = r.descV === 1 && typeof r.completeness === 'object' && Array.isArray(r.actions)
-        if (!isV2) {
-          const isLegacyRead = SAFE_METHODS.has(method) && SAFE_METHODS.has(effectiveMethod)
-          if (!isLegacyRead) {
-            counts.insufficient_evidence++
-            results.push({
-              source: 'browser',
-              file: relFile,
-              index: r.n ?? idx + 1,
-              t,
-              method,
-              effectiveMethod,
-              url,
-              verdict: 'insufficient_evidence',
-              ruleId: 'insufficient_evidence',
-              recordedAction: recorded?.action,
-              recordedRuleId: recorded?.ruleId,
-              agreed: null,
-              insufficientReason: 'legacy_browser_entry_without_v2_descriptor',
-            })
-            continue
-          }
-          counts.allow++
-          results.push({
-            source: 'browser',
-            file: relFile,
-            index: r.n ?? idx + 1,
-            t,
-            method,
-            effectiveMethod,
-            url,
-            verdict: 'allow',
-            ruleId: 'allow_read',
-            recordedAction: recorded?.action,
-            recordedRuleId: recorded?.ruleId,
-            agreed: recorded ? recorded.action === 'allow' : null,
-          })
-          continue
-        }
-
-        if (r.logCapped && r.isWrite) {
-          counts.insufficient_evidence++
-          results.push({
-            source: 'browser',
-            file: relFile,
-            index: r.n ?? idx + 1,
-            t,
-            method,
-            effectiveMethod,
-            url,
-            verdict: 'insufficient_evidence',
-            ruleId: 'insufficient_evidence',
-            recordedAction: recorded?.action,
-            recordedRuleId: recorded?.ruleId,
-            agreed: null,
-            insufficientReason: 'log_capped_minimal_record',
-          })
-          continue
-        }
-
-        // Determine instance log seq up to this browser entry's timestamp
-        const uptoEntry = t ? instLog.findLast(e => e.at <= t) : instLog.at(-1)
-        const uptoSeq = uptoEntry?.seq ?? 0
-        const safe = r as SafeRequestProjection
-        const decision = await engine.evaluate({ safe }, { mode, log: instLog, uptoSeq, priorBrowserUses: browserApprovalUses })
-        if (decision.action === 'allow' && decision.approvalRef) {
-          browserApprovalUses.set(decision.approvalRef, (browserApprovalUses.get(decision.approvalRef) ?? 0) + 1)
-        }
-
-        // Never treat truncated/opaque writes as deterministic allow during offline replay
-        let verdict: ReplayVerdict = decision.action
-        let insufficientReason: string | undefined
-        if (
-          safe.isWrite &&
-          verdict === 'allow' &&
-          (!safe.bodyComplete || !safe.decodeComplete || safe.completeness.extract === 'opaque')
-        ) {
-          verdict = 'insufficient_evidence'
-          insufficientReason = 'truncated_or_opaque_write'
-        }
-
-        const agreed = recorded && verdict !== 'insufficient_evidence' ? verdict === recorded.action : null
-        if (agreed === true) agreements++
-        else if (agreed === false) disagreements++
-        counts[verdict]++
-        results.push({
-          source: 'browser',
-          file: relFile,
-          index: r.n ?? idx + 1,
-          t,
-          method,
-          effectiveMethod,
-          url,
-          verdict,
-          ruleId: verdict === 'insufficient_evidence' ? 'insufficient_evidence' : decision.ruleId,
-          recordedAction: recorded?.action,
-          recordedRuleId: recorded?.ruleId,
-          agreed,
-          ...(insufficientReason && { insufficientReason }),
-        })
-      }
-  }
-
-  return {
-    instDir,
-    total: results.length,
-    apiCount,
-    browserCount,
-    counts,
-    agreements,
-    disagreements,
-    results,
-  }
-}
-
-export { parseSemanticMethods }
