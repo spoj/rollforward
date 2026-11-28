@@ -1,6 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, fsyncSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { open as openAsync, readFile as readFileAsync, rename as renameAsync } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -177,12 +178,16 @@ async function* stream(dir: string, who: Who, message: string, parent: string, s
 const PENDING_PUB = 'rf-pending-pub.json';
 const ZERO_OID = '0'.repeat(40);
 
-function fsyncDir(path: string) {
+function fsyncDir(path: string, strict = true) {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
     fsyncSync(fd);
-  } catch {} finally {
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (!strict || code === 'EINVAL' || code === 'ENOTSUP' || code === 'EROFS') return;
+    throw e;
+  } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
@@ -244,29 +249,133 @@ export function rollbackRef(dir: string, parent: string, hash: string) {
 export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) => boolean) {
   const gitDir = join(dir, '.git'), file = join(gitDir, PENDING_PUB);
   if (!existsSync(file)) return;
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+    console.error(`failed to read pending publication journal ${file}; retaining for recovery`, e);
+    return;
+  }
   let pending: { parent?: string; hash?: string } | undefined;
-  try { pending = JSON.parse(readFileSync(file, 'utf8')); } catch {}
-  if (pending?.hash) {
-    const head = resolveMainSync(dir);
-    if (!hasCommit(pending.hash)) {
-      if (head === pending.hash) rollbackRef(dir, pending.parent ?? '', pending.hash);
-    } else if (head !== pending.hash) {
-      let hasObj = false;
-      try {
-        execFileSync('git', ['cat-file', '-e', `${pending.hash}^{commit}`], { cwd: dir, env, stdio: 'ignore' });
-        hasObj = true;
-      } catch {}
-      if (hasObj && head === (pending.parent ?? '')) {
+  try {
+    pending = JSON.parse(raw);
+  } catch (e) {
+    console.error(`invalid pending publication journal ${file}; retaining for recovery`, e);
+    return;
+  }
+  if (!pending?.hash || typeof pending.hash !== 'string') {
+    console.error(`malformed pending publication journal ${file}; retaining for recovery`);
+    return;
+  }
+  const head = resolveMainSync(dir);
+  if (!hasCommit(pending.hash)) {
+    if (head === pending.hash) rollbackRef(dir, pending.parent ?? '', pending.hash);
+  } else {
+    let hasObj = false;
+    try {
+      execFileSync('git', ['cat-file', '-e', `${pending.hash}^{commit}`], { cwd: dir, env, stdio: 'ignore' });
+      hasObj = true;
+    } catch {}
+    if (!hasObj) {
+      console.error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but object is missing (main is ${head || 'unborn'})`);
+      return;
+    }
+    if (head !== pending.hash) {
+      if (head === (pending.parent ?? '')) {
         execFileSync('git', ['-c', 'core.fsync=all', 'update-ref', 'refs/heads/main', pending.hash, pending.parent || ZERO_OID], { cwd: dir, env });
         fsyncDir(join(gitDir, 'refs', 'heads'));
       } else {
-        console.error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but main is ${head || 'unborn'} (object present: ${hasObj})`);
+        console.error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but main is ${head || 'unborn'}`);
         return;
       }
     }
   }
   rmSync(file, { force: true });
-  fsyncDir(gitDir);
+  fsyncDir(gitDir, false);
+}
+
+async function loadSeen(cache: string): Promise<Seen> {
+  if (!existsSync(cache)) return new Map();
+  const raw = await readFileAsync(cache, 'latin1');
+  const seen: Seen = new Map();
+  if (raw.startsWith('{\n')) {
+    const lines = raw.split('\n');
+    let end = lines.length - 1;
+    while (end >= 0 && !lines[end]) end--;
+    if (lines[end] !== '}') return new Map();
+    for (let i = 1; i < end; i++) {
+      if ((i & 1023) === 0) await yieldLoop();
+      const line = lines[i];
+      if (!line) continue;
+      const clean = line.endsWith(',') ? line.slice(0, -1) : line;
+      try {
+        const parsed = JSON.parse(`{${clean}}`) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(parsed)) {
+          if (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && typeof v[1] === 'string') {
+            seen.set(k, [v[0], v[1]]);
+          }
+        }
+      } catch {
+        return new Map();
+      }
+    }
+    return seen;
+  }
+  let cached: unknown;
+  try { cached = JSON.parse(raw); } catch { return new Map(); }
+  if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return seen;
+  let n = 0;
+  for (const [k, v] of Object.entries(cached)) {
+    if ((++n & 1023) === 0) await yieldLoop();
+    if (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && typeof v[1] === 'string') {
+      seen.set(k, [v[0], v[1]]);
+    }
+  }
+  return seen;
+}
+
+async function saveSeen(cache: string, now: Seen, syncSmall = false) {
+  const tmp = `${cache}.tmp`;
+  if (syncSmall && now.size <= 2048) {
+    const lines: string[] = [];
+    for (const [k, v] of now) lines.push(`${JSON.stringify(k)}:${JSON.stringify(v)}`);
+    const body = lines.length ? `{\n${lines.join(',\n')}\n}\n` : '{\n}\n';
+    try {
+      writeFileSync(tmp, body, 'latin1');
+      renameSync(tmp, cache);
+    } catch (e) {
+      rmSync(tmp, { force: true });
+      throw e;
+    }
+    return;
+  }
+  let fh: Awaited<ReturnType<typeof openAsync>> | undefined;
+  try {
+    fh = await openAsync(tmp, 'w', 0o644);
+    await fh.write('{\n', null, 'latin1');
+    let buf: string[] = [], first = true, n = 0;
+    const flush = async () => {
+      if (!buf.length) return;
+      await fh!.write(buf.join(''), null, 'latin1');
+      buf = [];
+      await yieldLoop();
+    };
+    for (const [k, v] of now) {
+      buf.push(`${first ? '' : ',\n'}${JSON.stringify(k)}:${JSON.stringify(v)}`);
+      first = false;
+      if ((++n & 1023) === 0) await flush();
+    }
+    buf.push(first ? '}\n' : '\n}\n');
+    await fh.write(buf.join(''), null, 'latin1');
+    await fh.close();
+    fh = undefined;
+    await renameAsync(tmp, cache);
+  } catch (e) {
+    if (fh) try { await fh.close(); } catch {}
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
@@ -425,13 +534,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   }
   const parent = await resolveMain(dir);
   const cache = join(dir, '.git', 'rf-seen.json'), now: Seen = new Map();
-  let cached: unknown;
-  if (parent && existsSync(cache)) {
-    const raw = readFileSync(cache, 'latin1');
-    try { cached = JSON.parse(raw); } catch {}
-  }
-  const seen: Seen = new Map(cached && typeof cached === 'object' && !Array.isArray(cached)
-    ? Object.entries(cached).filter((e): e is [string, [string, string]] => Array.isArray(e[1]) && e[1].length === 2 && typeof e[1][0] === 'string' && typeof e[1][1] === 'string') : []);
+  const seen: Seen = parent ? await loadSeen(cache) : new Map();
   if (guard) {
     guard.beforeStage?.();
     // Build only blobs and an unsigned tree object asynchronously (no commit object, no ref in .git/refs/) before authorization.
@@ -453,8 +556,19 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
       fsyncDir(join(dir, '.git', 'refs', 'heads'));
     } catch (e) {
       if (guard.onPublished) {
-        rmSync(join(dir, '.git', PENDING_PUB), { force: true });
-        fsyncDir(join(dir, '.git'));
+        try {
+          const curHead = resolveMainSync(dir);
+          if (curHead === parent) {
+            rmSync(join(dir, '.git', PENDING_PUB), { force: true });
+            fsyncDir(join(dir, '.git'), false);
+          } else if (curHead === hash) {
+            rollbackRef(dir, parent, hash);
+            rmSync(join(dir, '.git', PENDING_PUB), { force: true });
+            fsyncDir(join(dir, '.git'), false);
+          }
+        } catch (rbErr) {
+          console.error(`failed to reconcile ${dir} after update-ref error; WAL retained for recovery`, rbErr);
+        }
       }
       throw e;
     }
@@ -465,22 +579,17 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
         try {
           rollbackRef(dir, parent, hash);
           rmSync(join(dir, '.git', PENDING_PUB), { force: true });
-          fsyncDir(join(dir, '.git'));
+          fsyncDir(join(dir, '.git'), false);
         } catch (rbErr) {
           console.error(`failed to roll back ${dir} after publication error; WAL retained for recovery`, rbErr);
         }
         throw e;
       }
       rmSync(join(dir, '.git', PENDING_PUB), { force: true });
-      fsyncDir(join(dir, '.git'));
+      fsyncDir(join(dir, '.git'), false);
     }
     // Commit and authoritative log entry are now durable: cache refresh and index sync are best-effort.
-    try {
-      writeFileSync(`${cache}.tmp`, JSON.stringify(Object.fromEntries(now)), 'latin1');
-      renameSync(`${cache}.tmp`, cache);
-    } catch {
-      rmSync(`${cache}.tmp`, { force: true });
-    }
+    try { await saveSeen(cache, now, false); } catch {}
     try { await git(dir, 'read-tree', hash); } catch {}
     return hash;
   }
@@ -495,13 +604,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   if (fed && !['EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(fed.code!)) throw fed;
   if (res.code !== 0 || res.signal) throw new Error(`git fast-import failed: ${err.trim() || res.signal || res.code}`);
   const hash = await git(dir, 'rev-parse', 'refs/heads/main');
-  try {
-    writeFileSync(`${cache}.tmp`, JSON.stringify(Object.fromEntries(now)), 'latin1');
-    renameSync(`${cache}.tmp`, cache);
-  } catch (e) {
-    rmSync(`${cache}.tmp`, { force: true });
-    throw e;
-  }
+  await saveSeen(cache, now, true);
   // An index of the commit, so a run's git diff and git status show what changed since.
   await git(dir, 'read-tree', hash);
   return hash;

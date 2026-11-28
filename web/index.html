@@ -449,7 +449,7 @@ function renderSide() {
 
 function lastDone() { return data.log.findLast(e => e.op === 'done'); }
 // A deleted instance's delete entry, the only one its log keeps.
-function gone() { return data?.doc.status === 'deleted' ? data.log[0] : null; }
+function gone() { return data?.doc.status === 'deleted' ? (data.log.find(e => e.op === 'delete') ?? { by: '', at: '' }) : null; }
 
 const stepText = s => `${s.do}${s.target ? ` ${s.target}` : ''}${s.value !== undefined ? ` = "${s.value}"` : ''}`;
 
@@ -461,7 +461,7 @@ function renderBar() {
   h += `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'open note')) : 'Notes'}</button>` : ''}</div><h1>${data && !gone() ? `<span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}` : esc(cur?.i?.label ?? 'No instance')}${data && !gone() ? owner() + `<span class="reacts">${reactHtml()}</span>` : ''}</h1></div>`;
   if (data) {
     const d = lastDone(), talk = data.waiting.length;
-    const state = gone() ? `Deleted by ${esc(nameOf(gone().by))} · ${when(gone().at)}`
+    const state = gone() ? (gone().by ? `Deleted by ${esc(nameOf(gone().by))} · ${when(gone().at)}` : 'Deleting…')
       : archived() ? 'Archived · read-only' : data.doc.status !== 'open' ? `${data.doc.status === 'closed' ? 'Closed' : 'Abandoned'} · read-only`
       : data.run ? `<span class="spin"></span>Agent working · run ${data.run.n}${steers() ? '<button class="quiet" data-act="interrupt">Interrupt</button>' : ''}`
       : data.queued ? '\u29D7 Queued' : d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
@@ -727,11 +727,11 @@ function renderLog(force = false) {
     data.log.filter(e => e.op === 'withdraw' || e.op === 'signoff' || e.op === 'reject').map(e => `${e.op}:${e.on}`),
   ]);
   const permsChanged = $('#conv').dataset.perms !== permSig;
-  if (force || !drafting || permsChanged) {
+  if (!draft.posting && (force || !drafting || permsChanged)) {
     if (drafting && permsChanged) keepConvDrafts();
     put($('#conv'), conversationHtml());
     $('#conv').dataset.perms = permSig;
-  } else {
+  } else if (!draft.posting) {
     for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
     const comp = $('#conv > .compose');
     if (comp && ownsInst()) {
@@ -1959,16 +1959,25 @@ async function onAct(act, el) {
   if (act === 'comment' || act === 'reply-post') {
     const at = act === 'comment' ? null : el.closest('.reply'), box = at ? at.querySelector('textarea') : $('#newcomment'), text = box.value.trim();
     const picked = at ? at.querySelector('input[type=file]') : $('#newfiles');
-    if (!text) return;
+    if (!text || draft.posting) return;
     const instance = cur.i.id, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
     const qEl = $('#comment-quiet'), quiet = ownsInst() && !!(qEl ? qEl.checked : own.quiet);
-    if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
-    await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
-    box.value = '';
-    if (picked) thumbs(picked, new DataTransfer().files);
-    if (at) at.hidden = true;
-    own.replying.delete(+el.dataset.seq);
-    own.on = own.ref = null;
+    own.posting = at ? `reply:${el.dataset.seq}` : 'comment';
+    try {
+      if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
+      await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
+      box.value = '';
+      if (picked) thumbs(picked, new DataTransfer().files);
+      const liveBox = own === draft ? (at ? $(`#conv .post[data-seq="${el.dataset.seq}"] > .reply textarea`) : $('#newcomment')) : null;
+      if (liveBox && liveBox !== box) liveBox.value = '';
+      if (at) at.hidden = true;
+      delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
+      if (own.keptFiles) delete own.keptFiles[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newfiles'];
+      own.replying.delete(+el.dataset.seq);
+      own.on = own.ref = null;
+    } finally {
+      own.posting = null;
+    }
     await refresh();
   }
   if (act === 'approve' || act === 'reject') {

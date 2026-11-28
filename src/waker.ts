@@ -778,7 +778,7 @@ export function correct(inst: Instance, by: string, c: { kind: string; item?: st
   const f = c.see?.append(by, 'corrected', { ...run, inst: inst.id, label: inst.label, seq: e.seq, kind: c.kind, ...(c.item && { item: c.item }) });
   const who = by === 'agent' ? AGENT : { name: users()[by]?.name ?? by, email: by };
   for (const [i, m, x] of [[inst, `Correction: ${c.item ?? inst.label} is ${c.kind}${c.see ? `, see ${c.see.label}` : ''}`, e], [c.see, `Corrected: ${inst.label}${c.item ? ` ${c.item}` : ''} is ${c.kind}`, f]] as const)
-    if (i?.doc.status === 'closed') commit(i.dir, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
+    if (i?.doc.status === 'closed' && !i.closing) commit(i.dir, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
   return e;
 }
 
@@ -1286,12 +1286,12 @@ export function fire() {
     if (!authorized) {
       advanceWake(w, id, wake);
       changed = true;
-      if (siblingWake && knownInst && knownInst.doc.status !== 'open') {
-        console.log(`a sibling wake found ${named(t, knownInst.seriesId)}/${knownInst.label} ${knownInst.doc.status}, so it woke nothing`);
+      if (knownInst && knownInst.doc.status !== 'open') {
+        console.log(`a wake for ${named(t, knownInst.seriesId)}/${knownInst.label} found it ${knownInst.doc.status}, so it woke nothing`);
         continue;
       }
-      const reqTarget = siblingWake ? known : (t.series[target] ? undefined : target);
-      const reqLabel = siblingWake && knownInst ? knownInst.label : (label ?? instance(target).label);
+      const reqTarget = known ?? (t.series[target] ? undefined : target);
+      const reqLabel = knownInst ? knownInst.label : (label ?? instance(target).label);
       const dup = !!days && Object.values(w.requests).some(r => r.series === targetSeries && (reqTarget ? r.target === reqTarget : !r.target && r.label === reqLabel));
       if (!dup) w.requests[days ? newId() : id] = { series: targetSeries, label: reqLabel, ...(reqTarget && { target: reqTarget }), from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) };
       continue;

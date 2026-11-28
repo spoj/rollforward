@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
 import type { Entry } from './store.ts';
 import { appendLine, changes, replaceFile } from './system.ts';
@@ -322,7 +322,19 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, 
   const on = verdictTarget(entry);
   if (on !== undefined && b.notes.entries[on - 1]?.op !== 'note') throw new Error(`${dir}: verdict names no series note`);
   mkdirSync(dir, { recursive: true });
-  appendLine(messagesFile(dir), safeEntryJson(m), 0o600, sync || entry.op === 'signoff');
+  const durable = sync || entry.op === 'signoff';
+  if (durable && anchor.instance) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(eventsFile(dir, anchor.instance), 'r');
+      fsyncSync(fd);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+  appendLine(messagesFile(dir), safeEntryJson(m), 0o600, durable);
   b.messages.push(m);
   indexMessage(b, m);
   p?.update(entry);

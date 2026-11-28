@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
-import { appendMessage, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
+import { appendMessage, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, messagesFile, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
 import { commit, committed, pack, resolveMainSync, rollbackRef, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
@@ -462,7 +462,19 @@ export class Instance {
       this.mutated++;
       return m.entry;
     }
-    appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, Boolean(opts?.sync) || ['close', 'abandon'].includes(op));
+    const durable = Boolean(opts?.sync) || ['close', 'abandon'].includes(op);
+    if (durable) {
+      let fd: number | undefined;
+      try {
+        fd = openSync(messagesFile(this.series()), 'r');
+        fsyncSync(fd);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+      }
+    }
+    appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, durable);
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
     this.projection.update(e);
     this.mutated++;
@@ -525,21 +537,23 @@ export class Instance {
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
         closeSync(fd);
       }
-      hash = await commit(this.dir, by, `Close ${this.label}`, undefined, allow ? {
+      let snapMut = this.mutated;
+      hash = await commit(this.dir, by, `Close ${this.label}`, undefined, {
+        beforeStage: () => { snapMut = this.mutated; },
         allow: () => {
           if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-          allow();
+          if (this.mutated !== snapMut) throw new HttpError(409, `${this.label} changed while closing — retry`);
+          allow?.();
         },
-      } : undefined);
+      });
       await pack(this.dir);
       if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-      if (allow) {
-        try {
-          allow();
-        } catch (e) {
-          if (hash) try { rollbackRef(this.dir, prevHead, hash); } catch {}
-          throw e;
-        }
+      try {
+        if (this.mutated !== snapMut) throw new HttpError(409, `${this.label} changed while closing — retry`);
+        allow?.();
+      } catch (e) {
+        if (hash) try { rollbackRef(this.dir, prevHead, hash); } catch {}
+        throw e;
       }
       // Persist the terminal audit event durably before screen.json: once logged, the close is final and never rolls back or reopens.
       try {
