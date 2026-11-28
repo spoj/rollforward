@@ -51,12 +51,19 @@ before(async () => {
     mkdirSync(join(inst, 'upload'));
     writeFileSync(join(inst, 'instance.json'), JSON.stringify({ label, series: 'history' }));
     writeFileSync(join(inst, 'screen.json'), JSON.stringify({ rev: 1, status: 'open', items: [] }));
-    writeFileSync(join(inst, 'log.jsonl'), [
+    const entries: object[] = [
       { by: colleague, op: 'create', logins: [] },
       { by: 'server', op: 'run', run: 1, runner: 'executor@demo.test', initiator: 'initiator@demo.test', upto: 1 },
       { by: 'server', op: 'done', run: 1, seen: 1, cost: 0.25, aborted: false },
       { by: 'agent', op: 'comment', thread: 'c4', text: 'Approve content?', ask: 'proposal', to: colleague, run: 1 },
-    ].map((e, i) => JSON.stringify({ seq: i + 1, at, ...e }) + '\n').join(''));
+    ];
+    if (id === 'historical-current') {
+      entries.push(
+        { by: 'agent', op: 'comment', thread: 'c5', text: 'Approve stamped content?', ask: 'proposal', to: colleague, run: 1, authorityOwner: alice, authorityEpoch: 1 },
+        { by: 'agent', op: 'comment', thread: 'c6', text: 'Need confirmation?', ask: 'question', to: colleague, run: 1, authorityOwner: alice, authorityEpoch: 1 },
+      );
+    }
+    writeFileSync(join(inst, 'log.jsonl'), entries.map((e, i) => JSON.stringify({ seq: i + 1, at, ...e }) + '\n').join(''));
   }
   const caused = join(root, 'instances', 'caused');
   mkdirSync(join(caused, 'working'), { recursive: true });
@@ -152,9 +159,10 @@ test('non-owners cannot create instances, comment, upload, or react inside an in
   assert.deepEqual(await notices(), []);
   const historical = (await json('/api')).flatMap(w => w.series).find(s => s.id === 'history').instances.find(i => i.id === 'historical');
   assert.equal(historical.asks.some(a => a.started), false, 'a run has read the historical creation');
-  assert.equal((await request('POST', '/api/instances/historical/react', { on: 4, up: true }, colleague)).status, 403);
-  await ok('POST', '/api/instances/historical/react', { on: 4, up: true }, alice);
-  assert.deepEqual((await json('/api/instances/historical', colleague)).waiting, [{ who: colleague, seq: 4 }], 'reacting and opening acknowledge no agent proposal');
+  assert.deepEqual((await json('/api/instances/historical', colleague)).waiting, [], 'unstamped legacy proposal does not wait on colleague');
+  assert.equal((await request('POST', '/api/instances/historical-current/react', { on: 5, up: true }, colleague)).status, 403);
+  await ok('POST', '/api/instances/historical-current/react', { on: 5, up: true }, alice);
+  assert.deepEqual((await json('/api/instances/historical-current', colleague)).waiting, [{ who: colleague, seq: 5 }, { who: colleague, seq: 6 }], 'reacting and opening acknowledge no agent proposal');
 });
 
 test('the old Waiting feed includes only open owner FYIs alongside the new notes feed', async () => {
@@ -255,10 +263,21 @@ test('only owner selects an explicit credential ceiling; additions preserve epoc
   assert.deepEqual(settings(sid).consent.logins, []);
 });
 
-test('a named collaborator can decide an unresolved legacy proposal while the authority is unchanged', async () => {
+test('a named collaborator can decide only an explicitly stamped current-epoch proposal, not an unstamped legacy one, and named answers are text-only', async () => {
   const path = '/api/instances/historical-current';
-  await ok('POST', path + '/signoff', { thread: 'c4' }, colleague);
-  assert.equal((await request('POST', path + '/comment', { thread: 'c4', text: 'A named collaborator reply' }, colleague)).status, 403);
+  const before = await json(path, colleague);
+  assert.deepEqual(before.waiting, [{ who: colleague, seq: 5 }, { who: colleague, seq: 6 }], 'only current-epoch stamped asks wait on colleague');
+  assert.deepEqual(before.decidableProposals, [5]);
+  assert.deepEqual(before.answerableAsks, [6]);
+  assert.equal((await request('POST', path + '/signoff', { thread: 'c4' }, colleague)).status, 409, 'unstamped legacy proposal cannot grant collaborator execution authority');
+  assert.equal((await json(path, colleague)).log.length, before.log.length, 'refused unstamped signoff appends nothing');
+  // Qualified named question answer rejects files (403) with zero log mutation, and accepts text-only reply.
+  const att = await (await fetch(base + path + '/attach?name=owner.txt', { method: 'POST', headers: { cookie: cookies[alice] }, body: 'owner-file' })).json() as { file: string };
+  assert.equal((await request('POST', path + '/comment', { thread: 'c6', text: 'With file', files: [att.file] }, colleague)).status, 403, 'named answer with files is refused');
+  assert.equal((await json(path, colleague)).log.length, before.log.length, 'refused file-bearing answer appends nothing');
+  await ok('POST', path + '/comment', { thread: 'c6', text: 'Text-only confirmation' }, colleague);
+  await ok('POST', path + '/signoff', { thread: 'c5' }, colleague);
+  assert.equal((await request('POST', path + '/comment', { thread: 'c5', text: 'A named collaborator reply' }, colleague)).status, 403);
   assert.equal((await request('POST', path + '/upload?name=note.txt', { text: 'Collaborator input' }, colleague)).status, 403);
   const detail = await json(path);
   assert.equal(detail.log.find(e => e.op === 'signoff').by, colleague);

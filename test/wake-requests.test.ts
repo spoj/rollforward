@@ -43,7 +43,7 @@ test('request provenance is canonical and survives a restart, while cross-series
     assert.equal(row.entry.requestId, id);
     assert.equal(row.entry.source, source.id);
     assert.equal(row.entry.label, label);
-    assert.deepEqual({ ...wakes().requests[id] }, { ...saved.requests[id], from: schedule.from, at: row.entry.at, text: schedule.text });
+    assert.deepEqual({ ...wakes().requests[id] }, { ...saved.requests[id], from: 'Workspace/Target/Author', at: row.entry.at, text: schedule.text });
   }
 });
 

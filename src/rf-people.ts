@@ -66,7 +66,7 @@ rf rename PATH NAME               an instance, a series or a workspace, by its p
 rf new task WORKSPACE [LABEL] [--creds OFFER,...|--clear] [--autonomous true|false] [--comment TEXT [--wake]]   a one-off task, Untitled until LABEL or its
                                   first comment names it; --wake starts its run on the comment; without --creds or --clear,
                                   no execution consent is granted; --clear explicitly permits work with no credentials
-rf new instance SERIES LABEL [--wake]   another instance; anyone in the workspace may create it; only the owner starts it with --wake
+rf new instance SERIES LABEL [--wake]   another instance; only the series owner creates it; --wake starts it
 rf new series PATH NAME           the task at PATH becomes the series NAME, itself its first instance
 rf new workspace NAME             yours to own, for admins and those they grant create
 rf archive PATH [--undo]          a workspace or a series leaves the sidebar, and nothing in it changes or runs, until --undo brings it back;

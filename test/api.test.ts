@@ -258,21 +258,35 @@ test('uploads and comment attachments are refused if their person loses workspac
   const sid = (await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'Files' }), b)).json()).id;
   for (const action of ['upload', 'attach']) await t.test(action, async () => {
     assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [bob] }))).status, 200);
+    const curS = (await json('/api')).find((w: { id: string }) => w.id === ws).series.find((s: { id: string }) => s.id === sid);
+    if (curS.owner !== bob) assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
     const id = (await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: action, quiet: true }), b)).json()).id;
     assert.equal((await call('POST', `/api/instances/${id}/${action}?name=blocked.bin&quiet`, 'nope')).status, 403, `non-owner ${action} refused before streaming`);
-    let release!: () => void, sent = false;
-    const held = new Promise<void>(ok => { release = ok; });
-    const body = new ReadableStream({ async pull(c) { if (!sent) { sent = true; c.enqueue(new Uint8Array(1 << 20)); } else { await held; c.close(); } } });
-    const request = fetch(`${base}/api/instances/${id}/${action}?name=${action}.bin&quiet`, { method: 'POST', body, duplex: 'half', headers: { cookie: b } } as RequestInit);
-    try {
-      for (let n = 0; !readdirSync(join(root, '.tmp')).some(f => statSync(join(root, '.tmp', f)).size === 1 << 20) && n < 200; n++) await new Promise(r => setTimeout(r, 25));
-      assert.equal(readdirSync(join(root, '.tmp')).length, 1);
-      assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [], force: true }))).status, 200);
-    } finally { release(); }
-    assert.equal((await request).status, 404, action);
-    assert.deepEqual(readdirSync(join(root, '.tmp')), []);
-    assert.deepEqual(readdirSync(join(root, 'instances', id, 'upload')), []);
-    assert.equal((await json(`/api/instances/${id}`)).log.some((e: { op: string }) => e.op === 'upload' || e.op === 'attach'), false);
+    for (const [mode, expectedStatus] of [['remove-visibility', 404], ['transfer-still-visible', 403], ['epoch-roundtrip', 409]] as const) {
+      assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [bob] }))).status, 200);
+      if ((await json(`/api/instances/${id}`)).owner.by !== bob)
+        assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
+      let release!: () => void, sent = false;
+      const held = new Promise<void>(ok => { release = ok; });
+      const body = new ReadableStream({ async pull(c) { if (!sent) { sent = true; c.enqueue(new Uint8Array(1 << 20)); } else { await held; c.close(); } } });
+      const request = fetch(`${base}/api/instances/${id}/${action}?name=${action}-${mode}.bin&quiet`, { method: 'POST', body, duplex: 'half', headers: { cookie: b } } as RequestInit);
+      try {
+        for (let n = 0; !readdirSync(join(root, '.tmp')).some(f => statSync(join(root, '.tmp', f)).size === 1 << 20) && n < 200; n++) await new Promise(r => setTimeout(r, 25));
+        assert.equal(readdirSync(join(root, '.tmp')).length, 1);
+        if (mode === 'remove-visibility') {
+          assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [], force: true }))).status, 200);
+        } else if (mode === 'transfer-still-visible') {
+          assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
+        } else {
+          assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
+          assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
+        }
+      } finally { release(); }
+      assert.equal((await request).status, expectedStatus, `${action} (${mode})`);
+      assert.deepEqual(readdirSync(join(root, '.tmp')), []);
+      assert.deepEqual(readdirSync(join(root, 'instances', id, 'upload')), []);
+      assert.equal((await json(`/api/instances/${id}`)).log.some((e: { op: string }) => e.op === 'upload' || e.op === 'attach'), false);
+    }
   });
   assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [], force: true }))).status, 200);
@@ -408,15 +422,16 @@ test("a legacy takeover keeps read history and named questions, but retires the 
   const c = sessionOf(await login(CAROL))!, e = sessionOf(await login(ERIN))!, path = '/api/instances/01d7a4e00003';
   assert.equal((await call('PUT', '/api/series/01d7a4e00002/credentials', JSON.stringify({ logins: [], autonomous: false }), c)).status, 200);
   const { waiting, standing, log, staleProposals, noteStates, noteNotices } = await json(path, c);
-  assert.deepEqual(waiting.map((w: { who: string; seq: number }) => [w.who, w.seq]), [[ERIN, 5]]);
+  assert.deepEqual(waiting, [], 'unstamped legacy collaborator question is not assigned as actionable Waiting work');
   assert.deepEqual(staleProposals, [6]);
+  assert.equal(log[4].text, 'Which account?', 'the unstamped legacy question stays visible in conversation history');
   assert.equal(log[5].text, 'Send the pack?', 'the retired proposal stays in the conversation');
   assert.equal((await call('POST', `${path}/signoff`, JSON.stringify({ thread: 'c6' }), c)).status, 409);
   assert.deepEqual(noteStates, { c8: { op: 'open' } }, 'already-read history does not become a note');
   assert.deepEqual(noteNotices.map(n => [n.id, n.by, n.kind]), [['c8', bob, 'open']], 'opening does not settle the migrated note');
   assert.deepEqual([standing, log.filter((e: { op: string; by: string }) => e.op === 'comment' && e.by !== 'agent').map((e: { note?: boolean }) => !!e.note)], [{ 8: 'note' }, [false, false, true]]);
   const asks = (await workspaces(c)).find((w: { id: string }) => w.id === '01d7a4e00001').series[0].instances.find((i: { id: string }) => i.id === '01d7a4e00003').asks;
-  assert.deepEqual(asks, [{ who: ERIN, kind: 'question' }], 'history and FYIs do not count as tasks');
+  assert.deepEqual(asks, [], 'unstamped legacy asks, history and FYIs do not count as actionable tasks');
   assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ thread: 'c5', text: 'The HSBC one.' }), e)).status, 403, 'unstamped legacy question has no collaborator write path; owner reissues');
   assert.equal((await call('POST', `${path}/abandon`, undefined, c)).status, 200);
 });
@@ -1490,7 +1505,7 @@ test('rf close --as-series closes before promoting: a refused close leaves the t
   await call('PUT', `/api/workspaces/${workspace}`, JSON.stringify({ members: [bob] }));
   const { id, instance } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace, single: true }), sessionOf(await login(bob))!)).json();
   const path = 'Closing/Untitled/Untitled';
-  await assert.rejects(rf('close', path, '--as-series', 'Monthly'), fails(1, /: 403 only the series owner, bob@demo\.test, closes it/));
+  await assert.rejects(rf('close', path, '--as-series', 'Monthly'), fails(1, /: 403 only the series owner, bob@demo\.test, can close it/));
   const task = (await named('Closing')).series.find((s: { id: string }) => s.id === id);
   assert.deepEqual([task.name, task.single, task.instances[0].status], ['Untitled', true, 'open']);
   assert.deepEqual((await json(`/api/instances/${instance}`)).log.map((e: { op: string }) => e.op), ['create']);
@@ -2572,13 +2587,30 @@ test('series rename, archive/restore, promote, and instance rename require serie
   assert.equal((await call('POST', `/api/series/${sid}/notes`, JSON.stringify({ text: 'Colleague request', request: true }), c)).status, 200, 'collaborator can mark series note as request');
   assert.equal((await json(`/api/instances/${tinst}`)).log.some((e: any) => e.op === 'run'), false, 'series notes never start a run');
 
-  // Unowned series refuses all instance writes with 403 naming workspace managers, while Series Notes still works.
-  const { id: unownedSid } = await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'Unowned' }), b)).json();
+  // Unowned series refuses all instance writes with 403 naming workspace managers, while Series Notes and owner assignment work.
+  const { id: unownedSid } = await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'Unowned', logins: [], autonomous: false }), b)).json();
+  const { id: uOpen } = await (await call('POST', `/api/series/${unownedSid}`, JSON.stringify({ label: 'UOpen', quiet: true }), b)).json();
+  const { id: uClosed } = await (await call('POST', `/api/series/${unownedSid}`, JSON.stringify({ label: 'UClosed', quiet: true }), b)).json();
+  assert.equal((await call('POST', `/api/instances/${uClosed}/close`, JSON.stringify({ quiet: true }), b)).status, 200);
   writeFileSync(join(root, 'series', unownedSid, 'series.json'), JSON.stringify({ version: 1, epoch: 1, since: new Date().toISOString() }));
-  const unownedNew = await call('POST', `/api/series/${unownedSid}`, JSON.stringify({ label: 'U1', quiet: true }), b);
-  assert.equal(unownedNew.status, 403);
-  assert.match(await unownedNew.text(), new RegExp(adminEmail.replace('.', '\\.')));
+  const mgrRe = new RegExp(adminEmail.replace('.', '\\.'));
+  for (const [label, res] of [
+    ['create', await call('POST', `/api/series/${unownedSid}`, JSON.stringify({ label: 'U1', quiet: true }), b)],
+    ['comment', await call('POST', `/api/instances/${uOpen}/comment`, JSON.stringify({ text: 'Nope' }), b)],
+    ['upload', await call('POST', `/api/instances/${uOpen}/upload?name=u.txt&quiet`, 'x', b)],
+    ['attach', await call('POST', `/api/instances/${uOpen}/attach?name=a.txt`, 'x', b)],
+    ['react', await call('POST', `/api/instances/${uOpen}/react`, JSON.stringify({ up: true }), b)],
+    ['close', await call('POST', `/api/instances/${uOpen}/close`, JSON.stringify({ quiet: true }), b)],
+    ['abandon', await call('POST', `/api/instances/${uOpen}/abandon`, JSON.stringify({}), b)],
+    ['correct', await call('POST', `/api/instances/${uClosed}/correct`, JSON.stringify({ kind: 'wrong', text: 'Nope' }))],
+    ['reject', await call('POST', `/api/instances/${uOpen}/reject`, JSON.stringify({ thread: 'c2', text: 'Nope' }), c)],
+    ['signoff', await call('POST', `/api/instances/${uOpen}/signoff`, JSON.stringify({ thread: 'c2', text: 'Nope' }), c)],
+  ] as const) {
+    assert.equal(res.status, 403, `unowned ${label} refused`);
+    assert.match(await res.text(), mgrRe, `unowned ${label} names workspace manager`);
+  }
   assert.equal((await call('POST', `/api/series/${unownedSid}/notes`, JSON.stringify({ text: 'Note on unowned series' }), c)).status, 200);
+  assert.equal((await call('PUT', `/api/series/${unownedSid}/owner`, JSON.stringify({ owner: bob }))).status, 200, 'manager can still assign owner on unowned series');
 
   // Archiving the workspace prevents restoring a child archived series while the workspace remains archived.
   assert.equal((await call('PUT', `/api/series/${sid}`, JSON.stringify({ archived: true }), b)).status, 200);

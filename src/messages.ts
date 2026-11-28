@@ -17,7 +17,7 @@ function conflicts(a: Proof, b: Proof) {
 }
 
 // A later boundary retires every proposal, including those made before authority was stamped. It does not establish their old authority.
-export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.length): Proof & { stale: boolean } {
+export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.length): Proof & { stale: boolean; explicit: boolean } {
   const run = e.by === 'agent' && e.ask && e.run !== undefined
     ? log.findLast(r => r.seq < e.seq && r.op === 'run' && r.run === e.run) : undefined;
   const lease = (run?.authority ?? {}) as Proof;
@@ -27,13 +27,14 @@ export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.len
   const after = log.findLast(r => r.seq > e.seq && r.seq <= upto && r.op === 'authority') as Proof | undefined;
   const stamp: Proof = { owner: e.authorityOwner as Proof['owner'], epoch: e.authorityEpoch as Proof['epoch'] };
   const stampedEpoch = stamp.epoch ?? lease.epoch;
+  const explicit = stampedEpoch !== undefined;
   const before = boundary?.epoch !== undefined && stampedEpoch !== undefined && boundary.epoch < stampedEpoch ? undefined : boundary;
   const owner = stamp.owner !== undefined ? stamp.owner : lease.owner ?? before?.owner;
   const epoch = stampedEpoch ?? before?.epoch;
   const workspace = lease.workspace ?? before?.workspace;
   const proof = { ...(owner !== undefined && { owner }), ...(epoch !== undefined && { epoch }), ...(workspace !== undefined && { workspace }) };
   const proposal = e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true);
-  return { ...proof, stale: crossed || conflicts(stamp, lease) || !!before && conflicts(proof, before) || !!after && (proposal || conflicts(proof, after)) };
+  return { ...proof, explicit, stale: crossed || conflicts(stamp, lease) || !!before && conflicts(proof, before) || !!after && (proposal || conflicts(proof, after)) };
 }
 
 export function currentMessage(log: readonly Entry[], e: Entry, current: Current) {
@@ -41,6 +42,27 @@ export function currentMessage(log: readonly Entry[], e: Entry, current: Current
   // A transfer may already be saved in series.json when a restart interrupts writing the instance's boundary.
   if ((current.epoch ?? 0) > 1 && proof.epoch === undefined && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)) return false;
   return !proof.stale && !conflicts(proof, { owner: current.by || null, epoch: current.epoch, workspace: current.workspace });
+}
+
+function hasCurrentExplicitAuthority(log: readonly Entry[], e: Entry, current: Current): boolean {
+  if (!current.by || current.epoch === undefined) return false;
+  const proof = messageAuthority(log, e);
+  if (!proof.explicit || proof.stale || proof.epoch !== current.epoch) return false;
+  if (proof.owner !== current.by) return false;
+  if (proof.workspace !== undefined && current.workspace !== undefined && proof.workspace !== current.workspace) return false;
+  return true;
+}
+
+export function qualifiedNamedAnswer(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current): boolean {
+  if (!current.by || !ask || ask.op !== 'comment' || ask.by !== 'agent') return false;
+  if (ask.ask !== 'question' || ask.to !== by || ask.seq <= copied) return false;
+  return hasCurrentExplicitAuthority(log, ask, current) && !answered(log, ask, log.length, current.by);
+}
+
+export function qualifiedNamedDecision(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current): boolean {
+  if (!current.by || !ask || ask.op !== 'comment' || ask.by !== 'agent') return false;
+  if (ask.ask !== 'proposal' || ask.to !== by || ask.noteFor || ask.execpolicy || ask.seq <= copied) return false;
+  return hasCurrentExplicitAuthority(log, ask, current) && !answered(log, ask, log.length, current.by);
 }
 
 function replyTarget(log: readonly Entry[], e: Entry) {
@@ -78,6 +100,11 @@ export function answers(inst: History, e: Entry, current?: Current): Entry | und
     const asked = messageAuthority(log, ask, e.seq), replied = messageAuthority(log, e, e.seq);
     if (ask.ask === 'question' || asked.stale || replied.stale || conflicts(asked, replied)) return undefined;
   }
+  if (current && e.by !== current.by) {
+    if (!hasCurrentExplicitAuthority(log, ask, current)) return undefined;
+    if (e.op === 'comment' && ask.ask !== 'question') return undefined;
+    if (e.op !== 'comment' && (ask.ask !== 'proposal' || ask.noteFor || ask.execpolicy)) return undefined;
+  }
   return (!current || currentMessage(log, ask, current) && currentMessage(log, e, current)) &&
     !answered(log, ask, e.seq - 1, current?.by) ? ask : undefined;
 }
@@ -101,7 +128,11 @@ export function waitsOn(inst: History, owner: string, opened: number, runSeen: n
     inst.log.findLast(e => e.by === owner && ['create', 'comment', 'upload', 'attach', 'signoff', 'reject', 'react', 'rename', 'interrupt', 'promote'].includes(e.op))?.seq ?? 0);
   const now = { ...current, by: owner };
   return inst.log.filter(e => e.seq > inst.copied && (e.by === 'agent'
-    ? e.op === 'comment' && (e.ask ? currentMessage(inst.log, e, now) : e.note && !current) && !answered(inst.log, e, inst.log.length, owner)
+    ? e.op === 'comment' && (e.ask
+      ? (current && typeof e.to === 'string' && e.to !== owner
+        ? (e.ask === 'question' ? qualifiedNamedAnswer(inst.log, inst.copied, e.to, e, now) : qualifiedNamedDecision(inst.log, inst.copied, e.to, e, now))
+        : currentMessage(inst.log, e, now) && !answered(inst.log, e, inst.log.length, owner))
+      : e.note && !current && !answered(inst.log, e, inst.log.length, owner))
     : e.seq > read && e.by !== owner && isPerson(e) && ['create', 'comment', 'upload'].includes(e.op) &&
       (e.op !== 'comment' || !e.informs && (!current || answers(inst, e, now)?.to === e.by))))
     .map(e => ({ who: e.by === 'agent' ? (e.to as string | undefined) ?? owner : owner, e })).filter(({ who }) => !!who);

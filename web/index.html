@@ -659,7 +659,7 @@ function logText(e) {
   }[e.op]?.() ?? `${w} ${esc(e.op)}`;
 }
 
-const canDecideProposal = e => !data.staleProposals?.includes(e.seq) && (data.owner.by === me.email || (!e.noteFor && !e.execpolicy && e.to === me.email));
+const canDecideProposal = e => ownsInst() ? !data.staleProposals?.includes(e.seq) : !!data.decidableProposals?.includes(e.seq);
 
 // Threads and expired logins that need you, with nonblocking note notices alongside.
 function renderNeeds() {
@@ -667,7 +667,7 @@ function renderNeeds() {
   put($('#draining'), me.draining == null ? '' : `An update is waiting for ${plural(me.draining, 'run')} to finish; new runs start after it.`);
   const held = data?.owner.by === me.email ? (data.held ?? []).map(l => data.log.findLast(e => e.op === 'expired' && !e.left && e.login === l && e.runner === me.email)).filter(Boolean) : [];
   const act = (e, mode, name) => `<button class="btn ${mode === 'reply' ? 'reply-to' : ''}" data-act="reply" data-mode="${mode}" data-seq="${e.seq}">${name}</button>`;
-  const h = (data ? data.waiting.filter(w => w.who === me.email).map(w => data.log[w.seq - 1]) : []).map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(firstLine(e.text))}</span>`
+  const h = (data ? data.waiting.filter(w => w.who === me.email).map(w => data.log[w.seq - 1]).filter(Boolean) : []).map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(firstLine(e.text))}</span>`
     + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
       : e.ask === 'proposal' || e.ask === true ? (canDecideProposal(e) ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`)
       : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + '</div>').join('')
@@ -713,10 +713,21 @@ function renderLog(force = false) {
     + (!ui.audit ? `<span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span>` : '')
     + '<button class="x" data-act="panel" title="Close">\u00D7</button>');
   $('#conv').hidden = ui.audit;
-  const ownerBoxChanged = Boolean($('#newcomment')) !== canExec();
-  if (force || !drafting || ownerBoxChanged) {
-    if (drafting && ownerBoxChanged) keepConvDrafts();
+  const permSig = JSON.stringify([
+    canExec(),
+    data.owner.by ?? '',
+    data.doc.status,
+    data.answerableAsks ?? [],
+    data.decidableProposals ?? [],
+    data.staleProposals ?? [],
+    data.waiting.filter(w => w.who === me.email).map(w => w.seq),
+    data.log.filter(e => e.op === 'withdraw' || e.op === 'signoff' || e.op === 'reject').map(e => `${e.op}:${e.on}`),
+  ]);
+  const permsChanged = $('#conv').dataset.perms !== permSig;
+  if (force || !drafting || permsChanged) {
+    if (drafting && permsChanged) keepConvDrafts();
     put($('#conv'), conversationHtml());
+    $('#conv').dataset.perms = permSig;
   } else {
     for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
     const comp = $('#conv > .compose');
@@ -996,7 +1007,7 @@ function conversationHtml() {
     + (!data.starts ? '<div class="sub">Save series credentials to start runs</div>' : '')
     + `<textarea id="newcomment" rows="3" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread'}"></textarea><input type="file" id="newfiles" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button>${data.starts ? `<label class="note-request"><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Stage without starting a run</label>` : ''}</div></div>`;
   else if (open) h += `<div class="compose view-only"><div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. View-only here — leave feedback or requests in Series Notes.` : 'No series owner selected. Leave feedback or requests in Series Notes.'}</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Open Series Notes</button></div></div>`;
-  if (data.doc.status === 'closed' && !archived() && steers()) h += '<div class="compose"><div><button class="btn" data-act="correct">Add a correction</button></div></div>';
+  if (data.doc.status === 'closed' && !archived() && data.owner.by && steers()) h += '<div class="compose"><div><button class="btn" data-act="correct">Add a correction</button></div></div>';
   return h;
 }
 
@@ -1036,7 +1047,7 @@ function renderCard() {
   if (item.file) h += `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button><a class="btn" href="${fileUrl(item.file)}">Download</a>`;
   if (canExec() && !wide) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">Upload…</button>`;
   if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
-  if (data.doc.status === 'closed' && !archived() && steers()) h += `<button class="btn" data-act="correct" data-item="${esc(item.id)}">Correct\u2026</button>`;
+  if (data.doc.status === 'closed' && !archived() && data.owner.by && steers()) h += `<button class="btn" data-act="correct" data-item="${esc(item.id)}">Correct\u2026</button>`;
   h += `<button class="btn primary" data-act="uncard" style="margin-left:auto">Close</button></div>`;
   put(card, h);
   card.hidden = false;
@@ -1944,7 +1955,7 @@ async function onAct(act, el) {
     const picked = at ? at.querySelector('input[type=file]') : $('#newfiles');
     if (!text) return;
     const instance = cur.i.id, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
-    const qEl = $('#comment-quiet'), quiet = !at && !!(qEl ? qEl.checked : own.quiet);
+    const qEl = $('#comment-quiet'), quiet = ownsInst() && !!(qEl ? qEl.checked : own.quiet);
     if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
     await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
     box.value = '';

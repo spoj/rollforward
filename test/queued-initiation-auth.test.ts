@@ -5,8 +5,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-for (const mode of ['new-instance', 'request-series', 'request-instance']) for (const change of ['token', 'session', 'unchanged']) {
-  test(`${mode} revalidates its queued initiation credential: ${change}`, () => {
+const cases: [string, string][] = [
+  ...['new-instance', 'request-series', 'request-instance'].flatMap(mode => ['token', 'session', 'unchanged'].map(change => [mode, change] as [string, string])),
+  ['new-instance', 'transfer'],
+  ['new-instance', 'epoch-roundtrip'],
+  ['new-instance', 'move-workspace'],
+];
+for (const [mode, change] of cases) {
+  test(`${mode} revalidates its queued initiation authority: ${change}`, () => {
     const root = mkdtempSync(join(tmpdir(), 'rf-queued-initiation-'));
     try {
       execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
@@ -29,13 +35,14 @@ for (const mode of ['new-instance', 'request-series', 'request-instance']) for (
           auth.recheckRequest(req);
           if (req.url === path) admitted.resolve();
         } } });
-        const { initSystem, saveTree, writeJson } = await import('./src/system.ts');
+        const { initSystem, saveTree, writeJson, tree } = await import('./src/system.ts');
         const { openStore, createInstance, labels, instance, seriesDir } = await import('./src/store.ts');
         const { appendMessage } = await import('./src/message-store.ts');
         const { ownSeries } = await import('./test/owner-fixture.ts');
         initSystem(root); openStore(root);
-        writeJson('users.json', { [owner]: { role: 'admin' } });
-        saveTree({ workspaces: { w: { name: 'Work', owners: [owner], members: [] } }, series: { s: { name: 'Series', workspace: 'w' } } });
+        const bob = 'bob@demo.test';
+        writeJson('users.json', { [owner]: { role: 'admin' }, [bob]: { role: 'user' } });
+        saveTree({ workspaces: { w: { name: 'Work', owners: [owner], members: [bob] }, w2: { name: 'Work2', owners: [owner], members: [bob] } }, series: { s: { name: 'Series', workspace: 'w' } } });
         ownSeries('s', owner, [], true);
         const waker = await import('./src/waker.ts');
         const entered = Promise.withResolvers(), release = Promise.withResolvers();
@@ -71,17 +78,22 @@ for (const mode of ['new-instance', 'request-series', 'request-instance']) for (
         assert.equal(responded, false, 'initiation must be queued after its original credential check');
         if (change === 'token') assert.equal((await fetch(base + '/tokens/' + tokenId, { method: 'DELETE', headers: { cookie } })).status, 200);
         if (change === 'session') auth.signOutEverywhere(owner);
-        assert.equal((await fetch(base + '/api', { headers })).status, change === 'unchanged' ? 200 : 401);
+        if (change === 'transfer') ownSeries('s', bob, [], false, 2);
+        if (change === 'epoch-roundtrip') ownSeries('s', owner, [], true, 3);
+        if (change === 'move-workspace') { const cur = tree(); cur.series.s.workspace = 'w2'; saveTree(cur); }
+        const expected = change === 'unchanged' ? 200 : change === 'transfer' ? 403 : (change === 'epoch-roundtrip' || change === 'move-workspace') ? 409 : 401;
+        if (change === 'token' || change === 'session' || change === 'unchanged')
+          assert.equal((await fetch(base + '/api', { headers })).status, change === 'unchanged' ? 200 : 401);
         const beforeLabels = labels('s');
         const files = [root + '/.rf/wakes.json', ...beforeLabels.flatMap(l => [instance(l.id).dir + '/screen.json', instance(l.id).dir + '/log.jsonl'])];
         const before = files.map(file => readFileSync(file, 'utf8'));
         release.resolve();
         assert.equal((await blocked).status, 200);
         const result = await response, detail = await result.text();
-        assert.equal(result.status, change === 'unchanged' ? 200 : 401, detail);
+        assert.equal(result.status, expected, detail);
         if (change !== 'unchanged') {
-          assert.deepEqual(labels('s'), beforeLabels, 'revoked initiation must not create an instance');
-          assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), before, 'revoked initiation must not change requests, wakes or existing instance files');
+          assert.deepEqual(labels('s'), beforeLabels, 'invalidated initiation must not create an instance');
+          assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), before, 'invalidated initiation must not change requests, wakes or existing instance files');
         } else {
           const inst = instance(JSON.parse(detail).id);
           assert.ok(pending(inst, 0).some(e => e.authority?.owner === owner), 'valid queued initiation retains executable owner authority');

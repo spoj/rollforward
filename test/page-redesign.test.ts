@@ -109,6 +109,7 @@ test('only the current owner sees controls for a request-linked proposal, includ
 
     detail.owner.by = series.owner = 'alice@demo.test';
     detail.waiting[0].who = series.owner;
+    detail.decidableProposals = [3];
     await page.evaluate(() => refresh());
     assert.equal(await page.locator(controls + ' [data-mode=approve]').isVisible(), false);
     assert.equal(await page.locator(draft).isVisible(), false);
@@ -117,6 +118,7 @@ test('only the current owner sees controls for a request-linked proposal, includ
     assert.equal(await page.locator('#conv .post[data-seq="4"] > .pa [data-mode=approve]').isVisible(), false, 'unaddressed proposals are owner-only');
 
     detail.owner.by = series.owner = detail.waiting[0].who = person;
+    detail.decidableProposals = [];
     await page.evaluate(() => refresh());
     assert.equal(await page.inputValue(draft), 'A rejection draft');
     await page.click(controls + ' [data-mode=approve]');
@@ -1325,7 +1327,7 @@ test('non-owner sees view-only strip and text-only Reply solely on qualified ans
     responses['/api/instances/i1/comment'] = 'ok';
     responses['/api/messages'] = 'ok';
 
-    // Owner sees #comment-quiet when data.starts is true and sends quiet: true when checked.
+    // Owner sees #comment-quiet when data.starts is true and sends quiet: true on BOTH top-level comments and inline replies.
     await page.evaluate(() => refresh());
     await page.waitForSelector('#comment-quiet');
     await page.check('#comment-quiet');
@@ -1334,6 +1336,11 @@ test('non-owner sees view-only strip and text-only Reply solely on qualified ans
     await page.waitForFunction(() => (document.querySelector('#newcomment') as HTMLTextAreaElement)?.value === '');
     const ownerPost = requests.find(r => r.path === '/api/messages' && r.method === 'POST');
     assert.deepEqual(ownerPost?.body, { instance: 'i1', text: 'Staged owner note', files: [], quiet: true });
+    await page.click('#conv .post[data-seq="2"] > .pa [data-act=reply]');
+    await page.fill('#conv .post[data-seq="2"] > .reply textarea', 'Staged owner reply');
+    await page.click('#conv .post[data-seq="2"] [data-act=reply-post]');
+    await page.waitForFunction(() => !document.querySelector('#conv .post[data-seq="2"] [data-act=reply-post][aria-busy]'));
+    assert.ok(requests.some(r => r.path === '/api/messages' && r.method === 'POST' && JSON.stringify(r.body) === JSON.stringify({ instance: 'i1', thread: 'c2', text: 'Staged owner reply', files: [], quiet: true })), 'owner inline reply respects checked Stage without starting a run');
 
     // Switch to non-owner: view-only compose, read-only reactions, no Add files, and text-only Reply solely on seq 2.
     detail.owner.by = series.owner = 'alice@demo.test';
@@ -1351,5 +1358,15 @@ test('non-owner sees view-only strip and text-only Reply solely on qualified ans
     await page.click('#conv .post[data-seq="2"] [data-act=reply-post]');
     await page.waitForFunction(() => !document.querySelector('#conv .post[data-seq="2"] [data-act=reply-post][aria-busy]'));
     assert.ok(requests.some(r => r.path === '/api/messages' && r.method === 'POST' && JSON.stringify(r.body) === JSON.stringify({ instance: 'i1', thread: 'c2', text: 'Confirmed at 120k', files: [] })), 'text-only non-owner reply posts cleanly without file input');
+
+    // Live draft permission invalidation: withdrawing seq 2 while non-owner has an open draft removes Reply controls immediately.
+    await page.click('#conv .post[data-seq="2"] > .pa [data-act=reply]');
+    await page.fill('#conv .post[data-seq="2"] > .reply textarea', 'Draft before withdraw');
+    detail.answerableAsks = [];
+    detail.waiting = detail.waiting.filter(w => w.seq !== 2);
+    detail.log.push({ seq: 4, at, by: 'agent', op: 'withdraw', thread: 'c2', on: 2, text: 'No longer needed' });
+    await page.evaluate(() => refresh());
+    assert.equal(await page.locator('#conv .post[data-seq="2"] > .reply').count(), 0, 'withdrawn ask removes obsolete reply box even while drafting');
+    assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa [data-act=reply]').count(), 0);
   } finally { await page.close(); }
 });

@@ -86,10 +86,11 @@ for (const autonomous of [false, true]) describe(`standing with autonomous conse
   });
 
   test('named replies, approvals and rejections start runs under the owner consent', async () => {
-    const i = make(autonomous), ask = i.append('agent', 'comment', { thread: 'c2', text: 'Which rate?', ask: 'question', to: bob });
-    const proposal = i.append('agent', 'comment', { thread: 'c3', text: 'Send it?', ask: 'proposal', to: bob });
+    const i = make(autonomous), stamp = { authorityOwner: alice, authorityEpoch: authority(i).epoch };
+    const ask = i.append('agent', 'comment', { thread: 'c2', text: 'Which rate?', ask: 'question', to: bob, ...stamp });
+    const proposal = i.append('agent', 'comment', { thread: 'c3', text: 'Send it?', ask: 'proposal', to: bob, ...stamp });
     assert.deepEqual(standing(i, i.append(bob, 'signoff', { thread: 'c3', on: proposal.seq, commit: 'x' })), { word: 'answer', starts: true });
-    const rejected = i.append('agent', 'comment', { thread: 'c5', text: 'Use this?', ask: 'proposal', to: bob });
+    const rejected = i.append('agent', 'comment', { thread: 'c5', text: 'Use this?', ask: 'proposal', to: bob, ...stamp });
     assert.deepEqual(standing(i, i.append(bob, 'reject', { thread: 'c5', on: rejected.seq })), { word: 'answer', starts: true });
     const reply = i.append(bob, 'comment', { thread: 'c2', parent: ask.seq, text: 'The new one.' });
     assert.deepEqual(standing(i, reply), { word: 'answer', starts: true });
@@ -141,7 +142,7 @@ for (const autonomous of [false, true]) describe(`standing with autonomous conse
     i.append('server', 'done', { run: 1, seen: read.seq, cost: 0 });
     const before = i.append(bob, 'comment', { text: 'Cut off at the 25th.', quiet: true });
     const colleague = i.append(carol, 'comment', { text: 'The rate moved.', quiet: true });
-    const asked = i.append('agent', 'comment', { thread: 'c7', text: 'Which statement?', ask: 'question', to: carol });
+    const asked = i.append('agent', 'comment', { thread: 'c7', text: 'Which statement?', ask: 'question', to: carol, authorityOwner: bob, authorityEpoch: authority(i).epoch });
     setWake(i.id, { at: new Date().toISOString(), from: bob });
     saveSeriesSettings(i.series(), { version: 1, owner: alice, epoch: authority(i).epoch + 1, since: new Date().toISOString() });
     i.append('server', 'authority', { owner: alice, epoch: seriesSettings(i.series()).epoch, workspace: 'w', actor: bob });
@@ -151,7 +152,9 @@ for (const autonomous of [false, true]) describe(`standing with autonomous conse
     i.append('server', 'authority', { owner: alice, epoch: authority(i).epoch, workspace: 'w', actor: bob });
     assert.equal(standing(i, { ...read, quiet: undefined }), undefined);
     for (const e of [before, colleague]) assert.deepEqual(standing(i, { ...e, quiet: undefined }), { word: 'note', starts: false });
-    assert.deepEqual(standing(i, i.append(carol, 'comment', { thread: 'c7', parent: asked.seq, text: 'HSBC.' })), { word: 'answer', starts: true });
+    assert.deepEqual(standing(i, i.append(carol, 'comment', { thread: 'c7', parent: asked.seq, text: 'HSBC.' })), { word: 'note', starts: false }, 'pre-transfer question cannot start a run under the new owner');
+    const reasked = i.append('agent', 'comment', { thread: 'c10', text: 'Which statement now?', ask: 'question', to: carol, authorityOwner: alice, authorityEpoch: authority(i).epoch });
+    assert.deepEqual(standing(i, i.append(carol, 'comment', { thread: 'c10', parent: reasked.seq, text: 'HSBC.' })), { word: 'answer', starts: true });
     assert.match(message(i, 2, i.log, true), /"text":"Cut off at the 25th\.".*"note":true/);
     kick(i);
     for (let k = 0; k < 40 && runs(i) < 2; k++) await new Promise(r => setTimeout(r, 50));
@@ -203,15 +206,15 @@ test('withdrawn, answered, plain and pre-copy asks do not grant answer standing'
   const afterWithdraw = i.append(bob, 'comment', { thread: 'c2', parent: withdrawn.seq, text: 'Use 9%.' });
   assert.deepEqual(standing(i, afterWithdraw), { word: 'note', starts: false });
   assert.match(message(i, 2, [afterWithdraw]), /"note":true/);
-  const asked = i.append('agent', 'comment', { thread: 'c3', text: 'Which bank?', ask: 'question', to: bob });
+  const asked = i.append('agent', 'comment', { thread: 'c3', text: 'Which bank?', ask: 'question', to: bob, authorityOwner: alice, authorityEpoch: authority(i).epoch });
   const first = i.append(bob, 'comment', { thread: 'c3', parent: asked.seq, text: 'HSBC.' });
   const second = i.append(bob, 'comment', { thread: 'c3', parent: asked.seq, text: 'Actually Citi.' });
   assert.deepEqual(standing(i, first), { word: 'answer', starts: true });
   assert.deepEqual(standing(i, second), { word: 'note', starts: false });
-  const plain = i.append('agent', 'comment', { thread: 'c4', text: 'FYI.', to: bob });
+  const plain = i.append('agent', 'comment', { thread: 'c4', text: 'FYI.', to: bob, authorityOwner: alice, authorityEpoch: authority(i).epoch });
   assert.deepEqual(standing(i, i.append(bob, 'comment', { thread: 'c4', parent: plain.seq, text: 'Noted.' })), { word: 'note', starts: false });
   const copy = make(false);
-  const oldAsk = copy.append('agent', 'comment', { thread: 'c2', text: 'Confirm?', ask: 'question', to: bob });
+  const oldAsk = copy.append('agent', 'comment', { thread: 'c2', text: 'Confirm?', ask: 'question', to: bob, authorityOwner: alice, authorityEpoch: authority(copy).epoch });
   copy.append(alice, 'close', { accepted: [`c${oldAsk.seq}`], commit: '0'.repeat(40) });
   copy.append(alice, 'duplicate', { from: 'old', logins: [] });
   assert.deepEqual(standing(copy, copy.append(bob, 'comment', { thread: 'c2', parent: oldAsk.seq, text: 'Change it.' })), { word: 'note', starts: false });
@@ -223,7 +226,7 @@ test('c845 to c846 and c857 to c861 and c870 preserve reply links and wait cutof
   const legacy = i.append('agent', 'comment', { thread: 't1', ask: true, to: bob, text: 'Which sample?' });
   assert.deepEqual(waits(), [[bob, legacy.seq]]);
   const oldReply = i.append(bob, 'comment', { thread: 't1', text: 'The first.' });
-  assert.deepEqual(standing(i, oldReply), { word: 'answer', starts: true });
+  assert.deepEqual(standing(i, oldReply), { word: 'note', starts: false }, 'unstamped legacy ask:true does not grant collaborator execution authority');
   i.append('server', 'done', { run: 1, seen: oldReply.seq });
 
   const next = (seq: number) => { while (i.log.length + 1 < seq) i.append('server', 'screen', { rev: 1 }); };

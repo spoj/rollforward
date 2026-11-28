@@ -395,7 +395,7 @@ test("collaborator notes and schedules start nothing, but named answers start ow
   assert.equal(runs(notes), 0);
   assert.ok(Object.values(wakes().requests).some(r => r.target === notes.id && r.from === bob));
   assert.equal(notes.log.some(e => e.op === 'wake'), false);
-  notes.append('agent', 'comment', { thread: 'q1', text: 'Which rate?', ask: 'question', to: bob });
+  notes.append('agent', 'comment', { thread: 'q1', text: 'Which rate?', ask: 'question', to: bob, authorityOwner: alice, authorityEpoch: authority(notes).epoch });
   notes.append(bob, 'comment', { thread: 'q1', text: 'the new one' });
   kick(notes);
   await settle();
@@ -923,4 +923,88 @@ test('first run message lists series owner unticked approved workspace websites 
   } finally {
     writeJson('grants.json', prevGrants);
   }
+});
+
+test('strict sibling-wake hardening: label-targeted wakes preserve owner schedules, pre-upgrade sibling wakes cannot run, demoted requests carry live provenance, and provisional close defers wakes', async () => {
+  const { renameInstance } = await import('../src/store.ts');
+  const { active, byToken, deliver, standing, startWith, wakeWith } = await import('../src/waker.ts');
+  saveTree({ ...tree(), series: { ...tree().series, sstrict: { name: 'StrictWakes', workspace: 'w' } } });
+  mkdirSync(join(tmp, 'series', 'sstrict'), { recursive: true });
+  ownSeries('sstrict', alice, [], true);
+  const src = createInstance('sstrict', '2026-10', alice);
+  const sib = createInstance('sstrict', '2026-11', alice);
+  const lease = authority(src);
+
+  // 1. Pre-upgrade v0.10.1 sibling wake already in log gets standing note / starts false; self-wake and new-period creation wake stay executable.
+  const preUpgradeSiblingWake = sib.append('server', 'wake', { from: 'Work/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'old1' });
+  assert.deepEqual(standing(sib, preUpgradeSiblingWake), { word: 'note', starts: false }, 'pre-upgrade sibling wake cannot start a run after upgrade');
+  const selfWake = src.append('server', 'wake', { from: 'Work/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'self1' });
+  assert.deepEqual(standing(src, selfWake), { word: 'runner', starts: true }, 'self-wake remains executable');
+  const created = createInstance('sstrict', '2026-12', 'agent');
+  const createWake = created.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'new1' });
+  assert.deepEqual(standing(created, createWake), { word: 'runner', starts: true }, 'new-period creation wake stays executable');
+
+  // 2. Label-targeted sibling wake from an active run marks request: true and cannot overwrite the owner's pending schedule.
+  const future1 = new Date(Date.now() + 86_400_000).toISOString();
+  const future2 = new Date(Date.now() + 90_000_000).toISOString();
+  const ownerSched = setWake('sstrict', { at: future1, label: '2026-11', from: alice, text: 'owner schedule' });
+  const fakeTok = 'tok-sibling-test';
+  const fakeRun = { inst: src, n: 1, runner: alice, authority: lease, token: fakeTok, cost: 0, sent: 0, noted: 0, seen: 0, process: '', texts: new Map(), view: view(src) } as unknown as Parameters<typeof active.set>[1];
+  active.set('sstrict', fakeRun);
+  byToken.set(fakeTok, fakeRun);
+  let sibSched!: ReturnType<typeof setWake>;
+  try {
+    sibSched = setWake('sstrict', { at: future2, label: '2026-11', from: 'Work/StrictWakes/2026-10', inst: src.id, text: 'run sibling wake' });
+    assert.equal(sibSched.request, true, 'label-targeted sibling wake is marked as request');
+    assert.notEqual(sibSched.id, ownerSched.id, 'label-targeted sibling wake does not overwrite owner schedule');
+    assert.equal(wakes().pending[ownerSched.id]?.text, 'owner schedule');
+  } finally {
+    active.delete('sstrict');
+    byToken.delete(fakeTok);
+  }
+
+  // 3. Provisional close (closing = true) defers sibling wake instead of consuming it; once open again, rename updates demoted request `from`.
+  renameInstance(src, '2026-10-renamed');
+  const past = new Date(Date.now() - 3_600_000).toISOString();
+  const w0 = readJson<ReturnType<typeof wakes>>('wakes.json', { pending: {}, fired: {}, requests: {} });
+  w0.pending[sibSched.id].at = past;
+  writeJson('wakes.json', w0);
+  sib.closing = true;
+  sib.doc.status = 'closed';
+  try {
+    fire();
+    assert.ok(wakes().pending[sibSched.id], 'provisional close defers sibling wake without consuming it');
+  } finally {
+    sib.closing = false;
+    sib.doc.status = 'open';
+  }
+  fire();
+  assert.equal(wakes().pending[sibSched.id], undefined, 'sibling wake consumed once provisional close clears');
+  const req = Object.values(wakes().requests).find(r => r.series === 'sstrict' && r.target === sib.id && r.text === 'run sibling wake');
+  assert.ok(req, 'sibling wake demotes to pending owner request');
+  assert.equal(req!.from, 'Acme/StrictWakes/2026-10-renamed', 'demoted request uses live renamed source path');
+
+  // 4. deliver() steers an already-running instance on quiet writes without starting a run when idle.
+  const steered: string[] = [];
+  const activeRun = {
+    inst: sib, n: 2, runner: alice, authority: authority(sib), token: 'tok-deliver', cost: 0,
+    sent: sib.log.length, noted: 0, texts: new Map(), view: { names: {} },
+    run: { steer: async (t: string) => { steered.push(t); } },
+  } as unknown as Parameters<typeof active.set>[1];
+  active.set('sstrict', activeRun);
+  try {
+    sib.append(alice, 'comment', { thread: `c${sib.log.length + 1}`, text: 'Quiet steer while active', quiet: true, authorityOwner: alice, authorityEpoch: lease.epoch });
+    deliver(sib);
+    assert.equal(steered.length, 1, 'deliver() steers an already-running agent with quiet entries');
+    assert.match(steered[0], /Quiet steer while active/);
+  } finally {
+    active.delete('sstrict');
+  }
+  wakeWith(sib, [{ from: alice, text: 'Quiet idle', quiet: true }]);
+  deliver(sib);
+  assert.equal(active.has('sstrict'), false, 'deliver() never starts a run when idle');
+  // Archive the test series so no deferred timer fires after temp dir teardown.
+  const tEnd = tree();
+  tEnd.series.sstrict.archived = true;
+  saveTree(tEnd);
 });

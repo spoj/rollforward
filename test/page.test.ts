@@ -762,12 +762,14 @@ test("an ask from before questions and proposals shows the files it links and th
   assert.equal(await thread.locator('.post > .pa span.react').count(), 2, 'non-owner sees read-only reactions');
   await page.evaluate(() => {
     data.log[1].to = me.email;
+    data.decidableProposals = [2];
     threads = threadsOf();
     render();
   });
   assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026'], 'named --to addressee sees Approve/Reject');
   await page.evaluate(() => {
     delete data.log[1].to;
+    data.decidableProposals = [];
     data.owner = (window as any).__origOwner;
     delete (window as any).__origOwner;
     threads = threadsOf();
@@ -3114,8 +3116,11 @@ test('strict executive instances: owner quiet staging works for comments and upl
     assert.deepEqual(commentReq.postDataJSON(), { instance: iid, text: 'First staged comment', files: [], quiet: true });
     await owner.waitForSelector('#conv .pb:text-is("First staged comment")');
 
-    // Stage an upload via #ins Add files while #comment-quiet is still checked -> must send quiet=1.
-    await owner.check('#comment-quiet');
+    // Positive control: owner sees sidebar + (new-instance) for their series.
+    assert.equal(await owner.locator(`[data-act=new-instance][data-id="${sid}"]`).count(), 1, 'owner has + New instance button');
+
+    // Stage an upload via #ins Add files WITHOUT re-checking #comment-quiet (must stay checked across staged comment) -> sends quiet=1.
+    assert.equal(await owner.locator('#comment-quiet').isChecked(), true, 'Stage without starting a run stays checked after staged comment');
     const [fc] = await Promise.all([
       owner.waitForEvent('filechooser'),
       owner.click('#ins [data-act=add]'),
@@ -3130,7 +3135,7 @@ test('strict executive instances: owner quiet staging works for comments and upl
     // Non-owner sees no sidebar +, no Add files, view-only compose with Open Series Notes, and read-only reactions.
     await viewer.goto(`${origin}/#/${iid}`);
     await viewer.waitForSelector('#conv .compose.view-only');
-    assert.equal(await viewer.locator(`.row.ser[data-id="${sid}"] [data-act=new]`).count(), 0, 'non-owner has no + New instance button');
+    assert.equal(await viewer.locator(`[data-act=new-instance][data-id="${sid}"]`).count(), 0, 'non-owner has no + New instance button');
     assert.equal(await viewer.locator('#panes [data-act=add]').count(), 0, 'non-owner has no Add files button');
     assert.equal(await viewer.locator('#newcomment').count(), 0, 'non-owner has no instance comment box');
     assert.equal(await viewer.locator('#conv button[data-act=react]').count(), 0, 'non-owner reactions are read-only');
