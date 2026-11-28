@@ -237,6 +237,7 @@ saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'erp', since: '2026-11-
 const {
   BrowserIncompatibleError,
   Browsers,
+  judgeBrowserSession,
   listBrowserAudits,
   migrateBrowserManifests,
   passUpgrade,
@@ -307,13 +308,18 @@ test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -
   assert.equal(browserEntry.writes, 1);
   assert.equal(browserEntry.blocked, 0);
   assert.equal(browserEntry.shots, 2);
-  assert.equal((browserEntry.policy as any).requireApproval, 1, 'browser E1 write evaluated by execpolicy');
-  assert.equal((browserEntry.policy as any).flagged[0].ruleId, 'e1_ais_write');
 
-  // Verify manifest, integrity check, server-side http_end merge, paging, and lazy shot URLs (NO base64 dataUrl bloat!)
+  // Verify manifest, sidecar policy summary, integrity check, server-side http_end merge, paging, and lazy shot URLs
   const manifests = listBrowserAudits(inst.id);
   assert.equal(manifests.length, 1);
   const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.policy?.requireApproval, 1, 'browser E1 write evaluated in sidecar');
+  assert.equal(audit.policy?.flagged[0].ruleId, 'e1_ais_write');
+  assert.equal(audit.manifest.policySummary?.requireApproval, 1, 'sidecar summary exposed on audit.manifest.policySummary');
+  assert.equal(audit.http[1].policy?.ruleId, 'e1_ais_write', 'sidecar decision merged onto http entry in memory');
+  // Verify on-disk http.jsonl was NEVER mutated with server-derived policy fields!
+  const rawDiskLines = readFileSync(join(inst.dir, manifests[0].file), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(rawDiskLines.some((r: any) => 'policy' in r), false, 'http.jsonl on disk is never mutated with policy labels');
   assert.equal(audit.integrity.ok, true);
   assert.equal(audit.integrity.checked, 4); // http.jsonl + cdp.jsonl + 2 shots
   assert.equal(audit.http.length, 2, 'server filters _summary and merges http_end into http records');
@@ -693,4 +699,85 @@ test('S2 per-instance manifests: writes under browser-manifests/<inst>/<id>.json
   // purgeBrowserManifests also cleans up directly
   purgeBrowserManifests(instB.id);
   assert.equal(existsSync(join(rfDir(), 'browser-manifests', instB.id)), false);
+});
+
+test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <id>.policy.json written beside manifest, and decide runs on Stage-1 escalate entries', async () => {
+  const inst = makeInst('s6-stage2');
+  const decideCalls: Array<{ decisionId: string; ruleId: string; task: string; req: any }> = [];
+  const decide = async (q: { decisionId: string; ruleId: string; task: string; req: any }, signal: AbortSignal) => {
+    assert.ok(signal instanceof AbortSignal, 'passes AbortSignal to decider');
+    decideCalls.push(q);
+    if (q.req.path === '/graphql-fail') throw new Error('simulated decider outage');
+    return { action: 'allow' as const, reason: 'matches routine reconciliation query' };
+  };
+
+  const b = new Browsers(inst, 1, decide);
+  const id = await b.browser('erp');
+  assert.ok(id);
+  const sess = remoteSessions.get(id)!;
+  // Inject two Stage-1 escalate writes alongside the existing E1 requireApproval write and GET read:
+  sess.http.push(
+    {
+      n: 3, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 3,
+      t: '2026-11-27T10:00:03Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/graphql', url: 'https://erp.example.com/graphql',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      prefixBytes: 64, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'partial' },
+      actions: [{ family: 'graphql', op: 'graphql:persisted', resource: '/graphql', coverage: 'persisted-query-unknown' }],
+      graphqlOp: 'persisted',
+      status: 200, dispatch: 'dispatched',
+    },
+    {
+      n: 4, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 4,
+      t: '2026-11-27T10:00:03.500Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/graphql-fail', url: 'https://erp.example.com/graphql-fail',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      prefixBytes: 64, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'partial' },
+      actions: [{ family: 'graphql', op: 'graphql:persisted', resource: '/graphql-fail', coverage: 'persisted-query-unknown' }],
+      graphqlOp: 'persisted',
+      status: 200, dispatch: 'dispatched',
+    },
+  );
+
+  await b.close('erp');
+
+  const manifestPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.json`);
+  const sidecarPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`);
+  assert.equal(existsSync(manifestPath), true, 'manifest written');
+  assert.equal(existsSync(sidecarPath), true, '<id>.policy.json sidecar written beside manifest');
+
+  // Verify http.jsonl bytes BEFORE and AFTER an explicit re-run of judgeBrowserSession are byte-for-byte identical!
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const httpLogPath = join(inst.dir, manifest.file);
+  const bytesBefore = readFileSync(httpLogPath);
+  const shaBefore = createHash('sha256').update(bytesBefore).digest('hex');
+  assert.equal(shaBefore, manifest.artifacts[manifest.file], 'published http.jsonl matches manifest sha256');
+  assert.equal(bytesBefore.toString('utf8').includes('"policy"'), false, 'http.jsonl contains zero mutated policy fields');
+
+  // Verify decide ran ONLY on the 2 escalate entries (not on GET or E1 requireApproval)
+  assert.equal(decideCalls.length, 2, 'decide called only for Stage-1 escalate writes');
+  assert.deepEqual(decideCalls.map(c => c.ruleId), ['graphql_persisted_unknown', 'graphql_persisted_unknown']);
+
+  const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
+  assert.equal(sidecar.mode, 'observe');
+  assert.equal(sidecar.totalWrites, 3);
+  assert.equal(sidecar.requireApproval, 1);
+  assert.equal(sidecar.escalate, 2);
+  assert.deepEqual(sidecar.decisions['3'].stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
+  assert.deepEqual(sidecar.decisions['4'].stage2, { action: 'deny', reason: 'stage2_error' });
+
+  // Re-running judgeBrowserSession directly leaves http.jsonl byte-for-byte unchanged
+  await judgeBrowserSession(inst, manifest, { decide });
+  const bytesAfter = readFileSync(httpLogPath);
+  assert.equal(Buffer.compare(bytesBefore, bytesAfter), 0, 'http.jsonl is byte-for-byte unchanged after judgeBrowserSession');
+
+  // readBrowserAudit exposes sidecar summary and per-entry Stage-2 verdicts without mutating disk
+  const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.integrity.ok, true);
+  assert.equal(audit.policy?.escalate, 2);
+  assert.equal(audit.manifest.policySummary?.escalate, 2);
+  assert.deepEqual(audit.http.find((e: any) => e.n === 3)?.policy?.stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
+  assert.deepEqual(audit.http.find((e: any) => e.n === 4)?.policy?.stage2, { action: 'deny', reason: 'stage2_error' });
 });

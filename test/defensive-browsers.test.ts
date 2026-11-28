@@ -123,7 +123,7 @@ test('endSignIn and checkRefused handle unparseable request URLs in browser prox
   saveSeriesSettings(join(tmp, 'series', 's'), { version: 1, owner: USER, epoch: 1, since: '', consent: { by: USER, at: '', workspace: 'w', logins: ['web:portal'], autonomous: false } });
   const inst = createInstance('s', 'malformed-refused', USER);
   inst.append('server', 'run', { run: 1, runner: USER, initiator: USER, authority: authority(inst) });
-  const br = new Browsers(inst, 1, 'tok-malformed');
+  const br = new Browsers(inst, 1);
   nextSessionId = 'bs-malformed-run';
   closeLog = [
     { method: 'GET', url: 'https://cdn.vendor.com/app.js', status: 403, blocked: 'host not on the list' },
@@ -254,7 +254,7 @@ test('run browser writeback excludes cookies scoped to bare private PSL suffixes
   saveSeriesSettings(join(tmp, 'series', 's'), { version: 1, owner: USER, epoch: 1, since: '', consent: { by: USER, at: '', workspace: 'w', logins: ['web:pages'], autonomous: false } });
   const inst = createInstance('s', 'psl-check', USER);
   inst.append('server', 'run', { run: 1, runner: USER, initiator: USER, authority: authority(inst) });
-  const br = new Browsers(inst, 1, 'tok-psl');
+  const br = new Browsers(inst, 1);
   nextSessionId = 'bs-psl';
   closeState = {
     cookies: [
@@ -293,7 +293,7 @@ test('run browser open and writeback exclude hosts covered by connections added 
   saveSeriesSettings(join(tmp, 'series', 's'), { version: 1, owner: USER, epoch: 1, since: '', consent: { by: USER, at: '', workspace: 'w', logins: ['web:mixed'], autonomous: false } });
   const inst = createInstance('s', 'except-check', USER);
   inst.append('server', 'run', { run: 1, runner: USER, initiator: USER, authority: authority(inst) });
-  const br = new Browsers(inst, 1, 'tok-except');
+  const br = new Browsers(inst, 1);
   openedBodies.length = 0;
   nextSessionId = 'bs-except';
   closeState = {

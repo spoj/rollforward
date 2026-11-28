@@ -16,7 +16,7 @@ import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, forgetGrants, unapproved } from './grants.ts';
 import { act, changes, readJson, readLines, replaceFile, rfDir, tree } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, evaluateStage1, findCurrentEpochApproval, loadExecPolicyConfig, type CompactPolicyDecision } from './execpolicy.ts';
+import { compactDecision, evaluateStage1, type CompactPolicyDecision } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { REDACT_V } from './redact.ts';
 
@@ -654,6 +654,24 @@ export type ShotManifestItem = {
   sha256: string;
 };
 
+export type BrowserDecideVerdict = { action: 'allow' | 'deny'; reason: string };
+export type BrowserDecideInput = { decisionId: string; ruleId: string; task: string; req: SafeRequestProjection };
+export type BrowserDecide = (q: BrowserDecideInput, signal: AbortSignal) => Promise<BrowserDecideVerdict>;
+
+let defaultBrowserDecide: BrowserDecide | undefined;
+export function setBrowserDecide(fn?: BrowserDecide) {
+  defaultBrowserDecide = fn;
+}
+
+export type BrowserPolicyFlagged = {
+  n?: number;
+  op: string;
+  ruleId: string;
+  action: string;
+  decisionId?: string;
+  stage2?: BrowserDecideVerdict;
+};
+
 export type BrowserPolicySummary = {
   mode: string;
   totalWrites: number;
@@ -661,7 +679,17 @@ export type BrowserPolicySummary = {
   deny: number;
   escalate: number;
   requireApproval: number;
-  flagged: Array<{ n?: number; op: string; ruleId: string; action: string }>;
+  flagged: BrowserPolicyFlagged[];
+};
+
+export type BrowserPolicySidecar = BrowserPolicySummary & {
+  version: 1;
+  sessionId: string;
+  inst: string;
+  run: number;
+  site: string;
+  evaluatedAt: string;
+  decisions: Record<string, CompactPolicyDecision & { stage2?: BrowserDecideVerdict }>;
 };
 
 export type BrowserAuditManifest = {
@@ -700,6 +728,7 @@ const spoolDirOf = (openId: string) => join(spoolRoot(), openId);
 const manifestRoot = () => join(rfDir(), 'browser-manifests');
 const instManifestDir = (instId: string) => join(manifestRoot(), instId);
 const manifestPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.json`);
+const policySidecarPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.policy.json`);
 const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
 // One-shot startup migration (delete in 0.13): move legacy flat browser-manifests/<id>.json to browser-manifests/<inst>/<id>.json.
@@ -1024,67 +1053,94 @@ function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
   }
 }
 
-function evaluateBrowserPolicySummary(inst: Instance, runNum: number, httpEntries: Entry[]): { enriched: Entry[]; policySummary?: BrowserPolicySummary } {
-  const cfg = loadExecPolicyConfig();
-  const mode = cfg.mode === 'enforce' ? 'observe' : cfg.mode;
-  const runEntry = inst.log.findLast(e => e.op === 'run' && e.run === runNum);
-  const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string } | undefined;
-  const instWorkspace = runAuth?.workspace ?? (inst.seriesId ? tree().series[inst.seriesId]?.workspace : undefined);
-  const browserApprovalUses = new Map<string, number>();
+const BROWSER_DECIDE_DEADLINE_MS = 8_000;
+const MAX_STAGE2_JUDGMENTS_PER_SESSION = 32;
 
-  const summary: BrowserPolicySummary = {
-    mode,
+// Post-publish observe-only policy evaluation: reads the verified published http.jsonl (never mutating it,
+// never comparing container vs server clocks), runs Stage 1 + optional Stage-2 `decide` on `escalate` entries,
+// and writes `<id>.policy.json` sidecar beside `<manifestsDir>/<inst>/<id>.json`.
+export async function judgeBrowserSession(
+  inst: Instance,
+  manifest: BrowserAuditManifest,
+  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string } = {},
+): Promise<BrowserPolicySidecar | undefined> {
+  if (inst.hole || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
+  if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
+  const res = readVerifiedWorkspaceFile(inst.dir, manifest.file, manifest.artifacts[manifest.file], MAX_AUDIT_LOG_BYTES);
+  if (res.status !== 'ok' || !res.buf) return undefined;
+
+  const decide = opts.decide ?? defaultBrowserDecide;
+  const deadlineMs = opts.deadlineMs ?? BROWSER_DECIDE_DEADLINE_MS;
+  const task = opts.task ?? `${tree().series[inst.seriesId]?.name ?? inst.seriesId}/${inst.label} run ${manifest.run} (${manifest.site})`;
+
+  const sidecar: BrowserPolicySidecar = {
+    version: 1,
+    sessionId: manifest.sessionId,
+    inst: inst.id,
+    run: manifest.run,
+    site: manifest.site,
+    evaluatedAt: new Date().toISOString(),
+    mode: 'observe',
     totalWrites: 0,
     allow: 0,
     deny: 0,
     escalate: 0,
     requireApproval: 0,
     flagged: [],
+    decisions: {},
   };
   let anyEvaluated = false;
+  let stage2Calls = 0;
 
-  const enriched = httpEntries.map(entry => {
-    if (!entry || entry.rec === '_summary' || entry.rec === 'http_end') return entry;
+  for (const line of res.buf.toString('utf8').split('\n')) {
+    if (!line.trim()) continue;
+    let entry: Entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!entry || entry.rec === '_summary' || entry.rec === 'http_end') continue;
     const isV2 = entry.descV === 1 && Array.isArray(entry.actions) && typeof entry.completeness === 'object';
-    const isWrite = entry.isWrite === true || (!SAFE_METHODS.has(String(entry.method ?? 'GET').toUpperCase()));
-    if (!isV2 || !isWrite || entry.blocked) return entry;
+    const isWrite = entry.isWrite === true || !SAFE_METHODS.has(String(entry.method ?? 'GET').toUpperCase());
+    if (!isV2 || !isWrite || entry.blocked) continue;
 
-    let policy = entry.policy;
-    if (!policy) {
-      // Bound approval lookup to instance log entries at or before this browser request's timestamp (prevents retroactive signoff).
-      const uptoEntry = typeof entry.t === 'string' && entry.t ? inst.log.findLast(e => e.at <= entry.t!) : inst.log.at(-1);
-      const safe = entry as unknown as SafeRequestProjection;
-      const approval = findCurrentEpochApproval(inst.log, {
-        uptoSeq: uptoEntry?.seq ?? 0,
-        epoch: runAuth?.epoch,
-        owner: runAuth?.owner,
-        workspace: instWorkspace,
-        safe,
-        priorBrowserUses: browserApprovalUses,
-      });
-      const decision = evaluateStage1(safe, mode, approval);
-      if (decision.action === 'allow' && decision.approvalRef) {
-        browserApprovalUses.set(decision.approvalRef, (browserApprovalUses.get(decision.approvalRef) ?? 0) + 1);
-      }
-      policy = compactDecision(decision);
+    const safe = entry as unknown as SafeRequestProjection;
+    const decision = evaluateStage1(safe, 'observe', { approved: false });
+    const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision(decision);
+
+    if (decision.action === 'escalate' && decide && stage2Calls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
+      stage2Calls++;
+      compact.stage2 = await decide(
+        { decisionId: decision.decisionId, ruleId: decision.ruleId, task, req: safe },
+        AbortSignal.timeout(deadlineMs),
+      ).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }));
     }
-    anyEvaluated = true;
-    summary.totalWrites++;
-    if (policy.action === 'allow') summary.allow++;
-    else if (policy.action === 'deny') summary.deny++;
-    else if (policy.action === 'escalate') summary.escalate++;
-    else if (policy.action === 'requireApproval') summary.requireApproval++;
 
-    if (policy.action !== 'allow' && summary.flagged.length < 32) {
+    anyEvaluated = true;
+    sidecar.totalWrites++;
+    if (compact.action === 'allow') sidecar.allow++;
+    else if (compact.action === 'deny') sidecar.deny++;
+    else if (compact.action === 'escalate') sidecar.escalate++;
+    else if (compact.action === 'requireApproval') sidecar.requireApproval++;
+
+    if (typeof entry.n === 'number') sidecar.decisions[String(entry.n)] = compact;
+
+    if (compact.action !== 'allow' && sidecar.flagged.length < 32) {
       const op = Array.isArray(entry.actions) && (entry.actions as any[])[0]?.op
         ? String((entry.actions as any[])[0].op)
         : String(entry.effectiveMethod ?? entry.method);
-      summary.flagged.push({ n: entry.n, op, ruleId: policy.ruleId, action: policy.action });
+      sidecar.flagged.push({
+        n: entry.n,
+        op,
+        decisionId: compact.decisionId,
+        ruleId: compact.ruleId,
+        action: compact.action,
+        ...(compact.stage2 && { stage2: compact.stage2 }),
+      });
     }
-    return entry.policy ? entry : { ...entry, policy };
-  });
+  }
 
-  return { enriched, ...(anyEvaluated && { policySummary: summary }) };
+  if (!anyEvaluated || inst.hole) return undefined;
+  mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
+  replaceFile(policySidecarPathOf(inst.id, manifest.sessionId), JSON.stringify(sidecar, null, 1));
+  return sidecar;
 }
 
 async function finalizeV2Session(
@@ -1093,6 +1149,7 @@ async function finalizeV2Session(
   inst: Instance,
   source?: () => boolean,
   remoteAvailable = true,
+  decide?: BrowserDecide,
 ): Promise<void> {
   // Deleted (`hole`) instance: skip spool expectations & manifest publication, reclaim remote session, and clear journal/spool cleanly.
   if (inst.hole) {
@@ -1182,7 +1239,9 @@ async function finalizeV2Session(
     }
   }
 
-  // Phase 3 & 4: Hash host spool BEFORE exporting to inst.dir/browser/, write manifest, run keep().
+  let publishedManifest: BrowserAuditManifest | undefined;
+
+  // Phase 3 & 4: Hash host spool BEFORE exporting to inst.dir/browser/, write manifest, export artifacts.
   if (b.phase !== 'published') {
     const dir = spoolDirOf(id);
     const httpSpool = repairJsonlStream(join(dir, 'http.jsonl'));
@@ -1192,11 +1251,10 @@ async function finalizeV2Session(
     if (anomalies > 0) sealGaps = { ...sealGaps, spoolAnomalies: (sealGaps.spoolAnomalies ?? 0) + anomalies };
     if (shotSpool.state.droppedShots > 0) sealGaps = { ...sealGaps, droppedShots: sealGaps.droppedShots + shotSpool.state.droppedShots };
 
-    const httpRaw = httpSpool.entries as Entry[];
+    const httpEntries = httpSpool.entries as Entry[];
     const cdpRaw = cdpSpool.entries;
 
-    // Evaluate Stage-1 execpolicy over drained browser writes for unified API+browser policy telemetry.
-    const { enriched: httpEntries, policySummary } = evaluateBrowserPolicySummary(inst, b.run, httpRaw);
+    // Never mutate http.jsonl; serialize verbatim from the drained v2 log.
     const httpBytes = Buffer.from(httpEntries.map(e => JSON.stringify(e) + '\n').join(''), 'utf8');
     const cdpBytes = cdpRaw.length ? Buffer.from(cdpRaw.map(e => JSON.stringify(e) + '\n').join(''), 'utf8') : undefined;
 
@@ -1236,7 +1294,6 @@ async function finalizeV2Session(
         shot: recoveredShot,
       },
       gaps: sealGaps,
-      ...(policySummary && { policySummary }),
       artifacts,
       shots: allShots,
     };
@@ -1252,6 +1309,7 @@ async function finalizeV2Session(
     if (!instanceClosed) {
       writeBrowserArtifact(inst.dir, b.file, httpBytes);
       if (b.cdpFile && cdpBytes) writeBrowserArtifact(inst.dir, b.cdpFile, cdpBytes);
+      publishedManifest = manifest;
 
       const httpReqs = httpEntries.filter(e => e.rec !== '_summary' && e.rec !== 'http_end');
       const writes = httpReqs.filter(e => !e.blocked && (e.isWrite ?? !SAFE_METHODS.has(String(e.method ?? 'GET').toUpperCase()))).length;
@@ -1273,7 +1331,6 @@ async function finalizeV2Session(
           ...(allShots.length > 0 && { shots: allShots.length }),
           file: b.file,
           ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
-          ...(policySummary && { policy: policySummary }),
           ...(Object.keys(hosts).length && { hosts }),
         });
       }
@@ -1303,6 +1360,13 @@ async function finalizeV2Session(
   delete all[id];
   setJournal(all);
   rmSync(spoolDirOf(id), { recursive: true, force: true });
+
+  // Phase 7: Post-publish observe-only Stage-1 / Stage-2 policy sidecar (never mutates http.jsonl or blocks close).
+  if (publishedManifest && !inst.hole) {
+    await judgeBrowserSession(inst, publishedManifest, { decide }).catch(e =>
+      console.error(`judging browser session ${id}:`, e),
+    );
+  }
 }
 
 // ---- Closed-Session Browser Audit Manifest Reader & Integrity Verifier ----
@@ -1400,8 +1464,21 @@ export function readBrowserAuditShot(inst: Instance, sessionId: string, seq: num
   return res.buf;
 }
 
+function readPolicySidecar(instId: string, sessionId: string): BrowserPolicySidecar | undefined {
+  if (!SAFE_OPEN_ID_RE.test(instId) || !SAFE_OPEN_ID_RE.test(sessionId)) return undefined;
+  const p = policySidecarPathOf(instId, sessionId);
+  if (!existsSync(p)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as BrowserPolicySidecar) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offset?: number; limit?: number } = {}) {
   const manifest = loadAuditManifest(inst, sessionId);
+  const sidecar = readPolicySidecar(inst.id, sessionId);
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const limit = Math.min(2000, Math.max(1, Math.floor(opts.limit ?? 500)));
 
@@ -1457,15 +1534,35 @@ export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offs
     };
   });
 
+  const policySummary: BrowserPolicySummary | undefined = sidecar
+    ? {
+        mode: sidecar.mode,
+        totalWrites: sidecar.totalWrites,
+        allow: sidecar.allow,
+        deny: sidecar.deny,
+        escalate: sidecar.escalate,
+        requireApproval: sidecar.requireApproval,
+        flagged: sidecar.flagged,
+      }
+    : manifest.policySummary;
+  const manifestOut: BrowserAuditManifest = policySummary && !manifest.policySummary
+    ? { ...manifest, policySummary }
+    : manifest;
+  const httpPage = httpEntries.slice(offset, offset + limit).map(e => {
+    const dec = sidecar?.decisions && typeof e?.n === 'number' ? sidecar.decisions[String(e.n)] : undefined;
+    return dec && !e.policy ? { ...e, policy: dec } : e;
+  });
+
   return {
-    manifest,
+    manifest: manifestOut,
+    ...(sidecar && { policy: sidecar }),
     integrity: {
       ok: tampered.length === 0 && missing.length === 0,
       checked,
       tampered,
       missing,
     },
-    http: httpEntries.slice(offset, offset + limit),
+    http: httpPage,
     httpTotal: httpEntries.length,
     cdp: cdpEntries.slice(offset, offset + limit),
     cdpTotal: cdpEntries.length,
@@ -1760,10 +1857,12 @@ export class Browsers {
   private cutted = false;
   private endedPromise: Promise<void>;
   private resolveEnd!: () => void;
+  private decide?: BrowserDecide;
   shots = 0;
-  constructor(inst: Instance, run: number) {
+  constructor(inst: Instance, run: number, decide?: BrowserDecide) {
     this.inst = inst;
     this.run = run;
+    if (typeof decide === 'function') this.decide = decide;
     this.endedPromise = new Promise<void>(ok => { this.resolveEnd = ok; });
   }
 
@@ -2115,7 +2214,7 @@ export class Browsers {
           auditV2: true,
           phase: 'open' as const,
         };
-        await finalizeV2Session(id, cur, this.inst, source, true);
+        await finalizeV2Session(id, cur, this.inst, source, true, this.decide);
       } finally {
         if (writeback) this.release(`${email} ${site}`);
       }
