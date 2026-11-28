@@ -111,7 +111,9 @@ const mockService = createServer(async (req, res) => {
     }
     if (!sess.sealed) {
       sess.sealed = true;
-      // Append _summary & _tap.summary on seal just like rollforward-browser v0.3.0
+      // Append http_end + _summary & _tap.summary on seal just like rollforward-browser v0.3.0
+      const endN = (sess.http.at(-1)?.n ?? 0) + 1;
+      sess.http.push({ n: endN, rec: 'http_end', ref: 1, t: '2026-11-27T10:00:04Z', error: 'upstream_reset', incomplete: true });
       const nextLogN = (sess.http.at(-1)?.n ?? 0) + 1;
       sess.http.push({ n: nextLogN, rec: '_summary', t: '2026-11-27T10:00:05Z', collapsedGets: { 'erp.example.com:image': { count: 3, bytes: 900 } }, droppedGets: 0, refusedFullCount: 0, incompleteAtSeal: 0 });
       const nextCdpN = (sess.cdp.at(-1)?.n ?? 0) + 1;
@@ -239,6 +241,7 @@ const {
   passUpgrade,
   probeCapabilities,
   readBrowserAudit,
+  readBrowserAuditShot,
   reap,
   resetCapabilitiesCache,
   viewActivity,
@@ -307,16 +310,30 @@ test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -
   assert.equal((browserEntry.policy as any).requireApproval, 1, 'browser E1 write evaluated by execpolicy');
   assert.equal((browserEntry.policy as any).flagged[0].ruleId, 'e1_ais_write');
 
-  // Verify manifest & integrity check
+  // Verify manifest, integrity check, server-side http_end merge, paging, and lazy shot URLs (NO base64 dataUrl bloat!)
   const manifests = listBrowserAudits(inst.id);
   assert.equal(manifests.length, 1);
   const audit = readBrowserAudit(inst, id);
   assert.equal(audit.integrity.ok, true);
   assert.equal(audit.integrity.checked, 4); // http.jsonl + cdp.jsonl + 2 shots
-  assert.equal(audit.http.length, 3); // 2 entries + _summary
-  assert.equal(audit.cdp.length, 3); // 2 entries + _tap.summary
+  assert.equal(audit.http.length, 2, 'server filters _summary and merges http_end into http records');
+  assert.equal(audit.httpTotal, 2);
+  assert.equal(audit.http[0].error, 'upstream_reset', 'http_end error merged onto ref record server-side');
+  assert.equal(audit.http[0].incomplete, true, 'http_end incomplete merged onto ref record server-side');
+  assert.equal(audit.cdp.length, 2);
+  assert.equal(audit.cdpSummary?.methodCounts?.['Page.navigate'], 1);
   assert.equal(audit.shots.length, 2);
-  assert.ok(String((audit.shots[0] as any).dataUrl).startsWith('data:image/jpeg;base64,'), 'verified shot includes dataUrl');
+  assert.equal((audit.shots[0] as any).dataUrl, undefined, 'readBrowserAudit must NOT inline base64 dataUrl');
+  assert.equal((audit.shots[0] as any).imageUrl, `/api/instances/${encodeURIComponent(inst.id)}/browser-audit?session=${encodeURIComponent(id)}&shot=1`);
+  assert.deepEqual(readBrowserAuditShot(inst, id, 1), Buffer.from('jpeg-shot-1'), 'readBrowserAuditShot serves verified raw JPEG bytes');
+
+  // Verify paging works on readBrowserAudit
+  const page1 = readBrowserAudit(inst, id, { offset: 0, limit: 1 });
+  assert.equal(page1.http.length, 1);
+  assert.equal(page1.hasMore, true);
+  const page2 = readBrowserAudit(inst, id, { offset: 1, limit: 1 });
+  assert.equal(page2.http.length, 1);
+  assert.equal(page2.hasMore, false);
 
   // Verify shot events use shotSeq (NEVER overwriting instance log seq) and instance reloads cleanly via openStore!
   const shotEvents = inst.log.filter(e => e.op === 'shot');
@@ -325,7 +342,7 @@ test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -
   assert.deepEqual(inst.log.map(e => e.seq), inst.log.map((_, idx) => idx + 1), 'instance event log seq remains strictly monotonic 1..N');
   openStore(tmp);
 
-  // Tamper with workspace copy of log AND shot -> integrity check MUST detect mismatch, NOT parse tampered bytes, and omit shot dataUrl!
+  // Tamper with workspace copy of log AND shot -> integrity check MUST detect mismatch, NOT parse tampered bytes, omit imageUrl, and reject readBrowserAuditShot!
   const logFile = join(inst.dir, manifests[0].file);
   chmodSync(logFile, 0o644);
   writeFileSync(logFile, '{"tampered":true}\n');
@@ -337,8 +354,10 @@ test('v0.3.0 capabilities probe, auditV2 session open, seal -> paginated drain -
   assert.deepEqual(tampered.integrity.tampered, [manifests[0].file, manifests[0].shots[0].file]);
   assert.deepEqual(tampered.http, [], 'tampered log bytes are not parsed or served');
   assert.equal(tampered.shots[0].integrity, 'tampered');
-  assert.equal((tampered.shots[0] as any).dataUrl, undefined, 'tampered shot never emits dataUrl');
-  assert.ok(String((tampered.shots[1] as any).dataUrl).startsWith('data:image/jpeg;base64,'));
+  assert.equal((tampered.shots[0] as any).imageUrl, undefined, 'tampered shot never emits imageUrl');
+  assert.throws(() => readBrowserAuditShot(inst, id, 1), { status: 409 }, 'readBrowserAuditShot rejects tampered shot with 409');
+  assert.ok(String((tampered.shots[1] as any).imageUrl).includes('&shot=2'));
+  assert.deepEqual(readBrowserAuditShot(inst, id, 2), Buffer.from('jpeg-shot-2'));
 });
 
 test('spool torn-tail recovery, publish-with-gaps after retries, writeback(null) safety, symlink containment, and remoteGone recovery', async () => {

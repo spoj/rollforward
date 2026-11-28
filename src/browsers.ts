@@ -1306,39 +1306,85 @@ export function listBrowserAudits(instId: string): BrowserAuditManifest[] {
 const MAX_AUDIT_LOG_BYTES = 12 * 1024 * 1024;
 const MAX_AUDIT_SHOT_BYTES = 10 * 1024 * 1024;
 
-function readVerifiedWorkspaceFile(instDir: string, rel: string, expectedSha256: string, maxBytes: number): { buf?: Buffer; status: 'ok' | 'missing' | 'tampered' } {
+function readVerifiedWorkspaceFile(instDir: string, rel: string, expectedSha256: string, maxBytes: number, verifyOnly = false): { buf?: Buffer; status: 'ok' | 'missing' | 'tampered' } {
   const fd = openFile(instDir, rel);
   if (fd === undefined) return { status: 'missing' };
   try {
     // Enforce byte limit both before AND during reading so a concurrently growing file can never exhaust server memory.
     const st = fstatSync(fd);
     if (st.size > maxBytes) return { status: 'tampered' };
+    const hash = createHash('sha256');
     const chunks: Buffer[] = [];
     let total = 0;
     const chunkSize = 64 * 1024;
+    const scratch = verifyOnly ? Buffer.allocUnsafe(chunkSize) : undefined;
     for (;;) {
       const remaining = maxBytes + 1 - total;
-      const chunk = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
-      const n = readSync(fd, chunk, 0, chunk.length, null);
+      const bufLen = Math.min(chunkSize, remaining);
+      const chunk = scratch ? scratch.subarray(0, bufLen) : Buffer.allocUnsafe(bufLen);
+      const n = readSync(fd, chunk, 0, bufLen, null);
       if (n === 0) break;
       total += n;
       if (total > maxBytes) return { status: 'tampered' };
-      chunks.push(n === chunk.length ? chunk : chunk.subarray(0, n));
+      const slice = n === chunk.length ? chunk : chunk.subarray(0, n);
+      hash.update(slice);
+      if (!verifyOnly) chunks.push(slice);
     }
-    const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
-    if (sha256Hex(buf) !== expectedSha256) return { status: 'tampered' };
-    return { buf, status: 'ok' };
+    if (hash.digest('hex') !== expectedSha256) return { status: 'tampered' };
+    return { ...(verifyOnly ? {} : { buf: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total) }), status: 'ok' };
   } finally {
     closeSync(fd);
   }
 }
 
-export function readBrowserAudit(inst: Instance, sessionId: string) {
+function loadAuditManifest(inst: Instance, sessionId: string): BrowserAuditManifest {
   if (!SAFE_OPEN_ID_RE.test(sessionId)) throw new HttpError(400, 'invalid session id');
   const mp = manifestPathOf(sessionId);
   if (!existsSync(mp)) throw new HttpError(404, 'no browser audit manifest for that session');
   const manifest = JSON.parse(readFileSync(mp, 'utf8')) as BrowserAuditManifest;
   if (manifest.inst !== inst.id) throw new HttpError(404, 'no browser audit manifest for that session');
+  return manifest;
+}
+
+function mergeHttpEntries(raw: any[]): any[] {
+  const endsByRef = new Map<number, any>();
+  for (const e of raw) {
+    if (e && e.rec === 'http_end' && typeof e.ref === 'number') endsByRef.set(e.ref, e);
+  }
+  const merged: any[] = [];
+  for (const e of raw) {
+    if (!e || e.rec === '_summary' || e.rec === 'http_end') continue;
+    const end = typeof e.n === 'number' ? endsByRef.get(e.n) : undefined;
+    merged.push(end ? {
+      ...e,
+      ...(end.error && !e.error ? { error: end.error } : {}),
+      ...(end.incomplete ? { incomplete: true } : {}),
+      ...(end.liveAtEnd ? { liveAtEnd: true } : {}),
+      ...(typeof end.status === 'number' && !e.status ? { status: end.status } : {}),
+      ...(typeof end.reqBytes === 'number' ? { reqBytes: end.reqBytes } : {}),
+      ...(typeof end.resBytes === 'number' ? { resBytes: end.resBytes } : {}),
+      ...(typeof end.ms === 'number' ? { ms: end.ms } : {}),
+      ...(end.policy && !e.policy ? { policy: end.policy } : {}),
+    } : e);
+  }
+  return merged;
+}
+
+export function readBrowserAuditShot(inst: Instance, sessionId: string, seq: number): Buffer {
+  const manifest = loadAuditManifest(inst, sessionId);
+  const shot = manifest.shots.find(s => s.seq === seq);
+  if (!shot) throw new HttpError(404, 'no such browser audit screenshot');
+  const expected = manifest.artifacts[shot.file] ?? shot.sha256;
+  const res = readVerifiedWorkspaceFile(inst.dir, shot.file, expected, MAX_AUDIT_SHOT_BYTES);
+  if (res.status === 'missing') throw new HttpError(404, 'screenshot file missing');
+  if (res.status === 'tampered' || !res.buf) throw new HttpError(409, 'screenshot integrity check failed');
+  return res.buf;
+}
+
+export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offset?: number; limit?: number } = {}) {
+  const manifest = loadAuditManifest(inst, sessionId);
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  const limit = Math.min(2000, Math.max(1, Math.floor(opts.limit ?? 500)));
 
   const tampered: string[] = [];
   const missing: string[] = [];
@@ -1360,28 +1406,35 @@ export function readBrowserAudit(inst: Instance, sessionId: string) {
     const res = readVerifiedWorkspaceFile(inst.dir, manifest.file, manifest.artifacts[manifest.file], MAX_AUDIT_LOG_BYTES);
     if (res.status === 'missing') missing.push(manifest.file);
     else if (res.status === 'tampered') tampered.push(manifest.file);
-    else httpEntries = parseNdjson(res.buf);
+    else httpEntries = mergeHttpEntries(parseNdjson(res.buf));
   }
 
   let cdpEntries: any[] = [];
+  let cdpSummary: any;
   if (manifest.cdpFile && manifest.artifacts[manifest.cdpFile]) {
     checked++;
     const res = readVerifiedWorkspaceFile(inst.dir, manifest.cdpFile, manifest.artifacts[manifest.cdpFile], MAX_AUDIT_LOG_BYTES);
     if (res.status === 'missing') missing.push(manifest.cdpFile);
     else if (res.status === 'tampered') tampered.push(manifest.cdpFile);
-    else cdpEntries = parseNdjson(res.buf);
+    else {
+      const rawCdp = parseNdjson(res.buf);
+      cdpSummary = rawCdp.findLast(c => c?.rec === '_tap.summary');
+      cdpEntries = rawCdp.filter(c => c && c.rec !== '_tap.summary');
+    }
   }
 
+  // Stream-verify each shot without holding image bytes in memory or inlining base64 data URLs.
+  const shotBase = `/api/instances/${encodeURIComponent(inst.id)}/browser-audit?session=${encodeURIComponent(sessionId)}&shot=`;
   const shots = manifest.shots.map(s => {
     checked++;
     const expected = manifest.artifacts[s.file] ?? s.sha256;
-    const res = readVerifiedWorkspaceFile(inst.dir, s.file, expected, MAX_AUDIT_SHOT_BYTES);
+    const res = readVerifiedWorkspaceFile(inst.dir, s.file, expected, MAX_AUDIT_SHOT_BYTES, true);
     if (res.status === 'missing') missing.push(s.file);
     else if (res.status === 'tampered') tampered.push(s.file);
     return {
       ...s,
       integrity: res.status,
-      ...(res.status === 'ok' && res.buf ? { dataUrl: `data:image/jpeg;base64,${res.buf.toString('base64')}` } : {}),
+      ...(res.status === 'ok' ? { imageUrl: `${shotBase}${s.seq}` } : {}),
     };
   });
 
@@ -1393,8 +1446,14 @@ export function readBrowserAudit(inst: Instance, sessionId: string) {
       tampered,
       missing,
     },
-    http: httpEntries,
-    cdp: cdpEntries,
+    http: httpEntries.slice(offset, offset + limit),
+    httpTotal: httpEntries.length,
+    cdp: cdpEntries.slice(offset, offset + limit),
+    cdpTotal: cdpEntries.length,
+    ...(cdpSummary && { cdpSummary }),
+    offset,
+    limit,
+    hasMore: offset + limit < Math.max(httpEntries.length, cdpEntries.length),
     shots,
   };
 }
