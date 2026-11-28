@@ -183,13 +183,13 @@ COMMAND gives one's usage, every read takes --json, and a failure is one line on
 What there is
 - A workspace holds series, and its people. A series is one recurring job; an instance is one period of it, labelled such as
   2026-08-23. A task is a one-off: a series of one instance, named by its label, until someone makes it a series. PATH is workspace/series/label, as rf ls prints it; for rf pull it may go deeper, into an instance's files.
-- An instance's screen is its items: inputs, outputs and steps, each pointing at a file, with what it's made from. People upload
-  files, and review the work in threads with the agent. One series owner is accountable for every instance: only that person
-  closes and abandons. Their acts and answers by whom the agent's ask named start runs under current consent. Runs use the
+- An instance's screen is its items: inputs, outputs and steps, each pointing at a file, with what it's made from. Only the series
+  owner starts new instances, uploads or attaches files, posts comments, reacts, closes or abandons inside an instance. Their acts
+  and answers or decisions by whom the agent's ask named (--ask --to / --propose --to) start runs under current consent. Runs use the
   owner's selected credentials, across every instance. Without consent, nothing runs; selecting none permits work with no
-  credentials. Scheduled and autonomous runs need a separate opt-in. Other collaborators' comments and uploads are notes that start nothing.
-  Transferring the whole series stops old runs and clears consent; old unread instructions become notes. Each act keeps
-  its author, and every run its executor.
+  credentials. Scheduled and autonomous runs need a separate opt-in. Other collaborators leave notes, files and requests at the
+  series level (Series Notes / rf comment SERIES), which start no run. Transferring the whole series stops old runs and clears consent;
+  old unread instructions become read-only context. Each act keeps its author, and every run its executor.
 - rf is quiet: a comment, upload, approval, rejection, new instance or request it starts begins no run unless --wake, and the agent
   reads it at its next run. The owner's rf wake PATH now starts one under current consent, without autonomous opt-in.
   A quiet upload or comment is committed to the instance's history at once.

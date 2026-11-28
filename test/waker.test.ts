@@ -201,14 +201,15 @@ test("a series schedule needs autonomous consent, rejects cross-series agent wak
   assert.ok(Object.values(wakes().requests).some(r => r.label === '2027-02'), '3 open already');
 });
 
-test("an authorized same-series agent schedule continues a known label while cross-series wakes are rejected and legacy persisted ones are dropped", async () => {
+test("a same-series agent schedule resolving to an existing sibling waits as an owner request while cross-series wakes are rejected and legacy persisted ones are dropped", async () => {
   const feed = make('s2', 'feed'), woke = () => oct.log.findLast(e => e.op === 'wake')!;
+  const beforeSeq = woke().seq;
   setRunWake('s1', { at: new Date().toISOString(), from: 'Acme/Bank rec/2026-09', label: '2026-10', inst: sep.id, text: 'next period' });
   await settle();
-  assert.deepEqual([woke().text, woke().note], ['next period', undefined]);
+  assert.equal(woke().seq, beforeSeq, 'sibling-resolving run wake must not auto-execute on existing sibling');
+  assert.ok(Object.values(wakes().requests).some(r => r.target === oct.id && r.text === 'next period'), 'sibling-resolving run wake becomes an owner request');
   assert.throws(() => setRunWake('s1', { at: new Date().toISOString(), from: 'Acme/Borrowing base/feed', label: '2026-10', inst: feed.id, text: 'inputs are in' }), /another series/);
   // Defense-in-depth: a legacy persisted cross-series wake in wakes.json is dropped by fire() without waking oct.
-  const beforeSeq = woke().seq;
   const w = readJson<{ pending: Record<string, any>; fired: Record<string, string>; requests: Record<string, any> }>('wakes.json', { pending: {}, fired: {}, requests: {} });
   w.fired = {};
   w.pending['legacy_cross'] = { target: 's1', label: '2026-10', at: new Date(Date.now() - 1000).toISOString(), from: 'Acme/Borrowing base/feed', inst: feed.id, text: 'legacy cross', initiator: alice, authority: { version: 1, owner: alice, epoch: seriesSettings(oct.series()).epoch, workspace: 'w', logins: [], autonomous: true } };

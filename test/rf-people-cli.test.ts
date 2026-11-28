@@ -621,7 +621,7 @@ test('rf comment and settle use the message API, with local IDs qualified by tar
   assert.match(await ok('status'), /Waiting on 1 person[\s\S]+Legacy note/);
 });
 
-test('people can settle series and instance notes and the writer sees both notices', async () => {
+test('people can settle series notes and legacy instance notes, and non-owners cannot post new instance comments', async () => {
   const series = 'larkfield/Bank pack', instance = `${series}/January`;
   const ok = async (actor: Actor, ...args: string[]) => {
     const r = await runRf(actor.home, args);
@@ -631,21 +631,17 @@ test('people can settle series and instance notes and the writer sees both notic
   const note = await ok(bob, 'comment', series, 'Keep a ledger copy');
   assert.match(note, /noted n\d+/);
   const n = note.match(/\bn\d+\b/)![0];
-  const said = await ok(bob, 'comment', instance, '--on', 'u1', 'Check the source');
-  assert.match(said, /seq \d+: no run starts/);
-  const c = `c${said.match(/seq (\d+)/)![1]}`;
+  const denied = await runRf(bob.home, ['comment', instance, '--on', 'u1', 'Check the source']);
+  assert.equal(denied.code, 1);
+  assert.match(denied.stderr, /403 only the series owner/);
   assert.ok(JSON.parse(await ok(bob, 'comment', series, '--json')).some(r => r.id === n));
   const waiting = JSON.parse(await ok(carol, 'waiting', '--json'));
   assert.ok(waiting.some(r => r.id === n && r.path === series && r.kind === 'open'));
-  assert.ok(waiting.some(r => r.id === c && r.path === instance && r.kind === 'open'));
   await ok(carol, 'settle', `${series}#${n}`, 'aside', 'Already filed');
-  await ok(carol, 'settle', `${instance}#${c}`, 'taken', 'Source checked');
   const own = JSON.parse(await ok(bob, 'comment', '--mine', '--json'));
   assert.equal(own.find(r => r.id === n && r.path === series)?.settled.op, 'aside');
-  assert.equal(own.find(r => r.id === c && r.path === instance)?.settled.op, 'taken');
   const notices = JSON.parse(await ok(bob, 'status', '--json')).noteNotices;
   assert.ok(notices.some(r => r.id === n && r.path === series && r.kind === 'settled'));
-  assert.ok(notices.some(r => r.id === c && r.path === instance && r.kind === 'settled'));
 });
 
 test('A-R4-PEOPLE-07: rf new task rejects deterministic invalid or colliding labels before creating Untitled tasks', async () => {

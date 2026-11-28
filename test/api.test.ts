@@ -254,10 +254,12 @@ test('an upload streams to disk as it arrives, and is refused if its instance cl
 test('uploads and comment attachments are refused if their person loses workspace access while the body streams', async t => {
   const b = sessionOf(await login(bob))!;
   const ws = (await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'Streaming' }))).json()).id;
-  const sid = (await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'Files' }))).json()).id;
+  assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [bob] }))).status, 200);
+  const sid = (await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'Files' }), b)).json()).id;
   for (const action of ['upload', 'attach']) await t.test(action, async () => {
-    const id = (await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: action, quiet: true }))).json()).id;
     assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [bob] }))).status, 200);
+    const id = (await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: action, quiet: true }), b)).json()).id;
+    assert.equal((await call('POST', `/api/instances/${id}/${action}?name=blocked.bin&quiet`, 'nope')).status, 403, `non-owner ${action} refused before streaming`);
     let release!: () => void, sent = false;
     const held = new Promise<void>(ok => { release = ok; });
     const body = new ReadableStream({ async pull(c) { if (!sent) { sent = true; c.enqueue(new Uint8Array(1 << 20)); } else { await held; c.close(); } } });
@@ -265,13 +267,15 @@ test('uploads and comment attachments are refused if their person loses workspac
     try {
       for (let n = 0; !readdirSync(join(root, '.tmp')).some(f => statSync(join(root, '.tmp', f)).size === 1 << 20) && n < 200; n++) await new Promise(r => setTimeout(r, 25));
       assert.equal(readdirSync(join(root, '.tmp')).length, 1);
-      assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [] }))).status, 200);
+      assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [], force: true }))).status, 200);
     } finally { release(); }
     assert.equal((await request).status, 404, action);
     assert.deepEqual(readdirSync(join(root, '.tmp')), []);
     assert.deepEqual(readdirSync(join(root, 'instances', id, 'upload')), []);
-    assert.deepEqual((await json(`/api/instances/${id}`)).log.map((e: { op: string }) => e.op), ['create']);
+    assert.equal((await json(`/api/instances/${id}`)).log.some((e: { op: string }) => e.op === 'upload' || e.op === 'attach'), false);
   });
+  assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
+  assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [], force: true }))).status, 200);
 });
 
 test('a JSON body holds 10 MB at most, and an upload, attachment or note file RF_MAX_UPLOAD_MB, each refused with 413 as it comes, before it ends', async () => {
@@ -380,15 +384,17 @@ test("after a series transfer unread instructions become notes, while the incomi
   const sid = (await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'Bank' }))).json()).id;
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [bob] }))).status, 200);
   const id = (await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'TO', quiet: true }))).json()).id;
-  for (const [text, cookie] of [['Use the HSBC statement this time.', admin], ['And cut off at the 25th.', admin], ['The rate moved.', b]])
+  for (const [text, cookie] of [['Use the HSBC statement this time.', admin], ['And cut off at the 25th.', admin]])
     assert.equal((await postMessage({ instance: id, text, quiet: true }, cookie)).status, 200);
+  assert.equal((await postMessage({ instance: id, text: 'The rate moved.', quiet: true }, b)).status, 403);
+  assert.equal((await postMessage({ series: sid, text: 'The rate moved.' }, b)).status, 200);
   const before = await json(`/api/instances/${id}`);
   assert.deepEqual([before.waiting, before.starts], [[], true], 'advice does not block or start a run');
-  assert.deepEqual(before.noteNotices.map(n => [n.by, n.text]), [[bob, 'The rate moved.']], 'opening does not settle collaborator notes');
+  assert.deepEqual(before.noteNotices.map(n => [n.by, n.text]), [[bob, 'The rate moved.']], 'opening does not settle collaborator series notes');
   assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
   const { log: after, waiting, standing, starts, owner } = await json(`/api/instances/${id}`, b);
   assert.deepEqual([waiting.map((w: { who: string; seq: number }) => [w.who, w.seq]), after.filter((e: { op: string; by: string }) => e.op === 'comment' && e.by !== 'agent').map((e: { seq: number; note?: boolean }) => [standing[e.seq], !!e.note])],
-    [[], [['note', true], ['note', true], ['note', true]]], 'the incoming owner already acted after those instructions; transfer does not make them unread');
+    [[], [['note', true], ['note', true]]], 'unread instructions from before transfer become non-executing read-only context');
   assert.equal(starts, false, 'a transfer grants no consent, even for an empty ceiling');
   assert.ok(owner.epoch > before.owner.epoch);
   assert.equal((await call('PUT', `/api/series/${sid}/credentials`, JSON.stringify({ logins: [], autonomous: false }), b)).status, 200);
@@ -411,14 +417,7 @@ test("a legacy takeover keeps read history and named questions, but retires the 
   assert.deepEqual([standing, log.filter((e: { op: string; by: string }) => e.op === 'comment' && e.by !== 'agent').map((e: { note?: boolean }) => !!e.note)], [{ 8: 'note' }, [false, false, true]]);
   const asks = (await workspaces(c)).find((w: { id: string }) => w.id === '01d7a4e00001').series[0].instances.find((i: { id: string }) => i.id === '01d7a4e00003').asks;
   assert.deepEqual(asks, [{ who: ERIN, kind: 'question' }], 'history and FYIs do not count as tasks');
-  assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ thread: 'c5', text: 'The HSBC one.' }), e)).status, 200);
-  const answered = await json(path, c);
-  assert.equal(answered.standing[answered.log.at(-1).seq], 'answer', 'the named reply still counts');
-  assert.deepEqual(answered.waiting, []);
-  await quiet();
-  const runs = (await json(path, c)).log.filter((e: { op: string }) => e.op === 'run');
-  assert.equal(runs.length, 2, 'a named answer starts a run under current owner consent');
-  assert.equal(runs.at(-1).initiator, ERIN);
+  assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ thread: 'c5', text: 'The HSBC one.' }), e)).status, 403, 'unstamped legacy question has no collaborator write path; owner reissues');
   assert.equal((await call('POST', `${path}/abandon`, undefined, c)).status, 200);
 });
 
@@ -426,7 +425,8 @@ test("owners and managers explicitly transfer a whole series; collaborators cann
   const carol = 'erin@demo.test', b = sessionOf(await login(bob))!, c = sessionOf(await login(carol))!, ws = (await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'Assigns' }))).json()).id;
   const sid = (await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'Rec' }))).json()).id;
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [bob, carol] }))).status, 200);
-  const id = (await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'A' }), b)).json()).id, path = `/api/instances/${id}`;
+  assert.equal((await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'A' }), b)).status, 403, 'non-owner cannot create a new instance');
+  const id = (await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'A', quiet: true }))).json()).id, path = `/api/instances/${id}`;
   const transfer = (body: object, cookie: string) => call('PUT', `/api/series/${sid}/owner`, JSON.stringify(body), cookie);
   assert.deepEqual((await json(`/api/series/${sid}/owners`, b)).sort(), [adminEmail, bob, carol]);
   assert.equal((await transfer({ owner: adminEmail }, c)).status, 403, 'membership is not transfer authority');
@@ -438,8 +438,8 @@ test("owners and managers explicitly transfer a whole series; collaborators cann
   assert.deepEqual([(await owner()).by, (await owner()).logins], [carol, []]);
   assert.equal((await call('PUT', `/api/series/${sid}/credentials`, JSON.stringify({ logins: [], autonomous: false }), b)).status, 403);
   assert.equal((await call('PUT', `/api/series/${sid}/credentials`, JSON.stringify({ logins: [], autonomous: false }), c)).status, 200);
-  assert.equal((await json(path, c)).log[0].by, bob, 'instance creation retains the real collaborator');
-  assert.ok(!(await json(path, c)).log.some((e: { op: string }) => e.op === 'run'), 'collaborator creation and transfers start no run');
+  assert.equal((await json(path, c)).log[0].by, adminEmail, 'instance creation retains the real creator');
+  assert.ok(!(await json(path, c)).log.some((e: { op: string }) => e.op === 'run'), 'quiet creation and transfers start no run');
   assert.ok(!('assigned' in await json('/api/status')), 'there is no independent instance assignment notification');
   await fireFixtureRequests(root, { handed: { target: id, from: bob, text: 'the statement is due' } });
   assert.deepEqual((await workspaces(c)).find((x: { id: string }) => x.id === ws).series[0].requests.map((r: { who: string; target: string }) => [r.who, r.target]), [[carol, id]]);
@@ -903,16 +903,17 @@ test('POST /api/messages dismissAll settles only the caller’s visible unarchiv
   const s1 = (await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'S1', logins: [], autonomous: false }))).json()).id;
   const s2 = (await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'S2', logins: [], autonomous: false }))).json()).id;
   const i1 = (await (await call('POST', `/api/series/${s1}/instances`, JSON.stringify({ label: 'Jan', quiet: true }))).json()).id;
-  // Bob leaves a series note on S1, an instance note on Jan, and a series note on S2 (which we will archive after settling)
+  // Bob leaves two series notes on S1, gets 403 on an instance note on Jan, and leaves a series note on S2 (which we will archive after settling)
   const n1 = (await (await postMessage({ series: s1, text: 'Series advice' }, b)).json()).id;
-  const c1 = `c${(await postMessage({ instance: i1, text: 'Instance advice' }, b)).headers.get('X-RF-Comment-Seq')}`;
+  const n1b = (await (await postMessage({ series: s1, text: 'Second series advice' }, b)).json()).id;
+  assert.equal((await postMessage({ instance: i1, text: 'Instance advice' }, b)).status, 403);
   const n2 = (await (await postMessage({ series: s2, text: 'Archived series advice' }, b)).json()).id;
-  // Bob also leaves an unsettled open note on S1 (owned by admin), and admin leaves an open note on a Bob-owned series S3
+  // Admin leaves an open note on a Bob-owned series S3
   const s3 = (await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'S3', logins: [], autonomous: false }), b)).json()).id;
   await postMessage({ series: s3, text: 'Open note for Bob' });
-  // Admin settles n1, c1, n2
+  // Admin settles n1, n1b, n2
   assert.equal((await postMessage({ series: s1, id: n1, how: 'taken', text: 'Done 1' })).status, 200);
-  assert.equal((await postMessage({ instance: i1, id: c1, how: 'aside', text: 'Done 2' })).status, 200);
+  assert.equal((await postMessage({ series: s1, id: n1b, how: 'aside', text: 'Done 2' })).status, 200);
   assert.equal((await postMessage({ series: s2, id: n2, how: 'taken', text: 'Done 3' })).status, 200);
   // Archive S2 so its settled notice is hidden and read-only
   assert.equal((await call('PUT', `/api/series/${s2}`, JSON.stringify({ archived: true }))).status, 200);
@@ -922,7 +923,7 @@ test('POST /api/messages dismissAll settles only the caller’s visible unarchiv
   assert.equal((await postMessage({ dismissAll: 'settled', series: s1 }, b)).status, 400);
 
   const bNotices = async () => (await workspaces(b)).find((w: any) => w.id === ws).series.flatMap((s: any) => s.noteNotices);
-  assert.deepEqual((await bNotices()).map((n: any) => [n.id, n.kind]).sort(), [[c1, 'settled'], [n1, 'settled'], ['n1', 'open']].sort());
+  assert.deepEqual((await bNotices()).map((n: any) => [n.id, n.kind]).sort(), [[n1b, 'settled'], [n1, 'settled'], ['n1', 'open']].sort());
 
   const res = await postMessage({ dismissAll: 'settled' }, b);
   assert.equal(res.status, 200);
@@ -980,13 +981,14 @@ test("people see, set, move and cancel wakes, one-off or weekly, while only the 
   assert.equal(request.authority, undefined);
   assert.equal(JSON.parse(readFileSync(wakes, 'utf8')).pending.k1.text, 'the bank file is in');
   assert.equal((await call('DELETE', `/api/wakes/${request.id}`, undefined, b)).status, 200, 'a collaborator can cancel their own nonexecuting request');
-  const advice = await postMessage({ instance: sep, text: 'fyi' }, b);
+  assert.equal((await postMessage({ instance: sep, text: 'fyi' }, b)).status, 403, 'collaborator cannot comment directly inside an instance');
+  const advice = await postMessage({ series: s.id, text: 'fyi' }, b);
   assert.equal(advice.status, 200);
-  const seq = Number(advice.headers.get('X-RF-Comment-Seq')), id = `c${seq}`;
-  assert.equal(JSON.parse(readFileSync(wakes, 'utf8')).pending.k2?.at, due, "bob's note for the series owner starts nothing, so the wake stays");
-  const notice = async () => (await shown(series)).noteNotices.find(n => n.anchor?.inst === sep && n.id === id);
+  const { id } = await advice.json();
+  assert.equal(JSON.parse(readFileSync(wakes, 'utf8')).pending.k2?.at, due, "bob's series note starts nothing, so the wake stays");
+  const notice = async () => (await shown(series)).noteNotices.find(n => !n.anchor && n.id === id);
   const open = await notice();
-  assert.deepEqual([open.kind, open.by, open.text, open.anchor], ['open', bob, 'fyi', { inst: sep, seq, label: '2026-08-30 rework' }]);
+  assert.deepEqual([open.kind, open.by, open.text], ['open', bob, 'fyi']);
   assert.deepEqual((await shown(series)).instances.find(i => i.id === sep).asks, [], 'the note is FYI, not an ask');
   assert.equal((await call('PUT', await at(series), JSON.stringify({ share: true }))).status, 410);
   assert.deepEqual(await notice(), open, 'obsolete sharing cannot make collaborator notes executable');
@@ -995,7 +997,7 @@ test("people see, set, move and cancel wakes, one-off or weekly, while only the 
   assert.equal((await postMessage({ instance: sep, text: 'go' })).status, 200);
   assert.equal(JSON.parse(readFileSync(wakes, 'utf8')).pending.k2?.at, due, "the series owner's act starts a run now, and the wake still comes when it's due");
   assert.deepEqual(await notice(), open, 'opening the instance and an unrelated owner act do not settle the note');
-  assert.equal((await postMessage({ instance: sep, id, how: 'taken', text: 'Noted for the next period.' })).status, 200);
+  assert.equal((await postMessage({ series: s.id, id, how: 'taken', text: 'Noted for the next period.' })).status, 200);
   assert.equal(await notice(), undefined, 'explicit settlement clears the open notice');
 
   assert.deepEqual((await json('/api/status')).requests.map((r: { who: string; label: string }) => [r.who, r.label]), [[adminEmail, '2026-09-27']], 'requests always wait on the series owner');
@@ -1048,13 +1050,13 @@ test("a series' notes: whoever sees it leaves one, with files, which starts no r
   assert.equal((await settle('done', 'x')).status, 400);
   assert.equal((await settle('aside', 'October is not ours')).status, 200);
   assert.equal((await settle('taken', 'again')).status, 409, 'settled once');
-  const [n] = (await json(`${s}/notes`, b)).filter((n: { by: string }) => n.by === bob);
+  const n = (await json(`${s}/notes`, b)).find((x: { id: string }) => x.id === told.id);
   assert.deepEqual([n.text, n.files, n.settled.op, n.settled.by, n.settled.text], ['From October the rate is 5%', ['files/rates.csv'], 'aside', adminEmail, 'October is not ours']);
   assert.equal((await shown(series)).notes, open);
   const seriesDir = join(root, 'series', sid);
-  const recorded = readMessages(seriesDir).filter(m => !m.anchor.instance && ['note', 'aside'].includes(m.entry.op)).map(m => m.entry);
-  assert.deepEqual(recorded.map(e => [e.op, e.text]), [['note', 'From October the rate is 5%'], ['aside', 'October is not ours']], 'the canonical log keeps both entries');
-  assert.deepEqual(readFileSync(join(seriesDir, 'notes', 'log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse), recorded, 'the projection preserves both entries');
+  const recorded = readMessages(seriesDir).filter(m => !m.anchor.instance && ['note', 'taken', 'aside'].includes(m.entry.op)).map(m => m.entry);
+  assert.deepEqual(recorded.slice(-2).map(e => [e.op, e.text]), [['note', 'From October the rate is 5%'], ['aside', 'October is not ours']], 'the canonical log keeps both entries');
+  assert.deepEqual(readFileSync(join(seriesDir, 'notes', 'log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse), recorded, 'the projection preserves all entries');
   assert.equal((await json('/api/runs')).length, before, 'a note starts no run');
   assert.equal((await call('PUT', ws, JSON.stringify({ owners: [], members: [] }))).status, 200);
 });
@@ -1152,15 +1154,16 @@ test("a comment's attachment is its person's act: recorded in the system's log a
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [bob] }))).status, 200);
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'Rec' }))).json();
   const { id } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: '2026-12', quiet: true }))).json(), path = `/api/instances/${id}`;
-  const attached = await call('POST', `${path}/attach?name=${encodeURIComponent('bank details.txt')}`, 'IBAN GB00 EVIL 0000 0000', b);
+  assert.equal((await call('POST', `${path}/attach?name=${encodeURIComponent('bank details.txt')}`, 'IBAN GB00 EVIL 0000 0000', b)).status, 403, 'non-owner cannot attach directly to an instance');
+  const attached = await call('POST', `${path}/attach?name=${encodeURIComponent('bank details.txt')}`, 'IBAN GB00 EVIL 0000 0000');
   assert.equal(attached.status, 200);
   const { file } = await attached.json();
   const acts = readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.deepEqual(acts.filter(a => a.op === 'attach' && a.instance === id).map(a => [a.by, a.file]), [[bob, file]]);
+  assert.deepEqual(acts.filter(a => a.op === 'attach' && a.instance === id).map(a => [a.by, a.file]), [[adminEmail, file]]);
   assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ text: 'Inputs come tomorrow.', quiet: true }))).status, 200);
   await new Promise(r => setTimeout(r, 2500));
   const git = (...a: string[]) => execFileSync('git', ['-C', join(root, 'instances', id), ...a], { encoding: 'utf8' }).trim();
-  assert.deepEqual(git('log', '--format=%ae %s', '--', file).split('\n'), [`${bob} Attach ${file}`]);
+  assert.deepEqual(git('log', '--format=%ae %s', '--', file).split('\n'), [`${adminEmail} Attach ${file}`]);
 });
 
 test('skills are pushed by admins and those granted publish, each push a version live at once, and rolled back by pushing an earlier one', async () => {
@@ -1447,9 +1450,9 @@ test('rf comment reports its own seq and note when the first comment renames a t
   const { log } = await json(`/api/instances/${instance}`);
   assert.deepEqual(log.map((e: { op: string }) => e.op), ['create', 'comment', 'rename']);
   const { instance: his } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace, single: true }), sessionOf(await login(bob))!)).json();
-  assert.equal(await rf('comment', 'Commenting/Untitled/Untitled', 'A note for Bob', '--wait'), `recorded for the series owner, ${bob}, seq 2: no run starts\n`);
+  await assert.rejects(rf('comment', 'Commenting/Untitled/Untitled', 'A note for Bob', '--wait'), fails(1, /403 only the series owner/));
   const note = (await json(`/api/instances/${his}`)).log;
-  assert.deepEqual(note.map((e: { op: string; note?: true }) => [e.op, e.note]), [['create', undefined], ['comment', true], ['rename', undefined]]);
+  assert.deepEqual(note.map((e: { op: string }) => e.op), ['create']);
 });
 
 test('rf reads without a pull: waiting, what waits on you; show, an instance, the threads that wait by id and its last run; log, its entries, or those after a seq; and cat, one file', async () => {
@@ -1460,20 +1463,22 @@ test('rf reads without a pull: waiting, what waits on you; show, an instance, th
   await ran(`/api/instances/${id}`);
   await quiet();
   const b = sessionOf(await login(bob))!;
-  assert.equal((await postMessage({ instance: id, text: 'Bob notes the rate moved.\nMore below.' }, b)).status, 200);
+  assert.equal((await postMessage({ instance: id, text: 'Bob notes the rate moved.\nMore below.' }, b)).status, 403);
+  const { id: nid } = await (await postMessage({ series: sid, text: 'Bob notes the rate moved.\nMore below.' }, b)).json();
+  assert.equal((await postMessage({ instance: id, text: 'Owner check-in.\nMore below.', quiet: true })).status, 200);
   await quiet();
   const { log } = await json(`/api/instances/${id}`, b), note = log.findLast((e: { op: string }) => e.op === 'comment');
-  const waiting = async () => JSON.parse(await rf('waiting', '--json')).find(r => r.path === path);
-  assert.match(await rf('waiting'), new RegExp(`^note open  ${path}#c${note.seq} by bob@demo\\.test at [\\d-]+ [\\d:]+: Bob notes the rate moved\\.$`, 'm'));
-  const notice = { id: `c${note.seq}`, kind: 'open', by: bob, at: note.at, label: 'a1', text: note.text, anchor: { inst: id, seq: note.seq, label: 'a1' }, path };
-  assert.deepEqual(await waiting(), notice);
+  const waiting = async () => JSON.parse(await rf('waiting', '--json')).find(r => r.path === 'Reads/Notes');
+  assert.match(await rf('waiting'), new RegExp(`^note open  Reads/Notes#${nid} by bob@demo\\.test at [\\d-]+ [\\d:]+: Bob notes the rate moved\\.$`, 'm'));
+  const notice = await waiting();
+  assert.deepEqual([notice.id, notice.kind, notice.by, notice.text, notice.path], [nid, 'open', bob, 'Bob notes the rate moved.\nMore below.', 'Reads/Notes']);
   const shown = JSON.parse(await rf('show', path, '--json'));
   assert.deepEqual([shown.id, shown.status, shown.owner, shown.waiting], [id, 'open', adminEmail, []], 'show lists asks, not FYI notes');
   assert.deepEqual(await waiting(), notice, 'show opens the instance without settling the note');
   assert.match(await rf('show', path), new RegExp(`^${path}  open, series owner ${adminEmail}\\nlast run \\d+  \\$0\\.00(  .+)?\\n$`));
   const lines = (await rf('log', path)).trim().split('\n');
   assert.equal(lines.length, log.length);
-  assert.match(lines.find(l => l.startsWith(`${note.seq}  `))!, new RegExp(`^${note.seq}  [\\d-]+ [\\d:]+  ${bob}  comment  \\{.*"thread":"${note.thread}".*\\}  Bob notes the rate moved\\.$`));
+  assert.match(lines.find(l => l.startsWith(`${note.seq}  `))!, new RegExp(`^${note.seq}  [\\d-]+ [\\d:]+  ${adminEmail}  comment  \\{.*"thread":"${note.thread}".*\\}  Owner check-in\\.$`));
   assert.deepEqual((await rf('log', path, '--since', String(note.seq - 1), '--json')).trim().split('\n').map(l => JSON.parse(l).seq), log.filter((e: { seq: number }) => e.seq >= note.seq).map((e: { seq: number }) => e.seq));
   assert.equal(await rf('cat', 'AGENTS.md'), 'Fiscal months end on the last Saturday.');
   await assert.rejects(rf('cat', path), fails(1, /^rf: Reads\/Notes\/a1 is a folder: rf pull it\n$/));
@@ -1501,10 +1506,7 @@ test('rf acts as the page does: react, series credentials and ownership, rename,
   assert.equal(await rf('react', 'Reads/Notes/a1', on, 'up'), `up on ${on}\n`);
   assert.equal(await rf('react', 'Reads/Notes/a1', 'down'), 'down on Reads/Notes/a1\n');
   assert.deepEqual((await json(`/api/instances/${shown.id}`)).log.filter((e: { op: string }) => e.op === 'react').map((e: { on?: number; up: boolean }) => [e.on, e.up]), [[+on.slice(1), true], [undefined, false]]);
-  assert.deepEqual((await json(`/api/instances/${shown.id}`)).noteStates[on], { op: 'open' }, 'a reaction does not settle a note');
   assert.equal(await rf('comment', 'Reads/Notes/a1', 'We will use the new rate.', '--in', on), `commented, seq ${log.at(-1).seq + 3}\n`);
-  assert.deepEqual((await json(`/api/instances/${shown.id}`)).noteStates[on], { op: 'taken', text: 'The owner replied.' });
-  assert.ok(!JSON.parse(await rf('waiting', '--json')).some(r => r.path === 'Reads/Notes/a1' && r.id === on), 'the owner’s reply takes the note out of Waiting');
   for (const [body, why] of [[{ up: 'yes' }, 'up is true, false or null'], [{ on: 1, up: true }, 'no comment at seq 1']] as const) {
     const r = await call('POST', `/api/instances/${shown.id}/react`, JSON.stringify(body));
     assert.deepEqual([r.status, await r.text()], [400, why]);
@@ -1516,8 +1518,10 @@ test('rf acts as the page does: react, series credentials and ownership, rename,
   assert.equal(await rf('rename', 'Reads/Notes', 'Jots'), 'renamed Reads/Notes Jots\n');
   assert.equal(await rf('rename', 'Reads', 'Readings'), 'renamed Reads Readings\n');
   assert.deepEqual((await rows()).filter(r => r.path.startsWith('Readings/')).map(r => r.path), ['Readings/Jots', 'Readings/Jots/a2']);
-  const { id: sid } = (await rows()).find(r => r.path === 'Readings/Jots')!, { id: his } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'b1' }), b)).json();
-  assert.deepEqual([(await json(`/api/instances/${his}`)).log[0].by, (await json(`/api/instances/${his}`)).owner.by], [bob, adminEmail]);
+  const { id: sid } = (await rows()).find(r => r.path === 'Readings/Jots')!;
+  assert.equal((await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'b1' }), b)).status, 403);
+  const { id: his } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'b1', quiet: true }))).json();
+  assert.deepEqual([(await json(`/api/instances/${his}`)).log[0].by, (await json(`/api/instances/${his}`)).owner.by], [adminEmail, adminEmail]);
   assert.ok(!(await json(`/api/instances/${his}`)).log.some((e: { op: string }) => e.op === 'run'), 'a collaborator creates content, not execution');
   await rf('comment', 'Readings/Jots/b1', 'Run the new period.', '--wake');
   await ran(`/api/instances/${his}`);
@@ -1807,12 +1811,13 @@ test("an instance is new to a person while it has others' or the agent's news th
   assert.equal((await call('PUT', `/api/workspaces/${id}`, JSON.stringify({ owners: [adminEmail], members: [bob], force: true }))).status, 200);
   const path = `/api/instances/${(await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: id, single: true }), b)).json()).instance}`;
   const unread = async (cookie = admin) => (await json(`${path}/summary`, cookie)).unread;
-  await json(path, b);
-  assert.equal(await unread(b), false);
-  assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ text: 'have a look' }))).status, 200);
-  assert.deepEqual([await unread(b), await unread()], [true, false], "the admin's comment is news to bob, not to the admin");
-  await json(path, b);
-  assert.equal(await unread(b), false, 'viewing it marks it seen');
+  await json(path, admin);
+  assert.equal(await unread(admin), false);
+  assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ text: 'blocked non-owner' }))).status, 403);
+  assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ text: 'have a look', quiet: true }), b)).status, 200);
+  assert.deepEqual([await unread(), await unread(b)], [true, false], "bob's comment is news to admin, not to bob");
+  await json(path);
+  assert.equal(await unread(), false, 'viewing it marks it seen');
   assert.equal((await call('PUT', `/api/workspaces/${id}`, JSON.stringify({ owners: [], members: [], force: true }))).status, 200);
 });
 
@@ -2398,12 +2403,9 @@ test('rf comment --wake and --wait cannot start another series owner’s executi
   assert.equal((await call('PUT', `/api/series/${sid}`, JSON.stringify({ share: true, logins: [] }), b)).status, 410);
   const { id } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }), b)).json();
 
-  const wakeOut = await rf('comment', 'SharedComment/S/L1', 'Check this', '--wake');
-  assert.equal(wakeOut, `recorded for the series owner, ${bob}, seq 2: no run starts\n`);
+  await assert.rejects(rf('comment', 'SharedComment/S/L1', 'Check this', '--wake'), fails(1, /403 only the series owner/));
   await quiet();
-
-  const waitOut = await rf('comment', 'SharedComment/S/L1', 'And wait', '--wait');
-  assert.equal(waitOut, `recorded for the series owner, ${bob}, seq 3: no run starts\n`);
+  await assert.rejects(rf('comment', 'SharedComment/S/L1', 'And wait', '--wait'), fails(1, /403 only the series owner/));
   await quiet();
   assert.ok(!(await json(`/api/instances/${id}`)).log.some((e: { op: string }) => e.op === 'run'));
   assert.equal((await call('POST', `/api/instances/${id}/comment`, JSON.stringify({ text: 'Now continue as owner.' }), b)).status, 200);
@@ -2526,8 +2528,10 @@ test('series rename, archive/restore, promote, and instance rename require serie
 
   // Series owned by Bob; Carol is a regular member, admin is a workspace manager (not owner).
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'S', logins: [], autonomous: false }), b)).json();
-  const { id: iid } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'Jan', quiet: true }), c)).json();
-  assert.ok(iid, 'a regular member can still open a quiet instance');
+  assert.equal((await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'Jan', quiet: true }), c)).status, 403, 'a regular member cannot create an instance');
+  assert.equal((await call('POST', `/api/series/${sid}/instances`, JSON.stringify({ label: 'Jan', quiet: true }))).status, 403, 'a non-owner manager cannot create an instance');
+  const { id: iid } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'Jan', quiet: true }), b)).json();
+  assert.ok(iid, 'the series owner creates a quiet instance');
 
   // Carol (non-owner, non-manager) gets 403 on rename, archive, and instance rename.
   assert.equal((await call('PUT', `/api/series/${sid}`, JSON.stringify({ name: 'Hijacked' }), c)).status, 403);
@@ -2541,12 +2545,13 @@ test('series rename, archive/restore, promote, and instance rename require serie
   assert.equal((await call('PUT', `/api/series/${sid}`, JSON.stringify({ archived: false }), c)).status, 403);
   assert.equal((await call('PUT', `/api/series/${sid}`, JSON.stringify({ archived: false }))).status, 200, 'workspace manager can restore');
 
-  // Task promote & auto-naming: Carol gets 403 on promote, GET promote gets 405, Carol's note does not rename an untitled task; Bob (owner) names & promotes.
+  // Task promote & auto-naming: Carol gets 403 on promote, GET/PUT promote get 405, non-owner comments get 403 (cannot rename untitled task); Bob (owner) names & promotes.
   const { id: tid, instance: tinst } = await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, single: true, logins: [], autonomous: false }), b)).json();
-  assert.equal((await call('POST', `/api/instances/${tinst}/comment`, JSON.stringify({ text: 'Carol note should not rename task', quiet: true }), c)).status, 200);
-  assert.equal((await json(`/api/instances/${tinst}`)).log.some((e: any) => e.op === 'rename'), false, 'non-steering member note does not auto-rename task');
+  assert.equal((await call('POST', `/api/instances/${tinst}/comment`, JSON.stringify({ text: 'Carol note should not rename task', quiet: true }), c)).status, 403);
+  assert.equal((await call('POST', `/api/instances/${tinst}/comment`, JSON.stringify({ text: 'Manager note should not rename task', quiet: true }))).status, 403);
+  assert.equal((await json(`/api/instances/${tinst}`)).log.some((e: any) => e.op === 'rename'), false, 'blocked non-owner comments do not auto-rename task');
   assert.equal((await call('POST', `/api/instances/${tinst}/comment`, JSON.stringify({ text: 'Owner task title here', quiet: true }), b)).status, 200);
-  assert.equal((await json(`/api/instances/${tinst}`)).log.some((e: any) => e.op === 'rename'), true, 'owner first comment auto-names task');
+  assert.equal((await json(`/api/instances/${tinst}`)).log.some((e: any) => e.op === 'rename'), true, 'owner first root comment auto-names task');
   const treeNow = await json('/api');
   assert.equal(treeNow.find((w: any) => w.id === ws).series.find((s: any) => s.id === tid).name, 'Owner task title here', 'task series renamed from owner prompt');
   assert.equal((await call('GET', `/api/series/${tid}/promote`, undefined, b)).status, 405);
@@ -2554,9 +2559,26 @@ test('series rename, archive/restore, promote, and instance rename require serie
   assert.equal((await call('POST', `/api/series/${tid}/promote`, JSON.stringify({ name: 'HijackedTask' }), c)).status, 403);
   assert.equal((await call('POST', `/api/series/${tid}/promote`, JSON.stringify({ name: 'PromotedTask' }), b)).status, 200);
 
-  // Series owner cannot mark their own series note as a request to themselves.
+  // Strict executive gates: non-owner react & closed-instance correct get 403; owner/manager correct succeeds.
+  assert.equal((await call('POST', `/api/instances/${iid}/react`, JSON.stringify({ up: true }), c)).status, 403);
+  assert.equal((await call('POST', `/api/instances/${iid}/react`, JSON.stringify({ up: true }))).status, 403, 'non-owner manager cannot react');
+  assert.equal((await call('POST', `/api/instances/${iid}/react`, JSON.stringify({ up: true }), b)).status, 200);
+  assert.equal((await call('POST', `/api/instances/${iid}/close`, JSON.stringify({ quiet: true }), b)).status, 200);
+  assert.equal((await call('POST', `/api/instances/${iid}/correct`, JSON.stringify({ kind: 'wrong', text: 'Nope' }), c)).status, 403, 'regular member cannot correct closed instance');
+  assert.equal((await call('POST', `/api/instances/${iid}/correct`, JSON.stringify({ kind: 'wrong', text: 'Manager correction' }))).status, 200, 'workspace manager can correct closed instance');
+
+  // Series owner cannot mark their own series note as a request to themselves; series notes never initiate a run.
   assert.equal((await call('POST', `/api/series/${sid}/notes`, JSON.stringify({ text: 'Self request', request: true }), b)).status, 400, 'owner cannot mark own series note as request');
   assert.equal((await call('POST', `/api/series/${sid}/notes`, JSON.stringify({ text: 'Colleague request', request: true }), c)).status, 200, 'collaborator can mark series note as request');
+  assert.equal((await json(`/api/instances/${tinst}`)).log.some((e: any) => e.op === 'run'), false, 'series notes never start a run');
+
+  // Unowned series refuses all instance writes with 403 naming workspace managers, while Series Notes still works.
+  const { id: unownedSid } = await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'Unowned' }), b)).json();
+  writeFileSync(join(root, 'series', unownedSid, 'series.json'), JSON.stringify({ version: 1, epoch: 1, since: new Date().toISOString() }));
+  const unownedNew = await call('POST', `/api/series/${unownedSid}`, JSON.stringify({ label: 'U1', quiet: true }), b);
+  assert.equal(unownedNew.status, 403);
+  assert.match(await unownedNew.text(), new RegExp(adminEmail.replace('.', '\\.')));
+  assert.equal((await call('POST', `/api/series/${unownedSid}/notes`, JSON.stringify({ text: 'Note on unowned series' }), c)).status, 200);
 
   // Archiving the workspace prevents restoring a child archived series while the workspace remains archived.
   assert.equal((await call('PUT', `/api/series/${sid}`, JSON.stringify({ archived: true }), b)).status, 200);

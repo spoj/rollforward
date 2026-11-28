@@ -134,64 +134,55 @@ test('managers are told about missing and ineligible series owners', async () =>
   assert.equal((await ownership()).some(s => s.id === sid), false);
 });
 
-test('creations and uploads still wait on read; informing comments wait for settlement', async () => {
+test('non-owners cannot create instances, comment, upload, or react inside an instance; series notes wait for settlement', async () => {
   const sid = await series('Inbox');
-  const { id } = await (await ok('POST', `/api/series/${sid}`, { label: 'Jan', quiet: true }, colleague)).json();
-  const attention = async () => (await json('/api')).flatMap(w => w.series).find(s => s.id === sid).instances.find(i => i.id === id).asks;
-  assert.deepEqual((await attention()).map(a => [a.who, a.from, a.started]), [[alice, colleague, true]]);
-  assert.deepEqual((await json(`/api/instances/${id}`, colleague)).waiting, [], 'instance waiting remains comment threads, as existing clients expect');
-  assert.equal((await attention()).length, 1, 'the creator opening it does not acknowledge for its owner');
-  await json(`/api/instances/${id}`, alice);
-  assert.deepEqual(await attention(), []);
-  const noted = await ok('POST', '/api/messages', { instance: id, text: 'Rate changed' }, colleague);
-  const note = 'c' + noted.headers.get('X-RF-Comment-Seq');
-  const notices = async () => (await json('/api/status', alice)).noteNotices.filter(n => n.path === 'Workspace/Inbox/Jan');
-  await ok('POST', `/api/instances/${id}/upload?name=note.txt`, { text: 'New input' }, colleague);
-  assert.equal((await attention()).length, 1, 'only the upload uses the read cutoff');
-  const detail = await json(`/api/instances/${id}`, colleague);
-  assert.ok(detail.waiting.every(w => detail.log[w.seq - 1].op === 'comment'));
-  assert.ok((await json('/api/status', alice)).asks.some(a => a.path === 'Workspace/Inbox/Jan' && a.text === `${colleague} added a note to Inbox · Jan`));
-  assert.deepEqual((await notices()).map(n => n.id), [note]);
+  assert.equal((await request('POST', `/api/series/${sid}`, { label: 'Jan', quiet: true }, colleague)).status, 403);
+  const { id } = await (await ok('POST', `/api/series/${sid}`, { label: 'Jan', quiet: true }, alice)).json();
+  assert.equal((await request('POST', '/api/messages', { instance: id, text: 'Rate changed' }, colleague)).status, 403);
+  assert.equal((await request('POST', `/api/instances/${id}/upload?name=note.txt`, { text: 'New input' }, colleague)).status, 403);
+  const { id: n } = await (await ok('POST', '/api/messages', { series: sid, text: 'Rate changed' }, colleague)).json();
+  const notices = async () => (await json('/api/status', alice)).noteNotices.filter(x => x.path === 'Workspace/Inbox');
+  assert.deepEqual((await notices()).map(x => x.id), [n]);
   await ok('POST', '/api/messages', { instance: id, text: 'Thanks', quiet: true }, alice);
-  assert.deepEqual(await attention(), []);
   await json(`/api/instances/${id}`, alice);
   await ok('PUT', `/api/series/${sid}/credentials`, { logins: [], autonomous: true }, alice);
   await ok('PUT', `/api/wakes/${id}`, { at: '2099-01-01' }, alice);
-  assert.deepEqual((await notices()).map(n => n.id), [note], 'viewing, unrelated acts and scheduling do not settle the note');
-  await ok('POST', '/api/messages', { instance: id, id: note, how: 'taken', text: 'Checked the rate' }, alice);
+  assert.deepEqual((await notices()).map(x => x.id), [n], 'viewing, unrelated acts and scheduling do not settle the series note');
+  await ok('POST', '/api/messages', { series: sid, id: n, how: 'taken', text: 'Checked the rate' }, alice);
   assert.deepEqual(await notices(), []);
   const historical = (await json('/api')).flatMap(w => w.series).find(s => s.id === 'history').instances.find(i => i.id === 'historical');
   assert.equal(historical.asks.some(a => a.started), false, 'a run has read the historical creation');
-  await ok('POST', '/api/instances/historical/react', { on: 4, up: true }, colleague);
+  assert.equal((await request('POST', '/api/instances/historical/react', { on: 4, up: true }, colleague)).status, 403);
+  await ok('POST', '/api/instances/historical/react', { on: 4, up: true }, alice);
   assert.deepEqual((await json('/api/instances/historical', colleague)).waiting, [{ who: colleague, seq: 4 }], 'reacting and opening acknowledge no agent proposal');
 });
 
 test('the old Waiting feed includes only open owner FYIs alongside the new notes feed', async () => {
   const sid = await series('Legacy Waiting');
   const { id } = await (await ok('POST', `/api/series/${sid}`, { label: 'Jan', quiet: true }, alice)).json();
-  const when = await ok('POST', '/api/messages', { instance: id, text: 'Method for this period.' }, colleague);
-  const c = `c${when.headers.get('X-RF-Comment-Seq')}`;
+  assert.equal((await request('POST', '/api/messages', { instance: id, text: 'Method for this period.' }, colleague)).status, 403);
   const n = (await (await ok('POST', '/api/messages', { series: sid, text: 'Method for later periods.' }, colleague)).json()).id;
+  const n2 = (await (await ok('POST', '/api/messages', { series: sid, text: 'Second note.' }, colleague)).json()).id;
   const waits = async (who: string) => (await json('/api/status', who)).asks.filter(a => a.path.startsWith('Workspace/Legacy Waiting'));
   const before = await waits(alice);
   assert.deepEqual(before.map(a => [a.who, a.path, a.note, a.text]).sort(), [
     [alice, 'Workspace/Legacy Waiting', true, 'Method for later periods.'],
-    [alice, 'Workspace/Legacy Waiting/Jan', true, 'Method for this period.'],
+    [alice, 'Workspace/Legacy Waiting', true, 'Second note.'],
   ]);
   assert.deepEqual(await waits(colleague), [], 'writer has no old-format owner notice');
   await ok('PUT', `/api/series/${sid}`, { archived: true });
   assert.deepEqual(await waits(alice), [], 'archived notices are not in old Waiting');
   await ok('PUT', `/api/series/${sid}`, { archived: false });
   assert.deepEqual(await waits(alice), before);
-  await ok('POST', '/api/messages', { instance: id, id: c, dismiss: 'open' }, alice);
+  await ok('POST', '/api/messages', { series: sid, id: n2, dismiss: 'open' }, alice);
   const ownOpen = await waits(alice);
   assert.deepEqual(ownOpen.map(a => a.text), ['Method for later periods.']);
-  await ok('POST', '/api/messages', { instance: id, id: c, how: 'taken', text: 'Tried it.' }, alice);
+  await ok('POST', '/api/messages', { series: sid, id: n2, how: 'taken', text: 'Tried it.' }, alice);
   await ok('POST', '/api/messages', { series: sid, id: n, how: 'aside', text: 'Unneeded.' }, alice);
   assert.deepEqual(await waits(alice), []);
   assert.deepEqual(await waits(colleague), [], 'the new settlement FYI is not an old-format ask');
   const notices = (await json('/api/status', colleague)).noteNotices.filter(a => a.path.startsWith('Workspace/Legacy Waiting'));
-  assert.deepEqual(notices.map(a => [a.id, a.kind]).sort(), [[c, 'settled'], [n, 'settled']]);
+  assert.deepEqual(notices.map(a => [a.id, a.kind]).sort(), [[n, 'settled'], [n2, 'settled']]);
 });
 
 test('admins author series without a capability grant', async () => {
@@ -219,18 +210,19 @@ test('legacy creation credentials cannot silently authorize a whole-series ceili
   assert.match(await res.text(), /series.*autonomous|update.*client/i);
 });
 
-test('collaborator and admin instance creation preserves creator and does not initiate owner execution', async () => {
+test('only the series owner creates new instances; collaborator and non-owner admin creation is refused', async () => {
   const sid = await series('Creators');
   for (const who of [colleague, admin]) {
-    const { id } = await (await ok('POST', `/api/series/${sid}`, { label: who }, who)).json();
-    const detail = await json(`/api/instances/${id}`, who);
-    assert.equal(detail.log[0].by, who);
-    assert.equal(detail.owner.by, alice);
-    assert.equal(detail.runner, undefined);
-    assert.equal(detail.starts, false);
-    assert.equal(detail.queued, false);
-    assert.equal(detail.log.some(e => e.op === 'wake'), false);
+    assert.equal((await request('POST', `/api/series/${sid}`, { label: who }, who)).status, 403);
+    assert.equal((await request('POST', `/api/series/${sid}/instances`, { label: who }, who)).status, 403);
   }
+  const { id } = await (await ok('POST', `/api/series/${sid}`, { label: 'OwnerInst', quiet: true }, alice)).json();
+  const detail = await json(`/api/instances/${id}`, alice);
+  assert.equal(detail.log[0].by, alice);
+  assert.equal(detail.owner.by, alice);
+  assert.equal(detail.runner, undefined);
+  assert.equal(detail.queued, false);
+  assert.equal(detail.log.some(e => e.op === 'wake'), false);
   assert.equal((await request('POST', `/api/series/${sid}`, { label: 'Old client', logins: [] }, alice)).status, 410);
 });
 
@@ -266,13 +258,11 @@ test('only owner selects an explicit credential ceiling; additions preserve epoc
 test('a named collaborator can decide an unresolved legacy proposal while the authority is unchanged', async () => {
   const path = '/api/instances/historical-current';
   await ok('POST', path + '/signoff', { thread: 'c4' }, colleague);
-  await ok('POST', path + '/comment', { thread: 'c4', text: 'A named collaborator reply' }, colleague);
-  await ok('POST', path + '/upload?name=note.txt', { text: 'Collaborator input' }, colleague);
+  assert.equal((await request('POST', path + '/comment', { thread: 'c4', text: 'A named collaborator reply' }, colleague)).status, 403);
+  assert.equal((await request('POST', path + '/upload?name=note.txt', { text: 'Collaborator input' }, colleague)).status, 403);
   const detail = await json(path);
   assert.equal(detail.log.find(e => e.op === 'signoff').by, colleague);
-  assert.ok(detail.log.some(e => e.op === 'upload' && e.by === colleague));
   assert.equal(detail.standing[detail.log.find(e => e.op === 'signoff').seq], 'answer');
-  assert.equal(detail.standing[detail.log.find(e => e.op === 'upload').seq], 'note');
   assert.equal(detail.queued, true);
   assert.equal(detail.log.filter(e => e.op === 'run').length, 1);
   assert.equal((await request('POST', path + '/close', {}, colleague)).status, 403);
@@ -388,8 +378,8 @@ test('membership safeguard includes empty owned series; force withdraws consent 
 
 test('move preserves owner and clears workspace-bound authority', async () => {
   const sid = await series('Moving');
-  const inst = await (await ok('POST', `/api/series/${sid}`, { label: 'Period', quiet: true })).json();
-  const closed = await (await ok('POST', `/api/series/${sid}`, { label: 'Closed', quiet: true })).json();
+  const inst = await (await ok('POST', `/api/series/${sid}`, { label: 'Period', quiet: true }, alice)).json();
+  const closed = await (await ok('POST', `/api/series/${sid}`, { label: 'Closed', quiet: true }, alice)).json();
   await ok('POST', `/api/instances/${closed.id}/close`, { quiet: true }, alice);
   await json(`/api/instances/${inst.id}`);
   await ok('PUT', '/api/proposals/ws', { kind: 'move', series: sid, to: 'dest' });
@@ -414,8 +404,8 @@ test('merge records destination workspace authority boundary on open instances w
   const { id: srcWs } = await (await ok('POST', '/api/workspaces', { name: 'Merge Source' })).json();
   await ok('PUT', `/api/workspaces/${srcWs}`, { members: [alice] });
   const { id: sid } = await (await ok('POST', '/api/series', { workspace: srcWs, name: 'Merged', logins: [], autonomous: false }, alice)).json();
-  const openInst = await (await ok('POST', `/api/series/${sid}`, { label: 'Open', quiet: true })).json();
-  const closedInst = await (await ok('POST', `/api/series/${sid}`, { label: 'Done', quiet: true })).json();
+  const openInst = await (await ok('POST', `/api/series/${sid}`, { label: 'Open', quiet: true }, alice)).json();
+  const closedInst = await (await ok('POST', `/api/series/${sid}`, { label: 'Done', quiet: true }, alice)).json();
   await ok('POST', `/api/instances/${closedInst.id}/close`, { quiet: true }, alice);
   await json(`/api/instances/${openInst.id}`);
   await ok('PUT', `/api/proposals/${srcWs}`, { kind: 'merge', to: 'dest' });

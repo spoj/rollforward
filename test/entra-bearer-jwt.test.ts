@@ -309,9 +309,15 @@ printf '%s\\n' '${validApiAud}'
     assert.equal(vpnSignInRes.status, 403, 'JWT without vpn group must not open a VPN-routed website sign-in');
 
     // P1-3: streamed upload must recheck effective JWT workspace visibility at commit, not stored groups
+    const ownS1 = await fetch(`${base}/api/series/s1/owner`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${validApiAud}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ owner: 'carol@demo.test' }),
+    });
+    assert.equal(ownS1.status, 200);
     const newInstRes = await fetch(`${base}/api/series/s1`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${validApiAud}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${carolNoGroupJwt}`, 'content-type': 'application/json' },
       body: JSON.stringify({ label: '2026-11', quiet: true }),
     });
     assert.equal(newInstRes.status, 200);

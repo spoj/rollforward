@@ -14,7 +14,7 @@ const HELP: Record<string, string> = {
   comment: `rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose [--scope JSON]] [--to EMAIL] [--request] [--for cN|nN] TEXT|-
 rf comment SERIES [--json]
 rf comment --mine [--json]
-  TARGET is . for your own instance, or a relative path such as ../<label> for another instance or .. for your series.
+  TARGET is . for your own instance, or a series path such as .. for your series or ../../<series> for another series in your workspace (runs cannot comment inside another instance).
   --in replies under cN. --on starts a thread on an item or a place in its file, such as ar-aging@Sheet1!C22.
   In TEXT, [name](PATH) links a file and ![name](PATH) shows an image. Link a comment with cN, [name](#cN), or
   [name](../<label>#cN) for another instance. - reads TEXT from stdin.
@@ -23,7 +23,7 @@ rf comment --mine [--json]
   maxUses) to a proposal; the server validates it and shows the exact terms to the human signer.
   A collaborator's approval records content approval, not execution authority. Before acting on an approval, use git diff
   against the signoff commit to check that what you use is unchanged. Comments are not proposal decisions.
-  --request marks a request to propose, not authority to act. --for links a proposal to the message it addresses.
+  --request marks a series-level request to propose, not authority to act. --for links a proposal to the note it addresses.
   Without TEXT, list a series' notes; --mine lists your own notes.`,
   settle: `rf settle ID taken|aside|withdrawn [--see cN] TEXT|-
   ID is cN in your instance or nN in its series. Say where you acted (taken), why you set it aside (aside), or why you
@@ -34,10 +34,9 @@ rf comment --mine [--json]
   name, and an approval and closing, in the name of whoever approved or closed.`,
   wake: `rf wake TARGET AT [--label LABEL] [--days DAYS] [--check PATH [--deadline ISO] [--max-stale MIN] [--backstop-hours H]] [TEXT] | rf wake --cancel ID
   Schedules a later run of your own series, with who woke it and TEXT. Execution requires your series owner's autonomous consent;
-  otherwise it waits as a request for that owner. TARGET is a folder in your own series as you see
-  it, by the names your run started with: an open instance, such as . for your own or ../<label>, which
-  the wake continues; or your series, .., which it starts a new instance of, labelled LABEL, or continues
-  the one it has by that label. Runs can only wake their own series (use rf comment to leave a read-only note elsewhere).
+  otherwise it waits as a request for that owner. TARGET is . for your own instance, or .. for your series to start a new period
+  labelled LABEL; any wake resolving to an existing sibling instance waits as a request for your owner. Runs can only wake their own
+  series (use rf comment .. or rf comment ../../<series> for read-only series-level notes).
   AT is now, +<n>m, +<n>h, +<n>d, or a date and time with its offset, such as
   2026-09-14T07:00+08:00. --days, such as mon-fri or mon,wed,fri, repeats it each week on those days at AT's time; a series'
   LABEL then holds the date AT falls on, or that of the day before it that it fires on, and moves on with it. A target has as many wakes as are set, firing at least 15 minutes
@@ -50,7 +49,7 @@ rf comment --mine [--json]
   fall through to Pi. --deadline TIME (ISO with offset) makes Pi run by that time even if the check would stop; recurring
   --days checks also fall through to Pi after 24h of skipped checks by default (or --backstop-hours H).`,
   correct: `rf correct PATH [--on ITEM[@REF]] --wrong|--superseded [--in THREAD] TEXT|-
-  Says that a closed instance of your workspace, such as ../<label>, or an item of it, at a place in its file if given, is wrong
+  Says that a closed instance of your own series, such as ../<label>, or an item of it, at a place in its file if given, is wrong
   or superseded, and why, as a later entry it keeps; it is never changed. It links your instance, and THREAD of yours, where the
   change is; each run's first message lists the corrections on the instances before it. - reads TEXT from stdin.`,
   delivered: `rf delivered ITEM --to WHERE --receipt WHAT

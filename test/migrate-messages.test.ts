@@ -388,7 +388,8 @@ test('live HTTP only admits paths from the attachment upload directory after con
   const signedIn = await entra.signIn(base, admin);
   const cookie = signedIn.headers.getSetCookie().find(c => c.startsWith('rf_session='))?.split(';')[0];
   assert.ok(cookie);
-  const post = (route: string, body: string) => fetch(base + route, { method: 'POST', body, headers: { cookie } });
+  const post = (route: string, body: string, method = 'POST') => fetch(base + route, { method, body, headers: { cookie } });
+  assert.equal((await post('/api/series/book/owner', JSON.stringify({ owner: admin }), 'PUT')).status, 200);
   const uploaded = await post('/api/instances/b/attach?name=added.csv', 'new');
   assert.equal(uploaded.status, 200);
   const { file } = await uploaded.json();

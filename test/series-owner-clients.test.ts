@@ -294,9 +294,14 @@ test('real owner clients preserve terminal history and task execution settings',
       const detail = await (await api('GET', `/api/instances/${id}`)).json();
       const asks = detail.log.filter(e => e.ask);
       for (const [n, who] of [owner, colleague].entries()) {
-        await api('POST', '/api/messages', { instance: id, text: `Post-run information from ${who}`, quiet: true }, who);
-        const upload = await fetch(`${base}/api/instances/${id}/upload?quiet&name=${n}.txt`, { method: 'POST', headers: { cookie: cookies[who] }, body: 'fixture' });
-        assert.equal(upload.status, 200, await upload.text());
+        if (who === owner) {
+          await api('POST', '/api/messages', { instance: id, text: `Post-run information from ${who}`, quiet: true }, who);
+          const upload = await fetch(`${base}/api/instances/${id}/upload?quiet&name=${n}.txt`, { method: 'POST', headers: { cookie: cookies[who] }, body: 'fixture' });
+          assert.equal(upload.status, 200, await upload.text());
+        } else {
+          assert.equal((await fetch(`${base}/api/messages`, { method: 'POST', headers: { cookie: cookies[who], 'content-type': 'application/json' }, body: JSON.stringify({ instance: id, text: 'Blocked colleague note', quiet: true }) })).status, 403);
+          assert.equal((await fetch(`${base}/api/instances/${id}/upload?quiet&name=${n}.txt`, { method: 'POST', headers: { cookie: cookies[who] }, body: 'fixture' })).status, 403);
+        }
         for (const [k, how] of ['approve', 'reject'].entries()) await api('POST', '/api/messages', { instance: id, id: `c${asks[n * 2 + k].seq}`, how, quiet: true }, who);
       }
       await api('POST', `/api/instances/${id}/${id.startsWith('closed') ? 'close' : 'abandon'}`, { quiet: true });
@@ -320,7 +325,7 @@ test('real owner clients preserve terminal history and task execution settings',
         await page.waitForSelector('#conv .post');
         const conversation = await page.locator('#conv').innerText();
         const notes = detail.log.filter(e => e.op === 'comment' && (e.note || e.informs));
-        assert.deepEqual(notes.map(e => e.text), ['Persisted legacy note; recipient unknown.', `Post-run information from ${colleague}`]);
+        assert.deepEqual(notes.map(e => e.text), ['Persisted legacy note; recipient unknown.']);
         assert.deepEqual(detail.noteStates, Object.fromEntries(notes.map(e => [`c${e.seq}`, { op: 'open' }])));
         for (const { seq } of notes) assert.equal(await page.locator(`#conv .post[data-seq="${seq}"] .note-state`).innerText(), 'Open');
         await page.click('#lh [data-act=audit]');
@@ -390,33 +395,12 @@ test('real owner clients preserve terminal history and task execution settings',
       assert.equal((await (await api('GET', `/api/instances/${task.instance}`)).json()).log.some(e => e.op === 'run'), false);
       assert.deepEqual(failures, []);
     });
-    await t.test('collaborator creation names the owner and Waiting clears when the owner opens it', async () => {
+    await t.test('collaborators cannot create new instances on another owner’s series', async () => {
       const incoming = await (await api('POST', '/api/series', { workspace: 'w', name: 'Incoming' })).json();
-      const { id } = await (await api('POST', `/api/series/${incoming.id}`, { label: 'Feb', quiet: true }, colleague)).json();
-      await context.addCookies([{ name, value: cookies[colleague].split('=')[1], url: base }]);
-      await page.goto(`${base}/#/${id}`);
-      await page.waitForFunction(id => cur?.i?.id === id, id);
-      assert.match(await page.locator('#needs').innerText(), /owner@example.test starts this series' runs/);
-      await context.addCookies([{ name, value: cookies[owner].split('=')[1], url: base }]);
-      await page.goto(`${base}/#/${cases[0]}`);
-      await page.waitForFunction(() => me.email === 'owner@example.test');
-      await page.click('#tree [data-act=waiting]');
-      await page.waitForSelector('#pv .wt');
-      assert.match(await page.locator('#pv').innerText(), /colleague@example.test started Incoming · Feb/);
-      await page.click(`#pv a[href="#/${id}"]`);
-      await page.waitForFunction(id => cur?.i?.id === id, id);
-      assert.equal(await page.locator('#tree [data-act=waiting]').count(), 0);
-      await page.goto(`${base}/#/${cases[0]}`);
-      await page.waitForFunction(id => cur?.i?.id === id, cases[0]);
-      const later = await (await api('POST', `/api/series/${incoming.id}`, { label: 'Mar', quiet: true }, colleague)).json();
-      await page.waitForSelector('#tree [data-act=waiting]');
-      await page.click('#tree [data-act=waiting]');
-      await page.waitForSelector(`#pv a[href="#/${later.id}"]`);
-      const other = await context.newPage();
-      await other.goto(`${base}/#/${later.id}`);
-      await other.waitForFunction(id => cur?.i?.id === id, later.id);
-      await page.waitForSelector(`#pv a[href="#/${later.id}"]`, { state: 'detached' });
-      await other.close();
+      const denied = await fetch(`${base}/api/series/${incoming.id}`, { method: 'POST', headers: { cookie: cookies[colleague], 'content-type': 'application/json' }, body: JSON.stringify({ label: 'Feb', quiet: true }) });
+      assert.equal(denied.status, 403);
+      const { id } = await (await api('POST', `/api/series/${incoming.id}`, { label: 'Feb', quiet: true }, owner)).json();
+      assert.ok(id);
     });
   } finally {
     await browser.close();

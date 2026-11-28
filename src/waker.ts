@@ -796,6 +796,7 @@ export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me)
   const immediate = !wake.inst && wake.from === s.owner && wake.at <= new Date().toISOString();
   const owned = wake.inst
     ? source?.inst.id === wake.inst && byToken.has(source.token) && source.runner === s.owner && sameAuthority(source.inst, source.authority)
+      && (!!t.series[target] || target === wake.inst)
     : wake.from === s.owner;
   if (wake.check && (!owned || immediate || !can(effectiveOwner, 'wake-check')))
     throw new HttpError(403, 'a wake check needs a scheduled wake of your own series and the wake-check capability');
@@ -1070,10 +1071,15 @@ async function checkWake(c: Check, from: string) {
       const wakeEntry = { ...scheduled(liveWake, id, from, lease, text), ...(!forced && { check: liveWake.check, note: true }), ...(skippedChecks && { skippedChecks }) };
       if (inst) {
         wakeWith(inst, [wakeEntry]);
-      } else if (instances(seriesId).filter(i => i.doc.status === 'open').length < MAX_OPEN) {
-        startWith(seriesId, c.label!, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
       } else {
-        w.requests[newId()] = { series: seriesId, label: c.label!, from, at: now, ...(liveWake.inst && { inst: liveWake.inst }), ...(liveWake.text && { text: liveWake.text }) };
+        const lateSibling = liveWake.inst ? labels(seriesId).find(l => l.label === c.label && l.id !== liveWake.inst) : undefined;
+        if (lateSibling) {
+          w.requests[newId()] = { series: seriesId, label: lateSibling.label, target: lateSibling.id, from, at: now, inst: liveWake.inst, ...(liveWake.text && { text: liveWake.text }) };
+        } else if (instances(seriesId).filter(i => i.doc.status === 'open').length < MAX_OPEN) {
+          startWith(seriesId, c.label!, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
+        } else {
+          w.requests[newId()] = { series: seriesId, label: c.label!, from, at: now, ...(liveWake.inst && { inst: liveWake.inst }), ...(liveWake.text && { text: liveWake.text }) };
+        }
       }
     }
     saveWakes(w);
@@ -1128,13 +1134,20 @@ export function fire() {
       continue;
     }
     const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
-    const authorized = wake.request === false && !!s.consent && s.consent.by === s.owner && s.consent.workspace === wsId
+    const known = t.series[target] ? labels(target).find(l => l.label === label)?.id : target, knownInst = known ? instance(known) : undefined;
+    const siblingWake = Boolean(wake.inst && known && known !== wake.inst);
+    const authorized = !siblingWake && wake.request === false && !!s.consent && s.consent.by === s.owner && s.consent.workspace === wsId
       && !!owner && canSee(owner, ws)
       && (s.consent.autonomous || (!!wake.immediate && !wake.inst && wake.from === s.owner));
     if (!authorized) {
       advanceWake(w, id, wake);
       changed = true;
-      const reqTarget = t.series[target] ? undefined : target, reqLabel = label ?? instance(target).label;
+      if (siblingWake && knownInst && knownInst.doc.status !== 'open') {
+        console.log(`a sibling wake found ${named(t, knownInst.seriesId)}/${knownInst.label} ${knownInst.doc.status}, so it woke nothing`);
+        continue;
+      }
+      const reqTarget = siblingWake ? known : (t.series[target] ? undefined : target);
+      const reqLabel = siblingWake && knownInst ? knownInst.label : (label ?? instance(target).label);
       const dup = !!days && Object.values(w.requests).some(r => r.series === targetSeries && (reqTarget ? r.target === reqTarget : !r.target && r.label === reqLabel));
       if (!dup) w.requests[days ? newId() : id] = { series: targetSeries, label: reqLabel, ...(reqTarget && { target: reqTarget }), from: wake.from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) };
       continue;
@@ -1142,7 +1155,7 @@ export function fire() {
     const lease = authority(targetSeries);
     // Where the run that set it is now, though it was renamed or moved since.
     const from = wake.inst ? `${named(t, instance(wake.inst).seriesId)}/${instance(wake.inst).label}` : wake.from;
-    const known = t.series[target] ? labels(target).find(l => l.label === label)?.id : target, inst = known ? instance(known) : undefined;
+    const inst = knownInst;
     // Defer without consuming or advancing the wake while a close/abandon is still committing or packing.
     if (inst?.closing) continue;
     if (inst && wake.skipSince && inst.log.some(e => e.op === 'run' && Date.parse(e.at) > Date.parse(wake.skipSince!))) {

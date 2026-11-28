@@ -700,7 +700,7 @@ test("a run learns nothing of an instance in another workspace by acting on it, 
   const carol = await login('carol@demo.test');
   const { id: secret } = await (await call('POST', '/api/workspaces', { name: 'Secret' })).json();
   assert.equal((await call('PUT', `/api/workspaces/${secret}`, { members: ['carol@demo.test'] })).status, 200);
-  const { id: payroll } = await (await call('POST', '/api/series', { workspace: secret, name: 'Payroll', logins: [], autonomous: false })).json();
+  const { id: payroll } = await (await call('POST', '/api/series', { workspace: secret, name: 'Payroll', logins: [], autonomous: false }, carol)).json();
   const { id: open } = await (await call('POST', `/api/series/${payroll}`, { label: '2026-11 layoffs', quiet: true }, carol)).json();
   assert.equal((await call('POST', `/api/instances/${open}/comment`, { text: 'List of names', quiet: true }, carol)).status, 200);
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Probing' })).json();
@@ -1062,12 +1062,12 @@ test("a later run corrects a closed instance, never changing it, linking the thr
   assert.match(next.prompt!, new RegExp(`Corrections on earlier instances: m1 is wrong, "The rate was a day stale\\.", see m2 ${said.thread}\\.`));
 });
 
-test("a run leaves notes elsewhere in its workspace, in another instance and on a series, which never initiate execution, and settles its own series' open notes, which its first message lists; it asks only in its own instance", async () => {
+test("a run leaves notes only at series level in its workspace (never inside another instance), settles its own series' open notes, and accepts a text-only named answer", async () => {
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Notes' })).json();
   const { id: rec } = await (await call('POST', '/api/series', { workspace: ws, name: 'Rec', logins: [], autonomous: false })).json();
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, { members: [BOB] })).status, 200);
   const { id: feed } = await (await call('POST', '/api/series', { workspace: ws, name: 'Feed', logins: [], autonomous: false }, bob)).json();
-  const { id: fed } = await (await call('POST', `/api/series/${feed}`, { label: 'f1' })).json();
+  const { id: fed } = await (await call('POST', `/api/series/${feed}`, { label: 'f1', quiet: true }, bob)).json();
   const { id: n } = await (await call('POST', '/api/messages', { series: rec, text: 'Parse the bank file only once.' })).json();
   const noting: Script = {
     bash: [
@@ -1087,57 +1087,52 @@ test("a run leaves notes elsewhere in its workspace, in another instance and on 
   const { id } = await (await call('POST', `/api/series/${rec}`, { label: 'r1' })).json();
   const log = await runs(id, 1);
   assert.match(noting.prompt!, new RegExp(`Open notes on the series: ${n}, from Demo Admin <admin@demo\\.test> at [^,]+, "Parse the bank file only once\\."\\. New log entries:`));
-  assert.match(noting.saw[0], /^said c\d+ in Notes\/Feed\/f1, a note for its series owner\s*$/);
-  assert.match(noting.saw[1], /you ask and propose only in your own instance/);
+  assert.match(noting.saw[0], /runs write notes only at series level/);
+  assert.match(noting.saw[1], /runs write notes only at series level/);
   assert.match(noting.saw[2], /^Use an instance for --in, --on, --ask or --propose/);
   assert.match(noting.saw[3], /^noted n1 on Notes\/Feed, which its runs read\s*$/);
   assert.match(noting.saw[4], new RegExp(`^${n} taken\\s*$`));
   assert.match(noting.saw[5], new RegExp(`${n} is settled already`));
   assert.equal(noting.saw[6].trim(), '2', "its series' notes, as the run started, read where it reads its series");
-  const there = (await (await call('GET', `/api/instances/${fed}`)).json()).log, note = there.find((e: { op: string }) => e.op === 'comment');
-  assert.deepEqual([note.by, note.note, note.run, note.runner, note.see.inst, note.see.label], ['agent', true, 1, ADMIN, id, 'r1']);
-  assert.ok(!there.some((e: { op: string }) => e.op === 'run'), 'an agent note is not an owner initiation');
-  assert.deepEqual(log.filter(e => e.op === 'said').map(e => [e.inst, e.seq]), [[fed, note.seq]], 'its own log points to it');
+  const there = (await (await call('GET', `/api/instances/${fed}`)).json()).log;
+  assert.equal(there.some((e: { op: string }) => e.op === 'comment'), false, 'denied away-run comment leaves zero trace in target instance');
+  assert.equal(log.some(e => e.op === 'said'), false, 'denied away-run comment leaves no said entry in source instance');
   const [taken] = await (await call('GET', `/api/series/${rec}/notes`)).json();
   assert.deepEqual([taken.settled.op, taken.settled.by, taken.settled.runner, taken.settled.see.inst], ['taken', 'agent', ADMIN, id]);
   const [left] = await (await call('GET', `/api/series/${feed}/notes`)).json();
   assert.deepEqual([left.by, left.text, left.request, left.run, left.see.inst], ['agent', 'The feed should carry the rates.', true, 1, id]);
-  const detail = await (await call('GET', `/api/instances/${fed}`)).json();
-  assert.deepEqual([detail.log[0].by, detail.owner.by], [ADMIN, BOB], 'an instance creator never changes its canonical series owner');
   const own = JSON.parse(noting.saw[8]) as { path: string; id: string; text: string }[];
   assert.deepEqual(own.map(n => [n.path, n.id, n.text]), [
-    ['Notes/Feed/f1', `c${note.seq}`, 'The rec is done: 1,200 matched.'],
     ['Notes/Feed', 'n1', 'The feed should carry the rates.'],
   ]);
   const thread = noting.saw[7].match(/c\d+/)![0];
   const takenUp: Script = { bash: ['cat upload/rate.csv'], report: 'Used the feed rate.', saw: [] };
   scripts.push(takenUp);
+  assert.equal((await fetch(`${base}/api/instances/${id}/upload?pane=in&name=rate.csv`, { method: 'POST', headers: { cookie: bob }, body: '7.82\n' })).status, 403, 'collaborator cannot upload into another owner\'s instance');
+  assert.equal((await fetch(`${base}/api/instances/${id}/upload?pane=in&name=rate.csv&quiet=1`, { method: 'POST', headers: { cookie: admin }, body: '7.82\n' })).status, 200);
   assert.equal((await call('POST', `/api/instances/${id}/comment`, { thread, text: 'Use 7.82.' }, bob)).status, 200);
-  assert.equal((await fetch(`${base}/api/instances/${id}/upload?pane=in&name=rate.csv`, { method: 'POST', headers: { cookie: bob }, body: '7.82\n' })).status, 200);
+  assert.equal((await call('POST', `/api/instances/${id}/comment`, { thread, text: 'Second reply should fail.' }, bob)).status, 403, 'single answer per named ask');
   const { id: request } = await (await call('PUT', `/api/wakes/${feed}`, { at: 'now', label: 'f2', text: 'Use the feed.' })).json();
   await until('a collaborator wake becomes a request', () => JSON.parse(readFileSync(join(root, '.rf', 'wakes.json'), 'utf8')).requests[request] !== undefined);
   assert.equal((await call('POST', `/api/requests/${request}`, {})).status, 403, 'a non-owner admin cannot Start a request as Bob');
   assert.equal((await call('POST', `/api/requests/${request}`, { quiet: true }, bob)).status, 200);
   const resumed = await runs(id, 2), last = resumed.findLast(e => e.op === 'run')!;
   const idle = await (await call('GET', `/api/instances/${id}`)).json();
-  assert.deepEqual([idle.log.filter(e => e.op === 'run').length, idle.run, idle.queued], [2, null, false], 'a named answer starts a run; the upload alone starts no additional run');
+  assert.deepEqual([idle.log.filter(e => e.op === 'run').length, idle.run, idle.queued], [2, null, false], 'a named answer starts a run');
   assert.deepEqual([last.runner, last.initiator, last.authority.owner], [ADMIN, BOB, ADMIN]);
   assert.equal(takenUp.saw[0].trim(), '7.82');
   assert.match(takenUp.prompt!, /Use 7\.82\./);
 });
 
-test('a scheduled run picks up its own informing notes, taking method advice and proposing a request only the owner can decide', async () => {
+test('a scheduled run picks up series-level informing notes, taking method advice and proposing a request only the owner can decide', async () => {
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Scheduled notes' })).json();
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, { members: [BOB] })).status, 200);
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Rec', logins: [], autonomous: true })).json();
   const { id } = await (await call('POST', `/api/series/${series}`, { label: 'March', quiet: true })).json();
-  const { id: sibling } = await (await call('POST', `/api/series/${series}`, { label: 'April', quiet: true })).json();
   const advice = 'Parse the CSV once and reuse the rows for both checks.';
-  const comment = await call('POST', '/api/messages', { instance: id, text: advice }, bob);
-  assert.equal(comment.status, 200);
-  const c = `c${comment.headers.get('X-RF-Comment-Seq')}`;
+  assert.equal((await call('POST', '/api/messages', { instance: id, text: advice }, bob)).status, 403, 'non-owner cannot post instance notes');
+  const { id: nAdvice } = await (await call('POST', '/api/messages', { series, text: advice }, bob)).json();
   const { id: n } = await (await call('POST', '/api/messages', { series, text: 'Send a copy to the reviewers.', request: true }, bob)).json();
-  assert.equal((await call('POST', '/api/messages', { instance: sibling, text: 'Try a second parser.' }, bob)).status, 200);
 
   const path = `/api/instances/${id}`;
   await until('the instance to be idle after the notes', async () => {
@@ -1148,7 +1143,7 @@ test('a scheduled run picks up its own informing notes, taking method advice and
   const pickup: Script = {
     bash: [
       `printf '%s\\n' '${advice}' > working/process.md && rf comment . 'Reused the rows; see [process.md](working/process.md).' 2>&1`,
-      () => `rf settle ${c} taken --see ${pickup.saw[0].match(/c\d+/)![0]} In process.md. 2>&1`,
+      () => `rf settle ${nAdvice} taken --see ${pickup.saw[0].match(/c\d+/)![0]} In process.md. 2>&1`,
       `rf settle ${n} taken Use the reviewers. 2>&1`,
       `rf comment . --propose --for ${n} Send a copy to the reviewers. 2>&1`,
     ],
@@ -1158,10 +1153,9 @@ test('a scheduled run picks up its own informing notes, taking method advice and
   const { id: wake } = await (await call('PUT', `/api/wakes/${id}`, { at: 'now' })).json();
   const log = await runs(id, 1);
   assert.ok(log.some(e => e.op === 'wake' && e.schedule === wake), 'the schedule, not an owner reply, starts the run');
-  assert.match(pickup.prompt!, new RegExp(`Open notes on this instance: ${c}, on March.*Parse the CSV once`));
-  assert.match(pickup.prompt!, new RegExp(`Open notes on the series: ${n}.*Send a copy to the reviewers.*\\[request\\]`));
-  assert.doesNotMatch(pickup.prompt!, /Try a second parser/, "the sibling's open note is not this run's");
-  assert.equal(pickup.saw[1].trim(), `${c} taken`);
+  assert.match(pickup.prompt!, new RegExp(`Open notes on the series:.*${nAdvice}.*Parse the CSV once`));
+  assert.match(pickup.prompt!, new RegExp(`Open notes on the series:.*${n}.*Send a copy to the reviewers.*\\[request\\]`));
+  assert.equal(pickup.saw[1].trim(), `${nAdvice} taken`);
   assert.match(pickup.saw[2], /a request settles only when its owner decides its proposal/);
   assert.match(pickup.saw[3], /^proposed c\d+\s*$/);
   const p = pickup.saw[3].trim().slice('proposed '.length);
@@ -1172,18 +1166,17 @@ test('a scheduled run picks up its own informing notes, taking method advice and
   assert.deepEqual(pending.waiting, [{ who: ADMIN, seq: Number(p.slice(1)) }], 'reading or replying leaves the proposal pending');
   assert.equal((await call('POST', '/api/messages', { instance: id, id: p, how: 'reject', quiet: true })).status, 200);
   const seriesNotes = async () => (await call('GET', `/api/series/${series}/notes`, undefined, bob)).json();
-  const [request] = await seriesNotes();
+  const request = (await seriesNotes()).find((x: any) => x.id === n);
   assert.deepEqual([request.id, request.settled.op, request.settled.by], [n, 'aside', ADMIN]);
   assert.equal(request.settled.see.inst, id);
   assert.equal((await call('POST', `${path}/delete`, {})).status, 200);
-  const [kept] = await seriesNotes();
+  const kept = (await seriesNotes()).find((x: any) => x.id === n);
   assert.deepEqual([kept.id, kept.settled.op, kept.settled.by, kept.settled.see], [n, 'aside', ADMIN, undefined]);
   const { noteNotices } = await (await call('GET', '/api/status', undefined, bob)).json();
   const notices = noteNotices.filter(k => k.id === n && k.path === 'Scheduled notes/Rec');
   assert.deepEqual(notices.map(k => [k.kind, k.text, k.anchor]), [['settled', 'The owner rejected the proposal.', undefined]]);
   const raw = readFileSync(join(root, 'series', series, 'messages.jsonl'), 'utf8');
-  assert.ok(!raw.includes(advice) && !raw.includes(id));
-  assert.match(raw, /Try a second parser/, "the sibling's note remains");
+  assert.ok(raw.includes(advice), 'series notes survive instance deletion');
 });
 
 // A websocket's opening, as a page at `origin` asks for it, and all that came back.

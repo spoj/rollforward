@@ -89,7 +89,7 @@ test('Start keeps another instance request text a note', async () => {
   const ws = await (await call('POST', '/api/workspaces', JSON.stringify({ name }))).json();
   assert.equal((await call('PUT', `/api/workspaces/${ws.id}`, JSON.stringify({ members: [BOB] }))).status, 200);
   const ser = await (await call('POST', '/api/series', JSON.stringify({ workspace: ws.id, name: 'S', logins: [], autonomous: false }))).json();
-  const source = await (await call('POST', `/api/series/${ser.id}`, JSON.stringify({ label: 'source', quiet: true }), bobCookie)).json();
+  const source = await (await call('POST', `/api/series/${ser.id}`, JSON.stringify({ label: 'source', quiet: true }))).json();
   const wakesFile = join(root, '.rf', 'wakes.json'), id = 'source-request';
   await fireFixtureRequests(root, { [id]: { target: ser.id, label: 'next', from: `${name}/S/source`, inst: source.id, text: 'Original source instruction.' } });
   const started = await call('POST', `/api/requests/${id}`, '{}');
