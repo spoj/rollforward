@@ -815,16 +815,12 @@ test('only admins allow hosts, even for their own website within its existing do
   await assert.rejects(allowHost({ email: alice, role: 'user' } as never, 'crm', 'no-grant.example.com'), (e: { status: number }) => e.status === 403, 'not even before any workspace has approved the login');
 });
 
-test('removing a host keeps open sign-in restricted to approved exact internal exceptions', async () => {
+test('removing a host closes open sign-ins for that website', async () => {
   const { removeHost } = await import('../src/browsers.ts');
   sites({ crm: { url: 'https://crm.example.com/', hosts: ['cdn.example.com'], writeback: false } });
-  const id = await startSignIn(alice, 'crm', ''), before = toldHosts.length;
-  try {
-    await removeHost(alice, 'crm', 'cdn.example.com');
-    assert.deepEqual(toldHosts.slice(before), [{ path: `/sessions/${id}/hosts`, hosts: [] }], 'open sign-in retains no public allowlist or implicit internal exception');
-  } finally {
-    await endSignIn(alice, id, false);
-  }
+  const id = await startSignIn(alice, 'crm', '');
+  await removeHost(alice, 'crm', 'cdn.example.com');
+  assert.equal(isSignIn(alice, id), false, 'open sign-in is closed when a website host is removed');
 });
 
 test('two hosts allowed at once both stay on the website', async () => {
@@ -1167,21 +1163,16 @@ test('browser-service error responses obey the same 64 MB bound as successful re
   }
 });
 
-test('revoking a shared internal exception updates sign-ins whose starting host has no saved check', async () => {
+test('revoking a shared internal exception closes sign-ins whose starting host has no saved check', async () => {
   const { revokeInternalHosts } = await import('../src/browsers.ts'), { setLetIn } = await import('../src/connections.ts');
   sites({ intra: { url: 'https://10.42.43.44/', hosts: [], writeback: false } });
   setLetIn(['10.42.43.44'], alice, true);
   const id = await startSignIn(alice, 'intra', '');
   assert.deepEqual(opened.at(-1)!.site.hosts, ['10.42.43.44']);
-  const before = toldHosts.length;
-  try {
-    setLetIn(['10.42.43.44'], alice, false);
-    await revokeInternalHosts(['10.42.43.44']);
-    assert.deepEqual(toldHosts.slice(before), [{ path: `/sessions/${id}/hosts`, hosts: [] }]);
-    assert.equal(websitesOf(alice).intra.checks?.['10.42.43.44']?.verdict, 'internal');
-  } finally {
-    await endSignIn(alice, id, false);
-  }
+  setLetIn(['10.42.43.44'], alice, false);
+  await revokeInternalHosts(['10.42.43.44']);
+  assert.equal(isSignIn(alice, id), false, 'matching sign-in is closed on internal host revocation');
+  assert.equal(websitesOf(alice).intra.checks?.['10.42.43.44']?.verdict, 'internal');
 });
 
 test('removing an internal host resets passing checks, drops it from website hosts, and closes open run browsers', async () => {
