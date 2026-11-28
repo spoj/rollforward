@@ -566,8 +566,9 @@ test('R2 enforce-mode availability: buffered JSON writes > 64 KiB, Graph mail re
   assert.equal(rReplyAllEvil.status, 403, 'replyAll with unapproved cc domain must be denied');
   assert.equal(JSON.parse(rReplyAllEvil.text).error.ruleId, 'graph_send_mail');
 
+  // Draft send keeps recipientsComplete=false (a concurrent PATCH can mutate draft recipients before dispatch) so enforce mode blocks it.
   const rDraftSend = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m-draft/send', {}, '');
-  assert.equal(rDraftSend.status, 200, `approved draft send to partner.test must succeed, got ${rDraftSend.text}`);
+  assert.equal(rDraftSend.status, 403, `draft send must stay blocked in enforce mode, got ${rDraftSend.text}`);
 
   // 3. New-file PUT .../content: accepted with If-None-Match: * OR when item does not exist yet (404 from located())!
   const hitsBeforeNew = writeUpstreamHits;

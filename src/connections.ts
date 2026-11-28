@@ -696,6 +696,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           transport = pr.eof ? 'complete' : 'truncated';
           if (!pr.eof) transportReasons = ['prefix-only'];
         }
+        // Recheck run/authority/offer after awaiting streamed prefix bytes.
+        checkpoint();
+        if (offer) use(a.inst, a.n, offer);
       }
 
       const { descriptor, methods } = buildApiRequestDescriptor({

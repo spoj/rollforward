@@ -324,7 +324,12 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings 
 // Only admins decide hosts: those rated high or internal, with why, for a week, globally deduplicated per (login, site, host).
 function refusedHosts(me: Me) {
   if (me.role !== 'admin') return [];
-  const t = tree(), bySeries = instancesBySeries();
+  const t = tree(), bySeries = instancesBySeries(), siteCache = new Map<string, ReturnType<typeof websitesOf>>();
+  const sitesFor = (login: string) => {
+    let s = siteCache.get(login);
+    if (!s) siteCache.set(login, s = websitesOf(login));
+    return s;
+  };
   const byHost = new Map<string, { login: string; site: string; host: string; count: number; at: string; t: number; run: number; inst: string; path: string; why: string; rev: string }>();
   for (const [wid, w] of Object.entries(t.workspaces)) {
     if (w.archived || !canSee(me, w)) continue;
@@ -333,7 +338,7 @@ function refusedHosts(me: Me) {
       for (const i of bySeries(sid)) {
         for (const e of i.log) {
           if (e.op !== 'browser' || !e.hosts || !fresh(e.at) || typeof e.login !== 'string' || !e.login) continue;
-          const site = e.site as string, siteObj = websitesOf(e.login)[site];
+          const site = e.site as string, siteObj = sitesFor(e.login)[site];
           if (!siteObj) continue;
           const ts = Date.parse(e.at) || 0;
           if (typeof e.siteId === 'string' ? siteIdentity(siteObj) !== e.siteId : (siteObj.added && ts < (Date.parse(siteObj.added) || 0))) continue;

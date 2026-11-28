@@ -712,22 +712,26 @@ const FINALIZE_BACKOFF_MS = () => Math.max(0, Number(process.env.RF_BROWSER_FINA
 type ShotSpoolState = {
   published: ShotManifestItem[];
   droppedShots: number;
+  cursor?: number;
 };
 
 function readShotSpool(id: string): { state: ShotSpoolState; anomalies: number } {
   const p = join(spoolDirOf(id), 'shots.json');
-  if (!existsSync(p)) return { state: { published: [], droppedShots: 0 }, anomalies: 0 };
+  if (!existsSync(p)) return { state: { published: [], droppedShots: 0, cursor: 0 }, anomalies: 0 };
   try {
     const raw = JSON.parse(readFileSync(p, 'utf8'));
+    const published: ShotManifestItem[] = Array.isArray(raw?.published) ? raw.published : [];
+    const cursor = typeof raw?.cursor === 'number' ? raw.cursor : Math.max(0, ...published.map(s => s.seq));
     return {
       state: {
-        published: Array.isArray(raw?.published) ? raw.published : [],
+        published,
         droppedShots: typeof raw?.droppedShots === 'number' ? raw.droppedShots : 0,
+        cursor,
       },
       anomalies: 0,
     };
   } catch {
-    return { state: { published: [], droppedShots: 0 }, anomalies: 1 };
+    return { state: { published: [], droppedShots: 0, cursor: 0 }, anomalies: 1 };
   }
 }
 
@@ -936,11 +940,16 @@ async function drainV2Streams(
         state.shotState.droppedShots++;
       }
       state.shotCursor = item.seq;
+      state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, item.seq);
       changed = true;
     }
 
+    if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > state.shotCursor) {
+      state.shotCursor = resp.nextSeq;
+      state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, resp.nextSeq);
+      changed = true;
+    }
     if (changed) writeShotSpool(id, state.shotState);
-    if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > state.shotCursor) state.shotCursor = resp.nextSeq;
 
     if (isEnv) {
       if (!resp.hasMore || (items.length === 0 && state.shotCursor <= prev)) break;
@@ -1114,7 +1123,7 @@ async function finalizeV2Session(
     const drainState = {
       logCursor: initHttp.maxCursor,
       cdpCursor: initCdp.maxCursor,
-      shotCursor: Math.max(0, ...initShots.state.published.map(s => s.seq)),
+      shotCursor: Math.max(initShots.state.cursor ?? 0, ...initShots.state.published.map(s => s.seq)),
       shotState: initShots.state,
     };
     const attempts = FINALIZE_ATTEMPTS();
@@ -1150,8 +1159,8 @@ async function finalizeV2Session(
         await drainV2Streams(id, b, inst, drainState, { targetCursors: sealCursors });
         break;
       } catch (e) {
-        if (e instanceof HttpError && e.status === 500) throw e;
-        if (e instanceof HttpError && e.upstreamStatus === 404) {
+        if (!(e instanceof HttpError) || e.status === 500) throw e;
+        if (e.upstreamStatus === 404) {
           remoteAvailable = false;
           sealGaps = { ...sealGaps, remoteGone: true };
           break;

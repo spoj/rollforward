@@ -30,7 +30,8 @@ test('B-R4-DATA-03a: commit() atomically replaces .git/rf-seen.json and rebuilds
     }) as typeof fs.writeFileSync;
     syncBuiltinESMExports();
     try {
-      await assert.rejects(commit(inst.dir, who, 'partial cache write'), /EFBIG/);
+      // rf-seen.json is a best-effort cache: write failures log and never block or corrupt the commit.
+      await commit(inst.dir, who, 'partial cache write');
     } finally {
       fs.writeFileSync = origWrite;
       syncBuiltinESMExports();

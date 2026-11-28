@@ -42,7 +42,7 @@ async function open(can = ['vpn', 'keepalive'], role = 'user', grants: object[] 
     '/me': { email: person, name: 'Bob', role, can, browsers: true, brand: {}, names: { [person]: 'Bob', 'ann@demo.test': 'Ann' } },
     '/api': [{ id: 'w1', name: 'Finance', manage: true, owners: [person], members: [], archived: false, mine: true,
       series: [], grants, reads: [], readers: [], moved: [], agents: '' }],
-    '/connections': [], '/grants': grants, '/tokens': [],
+    '/connections': [], '/grants': grants, '/tokens': [], '/api/status': { refused: [] },
     '/logins': [{ id: 'web:ledger', kind: 'website', name: 'ledger', since, expired: false, offers: [], missing: [] }],
     '/logins/sites': { ledger: { url: 'https://ledger.client.test/start', hosts: [], via: 'client' } },
   };

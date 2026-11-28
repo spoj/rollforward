@@ -211,7 +211,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
       execFileSync('git', args, { cwd: dir, env });
       guard.onPublished?.(hash);
     } finally {
-      execFileSync('git', ['update-ref', '-d', 'refs/rf/staged'], { cwd: dir, env });
+      try { execFileSync('git', ['update-ref', '-d', 'refs/rf/staged'], { cwd: dir, env }); } catch {}
     }
   }
   try {

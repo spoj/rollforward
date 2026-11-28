@@ -239,42 +239,39 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     if (said.some(x => !at(x).length || at(x).some(a => String(a).toLowerCase() !== id.toLowerCase()))) throw new HttpError(403, `${bare}: mail from ${id} goes out as ${id}`);
     if (write && (action === 'sendmail' || action === 'forward')) {
       mailRecipients = mimeRecips ?? (object ? extractJsonMailRecipients(json, { allowTopLevelWithMessage: action === 'forward' }) : { domains: [], count: 0, complete: false });
-    } else if (write && (action === 'send' || action === 'reply' || action === 'replyall')) {
+    } else if (write && action === 'send') {
+      // Draft recipients can change via a concurrent PATCH between check() and dispatch; keep complete: false.
+      mailRecipients = { domains: [], count: 0, complete: false };
+    } else if (write && (action === 'reply' || action === 'replyall')) {
       const msgPath = '/' + segs.slice(0, -1).map(encodePart).join('/');
-      const select = action === 'send' ? 'toRecipients,ccRecipients,bccRecipients,hasAttachments' : 'from,sender,replyTo,toRecipients,ccRecipients';
+      const select = 'from,sender,replyTo,toRecipients,ccRecipients';
       try {
         const orig = await graph(runner, `${msgPath}?$select=${select}`, checkpoint);
         const domains = new Set<string>();
         const state = { count: 0, resolved: 0, complete: true };
-        if (action === 'send') {
-          for (const field of ['toRecipients', 'ccRecipients', 'bccRecipients'] as const) {
-            if (Array.isArray(orig?.[field])) addRecipientItems(orig[field], domains, state);
-          }
+        const primary = Array.isArray(orig?.replyTo) && orig.replyTo.length ? orig.replyTo : orig?.from ? [orig.from] : orig?.sender ? [orig.sender] : [];
+        if (action === 'replyall') {
+          const selfAddr = id.toLowerCase();
+          const others = [
+            ...primary,
+            ...(Array.isArray(orig?.toRecipients) ? orig.toRecipients : []),
+            ...(Array.isArray(orig?.ccRecipients) ? orig.ccRecipients : []),
+          ];
+          addRecipientItems(others, domains, state, selfAddr);
+          if (state.count === 0 && primary.length > 0) addRecipientItems(primary, domains, state);
         } else {
-          const primary = Array.isArray(orig?.replyTo) && orig.replyTo.length ? orig.replyTo : orig?.from ? [orig.from] : orig?.sender ? [orig.sender] : [];
-          if (action === 'replyall') {
-            const selfAddr = id.toLowerCase();
-            const others = [
-              ...primary,
-              ...(Array.isArray(orig?.toRecipients) ? orig.toRecipients : []),
-              ...(Array.isArray(orig?.ccRecipients) ? orig.ccRecipients : []),
-            ];
-            addRecipientItems(others, domains, state, selfAddr);
-            if (state.count === 0 && primary.length > 0) addRecipientItems(primary, domains, state);
-          } else {
-            addRecipientItems(primary, domains, state);
-          }
-          if (object) {
-            const extra = extractJsonMailRecipients(json, { allowTopLevelWithMessage: true });
-            if (extra.count > 0) {
-              for (const d of extra.domains) {
-                if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(d)) state.complete = false;
-                else domains.add(d);
-              }
-              state.count += extra.count;
-              if (extra.complete) state.resolved += extra.count;
-              else state.complete = false;
+          addRecipientItems(primary, domains, state);
+        }
+        if (object) {
+          const extra = extractJsonMailRecipients(json, { allowTopLevelWithMessage: true });
+          if (extra.count > 0) {
+            for (const d of extra.domains) {
+              if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(d)) state.complete = false;
+              else domains.add(d);
             }
+            state.count += extra.count;
+            if (extra.complete) state.resolved += extra.count;
+            else state.complete = false;
           }
         }
         mailRecipients = {
