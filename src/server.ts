@@ -29,7 +29,7 @@ import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
 import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './monitor.ts';
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
-import { answered as askAnswered, commentAt, currentMessage, isPerson, notices, openNotes, post, qualifiedNamedAnswer, qualifiedNamedDecision, waitsOn, type ScopedNote } from './messages.ts';
+import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, openNotes, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage } from './message-store.ts';
 import { active, archived, byToken, cancelPendingOom, cancelWake, cancelWakes, correct, deliver, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
@@ -1688,9 +1688,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const said = new Map(inst.log.flatMap(e => { const st = standing(inst, e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id), own = discussion.notes.filter(n => !n.anchor || n.anchor.inst === inst.id);
-    const ownerDecidable = (e: Entry) => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
-      && e.seq > inst.copied && currentMessage(inst.log, e, current) && !askAnswered(inst.log, e, inst.log.length, who.by)
-      && (!e.noteFor || (e.noteEpoch === who.epoch && discussion.notes.some(n => n.id === e.noteFor && (n.anchor?.inst ?? inst.id) === inst.id && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === e.seq)));
     return send(res, 200, { doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
       run: liveMine ? { n: liveMine.n, cost: +liveMine.cost.toFixed(6), ...(liveMine.estimated && { estimated: true }), browsers: [...(liveMine.browsers?.watchable().keys() ?? [])], yours: liveMine.browsers?.yours(by) ?? [] } : null,
@@ -1699,9 +1696,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       staleProposals: inst.log.filter(e => e.op === 'comment' && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)
         && !currentMessage(inst.log, e, current)).map(e => e.seq),
       decidableProposals: openNow && who.by
-        ? inst.log.filter(e => by === who.by ? ownerDecidable(e) : qualifiedNamedDecision(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
+        ? inst.log.filter(e => decidable(inst, e, by, current, discussion.notes)).map(e => e.seq) : [],
       answerableAsks: openNow && who.by && by !== who.by
-        ? inst.log.filter(e => qualifiedNamedAnswer(inst.log, inst.copied, by, e, current)).map(e => e.seq) : [],
+        ? inst.log.filter(e => e.ask === 'question' && askWaitsOn(inst.log, inst.copied, e, current) === by).map(e => e.seq) : [],
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
       noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(own, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
       held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by)) });
@@ -1844,7 +1841,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const ws = t.workspaces[instOwner.workspace];
       if (!instOwner.by) throw new HttpError(403, `${noOwnerHint(ws)}; leave feedback or requests in Series Notes`);
       if (by !== instOwner.by) {
-        if (!qualifiedNamedAnswer(inst.log, inst.copied, by, under, instOwner)) {
+        if (!namedTo(inst.log, inst.copied, by, under, instOwner, 'question')) {
           throw new HttpError(403, `only the series owner, ${instOwner.by}, comments here — leave feedback or requests in Series Notes`);
         }
         if (Array.isArray(files) && files.length) {
@@ -1937,13 +1934,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (!ask) return;
         const liveTree = tree(), s = seriesSettings(inst.series()), workspace = liveTree.series[inst.seriesId].workspace;
         if (!s.owner) throw new HttpError(403, `${noOwnerHint(liveTree.workspaces[workspace])}; leave feedback or requests in Series Notes`);
-        if (!currentMessage(inst.log, ask, { by: s.owner, epoch: s.epoch, workspace }))
-          throw new HttpError(409, 'the proposal is from an earlier series authority');
-        if (by === s.owner && ask.noteFor) {
-          if (ask.noteEpoch !== s.epoch) throw new HttpError(403, 'only the current series owner can decide a proposal linked to a note');
-          if (!seriesConversation(inst.seriesId).notes.some(n => n.id === ask.noteFor && (n.anchor?.inst ?? inst.id) === inst.id
-            && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === ask.seq)) throw new HttpError(409, `${ask.noteFor} no longer waits for this proposal`);
-        }
+        const current = { by: s.owner, epoch: s.epoch, workspace };
+        const notes = ask.noteFor ? seriesConversation(inst.seriesId).notes : [];
+        if (decidable(inst, ask, by, current, notes)) return;
+        if (!currentMessage(inst.log, ask, current)) throw new HttpError(409, 'the proposal is from an earlier series authority');
         if (inst.log.some(e => e.op === 'withdraw' && e.on === ask.seq)) throw new HttpError(409, `the agent withdrew ${thread}`);
         const decided = inst.log.find(e => e.on === ask.seq && (e.op === 'signoff' || e.op === 'reject'));
         if (decided) throw new HttpError(409, `${thread} was ${decided.op === 'signoff' ? 'approved' : 'rejected'} already, by ${decided.by}`);
@@ -1951,14 +1945,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (closed) throw new HttpError(409, `${thread} was accepted as done at the close, by ${closed.by}`);
         if (ask.seq <= inst.copied) throw new HttpError(409, `${thread} is from before this instance was copied`);
         if (askAnswered(inst.log, ask, inst.log.length, s.owner)) throw new HttpError(409, `${thread} is already resolved`);
-        if (by !== s.owner && !qualifiedNamedDecision(inst.log, inst.copied, by, ask, { by: s.owner, epoch: s.epoch, workspace })) {
-          const allowedTarget = ask.ask === 'proposal' && !ask.execpolicy && !ask.noteFor && by === ask.to;
-          throw new HttpError(allowedTarget ? 409 : 403, allowedTarget
-            ? 'the proposal is from an earlier or unverified series authority'
-            : ask.to && !ask.execpolicy && !ask.noteFor && ask.ask === 'proposal'
-              ? `only the series owner, ${s.owner}, or ${ask.to} can decide this proposal`
-              : `only the series owner, ${s.owner}, can decide this proposal`);
+        if (by === s.owner && ask.noteFor) {
+          if (ask.noteEpoch !== s.epoch) throw new HttpError(403, 'only the current series owner can decide a proposal linked to a note');
+          throw new HttpError(409, `${ask.noteFor} no longer waits for this proposal`);
         }
+        const canBeNamed = ask.ask === 'proposal' && !ask.execpolicy && !ask.noteFor;
+        if (canBeNamed && by === ask.to) throw new HttpError(409, 'the proposal is from an earlier or unverified series authority');
+        throw new HttpError(403, `only the series owner, ${s.owner},${canBeNamed && ask.to ? ` or ${ask.to}` : ''} can decide this proposal`);
       };
       if (action === 'signoff' || action === 'reject') {
         // Only the series owner or the proposal's named --to addressee approves a proposal of the agent's, which `thread` names as cN,

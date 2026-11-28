@@ -18,7 +18,7 @@ import { confirm } from './entra.ts';
 import { grants, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
-import { binds, conversation, currentMessage, isPerson, openNotes, qualifiedNamedAnswer, qualifiedNamedDecision, type Note } from './messages.ts';
+import { askWaitsOn, binds, conversation, isPerson, openNotes, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
@@ -184,15 +184,9 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     } finally { closeSync(fd); }
   });
   const curAuth = { by, epoch: lease.epoch, workspace: lease.workspace };
-  const asks = first ? inst.asking(by).flatMap(e => {
-    if (typeof e.to === 'string' && e.to !== by) {
-      const qualified = e.ask === 'question'
-        ? qualifiedNamedAnswer(inst.log, inst.copied, e.to, e, curAuth)
-        : qualifiedNamedDecision(inst.log, inst.copied, e.to, e, curAuth);
-      if (qualified) return [{ e, forWho: e.to }];
-      return currentMessage(inst.log, e, curAuth) ? [{ e, forWho: by }] : [];
-    }
-    return currentMessage(inst.log, e, curAuth) ? [{ e, forWho: by }] : [];
+  const asks = first ? inst.log.flatMap(e => {
+    const forWho = askWaitsOn(inst.log, inst.copied, e, curAuth);
+    return forWho ? [{ e, forWho }] : [];
   }) : [];
   const series = open.filter(e => !e.anchor), here = open.filter(e => e.anchor);
   const owner = first ? asPerson(by) : null;
