@@ -928,7 +928,7 @@ test('first run message lists series owner unticked approved workspace websites 
   }
 });
 
-test('strict sibling-wake hardening: label-targeted wakes preserve owner schedules, pre-upgrade sibling wakes cannot run, demoted requests carry live provenance, and provisional close defers wakes', async () => {
+test('strict sibling-wake hardening: label-targeted wakes preserve owner schedules, demoted requests carry live provenance, and provisional close defers wakes', async () => {
   const { renameInstance } = await import('../src/store.ts');
   const { active, byToken, standing, startWith, wakeWith } = await import('../src/waker.ts');
   saveTree({ ...tree(), series: { ...tree().series, sstrict: { name: 'StrictWakes', workspace: 'w' } } });
@@ -938,14 +938,12 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   const sib = createInstance('sstrict', '2026-11', alice);
   const lease = authority(src);
 
-  // 1. Pre-upgrade v0.10.1 sibling wake already in log gets standing note / starts false; self-wake and new-period creation wake stay executable.
-  const preUpgradeSiblingWake = sib.append('server', 'wake', { from: 'Work/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'old1' });
-  assert.deepEqual(standing(sib, preUpgradeSiblingWake), { word: 'note', starts: false }, 'pre-upgrade sibling wake cannot start a run after upgrade');
+  // 1. Self-wake and new-period creation wake stay executable.
   const selfWake = src.append('server', 'wake', { from: 'Work/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'self1' });
   assert.deepEqual(standing(src, selfWake), { word: 'runner', starts: true }, 'self-wake remains executable');
   const created = createInstance('sstrict', '2026-12', 'agent');
   const createWake = created.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'new1' });
-  assert.deepEqual(standing(created, createWake), { word: 'runner', starts: true }, 'new-period creation wake at seq 2 stays executable');
+  assert.deepEqual(standing(created, createWake), { word: 'runner', starts: true }, 'new-period creation wake stays executable');
 
   // 2. Label-targeted wake from an active run cannot overwrite the owner's pending schedule and demotes to a request at fire() time.
   const future1 = new Date(Date.now() + 86_400_000).toISOString();

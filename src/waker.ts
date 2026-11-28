@@ -82,11 +82,10 @@ export function standing(inst: Instance, e: Entry, upto = inst.log.length): Stan
   const stale = e.op === 'wake' ? !lease || !sameAuthority(inst, lease) : epoch !== r.epoch;
   if ((e.seq < line && e.seq <= readAt(inst, line)) || (stale && e.seq <= seenBefore(inst))) return undefined;
   const sameSeries = !e.inst || (() => { try { return instance(e.inst as string).seriesId === inst.seriesId; } catch { return false; } })();
-  const sibling = e.op === 'wake' && Boolean(e.inst) && e.inst !== inst.id && !(e.seq === 2 && inst.log[0]?.by === 'agent');
-  const word = e.seq < line || e.note || e.informs || stale || sibling ? 'note'
+  const word = e.seq < line || e.note || e.informs || stale ? 'note'
     : e.op !== 'wake' ? binds(inst, e, owner, r)
     : lease && (e.recovery || e.initiator === lease.owner) && sameSeries ? 'runner' : 'note';
-  const valid = e.op === 'wake' ? !stale && sameSeries && !sibling && (!(e.recovery || (e.schedule && !e.immediate)) || (!!lease?.autonomous && !!r.consent?.autonomous))
+  const valid = e.op === 'wake' ? !stale && sameSeries && (!(e.recovery || (e.schedule && !e.immediate)) || (!!lease?.autonomous && !!r.consent?.autonomous))
     : epoch === r.epoch && owner === r.by;
   return { word, starts: !!r.by && !!r.consent && valid && !e.quiet && e.seq > Math.max(line, inst.copied) && (word !== 'note' || (e.op === 'wake' && !!e.schedule && !!e.check)) };
 }
