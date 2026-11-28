@@ -71,7 +71,7 @@ const ext = f => (f && f.includes('.') ? f.split('.').pop() : '').toUpperCase();
 let cardPv = null;
 // showClosed holds the series, and the workspaces for their Ungrouped tasks, whose closed instances the sidebar lists.
 let tree = [], refused = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), showArchived = false, pv = null, me = null;
-let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, threads = [], publishedV2 = new Set();
+let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, fullRefreshes = 0, latestRefresh = Promise.resolve(), threads = [], publishedV2 = new Set();
 // Each instance keeps its conversation's boxes, picked files and place to comment while the page stays open.
 const drafts = new Map();
 let draft = null;
@@ -175,37 +175,52 @@ function applyLogins({ n, logins }) {
   return myLogins;
 }
 
-async function refresh() {
-  const n = ++refreshes, [t, mine, who] = await Promise.all([api('/api'), readLogins(), api('/me')]);
-  const [id, at] = location.hash.slice(2).split('/'), all = t.flatMap(w => [[w], ...w.series.flatMap(s => [[w, s], ...s.instances.map(i => [w, s, i])])]), found = all.find(e => e.at(-1).id === id);
-  // An address that names nothing here opens the sidebar's first workspace, and then names what it shows.
-  const ws = t.filter(w => !w.archived && (w.mine || localStorage.workspaces === 'all' || !t.some(w => w.mine)));
-  let [w, s, i] = found ?? [sorted(ws, wAct, w => w.name)[0]];
-  s ??= w?.series.filter(s => !s.archived).sort(byAct(sAct))[0];
-  i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
-  const path = i ? `/api/instances/${i.id}` : '', [[d, st], statusData] = await Promise.all([
-    path ? fetchInstance(path) : [null, null],
-    who.role === 'admin' ? api('/api/status').catch(() => null) : null,
-  ]);
-  if (n !== refreshes) return;
-  if ((!found || at) && w) history.replaceState(null, '', `#/${(i ?? s ?? w).id}`);
-  [tree, me, refused] = [t, who, statusData?.refused ?? []];
-  applyLogins(mine);
-  land(w && { w, s, i }, path, d, st);
-  if (at && i) showComment(+at.slice(1));
-  if (pv?.settings?.kind === 'logins') {
-    const p = pv, [sites, grants] = await Promise.all([api('/logins/sites'), api('/grants')]);
-    if (pv === p && n === refreshes) {
-      Object.assign(p.settings, { sites, grants });
-      const next = document.createElement('div');
-      next.innerHTML = loginsHtml(p.settings);
-      for (const attr of ['data-site-summary', 'data-site-profile', 'data-grant']) for (const el of document.querySelectorAll(`#pv [${attr}]`)) {
-        const updated = next.querySelector(`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`);
-        if (updated) el.replaceWith(updated);
-        else el.remove();
+function refresh() {
+  const n = ++refreshes;
+  fullRefreshes++;
+  const p = (async () => {
+    try {
+      const [t, mine, who, earlyStatus] = await Promise.all([
+        api('/api'), readLogins(), api('/me'),
+        me?.role === 'admin' ? api('/api/status').catch(() => null) : null,
+      ]);
+      const [id, at] = location.hash.slice(2).split('/'), all = t.flatMap(w => [[w], ...w.series.flatMap(s => [[w, s], ...s.instances.map(i => [w, s, i])])]), found = all.find(e => e.at(-1).id === id);
+      // An address that names nothing here opens the sidebar's first workspace, and then names what it shows.
+      const ws = t.filter(w => !w.archived && (w.mine || localStorage.workspaces === 'all' || !t.some(w => w.mine)));
+      let [w, s, i] = found ?? [sorted(ws, wAct, w => w.name)[0]];
+      s ??= w?.series.filter(s => !s.archived).sort(byAct(sAct))[0];
+      i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
+      const path = i ? `/api/instances/${i.id}` : '', [[d, st], statusData] = await Promise.all([
+        path ? fetchInstance(path) : [null, null],
+        who.role === 'admin' ? (earlyStatus ?? api('/api/status').catch(() => null)) : null,
+      ]);
+      if (n === refreshes) {
+        if ((!found || at) && w) history.replaceState(null, '', `#/${(i ?? s ?? w).id}`);
+        [tree, me, refused] = [t, who, statusData?.refused ?? []];
+        applyLogins(mine);
+        land(w && { w, s, i }, path, d, st);
+        if (at && i) showComment(+at.slice(1));
+        if (pv?.settings?.kind === 'logins') {
+          const curPv = pv, [sites, grants] = await Promise.all([api('/logins/sites'), api('/grants')]);
+          if (pv === curPv && n === refreshes) {
+            Object.assign(curPv.settings, { sites, grants });
+            const next = document.createElement('div');
+            next.innerHTML = loginsHtml(curPv.settings);
+            for (const attr of ['data-site-summary', 'data-site-profile', 'data-grant']) for (const el of document.querySelectorAll(`#pv [${attr}]`)) {
+              const updated = next.querySelector(`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`);
+              if (updated) el.replaceWith(updated);
+              else el.remove();
+            }
+          }
+        }
       }
+    } finally {
+      fullRefreshes--;
     }
-  }
+    if (n !== refreshes && latestRefresh !== p) return latestRefresh;
+  })();
+  latestRefresh = p;
+  return p;
 }
 
 // A comment brought into view and marked a moment: the panel open on the conversation, its thread unfolded and withdrawn asks opened
@@ -232,9 +247,10 @@ function showComment(seq) {
 
 // An instance event updates its sidebar row and its series' note count and FYIs. A new row takes a full refresh.
 async function patch(ids) {
+  if (fullRefreshes > 0) await latestRefresh;
   const periods = new Map(tree.flatMap(w => w.series.flatMap(s => s.instances.map(i => [i.id, { s, i }]))));
   if (ids.some(id => !periods.has(id))) return refresh();
-  const path = shown, current = ids.includes(cur?.i?.id), n = current ? ++refreshes : refreshes;
+  const path = shown, current = ids.includes(cur?.i?.id), n = refreshes;
   const [sums, detail] = await Promise.all([Promise.all(ids.map(id => api(`/api/instances/${id}/summary`))), current ? fetchInstance(path) : null]);
   if (n !== refreshes) return;
   for (const { seriesNotes, ...summary } of sums) {
