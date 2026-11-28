@@ -511,7 +511,6 @@ input[type=checkbox] { accent-color: var(--ink); }
 .note-request { font-size: 12px; color: var(--ink-3); }
 .log.not-owner .post[data-note-proposal] > .pa > [data-mode],
 .log.not-owner .post[data-note-proposal] > .reply { display: none; }
-.log:not(.not-owner) .note-request { display: none; }
 .note-chip { display: inline-block; margin-inline-start: 6px; padding: 0 5px; border: 1px solid var(--rule); border-radius: 8px; color: var(--ink-3); font-size: 11px; }
 .thumbs { display: flex; flex-wrap: wrap; gap: 6px; }
 .thumbs img { max-width: 120px; max-height: 72px; border: 1px solid var(--rule); border-radius: var(--r1); }

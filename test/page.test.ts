@@ -758,13 +758,14 @@ test("an ask from before questions and proposals shows the files it links and th
     data.owner = { ...data.owner, by: 'bob@demo.test' };
     render();
   });
-  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['\u{1F44D}', '\u{1F44E}'], 'uninvited non-owner sees no Approve/Reject');
+  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), [], 'uninvited non-owner sees no Approve/Reject or interactive reaction buttons');
+  assert.equal(await thread.locator('.post > .pa span.react').count(), 2, 'non-owner sees read-only reactions');
   await page.evaluate(() => {
     data.log[1].to = me.email;
     threads = threadsOf();
     render();
   });
-  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['\u{1F44D}', '\u{1F44E}', 'Approve\u2026', 'Reject\u2026'], 'named --to addressee sees Approve/Reject');
+  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026'], 'named --to addressee sees Approve/Reject');
   await page.evaluate(() => {
     delete data.log[1].to;
     data.owner = (window as any).__origOwner;
@@ -963,23 +964,12 @@ test("people show by name, with their email on hover, and Entra groups by label;
   await page.click('[data-act=wadd]');
   await page.waitForSelector(`#pv .ut span[title="${group}"]:text-is("Finance HK")`);
   await page.mouse.click(5, 5);
-  assert.equal((await fetch(url('/api/instances/a5c0ff5e1f00/comment'), { method: 'POST', body: JSON.stringify({ text: 'The bank wants it by Friday.' }), headers: { cookie: bobs } })).status, 200);
+  assert.equal((await fetch(url('/api/instances/a5c0ff5e1f00/comment'), { method: 'POST', body: JSON.stringify({ text: 'The bank wants it by Friday.' }), headers: { cookie: bobs } })).status, 403);
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f00'; });
-  await page.waitForSelector(`#log .thread .post b.p span[title="${bob}"]:text-is("Bob")`);
-  const notice = page.locator('#needs .note-notice', { hasText: 'The bank wants it by Friday.' });
-  await notice.waitFor();
-  await notice.getByRole('button', { name: 'Dismiss note notice' }).click();
-  await notice.waitFor({ state: 'detached' });
-  await page.click('#log [data-act=audit]');
-  await page.locator('#audit .e', { hasText: 'Bob left a note for you' }).waitFor();
-  await page.click('#log .seg [data-act=audit]');
   const long = `Wide${'_'.repeat(400)}`;
-  assert.equal((await fetch(url('/api/instances/a5c0ff5e1f00/comment'), { method: 'POST', body: JSON.stringify({ text: long }), headers: { cookie: bobs } })).status, 200);
+  assert.equal((await page.request.post(url('/api/instances/a5c0ff5e1f00/comment'), { data: { text: long, quiet: true } })).status(), 200);
   await page.waitForSelector(`#log .pb:text-is("${long}")`);
-  const added = page.locator('#needs .note-notice', { hasText: long });
-  await added.getByRole('button', { name: 'Dismiss note notice' }).click();
-  await added.waitFor({ state: 'detached' });
-  assert.equal(await page.locator('#log').evaluate(e => e.scrollWidth <= e.clientWidth), true, 'the panel keeps its width with a long note');
+  assert.equal(await page.locator('#log').evaluate(e => e.scrollWidth <= e.clientWidth), true, 'the panel keeps its width with a long comment');
 });
 
 test("a series owner's name without letters shows its first characters in the sidebar", async () => {
@@ -996,10 +986,9 @@ test("a series owner's name without letters shows its first characters in the si
 });
 
 test("the conversation reads as a chat: oldest first, a run below the comment that started it and each thread anchored at its original post, and the box to comment at the panel's foot; it opens at the latest and keeps there as posts come, unless the reader has scrolled up", async () => {
-  const url = (path: string) => new URL(path, page.url()).href, signin = await entra.signIn(new URL(page.url()).origin, 'bob@demo.test');
-  const bobs = signin.headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
+  const url = (path: string) => new URL(path, page.url()).href;
   const note = async (text: string, thread?: string) => {
-    assert.equal((await fetch(url('/api/instances/a5c0ff5e1f00/comment'), { method: 'POST', body: JSON.stringify({ text, thread }), headers: { cookie: bobs } })).status, 200);
+    assert.equal((await page.request.post(url('/api/instances/a5c0ff5e1f00/comment'), { data: { text, thread, quiet: true } })).status(), 200);
     await page.locator('#log .thread', { hasText: text }).waitFor();
   };
   const order = () => page.$$eval('#conv > *', es => es.map(e => (e as HTMLElement).dataset.key ?? (e as HTMLElement).dataset.thread ?? e.className));
@@ -1068,10 +1057,9 @@ test('thread roots stay in original log order through legacy resolves, parentles
 });
 
 test("a comment's twisty collapses it, with what hangs under it, to its first line, as this browser keeps it until someone adds to it", async () => {
-  const url = (path: string) => new URL(path, page.url()).href, signin = await entra.signIn(new URL(page.url()).origin, 'bob@demo.test');
-  const bobs = signin.headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
+  const url = (path: string) => new URL(path, page.url()).href;
   const note = async (text: string, thread?: string) => {
-    assert.equal((await fetch(url('/api/instances/a5c0ff5e1f00/comment'), { method: 'POST', body: JSON.stringify({ text, thread }), headers: { cookie: bobs } })).status, 200);
+    assert.equal((await page.request.post(url('/api/instances/a5c0ff5e1f00/comment'), { data: { text, thread, quiet: true } })).status(), 200);
     await page.locator('#log .post', { hasText: text }).last().waitFor();
   };
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f00'; });
@@ -2284,7 +2272,11 @@ test("task notes use one write API, arrive as nonblocking FYIs, and notify the w
     await writer.goto(origin + '/auth/login');
     await Promise.all([owner.goto(origin + '/#/' + instance), writer.goto(origin + '/#/' + instance)]);
 
-    await writer.click('#bar [data-act=notes]:text-is("Notes")');
+    await writer.locator('#conv .compose.view-only [data-act=notes]').waitFor();
+    assert.equal(await writer.locator('#newcomment').count(), 0, 'non-owner sees view-only strip instead of instance composer');
+    assert.equal(await writer.locator('#panes [data-act=add]').count(), 0, 'non-owner sees no instance upload button');
+
+    await writer.click('#conv .compose.view-only [data-act=notes]');
     const advice = 'Use the <i>tie-out</i> file.';
     await writer.fill('#notetext', advice);
     const told = await message(writer, '#pv [data-act=note-post]'), { id: n } = await told.json();
@@ -2299,41 +2291,30 @@ test("task notes use one write API, arrive as nonblocking FYIs, and notify the w
     await writer.keyboard.press('Escape');
     await owner.locator('#bar [data-act=notes]:text-is("2 open notes")').waitFor();
 
-    const request = 'Change the recipient';
-    await writer.fill('#newcomment', request);
-    await writer.check('#comment-request');
-    const commented = await message(writer, '#conv [data-act=comment]'), c = 'c' + commented.headers()['x-rf-comment-seq'];
-    assert.deepEqual(commented.request().postDataJSON(), { instance, text: request, files: [], request: true });
-    const chip = writer.locator(`#conv .post[data-seq="${c.slice(1)}"] .note-chip`);
-    await chip.waitFor();
-    assert.equal(await chip.innerText(), 'Request · Open');
-
-    await owner.locator('#bar [data-act=notes]:text-is("3 open notes")').waitFor();
-    const note = `#needs .note-notice[data-note-id="${c}"]`;
+    const note = `#needs .note-notice[data-note-id="${n}"]`;
     await owner.locator(note).waitFor();
-    assert.equal(await owner.locator(`${note} a`).getAttribute('href'), `#/${instance}/${c}`);
     assert.equal(await owner.locator(`${note} > b`).innerText(), 'FYI');
     const dismissed = await message(owner, `${note} [data-act=note-dismiss]`);
-    assert.deepEqual(dismissed.request().postDataJSON(), { instance, id: c, dismiss: 'open' });
+    assert.deepEqual(dismissed.request().postDataJSON(), { series, id: n, dismiss: 'open' });
     await owner.locator(note).waitFor({ state: 'detached' });
-    assert.equal(await owner.locator('#bar [data-act=notes]').innerText(), '3 open notes', 'dismissing an FYI does not settle a note');
+    assert.equal(await owner.locator('#bar [data-act=notes]').innerText(), '2 open notes', 'dismissing an FYI does not settle a note');
 
+    await owner.fill('#newcomment', 'Owner draft kept during settlement');
+    await owner.setInputFiles('#newfiles', { name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft') });
     await owner.click('#bar [data-act=notes]');
     await owner.locator('#pv .note .pb', { hasText: advice }).waitFor();
     assert.equal(await owner.locator('#note-request').count(), 0, 'series owner does not see a request-decision checkbox to themselves');
     assert.equal(await owner.locator('#pv .note').count(), 2, 'the Notes panel only shows series-anchored notes');
     await owner.fill('#pv .note input', 'In the <process> now.');
-    await writer.fill('#newcomment', 'Draft while the other tab settles my note');
-    await writer.check('#comment-request');
-    await writer.setInputFiles('#newfiles', { name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft') });
     const settled = await message(owner, '#pv [data-act=note-taken]');
     assert.deepEqual(settled.request().postDataJSON(), { series, id: n, how: 'taken', text: 'In the <process> now.' });
+    await owner.keyboard.press('Escape');
+    assert.equal(await owner.inputValue('#newcomment'), 'Owner draft kept during settlement');
+    assert.equal(await owner.locator('#newfiles').evaluate((el: HTMLInputElement) => el.files?.[0].name), 'draft.txt');
+
     await writer.click('#tree [data-act=waiting]');
     await writer.locator('#pv .note-notice', { hasText: 'In the <process> now.' }).waitFor();
     assert.equal(await writer.locator('#pv .note-notice process').count(), 0);
-    assert.equal(await writer.inputValue('#newcomment'), 'Draft while the other tab settles my note');
-    assert.ok(await writer.isChecked('#comment-request'));
-    assert.equal(await writer.locator('#newfiles').evaluate((el: HTMLInputElement) => el.files?.[0].name), 'draft.txt');
 
     const thanked = await message(writer, `#pv .note-notice[data-note-id="${n}"] [data-act=note-dismiss]`);
     assert.deepEqual(thanked.request().postDataJSON(), { series, id: n, dismiss: 'settled' });
@@ -2551,7 +2532,7 @@ test('clicking Rename again while an inline rename saves does not start a second
 
 test('drafts in sessionStorage preserve item/cell pins and deep replies, skip cancelled reply boxes, and never leak across sign-out to another user', async () => {
   const origin = new URL(page.url()).origin;
-  const { inst, inst2 } = await page.evaluate(async () => {
+  const { sid, inst, inst2 } = await page.evaluate(async () => {
     const { id: ws } = await (await fetch('/api/workspaces', { method: 'POST', body: JSON.stringify({ name: 'DraftSafe' }) })).json();
     await fetch(`/api/workspaces/${ws}`, { method: 'PUT', body: JSON.stringify({ add: 'bob@demo.test', as: 'member' }) });
     const { id: sid } = await (await fetch('/api/series', { method: 'POST', body: JSON.stringify({ workspace: ws, name: 'S' }) })).json();
@@ -2564,7 +2545,7 @@ test('drafts in sessionStorage preserve item/cell pins and deep replies, skip ca
       const r = await fetch(`/api/instances/${inst2}/comment`, { method: 'POST', body: JSON.stringify({ text: `Depth ${depth}`, ...(parent && { thread: `c${parent}` }), quiet: true }) });
       parent = Number(r.headers.get('X-RF-Comment-Seq'));
     }
-    return { inst, inst2 };
+    return { sid, inst, inst2 };
   });
 
   const ctx = await browser.newContext(), tab = await ctx.newPage();
@@ -2610,7 +2591,7 @@ test('drafts in sessionStorage preserve item/cell pins and deep replies, skip ca
     assert.deepEqual(await tab.evaluate(() => [draft.on, draft.ref]), ['u2', expectedRef]);
     assert.equal(await tab.locator('#conv .post').first().locator(':scope > .reply').isHidden(), true, 'cancelled reply stays closed');
 
-    // Sign out and sign in as Bob in the same tab: admin's draft must not appear for Bob.
+    // Sign out and sign in as Bob in the same tab: Bob sees view-only while admin owns D1, and admin's draft must not leak even if Bob becomes owner.
     await tab.click('#user summary');
     await tab.click('[data-act=signout]');
     await tab.waitForSelector('a.ms');
@@ -2619,6 +2600,11 @@ test('drafts in sessionStorage preserve item/cell pins and deep replies, skip ca
     await tab.waitForSelector('#bar h1 .t');
     await tab.goto(`${origin}/#/${inst}`);
     await tab.waitForSelector('#bar h1 .t:text-is("D1")');
+    assert.equal(await tab.locator('#newcomment').count(), 0);
+    assert.equal(await tab.locator('#conv .compose.view-only').isVisible(), true);
+    await page.evaluate(sid => fetch(`/api/series/${sid}/owner`, { method: 'PUT', body: JSON.stringify({ owner: 'bob@demo.test' }) }), sid);
+    await tab.reload();
+    await tab.waitForSelector('#newcomment');
     assert.equal(await tab.inputValue('#newcomment'), '');
   } finally {
     entra.who.as = 'admin@demo.test';
@@ -2901,24 +2887,36 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
   assert.equal(await page.textContent('.compose .sub'), 'Save series credentials to start runs');
   assert.equal(await page.getAttribute('#newcomment', 'placeholder'), "Comment (won't start a run until you save series credentials)");
   assert.equal(await page.textContent('.compose [data-act=comment]'), 'Comment');
+  assert.equal(await page.locator('#comment-quiet').count(), 0, 'owner without consent does not see quiet-staging toggle');
 
-  // Non-owner view of the same instance: sees Owned by ... hint, note placeholder, Leave note button, and Request a proposal checkbox.
+  // Owner WITH consent sees quiet staging toggle ("Stage without starting a run").
   await page.evaluate(() => {
-    const orig = { owner: data.owner, starts: data.starts };
-    data.owner = { ...data.owner, by: 'bob@demo.test' };
-    data.starts = false;
+    const orig = { owner: data.owner, starts: data.starts, answerableAsks: data.answerableAsks };
+    data.starts = true;
     render();
     (window as any).__origCompose = orig;
   });
-  assert.match((await page.textContent('.compose .sub')) ?? '', /^Owned by .+ — what you add here won't start a run$/);
-  assert.match((await page.getAttribute('#newcomment', 'placeholder')) ?? '', /^A note for /);
-  assert.equal(await page.textContent('.compose [data-act=comment]'), 'Leave note');
-  assert.ok(await page.$('#comment-request'));
-  assert.match((await page.textContent('.compose .note-request'))?.trim() ?? '', /^For .+ to decide$/);
+  assert.ok(await page.$('#comment-quiet'));
+  assert.match((await page.textContent('.compose .note-request'))?.trim() ?? '', /Stage without starting a run/);
+
+  // Non-owner view of the same instance: sees view-only strip with Open Series Notes button, no composer or upload buttons.
+  await page.evaluate(() => {
+    data.owner = { ...data.owner, by: 'bob@demo.test' };
+    data.starts = false;
+    data.answerableAsks = [];
+    render();
+  });
+  assert.match((await page.textContent('.compose.view-only .sub')) ?? '', /^Owned by .+\. View-only here — leave feedback or requests in Series Notes\.$/);
+  assert.equal(await page.textContent('.compose.view-only [data-act=notes]'), 'Open Series Notes');
+  assert.equal(await page.locator('#newcomment').count(), 0);
+  assert.equal(await page.locator('#comment-request').count(), 0);
+  assert.equal(await page.locator('#panes [data-act=add]').count(), 0);
+  assert.equal(await page.locator('#bar [data-act=react]').count(), 0);
   await page.evaluate(() => {
     const orig = (window as any).__origCompose;
     data.owner = orig.owner;
     data.starts = orig.starts;
+    data.answerableAsks = orig.answerableAsks;
     delete (window as any).__origCompose;
     render();
   });
@@ -3020,17 +3018,19 @@ test('Waiting on you separates red actionable count from FYI note notices and of
       const { id: s2 } = await post('/api/series', { workspace: ws, name: 'Beta', logins: [], autonomous: false });
       return { s2 };
     }, ws);
-    // Writer leaves 2 notes on owner's series/instance; owner settles both, and leaves 1 open note on writer's series
-    const { n1, c1 } = await writer.evaluate(async ([s1, i1]) => {
+    // Writer leaves 2 series notes on owner's series; owner settles both, and leaves 1 open note on writer's series
+    const { n1, n2 } = await writer.evaluate(async ([s1, i1]) => {
       const n = await writeMessage({ series: s1, text: 'Settled note one' });
-      const r = await fetch('/api/messages', { method: 'POST', body: JSON.stringify({ instance: i1, text: 'Settled note two' }) });
-      return { n1: n.id, c1: 'c' + r.headers.get('X-RF-Comment-Seq') };
+      const n2 = await writeMessage({ series: s1, text: 'Settled note two' });
+      const denied = await fetch('/api/messages', { method: 'POST', body: JSON.stringify({ instance: i1, text: 'Blocked instance note' }) });
+      if (denied.status !== 403) throw new Error(`expected 403 on non-owner instance note, got ${denied.status}`);
+      return { n1: n.id, n2: n2.id };
     }, [s1, i1]);
-    await owner.evaluate(async ([s1, i1, s2, n1, c1]) => {
+    await owner.evaluate(async ([s1, s2, n1, n2]) => {
       await writeMessage({ series: s1, id: n1, how: 'taken', text: 'Applied one' });
-      await writeMessage({ instance: i1, id: c1, how: 'aside', text: 'Applied two' });
+      await writeMessage({ series: s1, id: n2, how: 'aside', text: 'Applied two' });
       await writeMessage({ series: s2, text: 'Open FYI for writer' });
-    }, [s1, i1, s2, n1, c1]);
+    }, [s1, s2, n1, n2]);
 
     // 1. Writer has 0 actionable and 3 FYIs (2 settled + 1 open): badge must be muted .fyi "3", no red .q
     await writer.goto(`${origin}/#/${i1}`);
@@ -3076,5 +3076,79 @@ test('Waiting on you separates red actionable count from FYI note notices and of
   } finally {
     entra.who.as = 'admin@demo.test';
     await Promise.all([owner.close(), writer.close()]);
+  }
+});
+
+test('strict executive instances: owner quiet staging works for comments and uploads while non-owners get view-only instance UI and Series Notes handoff', async () => {
+  const origin = new URL(page.url()).origin;
+  const ownerCtx = await browser.newContext(), viewerCtx = await browser.newContext();
+  const owner = await ownerCtx.newPage(), viewer = await viewerCtx.newPage();
+  entra.who.as = 'strict-owner@demo.test';
+  await owner.goto(`${origin}/auth/login`);
+  entra.who.as = 'strict-viewer@demo.test';
+  await viewer.goto(`${origin}/auth/login`);
+  entra.who.as = 'admin@demo.test';
+  try {
+    const ws = await page.evaluate(async () => {
+      const { id } = await api('/api/workspaces', { method: 'POST', body: JSON.stringify({ name: 'StrictExecUI' }) });
+      await api(`/api/workspaces/${id}`, { method: 'PUT', body: JSON.stringify({ owners: ['admin@demo.test'], members: ['strict-owner@demo.test', 'strict-viewer@demo.test'] }) });
+      return id;
+    });
+    const { sid, iid } = await owner.evaluate(async ws => {
+      const { id: sid } = await api('/api/series', { method: 'POST', body: JSON.stringify({ workspace: ws, name: 'StrictPack', logins: [], autonomous: true }) });
+      const { id: iid } = await api(`/api/series/${sid}/instances`, { method: 'POST', body: JSON.stringify({ label: 'Nov', quiet: true }) });
+      return { sid, iid };
+    }, ws);
+
+    // Owner sees #comment-quiet when series can start runs; checking it stages both comments and file uploads without starting a run.
+    await owner.goto(`${origin}/#/${iid}`);
+    await owner.waitForSelector('#comment-quiet');
+    await owner.check('#comment-quiet');
+    const [commentReq] = await Promise.all([
+      owner.waitForRequest(r => r.method() === 'POST' && r.url() === `${origin}/api/messages`),
+      (async () => {
+        await owner.fill('#newcomment', 'First staged comment');
+        await owner.click('.compose [data-act=comment]');
+      })(),
+    ]);
+    assert.deepEqual(commentReq.postDataJSON(), { instance: iid, text: 'First staged comment', files: [], quiet: true });
+    await owner.waitForSelector('#conv .pb:text-is("First staged comment")');
+
+    // Stage an upload via #ins Add files while #comment-quiet is still checked -> must send quiet=1.
+    await owner.check('#comment-quiet');
+    const [fc] = await Promise.all([
+      owner.waitForEvent('filechooser'),
+      owner.click('#ins [data-act=add]'),
+    ]);
+    const [uploadReq] = await Promise.all([
+      owner.waitForRequest(r => r.method() === 'POST' && r.url().includes(`/api/instances/${iid}/upload`)),
+      fc.setFiles({ name: 'staged.csv', mimeType: 'text/csv', buffer: Buffer.from('a,b\n1,2\n') }),
+    ]);
+    await owner.waitForSelector('#ins .tile .fn:text-is("staged.csv")');
+    assert.match(uploadReq.url(), /[?&]quiet=1(&|$)/, 'checked Stage without starting a run passes quiet=1 on upload');
+
+    // Non-owner sees no sidebar +, no Add files, view-only compose with Open Series Notes, and read-only reactions.
+    await viewer.goto(`${origin}/#/${iid}`);
+    await viewer.waitForSelector('#conv .compose.view-only');
+    assert.equal(await viewer.locator(`.row.ser[data-id="${sid}"] [data-act=new]`).count(), 0, 'non-owner has no + New instance button');
+    assert.equal(await viewer.locator('#panes [data-act=add]').count(), 0, 'non-owner has no Add files button');
+    assert.equal(await viewer.locator('#newcomment').count(), 0, 'non-owner has no instance comment box');
+    assert.equal(await viewer.locator('#conv button[data-act=react]').count(), 0, 'non-owner reactions are read-only');
+    assert.ok(await viewer.locator('#conv span.react').count() >= 2);
+    await viewer.click('#conv .compose.view-only [data-act=notes]');
+    await viewer.waitForSelector('#pv .pvh b:text-is("Notes on StrictPack")');
+
+    // Close the instance: plain workspace member sees no Add a correction; owner does.
+    await owner.evaluate(iid => api(`/api/instances/${iid}/close`, { method: 'POST', body: '{}' }), iid);
+    await viewer.reload();
+    await viewer.waitForSelector('#bar .state:has-text("Closed")');
+    assert.equal(await viewer.locator('#conv [data-act=correct]').count(), 0, 'plain member sees no Add a correction on closed instance');
+    await owner.reload();
+    await owner.waitForSelector('#conv [data-act=correct]');
+
+    await page.evaluate(ws => api(`/api/workspaces/${ws}`, { method: 'PUT', body: JSON.stringify({ archived: true }) }), ws);
+  } finally {
+    entra.who.as = 'admin@demo.test';
+    await Promise.all([ownerCtx.close(), viewerCtx.close()]);
   }
 });

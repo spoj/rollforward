@@ -96,7 +96,8 @@ test('only the current owner sees controls for a request-linked proposal, includ
     };
     detail.log.push(
       { seq: 2, at, by: 'agent', op: 'comment', thread: 'c2', ask: 'proposal', noteFor: 'n1', text: 'Do what the note requests.' },
-      { seq: 3, at, by: 'agent', op: 'comment', thread: 'c3', ask: 'proposal', text: 'Unrelated proposal.' },
+      { seq: 3, at, by: 'agent', op: 'comment', thread: 'c3', ask: 'proposal', to: person, text: 'Addressed ordinary proposal.' },
+      { seq: 4, at, by: 'agent', op: 'comment', thread: 'c4', ask: 'proposal', text: 'Unaddressed proposal.' },
     );
     detail.waiting = [{ who: person, seq: 2 }];
     responses['/api/messages'] = 'ok';
@@ -112,7 +113,8 @@ test('only the current owner sees controls for a request-linked proposal, includ
     assert.equal(await page.locator(controls + ' [data-mode=approve]').isVisible(), false);
     assert.equal(await page.locator(draft).isVisible(), false);
     assert.equal(await page.locator('#needs [data-mode=approve]').count(), 0);
-    assert.equal(await page.locator('#conv .post[data-seq="3"] > .pa [data-mode=approve]').isVisible(), true, 'ordinary proposals are unchanged');
+    assert.equal(await page.locator('#conv .post[data-seq="3"] > .pa [data-mode=approve]').isVisible(), true, 'named ordinary proposals stay decidable by addressee');
+    assert.equal(await page.locator('#conv .post[data-seq="4"] > .pa [data-mode=approve]').isVisible(), false, 'unaddressed proposals are owner-only');
 
     detail.owner.by = series.owner = detail.waiting[0].who = person;
     await page.evaluate(() => refresh());
@@ -1304,5 +1306,50 @@ test('a request from Waiting is owner-only and starts without changing target se
     series.owner = 'alice@demo.test';
     await page.evaluate(async () => { await refresh(); await onAct('waiting', document.createElement('button')); });
     assert.equal(await page.locator('[data-act=req-start]').count(), 0, 'workspace manager cannot start another owner’s request');
+  } finally { await page.close(); }
+});
+
+test('non-owner sees view-only strip and text-only Reply solely on qualified answerableAsks questions, while owner quiet checkbox stages comments and uploads', async () => {
+  const { page, series, responses, requests } = await openWebsiteTicks(true);
+  try {
+    const at = series.since, detail = responses['/api/instances/i1'] as {
+      log: object[]; owner: { by: string }; waiting: { who: string; seq: number }[];
+      starts?: boolean; answerableAsks?: number[];
+    };
+    detail.starts = true;
+    detail.log.push(
+      { seq: 2, at, by: 'agent', op: 'comment', thread: 'c2', ask: 'question', to: person, text: 'Can you confirm the accrual?' },
+      { seq: 3, at, by: 'agent', op: 'comment', thread: 'c3', ask: 'question', text: 'Owner-only question?' },
+    );
+    detail.waiting = [{ who: person, seq: 2 }, { who: 'alice@demo.test', seq: 3 }];
+    responses['/api/instances/i1/comment'] = 'ok';
+    responses['/api/messages'] = 'ok';
+
+    // Owner sees #comment-quiet when data.starts is true and sends quiet: true when checked.
+    await page.evaluate(() => refresh());
+    await page.waitForSelector('#comment-quiet');
+    await page.check('#comment-quiet');
+    await page.fill('#newcomment', 'Staged owner note');
+    await page.click('.compose [data-act=comment]');
+    await page.waitForFunction(() => (document.querySelector('#newcomment') as HTMLTextAreaElement)?.value === '');
+    const ownerPost = requests.find(r => r.path === '/api/messages' && r.method === 'POST');
+    assert.deepEqual(ownerPost?.body, { instance: 'i1', text: 'Staged owner note', files: [], quiet: true });
+
+    // Switch to non-owner: view-only compose, read-only reactions, no Add files, and text-only Reply solely on seq 2.
+    detail.owner.by = series.owner = 'alice@demo.test';
+    detail.answerableAsks = [2];
+    await page.evaluate(() => refresh());
+    assert.equal(await page.locator('#newcomment').count(), 0);
+    assert.equal(await page.locator('#conv .compose.view-only [data-act=notes]').isVisible(), true);
+    assert.equal(await page.locator('#panes [data-act=add]').count(), 0);
+    assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa button[data-act=react]').count(), 0);
+    assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa span.react').count(), 2);
+    assert.equal(await page.locator('#conv .post[data-seq="3"] > .pa [data-act=reply]').count(), 0, 'unaddressed question has no Reply for non-owner');
+    await page.click('#conv .post[data-seq="2"] > .pa [data-act=reply]');
+    assert.equal(await page.locator('#conv .post[data-seq="2"] > .reply input[type=file]').count(), 0, 'non-owner reply box is text-only');
+    await page.fill('#conv .post[data-seq="2"] > .reply textarea', 'Confirmed at 120k');
+    await page.click('#conv .post[data-seq="2"] [data-act=reply-post]');
+    await page.waitForFunction(() => !document.querySelector('#conv .post[data-seq="2"] [data-act=reply-post][aria-busy]'));
+    assert.ok(requests.some(r => r.path === '/api/messages' && r.method === 'POST' && JSON.stringify(r.body) === JSON.stringify({ instance: 'i1', thread: 'c2', text: 'Confirmed at 120k', files: [] })), 'text-only non-owner reply posts cleanly without file input');
   } finally { await page.close(); }
 });

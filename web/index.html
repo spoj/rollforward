@@ -134,6 +134,9 @@ const instPath = () => `/api/instances/${cur.i.id}`;
 const go = id => { location.hash = '#/' + id; };
 const archived = (w = cur?.w, s = cur?.s) => !!(w?.archived || s?.archived);
 const editable = () => data?.doc.status === 'open' && !archived();
+const ownsInst = () => !!data && data.owner.by === me.email;
+const canExec = () => editable() && ownsInst();
+const canAnswerAsk = e => ownsInst() || !!data?.answerableAsks?.includes(e.seq);
 // Whoever sees an instance watches its run; its series owner, the workspace's owners and admins steer it (stop, rename, archive, promote).
 const steers = () => data?.owner.by === me.email || !!cur?.w.manage;
 
@@ -400,7 +403,7 @@ function renderSide() {
       if (found) opened.add(s.id);
       const note = s.archived ? 'archived' : s.requests.length ? `<span class="q">${s.requests.length} to start</span>` : open.length && shut(s.id) ? `<span class="tally open" title="${open.length} open">${open.length}</span>` : s.wakes[0] && shut(s.id) ? `<span title="${when(s.wakes[0].at)}">wakes ${soon(s.wakes[0].at)}</span>` : '';
       h += `<div class="row ser ${on ? 'on' : ''} ${s.archived ? 'archived' : ''}">${chev(s.id)}<a class="nm" href="#/${s.id}" title="${esc(s.name)}"><span class="l">${esc(s.name)}</span>${dot(s.id, [s])}</a>`
-        + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'open note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (archived(w, s) ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
+        + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'open note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (archived(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
       if (shut(s.id)) continue;
       if (found) {
         h += `<div class="tree">${found.map(row).join('')}</div>`;
@@ -524,16 +527,16 @@ function tile(item) {
 function renderPanes() {
   if (!me) return;
   $('#outs').hidden = $('#steps').hidden = $('#view').hidden = !data;
-  if (!data) return put($('#ins'), `<div class="empty">${archived() ? 'Archived · read-only' : cur?.s ? 'No instance yet. Make one with + by the series.' : cur ? 'No series yet. Make one with + by the workspace.' : me.can.includes('create') ? 'No workspace yet. Make one with + by the filter.' : 'No workspace yet: an admin makes one or adds you to one.'}</div>`);
+  if (!data) return put($('#ins'), `<div class="empty">${archived() ? 'Archived · read-only' : cur?.s ? (cur.s.owner === me.email ? 'No instance yet. Make one with + by the series.' : 'No instance yet.') : cur ? 'No series yet. Make one with + by the workspace.' : me.can.includes('create') ? 'No workspace yet. Make one with + by the filter.' : 'No workspace yet: an admin makes one or adds you to one.'}</div>`);
   if (gone()) {
     $('#outs').hidden = $('#steps').hidden = $('#view').hidden = true;
     return put($('#ins'), `<div class="empty">${esc(nameOf(gone().by))} deleted ${esc(cur.i.label)} ${when(gone().at)}. Nothing is left of it here but its place in ${esc(cur.s.single ? 'the workspace' : cur.s.name)}.</div>`);
   }
-  const open = editable(), stored = localStorage[`seen:${instPath()}`], items = data.doc.items, list = localStorage.view === 'list' && innerWidth > 800;
+  const exec = canExec(), stored = localStorage[`seen:${instPath()}`], items = data.doc.items, list = localStorage.view === 'list' && innerWidth > 800;
   seen = stored ? JSON.parse(stored) : {};
   if (!stored) markSeen(items);
   const ins = items.filter(i => i.kind === 'input'), outs = items.filter(i => i.kind === 'output'), steps = items.filter(i => i.kind === 'step');
-  const head = (title, list, pane, count = list.length ? `${list.filter(i => i.file).length} of ${list.length}` : '') => `<div class="ph"><h2>${title}</h2><span class="c">${count}</span>${open && pane ? `<button class="btn" data-act="add" data-pane="${pane}">${ICON.files}Add files</button>` : ''}</div>`;
+  const head = (title, list, pane, count = list.length ? `${list.filter(i => i.file).length} of ${list.length}` : '') => `<div class="ph"><h2>${title}</h2><span class="c">${count}</span>${exec && pane ? `<button class="btn" data-act="add" data-pane="${pane}">${ICON.files}Add files</button>` : ''}</div>`;
   const adding = pane => uploads.filter(u => u.pane === pane && u.path === instPath()).map(u => `<div class="tile ghost"><div class="ext"><span>UPLOADING</span></div><div class="fn">${esc(u.f.name)}</div><div class="prog"><i style="width:${u.pct}%"></i></div></div>`).join('');
   const files = new Set(items.filter(i => i.file).map(i => fileUrl(i.file))), also = new Map();
   for (const t of threads) for (const p of t.posts) for (const f of p.by === 'agent' ? p.files ?? [] : []) {
@@ -665,10 +668,11 @@ function renderNeeds() {
   const held = data?.owner.by === me.email ? (data.held ?? []).map(l => data.log.findLast(e => e.op === 'expired' && !e.left && e.login === l && e.runner === me.email)).filter(Boolean) : [];
   const act = (e, mode, name) => `<button class="btn ${mode === 'reply' ? 'reply-to' : ''}" data-act="reply" data-mode="${mode}" data-seq="${e.seq}">${name}</button>`;
   const h = (data ? data.waiting.filter(w => w.who === me.email).map(w => data.log[w.seq - 1]) : []).map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(firstLine(e.text))}</span>`
-    + (!editable() || !canDecideProposal(e) ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>` : e.ask === 'proposal' || e.ask === true ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : act(e, 'reply', 'Reply')) + '</div>').join('')
+    + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
+      : e.ask === 'proposal' || e.ask === true ? (canDecideProposal(e) ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`)
+      : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + '</div>').join('')
     + (data?.noteNotices ?? []).map(n => noteNoticeHtml(cur.s, n)).join('')
     + (cur?.s ? ownershipHtml(cur.w, cur.s) : '')
-    + (editable() && data.owner.by && data.owner.by !== me.email && data.log[0].by === me.email && !data.log.some(e => e.op === 'run') ? `<div>${person(data.owner.by)} starts this series' runs.</div>` : '')
     + held.map(e => `<div><b>Login</b><span>${e.login === 'openrouter' ? 'Your OpenRouter key is out of credits' : `Your ${esc(e.name)} login has expired`}: this instance waits for it</span>${signInHtml(e.login, e.name)}</div>`).join('');
   $('#needs').hidden = !h;
   put($('#needs'), h);
@@ -682,6 +686,18 @@ function renderNeeds() {
 // Where a correction says the change is: a later instance, by its label now, and its thread.
 const seeHtml = see => see ? ` \u00b7 see <a href="#/${esc(see.inst)}">${esc(cur.s?.instances.find(i => i.id === see.inst)?.label ?? labelOf(see.inst, see.label))}</a>${see.thread ? ` ${esc(see.thread)}` : ''}` : '';
 
+function keepConvDrafts() {
+  for (const t of $('#conv').querySelectorAll('textarea')) if (!t.closest('.reply[hidden]') && t.value.trim()) {
+    draft.kept[t.id || `${t.closest('.post').dataset.seq}:${t.closest('.reply').dataset.mode}`] = t.value;
+  }
+  draft.keptFiles ??= {};
+  for (const f of $('#conv').querySelectorAll('input[type=file]')) if (!f.closest('.reply[hidden]') && f.files.length) {
+    draft.keptFiles[f.id || `${f.closest('.post').dataset.seq}:${f.closest('.reply').dataset.mode}`] = f.files;
+  }
+  const q = $('#comment-quiet');
+  if (q) draft.quiet = q.checked;
+}
+
 function renderLog(force = false) {
   // Either side opens at its latest, as the panel does, and keeps there as posts come, unless the reader has scrolled up.
   if (ui.open && data && !$('#log').classList.contains('open')) $('#log').dataset.end = 'yes';
@@ -690,33 +706,32 @@ function renderLog(force = false) {
   $('#log').classList.toggle('not-owner', data.owner.by !== me.email);
   // A half-written comment or reply holds the conversation still, but note states and ownership still update.
   const shown = s => [...$('#conv').querySelectorAll(s)].filter(f => !f.closest('.reply[hidden]'));
-  const drafting = shown('textarea, input[type=text]').some(t => t.value.trim()) || shown('input[type=file]').some(f => f.files.length) || data.owner.by !== me.email && !!$('#comment-request:checked');
+  const drafting = shown('textarea, input[type=text]').some(t => t.value.trim()) || shown('input[type=file]').some(f => f.files.length);
   const focused = document.activeElement?.id === 'newcomment';
   // Its two sides, the conversation and the audit, one shown at a time: a half-written comment waits on the other's.
   put($('#lh'), `<span class="seg">${[['Conversation', !ui.audit], ['Audit', ui.audit]].map(([side, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="audit"'}>${ICON[side === 'Audit' ? 'person' : 'chat']}${side}</button>`).join('')}</span>`
     + (!ui.audit ? `<span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span>` : '')
     + '<button class="x" data-act="panel" title="Close">\u00D7</button>');
   $('#conv').hidden = ui.audit;
-  if (force || !drafting) put($('#conv'), conversationHtml());
-  else {
+  const ownerBoxChanged = Boolean($('#newcomment')) !== canExec();
+  if (force || !drafting || ownerBoxChanged) {
+    if (drafting && ownerBoxChanged) keepConvDrafts();
+    put($('#conv'), conversationHtml());
+  } else {
     for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
     const comp = $('#conv > .compose');
-    if (comp) {
-      const mine = data.owner.by === me.email, lbl = comp.querySelector('.note-request'), row = comp.querySelector('.row2'), sub = comp.querySelector(':scope > .sub');
-      const box = comp.querySelector('#newcomment'), btn = comp.querySelector('[data-act=comment]');
-      if (data.starts) sub?.remove();
-      else {
-        const msg = mine ? 'Save series credentials to start runs' : `Owned by ${nameOf(data.owner.by)} — what you add here won't start a run`;
+    if (comp && ownsInst()) {
+      const sub = comp.querySelector(':scope > .sub'), box = comp.querySelector('#newcomment'), row = comp.querySelector('.row2'), qlbl = comp.querySelector('.note-request');
+      if (data.starts) {
+        sub?.remove();
+        if (!qlbl && row) row.insertAdjacentHTML('beforeend', `<label class="note-request"><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Stage without starting a run</label>`);
+      } else {
+        const msg = 'Save series credentials to start runs';
         if (sub) sub.textContent = msg;
         else comp.querySelector('h3')?.insertAdjacentHTML('afterend', `<div class="sub">${esc(msg)}</div>`);
+        qlbl?.remove();
       }
-      if (box) box.placeholder = !data.starts ? (mine ? "Comment (won't start a run until you save series credentials)" : `A note for ${nameOf(data.owner.by)}: reply under an ask addressed to you to start a run`) : mine && !data.log.some(e => e.op === 'run') ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread';
-      if (btn) btn.textContent = !mine && !data.starts ? 'Leave note' : 'Comment';
-      if (mine) lbl?.remove();
-      else if (lbl) {
-        const inp = lbl.querySelector('#comment-request');
-        if (inp) lbl.replaceChildren(inp, ` For ${data.owner.by ? nameOf(data.owner.by) : 'the owner'} to decide`);
-      } else if (row) row.insertAdjacentHTML('beforeend', `<label class="note-request"><input type="checkbox" id="comment-request"> For ${data.owner.by ? esc(nameOf(data.owner.by)) : 'the owner'} to decide</label>`);
+      if (box) box.placeholder = !data.starts ? "Comment (won't start a run until you save series credentials)" : !data.log.some(e => e.op === 'run') ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread';
     }
   }
   for (const [k, v] of Object.entries(draft.kept)) {
@@ -923,14 +938,15 @@ function postHtml(t, p, depth, flat = false) {
   const gone = p.withdrawn && `withdrawn: ${esc(p.withdrawn.text)}${p.withdrawn.see ? ` \u00b7 see ${cref(p.withdrawn.see, `c${p.withdrawn.see}`)}` : ''}`;
   if (gone && !ui.withdrawn.has(p.seq)) return `<div class="post withdrawn folded" data-seq="${p.seq}" data-act="withdrawn" title="Show what it said"><span class="fold">\u25B8</span>${gone}${kids.length ? ` \u00b7 ${all(p.seq)} more` : ''}</div>`;
   if (JSON.parse(localStorage[`folds:${cur.i.id}`] ?? '{}')[p.seq] === end(p)) return `<div class="post folded ${kind} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"><button class="fold" data-act="fold" data-seq="${p.seq}" title="Expand">\u25B8</button>${head}${hhmm(p.at)}${chip}</span> ${esc(firstLine(p.text))}${kids.length ? `<span class="tm"> \u00b7 ${all(p.seq)} more</span>` : ''}</div>`;
-  const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
+  const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' && ownsInst() ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
+  const canReply = open && p.op === 'comment' && !proposal && canAnswerAsk(p);
   let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${hhmm(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
     + `<div class="pb ${long ? 'long' : ''}">${p.see ? esc(p.text) : crefs(p.by === 'agent' && p.op === 'comment' ? md(p.text) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (proposal && p.execpolicy ? execPolicyScopeHtml(p.execpolicy) : '')
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
-  if (p.op === 'comment') h += `<div class="pa">${reactHtml(p.seq)}${open && !proposal ? `<button class="quiet reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
+  if (p.op === 'comment') h += `<div class="pa">${reactHtml(p.seq)}${canReply ? `<button class="quiet reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
     + `${decides ? `<button class="quiet" data-act="reply" data-mode="approve" data-seq="${p.seq}">Approve\u2026</button><button class="quiet" data-act="reply" data-mode="reject" data-seq="${p.seq}">Reject\u2026</button>` : ''}</div>`;
-  if (open && p.op === 'comment' && !proposal) h += box('reply', '', 'Reply', `<button class="btn" data-act="reply-post" data-seq="${p.seq}">Reply</button>`);
+  if (canReply) h += box('reply', '', 'Reply', `<button class="btn" data-act="reply-post" data-seq="${p.seq}">Reply</button>`);
   if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve" data-seq="${p.seq}"${off}>Approve</button>`)
     + box('reject', '', 'What is missing or should change, if you like', `<button class="btn" data-act="reject" data-seq="${p.seq}">Reject</button>`);
   if (kids.length) h += depth < 3 ? `<div class="kids">${kids.map(k => postHtml(t, k, depth + 1)).join('')}</div>` : `<a class="more" data-act="alone" data-seq="${p.seq}">Continue this thread \u2192 ${all(p.seq)} more</a>`;
@@ -941,8 +957,8 @@ function postHtml(t, p, depth, flat = false) {
 function reactHtml(seq) {
   const last = new Map();
   for (const e of data.log) if (e.op === 'react' && e.on === seq) last.set(e.by, e.up);
-  const names = up => [...last].filter(([, u]) => u === up).map(([by]) => nameOf(by)), tag = archived() ? 'span' : 'button';
-  return [[true, '\u{1F44D}'], [false, '\u{1F44E}']].map(([up, icon]) => `<${tag} class="react ${last.get(me.email) === up ? 'on' : ''}"${archived() ? '' : ` data-act="react" data-up="${up}"${seq === undefined ? '' : ` data-seq="${seq}"`}`} title="${esc(names(up).join(', '))}">${icon}${names(up).length ? ` ${names(up).length}` : ''}</${tag}>`).join('');
+  const names = up => [...last].filter(([, u]) => u === up).map(([by]) => nameOf(by)), ro = archived() || !ownsInst(), tag = ro ? 'span' : 'button';
+  return [[true, '\u{1F44D}'], [false, '\u{1F44E}']].map(([up, icon]) => `<${tag} class="react ${last.get(me.email) === up ? 'on' : ''}"${ro ? '' : ` data-act="react" data-up="${up}"${seq === undefined ? '' : ` data-seq="${seq}"`}`} title="${esc(names(up).join(', '))}">${icon}${names(up).length ? ` ${names(up).length}` : ''}</${tag}>`).join('');
 }
 
 // The rules a run added to the process, or reworded, on the thread whose entry started it, or else on its line.
@@ -976,10 +992,11 @@ function conversationHtml() {
     : threads.map(t => [t.posts[0].seq, threadHtml(t)]);
   h += [...entries, ...runs.map(r => [ended(r), runHtml(r, r === runs.at(-1))])].sort((a, b) => a[0] - b[0]).map(([, x]) => x).join('');
   const first = mine && !runs.length;
-  if (open) h += `<div class="compose"><h3>${draft.on ? `Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}` : 'Comment on the instance'}</h3>`
-    + (!data.starts ? `<div class="sub">${mine ? 'Save series credentials to start runs' : `Owned by ${esc(nameOf(data.owner.by))} — what you add here won't start a run`}</div>` : '')
-    + `<textarea id="newcomment" rows="3" placeholder="${!data.starts ? (mine ? "Comment (won't start a run until you save series credentials)" : `A note for ${esc(nameOf(data.owner.by))}: reply under an ask addressed to you to start a run`) : first ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread'}"></textarea><input type="file" id="newfiles" multiple><div class="row2"><button class="btn primary" data-act="comment">${!mine && !data.starts ? 'Leave note' : 'Comment'}</button>${mine ? '' : `<label class="note-request"><input type="checkbox" id="comment-request"> For ${data.owner.by ? esc(nameOf(data.owner.by)) : 'the owner'} to decide</label>`}</div></div>`;
-  if (data.doc.status === 'closed' && !archived()) h += '<div class="compose"><div><button class="btn" data-act="correct">Add a correction</button></div></div>';
+  if (open && mine) h += `<div class="compose"><h3>${draft.on ? `Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}` : 'Comment on the instance'}</h3>`
+    + (!data.starts ? '<div class="sub">Save series credentials to start runs</div>' : '')
+    + `<textarea id="newcomment" rows="3" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread'}"></textarea><input type="file" id="newfiles" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button>${data.starts ? `<label class="note-request"><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Stage without starting a run</label>` : ''}</div></div>`;
+  else if (open) h += `<div class="compose view-only"><div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. View-only here — leave feedback or requests in Series Notes.` : 'No series owner selected. Leave feedback or requests in Series Notes.'}</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Open Series Notes</button></div></div>`;
+  if (data.doc.status === 'closed' && !archived() && steers()) h += '<div class="compose"><div><button class="btn" data-act="correct">Add a correction</button></div></div>';
   return h;
 }
 
@@ -1010,16 +1027,16 @@ function renderCard() {
   if (wide) h += `<div class="cpv">${cardPv.att ? `<div class="sub"><a data-act="attachment-back">\u2190 ${esc(cardPv.title)}</a> \u00b7 ${esc(cardPv.att.title)}</div>` : ''}${previewBody(cardPv.att ?? cardPv)}</div>`;
   // The item's open threads, each as it began, with where it stands.
   for (const t of talkOn(item.id)) {
-    const p = t.posts[0], more = t.posts.length - 1, reply = open && p.ask !== 'proposal' && p.ask !== true;
+    const p = t.posts[0], more = t.posts.length - 1, reply = open && p.ask !== 'proposal' && p.ask !== true && canAnswerAsk(p);
     h += `<div class="nb ${t.waits ? 'waits' : ''}">${t.ref ? `<span class="ref">${esc(t.ref)}</span>` : ''}${p.by === 'agent' ? '' : `<b>${who(p.by)}</b>: `}${esc(p.text)}`
       + (p.files?.length ? `<div class="cites">${p.files.map(f => attachmentHtml(f)).join('')}</div>` : '')
       + `<div class="by">${more ? `${more} repl${more > 1 ? 'ies' : 'y'} \u00b7 ` : ''}${t.waits ? `Waits on ${who(t.waits)} \u00b7 ` : t.pending ? '<span class="spin"></span> the agent picks it up next \u00b7 ' : ''}<a data-act="thread" data-thread="${esc(t.id)}"${reply ? ' class="reply-to"' : ''}>${reply ? 'Reply' : 'Open'}</a>${noteChip(data.noteStates?.[`c${p.seq}`])}</div></div>`;
   }
   h += '<div class="acts">';
   if (item.file) h += `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button><a class="btn" href="${fileUrl(item.file)}">Download</a>`;
-  if (open && !wide) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">Upload…</button>`;
-  if (open) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
-  if (data.doc.status === 'closed' && !archived()) h += `<button class="btn" data-act="correct" data-item="${esc(item.id)}">Correct\u2026</button>`;
+  if (canExec() && !wide) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">Upload…</button>`;
+  if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
+  if (data.doc.status === 'closed' && !archived() && steers()) h += `<button class="btn" data-act="correct" data-item="${esc(item.id)}">Correct\u2026</button>`;
   h += `<button class="btn primary" data-act="uncard" style="margin-left:auto">Close</button></div>`;
   put(card, h);
   card.hidden = false;
@@ -1784,13 +1801,13 @@ async function preview(path, item) {
 }
 
 async function upload(files, pane, onto) {
-  const path = instPath(), mine = files.map(f => ({ f, pane, path, pct: 0 })), before = new Set(data.doc.items.map(i => i.file));
+  const path = instPath(), qEl = $('#comment-quiet'), quiet = !!(qEl ? qEl.checked : draft.quiet), mine = files.map(f => ({ f, pane, path, pct: 0 })), before = new Set(data.doc.items.map(i => i.file));
   uploads.push(...mine);
   renderPanes();
   for (const u of mine) {
     await new Promise((ok, fail) => {
       const x = new XMLHttpRequest();
-      x.open('POST', `${path}/upload?pane=${pane}&name=${enc(u.f.name)}${onto ? '&onto=' + enc(onto) : ''}`);
+      x.open('POST', `${path}/upload?pane=${pane}&name=${enc(u.f.name)}${onto ? '&onto=' + enc(onto) : ''}${quiet ? '&quiet=1' : ''}`);
       x.upload.onprogress = e => { u.pct = 100 * e.loaded / e.total; renderPanes(); };
       x.onload = () => (x.status < 300 ? ok() : fail(new Error(x.responseText)));
       x.onerror = () => fail(new Error(`${u.f.name} didn't upload`));
@@ -1870,19 +1887,13 @@ async function onAct(act, el) {
   if (act === 'audit') await toggleAudit();
   if (act === 'conv-view') {
     if ($('#conv [aria-busy]')) return;
-    for (const t of $('#conv').querySelectorAll('textarea')) if (!t.closest('.reply[hidden]') && t.value.trim()) {
-      draft.kept[t.id || `${t.closest('.post').dataset.seq}:${t.closest('.reply').dataset.mode}`] = t.value;
-    }
-    draft.keptFiles ??= {};
-    for (const f of $('#conv').querySelectorAll('input[type=file]')) if (!f.closest('.reply[hidden]') && f.files.length) {
-      draft.keptFiles[f.id || `${f.closest('.post').dataset.seq}:${f.closest('.reply').dataset.mode}`] = f.files;
-    }
-    const req = $('#comment-request')?.checked;
+    keepConvDrafts();
+    const quiet = !!draft.quiet;
     ui.timeline = !ui.timeline;
     ui.alone = null;
     localStorage.convView = ui.timeline ? 'timeline' : 'threaded';
     renderLog(true);
-    if (req && $('#comment-request')) $('#comment-request').checked = true;
+    if (quiet && $('#comment-quiet')) $('#comment-quiet').checked = true;
   }
   if (act === 'watch') { ui.site = el.dataset.site; renderPlayer(); }
   if (act === 'drive') { ui.drive = ui.drive ? null : `${cur.i.id}/${el.dataset.site}`; renderPlayer(); }
@@ -1932,15 +1943,12 @@ async function onAct(act, el) {
     const at = act === 'comment' ? null : el.closest('.reply'), box = at ? at.querySelector('textarea') : $('#newcomment'), text = box.value.trim();
     const picked = at ? at.querySelector('input[type=file]') : $('#newfiles');
     if (!text) return;
-    const instance = cur.i.id, seriesId = cur.s.id, prevOwner = data.owner.by, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
-    const check = at ? null : own.el.querySelector('#comment-request'), wanted = !!check?.checked;
-    for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
-    const live = tree.flatMap(w => w.series).find(s => s.id === seriesId), request = wanted && (live ? live.owner : prevOwner) !== me.email;
-    await writeMessage({ instance, ...place, text, files, ...(request && { request: true }) });
+    const instance = cur.i.id, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
+    const qEl = $('#comment-quiet'), quiet = !at && !!(qEl ? qEl.checked : own.quiet);
+    if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
+    await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
     box.value = '';
-    const curCheck = at ? null : own.el.querySelector('#comment-request');
-    if (curCheck) curCheck.checked = false;
-    thumbs(picked, new DataTransfer().files);
+    if (picked) thumbs(picked, new DataTransfer().files);
     own.replying.delete(+el.dataset.seq);
     own.on = own.ref = null;
     await refresh();
@@ -2165,9 +2173,9 @@ async function onAct(act, el) {
   }
   if (act === 'cell' && el.closest('#card')) await preview(cardPv.path, data.doc.items.find(i => i.id === cardPv.item));
   else if (act === 'cell') {
-    // A cell's threads and what changed there; on an item's file in an open instance, a reply there, or a new comment.
-    const on = editable() && pv.item, t = el.dataset.thread, ask = data.log.find(e => `c${e.seq}` === t)?.ask;
-    const go = t ? `<button class="btn" data-act="thread" data-thread="${esc(t)}">${on && ask !== 'proposal' && ask !== true ? 'Reply' : 'Open the thread'}</button>` : on ? `<button class="btn" data-act="comment-cell" data-ref="${esc(el.dataset.ref)}">Comment on ${esc(el.dataset.ref)}</button>` : '';
+    // A cell's threads and what changed there; on an item's file in an open instance, a reply there, or a new comment for the owner.
+    const on = canExec() && pv.item, t = el.dataset.thread, post = data.log.find(e => `c${e.seq}` === t);
+    const go = t ? `<button class="btn" data-act="thread" data-thread="${esc(t)}">${editable() && post && post.ask !== 'proposal' && post.ask !== true && canAnswerAsk(post) ? 'Reply' : 'Open the thread'}</button>` : on ? `<button class="btn" data-act="comment-cell" data-ref="${esc(el.dataset.ref)}">Comment on ${esc(el.dataset.ref)}</button>` : '';
     put($('#pvn'), `${esc(el.dataset.note ?? '')}${go && `<div>${go}</div>`}`);
   }
   // A thread brought into view, with a reply box under its first comment unless it's a proposal.
@@ -2550,7 +2558,7 @@ $('#pv').addEventListener('click', e => {
 for (const type of ['dragover', 'dragleave', 'drop']) {
   $('#panes').addEventListener(type, e => {
     const pane = e.target.closest('.pane'), t = e.target.closest('.tile, .lrow');
-    if (!pane || !editable() || !e.dataTransfer.types.includes('Files')) return;
+    if (!pane || !canExec() || !e.dataTransfer.types.includes('Files')) return;
     e.preventDefault();
     document.querySelectorAll('.drag').forEach(x => x.classList.remove('drag'));
     if (type === 'dragover') (t ?? pane).classList.add('drag');
@@ -2576,7 +2584,10 @@ function thumbs(input, files) {
   const images = [...files].filter(f => f.type.startsWith('image/'));
   if (images.length) input.insertAdjacentHTML('afterend', `<div class="thumbs">${images.map(f => `<img src="${URL.createObjectURL(f)}" alt="${esc(f.name)}" title="${esc(f.name)}">`).join('')}</div>`);
 }
-$('#log').addEventListener('change', e => e.target.matches('input[type=file]') && thumbs(e.target, e.target.files));
+$('#log').addEventListener('change', e => {
+  if (e.target.id === 'comment-quiet') draft.quiet = e.target.checked;
+  if (e.target.matches('input[type=file]')) thumbs(e.target, e.target.files);
+});
 // Pasting files into a comment or a reply adds them to its own, a screenshot named for when it was pasted; text pastes as text.
 $('#log').addEventListener('paste', e => {
   const input = e.target.matches('textarea') && e.target.nextElementSibling?.matches('input[type=file]') ? e.target.nextElementSibling : null, pasted = [...e.clipboardData.files];
