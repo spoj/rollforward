@@ -1096,7 +1096,7 @@ test('a deployment service gets streamed requests only under the runner\'s ticke
       assert.deepEqual(svcShape, { n: 'number' });
       assert.equal(svcComp?.transport, 'complete');
       assert.equal(svcDupKeys, true);
-      assert.deepEqual([svcPolicy?.mode, svcPolicy?.action], ['observe', 'escalate']);
+      assert.deepEqual([svcPolicy?.mode, svcPolicy?.action], ['observe', 'deny']);
       assert.ok(!JSON.stringify(log).includes('deployment-secret'));
     });
     await t.test('GET, HEAD and OPTIONS are reads; every other HTTP method is a write', async () => {
