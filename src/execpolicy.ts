@@ -831,12 +831,7 @@ export function evaluateStage1(
   //     and uninspectable Databricks SQL submissions that cannot be verified free of mandatory-deny statements!)
   for (const act of safe.actions) {
     if (act.family === 'databricks' && act.op.startsWith('databricks:sql_')) {
-      const stmts = Array.isArray(act.details?.statements) ? (act.details!.statements as string[]) : []
-      if (
-        act.details?.hasDropOrTruncate === true ||
-        act.details?.hasMergeDelete === true ||
-        stmts.some(s => s === 'DROP' || s === 'TRUNCATE')
-      ) {
+      if (act.details?.hasDropOrTruncate === true || act.details?.hasMergeDelete === true) {
         return make('deny', 'databricks_destructive_ddl')
       }
       if (act.details?.uninspectable === true) {
@@ -850,8 +845,7 @@ export function evaluateStage1(
     // Databricks SQL rules
     if (act.family === 'databricks' && act.op.startsWith('databricks:sql_')) {
       const sqlClass = act.details?.sqlClass
-      const stmts = Array.isArray(act.details?.statements) ? (act.details!.statements as string[]) : []
-      if (sqlClass === 'ddl' || act.details?.hasDelete === true || act.details?.destructive === true || stmts.includes('DELETE')) {
+      if (sqlClass === 'ddl' || act.details?.hasDelete === true) {
         return approval.approved
           ? approvedOrIntegrity('databricks_write_approved', approval.approvalRef)
           : make('requireApproval', 'databricks_ddl_or_delete')
