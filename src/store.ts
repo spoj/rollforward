@@ -564,6 +564,7 @@ export class Instance {
     }
     for (const name of readdirSync(this.dir, { encoding: 'buffer' })) if (!HOLE.includes(name.toString('latin1'))) wipe(Buffer.concat([Buffer.from(this.dir + sep), name]));
     if (task) for (const name of ['.pylib', 'notes']) wipe(Buffer.from(join(this.series(), name)));
+    if (/^[a-zA-Z0-9_-]{1,80}$/.test(this.id)) rmSync(join(root, '.rf', 'browser-manifests', this.id), { recursive: true, force: true });
   }
 
   put(text: string, run: number) {

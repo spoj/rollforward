@@ -698,8 +698,37 @@ const updateJournal = (id: string, patch: Partial<Opened>) => {
 const spoolRoot = () => join(rfDir(), 'browser-spool');
 const spoolDirOf = (openId: string) => join(spoolRoot(), openId);
 const manifestRoot = () => join(rfDir(), 'browser-manifests');
-const manifestPathOf = (openId: string) => join(manifestRoot(), `${openId}.json`);
+const instManifestDir = (instId: string) => join(manifestRoot(), instId);
+const manifestPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.json`);
 const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+
+// One-shot startup migration (delete in 0.13): move legacy flat browser-manifests/<id>.json to browser-manifests/<inst>/<id>.json.
+export function migrateBrowserManifests(): number {
+  const root = manifestRoot();
+  if (!existsSync(root)) return 0;
+  let moved = 0;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const src = join(root, entry.name);
+    try {
+      const m = JSON.parse(readFileSync(src, 'utf8')) as { inst?: unknown };
+      const instId = typeof m?.inst === 'string' ? m.inst : '';
+      if (!SAFE_OPEN_ID_RE.test(instId)) continue;
+      const dstDir = instManifestDir(instId);
+      mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+      renameSync(src, join(dstDir, entry.name));
+      moved++;
+    } catch (e) {
+      console.error(`migrating browser manifest ${entry.name}:`, e);
+    }
+  }
+  return moved;
+}
+
+export function purgeBrowserManifests(instId: string) {
+  if (!SAFE_OPEN_ID_RE.test(instId)) return;
+  rmSync(instManifestDir(instId), { recursive: true, force: true });
+}
 
 const MAX_SHOTS = 120;
 const SAFE_OPEN_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
@@ -1214,8 +1243,8 @@ async function finalizeV2Session(
 
     const instanceClosed = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
     if (!instanceClosed) {
-      mkdirSync(manifestRoot(), { recursive: true, mode: 0o700 });
-      replaceFile(manifestPathOf(id), JSON.stringify(manifest, null, 1));
+      mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
+      replaceFile(manifestPathOf(inst.id, id), JSON.stringify(manifest, null, 1));
     }
 
     // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
@@ -1279,11 +1308,12 @@ async function finalizeV2Session(
 // ---- Closed-Session Browser Audit Manifest Reader & Integrity Verifier ----
 
 export function listBrowserAudits(instId: string): BrowserAuditManifest[] {
-  const dir = manifestRoot();
+  if (!SAFE_OPEN_ID_RE.test(instId)) return [];
+  const dir = instManifestDir(instId);
   if (!existsSync(dir)) return [];
   const out: BrowserAuditManifest[] = [];
   for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.json')) continue;
+    if (!name.endsWith('.json') || name.endsWith('.policy.json')) continue;
     try {
       const m = JSON.parse(readFileSync(join(dir, name), 'utf8')) as BrowserAuditManifest;
       if (m && m.inst === instId) out.push(m);
@@ -1327,8 +1357,8 @@ function readVerifiedWorkspaceFile(instDir: string, rel: string, expectedSha256:
 }
 
 function loadAuditManifest(inst: Instance, sessionId: string): BrowserAuditManifest {
-  if (!SAFE_OPEN_ID_RE.test(sessionId)) throw new HttpError(400, 'invalid session id');
-  const mp = manifestPathOf(sessionId);
+  if (!SAFE_OPEN_ID_RE.test(sessionId) || !SAFE_OPEN_ID_RE.test(inst.id)) throw new HttpError(400, 'invalid session id');
+  const mp = manifestPathOf(inst.id, sessionId);
   if (!existsSync(mp)) throw new HttpError(404, 'no browser audit manifest for that session');
   const manifest = JSON.parse(readFileSync(mp, 'utf8')) as BrowserAuditManifest;
   if (manifest.inst !== inst.id) throw new HttpError(404, 'no browser audit manifest for that session');
@@ -1625,6 +1655,7 @@ async function checkRefused(inst: Instance, run: number, email: string, site: st
 // .rf/browsers.json, .rf/browser-spool/, and remote GET /sessions, resuming v2 sessions idempotently from phase ('open' | 'sealed' | 'published')
 // and closing leftover sign-in sessions cleanly.
 export async function reap() {
+  migrateBrowserManifests();
   await probeCapabilities();
   const left = journal();
   const sessions: { id: string }[] = await browserJson('GET', '/sessions', undefined, 10_000);

@@ -9,7 +9,7 @@ import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, type Snapshot } from './indexes.ts';
 import { act, canSee, changes, readJson, rfDir, tree, type Tree, writeJson } from './system.ts';
 import { asPerson, can, users } from './auth.ts';
-import { websitesOf, type Browsers } from './browsers.ts';
+import { purgeBrowserManifests, websitesOf, type Browsers } from './browsers.ts';
 import { saveSeriesSettings, seriesSettings, type Authority } from './series.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
@@ -587,6 +587,7 @@ export async function remove(inst: Instance, by: string, fields: () => Record<st
   act(by, { method: 'POST', path: `/api/instances/${inst.id}/delete`, deleted: `${named(t, inst.seriesId)}/${inst.label}` });
   await Promise.all([...[...retiring].filter(a => a.inst === inst).map(a => a.ended), ...checks.map(c => c.ended), commits]);
   inst.clear();
+  purgeBrowserManifests(inst.id);
   return deleted;
 }
 changes.on('change', (id: string) => id === 'tree' && leases());

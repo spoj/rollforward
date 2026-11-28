@@ -238,8 +238,10 @@ const {
   BrowserIncompatibleError,
   Browsers,
   listBrowserAudits,
+  migrateBrowserManifests,
   passUpgrade,
   probeCapabilities,
+  purgeBrowserManifests,
   readBrowserAudit,
   readBrowserAuditShot,
   reap,
@@ -630,4 +632,65 @@ test('v2 drain coalescing maintains monotonic shotSeq with zero duplicate shots 
     shotsFailStatus = 0;
     await b.close('erp');
   }
+});
+
+test('S2 per-instance manifests: writes under browser-manifests/<inst>/<id>.json, migrates flat legacy manifests on startup, and purges on instance deletion', async () => {
+  const instA = makeInst('s2-inst-a');
+  const instB = makeInst('s2-inst-b');
+
+  // 1. Live session publishes manifest under browser-manifests/<inst>/<id>.json (never flat)
+  const bA = new Browsers(instA, 1);
+  const idA = await bA.browser('erp');
+  assert.ok(idA);
+  await bA.close('erp');
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', `${idA}.json`)), false, 'flat manifest path is not used');
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', instA.id, `${idA}.json`)), true, 'manifest stored in per-instance directory');
+
+  // 2. Legacy flat manifest is migrated on startup (migrateBrowserManifests / reap) into <inst>/<id>.json
+  const flatId = 'legacyflat1';
+  const flatPath = join(rfDir(), 'browser-manifests', `${flatId}.json`);
+  const flatManifest = {
+    version: 1,
+    sessionId: flatId,
+    openId: flatId,
+    inst: instB.id,
+    run: 1,
+    site: 'erp',
+    openIndex: 1,
+    email: ALICE,
+    file: 'browser/run 1 erp.jsonl',
+    descV: 1,
+    redactV: 1,
+    extractorV: 1,
+    sealedAt: '2026-11-27T10:00:05Z',
+    finalCursors: { log: 0, cdp: 0, shot: 0 },
+    gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+    artifacts: {},
+    shots: [],
+  };
+  mkdirSync(join(rfDir(), 'browser-manifests'), { recursive: true });
+  writeFileSync(flatPath, JSON.stringify(flatManifest));
+  const moved = migrateBrowserManifests();
+  assert.equal(moved, 1, 'migrated 1 flat manifest');
+  assert.equal(existsSync(flatPath), false, 'flat file removed after atomic rename');
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', instB.id, `${flatId}.json`)), true);
+  assert.equal(listBrowserAudits(instB.id).length, 1);
+  assert.equal(readBrowserAudit(instB, flatId).manifest.sessionId, flatId);
+
+  // Place a sidecar file in instA's manifest dir to verify directory cleanup purges sidecars too
+  const sidecarPath = join(rfDir(), 'browser-manifests', instA.id, `${idA}.policy.json`);
+  writeFileSync(sidecarPath, JSON.stringify({ version: 1, sessionId: idA }));
+  assert.equal(listBrowserAudits(instA.id).length, 1, 'listBrowserAudits ignores .policy.json sidecar');
+
+  // 3. Instance deletion (markDeleted + clear) purges browser-manifests/<instA>/ including sidecars while preserving instB!
+  instA.markDeleted(ALICE, { cost: 0, runs: [] });
+  instA.clear();
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', instA.id)), false, 'instance manifest directory purged on clear()');
+  assert.equal(existsSync(sidecarPath), false, 'sidecar purged with instance manifest directory');
+  assert.equal(listBrowserAudits(instA.id).length, 0);
+  assert.equal(listBrowserAudits(instB.id).length, 1, 'other instances retain their manifests');
+
+  // purgeBrowserManifests also cleans up directly
+  purgeBrowserManifests(instB.id);
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', instB.id)), false);
 });

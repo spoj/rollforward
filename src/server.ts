@@ -20,7 +20,7 @@ import { checkLogins } from './entra.ts';
 import { answered as callsAnswered, byLogin, call, connections, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
 import { validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, BrowserIncompatibleError, Browsers, categories, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, reap, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setSite, siteIdentity, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, BrowserIncompatibleError, Browsers, categories, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, reap, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setSite, siteIdentity, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -2476,6 +2476,7 @@ server.on('upgrade', (req, socket, head) => {
 process.on('SIGUSR2', () => { if (!verifyOnly) drain(); });
 if (!verifyOnly) {
   passAllowed();
+  migrateBrowserManifests();
   await enrolFlagged();
   if (process.env.RF_BROWSER_URL) await reap().catch(e => {
     if (e instanceof BrowserIncompatibleError) throw e;
