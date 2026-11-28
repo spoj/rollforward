@@ -189,13 +189,17 @@ export function judgeLater(
   const maxInFlight = opts?.maxInFlight ?? cfg.decide?.maxInFlight ?? 4;
   const deadlineMs = opts?.deadlineMs ?? cfg.decide?.deadlineMs ?? 8000;
   if (stage2InFlight >= maxInFlight) {
-    inst.append('server', 'verdict', {
-      ...(opts?.run !== undefined && { run: opts.run }),
-      decisionId: input.decisionId,
-      ruleId: input.ruleId,
-      status: 'skipped',
-      reason: 'max_in_flight',
-    });
+    try {
+      inst.append('server', 'verdict', {
+        ...(opts?.run !== undefined && { run: opts.run }),
+        decisionId: input.decisionId,
+        ruleId: input.ruleId,
+        status: 'skipped',
+        reason: 'max_in_flight',
+      });
+    } catch (e) {
+      console.error('stage2 verdict:', e);
+    }
     return Promise.resolve();
   }
   stage2InFlight++;
@@ -222,6 +226,9 @@ export function judgeLater(
         });
       },
     )
+    .catch(e => {
+      console.error('stage2 verdict:', e);
+    })
     .finally(() => {
       stage2InFlight--;
       pendingVerdicts.delete(p);

@@ -1057,6 +1057,12 @@ function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
 
 const BROWSER_DECIDE_DEADLINE_MS = 8_000;
 const MAX_STAGE2_JUDGMENTS_PER_SESSION = 32;
+const pendingBrowserJudgments = new Set<Promise<void>>();
+
+export async function drainBrowserJudgments(ms = 5_000): Promise<void> {
+  if (!pendingBrowserJudgments.size) return;
+  await Promise.race([Promise.allSettled([...pendingBrowserJudgments]), new Promise(ok => setTimeout(ok, ms))]);
+}
 
 // Post-publish observe-only policy evaluation: reads the verified published http.jsonl (never mutating it,
 // never comparing container vs server clocks), runs Stage 1 + optional Stage-2 `decide` on `escalate` entries,
@@ -1363,11 +1369,13 @@ async function finalizeV2Session(
   setJournal(all);
   rmSync(spoolDirOf(id), { recursive: true, force: true });
 
-  // Phase 7: Post-publish observe-only Stage-1 / Stage-2 policy sidecar (never mutates http.jsonl or blocks close).
+  // Phase 7: Post-publish observe-only Stage-1 / Stage-2 policy sidecar (async, never mutates http.jsonl or blocks close).
   if (publishedManifest && !inst.hole) {
-    await judgeBrowserSession(inst, publishedManifest, { decide }).catch(e =>
-      console.error(`judging browser session ${id}:`, e),
-    );
+    const jp = judgeBrowserSession(inst, publishedManifest, { decide })
+      .then(() => {})
+      .catch(e => console.error(`judging browser session ${id}:`, e))
+      .finally(() => pendingBrowserJudgments.delete(jp));
+    pendingBrowserJudgments.add(jp);
   }
 }
 

@@ -938,8 +938,8 @@ export function stage1(
     }
 
     if (act.family === 'sharepoint') {
-      if (act.coverage === 'opaque-batch') return make('escalate', 'sharepoint_opaque_batch')
-      if (safe.isWrite && act.details?.bodySelectionIncomplete === true) return make('escalate', 'sharepoint_incomplete_selector')
+      if (act.coverage === 'opaque-batch') return make('deny', 'sharepoint_opaque_batch')
+      if (safe.isWrite && act.details?.bodySelectionIncomplete === true) return make('deny', 'sharepoint_incomplete_selector')
       if (isSharePointDestructive(safe, act)) {
         return gateApproval('sharepoint_destructive_approved', 'sharepoint_destructive_write')
       }
@@ -963,11 +963,11 @@ export function stage1(
   // 5. Method-override escalation from safe wire verb
   if (escalatedFromSafe) return make('escalate', 'method_override_escalation')
 
-  // 6. Integrity/completeness and unknown Graph/Databricks writes escalate to Stage 2
+  // 6. Integrity/completeness and unknown Graph/Databricks writes
   if (safe.isWrite) {
-    if (bodyIntegrityFailureRule) return make('escalate', bodyIntegrityFailureRule)
+    if (bodyIntegrityFailureRule) return make('deny', bodyIntegrityFailureRule)
     if (safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')) {
-      return make('escalate', 'write_opaque_payload')
+      return make('deny', 'write_opaque_payload')
     }
     if (safe.actions.some(a => a.family === 'graph' && !KNOWN_ALLOWED_GRAPH_OPS.has(a.op))) {
       return make('escalate', 'graph_unknown_write')

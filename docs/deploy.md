@@ -174,6 +174,12 @@ To roll back, stop the updater and server, preserve the converted copy and any n
 
 The admin skill shell also requires explicit selection: `node --env-file=.env src/cli.ts DATA_ROOT try --as EMAIL --logins '["OFFER"]' -- COMMAND`, or `--logins '[]'` for none. EMAIL must be an enabled admin; its immutable synthetic run identity and selected offers are not inferred from instance history.
 
+## Upgrading to v0.12.0
+
+- **Browser service floor:** deploy `rollforward-browser >= v0.3.1` **before** upgrading `rollforward` to `v0.12.0`. When `RF_BROWSER_URL` is set, startup probes `GET /capabilities` and refuses to start if `auditV2 < 2` or `seal` is absent.
+- **Manifest layout:** `v0.12.0` runs a one-shot startup migration moving `.rf/browser-manifests/<id>.json` into `.rf/browser-manifests/<inst>/<id>.json`. Back up `.rf/browser-manifests/` before upgrading if you may roll back to `v0.11.x`.
+- **Execution policy config and modes:** `.rf/execpolicy.json` is validated strictly at startup (and on `SIGHUP`) against `{ mode, decide? }` — check that no unknown keys remain before upgrading. `mode: "shadow"` now blocks Stage-1 `deny` and `requireApproval` writes while running Stage 2 asynchronously on `escalate` (see [execpolicy.md](execpolicy.md)). Plain canonical SHA-256 digests replace keyed HMACs, invalidating undecided prior execpolicy proposals and unused approvals.
+
 ## After updating past v0.3.19
 
 - **Rotate** `OPENROUTER_API_KEY`, `OPENROUTER_FALLBACK_KEY`, `RF_BROWSER_KEY`, with the browser service's matching `BROWSER_KEY` or `BROWSER_KEYS` entry, and `RF_OIDC_CLIENT_SECRET`: before it, a run could read them in the server's environment, at `/proc/1/environ` in its sandbox.

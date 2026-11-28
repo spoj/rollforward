@@ -350,6 +350,7 @@ async function begin(inst: Instance, tried: Set<Instance>) {
     sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map([[text, entries.at(-1)!.seq]]), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
     process: processOf(inst), thread: pending(inst, seen)[0]?.thread as string | undefined,
   };
+  a.live = () => !a.stopped && active.get(series) === a;
   active.set(series, a);
   byToken.set(a.token, a);
   let settled: Promise<TurnEnd>, loggedRun = false;

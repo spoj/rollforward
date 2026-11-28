@@ -17,10 +17,10 @@ import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJs
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
-import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
+import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
 import { reloadExecPolicyConfig, validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, BrowserIncompatibleError, Browsers, categories, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, reap, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, BrowserIncompatibleError, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, reap, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -2501,7 +2501,7 @@ if (!verifyOnly) {
 process.on('SIGTERM', async () => {
   if (verifyOnly) process.exit();
   stop();
-  await Promise.all([callsAnswered(10_000), drainWebsiteChecks(10_000)]);
+  await Promise.all([callsAnswered(10_000), drainWebsiteChecks(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000)]);
   process.exit();
 });
 server.listen(port, host, () => {

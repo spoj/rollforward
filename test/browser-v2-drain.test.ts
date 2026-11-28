@@ -237,6 +237,7 @@ saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'erp', since: '2026-11-
 const {
   BrowserIncompatibleError,
   Browsers,
+  drainBrowserJudgments,
   judgeBrowserSession,
   listBrowserAudits,
   migrateBrowserManifests,
@@ -297,6 +298,7 @@ test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -
   // Close triggers seal -> paginated drain -> host manifest -> keep -> DELETE ?sealed=1
   const sealsBefore = sealCalls;
   await b.close('erp');
+  await drainBrowserJudgments();
   assert.equal(sealCalls, sealsBefore + 1);
   assert.ok(sealedDeleteCalls.includes(id), 'DELETE ?sealed=1 acknowledged reclamation');
   assert.equal(existsSync(join(rfDir(), 'browser-spool', id)), false, 'spool cleaned after ack');
@@ -637,6 +639,7 @@ test('v2 drain coalescing maintains monotonic shotSeq with zero duplicate shots 
     shotsDelayMs = 0;
     shotsFailStatus = 0;
     await b.close('erp');
+  await drainBrowserJudgments();
   }
 });
 
@@ -742,6 +745,7 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   );
 
   await b.close('erp');
+  await drainBrowserJudgments();
 
   const manifestPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.json`);
   const sidecarPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`);

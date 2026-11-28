@@ -2,7 +2,13 @@ import { readFileSync } from 'node:fs'
 import type { Decide, DecideConfig, Verdict } from './execpolicy.ts'
 import { scrubText } from './redact.ts'
 
-const SYSTEM_PROMPT = readFileSync(new URL('../prompts/decide.md', import.meta.url), 'utf8').trim()
+let cachedSystemPrompt: string | undefined
+function defaultSystemPrompt(): string {
+  if (cachedSystemPrompt === undefined) {
+    cachedSystemPrompt = readFileSync(new URL('../prompts/decide.md', import.meta.url), 'utf8').trim()
+  }
+  return cachedSystemPrompt
+}
 
 const VERDICT_SCHEMA = {
   type: 'json_schema',
@@ -25,7 +31,7 @@ export function createDecider(
   cfg: DecideConfig,
   opts?: { apiKey?: () => string; baseUrl?: () => string; prompt?: string },
 ): Decide {
-  const systemPrompt = opts?.prompt ?? SYSTEM_PROMPT
+  const systemPrompt = opts?.prompt ?? defaultSystemPrompt()
   return async (q, signal): Promise<Verdict> => {
     const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
     if (!apiKey) throw new Error('missing OpenRouter API key')
