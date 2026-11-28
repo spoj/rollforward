@@ -25,25 +25,38 @@ import { rfDir } from './system.ts'
 
 export const POLICY_VERSION = 'v1'
 
-export type ExecPolicyMode = 'observe' | 'shadow' | 'enforce'
+export type Mode = 'observe' | 'shadow' | 'enforce'
+export type ExecPolicyMode = Mode
 export type ExecPolicyAction = 'allow' | 'deny' | 'escalate' | 'requireApproval'
 
-export type ExecPolicyDecision = {
+export type Verdict = { action: 'allow' | 'deny'; reason: string }
+export type DecideInput = { decisionId: string; ruleId: string; task: string; req: SafeRequestProjection }
+export type Decide = (q: DecideInput, signal: AbortSignal) => Promise<Verdict>
+export type Approval = { approvalRef: string }
+
+export type DecideConfig = {
+  model: string
+  deadlineMs: number
+  maxInFlight: number
+}
+
+export type Decision = {
   decisionId: string
-  mode: ExecPolicyMode
+  mode: Mode
   action: ExecPolicyAction
   ruleId: string
-  policyVersion: string
   approvalRef?: string
+  stage2?: Verdict
 }
+export type ExecPolicyDecision = Decision
 
 export type CompactPolicyDecision = {
   decisionId: string
-  mode: ExecPolicyMode
+  mode: Mode
   action: ExecPolicyAction
   ruleId: string
-  policyVersion: string
   approvalRef?: string
+  stage2?: Verdict
   atSeq?: number
 }
 
@@ -73,12 +86,13 @@ export type ApprovalContext = {
 }
 
 export type ExecPolicyConfig = {
-  mode: ExecPolicyMode
+  mode: Mode
+  decide?: DecideConfig
   configError?: string
 }
 
 export type EvaluateOptions = {
-  mode?: ExecPolicyMode
+  mode?: Mode
   log?: readonly Entry[]
   uptoSeq?: number
   epoch?: number
@@ -86,62 +100,105 @@ export type EvaluateOptions = {
   workspace?: string
 }
 
-const VALID_MODES = new Set<ExecPolicyMode>(['observe', 'shadow', 'enforce'])
+const VALID_MODES = new Set<Mode>(['observe', 'shadow', 'enforce'])
+const DEFAULT_DEADLINE_MS = 8_000
+const DEFAULT_MAX_IN_FLIGHT = 4
 
 let cachedConfigDir: string | undefined
 let cachedConfigEnv: string | undefined
 let cachedConfig: ExecPolicyConfig | undefined
 
-function readExecPolicyConfigFromDisk(baseDir: string, envRaw: string | undefined): ExecPolicyConfig {
+function parseExecPolicyConfig(baseDir: string, envRaw: string | undefined): ExecPolicyConfig {
   let fileCfg: Record<string, unknown> = {}
-  let configError: string | undefined
   const cfgPath = baseDir ? join(baseDir, 'execpolicy.json') : ''
   if (cfgPath && existsSync(cfgPath)) {
+    let parsed: unknown
     try {
-      const parsed = JSON.parse(readFileSync(cfgPath, 'utf8'))
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        configError = 'execpolicy.json must be a JSON object'
-      } else {
-        fileCfg = parsed as Record<string, unknown>
-      }
+      parsed = JSON.parse(readFileSync(cfgPath, 'utf8'))
     } catch {
-      configError = 'execpolicy.json could not be parsed'
+      throw new Error('execpolicy.json could not be parsed')
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('execpolicy.json must be a JSON object')
+    }
+    fileCfg = parsed as Record<string, unknown>
+    for (const k of Object.keys(fileCfg)) {
+      if (k !== 'mode' && k !== 'decide') {
+        throw new Error(`unknown execpolicy.json field: ${k}`)
+      }
     }
   }
 
   const envMode = envRaw !== undefined ? envRaw.trim().toLowerCase() : undefined
-  const fileMode = fileCfg.mode !== undefined ? (typeof fileCfg.mode === 'string' ? fileCfg.mode.trim().toLowerCase() : '__invalid__') : undefined
+  const fileMode = fileCfg.mode !== undefined
+    ? (typeof fileCfg.mode === 'string' ? fileCfg.mode.trim().toLowerCase() : '__invalid__')
+    : undefined
   const rawMode = envMode !== undefined && envMode !== '' ? envMode : (fileMode !== undefined ? fileMode : 'observe')
-
-  let mode: ExecPolicyMode = 'observe'
-  if (configError) {
-    mode = 'enforce'
-  } else if (!VALID_MODES.has(rawMode as ExecPolicyMode)) {
-    mode = 'enforce'
-    configError = `invalid execpolicy mode: ${rawMode}`
-  } else {
-    mode = rawMode as ExecPolicyMode
+  if (!VALID_MODES.has(rawMode as Mode)) {
+    throw new Error(`invalid execpolicy mode: ${rawMode}`)
   }
 
-  return { mode, ...(configError && { configError }) }
+  let decide: DecideConfig | undefined
+  if (fileCfg.decide !== undefined) {
+    const raw = fileCfg.decide
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('execpolicy.json decide must be a JSON object')
+    }
+    const d = raw as Record<string, unknown>
+    for (const k of Object.keys(d)) {
+      if (k !== 'model' && k !== 'deadlineMs' && k !== 'maxInFlight') {
+        throw new Error(`unknown execpolicy.json decide field: ${k}`)
+      }
+    }
+    if (typeof d.model !== 'string' || !d.model.trim()) {
+      throw new Error('execpolicy.json decide.model must be a non-empty string')
+    }
+    let deadlineMs = DEFAULT_DEADLINE_MS
+    if (d.deadlineMs !== undefined) {
+      if (typeof d.deadlineMs !== 'number' || !Number.isInteger(d.deadlineMs) || d.deadlineMs < 100 || d.deadlineMs > 120_000) {
+        throw new Error('execpolicy.json decide.deadlineMs must be an integer between 100 and 120000')
+      }
+      deadlineMs = d.deadlineMs
+    }
+    let maxInFlight = DEFAULT_MAX_IN_FLIGHT
+    if (d.maxInFlight !== undefined) {
+      if (typeof d.maxInFlight !== 'number' || !Number.isInteger(d.maxInFlight) || d.maxInFlight < 1 || d.maxInFlight > 64) {
+        throw new Error('execpolicy.json decide.maxInFlight must be an integer between 1 and 64')
+      }
+      maxInFlight = d.maxInFlight
+    }
+    decide = { model: d.model.trim(), deadlineMs, maxInFlight }
+  }
+
+  return { mode: rawMode as Mode, ...(decide && { decide }) }
 }
 
-export function reloadExecPolicyConfig(): ExecPolicyConfig {
+export function reloadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyConfig {
   const baseDir = rfDir()
   const envRaw = process.env.RF_EXECPOLICY_MODE
-  cachedConfigDir = baseDir
-  cachedConfigEnv = envRaw
-  cachedConfig = readExecPolicyConfigFromDisk(baseDir, envRaw)
-  return cachedConfig
+  try {
+    const cfg = parseExecPolicyConfig(baseDir, envRaw)
+    cachedConfigDir = baseDir
+    cachedConfigEnv = envRaw
+    cachedConfig = cfg
+    return cfg
+  } catch (e) {
+    if (opts?.strict) throw e
+    const cfg: ExecPolicyConfig = { mode: 'enforce', configError: (e as Error).message }
+    cachedConfigDir = baseDir
+    cachedConfigEnv = envRaw
+    cachedConfig = cfg
+    return cfg
+  }
 }
 
-export function loadExecPolicyConfig(): ExecPolicyConfig {
+export function loadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyConfig {
   const baseDir = rfDir()
   const envRaw = process.env.RF_EXECPOLICY_MODE
-  if (cachedConfig && cachedConfigDir === baseDir && cachedConfigEnv === envRaw) {
+  if (!opts?.strict && cachedConfig && cachedConfigDir === baseDir && cachedConfigEnv === envRaw) {
     return cachedConfig
   }
-  return reloadExecPolicyConfig()
+  return reloadExecPolicyConfig(opts)
 }
 
 const HEX_64_RE = /^[a-f0-9]{64}$/i
@@ -683,6 +740,7 @@ export function findCurrentEpochApproval(
     owner?: string
     workspace?: string
     safe?: SafeRequestProjection
+    priorBrowserUses?: Map<string, number>
   },
 ): ApprovalContext {
   if (!log || !log.length) return { approved: false }
@@ -783,30 +841,28 @@ export function findCurrentEpochApproval(
   }
 }
 
-export function evaluateStage1(
+const KNOWN_ALLOWED_GRAPH_OPS = new Set(['graph:draft', 'graph:mail_patch', 'graph:upload_session'])
+
+export function stage1(
   safe: SafeRequestProjection,
-  mode: ExecPolicyMode,
-  approval: ApprovalContext,
-  decisionId = crypto.randomUUID(),
-): ExecPolicyDecision {
-  const make = (action: ExecPolicyAction, ruleId: string, approvalRef?: string): ExecPolicyDecision => ({
+  approval: () => Approval | undefined = () => undefined,
+  opts?: { mode?: Mode; decisionId?: string },
+): Decision {
+  const mode: Mode = opts?.mode ?? 'observe'
+  const decisionId = opts?.decisionId ?? crypto.randomUUID()
+  const make = (action: ExecPolicyAction, ruleId: string, approvalRef?: string): Decision => ({
     decisionId,
     mode,
     action,
     ruleId,
-    policyVersion: POLICY_VERSION,
     ...(approvalRef && { approvalRef }),
   })
 
   // 1. Method-override conflicts, invalid tokens, and write->read downgrade evasion attempts (always deny)
-  if (safe.hdrConflict || safe.overrideInvalid) {
-    return make('deny', 'method_override_conflict')
-  }
-  if (safe.overrideDowngrade) {
-    return make('deny', 'method_override_downgrade')
-  }
+  if (safe.hdrConflict || safe.overrideInvalid) return make('deny', 'method_override_conflict')
+  if (safe.overrideDowngrade) return make('deny', 'method_override_downgrade')
 
-  // 2. Mandatory transport & body-integrity facts (checked upfront so action-specific allows can never bypass them!)
+  // 2. Mandatory transport & body-integrity facts
   const hasDeleteVerb = safe.method === 'DELETE' || safe.effectiveMethod === 'DELETE'
   const escalatedFromSafe = SAFE_METHODS.has(safe.method) && !SAFE_METHODS.has(safe.effectiveMethod)
   const writeBodyNotInspected = safe.isWrite && safe.completeness.transport === 'not-read' && safe.declaredBytes !== 0
@@ -819,13 +875,15 @@ export function evaluateStage1(
       : writeIncompleteBody
         ? 'write_incomplete_body'
         : undefined
-  const approvedOrIntegrity = (ruleId: string, approvalRef?: string) =>
-    bodyIntegrityFailureRule
+  const gateApproval = (approvedRuleId: string, unapprovedRuleId: string): Decision => {
+    const ap = approval()
+    if (!ap) return make('requireApproval', unapprovedRuleId)
+    return bodyIntegrityFailureRule
       ? make('escalate', bodyIntegrityFailureRule)
-      : make('allow', ruleId, approvalRef)
+      : make('allow', approvedRuleId, ap.approvalRef)
+  }
 
-  // 3a. Unconditional action-level denies first (DROP/TRUNCATE/INSERT OVERWRITE/REPLACE WHERE/MERGE...THEN DELETE,
-  //     and uninspectable Databricks SQL submissions that cannot be verified free of mandatory-deny statements!)
+  // 3a. Unconditional action-level denies first
   for (const act of safe.actions) {
     if (act.family === 'databricks' && act.op.startsWith('databricks:sql_')) {
       if (act.details?.hasDropOrTruncate === true || act.details?.hasMergeDelete === true) {
@@ -839,13 +897,10 @@ export function evaluateStage1(
 
   // 3b. Action-specific deterministic rules
   for (const act of safe.actions) {
-    // Databricks SQL rules
     if (act.family === 'databricks' && act.op.startsWith('databricks:sql_')) {
       const sqlClass = act.details?.sqlClass
       if (sqlClass === 'ddl' || act.details?.hasDelete === true) {
-        return approval.approved
-          ? approvedOrIntegrity('databricks_write_approved', approval.approvalRef)
-          : make('requireApproval', 'databricks_ddl_or_delete')
+        return gateApproval('databricks_write_approved', 'databricks_ddl_or_delete')
       }
       if (act.details?.ambiguous === true || sqlClass === 'unknown') {
         return make('escalate', 'databricks_sql_unknown')
@@ -855,105 +910,70 @@ export function evaluateStage1(
       }
     }
 
-    // Microsoft Graph mail send / reply / forward
     if (act.family === 'graph' && ['graph:sendMail', 'graph:send', 'graph:reply', 'graph:replyAll', 'graph:forward'].includes(act.op)) {
-      return approval.approved
-        ? approvedOrIntegrity('graph_send_mail_approved', approval.approvalRef)
-        : make('requireApproval', 'graph_send_mail')
+      return gateApproval('graph_send_mail_approved', 'graph_send_mail')
     }
 
-    // Microsoft Graph file delete (including POST .../permanentDelete)
     if (act.family === 'graph' && act.op === 'graph:file_delete') {
-      return approval.approved
-        ? approvedOrIntegrity('graph_file_delete_approved', approval.approvalRef)
-        : make('requireApproval', 'graph_file_delete')
+      return gateApproval('graph_file_delete_approved', 'graph_file_delete')
     }
 
-    // Microsoft Graph Excel workbook write
     if (act.family === 'graph' && act.op === 'graph:excel_write') {
-      return approval.approved
-        ? approvedOrIntegrity('graph_excel_write_approved', approval.approvalRef)
-        : make('requireApproval', 'graph_excel_write')
+      return gateApproval('graph_excel_write_approved', 'graph_excel_write')
     }
 
-    // Microsoft Graph file content write (PUT .../content): allow with strong If-Match, If-None-Match: *, or brand-new file (no existing item).
     if (act.family === 'graph' && act.op === 'graph:file_write') {
       const guarded = act.details?.hasIfMatch === true || act.details?.hasIfNoneMatchStar === true || act.details?.newFile === true
-      if (!guarded) {
-        return make('escalate', 'unguarded_overwrite_no_if_match')
-      }
-      if (
-        !hasDeleteVerb &&
-        !escalatedFromSafe &&
-        !writeDupKeys &&
-        safe.completeness.transport !== 'not-read' &&
-        safe.completeness.decode !== 'error'
-      ) {
+      if (!guarded) return make('escalate', 'unguarded_overwrite_no_if_match')
+      if (!hasDeleteVerb && !escalatedFromSafe && !writeDupKeys && safe.completeness.transport !== 'not-read' && safe.completeness.decode !== 'error') {
         return make('allow', 'allow_governed_file_write')
       }
     }
 
-    // E1 AIS write: escalate malformed/conflicting/truncated/unattributed payloads (never eligible for ordinary approval!)
     if (act.family === 'e1-ais' && isE1AmbiguousOrMalformed(act)) {
       return make('escalate', 'e1_ais_ambiguous_or_malformed')
     }
     if (isE1WriteAction(act)) {
-      return approval.approved
-        ? approvedOrIntegrity('e1_ais_write_approved', approval.approvalRef)
-        : make('requireApproval', 'e1_ais_write')
+      return gateApproval('e1_ais_write_approved', 'e1_ais_write')
     }
 
-    // SharePoint DELETE / MERGE / recycle() / opaque batch / incomplete selector / unguarded PUT
     if (act.family === 'sharepoint') {
-      if (act.coverage === 'opaque-batch') {
-        return make('escalate', 'sharepoint_opaque_batch')
-      }
-      if (safe.isWrite && act.details?.bodySelectionIncomplete === true) {
-        return make('escalate', 'sharepoint_incomplete_selector')
-      }
+      if (act.coverage === 'opaque-batch') return make('escalate', 'sharepoint_opaque_batch')
+      if (safe.isWrite && act.details?.bodySelectionIncomplete === true) return make('escalate', 'sharepoint_incomplete_selector')
       if (isSharePointDestructive(safe, act)) {
-        return approval.approved
-          ? approvedOrIntegrity('sharepoint_destructive_approved', approval.approvalRef)
-          : make('requireApproval', 'sharepoint_destructive_write')
+        return gateApproval('sharepoint_destructive_approved', 'sharepoint_destructive_write')
       }
       if ((safe.method === 'PUT' || safe.effectiveMethod === 'PUT') && act.details?.hasIfMatch === false) {
         return make('escalate', 'unguarded_overwrite_no_if_match')
       }
     }
 
-    // GraphQL persisted / mixed / mutation
     if (act.family === 'graphql') {
-      if (act.coverage === 'persisted-query-unknown' || safe.graphqlOp === 'persisted') {
-        return make('escalate', 'graphql_persisted_unknown')
-      }
-      if (safe.graphqlOp === 'mixed') {
-        return make('escalate', 'graphql_mixed_operation')
-      }
+      if (act.coverage === 'persisted-query-unknown' || safe.graphqlOp === 'persisted') return make('escalate', 'graphql_persisted_unknown')
+      if (safe.graphqlOp === 'mixed') return make('escalate', 'graphql_mixed_operation')
       if (safe.graphqlOp === 'query' && !hasDeleteVerb && !escalatedFromSafe && !bodyIntegrityFailureRule && safe.bodyComplete && safe.decodeComplete) {
         return make('allow', 'allow_graphql_query')
       }
     }
   }
 
-  // 4. Generic DELETE across any surface (apply stricter rule to BOTH wire method and effectiveMethod so DELETE + override: POST cannot bypass!)
-  if (hasDeleteVerb) {
-    return approval.approved
-      ? approvedOrIntegrity('http_delete_approved', approval.approvalRef)
-      : make('requireApproval', 'http_delete')
-  }
+  // 4. Generic DELETE across any surface
+  if (hasDeleteVerb) return gateApproval('http_delete_approved', 'http_delete')
 
   // 5. Method-override escalation from safe wire verb
-  if (escalatedFromSafe) {
-    return make('escalate', 'method_override_escalation')
-  }
+  if (escalatedFromSafe) return make('escalate', 'method_override_escalation')
 
-  // 6. Integrity/completeness escalations on writes
+  // 6. Integrity/completeness and unknown Graph/Databricks writes escalate to Stage 2
   if (safe.isWrite) {
-    if (bodyIntegrityFailureRule) {
-      return make('escalate', bodyIntegrityFailureRule)
-    }
+    if (bodyIntegrityFailureRule) return make('escalate', bodyIntegrityFailureRule)
     if (safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')) {
       return make('escalate', 'write_opaque_payload')
+    }
+    if (safe.actions.some(a => a.family === 'graph' && !KNOWN_ALLOWED_GRAPH_OPS.has(a.op))) {
+      return make('escalate', 'graph_unknown_write')
+    }
+    if (safe.actions.some(a => a.family === 'databricks' && !a.op.startsWith('databricks:sql_'))) {
+      return make('escalate', 'databricks_unknown_write')
     }
     return make('allow', 'allow_write_observed')
   }
@@ -962,63 +982,59 @@ export function evaluateStage1(
   return make('allow', 'allow_read')
 }
 
-export function compactDecision(d: ExecPolicyDecision): CompactPolicyDecision {
+// Compat wrapper for existing browser callers until S6 replaces evaluateBrowserPolicySummary.
+export function evaluateStage1(
+  safe: SafeRequestProjection,
+  mode: Mode,
+  approval: ApprovalContext,
+  decisionId = crypto.randomUUID(),
+): Decision {
+  return stage1(safe, () => (approval.approved ? { approvalRef: approval.approvalRef ?? '' } : undefined), { mode, decisionId })
+}
+
+export function compactDecision(d: Decision): CompactPolicyDecision {
   return {
     decisionId: d.decisionId,
     mode: d.mode,
     action: d.action,
     ruleId: d.ruleId,
-    policyVersion: d.policyVersion,
     ...(d.approvalRef && { approvalRef: d.approvalRef }),
+    ...(d.stage2 && { stage2: d.stage2 }),
   }
 }
 
-// Synchronous Stage-1 ExecPolicy engine with lazy approval lookup and fail-closed enforce mode.
 export class ExecPolicyEngine {
-  evaluate(descriptor: RequestDescriptor, opts: EvaluateOptions = {}): ExecPolicyDecision {
+  evaluate(descriptor: RequestDescriptor, opts: EvaluateOptions = {}): Decision {
     const cfg = loadExecPolicyConfig()
     const decisionId = crypto.randomUUID()
-
     if (cfg.configError && opts.mode === undefined) {
-      return {
-        decisionId,
-        mode: 'enforce',
-        action: 'deny',
-        ruleId: 'policy_config_error',
-        policyVersion: POLICY_VERSION,
-      }
+      return { decisionId, mode: 'enforce', action: 'deny', ruleId: 'policy_config_error' }
     }
-
     const mode = opts.mode ?? cfg.mode
-    let stage1: ExecPolicyDecision
+    let dec: Decision
     try {
-      stage1 = evaluateStage1(descriptor.safe, mode, { approved: false }, decisionId)
-      if (stage1.action === 'requireApproval' && opts.log?.length) {
-        const approval = findCurrentEpochApproval(opts.log, {
-          uptoSeq: opts.uptoSeq,
-          epoch: opts.epoch,
-          owner: opts.owner,
-          workspace: opts.workspace,
-          safe: descriptor.safe,
-        })
-        if (approval.approved) {
-          stage1 = evaluateStage1(descriptor.safe, mode, approval, decisionId)
-        }
-      }
+      dec = stage1(
+        descriptor.safe,
+        () => {
+          if (!opts.log?.length) return undefined
+          const ap = findCurrentEpochApproval(opts.log, {
+            uptoSeq: opts.uptoSeq,
+            epoch: opts.epoch,
+            owner: opts.owner,
+            workspace: opts.workspace,
+            safe: descriptor.safe,
+          })
+          return ap.approved && ap.approvalRef ? { approvalRef: ap.approvalRef } : undefined
+        },
+        { mode, decisionId },
+      )
     } catch {
-      return {
-        decisionId,
-        mode,
-        action: mode === 'enforce' ? 'deny' : 'escalate',
-        ruleId: 'policy_error',
-        policyVersion: POLICY_VERSION,
-      }
+      return { decisionId, mode, action: mode === 'enforce' ? 'deny' : 'escalate', ruleId: 'policy_error' }
     }
-
-    if (mode === 'enforce' && stage1.action === 'escalate') {
-      return { ...stage1, action: 'deny' }
+    if (mode === 'enforce' && dec.action === 'escalate') {
+      return { ...dec, action: 'deny' }
     }
-    return stage1
+    return dec
   }
 }
 

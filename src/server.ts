@@ -17,8 +17,8 @@ import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJs
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
-import { answered as callsAnswered, byLogin, call, connections, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
-import { validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
+import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
+import { reloadExecPolicyConfig, validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
 import { addSite, allowHost, Browsers, categories, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, reap, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setSite, siteIdentity, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
@@ -48,6 +48,7 @@ const tmpDir = join(root, '.tmp'), previews = join(root, '.previews');
 if (!existsSync(join(agentRoot, 'usr'))) throw new Error(`no agent image at ${agentRoot}: node scripts/agent.ts unpacks agent-${agentId}, which this checkout runs`);
 checkAuthorityFormat(root);
 initSystem(root);
+configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
 openStore(root, verifyOnly ? undefined : () => {
   // Back up .rf/ after canonical validation but before repairs, keeping the newest five without disposable caches.
   const backups = join(root, '.rf-backups');
@@ -2474,6 +2475,15 @@ server.on('upgrade', (req, socket, head) => {
 // An update drains the server before it stops it (waker.ts drain()), heard before top-level awaits yield, as Node ends on a
 // SIGUSR2 it doesn't handle.
 process.on('SIGUSR2', () => { if (!verifyOnly) drain(); });
+process.on('SIGHUP', () => {
+  try {
+    const cfg = reloadExecPolicyConfig({ strict: true });
+    configureExecPolicy(cfg);
+    console.log(`reloaded execpolicy config (mode=${cfg.mode}${cfg.decide ? `, model=${cfg.decide.model}` : ''})`);
+  } catch (e) {
+    console.error('execpolicy config reload failed; keeping previous config:', (e as Error).message);
+  }
+});
 if (!verifyOnly) {
   passAllowed();
   await enrolFlagged();

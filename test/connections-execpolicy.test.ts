@@ -27,7 +27,7 @@ saveTree({
 writeJson('users.json', { [ALICE]: { role: 'admin' } });
 
 const logins = await import('../src/logins.ts');
-const { call, setConnection, removeConnection, upstreams, loginOf } = await import('../src/connections.ts');
+const { call, drainVerdicts, judgeLater, setConnection, setExecPolicyDecider, removeConnection, upstreams, loginOf } = await import('../src/connections.ts');
 const { endpoints: graphEndpoints } = await import('../src/connections/graph.ts');
 const { keepSignIn } = await import('../src/entra.ts');
 
@@ -599,4 +599,133 @@ test('R2 enforce-mode availability: buffered JSON writes > 64 KiB, Graph mail re
   assert.equal(rOverwriteNoEtag.status, 403);
   assert.equal(JSON.parse(rOverwriteNoEtag.text).error.ruleId, 'unguarded_overwrite_no_if_match');
   assert.equal(writeUpstreamHits, hitsBeforeNew + 2);
+});
+
+test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow / run-ended-during-await) and observe/shadow mode matrix + maxInFlight cap', async () => {
+  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
+  const { writeFileSync, rmSync: rmFile } = await import('node:fs');
+  const cfgPath = join(tmp, '.rf', 'execpolicy.json');
+
+  try {
+    // --- 1. Enforce mode ---
+    process.env.RF_EXECPOLICY_MODE = 'enforce';
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: { model: 'test-model', deadlineMs: 120, maxInFlight: 2 } }));
+    reloadExecPolicyConfig({ strict: true });
+
+    const { run, entries } = makeRun([`m365:mail:${ALICE}`, 'm365:item:d1/i1', 'dbx:adb-1.azuredatabricks.net/wh1']);
+
+    // 1a. Missing decider (no decide in config, no custom decider) -> deny with no_decider, 0 upstream dials
+    rmFile(cfgPath, { force: true });
+    reloadExecPolicyConfig({ strict: true });
+    setExecPolicyDecider(undefined);
+    const hits0 = writeUpstreamHits;
+    const rNoDec = await sendViaProxy(run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'payload');
+    assert.equal(rNoDec.status, 403);
+    assert.equal(writeUpstreamHits, hits0);
+    assert.deepEqual((entries.findLast(e => e.op === 'call')!.policy as any).stage2, { action: 'deny', reason: 'no_decider' });
+
+    // 1b. Timeout -> deny with stage2_error, 0 upstream dials
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: { model: 'test-model', deadlineMs: 100, maxInFlight: 2 } }));
+    reloadExecPolicyConfig({ strict: true });
+    setExecPolicyDecider(async (_q, sig) => new Promise((_res, rej) => {
+      sig.addEventListener('abort', () => rej(sig.reason), { once: true });
+    }));
+    const rTimeout = await sendViaProxy(run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'payload');
+    assert.equal(rTimeout.status, 403);
+    assert.equal(writeUpstreamHits, hits0);
+    assert.deepEqual((entries.findLast(e => e.op === 'call')!.policy as any).stage2, { action: 'deny', reason: 'stage2_error' });
+
+    // 1c. Decider throws -> deny with stage2_error, 0 upstream dials
+    setExecPolicyDecider(async () => { throw new Error('boom'); });
+    const rErr = await sendViaProxy(run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'payload');
+    assert.equal(rErr.status, 403);
+    assert.equal(writeUpstreamHits, hits0);
+    assert.deepEqual((entries.findLast(e => e.op === 'call')!.policy as any).stage2, { action: 'deny', reason: 'stage2_error' });
+
+    // 1d. Decider returns allow -> dials upstream EXACTLY ONCE, logs stage2 verdict
+    let calls = 0;
+    setExecPolicyDecider(async () => { calls++; return { action: 'allow', reason: 'Matches task' }; });
+    const rAllow = await sendViaProxy(run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'allowed-body');
+    assert.equal(rAllow.status, 200);
+    assert.equal(calls, 1);
+    assert.equal(writeUpstreamHits, hits0 + 1);
+    assert.equal(lastWriteBody, 'allowed-body');
+    assert.deepEqual((entries.findLast(e => e.op === 'call')!.policy as any).stage2, { action: 'allow', reason: 'Matches task' });
+
+    // 1e. Run becomes not live during Stage-2 await -> returns 409 without dialing upstream!
+    let live = true;
+    const runLive = { ...run, live: () => live };
+    setExecPolicyDecider(async () => {
+      await new Promise(ok => setTimeout(ok, 20));
+      live = false;
+      return { action: 'allow', reason: 'Late allow' };
+    });
+    const hitsBeforeGone = writeUpstreamHits;
+    const rGone = await sendViaProxy(runLive, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'never-sent');
+    assert.equal(rGone.status, 409);
+    assert.equal(writeUpstreamHits, hitsBeforeGone, 'must NOT dial upstream when run ended during Stage-2 await');
+
+    // --- 2. Observe mode matrix ---
+    process.env.RF_EXECPOLICY_MODE = 'observe';
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'test-model', deadlineMs: 1000, maxInFlight: 2 } }));
+    reloadExecPolicyConfig({ strict: true });
+    setExecPolicyDecider(async () => ({ action: 'deny', reason: 'Observed risky overwrite' }));
+    const obs = makeRun([`m365:mail:${ALICE}`, 'm365:item:d1/i1', 'dbx:adb-1.azuredatabricks.net/wh1']);
+    // Stage-1 deny & requireApproval NOT blocked in observe
+    const obsDrop = await sendViaProxy(obs.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, JSON.stringify({ warehouse_id: 'wh1', statement: 'DROP TABLE t' }));
+    assert.equal(obsDrop.status, 200);
+    const obsMail = await sendViaProxy(obs.run, 'graph.microsoft.com', 'POST', '/v1.0/me/sendMail', { 'content-type': 'application/json' }, JSON.stringify({ message: { toRecipients: [{ emailAddress: { address: 'a@b.test' } }] } }));
+    assert.equal(obsMail.status, 200);
+    // Stage-1 escalate passes AND appends async op:'verdict'
+    const obsEsc = await sendViaProxy(obs.run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'obs-body');
+    assert.equal(obsEsc.status, 200);
+    await drainVerdicts();
+    const obsCall = obs.entries.findLast(e => e.op === 'call')!;
+    const obsVerdict = obs.entries.findLast(e => e.op === 'verdict')!;
+    assert.ok(obsVerdict, 'observe mode appends async verdict entry on escalate');
+    assert.equal(obsVerdict.decisionId, (obsCall.policy as any).decisionId);
+    assert.deepEqual(obsVerdict.verdict, { action: 'deny', reason: 'Observed risky overwrite' });
+
+    // --- 3. Shadow mode matrix (Gemini trial mode) ---
+    process.env.RF_EXECPOLICY_MODE = 'shadow';
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'shadow', decide: { model: 'test-model', deadlineMs: 1000, maxInFlight: 1 } }));
+    reloadExecPolicyConfig({ strict: true });
+    const sh = makeRun([`m365:mail:${ALICE}`, 'm365:item:d1/i1', 'dbx:adb-1.azuredatabricks.net/wh1']);
+    const hitsSh0 = writeUpstreamHits;
+    // Stage-1 deny & requireApproval BLOCKED in shadow
+    const shDrop = await sendViaProxy(sh.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, JSON.stringify({ warehouse_id: 'wh1', statement: 'DROP TABLE t' }));
+    assert.equal(shDrop.status, 403);
+    const shMail = await sendViaProxy(sh.run, 'graph.microsoft.com', 'POST', '/v1.0/me/sendMail', { 'content-type': 'application/json' }, JSON.stringify({ message: { toRecipients: [{ emailAddress: { address: 'a@b.test' } }] } }));
+    assert.equal(shMail.status, 403);
+    assert.equal(writeUpstreamHits, hitsSh0, 'shadow blocks Stage-1 deny and requireApproval before dialing upstream');
+    // Stage-1 escalate PASSES in shadow AND runs async Stage-2 verdict
+    setExecPolicyDecider(async () => ({ action: 'allow', reason: 'Shadow trial allow' }));
+    const shEsc = await sendViaProxy(sh.run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'shadow-body');
+    assert.equal(shEsc.status, 200);
+    assert.equal(writeUpstreamHits, hitsSh0 + 1);
+    await drainVerdicts();
+    const shVerdict = sh.entries.findLast(e => e.op === 'verdict')!;
+    assert.deepEqual(shVerdict.verdict, { action: 'allow', reason: 'Shadow trial allow' });
+
+    // --- 4. judgeLater maxInFlight cap ---
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>(ok => { releaseFirst = ok; });
+    const slowDecide = async () => { await gate; return { action: 'allow' as const, reason: 'done' }; };
+    const dummyReq = (obsCall.actions ? { descV: 1, redactV: 1, extractorV: 1, surface: 'api', target: { connection: 'graph' }, seq: 1, t: '', kind: 'http', scheme: 'https', authority: 'graph.microsoft.com', path: '/', url: 'https://graph.microsoft.com/', method: 'PUT', effectiveMethod: 'PUT', methodSource: 'wire', isWrite: true, prefixBytes: 0, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'none', extract: 'complete' }, actions: [] } : null) as any;
+    const p1 = judgeLater(sh.inst, { decisionId: 'cap-1', ruleId: 'r1', task: 't', req: dummyReq }, { decide: slowDecide, maxInFlight: 1, deadlineMs: 2000 });
+    const p2 = judgeLater(sh.inst, { decisionId: 'cap-2', ruleId: 'r1', task: 't', req: dummyReq }, { decide: slowDecide, maxInFlight: 1, deadlineMs: 2000 });
+    await p2;
+    const skipped = sh.entries.find(e => e.op === 'verdict' && e.decisionId === 'cap-2');
+    assert.equal(skipped?.status, 'skipped');
+    assert.equal(skipped?.reason, 'max_in_flight');
+    releaseFirst();
+    await p1;
+    const completed = sh.entries.find(e => e.op === 'verdict' && e.decisionId === 'cap-1');
+    assert.deepEqual(completed?.verdict, { action: 'allow', reason: 'done' });
+  } finally {
+    setExecPolicyDecider(undefined);
+    rmFile(cfgPath, { force: true });
+    delete process.env.RF_EXECPOLICY_MODE;
+    reloadExecPolicyConfig();
+  }
 });

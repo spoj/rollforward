@@ -582,6 +582,35 @@ const agentOf = e => `Agent of <a href="#/${esc(e.see.inst)}">${esc(labelOf(e.se
 const isPublishedV2Session = sid => Boolean(sid && publishedV2.has(sid));
 const shotsHtml = es => `<div class="shots">${es.filter(e => !isPublishedV2Session(e.sessionId)).map(e => `<img src="${fileUrl(e.file)}" loading="lazy" alt="" title="${esc(e.site)} \u00b7 ${hhmm(e.at)}" data-act="preview" data-file="${esc(e.file)}">`).join('')}</div>`;
 
+function stage2BadgeHtml(v) {
+  if (!v) return '';
+  if (v.verdict) {
+    const warn = v.verdict.action !== 'allow' ? ' ba-warn' : '';
+    return ` <span class="ba-pill${warn}">stage2: ${esc(v.verdict.action)}</span>${v.verdict.reason ? `<div class="d">Stage 2 (${esc(v.verdict.action)}): ${esc(v.verdict.reason)}</div>` : ''}`;
+  }
+  if (v.action) {
+    const warn = v.action !== 'allow' ? ' ba-warn' : '';
+    return ` <span class="ba-pill${warn}">stage2: ${esc(v.action)}</span>${v.reason ? `<div class="d">Stage 2 (${esc(v.action)}): ${esc(v.reason)}</div>` : ''}`;
+  }
+  if (v.status) {
+    return ` <span class="ba-pill ba-warn">stage2: ${esc(v.status)}${v.reason ? ` (${esc(v.reason)})` : ''}</span>`;
+  }
+  return '';
+}
+
+function callVerdictHtml(e) {
+  const p = e.policy;
+  if (!p) return '';
+  const linked = !p.stage2 && p.decisionId
+    ? data?.log?.find(x => x.op === 'verdict' && x.decisionId === p.decisionId)
+    : null;
+  const s2 = p.stage2 ? stage2BadgeHtml(p.stage2) : linked ? stage2BadgeHtml(linked) : '';
+  const s1 = p.action !== 'allow' || s2
+    ? ` <span class="ba-pill${p.action !== 'allow' ? ' ba-warn' : ''}">${esc(p.action)} \u00b7 ${esc(p.ruleId)}</span>`
+    : '';
+  return s1 + s2;
+}
+
 function logText(e) {
   const w = e.see && e.op === 'comment' ? agentOf(e) : actor(e.by, e.at, e.run);
   const item = id => esc(data.doc.items.find(i => i.id === id)?.name ?? id);
@@ -618,7 +647,8 @@ function logText(e) {
     egress: () => `Run ${e.run} ${e.allowed ? 'reached' : 'was refused'} ${esc(e.host)}`,
     delivered: () => `${w} delivered ${item(e.item)} to ${esc(e.to)}<div class="d">${{ graph: 'Through Microsoft 365 · ', website: 'Through a website · ' }[e.via] ?? ''}${esc(e.receipt)}</div>`,
     send: () => `${w} sent ${esc(e.method)} ${esc(e.path)} to ${esc(e.name)}, with no answer logged`,
-    call: () => `${w} ${e.model ? `asked ${esc(e.model)}` : `called ${esc(e.name)}: ${esc(e.method)} ${esc(e.path)}`}${e.cost ? ` \u00b7 ${e.estimated ? '~' : ''}$${e.cost.toFixed(4)}${e.estimated ? ' (est.)' : ''}` : ''}${e.refused || e.failed ? `, ${e.refused ? 'refused' : 'failed'}<div class="d">${esc(e.refused ?? e.failed)}</div>` : e.status >= 300 ? `, which answered ${e.status}` : ''}`,
+    call: () => `${w} ${e.model ? `asked ${esc(e.model)}` : `called ${esc(e.name)}: ${esc(e.method)} ${esc(e.path)}`}${e.cost ? ` \u00b7 ${e.estimated ? '~' : ''}$${e.cost.toFixed(4)}${e.estimated ? ' (est.)' : ''}` : ''}${callVerdictHtml(e)}${e.refused || e.failed ? `, ${e.refused ? 'refused' : 'failed'}<div class="d">${esc(e.refused ?? e.failed)}</div>` : e.status >= 300 ? `, which answered ${e.status}` : ''}`,
+    verdict: () => `Stage-2 verdict for <code>${esc(e.ruleId ?? '')}</code>${stage2BadgeHtml(e)}`,
     graph: () => `${w} ${e.method ? `sent ${esc(e.method)} ${esc(e.path)} to` : `read ${esc(e.path)} from`} Microsoft 365${e.status >= 300 ? `, which answered ${e.status}` : ''}${e.to && e.to !== e.path ? `<div class="d">${esc(e.to)}</div>` : ''}${[e.body, e.file].filter(Boolean).map(f => `<div class="f"><a data-act="preview" data-file="${esc(f)}">${esc(f)}</a></div>`).join('')}`,
     move: () => `Moved from ${esc(e.from)} to ${esc(e.to)}, ${who(e.accepted_by ?? e.by)} accepting`,
     rename: () => e.by === 'server' ? `Named by its first prompt, from ${esc(e.from)}` : `${w} renamed the instance from ${esc(e.from)}`,
@@ -1133,7 +1163,7 @@ function browserAuditRowsHtml(ba) {
     const shape = e.bodyShape && Object.keys(e.bodyShape).length
       ? `<div class="ba-sub">Shape: <code>${esc(Object.entries(e.bodyShape).map(([k, v]) => `${k}:${v}`).join(', '))}</code></div>` : '';
     const pol = e.policy
-      ? `<span class="ba-pill${e.policy.action !== 'allow' ? ' ba-warn' : ''}">${esc(e.policy.action)} \u00b7 ${esc(e.policy.ruleId)}</span>` : '';
+      ? `<span class="ba-pill${e.policy.action !== 'allow' ? ' ba-warn' : ''}">${esc(e.policy.action)} \u00b7 ${esc(e.policy.ruleId)}</span>${e.policy.stage2 ? `<span class="ba-pill${e.policy.stage2.action !== 'allow' ? ' ba-warn' : ''}">stage2: ${esc(e.policy.stage2.action)}</span>` : ''}` : '';
     return `<div class="ba-card ba-http${it.isWrite ? ' ba-write' : ''}${e.live || e.liveAtEnd ? ' ba-live' : ''}" data-kind="http" data-write="${it.isWrite ? '1' : '0'}"><div class="ba-hdr">${ts}<span class="ba-pill${it.isWrite ? ' ba-pill-write' : ''}">${esc(eff)}</span><span class="ba-pill">${esc(String(e.status ?? 0))}</span>${pol}${e.live || e.liveAtEnd ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${warns.map(w => `<span class="ba-pill ba-warn">${esc(w)}</span>`).join('')}<span class="ba-url">${esc(e.url || '')}</span></div>${acts}${shape}</div>`;
   }).join('');
 }

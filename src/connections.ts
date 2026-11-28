@@ -1,6 +1,6 @@
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { createCipheriv, createDecipheriv, createHash, randomBytes, type Hash } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { brotliDecompressSync, createBrotliDecompress, createGunzip, createInflate, createZstdDecompress, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { HttpError, type Instance } from './store.ts';
@@ -9,7 +9,8 @@ import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, tree, writeJson } from './system.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
-import { compactDecision, defaultExecPolicy, type CompactPolicyDecision } from './execpolicy.ts';
+import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
+import { createDecider } from './decide.ts';
 import { scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
 import { token } from './entra.ts';
@@ -129,7 +130,106 @@ export const reachable = (inst: Instance, run?: number) => {
 // What a run, as the proxy knows it, has: its instance, its number, the links its connections' answers held, each the name of
 // the connection that gave it, the offer that allowed it, and its kind, and what its calls have cost.
 export type LinkKind = 'upload_session' | 'download' | 'redirect';
-export type CallRun = { inst: Instance; n: number; runner: string; links: Map<string, { name: string; offer: string; kind?: LinkKind }>; cost: number; estimated?: boolean; stopped?: boolean };
+export type CallRun = { inst: Instance; n: number; runner: string; links: Map<string, { name: string; offer: string; kind?: LinkKind }>; cost: number; estimated?: boolean; stopped?: boolean; live?: () => boolean };
+
+let customDecider: Decide | undefined;
+let configDeciderModel: string | undefined;
+let configDecider: Decide | undefined;
+let stage2InFlight = 0;
+const pendingVerdicts = new Set<Promise<void>>();
+
+export function setExecPolicyDecider(fn: Decide | undefined) {
+  customDecider = fn;
+}
+
+export function configureExecPolicy(cfg: ExecPolicyConfig) {
+  if (cfg.decide) {
+    configDeciderModel = cfg.decide.model;
+    configDecider = createDecider(cfg.decide, {
+      apiKey: serverKey,
+      baseUrl: () => upstreams['openrouter.ai'] ?? 'https://openrouter.ai',
+    });
+  } else {
+    configDeciderModel = undefined;
+    configDecider = undefined;
+  }
+}
+
+function resolveDecider(cfg: ExecPolicyConfig): Decide | undefined {
+  if (customDecider) return customDecider;
+  if (!cfg.decide) return undefined;
+  if (!configDecider || configDeciderModel !== cfg.decide.model) configureExecPolicy(cfg);
+  return configDecider;
+}
+
+function instanceTaskSummary(inst: Instance): string {
+  const seriesName = inst.seriesId ? tree().series[inst.seriesId]?.name : undefined;
+  const header = seriesName ? `${seriesName} / ${inst.label}` : inst.label;
+  const userNotes = inst.log
+    .filter(e => e.op === 'comment' && e.by !== 'agent' && typeof e.text === 'string' && e.text.trim())
+    .slice(-3)
+    .map(e => String(e.text).trim())
+    .join('\n');
+  const combined = userNotes ? `${header}\n${userNotes}` : header;
+  return scrubText(combined).text.slice(0, 1500);
+}
+
+export function judgeLater(
+  inst: Instance,
+  input: DecideInput,
+  opts?: { decide?: Decide; deadlineMs?: number; maxInFlight?: number; run?: number },
+): Promise<void> {
+  const cfg = loadExecPolicyConfig();
+  const fn = opts?.decide ?? resolveDecider(cfg);
+  if (!fn) return Promise.resolve();
+  const maxInFlight = opts?.maxInFlight ?? cfg.decide?.maxInFlight ?? 4;
+  const deadlineMs = opts?.deadlineMs ?? cfg.decide?.deadlineMs ?? 8000;
+  if (stage2InFlight >= maxInFlight) {
+    inst.append('server', 'verdict', {
+      ...(opts?.run !== undefined && { run: opts.run }),
+      decisionId: input.decisionId,
+      ruleId: input.ruleId,
+      status: 'skipped',
+      reason: 'max_in_flight',
+    });
+    return Promise.resolve();
+  }
+  stage2InFlight++;
+  const t0 = performance.now();
+  const p = fn(input, AbortSignal.timeout(deadlineMs))
+    .then(
+      verdict => {
+        inst.append('server', 'verdict', {
+          ...(opts?.run !== undefined && { run: opts.run }),
+          decisionId: input.decisionId,
+          ruleId: input.ruleId,
+          verdict,
+          elapsedMs: Math.round(performance.now() - t0),
+        });
+      },
+      () => {
+        inst.append('server', 'verdict', {
+          ...(opts?.run !== undefined && { run: opts.run }),
+          decisionId: input.decisionId,
+          ruleId: input.ruleId,
+          status: 'error',
+          reason: 'stage2_error',
+          elapsedMs: Math.round(performance.now() - t0),
+        });
+      },
+    )
+    .finally(() => {
+      stage2InFlight--;
+      pendingVerdicts.delete(p);
+    });
+  pendingVerdicts.add(p);
+  return p;
+}
+
+export async function drainVerdicts(ms = 5000): Promise<void> {
+  if (!pendingVerdicts.size) return;
+  await Promise.race([Promise.allSettled([...pendingVerdicts]), new Promise(ok => setTimeout(ok, ms))]);
+}
 
 // Tests point a host at a stand-in.
 export const upstreams: Record<string, string> = {};
@@ -669,6 +769,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       (body !== undefined ? body.length > 0 : bodyExpected);
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
+    let deferredJudge: { input: DecideInput; decide: Decide; deadlineMs: number; maxInFlight: number } | undefined;
     if (!s && !link) {
       const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
       // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
@@ -713,41 +814,90 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         rawBody: effectiveRaw,
         bodyComplete,
         transport,
-        ...(transportReasons && { transportReasons }),
+        transportReasons,
       });
+      const cfg = loadExecPolicyConfig();
       const runEntry = a.inst.log.findLast(e => e.op === 'run' && e.run === a.n);
       const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string } | undefined;
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? tree().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
       const admissionAtSeq = a.inst.log.at(-1)?.seq ?? 0;
-      const decision = defaultExecPolicy.evaluate(descriptor, {
-        log: a.inst.log,
-        uptoSeq: admissionAtSeq,
-        epoch: runAuth?.epoch,
-        owner: instOwner,
-        workspace: instWorkspace,
-      });
-      const compact = { ...compactDecision(decision), atSeq: admissionAtSeq };
-      auditMeta = {
-        ...(methods.effectiveMethod !== method && { effectiveMethod: methods.effectiveMethod }),
-        isWrite: descriptor.safe.isWrite,
-        ...(methods.hdr && { hdr: methods.hdr }),
-        ...(methods.hdrConflict && { hdrConflict: true as const }),
-        ...(descriptor.safe.actions.length && { actions: descriptor.safe.actions }),
-        ...(descriptor.safe.bodyShape && { bodyShape: descriptor.safe.bodyShape }),
-        completeness: descriptor.safe.completeness,
-        ...(descriptor.safe.dupKeys && { dupKeys: true as const }),
-        ...(descriptor.safe.graphqlOp && { graphqlOp: descriptor.safe.graphqlOp }),
-        policy: compact,
+
+      const decision: Decision = cfg.configError
+        ? { decisionId: randomUUID(), mode: 'enforce', action: 'deny', ruleId: 'policy_config_error' }
+        : stage1(
+            descriptor.safe,
+            () => {
+              const ap = findCurrentEpochApproval(a.inst.log, {
+                uptoSeq: admissionAtSeq,
+                epoch: runAuth?.epoch,
+                owner: instOwner,
+                workspace: instWorkspace,
+                safe: descriptor.safe,
+              });
+              return ap.approved && ap.approvalRef ? { approvalRef: ap.approvalRef } : undefined;
+            },
+            { mode: cfg.mode },
+          );
+
+      const setAudit = () => {
+        auditMeta = Object.fromEntries(Object.entries({
+          effectiveMethod: methods.effectiveMethod !== method ? methods.effectiveMethod : undefined,
+          isWrite: descriptor.safe.isWrite,
+          hdr: methods.hdr,
+          hdrConflict: methods.hdrConflict || undefined,
+          actions: descriptor.safe.actions.length ? descriptor.safe.actions : undefined,
+          bodyShape: descriptor.safe.bodyShape,
+          completeness: descriptor.safe.completeness,
+          dupKeys: descriptor.safe.dupKeys,
+          graphqlOp: descriptor.safe.graphqlOp,
+          policy: { ...compactDecision(decision), atSeq: admissionAtSeq },
+        }).filter(([, v]) => v !== undefined)) as typeof auditMeta;
       };
-      if (decision.mode === 'enforce' && decision.action !== 'allow') {
+
+      const refusePolicy = () => {
+        setAudit();
         log(403, 0, { refused: `blocked by policy: ${decision.ruleId}` });
         if (res.headersSent) return void res.destroy();
-        // Enforce-mode refusal returns ruleId + decisionId only (never reasoning oracle text) and closes connection cleanly.
+        // Policy refusal returns ruleId + decisionId only (never reasoning oracle text) and closes connection cleanly.
         if (jsonApi) res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(`${JSON.stringify({ error: { code: 'rf_policy', ruleId: decision.ruleId, decisionId: decision.decisionId } })}\n`);
         else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`blocked by policy: ${decision.ruleId} (decisionId=${decision.decisionId})\n`);
+      };
+
+      if (cfg.configError || (cfg.mode !== 'observe' && (decision.action === 'deny' || decision.action === 'requireApproval'))) {
+        refusePolicy();
         return;
       }
+
+      if (decision.action === 'escalate') {
+        const decide = resolveDecider(cfg);
+        const decideInput: DecideInput = {
+          decisionId: decision.decisionId,
+          ruleId: decision.ruleId,
+          task: instanceTaskSummary(a.inst),
+          req: descriptor.safe,
+        };
+        const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
+        const maxInFlight = cfg.decide?.maxInFlight ?? 4;
+        if (cfg.mode === 'enforce') {
+          decision.stage2 = decide
+            ? await decide(decideInput, AbortSignal.timeout(deadlineMs)).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }))
+            : { action: 'deny', reason: 'no_decider' };
+          if (decision.stage2.action === 'deny') {
+            refusePolicy();
+            return;
+          }
+          if ((a.live && !a.live()) || a.stopped || !current()) {
+            throw new HttpError(409, 'run stopped');
+          }
+          checkpoint();
+          if (offer) use(a.inst, a.n, offer);
+        } else if (decide) {
+          deferredJudge = { input: decideInput, decide, deadlineMs, maxInFlight };
+        }
+      }
+
+      setAudit();
     }
 
     if (!s && isWrite) {
@@ -824,6 +974,14 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       }
       const failed = answer.failed && [process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_FALLBACK_KEY, process.env.EXA_API_KEY, apiKey].reduce((m, k) => k ? m.replaceAll(k, '[redacted]') : m, answer.failed);
       log(failed ? 502 : answer.status, failed ? 0 : answer.bytes, s ? { ...(typeof json?.model === 'string' && json.model && { model: json.model }), cost, ...(estimated && { estimated: true }), ...(failed && { failed }) } : answer.incomplete ? { incomplete: true } : undefined);
+      if (deferredJudge) {
+        void judgeLater(a.inst, deferredJudge.input, {
+          decide: deferredJudge.decide,
+          deadlineMs: deferredJudge.deadlineMs,
+          maxInFlight: deferredJudge.maxInFlight,
+          run: a.n,
+        });
+      }
       if (s === openrouter && !mine && !answer.failed) keyOut(apiKey, answer.status, answer.events.at(-1), method);
       if (mine && answer.status === 402) {
         // A revoked lease, a disabled key, or a replacement key must not receive a late expiry.

@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   buildBodyShape,
   buildFormBodyShape,
@@ -21,8 +25,12 @@ import {
   ExecPolicyEngine,
   evaluateStage1,
   findCurrentEpochApproval,
+  reloadExecPolicyConfig,
+  stage1,
   validateAndNormalizeApprovalScope,
 } from '../src/execpolicy.ts';
+import { createDecider } from '../src/decide.ts';
+import { initSystem } from '../src/system.ts';
 import { types as connectionTypes } from '../src/connections.ts';
 import { extractJsonMailRecipients } from '../src/connections/graph.ts';
 import type { Entry } from '../src/store.ts';
@@ -853,5 +861,115 @@ test('ExecPolicyEngine fails closed on invalid RF_EXECPOLICY_MODE and turns esca
   } finally {
     if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
     else process.env.RF_EXECPOLICY_MODE = prevMode;
+  }
+});
+
+test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validates strictly, and createDecider enforces strict JSON schema', async () => {
+  // Unknown Graph & Databricks writes escalate to Stage 2; known benign writes stay allowed; DELETE stays requireApproval
+  const unknownGraph = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/copy'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ name: 'copy.xlsx' })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(unknownGraph.safe).action, 'escalate');
+  assert.equal(stage1(unknownGraph.safe).ruleId, 'graph_unknown_write');
+
+  const uploadSess = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/createUploadSession'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({})), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(uploadSess.safe).action, 'allow');
+
+  const unknownDbx = buildApiRequestDescriptor({
+    connection: 'dbx', connectionType: 'databricks', method: 'POST',
+    url: new URL('https://adb-1.azuredatabricks.net/api/2.1/unity-catalog/tables'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ name: 't1' })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(unknownDbx.safe).action, 'escalate');
+  assert.equal(stage1(unknownDbx.safe).ruleId, 'databricks_unknown_write');
+
+  const dbxCancel = buildApiRequestDescriptor({
+    connection: 'dbx', connectionType: 'databricks', method: 'POST',
+    url: new URL('https://adb-1.azuredatabricks.net/api/2.0/sql/statements/stmt-1/cancel'),
+    headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(dbxCancel.safe).action, 'allow');
+
+  const dbxDel = buildApiRequestDescriptor({
+    connection: 'dbx', connectionType: 'databricks', method: 'DELETE',
+    url: new URL('https://adb-1.azuredatabricks.net/api/2.1/unity-catalog/tables/t1'),
+    headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(dbxDel.safe).action, 'requireApproval');
+  assert.equal(stage1(dbxDel.safe).ruleId, 'http_delete');
+
+  // Config strict validation (startup / SIGHUP)
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-ep-cfg-'));
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  delete process.env.RF_EXECPOLICY_MODE;
+  try {
+    initSystem(tmp);
+    const cfgFile = join(tmp, '.rf', 'execpolicy.json');
+    writeFileSync(cfgFile, JSON.stringify({ mode: 'shadow', decide: { model: 'google/gemini-2.5-flash' } }));
+    const ok = reloadExecPolicyConfig({ strict: true });
+    assert.deepEqual(ok, { mode: 'shadow', decide: { model: 'google/gemini-2.5-flash', deadlineMs: 8000, maxInFlight: 4 } });
+
+    for (const bad of [
+      '{not-json',
+      JSON.stringify({ mode: 'bogus' }),
+      JSON.stringify({ mode: 'shadow', extra: 1 }),
+      JSON.stringify({ mode: 'shadow', decide: { model: '' } }),
+      JSON.stringify({ mode: 'shadow', decide: { model: 'm', deadlineMs: 10 } }),
+      JSON.stringify({ mode: 'shadow', decide: { model: 'm', maxInFlight: 0 } }),
+      JSON.stringify({ mode: 'shadow', decide: { model: 'm', unknownField: true } }),
+    ]) {
+      writeFileSync(cfgFile, bad);
+      assert.throws(() => reloadExecPolicyConfig({ strict: true }), /./, `strict config must reject: ${bad}`);
+    }
+  } finally {
+    if (prevMode !== undefined) process.env.RF_EXECPOLICY_MODE = prevMode;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // createDecider OpenRouter JSON-schema contract & strict validation
+  let mode: 'allow' | 'bad_json' | 'bad_action' | 'http_500' = 'allow';
+  let sawReq: any;
+  const mockOr = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    sawReq = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (mode === 'http_500') return void res.writeHead(500).end('err');
+    const content = mode === 'allow'
+      ? JSON.stringify({ action: 'allow', reason: 'Matches monthly close task with key sk-secret1234567890abcdefghij' })
+      : mode === 'bad_json' ? 'not-json'
+      : JSON.stringify({ action: 'maybe', reason: 'bad' });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(ok => mockOr.listen(0, '127.0.0.1', ok));
+  const baseUrl = `http://127.0.0.1:${(mockOr.address() as { port: number }).port}`;
+  try {
+    const decider = createDecider(
+      { model: 'google/gemini-2.5-flash', deadlineMs: 2000, maxInFlight: 2 },
+      { apiKey: () => 'test-key', baseUrl: () => baseUrl },
+    );
+    const input = { decisionId: 'd-1', ruleId: 'graph_unknown_write', task: 'Copy workbook for close', req: unknownGraph.safe };
+    const v = await decider(input, AbortSignal.timeout(2000));
+    assert.equal(v.action, 'allow');
+    assert.ok(v.reason.includes('[REDACTED]') && !v.reason.includes('sk-secret'));
+    assert.equal(sawReq.model, 'google/gemini-2.5-flash');
+    assert.equal(sawReq.provider?.data_collection, 'deny');
+    assert.equal(sawReq.response_format?.type, 'json_schema');
+
+    for (const m of ['bad_json', 'bad_action', 'http_500'] as const) {
+      mode = m;
+      await assert.rejects(() => decider(input, AbortSignal.timeout(2000)));
+    }
+  } finally {
+    mockOr.close();
   }
 });
