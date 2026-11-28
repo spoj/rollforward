@@ -18,13 +18,11 @@ let nextSessionId = 'bs1';
 const openedBodies: any[] = [];
 let putHostsError = false, closeErrorSession = '';
 const deletedSessions: string[] = [];
-let putHostsGate: PromiseWithResolvers<void> | undefined;
-let putHostsEntered: PromiseWithResolvers<void> | undefined;
+let deleteGate: PromiseWithResolvers<void> | undefined;
+let deleteEntered: PromiseWithResolvers<void> | undefined;
 
 const browserSvc = createServer(async (req, res) => {
   if (req.method === 'PUT' && req.url?.endsWith('/hosts')) {
-    putHostsEntered?.resolve();
-    await putHostsGate?.promise;
     if (putHostsError) return res.writeHead(503).end('{"error":"hosts update failed"}');
     return res.writeHead(200).end('{}');
   }
@@ -42,6 +40,8 @@ const browserSvc = createServer(async (req, res) => {
   }
   if (req.method === 'DELETE' && req.url?.startsWith('/sessions/')) {
     const id = req.url.split('/')[2];
+    deleteEntered?.resolve();
+    await deleteGate?.promise;
     deletedSessions.push(id);
     if (id === closeErrorSession) return res.writeHead(503).end('{"error":"close failed"}');
     return res.writeHead(200).end(JSON.stringify({ state: closeState, log: closeLog }));
@@ -141,7 +141,7 @@ test('revokeInternalHosts strips revoked internal hosts from websites.json folde
   assert.deepEqual(afterSite.hosts, []);
   assert.equal(afterSite.checks?.['sso.internal.test']?.verdict, 'internal');
 
-  // Concurrent website change while PUT /sessions/:id/hosts is in flight must not be overwritten by stale websites.json snapshot
+  // Concurrent website change while DELETE /sessions/:id is in flight must not be overwritten by stale websites.json snapshot
   setLetIn(['intra.internal.test'], USER, true);
   writeSites(USER, {
     intranet: {
@@ -160,18 +160,18 @@ test('revokeInternalHosts strips revoked internal hosts from websites.json folde
   });
   nextSessionId = 'bs-concurrent-revoke';
   const openId = await startSignIn(USER, 'intranet', '');
-  putHostsGate = Promise.withResolvers();
-  putHostsEntered = Promise.withResolvers();
+  deleteGate = Promise.withResolvers();
+  deleteEntered = Promise.withResolvers();
+  closeLog = [];
   setLetIn(['intra.internal.test'], USER, false);
   const revoking = revokeInternalHosts(['intra.internal.test']);
-  await putHostsEntered.promise;
+  await deleteEntered.promise;
   changeWebsite(USER, 'sibling', { writeback: false, hosts: ['extra.vendor.com'] });
-  putHostsGate.resolve();
+  deleteGate.resolve();
   await revoking;
-  putHostsGate = undefined;
-  putHostsEntered = undefined;
-  closeLog = [];
-  await endSignIn(USER, openId, false);
+  deleteGate = undefined;
+  deleteEntered = undefined;
+  assert.equal(isSignIn(USER, openId), false, 'sign-in closed on internal host revocation');
 
   const userSites = websitesOf(USER);
   assert.deepEqual(userSites.intranet.hosts, []);
