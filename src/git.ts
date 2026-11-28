@@ -1,6 +1,5 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, fsyncSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,7 +35,7 @@ export function pack(dir: string) {
 // `after`, such as a run's sandbox stopping, comes first: the commit, and those queued after it, wait for it.
 // When `guard` is supplied, the commit is built on a private staging ref and published to refs/heads/main
 // synchronously only if `guard.allow()` passes, immediately followed by `guard.onPublished?.(hash)`.
-export type CommitGuard = { allow: () => void; onPublished?: (hash: string) => void };
+export type CommitGuard = { beforeStage?: () => void; allow: () => void; onPublished?: (hash: string) => void };
 export function commit(dir: string, who: Who, message: string, after?: Promise<unknown>, guard?: CommitGuard): Promise<string> {
   if (gone.has(dir)) return Promise.reject(new Error('the instance was deleted, with its history'));
   const next = (queue.get(dir) ?? Promise.resolve()).then(() => after).then(() => {
@@ -176,9 +175,55 @@ async function* stream(dir: string, who: Who, message: string, parent: string, s
 }
 
 const PENDING_PUB = 'rf-pending-pub.json';
+const ZERO_OID = '0'.repeat(40);
+
+function fsyncDir(path: string) {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
+    fsyncSync(fd);
+  } catch {} finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function resolveMainSync(dir: string): string {
+  if (!existsSync(join(dir, '.git'))) return '';
+  return execFileSync('git', ['for-each-ref', '--format=%(objectname)', 'refs/heads/main'], { cwd: dir, env, encoding: 'utf8' }).trim();
+}
+
+async function resolveMain(dir: string): Promise<string> {
+  return (await git(dir, 'for-each-ref', '--format=%(objectname)', 'refs/heads/main')).trim();
+}
+
+type ChildResult = { code: number | null; signal: NodeJS.Signals | null; error?: Error };
+function waitChild(child: ReturnType<typeof spawn>): Promise<ChildResult> {
+  return new Promise(resolve => {
+    let error: Error | undefined, settled = false;
+    const done = (res: ChildResult) => { if (!settled) { settled = true; resolve(res); } };
+    child.once('error', e => { error ??= e; done({ code: null, signal: null, error }); });
+    child.once('close', (code, signal) => done({ code, signal, error }));
+  });
+}
+
+function waitDrain(stream: NodeJS.WritableStream): Promise<void> {
+  return new Promise(resolve => {
+    const done = () => {
+      stream.off('drain', done);
+      stream.off('close', done);
+      stream.off('error', done);
+      resolve();
+    };
+    stream.once('drain', done);
+    stream.once('close', done);
+    stream.once('error', done);
+  });
+}
+
+const yieldLoop = () => new Promise<void>(resolve => setImmediate(resolve));
 
 function writePendingPub(dir: string, parent: string, hash: string) {
-  const file = join(dir, '.git', PENDING_PUB), tmp = `${file}.tmp`;
+  const gitDir = join(dir, '.git'), file = join(gitDir, PENDING_PUB), tmp = `${file}.tmp`;
   const fd = openSync(tmp, 'w', 0o600);
   try {
     writeFileSync(fd, JSON.stringify({ parent, hash }), 'utf8');
@@ -187,26 +232,41 @@ function writePendingPub(dir: string, parent: string, hash: string) {
     closeSync(fd);
   }
   renameSync(tmp, file);
+  fsyncDir(gitDir);
 }
 
 export function rollbackRef(dir: string, parent: string, hash: string) {
-  const args = parent ? ['update-ref', 'refs/heads/main', parent, hash] : ['update-ref', '-d', 'refs/heads/main', hash];
+  const args = ['-c', 'core.fsync=all', 'update-ref', ...(parent ? ['refs/heads/main', parent, hash] : ['-d', 'refs/heads/main', hash])];
   execFileSync('git', args, { cwd: dir, env });
+  fsyncDir(join(dir, '.git', 'refs', 'heads'));
 }
 
 export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) => boolean) {
-  const file = join(dir, '.git', PENDING_PUB);
+  const gitDir = join(dir, '.git'), file = join(gitDir, PENDING_PUB);
   if (!existsSync(file)) return;
   let pending: { parent?: string; hash?: string } | undefined;
   try { pending = JSON.parse(readFileSync(file, 'utf8')); } catch {}
-  if (pending?.hash && !hasCommit(pending.hash)) {
-    const head = (() => {
-      try { return execFileSync('git', ['rev-parse', '-q', '--verify', 'refs/heads/main'], { cwd: dir, env, encoding: 'utf8' }).trim(); }
-      catch { return ''; }
-    })();
-    if (head === pending.hash) rollbackRef(dir, pending.parent ?? '', pending.hash);
+  if (pending?.hash) {
+    const head = resolveMainSync(dir);
+    if (!hasCommit(pending.hash)) {
+      if (head === pending.hash) rollbackRef(dir, pending.parent ?? '', pending.hash);
+    } else if (head !== pending.hash) {
+      let hasObj = false;
+      try {
+        execFileSync('git', ['cat-file', '-e', `${pending.hash}^{commit}`], { cwd: dir, env, stdio: 'ignore' });
+        hasObj = true;
+      } catch {}
+      if (hasObj && head === (pending.parent ?? '')) {
+        execFileSync('git', ['-c', 'core.fsync=all', 'update-ref', 'refs/heads/main', pending.hash, pending.parent || ZERO_OID], { cwd: dir, env });
+        fsyncDir(join(gitDir, 'refs', 'heads'));
+      } else {
+        console.error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but main is ${head || 'unborn'} (object present: ${hasObj})`);
+        return;
+      }
+    }
   }
   rmSync(file, { force: true });
+  fsyncDir(gitDir);
 }
 
 async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
@@ -215,25 +275,24 @@ async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
   const marksFile = join(tmp, 'marks'), indexFile = join(tmp, 'index');
   const entries: { mode: string; path: Buffer; sha?: string; mark?: number; cacheKey?: string; cacheStat?: string }[] = [];
   let nextMark = 1;
-  let p: ReturnType<typeof spawn> | undefined, err = '', exit: Promise<unknown[]> | undefined, stdinErr: NodeJS.ErrnoException | undefined;
+  let p: ReturnType<typeof spawn> | undefined, err = '', exit: Promise<ChildResult> | undefined, stdinErr: NodeJS.ErrnoException | undefined;
   let importerDone = false;
   try {
     const ensureImporter = () => {
       if (p) return p;
-      p = spawn('git', ['fast-import', '--quiet', '--done', `--export-marks=${marksFile}`], { cwd: dir, env, stdio: ['pipe', 'ignore', 'pipe'] });
+      p = spawn('git', ['-c', 'core.fsync=all', 'fast-import', '--quiet', '--done', `--export-marks=${marksFile}`], { cwd: dir, env, stdio: ['pipe', 'ignore', 'pipe'] });
       p.stderr!.on('data', c => (err += c));
       p.stdin!.on('error', (e: NodeJS.ErrnoException) => { stdinErr ??= e; });
-      exit = once(p, 'close');
+      exit = waitChild(p);
       return p;
     };
     const writeChunk = async (chunk: Buffer) => {
       const imp = ensureImporter();
       if (stdinErr || imp.stdin!.destroyed) return;
-      if (!imp.stdin!.write(chunk)) {
-        await Promise.race([once(imp.stdin!, 'drain'), once(imp.stdin!, 'close')]);
-      }
+      if (!imp.stdin!.write(chunk)) await waitDrain(imp.stdin!);
     };
     let dfd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY);
+    let ops = 0;
     try {
       const stack = [{
         rel: Buffer.alloc(0),
@@ -242,6 +301,7 @@ async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
         inModules: false,
       }];
       while (stack.length) {
+        if (++ops >= 128) { ops = 0; await yieldLoop(); }
         const frame = stack.at(-1)!, d = frame.entries.pop();
         if (!d) {
           if (stack.length === 1) break;
@@ -307,10 +367,11 @@ async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
     if (p) {
       await writeChunk(Buffer.from('done\n'));
       p.stdin!.end();
-      const [code] = await exit!;
+      const impRes = await exit!;
       importerDone = true;
+      if (impRes.error) throw impRes.error;
       if (stdinErr && !['EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(stdinErr.code!)) throw stdinErr;
-      if (code) throw new Error(`git fast-import failed: ${err.trim()}`);
+      if (impRes.code !== 0 || impRes.signal) throw new Error(`git fast-import failed: ${err.trim() || impRes.signal || impRes.code}`);
       for (const line of readFileSync(marksFile, 'utf8').split('\n')) {
         const m = line.match(/^:(\d+)\s+([0-9a-f]{40})$/);
         if (m) marks.set(Number(m[1]), m[2]);
@@ -322,33 +383,34 @@ async function stageTree(dir: string, seen: Seen, now: Seen): Promise<string> {
       let idxErr = '', idxStdinErr: NodeJS.ErrnoException | undefined;
       idxProc.stderr!.on('data', c => (idxErr += c));
       idxProc.stdin!.on('error', (e: NodeJS.ErrnoException) => { idxStdinErr ??= e; });
-      const idxExit = once(idxProc, 'close');
+      const idxExit = waitChild(idxProc);
+      let idxOps = 0;
       try {
         for (const e of entries) {
+          if (++idxOps >= 256) { idxOps = 0; await yieldLoop(); }
           const sha = e.sha ?? marks.get(e.mark!);
           if (!sha) throw new Error('missing blob sha for staged tree entry');
           if (e.cacheKey && e.cacheStat) now.set(e.cacheKey, [e.cacheStat, sha]);
           const rec = Buffer.concat([Buffer.from(`${e.mode} ${sha}\t`), e.path, Buffer.from('\0')]);
-          if (!idxStdinErr && !idxProc.stdin!.destroyed && !idxProc.stdin!.write(rec)) {
-            await Promise.race([once(idxProc.stdin!, 'drain'), once(idxProc.stdin!, 'close')]);
-          }
+          if (!idxStdinErr && !idxProc.stdin!.destroyed && !idxProc.stdin!.write(rec)) await waitDrain(idxProc.stdin!);
         }
         idxProc.stdin!.end();
       } catch (e) {
         idxProc.stdin!.destroy();
-        idxProc.kill();
+        if (idxProc.exitCode === null && idxProc.signalCode === null) idxProc.kill();
         await idxExit;
         throw e;
       }
-      const [idxCode] = await idxExit;
+      const idxRes = await idxExit;
+      if (idxRes.error) throw idxRes.error;
       if (idxStdinErr && !['EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(idxStdinErr.code!)) throw idxStdinErr;
-      if (idxCode) throw new Error(`git update-index failed: ${idxErr.trim()}`);
+      if (idxRes.code !== 0 || idxRes.signal) throw new Error(`git update-index failed: ${idxErr.trim() || idxRes.signal || idxRes.code}`);
     }
-    return (await promisify(execFile)('git', ['write-tree'], { cwd: dir, env: idxEnv })).stdout.trim();
+    return (await promisify(execFile)('git', ['-c', 'core.fsync=all', 'write-tree'], { cwd: dir, env: idxEnv })).stdout.trim();
   } finally {
     if (p && !importerDone) {
       p.stdin!.destroy();
-      if (p.exitCode === null) p.kill();
+      if (p.exitCode === null && p.signalCode === null) p.kill();
       await exit;
     }
     rmSync(tmp, { recursive: true, force: true });
@@ -361,7 +423,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
     await git(dir, 'config', 'core.bigFileThreshold', '64m');
     await git(dir, 'config', 'gc.auto', '0');
   }
-  const parent = await git(dir, 'rev-parse', '-q', '--verify', 'refs/heads/main').catch(() => '');
+  const parent = await resolveMain(dir);
   const cache = join(dir, '.git', 'rf-seen.json'), now: Seen = new Map();
   let cached: unknown;
   if (parent && existsSync(cache)) {
@@ -371,9 +433,10 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   const seen: Seen = new Map(cached && typeof cached === 'object' && !Array.isArray(cached)
     ? Object.entries(cached).filter((e): e is [string, [string, string]] => Array.isArray(e[1]) && e[1].length === 2 && typeof e[1][0] === 'string' && typeof e[1][1] === 'string') : []);
   if (guard) {
+    guard.beforeStage?.();
     // Build only blobs and an unsigned tree object asynchronously (no commit object, no ref in .git/refs/) before authorization.
     const treeHash = await stageTree(dir, seen, now);
-    // Synchronous critical section: authorize, mint commit object, journal intent, advance refs/heads/main, and record authoritative log entry.
+    // Synchronous critical section: authorize, mint durable commit object, journal intent, advance refs/heads/main, and record authoritative log entry.
     guard.allow();
     const authorEmail = who.email.replace(/[<>\n]/g, ''), authorName = who.name.replace(/[<>\n]/g, '').trim() || authorEmail;
     const at = `${Math.floor(Date.now() / 1000)} +0000`;
@@ -382,13 +445,17 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
       GIT_AUTHOR_NAME: authorName, GIT_AUTHOR_EMAIL: authorEmail, GIT_AUTHOR_DATE: at,
       GIT_COMMITTER_NAME: 'rollforward', GIT_COMMITTER_EMAIL: 'server@rollforward', GIT_COMMITTER_DATE: at,
     };
-    const hash = execFileSync('git', ['commit-tree', treeHash, ...(parent ? ['-p', parent] : [])], { cwd: dir, env: commitEnv, input: `${message.trim()}\n`, encoding: 'utf8' }).trim();
+    const hash = execFileSync('git', ['-c', 'core.fsync=all', 'commit-tree', treeHash, ...(parent ? ['-p', parent] : [])], { cwd: dir, env: commitEnv, input: `${message.trim()}\n`, encoding: 'utf8' }).trim();
     if (guard.onPublished) writePendingPub(dir, parent, hash);
-    const updateArgs = parent ? ['update-ref', 'refs/heads/main', hash, parent] : ['update-ref', 'refs/heads/main', hash];
+    const updateArgs = ['-c', 'core.fsync=all', 'update-ref', 'refs/heads/main', hash, parent || ZERO_OID];
     try {
       execFileSync('git', updateArgs, { cwd: dir, env });
+      fsyncDir(join(dir, '.git', 'refs', 'heads'));
     } catch (e) {
-      if (guard.onPublished) rmSync(join(dir, '.git', PENDING_PUB), { force: true });
+      if (guard.onPublished) {
+        rmSync(join(dir, '.git', PENDING_PUB), { force: true });
+        fsyncDir(join(dir, '.git'));
+      }
       throw e;
     }
     if (guard.onPublished) {
@@ -398,12 +465,14 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
         try {
           rollbackRef(dir, parent, hash);
           rmSync(join(dir, '.git', PENDING_PUB), { force: true });
+          fsyncDir(join(dir, '.git'));
         } catch (rbErr) {
           console.error(`failed to roll back ${dir} after publication error; WAL retained for recovery`, rbErr);
         }
         throw e;
       }
       rmSync(join(dir, '.git', PENDING_PUB), { force: true });
+      fsyncDir(join(dir, '.git'));
     }
     // Commit and authoritative log entry are now durable: cache refresh and index sync are best-effort.
     try {
@@ -418,12 +487,13 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   const p = spawn('git', ['fast-import', '--quiet', '--done'], { cwd: dir, env, stdio: ['pipe', 'ignore', 'pipe'] });
   let err = '';
   p.stderr.on('data', c => (err += c));
-  const exit = once(p, 'close');
+  const exit = waitChild(p);
   const fed = await pipeline(stream(dir, who, message, parent, seen, now), p.stdin).then(() => undefined, (e: NodeJS.ErrnoException) => e);
-  const [code] = await exit;
+  const res = await exit;
+  if (res.error) throw res.error;
   // A pipe broken or closed early means git stopped reading, and says why.
   if (fed && !['EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(fed.code!)) throw fed;
-  if (code) throw new Error(`git fast-import failed: ${err.trim()}`);
+  if (res.code !== 0 || res.signal) throw new Error(`git fast-import failed: ${err.trim() || res.signal || res.code}`);
   const hash = await git(dir, 'rev-parse', 'refs/heads/main');
   try {
     writeFileSync(`${cache}.tmp`, JSON.stringify(Object.fromEntries(now)), 'latin1');

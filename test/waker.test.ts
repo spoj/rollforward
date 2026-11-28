@@ -1127,6 +1127,18 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   );
   assert.equal(execGit('git', ['rev-parse', 'refs/heads/main'], { cwd: promptInst.dir, encoding: 'utf8' }).trim(), baseHash, 'failed onPublished rolls back refs/heads/main');
 
+  // 10. Iterative origin tracing handles >2,000 chained recovery cycles without exhausting the JS call stack.
+  const deepInst = createInstance('scap', 'deep-recovery', alice);
+  const deepRoot = deepInst.append(alice, 'comment', { thread: 'c2', text: 'Start deep chain' });
+  let prevCause = deepRoot.seq;
+  for (let r = 1; r <= 2200; r++) {
+    deepInst.append('server', 'run', { run: r, runner: alice, initiator: alice, authority: authority(deepInst), upto: prevCause, provenance: { cause: prevCause } });
+    const d = deepInst.append('server', 'done', { run: r, aborted: true, seen: prevCause, cost: 0, error: 'a restart cut the run' });
+    const w = deepInst.append('server', 'wake', { reason: `A restart cut run ${r}; carry on`, from: 'server', cause: d.seq, initiator: alice, authority: authority(deepInst), recovery: { run: r, reason: 'a restart cut the run' } });
+    prevCause = w.seq;
+  }
+  assert.deepEqual(standing(deepInst, deepInst.log.at(-1)!), { word: 'runner', starts: true }, '2,200-deep valid recovery chain passes iteratively without stack overflow');
+
   // Archive the test series so no deferred timer fires after temp dir teardown.
   const tEnd = tree();
   tEnd.series.sstrict.archived = true;

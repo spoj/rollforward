@@ -326,7 +326,8 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, 
   b.messages.push(m);
   indexMessage(b, m);
   p?.update(entry);
-  changes.emit('change', instanceMessage(entry) ? anchor.instance : 'tree');
+  try { changes.emit('change', instanceMessage(entry) ? anchor.instance : 'tree'); }
+  catch (err) { console.error('change listener failed', err); }
   return m;
 }
 

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -216,7 +216,7 @@ test("closing commits the folder in the runner's name, files and folders a run m
   chmodSync(locked, 0);
   chmodSync(shut, 0o200);
   writeFileSync(join(inst.dir, '.git'), 'not a repository\n');
-  await assert.rejects(inst.close(alex), /git fast-import failed/);
+  await assert.rejects(inst.close(alex), /invalid gitfile format|git fast-import failed/);
   assert.deepEqual([inst.doc.status, JSON.parse(readFileSync(join(inst.dir, 'screen.json'), 'utf8')).status, inst.log.at(-1)!.op], ['open', 'open', 'create']);
   rmSync(join(inst.dir, '.git'));
   await inst.close(alex);
@@ -484,6 +484,55 @@ test('Instance.append rejects unsafe integers and non-finite numbers before writ
     assert.equal(inst.log.length, 1, 'rejected entries never enter memory or disk');
     openStore(tmp);
     assert.equal(instance(inst.id).log.length, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Round 5 durability: interrupted agent-created period recovers cleanly, change listener errors never undo Close, and pending Git WAL reconciles both ways', async () => {
+  const { changes } = await import('../src/system.ts');
+  const { commit, reconcilePendingCommit, resolveMainSync } = await import('../src/git.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-r5-dur-'));
+  try {
+    openStore(tmp);
+    // 1. Interrupted agent-created period (6-field create event with inst + schedule) recovers on startup.
+    const linked = createInstance('monthly', '202612', 'agent', { inst: 'sourceinst01', schedule: 'sched-1' });
+    const orphanId = linked.id;
+    mkdirSync(join(tmp, '.tmp'), { recursive: true });
+    execFileSync('mv', [linked.dir, join(tmp, '.tmp', orphanId)]);
+    openStore(tmp);
+    assert.equal(existsSync(join(tmp, 'series', 'monthly', 'events', orphanId, 'events.jsonl')), false, 'unpublished create event removed on restart');
+    assert.equal(existsSync(join(tmp, 'instances', orphanId)), false, 'unpublished period is not recreated');
+
+    // 2. A throwing change listener after canonical close write never reopens the instance or rolls back main.
+    const inst = createInstance('monthly', '202613', 'alex');
+    const boom = () => { throw new Error('simulated SSE listener throw'); };
+    changes.on('change', boom);
+    try {
+      await inst.close(alex);
+    } finally {
+      changes.off('change', boom);
+    }
+    assert.equal(inst.doc.status, 'closed');
+    assert.equal(inst.log.at(-1)!.op, 'close');
+    assert.equal(resolveMainSync(inst.dir), inst.log.at(-1)!.commit);
+
+    // 3. Pending publication WAL reconciles both unrecorded rollback and recorded forward-recovery.
+    const walInst = createInstance('monthly', '202614', 'alex');
+    const c1 = await commit(walInst.dir, alex, 'first');
+    writeFileSync(join(walInst.dir, 'working', 'v2.txt'), 'two\n');
+    const c2 = await commit(walInst.dir, alex, 'second');
+    const walFile = join(walInst.dir, '.git', 'rf-pending-pub.json');
+    // (a) Unrecorded decision -> roll back main from c2 to c1.
+    writeFileSync(walFile, JSON.stringify({ parent: c1, hash: c2 }));
+    reconcilePendingCommit(walInst.dir, () => false);
+    assert.equal(resolveMainSync(walInst.dir), c1, 'unrecorded WAL rolls back main to parent');
+    assert.equal(existsSync(walFile), false);
+    // (b) Recorded decision with main still at c1 while c2 object exists -> advance main to c2.
+    writeFileSync(walFile, JSON.stringify({ parent: c1, hash: c2 }));
+    reconcilePendingCommit(walInst.dir, h => h === c2);
+    assert.equal(resolveMainSync(walInst.dir), c2, 'recorded WAL advances main to durable commit object');
+    assert.equal(existsSync(walFile), false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

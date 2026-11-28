@@ -93,86 +93,99 @@ function isLinkedPeriodCreationWake(inst: Instance, e: Entry): boolean {
 }
 
 // Positive fail-closed origin check: traces strictly backward (pred.seq < e.seq, zero cycles possible)
-// to verify that a wake, run, or expiry originates from a permitted terminal cause with no disallowed branch.
+// iteratively to verify that a wake, run, or expiry originates from a permitted terminal cause with no disallowed branch.
+function originPreds(inst: Instance, r: ReturnType<typeof ownerOf>, idx: OriginIndex, e: Entry): boolean | Entry[] {
+  if (e.op === 'wake') {
+    if (e.inst && e.inst !== inst.id) return isLinkedPeriodCreationWake(inst, e);
+    const rec = e.recovery as { run?: number; login?: string } | undefined;
+    if (!rec) return true;
+    const preds: Entry[] = [];
+    if (rec.run !== undefined) {
+      const pr = idx.runs.get(rec.run);
+      if (!pr || pr.seq >= e.seq) return false;
+      preds.push(pr);
+    }
+    if (typeof e.cause === 'number') {
+      const c = inst.log[e.cause - 1];
+      if (!c || c.seq >= e.seq) return false;
+      preds.push(c);
+    } else if (rec.login !== undefined && rec.run === undefined) {
+      const exp = inst.log.findLast(x => x.seq < e.seq && x.op === 'expired' && x.login === rec.login);
+      if (!exp) return false;
+      preds.push(exp);
+    }
+    return preds.length > 0 ? preds : false;
+  }
+  if (e.op === 'expired') {
+    const preds: Entry[] = [];
+    if (typeof e.cause === 'number') {
+      const c = inst.log[e.cause - 1];
+      if (!c || c.seq >= e.seq) return false;
+      preds.push(c);
+    }
+    if (typeof e.run === 'number') {
+      const pr = idx.runs.get(e.run);
+      if (!pr || pr.seq >= e.seq) return false;
+      preds.push(pr);
+    }
+    return preds.length > 0 ? preds : false;
+  }
+  if (e.op === 'done') {
+    const pr = typeof e.run === 'number' ? idx.runs.get(e.run) : undefined;
+    return pr && pr.seq < e.seq ? [pr] : false;
+  }
+  if (e.op === 'run') {
+    const prov = e.provenance as { cause?: number; inst?: string; recovery?: { run?: number } } | undefined;
+    if (prov?.inst && prov.inst !== inst.id) {
+      const c2 = typeof prov.cause === 'number' ? inst.log[prov.cause - 1] : undefined;
+      if (!c2 || !isLinkedPeriodCreationWake(inst, c2)) return false;
+    }
+    const preds: Entry[] = [];
+    if (typeof prov?.cause === 'number') {
+      const c = inst.log[prov.cause - 1];
+      if (!c || c.seq >= e.seq) return false;
+      preds.push(c);
+    }
+    if (prov?.recovery?.run !== undefined) {
+      const pr = idx.runs.get(prov.recovery.run);
+      if (!pr || pr.seq >= e.seq) return false;
+      preds.push(pr);
+    }
+    return preds.length > 0 ? preds : false;
+  }
+  if (isPerson(e)) {
+    if (e.by === r.by) return ['create', 'comment', 'upload', 'signoff', 'reject'].includes(e.op);
+    if (e.op === 'upload') return false;
+    if (e.op === 'comment' && Array.isArray(e.files) && e.files.length > 0) return false;
+    return ['comment', 'signoff', 'reject'].includes(e.op) && binds(inst, e, r.by, r) === 'answer';
+  }
+  return false;
+}
+
 function permittedOrigin(inst: Instance, start: Entry): boolean {
   const r = ownerOf(inst), idx = originIndex(inst, r);
-  const check = (e: Entry): boolean => {
-    const hit = idx.cache.get(e.seq);
-    if (hit !== undefined) return hit;
-    let ok = false;
-    if (e.op === 'wake') {
-      if (e.inst && e.inst !== inst.id) {
-        ok = isLinkedPeriodCreationWake(inst, e);
-      } else {
-        const rec = e.recovery as { run?: number; login?: string } | undefined;
-        if (!rec) {
-          ok = true;
-        } else {
-          const preds: Entry[] = [];
-          if (rec.run !== undefined) {
-            const pr = idx.runs.get(rec.run);
-            if (!pr || pr.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
-            preds.push(pr);
-          }
-          if (typeof e.cause === 'number') {
-            const c = inst.log[e.cause - 1];
-            if (!c || c.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
-            preds.push(c);
-          } else if (rec.login !== undefined && rec.run === undefined) {
-            const exp = inst.log.findLast(x => x.seq < e.seq && x.op === 'expired' && x.login === rec.login);
-            if (!exp) { idx.cache.set(e.seq, false); return false; }
-            preds.push(exp);
-          }
-          ok = preds.length > 0 && preds.every(check);
-        }
-      }
-    } else if (e.op === 'expired') {
-      const preds: Entry[] = [];
-      if (typeof e.cause === 'number') {
-        const c = inst.log[e.cause - 1];
-        if (!c || c.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
-        preds.push(c);
-      }
-      if (typeof e.run === 'number') {
-        const pr = idx.runs.get(e.run);
-        if (!pr || pr.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
-        preds.push(pr);
-      }
-      ok = preds.length > 0 && preds.every(check);
-    } else if (e.op === 'done') {
-      const pr = typeof e.run === 'number' ? idx.runs.get(e.run) : undefined;
-      ok = !!pr && pr.seq < e.seq && check(pr);
-    } else if (e.op === 'run') {
-      const prov = e.provenance as { cause?: number; inst?: string; recovery?: { run?: number } } | undefined;
-      if (prov?.inst && prov.inst !== inst.id) {
-        const c2 = typeof prov.cause === 'number' ? inst.log[prov.cause - 1] : undefined;
-        if (!c2 || !isLinkedPeriodCreationWake(inst, c2)) { idx.cache.set(e.seq, false); return false; }
-      }
-      const preds: Entry[] = [];
-      if (typeof prov?.cause === 'number') {
-        const c = inst.log[prov.cause - 1];
-        if (!c || c.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
-        preds.push(c);
-      }
-      if (prov?.recovery?.run !== undefined) {
-        const pr = idx.runs.get(prov.recovery.run);
-        if (!pr || pr.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
-        preds.push(pr);
-      }
-      ok = preds.length > 0 && preds.every(check);
-    } else if (isPerson(e)) {
-      if (e.by === r.by) {
-        ok = ['create', 'comment', 'upload', 'signoff', 'reject'].includes(e.op);
-      } else {
-        if (e.op === 'upload') ok = false;
-        else if (e.op === 'comment' && Array.isArray(e.files) && e.files.length > 0) ok = false;
-        else ok = ['comment', 'signoff', 'reject'].includes(e.op) && binds(inst, e, r.by, r) === 'answer';
-      }
+  const cached = idx.cache.get(start.seq);
+  if (cached !== undefined) return cached;
+  const stack: { e: Entry; preds?: Entry[] }[] = [{ e: start }];
+  while (stack.length) {
+    const top = stack.at(-1)!;
+    if (idx.cache.has(top.e.seq)) { stack.pop(); continue; }
+    if (!top.preds) {
+      const res = originPreds(inst, r, idx, top.e);
+      if (typeof res === 'boolean') { idx.cache.set(top.e.seq, res); stack.pop(); continue; }
+      top.preds = res;
     }
-    idx.cache.set(e.seq, ok);
-    return ok;
-  };
-  return check(start);
+    if (top.preds.some(p => idx.cache.get(p.seq) === false)) {
+      idx.cache.set(top.e.seq, false);
+      stack.pop();
+      continue;
+    }
+    const next = top.preds.find(p => !idx.cache.has(p.seq));
+    if (next) { stack.push({ e: next }); continue; }
+    idx.cache.set(top.e.seq, true);
+    stack.pop();
+  }
+  return idx.cache.get(start.seq) === true;
 }
 
 const disallowedOrigin = (inst: Instance, start: Entry) => !permittedOrigin(inst, start);

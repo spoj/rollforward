@@ -1005,7 +1005,9 @@ changes.on('change', (id: string) => {
     if (!w) { const t = tree(); w = t.workspaces[t.series[instance(id).seriesId].workspace]; }
     return w;
   };
-  for (const on of streams) on(id, workspace);
+  for (const on of streams) {
+    try { on(id, workspace); } catch (err) { console.error('event stream listener failed', err); }
+  }
 });
 
 function events(me: Me, req: IncomingMessage, res: ServerResponse) {
@@ -1141,13 +1143,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'correct'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
-  // Bind URL-addressed Close and Abandon to their pre-body admission authority (so ownership cannot change while streaming the body).
+  // Bind URL-addressed Close and Abandon to their pre-body admission authority (so membership/ownership cannot be acquired while streaming the body).
   let earlyCloseAuth: ReturnType<typeof mustOwnSeries> | undefined;
-  if (!run && req.method === 'POST' && kind === 'instances' && (action === 'close' || action === 'abandon')) {
+  if (!run && req.method === 'POST' && kind === 'instances' && (action === 'close' || action === 'abandon') && !other && !rest.length) {
     const tEarly = tree(), earlyInst = instance(id), sEarly = tEarly.series[earlyInst.seriesId];
-    if (sEarly && canSee(me, tEarly.workspaces[sEarly.workspace])) {
-      earlyCloseAuth = mustOwnSeries(me, earlyInst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', tEarly);
-    }
+    if (!sEarly) throw new HttpError(404, 'not found');
+    mustSee(me, tEarly.workspaces[sEarly.workspace]);
+    earlyCloseAuth = mustOwnSeries(me, earlyInst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', tEarly);
   }
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
   const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
@@ -1696,9 +1698,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (!action) {
     let snapDoc = inst.doc, prev: Awaited<ReturnType<typeof previous>> = null, itemSums: Record<string, string | undefined> = {}, matched = false;
     for (let attempt = 0; attempt < 5; attempt++) {
-      snapDoc = structuredClone(inst.doc);
-      itemSums = Object.fromEntries(await Promise.all(snapDoc.items.filter(i => i.file).map(async i => [i.id, await sha256(inst.dir, i.file!)])));
-      prev = await previous(inst, snapDoc.items, itemSums);
+      const snapHole = inst.hole, deletedNow = inst.doc.status === 'deleted' || snapHole;
+      snapDoc = deletedNow ? { rev: inst.doc.rev, status: 'deleted', items: [] } : structuredClone(inst.doc);
+      itemSums = deletedNow ? {} : Object.fromEntries(await Promise.all(snapDoc.items.filter(i => i.file).map(async i => [i.id, await sha256(inst.dir, i.file!)])));
+      prev = deletedNow ? null : await previous(inst, snapDoc.items, itemSums);
       // Revalidate credential and current workspace visibility immediately after async file/history reads.
       if (!run) {
         recheckRequest(req);
@@ -1706,7 +1709,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (!checkSeries) throw new HttpError(404, 'not found');
         mustSee(me, checkTree.workspaces[checkSeries.workspace]);
       }
-      if (inst.doc.rev === snapDoc.rev && inst.doc.status === snapDoc.status) { matched = true; break; }
+      const deletedAfter = inst.doc.status === 'deleted' || inst.hole;
+      if (inst.doc.rev === snapDoc.rev && deletedAfter === deletedNow && inst.hole === snapHole
+        && (deletedNow || (inst.doc.status === snapDoc.status && inst.doc.items.length === snapDoc.items.length))) {
+        matched = true;
+        break;
+      }
     }
     if (!matched) throw new HttpError(409, 'instance changed while reading; retry');
     // Build the entire instance detail payload from one synchronous snapshot after async file/history reads.
@@ -1953,9 +1961,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     inst.append('agent', 'commit', { run: run.n, message, commit: hash });
     return send(res, 200, `committed ${hash}`);
   } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close', 'abandon'].includes(action)) {
-    const closeBefore = !run && (action === 'close' || action === 'abandon')
-      ? (earlyCloseAuth ?? mustOwnSeries(me, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', t))
-      : undefined;
+    const closeBefore = !run && (action === 'close' || action === 'abandon') ? earlyCloseAuth : undefined;
+    if (!run && (action === 'close' || action === 'abandon') && !closeBefore)
+      throw new HttpError(403, 'close authority was not established at admission');
     const out = await inOrder(inst.id, async () => {
       const recheck = () => {
         recheckRequest(req);
@@ -2043,10 +2051,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         else {
           if (mine) throw new HttpError(409, 'wait for the run to end');
           const scopeLine = ask.execpolicy ? `ExecPolicy-Scope: ${JSON.stringify(ask.execpolicy)}` : '';
+          let snapMut = inst.mutated;
           await commit(inst.dir, who, [ask.text, scopeLine, note, `Signed-off-by: ${who.name} <${who.email}>`].filter(Boolean).join('\n\n'), undefined, {
+            beforeStage: () => { snapMut = inst.mutated; },
             allow: () => {
               if (recheck().mine) throw new HttpError(409, 'wait for the run to end');
               currentProposal();
+              if (inst.mutated !== snapMut) throw new HttpError(409, 'instance changed while signing off — retry');
             },
             onPublished: hash => {
               inst.append(by, 'signoff', { ...decision, commit: hash });
@@ -2084,8 +2095,11 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
           checkCloseAuthority(who);
         };
-        await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by, () => { allowClose(); return true; }));
-        cancelWakes([inst.id]);
+        try {
+          await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by, () => { allowClose(); return true; }));
+        } finally {
+          if (inst.doc.status === 'closed' || inst.doc.status === 'abandoned') cancelWakes([inst.id]);
+        }
         return 'ok';
       }
       throw new HttpError(404, `no action ${action}`);

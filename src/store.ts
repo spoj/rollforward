@@ -1,11 +1,10 @@
-import { execFileSync } from 'node:child_process';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
 import { appendMessage, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
-import { commit, committed, pack, rollbackRef, type Who } from './git.ts';
+import { commit, committed, pack, resolveMainSync, rollbackRef, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
 
@@ -229,7 +228,10 @@ export function openStore(dataRoot: string, beforeRepair?: () => void) {
     if (!lstatSync(screen).isFile() || readFileSync(screen, 'utf8') !== initialScreen) throw invalid;
     // Even a torn second row could be history; don't pass the tail repair map.
     const events = readEntries(source), [e] = events;
-    if (events.length !== 1 || e.seq !== 1 || e.op !== 'create' || Object.keys(e).length !== 4) throw invalid;
+    if (events.length !== 1 || e.seq !== 1 || e.op !== 'create'
+      || !Object.keys(e).every(k => ['seq', 'at', 'by', 'op', 'inst', 'schedule'].includes(k))
+      || (e.inst !== undefined && (typeof e.inst !== 'string' || !e.inst))
+      || (e.schedule !== undefined && (typeof e.schedule !== 'string' || !e.schedule))) throw invalid;
     if (projection) {
       const path = join(stage, projection);
       if (!lstatSync(path).isFile()) throw invalid;
@@ -367,7 +369,9 @@ export function keep(dir: string, folder: string, name: string, tmp: string): st
 function setMeta(id: string, meta: Meta) {
   replaceReadOnly(join(instanceDir(id), 'instance.json'), JSON.stringify(meta));
   index.set(id, meta);
-  changes.emit('change', 'tree');
+  const live = cache.get(id);
+  if (live) live.mutated++;
+  try { changes.emit('change', 'tree'); } catch (err) { console.error('change listener failed', err); }
 }
 
 function freeLabel(seriesId: string, label: string): string {
@@ -407,8 +411,8 @@ export function createInstance(seriesId: string, label: string, by: string, crea
   const inst = new Instance(dir);
   inst.syncLog();
   cache.set(id, inst);
-  changes.emit('change', 'tree');
-  changes.emit('change', id);
+  try { changes.emit('change', 'tree'); } catch (err) { console.error('change listener failed', err); }
+  try { changes.emit('change', id); } catch (err) { console.error('change listener failed', err); }
   return inst;
 }
 
@@ -426,6 +430,7 @@ export class Instance {
   // of a log thousands long.
   private copiedSeq: number;
   closing = false;
+  mutated = 0;
 
   constructor(dir: string, state?: { doc: Doc; log: Entry[] }) {
     this.dir = dir;
@@ -452,11 +457,16 @@ export class Instance {
     if (this.hole) return { seq: 0, at: new Date().toISOString(), by, op, ...fields };
     const s = ['upload', 'comment', 'signoff', 'reject'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
     const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === tree().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
-    if (instanceMessage(e)) return appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;
+    if (instanceMessage(e)) {
+      const m = appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e);
+      this.mutated++;
+      return m.entry;
+    }
     appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, Boolean(opts?.sync) || ['close', 'abandon'].includes(op));
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
     this.projection.update(e);
-    changes.emit('change', this.id);
+    this.mutated++;
+    try { changes.emit('change', this.id); } catch (err) { console.error('change listener failed', err); }
     return e;
   }
 
@@ -464,13 +474,16 @@ export class Instance {
     const rev = this.doc.rev + 1;
     replaceReadOnly(join(this.dir, 'screen.json'), JSON.stringify({ ...this.doc, rev }, null, 1));
     this.doc.rev = rev;
-    changes.emit('change', this.id);
+    this.mutated++;
+    try { changes.emit('change', this.id); } catch (err) { console.error('change listener failed', err); }
   }
 
   // Keeps a person's file under folder/ of upload/, read-only, under its own name made unique; answers its path in the instance.
   keep(name: string, tmp: string, folder = 'upload'): string {
     if (this.doc.status !== 'open') throw new HttpError(409, 'the instance was closed during the upload');
-    return keep(this.dir, folder, name, tmp);
+    const file = keep(this.dir, folder, name, tmp);
+    this.mutated++;
+    return file;
   }
 
   upload(by: string, name: string, tmp: string, sha256: string, pane: 'in' | 'out', onto: string | null, quiet: boolean): Entry {
@@ -503,13 +516,10 @@ export class Instance {
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.doc.status = 'closed';
     this.closing = true;
-    const prevHead = existsSync(join(this.dir, '.git')) ? (() => {
-      try { return execFileSync('git', ['rev-parse', '-q', '--verify', 'refs/heads/main'], { cwd: this.dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
-      catch { return ''; }
-    })() : '';
-    let hash = '', finalized = false;
+    let prevHead = '', hash = '', finalized = false;
     try {
       await committed(this.dir);
+      prevHead = resolveMainSync(this.dir);
       for (const i of this.doc.items) if (i.file !== null) {
         const fd = openFile(this.dir, i.file);
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
@@ -575,6 +585,7 @@ export class Instance {
     replaceFile(eventsFile(this.series(), this.id), jsonLines([e]), true);
     this.copiedSeq = 0;
     this.doc = { rev: this.doc.rev, status: 'deleted', items: [] };
+    this.mutated++;
     this.projection.update([e]);
     purgeMessages(this.series(), this.id, this.label, !!tree().series[this.seriesId]?.single);
     return e;
