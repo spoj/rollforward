@@ -239,10 +239,11 @@ test("a commit a restart cut leaves git's locks, which the next start clears for
 
 test('a run a restart cut ends as aborted, with what its calls cost so far, and its instance is woken to carry on', async () => {
   const cut = make('s8', 'cut');
-  cut.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(cut), upto: 1 });
+  const prompt = cut.append(alice, 'comment', { thread: 'c2', text: 'Go' });
+  cut.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(cut), upto: prompt.seq, provenance: { cause: prompt.seq } });
   cut.append('agent', 'call', { run: 1, name: 'openrouter', cost: 5 });
-  cut.append('server', 'done', { run: 1, aborted: false, seen: 1, cost: 5 });
-  cut.append('server', 'run', { run: 2, runner: alice, initiator: alice, authority: authority(cut), upto: 1 });
+  cut.append('server', 'done', { run: 1, aborted: false, seen: prompt.seq, cost: 5 });
+  cut.append('server', 'run', { run: 2, runner: alice, initiator: alice, authority: authority(cut), upto: prompt.seq, provenance: { cause: prompt.seq } });
   for (const c of [{ name: 'openrouter', cost: 0.25 }, { name: 'graph' }, { name: 'exa', cost: 0.5 }]) cut.append('agent', 'call', { run: 2, ...c });
   recover();
   assert.deepEqual(cut.log.slice(-2).map(e => [e.op, e.error ?? e.reason, e.cost]), [['done', 'a restart cut the run', 0.75], ['wake', 'A restart cut run 2; carry on', undefined]]);
@@ -252,7 +253,8 @@ test('a run a restart cut ends as aborted, with what its calls cost so far, and 
 
 test("a run cut by an owner-epoch change does not resume on restart even if its end was not logged",  async () => {
   const cut = make('s8', 'assigned as cut');
-  cut.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(cut), upto: 1 });
+  const prompt = cut.append(alice, 'comment', { thread: 'c2', text: 'Go' });
+  cut.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(cut), upto: prompt.seq, provenance: { cause: prompt.seq } });
   cut.append(alice, 'interrupt', { why: 'to revoke its series authority' });
   ownSeries('s8', alice, [], true);
   cut.append('server', 'authority', { owner: alice, epoch: authority(cut).epoch, workspace: 'w' });
@@ -276,7 +278,8 @@ test("an act just after a run ends, as its folder is committed, starts the next 
 test("an instance whose run met its runner's expired login carries on when they sign in again, once", async () => {
   ownSeries('s2', alice, ['m365:item:d1/i1'], true);
   const waits = createInstance('s2', 'waits', alice);
-  waits.append('server', 'expired', { login: 'm365', runner: alice, initiator: alice, authority: authority(waits) });
+  const wPrompt = waits.append(alice, 'comment', { thread: 'c2', text: 'Run it' });
+  waits.append('server', 'expired', { cause: wPrompt.seq, login: 'm365', runner: alice, initiator: alice, authority: authority(waits) });
   saveLogin(alice, { id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '', offers: [{ id: 'm365:item:d1/i1', name: 'Reports' }], expired: true });
   assert.ok(!waits.log.some(e => e.op === 'wake'), 'an expired login wakes nothing');
   saveLogin(alice, { id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '', offers: [{ id: 'm365:item:d1/i1', name: 'Reports' }] }, 'refresh');
@@ -336,8 +339,8 @@ test("unticking an expired login, or closing the instance, stops holding or waki
   ownSeries('s2', alice, [], true);
   const broke = make('s2', 'broke-key');
   saveLogin(alice, { id: 'openrouter', kind: 'key', name: 'OpenRouter', since: '', offers: [], enabled: true, expired: true }, 'sk');
-  broke.append(alice, 'comment', { thread: 'c2', text: 'Go' });
-  broke.append('server', 'expired', { login: 'openrouter', name: 'OpenRouter', runner: alice, initiator: alice, authority: authority(broke) });
+  const go = broke.append(alice, 'comment', { thread: 'c2', text: 'Go' });
+  broke.append('server', 'expired', { cause: go.seq, login: 'openrouter', name: 'OpenRouter', runner: alice, initiator: alice, authority: authority(broke) });
   assert.equal(held(broke, 'openrouter', alice), true);
   signOut(alice, 'openrouter');
   assert.equal(held(broke, 'openrouter', alice), false);
@@ -940,9 +943,13 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   assert.deepEqual(standing(sib, preUpgradeSiblingWake), { word: 'note', starts: false }, 'pre-upgrade sibling wake cannot start a run after upgrade');
   const selfWake = src.append('server', 'wake', { from: 'Work/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'self1' });
   assert.deepEqual(standing(src, selfWake), { word: 'runner', starts: true }, 'self-wake remains executable');
-  const created = createInstance('sstrict', '2026-12', 'agent');
+  const created = createInstance('sstrict', '2026-12', 'agent', { inst: src.id, schedule: 'new1' });
   const createWake = created.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'new1' });
-  assert.deepEqual(standing(created, createWake), { word: 'runner', starts: true }, 'new-period creation wake stays executable');
+  assert.deepEqual(standing(created, createWake), { word: 'runner', starts: true }, 'new-period creation wake linked to create record stays executable');
+  // Unlinked entry-2 wake on an agent-created instance (e.g. crash before initial wake, then a different sibling wakes it) is NOT executable!
+  const unlinked = createInstance('sstrict', '2026-12b', 'agent');
+  const spoofWake = unlinked.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'other' });
+  assert.deepEqual(standing(unlinked, spoofWake), { word: 'note', starts: false }, 'unlinked entry-2 sibling wake cannot spoof creation wake');
 
   // 2. Label-targeted sibling wake from an active run marks request: true and cannot overwrite the owner's pending schedule.
   const future1 = new Date(Date.now() + 86_400_000).toISOString();
@@ -1058,14 +1065,18 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
     assert.ok(Object.values(wakes().requests).some(r => r.series === 'sweekly' && r.target === wSib.id), 'occurrence #1 targeting existing sibling demotes to pending owner request');
     assert.equal(wakes().pending[weeklyRun.id]?.request, false, 'advanced weekly occurrence keeps request:false');
     assert.equal(wakes().pending[weeklyRun.id]?.label, '2026-11-29', 'weekly label advanced to next vacant dated period');
-    // Fire occurrence #2: genuinely vacant period 2026-11-29 is created and woken autonomously!
+    // Release fake active run so occurrence #2 actually executes its new period run!
+    active.delete('sweekly');
+    byToken.delete(fakeTok2);
     const wWk2 = readJson<ReturnType<typeof wakes>>('wakes.json', { pending: {}, fired: {}, requests: {} });
     wWk2.pending[weeklyRun.id].at = past;
     writeJson('wakes.json', wWk2);
     fire();
     const createdNext = labels('sweekly').find(l => l.label === '2026-11-29');
-    assert.ok(createdNext, 'occurrence #2 for genuinely vacant dated period creates and wakes new instance autonomously');
+    assert.ok(createdNext, 'occurrence #2 for genuinely vacant dated period creates new instance');
     assert.equal(standing(instance(createdNext!.id), instance(createdNext!.id).log[1])?.starts, true);
+    await settle();
+    assert.ok(instance(createdNext!.id).log.some(e => e.op === 'run'), 'occurrence #2 actually starts and executes its new period run');
   } finally {
     active.delete('sweekly');
     byToken.delete(fakeTok2);

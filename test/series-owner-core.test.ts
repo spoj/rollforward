@@ -252,7 +252,9 @@ test('a named-answer run keeps its initiator when a restart continues it', t => 
   const inst = fixture(t);
   consent([], true);
   const lease = authority(inst);
-  inst.append('server', 'run', { run: 1, runner: alice, initiator: bob, authority: lease });
+  const ask = inst.append('agent', 'comment', { thread: 'c2', text: 'Rate?', ask: 'question', to: bob, authorityOwner: alice, authorityEpoch: lease.epoch });
+  const ans = inst.append(bob, 'comment', { thread: 'c2', parent: ask.seq, text: '5%' });
+  inst.append('server', 'run', { run: 1, runner: alice, initiator: bob, authority: lease, provenance: { cause: ans.seq } });
   recover();
   const wake = inst.log.findLast(e => e.op === 'wake')!;
   assert.deepEqual(standing(inst, wake), { word: 'runner', starts: true });
@@ -263,8 +265,10 @@ for (const hadRun of [false, true]) for (const autonomous of [false, true]) test
   const inst = fixture(t);
   consent([], autonomous);
   const lease = authority(inst);
-  if (hadRun) inst.append('server', 'run', { run: 1, runner: alice, initiator: bob, authority: lease });
-  inst.append('server', 'expired', { login: 'entra', runner: alice, initiator: bob, authority: lease, ...(hadRun && { run: 1 }) });
+  const ask = inst.append('agent', 'comment', { thread: 'c2', text: 'Rate?', ask: 'question', to: bob, authorityOwner: alice, authorityEpoch: lease.epoch });
+  const ans = inst.append(bob, 'comment', { thread: 'c2', parent: ask.seq, text: '5%' });
+  if (hadRun) inst.append('server', 'run', { run: 1, runner: alice, initiator: bob, authority: lease, provenance: { cause: ans.seq } });
+  inst.append('server', 'expired', { cause: ans.seq, login: 'entra', runner: alice, initiator: bob, authority: lease, ...(hadRun && { run: 1 }) });
   assert.equal(held(inst, 'entra', alice), true);
   changes.emit('login', alice, 'entra', 'rollforward');
   const wake = inst.log.findLast(e => e.op === 'wake')!;

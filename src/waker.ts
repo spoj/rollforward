@@ -12,7 +12,7 @@ import { asPerson, can, users } from './auth.ts';
 import { websitesOf, type Browsers } from './browsers.ts';
 import { saveSeriesSettings, seriesSettings, type Authority } from './series.ts';
 import { pushed, skills } from './skills.ts';
-import { AGENT, commit, committed, forget } from './git.ts';
+import { AGENT, commit, committed, forget, reconcilePendingCommit } from './git.ts';
 import { authority, logins, ownerOf, runnerAt, sameAuthority } from './logins.ts';
 import { confirm } from './entra.ts';
 import { grants, pruneGrants } from './grants.ts';
@@ -71,102 +71,111 @@ function seenBefore(inst: Instance): number {
 const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?: string } | undefined)?.reason === 'oom';
 const isOpenOrClosing = (i: Instance) => i.doc.status === 'open' || i.closing;
 
-// Trace recovery/run provenance iteratively (visiting each seq at most once) and fail closed when an origin is disallowed
-// (sibling-instance wake, disallowed collaborator write such as a file-bearing reply, or unresolvable recovery ancestry).
-function disallowedOrigin(inst: Instance, start: Entry): boolean {
-  const r = ownerOf(inst), visited = new Set<number>(), stack: Entry[] = [start];
-  while (stack.length) {
-    const e = stack.pop()!;
-    if (visited.has(e.seq)) continue;
-    visited.add(e.seq);
+type OriginIndex = { len: number; epoch: number; by: string; runs: Map<number, Entry>; cache: Map<number, boolean> };
+const originCache = new WeakMap<Entry[], OriginIndex>();
+
+function originIndex(inst: Instance, r: ReturnType<typeof ownerOf>): OriginIndex {
+  let idx = originCache.get(inst.log);
+  if (!idx || idx.len !== inst.log.length || idx.epoch !== r.epoch || idx.by !== r.by) {
+    const runs = new Map<number, Entry>();
+    for (const e of inst.log) if (e.op === 'run' && typeof e.run === 'number') runs.set(e.run, e);
+    idx = { len: inst.log.length, epoch: r.epoch, by: r.by, runs, cache: new Map() };
+    originCache.set(inst.log, idx);
+  }
+  return idx;
+}
+
+function isLinkedPeriodCreationWake(inst: Instance, e: Entry): boolean {
+  const c = inst.log[0];
+  return e.op === 'wake' && e.seq === 2 && c?.op === 'create' && c.by === 'agent'
+    && typeof e.inst === 'string' && c.inst === e.inst
+    && (c.schedule === undefined || c.schedule === e.schedule);
+}
+
+// Positive fail-closed origin check: traces strictly backward (pred.seq < e.seq, zero cycles possible)
+// to verify that a wake, run, or expiry originates from a permitted terminal cause with no disallowed branch.
+function permittedOrigin(inst: Instance, start: Entry): boolean {
+  const r = ownerOf(inst), idx = originIndex(inst, r);
+  const check = (e: Entry): boolean => {
+    const hit = idx.cache.get(e.seq);
+    if (hit !== undefined) return hit;
+    let ok = false;
     if (e.op === 'wake') {
       if (e.inst && e.inst !== inst.id) {
-        if (!(e.seq === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent')) return true;
-        continue;
-      }
-      const rec = e.recovery as { run?: number; login?: string } | undefined;
-      if (rec) {
-        let traced = false;
-        if (rec.run !== undefined) {
-          const prevRun = inst.log.find(x => x.op === 'run' && x.run === rec.run);
-          if (!prevRun) return true;
-          stack.push(prevRun);
-          traced = true;
+        ok = isLinkedPeriodCreationWake(inst, e);
+      } else {
+        const rec = e.recovery as { run?: number; login?: string } | undefined;
+        if (!rec) {
+          ok = true;
+        } else {
+          const preds: Entry[] = [];
+          if (rec.run !== undefined) {
+            const pr = idx.runs.get(rec.run);
+            if (!pr || pr.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
+            preds.push(pr);
+          }
+          if (typeof e.cause === 'number') {
+            const c = inst.log[e.cause - 1];
+            if (!c || c.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
+            preds.push(c);
+          } else if (rec.login !== undefined && rec.run === undefined) {
+            const exp = inst.log.findLast(x => x.seq < e.seq && x.op === 'expired' && x.login === rec.login);
+            if (!exp) { idx.cache.set(e.seq, false); return false; }
+            preds.push(exp);
+          }
+          ok = preds.length > 0 && preds.every(check);
         }
-        if (typeof e.cause === 'number') {
-          const c = inst.log[e.cause - 1];
-          if (!c) return true;
-          stack.push(c);
-          traced = true;
-        } else if (rec.login !== undefined && rec.run === undefined) {
-          const hit = inst.log.findLast(x => x.seq < e.seq && x.op === 'expired' && x.login === rec.login);
-          if (!hit) return true;
-          stack.push(hit);
-          traced = true;
-        }
-        if (!traced) return true;
       }
-      continue;
-    }
-    if (e.op === 'expired') {
-      let traced = false;
+    } else if (e.op === 'expired') {
+      const preds: Entry[] = [];
       if (typeof e.cause === 'number') {
         const c = inst.log[e.cause - 1];
-        if (!c) return true;
-        stack.push(c);
-        traced = true;
+        if (!c || c.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
+        preds.push(c);
       }
-      if (e.run !== undefined) {
-        const prevRun = inst.log.find(x => x.op === 'run' && x.run === e.run);
-        if (!prevRun) return true;
-        stack.push(prevRun);
-        traced = true;
+      if (typeof e.run === 'number') {
+        const pr = idx.runs.get(e.run);
+        if (!pr || pr.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
+        preds.push(pr);
       }
-      if (!traced) {
-        if (e.initiator !== e.runner) return true;
-        // Legacy expired entry with no cause/run: inspect the latest prior wake/comment/upload/run before it.
-        const prior = inst.log.findLast(x => x.seq < e.seq && ['wake', 'run', 'comment', 'upload', 'signoff', 'reject'].includes(x.op));
-        if (prior && prior.by !== r.by) stack.push(prior);
-      }
-      continue;
-    }
-    if (e.op === 'done') {
-      if (e.run !== undefined) {
-        const prevRun = inst.log.find(x => x.op === 'run' && x.run === e.run);
-        if (!prevRun) return true;
-        stack.push(prevRun);
-      }
-      continue;
-    }
-    if (e.op === 'run') {
+      ok = preds.length > 0 && preds.every(check);
+    } else if (e.op === 'done') {
+      const pr = typeof e.run === 'number' ? idx.runs.get(e.run) : undefined;
+      ok = !!pr && pr.seq < e.seq && check(pr);
+    } else if (e.op === 'run') {
       const prov = e.provenance as { cause?: number; inst?: string; recovery?: { run?: number } } | undefined;
       if (prov?.inst && prov.inst !== inst.id) {
-        if (!(prov.cause === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent')) return true;
+        const c2 = typeof prov.cause === 'number' ? inst.log[prov.cause - 1] : undefined;
+        if (!c2 || !isLinkedPeriodCreationWake(inst, c2)) { idx.cache.set(e.seq, false); return false; }
       }
-      let traced = false;
+      const preds: Entry[] = [];
       if (typeof prov?.cause === 'number') {
         const c = inst.log[prov.cause - 1];
-        if (!c) return true;
-        stack.push(c);
-        traced = true;
+        if (!c || c.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
+        preds.push(c);
       }
       if (prov?.recovery?.run !== undefined) {
-        const prevRun = inst.log.find(x => x.op === 'run' && x.run === prov.recovery.run);
-        if (!prevRun) return true;
-        stack.push(prevRun);
-        traced = true;
+        const pr = idx.runs.get(prov.recovery.run);
+        if (!pr || pr.seq >= e.seq) { idx.cache.set(e.seq, false); return false; }
+        preds.push(pr);
       }
-      if (!traced && e.initiator !== e.runner) return true;
-      continue;
+      ok = preds.length > 0 && preds.every(check);
+    } else if (isPerson(e)) {
+      if (e.by === r.by) {
+        ok = ['create', 'comment', 'upload', 'signoff', 'reject'].includes(e.op);
+      } else {
+        if (e.op === 'upload') ok = false;
+        else if (e.op === 'comment' && Array.isArray(e.files) && e.files.length > 0) ok = false;
+        else ok = ['comment', 'signoff', 'reject'].includes(e.op) && binds(inst, e, r.by, r) === 'answer';
+      }
     }
-    if (isPerson(e) && e.by !== r.by) {
-      if (e.op === 'upload') return true;
-      if (e.op === 'comment' && Array.isArray(e.files) && e.files.length > 0) return true;
-      if (['comment', 'signoff', 'reject'].includes(e.op) && binds(inst, e, r.by, r) === 'note') return true;
-    }
-  }
-  return false;
+    idx.cache.set(e.seq, ok);
+    return ok;
+  };
+  return check(start);
 }
+
+const disallowedOrigin = (inst: Instance, start: Entry) => !permittedOrigin(inst, start);
 
 // Human acts carry the owner/epoch at append time; autonomous entries carry an immutable lease.
 export type Standing = { word: 'runner' | 'answer' | 'note'; starts: boolean };
@@ -991,7 +1000,8 @@ export function dropRequest(id: string, by: string, how: 'started' | 'dismissed'
 // Creation records its real actor; only an authorized wake can initiate execution.
 export function startWith(seriesId: string, label: string, by: string, wakes: Woken[]): Instance {
   if (instances(seriesId).filter(isOpenOrClosing).length >= MAX_OPEN) throw new HttpError(409, `${MAX_OPEN} instances of ${tree().series[seriesId].name} are open: a new one waits until one closes`);
-  return wakeWith(createInstance(seriesId, label, by), wakes);
+  const lead = wakes[0];
+  return wakeWith(createInstance(seriesId, label, by, lead?.inst ? { inst: lead.inst, schedule: lead.schedule } : undefined), wakes);
 }
 
 // Wakes an instance, each wake logged with who set it and its text, a note unless it's the owner's word (standing()).
@@ -1462,6 +1472,7 @@ export function recover() {
   if (terminal.length) cancelWakes(terminal);
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => !i.hole)) {
     for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock']) rmSync(join(inst.dir, '.git', f), { force: true });
+    reconcilePendingCommit(inst.dir, hash => inst.log.some(e => e.commit === hash));
     if (inst.doc.status !== 'open') continue;
     const run = inst.log.findLast(e => e.op === 'run' || e.op === 'done');
     if (run?.op === 'run') {

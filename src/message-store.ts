@@ -310,7 +310,7 @@ export function instanceProjection(dir: string, instance: string, path: string, 
   return p;
 }
 
-export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry): StoredMessage {
+export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, sync = false): StoredMessage {
   const b = book(dir), m = storedMessage(Math.max(b.floor, b.messages.at(-1)?.id ?? 0) + 1, anchor, entry);
   validateMessage(m, messagesFile(dir), true);
   const target = anchor.instance ? b.live.get(anchor.instance) : undefined;
@@ -322,7 +322,7 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry):
   const on = verdictTarget(entry);
   if (on !== undefined && b.notes.entries[on - 1]?.op !== 'note') throw new Error(`${dir}: verdict names no series note`);
   mkdirSync(dir, { recursive: true });
-  appendLine(messagesFile(dir), safeEntryJson(m), 0o600);
+  appendLine(messagesFile(dir), safeEntryJson(m), 0o600, sync || entry.op === 'signoff');
   b.messages.push(m);
   indexMessage(b, m);
   p?.update(entry);

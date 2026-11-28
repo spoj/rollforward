@@ -21,8 +21,8 @@ for (const after of ['nothing', 'comment', 'quiet']) test(`restart during an int
   ownSeries('s', alice, [], true);
   const inst = createInstance('s', 'Interrupted', alice);
   t.after(async () => { await committed(inst.dir); rmSync(root, { recursive: true, force: true }); });
-  inst.append(alice, 'comment', { text: 'Work.' });
-  inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst) });
+  const first = inst.append(alice, 'comment', { text: 'Work.' });
+  inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst), upto: first.seq, provenance: { cause: first.seq } });
   inst.append(alice, 'interrupt');
   if (after !== 'nothing') inst.append(alice, 'comment', { text: 'Next instruction.', ...(after === 'quiet' && { quiet: true }) });
   recover();

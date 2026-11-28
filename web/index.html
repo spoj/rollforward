@@ -943,8 +943,9 @@ function postHtml(t, p, depth, flat = false) {
   const kids = flat ? [] : t.posts.filter(k => k.under === p.seq), open = editable(), off = data.run ? ' disabled title="Available when the run ends"' : '';
   // An ask from before questions and proposals, ask true, may have been either.
   const proposal = p.ask === 'proposal' || p.ask === true, kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
-  const decided = t.posts.some(k => k.on === p.seq || (p.ask === true && k.seq > p.seq && k.op === 'comment' && !k.informs && (k.under === p.seq || k.parent === undefined)))
-    || data.log.some(k => k.seq > p.seq && k.thread === p.thread && k.parent === undefined && k.on === undefined && (k.op === 'resolve' || k.op === 'signoff'));
+  const serverKnown = Array.isArray(data.decidableProposals);
+  const decided = !serverKnown && (t.posts.some(k => k.on === p.seq)
+    || data.log.some(k => k.seq > p.seq && k.thread === p.thread && k.parent === undefined && k.on === undefined && (k.op === 'resolve' || k.op === 'signoff')));
   const decides = open && proposal && canDecideProposal(p) && p.seq > copied() && !p.withdrawn && !decided, since = decides && data.log.filter(e => e.op === 'run' && e.seq > p.seq).length;
   const chip = `<span class="note-state">${noteChip(data.noteStates?.[`c${p.seq}`])}</span>`;
   const long = !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12), all = n => t.posts.filter(k => k.under === n).reduce((c, k) => c + 1 + all(k.seq), 0);

@@ -283,13 +283,18 @@ test('uploads and comment attachments are refused if their person loses workspac
         }
       } finally { release(); }
       assert.equal((await request).status, expectedStatus, `${action} (${mode})`);
-      await new Promise(r => setTimeout(r, 150));
       assert.deepEqual(readdirSync(join(root, '.tmp')), []);
       assert.deepEqual(readdirSync(join(root, 'instances', id, 'upload')), []);
-      const head = spawnSync('git', ['rev-parse', '-q', '--verify', 'refs/heads/main'], { cwd: join(root, 'instances', id), encoding: 'utf8' });
-      assert.notEqual(head.status, 0, `${action} (${mode}) leaves no git HEAD commit (loose or packed)`);
       assert.equal((await json(`/api/instances/${id}`)).log.some((e: { op: string }) => e.op === 'upload' || e.op === 'attach'), false);
     }
+    // Drain the instance's Git queue via a legitimate close and confirm zero refused files/commits ever entered Git history.
+    if ((await json(`/api/instances/${id}`)).owner.by !== bob)
+      assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
+    assert.equal((await call('POST', `/api/instances/${id}/close`, JSON.stringify({ quiet: true }), b)).status, 200);
+    const commits = spawnSync('git', ['rev-list', '--count', 'refs/heads/main'], { cwd: join(root, 'instances', id), encoding: 'utf8' });
+    assert.equal(commits.stdout.trim(), '1', `${action}: only the final close commit exists in Git history`);
+    const tracked = spawnSync('git', ['ls-tree', '-r', '--name-only', 'refs/heads/main'], { cwd: join(root, 'instances', id), encoding: 'utf8' }).stdout;
+    assert.doesNotMatch(tracked, /transfer-still-visible|epoch-roundtrip|remove-visibility/, `${action}: refused bodies never entered Git tree`);
   });
   assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [], force: true }))).status, 200);

@@ -225,7 +225,8 @@ test('startup skips authority workspace heal and preserves execution state when 
     { by: owner, op: 'create' },
     { by: owner, op: 'authority', owner, epoch: 2, workspace: 'src' },
     { by: owner, op: 'move', from: 'Source/Run', to: 'Dest/Run' },
-    { by: 'server', op: 'run', run: 1, runner: owner, initiator: owner, authority: { version: 1, owner, epoch: 2, workspace: 'dest', logins: [], autonomous: true }, upto: 3 },
+    { by: owner, op: 'comment', thread: 'c4', text: 'Run after move', authorityOwner: owner, authorityEpoch: 2 },
+    { by: 'server', op: 'run', run: 1, runner: owner, initiator: owner, authority: { version: 1, owner, epoch: 2, workspace: 'dest', logins: [], autonomous: true }, upto: 4, provenance: { cause: 4 } },
   ]);
   // 3. Server-written wake-check stop after stale boundary must NOT be hidden.
   writeInst('i-check', 's-check', [

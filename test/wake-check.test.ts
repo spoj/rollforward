@@ -604,7 +604,7 @@ test('series-level wake-check stop retention is isolated per series across works
 
   // Seed 20 prior stops in NoisyWs and fire 2 more real stops so NoisyWs trims past 20.
   const wakesFile = join(root, '.rf', 'wakes.json');
-  const w = JSON.parse(readFileSync(wakesFile, 'utf8'));
+  const w = existsSync(wakesFile) ? JSON.parse(readFileSync(wakesFile, 'utf8')) : { version: 2, pending: {}, fired: {}, requests: {} };
   w.checks = w.checks ?? [];
   for (let i = 1; i <= 20; i++) {
     w.checks.push({
@@ -639,7 +639,7 @@ print(json.dumps({'decision': 'continue', 'message': 'run check finished'}))
   const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   nextConfirmation = async () => { started.resolve(); await resume.promise; };
   const wakesFile = join(root, '.rf', 'wakes.json');
-  const w = JSON.parse(readFileSync(wakesFile, 'utf8'));
+  const w = existsSync(wakesFile) ? JSON.parse(readFileSync(wakesFile, 'utf8')) : { version: 2, pending: {}, fired: {}, requests: {} };
   w.pending['run_late_sib'] = {
     target: sid, at: iso(250), label: '2026-07-08', from: 'Test/RunMidSibling/2026-07-01',
     inst: authorId, request: false, check, text: 'start next week',

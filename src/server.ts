@@ -251,13 +251,13 @@ function watched(me: Me, id: string, site: string): { browsers: Browsers; id: st
   return { browsers: a!.browsers!, id: b };
 }
 
-function waits(inst: Instance, workspace: string, settings = seriesSettings(inst.series())): { who: string; e: Entry }[] {
+function waits(inst: Instance, workspace: string, settings = seriesSettings(inst.series()), wsObj?: Workspace, us?: Record<string, User>): { who: string; e: Entry }[] {
   if (inst.doc.status !== 'open') return [];
-  const by = settings.owner ?? '', a = active.get(inst.seriesId), ws = tree().workspaces[workspace];
+  const by = settings.owner ?? '', a = active.get(inst.seriesId), ws = wsObj ?? tree().workspaces[workspace];
   return waitsOn(inst, by, seen(by).at[inst.id] ?? 0, a?.inst === inst ? a.seen : 0, { epoch: settings.epoch, workspace })
     .filter(({ who, e }) => {
       if (e.by !== 'agent' || !e.ask || who === by) return true;
-      const p = asPerson(who);
+      const p = asPerson(who, us ? us[who] : undefined);
       return !!p && (!ws || canSee(p, ws));
     });
 }
@@ -307,12 +307,14 @@ const estimatedOf = (i: Instance) => i.log.slice(i.log.findLastIndex(e => e.op =
 
 // The page lists every instance after each step of a run, so this reads the owner from the series' settings, which a listing reads
 // once for all of a series' instances, not ownerOf's whole tree.json.
-function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
-  const email = me.email, by = settings.owner ?? '';
-  const key = `${i.log.length}:${i.doc.rev}:${JSON.stringify(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
+function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8), wsObj?: Workspace, us?: Record<string, User>) {
+  const email = me.email, by = settings.owner ?? '', ws = wsObj ?? tree().workspaces[workspace];
+  const recipState = [...new Set(i.log.filter(e => e.by === 'agent' && e.ask && typeof e.to === 'string' && e.to !== by).map(e => e.to as string))]
+    .sort().map(to => { const p = asPerson(to, us ? us[to] : undefined); return `${to}:${p && (!ws || canSee(p, ws)) ? 1 : 0}`; }).join(',');
+  const key = `${i.log.length}:${i.doc.rev}:${JSON.stringify(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}:${recipState}`;
   const news = i.log.findLast(e => e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)), s = seen(email);
   let k = kept.get(i);
-  if (k?.key !== key) kept.set(i, k = { key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note', ...(isPerson(e) && { from: e.by, started: e.op === 'create' }) })), owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i), corrections: i.log.filter(e => e.op === 'correction').length,
+  if (k?.key !== key) kept.set(i, k = { key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings, ws, us).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note', ...(isPerson(e) && { from: e.by, started: e.op === 'create' }) })), owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i), corrections: i.log.filter(e => e.op === 'correction').length,
     wrong: i.log.filter(e => e.op === 'correction' && e.kind === 'wrong').map(e => e.at),
     refused: i.log.filter(e => e.op === 'browser' && e.hosts).map(e => ({ at: e.at, run: e.run as number, site: e.site as string, login: e.login as string, ...(typeof e.siteId === 'string' && { siteId: e.siteId }), hosts: e.hosts as Record<string, number> })) });
   return {
@@ -405,7 +407,7 @@ function listing(me: Me) {
         wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: openNotes(discussion.notes).length,
         noteNotices: s.archived || w.archived ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
         requests: Object.entries(w8.requests).filter(([, r]) => r.series === sid).map(([id, r]) => ({ id, ...r, who: asked(r) })),
-        instances: periods.map(i => summary(i, me, id, w8, settings, wakesFor)),
+        instances: periods.map(i => summary(i, me, id, w8, settings, wakesFor, w, us)),
       };
     });
 
@@ -1139,6 +1141,14 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'correct'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
+  // Bind URL-addressed Close and Abandon to their pre-body admission authority (so ownership cannot change while streaming the body).
+  let earlyCloseAuth: ReturnType<typeof mustOwnSeries> | undefined;
+  if (!run && req.method === 'POST' && kind === 'instances' && (action === 'close' || action === 'abandon')) {
+    const tEarly = tree(), earlyInst = instance(id), sEarly = tEarly.series[earlyInst.seriesId];
+    if (sEarly && canSee(me, tEarly.workspaces[sEarly.workspace])) {
+      earlyCloseAuth = mustOwnSeries(me, earlyInst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', tEarly);
+    }
+  }
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
   const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
   if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
@@ -1228,7 +1238,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (!run) {
       mustSee(me, within);
       const targetSid = kind === 'series' ? id : kind === 'instances' ? instance(id).seriesId : kind === 'requests' ? wakes().requests[id]?.series : undefined;
-      const isInstanceWrite = kind === 'instances' || (kind === 'series' && req.method === 'POST' && !action) || (kind === 'requests' && req.method === 'POST');
+      const isInstanceWrite = kind === 'instances' || (kind === 'series' && req.method === 'POST' && (!action || action === 'instances')) || (kind === 'requests' && req.method === 'POST');
       if (targetSid && isInstanceWrite && !seriesSettings(seriesDir(targetSid)).owner) {
         throw new HttpError(403, `${noOwnerHint(within)}; leave feedback or requests in Series Notes`);
       }
@@ -1684,7 +1694,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (!action && !verifyOnly) see(by, inst.id, inst.log.at(-1)!.seq);
   // Each entry's standing, by its seq, a note's entry saying note too; and whether a comment of yours would start a run now.
   if (!action) {
-    let snapDoc = inst.doc, prev: Awaited<ReturnType<typeof previous>> = null, itemSums: Record<string, string | undefined> = {};
+    let snapDoc = inst.doc, prev: Awaited<ReturnType<typeof previous>> = null, itemSums: Record<string, string | undefined> = {}, matched = false;
     for (let attempt = 0; attempt < 5; attempt++) {
       snapDoc = structuredClone(inst.doc);
       itemSums = Object.fromEntries(await Promise.all(snapDoc.items.filter(i => i.file).map(async i => [i.id, await sha256(inst.dir, i.file!)])));
@@ -1696,12 +1706,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (!checkSeries) throw new HttpError(404, 'not found');
         mustSee(me, checkTree.workspaces[checkSeries.workspace]);
       }
-      if (inst.doc.rev === snapDoc.rev && inst.doc.status === snapDoc.status) break;
+      if (inst.doc.rev === snapDoc.rev && inst.doc.status === snapDoc.status) { matched = true; break; }
     }
+    if (!matched) throw new HttpError(409, 'instance changed while reading; retry');
     // Build the entire instance detail payload from one synchronous snapshot after async file/history reads.
     const liveTree = tree(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), liveMine = liveActive?.inst === inst ? liveActive : undefined;
-    const openNow = inst.doc.status === 'open';
-    if (snapDoc.status !== inst.doc.status) snapDoc.status = inst.doc.status;
+    const openNow = snapDoc.status === 'open';
     const who = owner(inst), current = { ...who, workspace: s.workspace };
     const said = new Map(inst.log.flatMap(e => { const st = standing(inst, e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
@@ -1944,7 +1954,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     return send(res, 200, `committed ${hash}`);
   } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close', 'abandon'].includes(action)) {
     const closeBefore = !run && (action === 'close' || action === 'abandon')
-      ? mustOwnSeries(me, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', t)
+      ? (earlyCloseAuth ?? mustOwnSeries(me, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it', t))
       : undefined;
     const out = await inOrder(inst.id, async () => {
       const recheck = () => {
@@ -2074,7 +2084,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
           checkCloseAuthority(who);
         };
-        await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by));
+        await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by, () => { allowClose(); return true; }));
         cancelWakes([inst.id]);
         return 'ok';
       }

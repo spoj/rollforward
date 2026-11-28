@@ -1,10 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
 import { appendMessage, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
-import { commit, committed, pack, type Who } from './git.ts';
+import { commit, committed, pack, rollbackRef, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
 
@@ -376,14 +377,14 @@ function freeLabel(seriesId: string, label: string): string {
 }
 
 // A new instance starts empty. Its creator is recorded separately from its series owner.
-export function createInstance(seriesId: string, label: string, by: string): Instance {
+export function createInstance(seriesId: string, label: string, by: string, createdBy?: { inst?: string; schedule?: string }): Instance {
   const name = freeLabel(seriesId, label), id = newId(), stage = join(root, '.tmp', id), dir = instanceDir(id), meta = { label: name, series: seriesId };
   const book = seriesDir(seriesId), source = eventsFile(book, id), events = dirname(dirname(source)), scratch = dirname(stage);
   if (!existsSync(book)) startMessageStore(book);
   messagesAt(book);
   mkdirSync(scratch, { recursive: true });
   mkdirSync(stage);
-  const create = jsonLines([{ seq: 1, at: new Date().toISOString(), by, op: 'create' }]);
+  const create = jsonLines([{ seq: 1, at: new Date().toISOString(), by, op: 'create', ...(createdBy?.inst && { inst: createdBy.inst }), ...(createdBy?.schedule && { schedule: createdBy.schedule }) }]);
   try {
     for (const name of createFolders) mkdirSync(join(stage, name));
     writeFileSync(join(stage, 'instance.json'), JSON.stringify(meta), { mode: 0o444, flush: true });
@@ -502,7 +503,11 @@ export class Instance {
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.doc.status = 'closed';
     this.closing = true;
-    let published = false;
+    const prevHead = existsSync(join(this.dir, '.git')) ? (() => {
+      try { return execFileSync('git', ['rev-parse', '-q', '--verify', 'refs/heads/main'], { cwd: this.dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
+      catch { return ''; }
+    })() : '';
+    let hash = '', finalized = false;
     try {
       await committed(this.dir);
       for (const i of this.doc.items) if (i.file !== null) {
@@ -510,25 +515,38 @@ export class Instance {
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
         closeSync(fd);
       }
-      await commit(this.dir, by, `Close ${this.label}`, undefined, {
+      hash = await commit(this.dir, by, `Close ${this.label}`, undefined, allow ? {
         allow: () => {
           if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-          allow?.();
+          allow();
         },
-        onPublished: hash => {
-          this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) });
-          this.save();
-          published = true;
-        },
-      });
+      } : undefined);
+      await pack(this.dir);
+      if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
+      if (allow) {
+        try {
+          allow();
+        } catch (e) {
+          if (hash) try { rollbackRef(this.dir, prevHead, hash); } catch {}
+          throw e;
+        }
+      }
+      // Persist the terminal audit event durably before screen.json: once logged, the close is final and never rolls back or reopens.
+      try {
+        this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) }, { sync: true });
+      } catch (e) {
+        if (hash) try { rollbackRef(this.dir, prevHead, hash); } catch {}
+        throw e;
+      }
+      finalized = true;
+      this.closing = false;
+      this.save();
     } catch (e) {
-      if (!published && !this.hole) this.doc.status = 'open';
+      if (!finalized && !this.hole) this.doc.status = 'open';
       throw e;
     } finally {
       this.closing = false;
     }
-    // Packing runs after the close commit and log entry are durable so pack errors never desync or reopen a closed record.
-    await pack(this.dir).catch(() => {});
   }
 
   async abandon(by: string, guard?: () => boolean): Promise<boolean> {
@@ -542,7 +560,7 @@ export class Instance {
     if (guard && !guard()) return false;
     this.doc.status = 'abandoned';
     try {
-      this.append(by, 'abandon');
+      this.append(by, 'abandon', {}, { sync: true });
     } catch (e) {
       if (!this.hole) this.doc.status = 'open';
       throw e;
