@@ -404,8 +404,8 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   );
   assert.equal(findCurrentEpochApproval(log, { owner: 'bob@demo.test', workspace: 'w', safe: mailDesc.safe }).approved, true);
   assert.equal(findCurrentEpochApproval(log, { owner: 'bob@demo.test', workspace: 'w', safe: mailDesc.safe }).approvalRef, 'c6');
-  // Consuming c6 once exhausts maxUses=1:
-  log.push({ seq: 8, at: '2026-11-01T00:05:10Z', by: 'agent', op: 'call', run: 2, name: 'graph', method: 'POST', path: '/v1.0/me/sendMail', status: 202, bytes: 0, policy: { decisionId: 'd', mode: 'enforce', action: 'allow', ruleId: 'graph_send_mail_approved', policyVersion: 'v1', approvalRef: 'c6' } });
+  // Consuming c6 once via pre-flight `send` exhausts maxUses=1:
+  log.push({ seq: 8, at: '2026-11-01T00:05:10Z', by: 'agent', op: 'send', run: 2, name: 'graph', method: 'POST', path: '/v1.0/me/sendMail', approvalRef: 'c6', decisionId: 'd' });
   assert.equal(findCurrentEpochApproval(log, { owner: 'bob@demo.test', workspace: 'w', safe: mailDesc.safe }).approved, false, 'consumed single-use approval cannot unlock a 2nd call');
 });
 

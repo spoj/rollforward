@@ -72,6 +72,8 @@ export type SafeRequestProjection = {
   isWrite: boolean
   hdr?: Record<string, string>
   hdrConflict?: true
+  overrideInvalid?: true
+  overrideDowngrade?: true
   dest?: string
   from?: string
   reqType?: string
@@ -2606,8 +2608,9 @@ export function buildApiRequestDescriptor(opts: {
   connectionType?: 'graph' | 'databricks' | 'service' | 'link'
   linkProvenance?: { sourceType?: string; linkKind?: 'upload_session' | 'download' | 'redirect' }
   hmacKey?: Buffer
-  seq: number
+  seq?: number
   method: string
+  methods?: SemanticMethodInfo
   url: URL
   headers: Record<string, string | string[] | undefined>
   rawBody?: Buffer
@@ -2618,7 +2621,7 @@ export function buildApiRequestDescriptor(opts: {
   vault?: SecretVault
 }): { descriptor: RequestDescriptor; methods: SemanticMethodInfo } {
   const projection = opts.projection ?? 'semantic'
-  const methods = parseSemanticMethods(opts.method, opts.headers, opts.vault)
+  const methods = opts.methods ?? parseSemanticMethods(opts.method, opts.headers, opts.vault)
   const san = sanitizeUrl(opts.url, { projection, vault: opts.vault })
   const reqType = normalizeContentType(
     typeof opts.headers['content-type'] === 'string' ? opts.headers['content-type'] : undefined,
@@ -2672,7 +2675,7 @@ export function buildApiRequestDescriptor(opts: {
     extractorV: EXTRACTOR_V,
     surface: 'api',
     target: { connection: opts.connection },
-    seq: opts.seq,
+    seq: opts.seq ?? 0,
     t: new Date().toISOString(),
     kind: 'http',
     scheme: san.scheme,
@@ -2685,6 +2688,8 @@ export function buildApiRequestDescriptor(opts: {
     isWrite,
     ...(methods.hdr && { hdr: methods.hdr }),
     ...(methods.hdrConflict && { hdrConflict: true as const }),
+    ...(methods.invalidOrConflictingOverride && { overrideInvalid: true as const }),
+    ...(methods.attemptedDowngrade && { overrideDowngrade: true as const }),
     ...(reqType && { reqType }),
     ...(declaredBytes !== undefined && { declaredBytes }),
     prefixBytes: prefixBuf.length,

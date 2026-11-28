@@ -693,7 +693,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     let prefixTee: { chunks: Buffer[]; bytes: number; truncated: boolean } | undefined;
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
-    let reservedApproval: { key: string; decisionId: string } | undefined;
     if (!s) {
       const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
       const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
@@ -744,8 +743,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         connection: name,
         connectionType,
         ...(linkProvenance && { linkProvenance }),
-        seq: (a.inst.log?.length ?? 0) + 1,
         method,
+        methods: parsedMethods,
         url: descUrl,
         headers: req.headers,
         rawBody: effectiveRaw,
@@ -759,17 +758,13 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? tree().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
       const admissionAtSeq = Array.isArray(a.inst.log) ? (a.inst.log.at(-1)?.seq ?? 0) : 0;
-      const decision = await defaultExecPolicy.evaluate(descriptor, {
+      const decision = defaultExecPolicy.evaluate(descriptor, {
         log: Array.isArray(a.inst.log) ? a.inst.log : undefined,
         uptoSeq: admissionAtSeq,
         epoch: runAuth?.epoch,
         owner: instOwner,
         workspace: instWorkspace,
-        instKey: a.inst.dir,
       });
-      if (decision.reservationKey) {
-        reservedApproval = { key: decision.reservationKey, decisionId: decision.decisionId };
-      }
       const compact = { ...compactDecision(decision), atSeq: admissionAtSeq };
       auditMeta = {
         ...(methods.effectiveMethod !== method && { effectiveMethod: methods.effectiveMethod }),
@@ -784,29 +779,12 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         policy: compact,
       };
       if (decision.mode === 'enforce' && decision.action !== 'allow') {
-        if (reservedApproval) {
-          defaultExecPolicy.releaseApprovalReservation(reservedApproval.key, reservedApproval.decisionId);
-          reservedApproval = undefined;
-        }
         log(403, 0, { refused: `blocked by policy: ${decision.ruleId}` });
         if (res.headersSent) return void res.destroy();
         // Enforce-mode refusal returns ruleId + decisionId only (never reasoning oracle text) and closes connection cleanly.
         if (jsonApi) res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(`${JSON.stringify({ error: { code: 'rf_policy', ruleId: decision.ruleId, decisionId: decision.decisionId } })}\n`);
         else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`blocked by policy: ${decision.ruleId} (decisionId=${decision.decisionId})\n`);
         return;
-      }
-      // Recheck authority after any async execpolicy wait before emitting send or opening upstream.
-      try {
-        if (a.stopped) throw new HttpError(409, 'run stopped');
-        lender(a.inst, a.n);
-        if (offer) use(a.inst, a.n, offer);
-        if (link) use(a.inst, a.n, link.offer);
-      } catch (e) {
-        if (reservedApproval) {
-          defaultExecPolicy.releaseApprovalReservation(reservedApproval.key, reservedApproval.decisionId);
-          reservedApproval = undefined;
-        }
-        throw e;
       }
       if (body === undefined && !prefixChunks && isWrite) {
         prefixTee = { chunks: [], bytes: 0, truncated: false };
@@ -816,30 +794,18 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     if (!s && isWrite) {
       if (c?.type === 'service') digest = { hash: createHash('sha256'), size: 0 };
       const hasApproval = Boolean(auditMeta?.policy?.approvalRef);
-      // Durably fsync approval-bearing `send` records BEFORE dialing upstream so host crashes cannot restore spent uses;
-      // if persistence fails, upstream is never dialed and the in-memory reservation is cleanly released.
-      try {
-        sent = a.inst.append('agent', 'send', {
-          run: a.n, name, method, path,
-          ...(auditMeta?.effectiveMethod && { effectiveMethod: auditMeta.effectiveMethod }),
-          ...(hasApproval && {
-            approvalRef: auditMeta!.policy!.approvalRef,
-            decisionId: auditMeta!.policy!.decisionId,
-          }),
-        }, hasApproval ? { sync: true } : undefined).seq;
-      } finally {
-        if (reservedApproval) {
-          defaultExecPolicy.releaseApprovalReservation(reservedApproval.key, reservedApproval.decisionId);
-          reservedApproval = undefined;
-        }
-      }
+      // Durably fsync approval-bearing `send` records BEFORE dialing upstream so host crashes cannot restore spent uses.
+      sent = a.inst.append('agent', 'send', {
+        run: a.n, name, method, path,
+        ...(auditMeta?.effectiveMethod && { effectiveMethod: auditMeta.effectiveMethod }),
+        ...(hasApproval && {
+          approvalRef: auditMeta!.policy!.approvalRef,
+          decisionId: auditMeta!.policy!.decisionId,
+        }),
+      }, hasApproval ? { sync: true } : undefined).seq;
       sending.add(req);
-    } else {
-      if (reservedApproval) {
-        defaultExecPolicy.releaseApprovalReservation(reservedApproval.key, reservedApproval.decisionId);
-        reservedApproval = undefined;
-      }
-      if (s) sending.add(req);
+    } else if (s) {
+      sending.add(req);
     }
     const doneWork = Promise.withResolvers<void>();
     if (s || sent !== undefined) {

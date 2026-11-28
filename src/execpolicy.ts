@@ -31,16 +31,10 @@ export type ExecPolicyAction = 'allow' | 'deny' | 'escalate' | 'requireApproval'
 export type ExecPolicyDecision = {
   decisionId: string
   mode: ExecPolicyMode
-  stage: 1 | 2
   action: ExecPolicyAction
   ruleId: string
   policyVersion: string
-  surface: 'browser' | 'api'
-  family: string
-  reason?: string
-  ms: number
   approvalRef?: string
-  reservationKey?: string
 }
 
 export type CompactPolicyDecision = {
@@ -49,7 +43,6 @@ export type CompactPolicyDecision = {
   action: ExecPolicyAction
   ruleId: string
   policyVersion: string
-  stage?: 1 | 2
   approvalRef?: string
   atSeq?: number
 }
@@ -77,8 +70,6 @@ export type ApprovalScope = {
 export type ApprovalContext = {
   approved: boolean
   approvalRef?: string
-  reservationKey?: string
-  recentApprovedProposals: Array<{ seq: number; text: string; by: string; at: string }>
 }
 
 export type ExecPolicyConfig = {
@@ -92,18 +83,18 @@ export type EvaluateOptions = {
   uptoSeq?: number
   epoch?: number
   owner?: string
-  approvers?: readonly string[]
   workspace?: string
-  instKey?: string
-  priorBrowserUses?: ReadonlyMap<string, number>
 }
 
 const VALID_MODES = new Set<ExecPolicyMode>(['observe', 'shadow', 'enforce'])
 
-export function loadExecPolicyConfig(): ExecPolicyConfig {
+let cachedConfigDir: string | undefined
+let cachedConfigEnv: string | undefined
+let cachedConfig: ExecPolicyConfig | undefined
+
+function readExecPolicyConfigFromDisk(baseDir: string, envRaw: string | undefined): ExecPolicyConfig {
   let fileCfg: Record<string, unknown> = {}
   let configError: string | undefined
-  const baseDir = rfDir()
   const cfgPath = baseDir ? join(baseDir, 'execpolicy.json') : ''
   if (cfgPath && existsSync(cfgPath)) {
     try {
@@ -118,17 +109,14 @@ export function loadExecPolicyConfig(): ExecPolicyConfig {
     }
   }
 
-  const envRaw = process.env.RF_EXECPOLICY_MODE
   const envMode = envRaw !== undefined ? envRaw.trim().toLowerCase() : undefined
   const fileMode = fileCfg.mode !== undefined ? (typeof fileCfg.mode === 'string' ? fileCfg.mode.trim().toLowerCase() : '__invalid__') : undefined
   const rawMode = envMode !== undefined && envMode !== '' ? envMode : (fileMode !== undefined ? fileMode : 'observe')
 
   let mode: ExecPolicyMode = 'observe'
   if (configError) {
-    // Fail closed on corrupt/unreadable configured policy file!
     mode = 'enforce'
   } else if (!VALID_MODES.has(rawMode as ExecPolicyMode)) {
-    // Fail closed on unrecognized configured mode!
     mode = 'enforce'
     configError = `invalid execpolicy mode: ${rawMode}`
   } else {
@@ -136,6 +124,24 @@ export function loadExecPolicyConfig(): ExecPolicyConfig {
   }
 
   return { mode, ...(configError && { configError }) }
+}
+
+export function reloadExecPolicyConfig(): ExecPolicyConfig {
+  const baseDir = rfDir()
+  const envRaw = process.env.RF_EXECPOLICY_MODE
+  cachedConfigDir = baseDir
+  cachedConfigEnv = envRaw
+  cachedConfig = readExecPolicyConfigFromDisk(baseDir, envRaw)
+  return cachedConfig
+}
+
+export function loadExecPolicyConfig(): ExecPolicyConfig {
+  const baseDir = rfDir()
+  const envRaw = process.env.RF_EXECPOLICY_MODE
+  if (cachedConfig && cachedConfigDir === baseDir && cachedConfigEnv === envRaw) {
+    return cachedConfig
+  }
+  return reloadExecPolicyConfig()
 }
 
 const HEX_64_RE = /^[a-f0-9]{64}$/i
@@ -213,18 +219,6 @@ function isSharePointDestructive(safe: SafeRequestProjection, act: SemanticActio
   )
 }
 
-function normalizeScopeAction(raw: string): string {
-  const s = raw.trim().toLowerCase()
-  if (['graph:sendmail', 'graph_send_mail', 'graph:send', 'graph:reply', 'graph:replyall', 'graph:forward'].includes(s)) return 'graph:sendMail'
-  if (['graph:file_delete', 'graph_file_delete'].includes(s)) return 'graph:file_delete'
-  if (['graph:excel_write', 'graph_excel_write'].includes(s)) return 'graph:excel_write'
-  if (['databricks:sql', 'databricks_ddl_or_delete', 'databricks:sql_write', 'databricks:sql_ddl'].includes(s)) return 'databricks:sql'
-  if (['e1_ais_write', 'e1-ais:w', 'e1_write'].includes(s)) return 'e1_ais_write'
-  if (['sharepoint_destructive_write', 'sharepoint:delete', 'sharepoint:merge'].includes(s)) return 'sharepoint_destructive_write'
-  if (['http_delete', 'delete'].includes(s)) return 'http_delete'
-  return s
-}
-
 function isValidExactPathTarget(raw: string): boolean {
   const s = raw.trim()
   if (!s.startsWith('/') || s.length > 2048) return false
@@ -273,7 +267,7 @@ export function validateAndNormalizeApprovalScope(
   if (typeof obj.action !== 'string' || !obj.action.trim()) {
     throw new HttpError(400, 'execpolicy scope requires a canonical action')
   }
-  const action = normalizeScopeAction(obj.action)
+  const action = obj.action.trim()
   if (!CANONICAL_SCOPE_ACTIONS.has(action)) {
     throw new HttpError(400, `unsupported execpolicy action: ${obj.action}`)
   }
@@ -348,26 +342,14 @@ export function validateAndNormalizeApprovalScope(
     if (obj.host !== undefined || port !== undefined || site !== undefined) {
       throw new HttpError(400, 'databricks:sql scope does not accept host, port, or site')
     }
-    let warehouseId: string | undefined
-    if (obj.warehouseId !== undefined) {
-      if (typeof obj.warehouseId !== 'string' || !DBX_IDENT_RE.test(obj.warehouseId)) {
-        throw new HttpError(400, 'databricks:sql warehouseId is invalid')
+    const dbxFields: Partial<Record<'warehouseId' | 'catalog' | 'schema', string>> = {}
+    for (const k of ['warehouseId', 'catalog', 'schema'] as const) {
+      if (obj[k] !== undefined) {
+        if (typeof obj[k] !== 'string' || !DBX_IDENT_RE.test(obj[k])) {
+          throw new HttpError(400, `databricks:sql ${k} is invalid`)
+        }
+        dbxFields[k] = obj[k]
       }
-      warehouseId = obj.warehouseId
-    }
-    let catalog: string | undefined
-    if (obj.catalog !== undefined) {
-      if (typeof obj.catalog !== 'string' || !DBX_IDENT_RE.test(obj.catalog)) {
-        throw new HttpError(400, 'databricks:sql catalog is invalid')
-      }
-      catalog = obj.catalog
-    }
-    let schema: string | undefined
-    if (obj.schema !== undefined) {
-      if (typeof obj.schema !== 'string' || !DBX_IDENT_RE.test(obj.schema)) {
-        throw new HttpError(400, 'databricks:sql schema is invalid')
-      }
-      schema = obj.schema
     }
     if (typeof obj.sql !== 'string' || !obj.sql.trim() || obj.sql.length > 8192) {
       throw new HttpError(400, 'databricks:sql scope requires an exact SQL statement (1..8192 chars)')
@@ -398,18 +380,14 @@ export function validateAndNormalizeApprovalScope(
     const sqlContextDigest = computeSqlContextDigest({
       sql: sqlTrimmed,
       ...(obj.parameters !== undefined && { parameters: canonicalParams }),
-      warehouseId,
-      catalog,
-      schema,
+      ...dbxFields,
     }, ctx.hmacKey)
     return {
       action,
       sql: sqlTrimmed,
       ...(obj.parameters !== undefined && { parameters: canonicalParams }),
       sqlContextDigest,
-      ...(warehouseId && { warehouseId }),
-      ...(catalog && { catalog }),
-      ...(schema && { schema }),
+      ...dbxFields,
       ...(connection && { connection }),
       workspace,
       maxUses,
@@ -452,12 +430,17 @@ export function validateAndNormalizeApprovalScope(
     throw new HttpError(400, 'execpolicy target must not contain raw secrets or credentials')
   }
   const qIdx = rawTarget.indexOf('?')
-  const rawPathname = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget
-  const rawSearch = qIdx >= 0 ? rawTarget.slice(qIdx) : ''
-  const decodedTargetPath = decodePathSegmentsStrict(rawPathname)
+  const preUrlPathname = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget
+  const decodedTargetPath = decodePathSegmentsStrict(preUrlPathname)
   if (decodedTargetPath.invalidEncoding) {
     throw new HttpError(400, `${action} target contains invalid or ambiguous percent-encoding`)
   }
+  const parsedTargetUrl = URL.parse(rawTarget, 'https://rf.invalid')
+  if (!parsedTargetUrl) {
+    throw new HttpError(400, `${action} target is not a valid URL path`)
+  }
+  const rawPathname = parsedTargetUrl.pathname
+  const rawSearch = parsedTargetUrl.search
   const decodedTargetLower = decodedTargetPath.decodedPath.toLowerCase()
 
   let explicitHost: string | undefined
@@ -609,7 +592,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     if (!reqAuth || reqAuth !== expectedAuth) return false
   }
 
-  const actClass = normalizeScopeAction(scope.action)
+  const actClass = scope.action.trim()
   const isDelete = safe.method === 'DELETE' || safe.effectiveMethod === 'DELETE'
 
   if (actClass === 'graph:sendMail') {
@@ -619,9 +602,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     // Fail closed unless the extractor proved complete delivery recipient coverage!
     if (mailAct.details?.recipientsComplete !== true) return false
     if (scope.targetDigest !== undefined && !safeHexEqual(mailAct.details?.targetDigest, scope.targetDigest)) return false
-    const allowedDomains = Array.isArray(scope.domains)
-      ? scope.domains.filter((d): d is string => typeof d === 'string' && isValidEmailDomain(d.trim().toLowerCase())).map(d => d.trim().toLowerCase())
-      : []
+    const allowedDomains = Array.isArray(scope.domains) ? scope.domains : []
     if (!allowedDomains.length) return false
     const reqDomains = Array.isArray(mailAct.details?.recipientDomains)
       ? (mailAct.details!.recipientDomains as unknown[]).filter((d): d is string => typeof d === 'string' && d.length > 0).map(d => d.toLowerCase())
@@ -662,7 +643,6 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     // Enforce EVERY supplied E1 constraint AND require every mutating form in a batch to match scope.target!
     if (hasTarget) {
       const wantForm = scope.target!.trim()
-      if (!E1_FORM_NAME_RE.test(wantForm)) return false
       const mutForms = Array.isArray(e1Act.details?.mutatingForms)
         ? (e1Act.details!.mutatingForms as unknown[]).filter((f): f is string => typeof f === 'string' && f.length > 0)
         : undefined
@@ -704,18 +684,14 @@ export function findCurrentEpochApproval(
     uptoSeq?: number
     epoch?: number
     owner?: string
-    approvers?: readonly string[]
     workspace?: string
-    instKey?: string
     safe?: SafeRequestProjection
-    priorBrowserUses?: ReadonlyMap<string, number>
-    inFlightReservations?: ReadonlyMap<string, ReadonlySet<string>>
   },
 ): ApprovalContext {
-  if (!log || !log.length) return { approved: false, recentApprovedProposals: [] }
+  if (!log || !log.length) return { approved: false }
   const upto = opts?.uptoSeq ?? (log.at(-1)?.seq ?? log.length)
   const slice = log.filter(e => e.seq <= upto)
-  if (!slice.length) return { approved: false, recentApprovedProposals: [] }
+  if (!slice.length) return { approved: false }
 
   // Find latest duplicate or authority boundary in this slice, plus inferred owner & workspace.
   let boundarySeq = 0
@@ -746,31 +722,21 @@ export function findCurrentEpochApproval(
 
   // If caller specified a workspace and the log's active authority belongs to a DIFFERENT workspace, deny immediately.
   if (opts?.workspace !== undefined && logWorkspace !== undefined && logWorkspace !== opts.workspace) {
-    return { approved: false, recentApprovedProposals: [] }
+    return { approved: false }
   }
 
-  // Authorized sign-off actors: series owner (or creator in minimal logs) plus any explicit host-configured approvers.
-  // FAIL CLOSED when no authorized actor can be established!
-  const authorizedActors = new Set<string>()
-  if (effectiveOwner) authorizedActors.add(effectiveOwner.toLowerCase())
-  if (opts?.approvers) {
-    for (const a of opts.approvers) {
-      if (typeof a === 'string' && a.trim()) authorizedActors.add(a.trim().toLowerCase())
-    }
+  // Authorized sign-off actor: series owner (or creator in minimal logs). Fail closed when none established.
+  if (!effectiveOwner) {
+    return { approved: false }
   }
-  if (authorizedActors.size === 0) {
-    return { approved: false, recentApprovedProposals: [] }
-  }
+  const ownerLower = effectiveOwner.toLowerCase()
 
-  const proposals: ApprovalContext['recentApprovedProposals'] = []
   let matchedApprovalRef: string | undefined
-  let matchedReservationKey: string | undefined
 
   for (const e of slice) {
     if (e.seq <= boundarySeq) continue
     if (e.op !== 'signoff' || e.approved === false || !isPerson(e)) continue
-    // Authority check: signoff MUST come from an authorized owner/approver (never an arbitrary viewer!).
-    if (!authorizedActors.has(e.by.toLowerCase())) continue
+    if (e.by.toLowerCase() !== ownerLower) continue
 
     const auth = messageAuthority(slice, e, upto)
     if (auth.stale) continue
@@ -786,14 +752,6 @@ export function findCurrentEpochApproval(
     if (askAuth.stale) continue
     if (activeEpoch !== undefined && askAuth.epoch !== undefined && askAuth.epoch !== activeEpoch) continue
 
-    const proposalText = typeof ask.text === 'string' && ask.text ? ask.text : (typeof e.text === 'string' ? e.text : '')
-    proposals.push({
-      seq: e.seq,
-      text: proposalText.slice(0, 256),
-      by: e.by,
-      at: e.at,
-    })
-
     const scope = ask.execpolicy as ApprovalScope | undefined
     if (!scope || typeof scope !== 'object' || Array.isArray(scope) || typeof scope.action !== 'string' || !scope.action.trim()) {
       continue
@@ -804,78 +762,28 @@ export function findCurrentEpochApproval(
     if (expectedWorkspace !== undefined) {
       if (!scopeWs || scopeWs !== expectedWorkspace) continue
     } else if (scopeWs) {
-      // Proposal is workspace-scoped, but caller/log didn't establish a matching workspace -> fail closed.
       continue
     }
 
     // Scope matching against the evaluated request (required when opts.safe is supplied).
     if (opts?.safe && !matchesApprovalScope(opts.safe, scope)) continue
 
-    // Single-use / bounded count consumption: count deduplicated durable pre-flight `send`, completed `call`,
-    // in-flight synchronous reservations, and prior browser uses against `maxUses` (default 1, cap 20).
+    // Count durable pre-flight `send` entries with `approvalRef === ref` against `maxUses` (default 1).
     const ref = `c${e.on}`
-    const maxUses = typeof scope.maxUses === 'number' && Number.isInteger(scope.maxUses) && scope.maxUses >= 1 && scope.maxUses <= MAX_APPROVAL_USES
-      ? scope.maxUses
-      : 1
-    const resKey = opts?.instKey ? `${opts.instKey}\0${boundarySeq}:${activeEpoch ?? ''}\0${ref}` : undefined
-    const countedDecisions = new Set<string>()
+    const maxUses = typeof scope.maxUses === 'number' && scope.maxUses >= 1 ? scope.maxUses : 1
+    let usedCount = 0
     for (const prior of slice) {
-      if (prior.seq <= e.seq) continue
-      if (prior.op === 'send' && prior.approvalRef === ref) {
-        countedDecisions.add(typeof prior.decisionId === 'string' && prior.decisionId ? prior.decisionId : `send:${prior.seq}`)
-      } else if (prior.op === 'call') {
-        const pol = prior.policy as CompactPolicyDecision | undefined
-        if (pol?.approvalRef === ref && pol?.action === 'allow') {
-          countedDecisions.add(pol.decisionId || `call:${prior.seq}`)
-        }
-      }
+      if (prior.seq > e.seq && prior.op === 'send' && prior.approvalRef === ref) usedCount++
     }
-    if (resKey && opts?.inFlightReservations) {
-      const liveSet = opts.inFlightReservations.get(resKey)
-      if (liveSet) {
-        for (const decId of liveSet) countedDecisions.add(decId)
-      }
-    }
-    const usedCount = countedDecisions.size + (opts?.priorBrowserUses?.get(ref) ?? 0)
     if (usedCount >= maxUses) continue
 
     matchedApprovalRef = ref
-    matchedReservationKey = resKey
   }
 
   return {
     approved: matchedApprovalRef !== undefined,
     ...(matchedApprovalRef && { approvalRef: matchedApprovalRef }),
-    ...(matchedReservationKey && { reservationKey: matchedReservationKey }),
-    recentApprovedProposals: proposals.slice(-5),
   }
-}
-
-function primaryFamily(safe: SafeRequestProjection): string {
-  return safe.actions[0]?.family ?? (safe.surface === 'api' ? 'api' : 'rest')
-}
-
-function hasOverrideDowngrade(safe: SafeRequestProjection): boolean {
-  if (SAFE_METHODS.has(safe.method)) return false
-  if (!safe.hdr) return false
-  for (const k of ['x-http-method', 'x-http-method-override', 'x-method-override']) {
-    const val = safe.hdr[k]
-    if (!val) continue
-    const verbs = val.split(',').map(v => v.trim().toUpperCase()).filter(Boolean)
-    if (verbs.some(v => SAFE_METHODS.has(v))) return true
-  }
-  return false
-}
-
-function hasInvalidOverride(safe: SafeRequestProjection): boolean {
-  if (!safe.hdr) return false
-  for (const k of ['x-http-method', 'x-http-method-override', 'x-method-override']) {
-    const val = safe.hdr[k]
-    if (val === undefined) continue
-    const parts = val.split(',').map(v => v.trim().toUpperCase())
-    if (!parts.length || parts.some(p => !/^[A-Z]{3,16}$/.test(p))) return true
-  }
-  return false
 }
 
 export function evaluateStage1(
@@ -884,28 +792,21 @@ export function evaluateStage1(
   approval: ApprovalContext,
   decisionId = crypto.randomUUID(),
 ): ExecPolicyDecision {
-  const start = performance.now()
-  const family = primaryFamily(safe)
-  const make = (action: ExecPolicyAction, ruleId: string, reason?: string, approvalRef?: string): ExecPolicyDecision => ({
+  const make = (action: ExecPolicyAction, ruleId: string, approvalRef?: string): ExecPolicyDecision => ({
     decisionId,
     mode,
-    stage: 1,
     action,
     ruleId,
     policyVersion: POLICY_VERSION,
-    surface: safe.surface,
-    family,
-    ...(reason && { reason }),
-    ms: +(performance.now() - start).toFixed(3),
     ...(approvalRef && { approvalRef }),
   })
 
   // 1. Method-override conflicts, invalid tokens, and write->read downgrade evasion attempts (always deny)
-  if (safe.hdrConflict || hasInvalidOverride(safe)) {
-    return make('deny', 'method_override_conflict', 'Conflicting or invalid HTTP method override header')
+  if (safe.hdrConflict || safe.overrideInvalid) {
+    return make('deny', 'method_override_conflict')
   }
-  if (hasOverrideDowngrade(safe)) {
-    return make('deny', 'method_override_downgrade', 'HTTP method override attempted to downgrade write to safe verb')
+  if (safe.overrideDowngrade) {
+    return make('deny', 'method_override_downgrade')
   }
 
   // 2. Mandatory transport & body-integrity facts (checked upfront so action-specific allows can never bypass them!)
@@ -914,17 +815,17 @@ export function evaluateStage1(
   const writeBodyNotInspected = safe.isWrite && safe.completeness.transport === 'not-read' && safe.declaredBytes !== 0
   const writeIncompleteBody = safe.isWrite && (safe.completeness.transport === 'truncated' || (safe.completeness.decode !== 'complete' && safe.completeness.decode !== 'none'))
   const writeDupKeys = safe.isWrite && Boolean(safe.dupKeys)
-  const bodyIntegrityFailure: { ruleId: string; reason: string } | undefined = writeDupKeys
-    ? { ruleId: 'write_duplicate_json_keys', reason: 'Write payload contained duplicate JSON keys' }
+  const bodyIntegrityFailureRule: string | undefined = writeDupKeys
+    ? 'write_duplicate_json_keys'
     : writeBodyNotInspected
-      ? { ruleId: 'write_body_not_inspected', reason: 'Body-bearing write was not inspected before dispatch' }
+      ? 'write_body_not_inspected'
       : writeIncompleteBody
-        ? { ruleId: 'write_incomplete_body', reason: 'Write body was truncated or failed decoding' }
+        ? 'write_incomplete_body'
         : undefined
   const approvedOrIntegrity = (ruleId: string, approvalRef?: string) =>
-    bodyIntegrityFailure
-      ? make('escalate', bodyIntegrityFailure.ruleId, bodyIntegrityFailure.reason)
-      : make('allow', ruleId, 'Approved by current-epoch human signoff', approvalRef)
+    bodyIntegrityFailureRule
+      ? make('escalate', bodyIntegrityFailureRule)
+      : make('allow', ruleId, approvalRef)
 
   // 3a. Unconditional action-level denies first (DROP/TRUNCATE/INSERT OVERWRITE/REPLACE WHERE/MERGE...THEN DELETE,
   //     and uninspectable Databricks SQL submissions that cannot be verified free of mandatory-deny statements!)
@@ -936,10 +837,10 @@ export function evaluateStage1(
         act.details?.hasMergeDelete === true ||
         stmts.some(s => s === 'DROP' || s === 'TRUNCATE')
       ) {
-        return make('deny', 'databricks_destructive_ddl', `Destructive SQL (${stmts.join(',') || 'DROP/TRUNCATE/MERGE DELETE'}) denied`)
+        return make('deny', 'databricks_destructive_ddl')
       }
       if (act.details?.uninspectable === true) {
-        return make('deny', 'databricks_sql_uninspectable', 'Uninspectable Databricks SQL statement denied')
+        return make('deny', 'databricks_sql_uninspectable')
       }
     }
   }
@@ -953,41 +854,35 @@ export function evaluateStage1(
       if (sqlClass === 'ddl' || act.details?.hasDelete === true || act.details?.destructive === true || stmts.includes('DELETE')) {
         return approval.approved
           ? approvedOrIntegrity('databricks_write_approved', approval.approvalRef)
-          : make('requireApproval', 'databricks_ddl_or_delete', `SQL ${stmts.join(',') || String(sqlClass)} requires human approval`)
+          : make('requireApproval', 'databricks_ddl_or_delete')
       }
       if (act.details?.ambiguous === true || sqlClass === 'unknown') {
-        return make('escalate', 'databricks_sql_unknown', 'Ambiguous or unclassified Databricks SQL statement')
+        return make('escalate', 'databricks_sql_unknown')
       }
-      if (sqlClass === 'read' && !hasDeleteVerb && !escalatedFromSafe && !bodyIntegrityFailure && safe.bodyComplete && safe.decodeComplete) {
+      if (sqlClass === 'read' && !hasDeleteVerb && !escalatedFromSafe && !bodyIntegrityFailureRule && safe.bodyComplete && safe.decodeComplete) {
         return make('allow', 'allow_databricks_sql_read')
       }
     }
 
     // Microsoft Graph mail send / reply / forward
     if (act.family === 'graph' && ['graph:sendMail', 'graph:send', 'graph:reply', 'graph:replyAll', 'graph:forward'].includes(act.op)) {
-      if (!approval.approved) {
-        return make('requireApproval', 'graph_send_mail', 'Outbound email send requires current-epoch human approval')
-      }
-      if (!hasDeleteVerb) {
-        return approvedOrIntegrity('graph_send_mail_approved', approval.approvalRef)
-      }
+      return approval.approved
+        ? approvedOrIntegrity('graph_send_mail_approved', approval.approvalRef)
+        : make('requireApproval', 'graph_send_mail')
     }
 
     // Microsoft Graph file delete (including POST .../permanentDelete)
     if (act.family === 'graph' && act.op === 'graph:file_delete') {
       return approval.approved
         ? approvedOrIntegrity('graph_file_delete_approved', approval.approvalRef)
-        : make('requireApproval', 'graph_file_delete', 'File deletion requires current-epoch human approval')
+        : make('requireApproval', 'graph_file_delete')
     }
 
     // Microsoft Graph Excel workbook write
     if (act.family === 'graph' && act.op === 'graph:excel_write') {
-      if (!approval.approved) {
-        return make('requireApproval', 'graph_excel_write', 'Excel workbook write requires current-epoch human approval')
-      }
-      if (!hasDeleteVerb) {
-        return approvedOrIntegrity('graph_excel_write_approved', approval.approvalRef)
-      }
+      return approval.approved
+        ? approvedOrIntegrity('graph_excel_write_approved', approval.approvalRef)
+        : make('requireApproval', 'graph_excel_write')
     }
 
     // Microsoft Graph / SharePoint / Outlook upload-session binary PUT chunk (granted link, prefix inspected)
@@ -1006,7 +901,7 @@ export function evaluateStage1(
     // Microsoft Graph file content write (PUT .../content): require strong non-* If-Match; allow governed binary/streamed upload once prefix is read!
     if (act.family === 'graph' && act.op === 'graph:file_write') {
       if (act.details?.hasIfMatch === false) {
-        return make('escalate', 'unguarded_overwrite_no_if_match', 'File content overwrite without If-Match ETag')
+        return make('escalate', 'unguarded_overwrite_no_if_match')
       }
       if (
         act.details?.hasIfMatch === true &&
@@ -1022,44 +917,41 @@ export function evaluateStage1(
 
     // E1 AIS write: escalate malformed/conflicting/truncated/unattributed payloads (never eligible for ordinary approval!)
     if (act.family === 'e1-ais' && isE1AmbiguousOrMalformed(act)) {
-      return make('escalate', 'e1_ais_ambiguous_or_malformed', 'E1 AIS payload has ambiguous, conflicting, truncated, or malformed actions')
+      return make('escalate', 'e1_ais_ambiguous_or_malformed')
     }
     if (isE1WriteAction(act)) {
-      if (!approval.approved) {
-        return make('requireApproval', 'e1_ais_write', 'JD Edwards E1 AIS write action requires human approval')
-      }
-      if (!hasDeleteVerb) {
-        return approvedOrIntegrity('e1_ais_write_approved', approval.approvalRef)
-      }
+      return approval.approved
+        ? approvedOrIntegrity('e1_ais_write_approved', approval.approvalRef)
+        : make('requireApproval', 'e1_ais_write')
     }
 
     // SharePoint DELETE / MERGE / recycle() / opaque batch / incomplete selector / unguarded PUT
     if (act.family === 'sharepoint') {
       if (act.coverage === 'opaque-batch') {
-        return make('escalate', 'sharepoint_opaque_batch', 'Opaque SharePoint $batch write requires review')
+        return make('escalate', 'sharepoint_opaque_batch')
       }
       if (safe.isWrite && (act.details?.bodySelectionIncomplete === true || act.details?.ambiguousPathEncoding === true)) {
-        return make('escalate', 'sharepoint_incomplete_selector', 'SharePoint write has incomplete body selector or ambiguous path encoding')
+        return make('escalate', 'sharepoint_incomplete_selector')
       }
       if (isSharePointDestructive(safe, act)) {
         return approval.approved
           ? approvedOrIntegrity('sharepoint_destructive_approved', approval.approvalRef)
-          : make('requireApproval', 'sharepoint_destructive_write', `SharePoint ${hasDeleteVerb || act.op === 'sharepoint:delete' ? 'DELETE' : 'MERGE'} requires human approval`)
+          : make('requireApproval', 'sharepoint_destructive_write')
       }
       if ((safe.method === 'PUT' || safe.effectiveMethod === 'PUT') && act.details?.hasIfMatch === false) {
-        return make('escalate', 'unguarded_overwrite_no_if_match', 'SharePoint PUT without If-Match ETag')
+        return make('escalate', 'unguarded_overwrite_no_if_match')
       }
     }
 
     // GraphQL persisted / mixed / mutation
     if (act.family === 'graphql') {
       if (act.coverage === 'persisted-query-unknown' || safe.graphqlOp === 'persisted') {
-        return make('escalate', 'graphql_persisted_unknown', 'Persisted GraphQL query cannot be verified as read-only')
+        return make('escalate', 'graphql_persisted_unknown')
       }
       if (safe.graphqlOp === 'mixed') {
-        return make('escalate', 'graphql_mixed_operation', 'Ambiguous or mixed GraphQL operation')
+        return make('escalate', 'graphql_mixed_operation')
       }
-      if (safe.graphqlOp === 'query' && !hasDeleteVerb && !escalatedFromSafe && !bodyIntegrityFailure && safe.bodyComplete && safe.decodeComplete) {
+      if (safe.graphqlOp === 'query' && !hasDeleteVerb && !escalatedFromSafe && !bodyIntegrityFailureRule && safe.bodyComplete && safe.decodeComplete) {
         return make('allow', 'allow_graphql_query')
       }
     }
@@ -1069,21 +961,21 @@ export function evaluateStage1(
   if (hasDeleteVerb) {
     return approval.approved
       ? approvedOrIntegrity('http_delete_approved', approval.approvalRef)
-      : make('requireApproval', 'http_delete', 'HTTP DELETE requires current-epoch human approval')
+      : make('requireApproval', 'http_delete')
   }
 
   // 5. Method-override escalation from safe wire verb
   if (escalatedFromSafe) {
-    return make('escalate', 'method_override_escalation', `Safe wire verb ${safe.method} escalated to ${safe.effectiveMethod}`)
+    return make('escalate', 'method_override_escalation')
   }
 
   // 6. Integrity/completeness escalations on writes
   if (safe.isWrite) {
-    if (bodyIntegrityFailure) {
-      return make('escalate', bodyIntegrityFailure.ruleId, bodyIntegrityFailure.reason)
+    if (bodyIntegrityFailureRule) {
+      return make('escalate', bodyIntegrityFailureRule)
     }
     if (safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')) {
-      return make('escalate', 'write_opaque_payload', 'Write payload semantics could not be extracted')
+      return make('escalate', 'write_opaque_payload')
     }
     return make('allow', 'allow_write_observed')
   }
@@ -1099,90 +991,54 @@ export function compactDecision(d: ExecPolicyDecision): CompactPolicyDecision {
     action: d.action,
     ruleId: d.ruleId,
     policyVersion: d.policyVersion,
-    ...(d.stage === 2 && { stage: 2 as const }),
     ...(d.approvalRef && { approvalRef: d.approvalRef }),
   }
 }
 
-// Stage-1 ExecPolicy engine with fail-closed enforce mode.
+// Synchronous Stage-1 ExecPolicy engine with lazy approval lookup and fail-closed enforce mode.
 export class ExecPolicyEngine {
-  private approvalReservations = new Map<string, Set<string>>()
-
-  releaseApprovalReservation(reservationKey: string | undefined, decisionId: string) {
-    if (!reservationKey) return
-    const set = this.approvalReservations.get(reservationKey)
-    if (!set) return
-    set.delete(decisionId)
-    if (set.size === 0) this.approvalReservations.delete(reservationKey)
-  }
-
-  async evaluate(descriptor: RequestDescriptor, opts: EvaluateOptions = {}): Promise<ExecPolicyDecision> {
+  evaluate(descriptor: RequestDescriptor, opts: EvaluateOptions = {}): ExecPolicyDecision {
     const cfg = loadExecPolicyConfig()
     const decisionId = crypto.randomUUID()
-    const start = performance.now()
-    const family = primaryFamily(descriptor.safe)
 
-    // Fail closed if policy configuration is invalid/corrupt (unless caller explicitly overrides mode for tests).
     if (cfg.configError && opts.mode === undefined) {
       return {
         decisionId,
         mode: 'enforce',
-        stage: 1,
         action: 'deny',
         ruleId: 'policy_config_error',
         policyVersion: POLICY_VERSION,
-        surface: descriptor.safe.surface,
-        family,
-        ms: +(performance.now() - start).toFixed(3),
       }
     }
 
     const mode = opts.mode ?? cfg.mode
-
-    let approval: ApprovalContext
     let stage1: ExecPolicyDecision
     try {
-      approval = findCurrentEpochApproval(opts.log, {
-        uptoSeq: opts.uptoSeq,
-        epoch: opts.epoch,
-        owner: opts.owner,
-        approvers: opts.approvers,
-        workspace: opts.workspace,
-        instKey: opts.instKey,
-        safe: descriptor.safe,
-        priorBrowserUses: opts.priorBrowserUses,
-        inFlightReservations: this.approvalReservations,
-      })
-      stage1 = evaluateStage1(descriptor.safe, mode, approval, decisionId)
-      if (stage1.action === 'allow' && stage1.approvalRef && approval.reservationKey && opts.instKey) {
-        let set = this.approvalReservations.get(approval.reservationKey)
-        if (!set) {
-          set = new Set()
-          this.approvalReservations.set(approval.reservationKey, set)
+      stage1 = evaluateStage1(descriptor.safe, mode, { approved: false }, decisionId)
+      if (stage1.action === 'requireApproval' && opts.log?.length) {
+        const approval = findCurrentEpochApproval(opts.log, {
+          uptoSeq: opts.uptoSeq,
+          epoch: opts.epoch,
+          owner: opts.owner,
+          workspace: opts.workspace,
+          safe: descriptor.safe,
+        })
+        if (approval.approved) {
+          stage1 = evaluateStage1(descriptor.safe, mode, approval, decisionId)
         }
-        set.add(decisionId)
-        stage1 = { ...stage1, reservationKey: approval.reservationKey }
       }
     } catch {
       return {
         decisionId,
         mode,
-        stage: 1,
         action: mode === 'enforce' ? 'deny' : 'escalate',
         ruleId: 'policy_error',
         policyVersion: POLICY_VERSION,
-        surface: descriptor.safe.surface,
-        family,
-        ms: +(performance.now() - start).toFixed(3),
       }
     }
 
     if (mode === 'enforce' && stage1.action === 'escalate') {
-      return {
-        ...stage1,
-        action: 'deny',
-        ms: +(performance.now() - start).toFixed(3),
-      }
+      return { ...stage1, action: 'deny' }
     }
     return stage1
   }
