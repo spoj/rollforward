@@ -5,12 +5,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const cases: [string, string][] = [
-  ...['new-instance', 'request-series', 'request-instance'].flatMap(mode => ['token', 'session', 'unchanged'].map(change => [mode, change] as [string, string])),
-  ['new-instance', 'transfer'],
-  ['new-instance', 'epoch-roundtrip'],
-  ['new-instance', 'move-workspace'],
-];
+const cases: [string, string][] = ['new-instance', 'request-series', 'request-instance']
+  .flatMap(mode => ['token', 'session', 'transfer', 'epoch-roundtrip', 'move-workspace', 'unchanged'].map(change => [mode, change] as [string, string]));
 for (const [mode, change] of cases) {
   test(`${mode} revalidates its queued initiation authority: ${change}`, () => {
     const root = mkdtempSync(join(tmpdir(), 'rf-queued-initiation-'));

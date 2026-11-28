@@ -18,7 +18,7 @@ import { confirm } from './entra.ts';
 import { grants, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
-import { binds, conversation, currentMessage, isPerson, openNotes, type Note } from './messages.ts';
+import { binds, conversation, currentMessage, isPerson, openNotes, qualifiedNamedAnswer, qualifiedNamedDecision, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
@@ -69,6 +69,37 @@ function seenBefore(inst: Instance): number {
 }
 
 const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?: string } | undefined)?.reason === 'oom';
+const isOpenOrClosing = (i: Instance) => i.doc.status === 'open' || i.closing;
+
+function isSiblingOriginated(inst: Instance, entry: Entry, depth = 0): boolean {
+  if (depth > 32) return false;
+  if (entry.op === 'wake') {
+    if (entry.inst && entry.inst !== inst.id) {
+      return !(entry.seq === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent');
+    }
+    const rec = entry.recovery as { run?: number } | undefined;
+    if (rec?.run !== undefined) {
+      const prevRun = inst.log.find(r => r.op === 'run' && r.run === rec.run);
+      if (prevRun) return isSiblingOriginated(inst, prevRun, depth + 1);
+    }
+    return false;
+  }
+  if (entry.op === 'run') {
+    const prov = entry.provenance as { cause?: number; inst?: string; recovery?: { run?: number } } | undefined;
+    if (prov?.inst && prov.inst !== inst.id) {
+      if (!(prov.cause === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent')) return true;
+    }
+    if (prov?.cause !== undefined) {
+      const cause = inst.log[prov.cause - 1];
+      if (cause && isSiblingOriginated(inst, cause, depth + 1)) return true;
+    }
+    if (prov?.recovery?.run !== undefined) {
+      const prevRun = inst.log.find(r => r.op === 'run' && r.run === prov.recovery.run);
+      if (prevRun && isSiblingOriginated(inst, prevRun, depth + 1)) return true;
+    }
+  }
+  return false;
+}
 
 // Human acts carry the owner/epoch at append time; autonomous entries carry an immutable lease.
 export type Standing = { word: 'runner' | 'answer' | 'note'; starts: boolean };
@@ -82,8 +113,7 @@ export function standing(inst: Instance, e: Entry, upto = inst.log.length): Stan
   const stale = e.op === 'wake' ? !lease || !sameAuthority(inst, lease) : epoch !== r.epoch;
   if ((e.seq < line && e.seq <= readAt(inst, line)) || (stale && e.seq <= seenBefore(inst))) return undefined;
   const sameSeries = !e.inst || (() => { try { return instance(e.inst as string).seriesId === inst.seriesId; } catch { return false; } })();
-  const createsPeriod = e.op === 'wake' && e.seq === 2 && inst.log[0]?.op === 'create' && inst.log[0]?.by === 'agent';
-  const siblingRunWake = e.op === 'wake' && !!e.inst && e.inst !== inst.id && !createsPeriod;
+  const siblingRunWake = e.op === 'wake' && isSiblingOriginated(inst, e);
   const word = e.seq < line || e.note || e.informs || stale || siblingRunWake ? 'note'
     : e.op !== 'wake' ? binds(inst, e, owner, r)
     : lease && (e.recovery || e.initiator === lease.owner) && sameSeries ? 'runner' : 'note';
@@ -183,7 +213,14 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
       return false;
     } finally { closeSync(fd); }
   });
-  const asks = first ? inst.asking(by).filter(e => currentMessage(inst.log, e, { by, epoch: lease.epoch, workspace: lease.workspace })) : [];
+  const curAuth = { by, epoch: lease.epoch, workspace: lease.workspace };
+  const asks = first ? inst.asking(by).filter(e =>
+    typeof e.to === 'string' && e.to !== by
+      ? (e.ask === 'question'
+        ? qualifiedNamedAnswer(inst.log, inst.copied, e.to, e, curAuth)
+        : qualifiedNamedDecision(inst.log, inst.copied, e.to, e, curAuth))
+      : currentMessage(inst.log, e, curAuth),
+  ) : [];
   const series = open.filter(e => !e.anchor), here = open.filter(e => e.anchor);
   const owner = first ? asPerson(by) : null;
   const untickedApproved = first && by && lease.workspace
@@ -472,9 +509,11 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
     ...(error && { error }), ...(oom && { oom: true }), ...(added && { rules: added, thread: a.thread }),
   });
   clearSkipStreak(a.inst);
+  const thisRun = a.inst.log.find(e => e.op === 'run' && e.run === a.n);
   // On a confirmed kernel OOM kill, wake at most 1 consecutive fresh run under current autonomous consent.
   if (allowOomRetry && !a.interrupted && !a.cut && a.run && a.inst.doc.status === 'open' && !a.inst.closing && !archived(tree(), series) && sees(a.inst)
-    && a.authority.autonomous && ownerOf(a.inst).consent?.autonomous && sameAuthority(a.inst, a.authority) && !prevDone?.oom) {
+    && a.authority.autonomous && ownerOf(a.inst).consent?.autonomous && sameAuthority(a.inst, a.authority) && !prevDone?.oom
+    && !(thisRun && isSiblingOriginated(a.inst, thisRun))) {
     a.inst.append('server', 'wake', {
       reason: `Run ${a.n} hit the memory limit and was killed by the kernel; check working/ and logs to see what already ran before continuing, and stream or chunk large files instead of loading them into memory.`,
       from: 'server', cause: done.seq, initiator: a.runner,
@@ -552,7 +591,9 @@ function cut(a: Active, why: string) {
   const after = () => {
     const done = finish(a, true, why);
     if (!done) return;
-    if (a.authority.autonomous && ownerOf(a.inst).consent?.autonomous && sameAuthority(a.inst, a.authority)) {
+    const thisRun = a.inst.log.find(e => e.op === 'run' && e.run === a.n);
+    if (a.authority.autonomous && ownerOf(a.inst).consent?.autonomous && sameAuthority(a.inst, a.authority)
+      && !(thisRun && isSiblingOriginated(a.inst, thisRun))) {
       a.inst.append('server', 'wake', { reason: `Run ${a.n} was cut: ${why}; carry on`, from: 'server', cause: done.seq, initiator: a.runner, authority: a.authority, recovery: { run: a.n, reason: why } });
       kick(a.inst);
     }
@@ -803,7 +844,9 @@ export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me)
   const effectiveOwner = p && caller && caller.email === s.owner ? { ...p, groups: p.groups.filter(g => caller.groups.includes(g)) } : p;
   const immediate = !wake.inst && wake.from === s.owner && wake.at <= new Date().toISOString();
   const existingTarget = t.series[target] && wake.label ? labels(target).find(l => l.label === wake.label)?.id : undefined;
-  const targetsSibling = Boolean(wake.inst && ((existingTarget && existingTarget !== wake.inst) || (!t.series[target] && target !== wake.inst)));
+  // One-shot existing-sibling and direct-instance sibling wakes are marked request:true immediately;
+  // weekly series wakes keep setter authority and evaluate sibling status per occurrence at fire() time.
+  const targetsSibling = Boolean(wake.inst && ((!t.series[target] && target !== wake.inst) || (!wake.days && existingTarget && existingTarget !== wake.inst)));
   const owned = wake.inst
     ? source?.inst.id === wake.inst && byToken.has(source.token) && source.runner === s.owner && sameAuthority(source.inst, source.authority)
       && !targetsSibling
@@ -815,6 +858,7 @@ export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me)
   if (!k.days && !k.immediate) k.at = new Date(Math.min(k.deadline ? Date.parse(k.deadline) : Infinity, Math.max(Date.parse(k.at), Date.parse(w.fired[target] ?? '1970-01-01') + SPACING_MS))).toISOString();
   const [id = newId(), was] = Object.entries(w.pending).find(([, p]) => p.target === target && p.label === k.label
     && !!p.immediate === !!k.immediate && !!p.request === !!k.request
+    && !!p.inst === !!k.inst
     && (!k.request || (p.from === k.from && p.inst === k.inst))
     && (labelled || (p.at === k.at && String(p.days) === String(k.days)))) ?? [];
   if (!was && Object.values(w.pending).filter(p => p.target === target).length >= MAX_WAKES) throw new HttpError(409, `${MAX_WAKES} wakes are pending for it: cancel one first`);
@@ -878,7 +922,7 @@ export function dropRequest(id: string, by: string, how: 'started' | 'dismissed'
 
 // Creation records its real actor; only an authorized wake can initiate execution.
 export function startWith(seriesId: string, label: string, by: string, wakes: Woken[]): Instance {
-  if (instances(seriesId).filter(i => i.doc.status === 'open').length >= MAX_OPEN) throw new HttpError(409, `${MAX_OPEN} instances of ${tree().series[seriesId].name} are open: a new one waits until one closes`);
+  if (instances(seriesId).filter(isOpenOrClosing).length >= MAX_OPEN) throw new HttpError(409, `${MAX_OPEN} instances of ${tree().series[seriesId].name} are open: a new one waits until one closes`);
   return wakeWith(createInstance(seriesId, label, by), wakes);
 }
 
@@ -950,7 +994,7 @@ function currentCheck(c: Check, w = wakes(), t = tree()) {
   if (inst) {
     if (inst.doc.status !== 'open' || inst.closing || (t.series[c.wake.target] && inst.label !== c.wake.label)) return false;
   } else {
-    if (instances(seriesId).filter(i => i.doc.status === 'open').length >= MAX_OPEN) return false;
+    if (instances(seriesId).filter(isOpenOrClosing).length >= MAX_OPEN) return false;
     // If any instance with the target label now exists (open, closing, closed, abandoned, or deleted),
     // invalidate this missing-target check so fire() re-resolves against the real instance.
     if (c.label && labels(seriesId).some(l => l.label === c.label)) return false;
@@ -1081,7 +1125,7 @@ async function checkWake(c: Check, from: string) {
       const wakeEntry = { ...scheduled(liveWake, id, from, lease, text), ...(!forced && { check: liveWake.check, note: true }), ...(skippedChecks && { skippedChecks }) };
       if (inst) {
         wakeWith(inst, [wakeEntry]);
-      } else if (instances(seriesId).filter(i => i.doc.status === 'open').length < MAX_OPEN) {
+      } else if (instances(seriesId).filter(isOpenOrClosing).length < MAX_OPEN) {
         startWith(seriesId, c.label!, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
       } else {
         w.requests[newId()] = { series: seriesId, label: c.label!, from, at: now, ...(liveWake.inst && { inst: liveWake.inst }), ...(liveWake.text && { text: liveWake.text }) };
@@ -1172,7 +1216,7 @@ export function fire() {
     }
     const recurringBackstop = !!days && !deadline && !!wake.skipCount && !!wake.skipSince
       && (Date.parse(now) - Date.parse(wake.skipSince) >= backstopHrs * 3_600_000);
-    const canStart = inst ? inst.doc.status === 'open' : instances(target).filter(i => i.doc.status === 'open').length < MAX_OPEN;
+    const canStart = inst ? inst.doc.status === 'open' : instances(target).filter(isOpenOrClosing).length < MAX_OPEN;
     if (canStart && wake.check && !deadline && !recurringBackstop && !wake.immediate && can(owner, 'wake-check') && (!inst || active.get(targetSeries)?.inst !== inst && !due(inst))) {
       if (busy(targetSeries) || full() || [...retiring].some(a => a.inst.seriesId === targetSeries) || inst?.closing) continue;
       // Do not create a new open instance before the check decides `continue`: a `stop` leaves zero empty instances on disk.
@@ -1359,7 +1403,7 @@ export function recover() {
       const done = inst.append('server', 'done', { run: run.run, aborted: true, seen: seenBefore(inst), cost: +cost.toFixed(6), estimated, error: CUT.restart });
       const held = Math.max(inst.log.findLast(e => e.op === 'authority')?.seq ?? 0, inst.log.findLast(e => e.op === 'interrupt')?.seq ?? 0);
       const lease = run.authority as Authority | undefined;
-      if (lease?.autonomous && ownerOf(inst).consent?.autonomous && sameAuthority(inst, lease) && (held < run.seq || pending(inst, held).length)) inst.append('server', 'wake', { reason: `A restart cut run ${run.run}; carry on`, from: 'server', cause: done.seq, initiator: run.initiator, authority: lease, recovery: { run: run.run, reason: CUT.restart } });
+      if (lease?.autonomous && ownerOf(inst).consent?.autonomous && sameAuthority(inst, lease) && !isSiblingOriginated(inst, run) && (held < run.seq || pending(inst, held).length)) inst.append('server', 'wake', { reason: `A restart cut run ${run.run}; carry on`, from: 'server', cause: done.seq, initiator: run.initiator, authority: lease, recovery: { run: run.run, reason: CUT.restart } });
       commit(inst.dir, AGENT, `Run ${run.run}: ${CUT.restart}`).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
     }
     kick(inst);
@@ -1384,7 +1428,7 @@ changes.on('login', (email: string, id: string, name: string) => {
     if (!held(inst, id, email, id !== 'openrouter')) continue;
     const hit = inst.log.findLast(e => e.op === 'expired' && !e.left && e.login === id && e.runner === email)!, run = inst.log.find(e => e.op === 'run' && e.run === hit.run);
     const lease = (hit.authority ?? run?.authority) as Authority;
-    const autonomous = !!lease.autonomous && !!ownerOf(inst).consent?.autonomous;
+    const autonomous = !!lease.autonomous && !!ownerOf(inst).consent?.autonomous && !(run && isSiblingOriginated(inst, run));
     inst.append('server', 'wake', { ...(!autonomous && { quiet: true }), reason: id === 'openrouter' && !logins(email).find(l => l.id === 'openrouter')?.enabled ? `${email} stopped using their OpenRouter key` : `${email} signed in to ${name} again`, from: email, login: id, authority: hit.authority ?? run!.authority, initiator: hit.initiator ?? run!.initiator, recovery: { run: run?.run, login: id } });
     if (autonomous) kick(inst);
   }

@@ -102,7 +102,7 @@ export function answers(inst: History, e: Entry, current?: Current): Entry | und
   }
   if (current && e.by !== current.by) {
     if (!hasCurrentExplicitAuthority(log, ask, current)) return undefined;
-    if (e.op === 'comment' && ask.ask !== 'question') return undefined;
+    if (e.op === 'comment' && (ask.ask !== 'question' || (Array.isArray(e.files) && e.files.length > 0))) return undefined;
     if (e.op !== 'comment' && (ask.ask !== 'proposal' || ask.noteFor || ask.execpolicy)) return undefined;
   }
   return (!current || currentMessage(log, ask, current) && currentMessage(log, e, current)) &&

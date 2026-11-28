@@ -81,15 +81,23 @@ test('advanced series authority retires unstamped approvals even without an inst
   assert.equal(binds(inst, decision, owner, current), 'note');
 });
 
-test('a legacy named question with no series authority proof can still be answered after transfer', () => {
+test('a legacy named question with no series authority proof does not grant collaborator execution authority after transfer', () => {
   const run = entry(1, 'server', 'run', { run: 1, runner: other });
   const ask = entry(2, 'agent', 'comment', { thread: 'c2', ask: 'question', to: named, run: 1 });
   const reply = person(4, named, { parent: ask.seq });
   const inst = instance([run, ask, authority(3, 8), reply]);
-  assert.deepEqual(messageAuthority(inst.log, ask), { stale: false });
+  assert.deepEqual(messageAuthority(inst.log, ask), { explicit: false, stale: false });
   assert.equal(answered(inst.log, ask), true);
-  assert.equal(answers(inst, reply, current), ask);
-  assert.equal(binds(inst, reply, owner, current), 'answer');
+  assert.equal(answers(inst, reply, current), undefined);
+  assert.equal(binds(inst, reply, owner, current), 'note');
+});
+
+test('a collaborator reply carrying files does not bind as an executable named answer', () => {
+  const ask = entry(2, 'agent', 'comment', { thread: 'c2', ask: 'question', to: named, ...stamp });
+  const withFile = person(3, named, { parent: ask.seq, files: ['upload/attachments/a.txt'] });
+  const inst = instance([authority(1, 8), ask, withFile]);
+  assert.equal(answers(inst, withFile, current), undefined);
+  assert.equal(binds(inst, withFile, owner, current), 'note');
 });
 
 test('ordinary proposals can still be decided by a colleague, without giving an unnamed colleague execution standing', () => {

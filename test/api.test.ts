@@ -285,6 +285,7 @@ test('uploads and comment attachments are refused if their person loses workspac
       assert.equal((await request).status, expectedStatus, `${action} (${mode})`);
       assert.deepEqual(readdirSync(join(root, '.tmp')), []);
       assert.deepEqual(readdirSync(join(root, 'instances', id, 'upload')), []);
+      assert.equal(existsSync(join(root, 'instances', id, '.git', 'refs', 'heads', 'main')), false, `${action} (${mode}) leaves no git commit`);
       assert.equal((await json(`/api/instances/${id}`)).log.some((e: { op: string }) => e.op === 'upload' || e.op === 'attach'), false);
     }
   });
@@ -2603,6 +2604,9 @@ test('series rename, archive/restore, promote, and instance rename require serie
     ['close', await call('POST', `/api/instances/${uOpen}/close`, JSON.stringify({ quiet: true }), b)],
     ['abandon', await call('POST', `/api/instances/${uOpen}/abandon`, JSON.stringify({}), b)],
     ['correct', await call('POST', `/api/instances/${uClosed}/correct`, JSON.stringify({ kind: 'wrong', text: 'Nope' }))],
+    ['rename', await call('POST', `/api/instances/${uOpen}/rename?as=Renamed`, JSON.stringify({}))],
+    ['closed-comment', await call('POST', `/api/instances/${uClosed}/comment`, JSON.stringify({ text: 'Nope' }), b)],
+    ['closed-upload', await call('POST', `/api/instances/${uClosed}/upload?name=u.txt&quiet`, 'x', b)],
     ['reject', await call('POST', `/api/instances/${uOpen}/reject`, JSON.stringify({ thread: 'c2', text: 'Nope' }), c)],
     ['signoff', await call('POST', `/api/instances/${uOpen}/signoff`, JSON.stringify({ thread: 'c2', text: 'Nope' }), c)],
   ] as const) {

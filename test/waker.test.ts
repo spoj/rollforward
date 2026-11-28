@@ -949,7 +949,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   const future2 = new Date(Date.now() + 90_000_000).toISOString();
   const ownerSched = setWake('sstrict', { at: future1, label: '2026-11', from: alice, text: 'owner schedule' });
   const fakeTok = 'tok-sibling-test';
-  const fakeRun = { inst: src, n: 1, runner: alice, authority: lease, token: fakeTok, cost: 0, sent: 0, noted: 0, seen: 0, process: '', texts: new Map(), view: view(src) } as unknown as Parameters<typeof active.set>[1];
+  const fakeRun = { inst: src, n: 1, runner: alice, authority: lease, workspace: 'w', token: fakeTok, cost: 0, sent: 0, noted: 0, seen: 0, process: '', texts: new Map(), view: view(src) } as unknown as Parameters<typeof active.set>[1];
   active.set('sstrict', fakeRun);
   byToken.set(fakeTok, fakeRun);
   let sibSched!: ReturnType<typeof setWake>;
@@ -1003,8 +1003,83 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   wakeWith(sib, [{ from: alice, text: 'Quiet idle', quiet: true }]);
   deliver(sib);
   assert.equal(active.has('sstrict'), false, 'deliver() never starts a run when idle');
+
+  // 5. Restart recovery traces sibling-originated runs back through provenance and refuses to continue them.
+  const { recover } = await import('../src/waker.ts');
+  const recInst = createInstance('sstrict', '2026-09', alice);
+  const recSibWake = recInst.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'old-sib' });
+  const recRun = recInst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: lease, provenance: { cause: recSibWake.seq, inst: src.id } });
+  const recAlready = recInst.append('server', 'wake', { from: 'server', authority: lease, initiator: alice, recovery: { run: 1, reason: 'restart' } });
+  assert.deepEqual(standing(recInst, recAlready), { word: 'note', starts: false }, 'already-logged recovery wake from sibling-originated run cannot execute');
+  assert.equal(recRun.op, 'run');
+  // Also test recover() directly on a cut sibling-originated run: appends done (aborted), NEVER appends a recovery wake!
+  const recCut = createInstance('sstrict', '2026-08', alice);
+  const cutSibWake = recCut.append('server', 'wake', { from: 'Acme/StrictWakes/2026-10', inst: src.id, authority: lease, initiator: alice, schedule: 'old-sib-2' });
+  recCut.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: lease, provenance: { cause: cutSibWake.seq, inst: src.id } });
+  recover();
+  assert.equal(recCut.log.at(-1)?.op, 'done', 'recover() closes cut sibling-originated run without appending a recovery wake');
+  assert.equal(recCut.log.filter(e => e.op === 'wake' && e.recovery).length, 0, 'recover() appends no restart wake for sibling-originated run');
+
+  // 6. Future vacant-label schedule from a run never overwrites human owner's pending schedule; weekly schedule stays request:false across sibling occurrence.
+  const ownerFuture = setWake('sstrict', { at: future1, label: '2027-01', from: alice, text: 'owner future' });
+  const fakeTok2 = 'tok-sibling-test-2';
+  const fakeRun2 = { inst: src, n: 2, runner: alice, authority: lease, workspace: 'w', token: fakeTok2, cost: 0, sent: 0, noted: 0, seen: 0, process: '', texts: new Map(), view: view(src) } as unknown as Parameters<typeof active.set>[1];
+  active.set('sstrict', fakeRun2);
+  byToken.set(fakeTok2, fakeRun2);
+  try {
+    const runFuture = setWake('sstrict', { at: future2, label: '2027-01', from: 'Acme/StrictWakes/2026-10-renamed', inst: src.id, text: 'run future' });
+    assert.notEqual(runFuture.id, ownerFuture.id, 'run future-label wake does not displace human owner schedule');
+    assert.equal(wakes().pending[ownerFuture.id]?.text, 'owner future');
+    const weeklyRun = setWake('sstrict', { at: future1, label: '2026-11', days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], from: 'Acme/StrictWakes/2026-10-renamed', inst: src.id, text: 'weekly run' });
+    assert.equal(weeklyRun.request, false, 'weekly series schedule preserves setter authority instead of permanent demotion');
+    const wWk = readJson<ReturnType<typeof wakes>>('wakes.json', { pending: {}, fired: {}, requests: {} });
+    wWk.pending[weeklyRun.id].at = past;
+    writeJson('wakes.json', wWk);
+    fire();
+    assert.equal(wakes().pending[weeklyRun.id]?.request, false, 'advanced weekly occurrence keeps request:false for future periods');
+  } finally {
+    active.delete('sstrict');
+    byToken.delete(fakeTok2);
+  }
+
+  // 7. Provisionally closing instance still occupies a MAX_OPEN slot.
+  saveTree({ ...tree(), series: { ...tree().series, scap: { name: 'CapSeries', workspace: 'w' } } });
+  mkdirSync(join(tmp, 'series', 'scap'), { recursive: true });
+  ownSeries('scap', alice, [], true);
+  const c1 = createInstance('scap', 'P1', alice);
+  createInstance('scap', 'P2', alice);
+  createInstance('scap', 'P3', alice);
+  c1.closing = true;
+  c1.doc.status = 'closed';
+  try {
+    assert.throws(() => startWith('scap', 'P4', alice, []), /3 instances.*open/, 'provisional closing period counts against MAX_OPEN');
+  } finally {
+    c1.closing = false;
+    c1.doc.status = 'open';
+  }
+
+  // 8. Run prompt omits unstamped legacy collaborator questions from Pending replies.
+  const promptInst = createInstance('scap', 'P4-check', alice);
+  promptInst.append('agent', 'comment', { thread: 'c2', text: 'Unstamped legacy?', ask: 'question', to: 'bob@demo.test' });
+  const firstPrompt = message(promptInst, 1, promptInst.log, true, [], authority(promptInst));
+  assert.doesNotMatch(firstPrompt, /Unstamped legacy\?/, 'run prompt omits unanswerable legacy collaborator questions');
+
+  // 9. Guarded git commit leaves refs/heads/main untouched and cleans up staging ref when allow() throws.
+  const { commit: gitCommit } = await import('../src/git.ts');
+  const { execFileSync: execGit } = await import('node:child_process');
+  const baseHash = await gitCommit(promptInst.dir, { name: 'Alice', email: alice }, 'Initial commit');
+  await assert.rejects(
+    gitCommit(promptInst.dir, { name: 'Bob', email: 'bob@demo.test' }, 'Refused signoff\n\nSigned-off-by: Bob <bob@demo.test>', undefined, {
+      allow: () => { throw new Error('revoked mid-commit'); },
+    }),
+    /revoked mid-commit/,
+  );
+  assert.equal(execGit('git', ['rev-parse', 'refs/heads/main'], { cwd: promptInst.dir, encoding: 'utf8' }).trim(), baseHash, 'refused guarded commit leaves refs/heads/main unchanged');
+  assert.equal(execGit('git', ['for-each-ref', 'refs/rf-staging'], { cwd: promptInst.dir, encoding: 'utf8' }).trim(), '', 'refused guarded commit deletes staging ref');
+
   // Archive the test series so no deferred timer fires after temp dir teardown.
   const tEnd = tree();
   tEnd.series.sstrict.archived = true;
+  tEnd.series.scap.archived = true;
   saveTree(tEnd);
 });

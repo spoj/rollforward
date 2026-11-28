@@ -60,7 +60,7 @@ test('consent never retroactively authorizes an earlier nonexecuting owner act',
 test('collaborators and admins start nothing except when answering a named ask', t => {
   const inst = fixture(t);
   consent();
-  const ask = inst.append('agent', 'comment', { ask: 'proposal', to: bob, thread: 'c2', text: 'Approve?' });
+  const ask = inst.append('agent', 'comment', { ask: 'proposal', to: bob, thread: 'c2', text: 'Approve?', authorityOwner: alice, authorityEpoch: authority(inst).epoch });
   for (const by of [bob, admin]) for (const op of ['comment', 'upload', 'signoff', 'reject']) {
     const e = inst.append(by, op, { thread: 'c2', on: ask.seq, text: 'Do it' });
     assert.equal(standing(inst, e)?.starts, by === bob && op === 'signoff', `${by} ${op}`);
@@ -72,12 +72,12 @@ test('collaborators and admins start nothing except when answering a named ask',
 
 test('named answers need current consent and non-quiet acts', t => {
   const inst = fixture(t);
-  const ask = inst.append('agent', 'comment', { ask: 'question', to: bob, thread: 'c2', text: 'Which rate?' });
+  const ask = inst.append('agent', 'comment', { ask: 'question', to: bob, thread: 'c2', text: 'Which rate?', authorityOwner: alice, authorityEpoch: 1 });
   const answer = inst.append(bob, 'comment', { thread: 'c2', parent: ask.seq, text: '5%' });
   assert.deepEqual(standing(inst, answer), { word: 'note', starts: false });
   consent();
   assert.deepEqual(standing(inst, answer), { word: 'note', starts: false });
-  const next = inst.append('agent', 'comment', { ask: 'question', to: bob, thread: 'c4', text: 'Which bank?' });
+  const next = inst.append('agent', 'comment', { ask: 'question', to: bob, thread: 'c4', text: 'Which bank?', authorityOwner: alice, authorityEpoch: authority(inst).epoch });
   const quiet = inst.append(bob, 'comment', { thread: 'c4', parent: next.seq, text: 'HSBC', quiet: true });
   assert.deepEqual(standing(inst, quiet), { word: 'answer', starts: false });
 });

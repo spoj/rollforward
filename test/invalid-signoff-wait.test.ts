@@ -44,7 +44,7 @@ test('invalid signoffs reject every semantic failure before waiting for existing
       await ready.promise;
       const cookie = (await entra.signIn(base, actor)).headers.getSetCookie().find(c => c.startsWith('rf_session=')).split(';')[0];
       const inst = createInstance('s', 'Invalid', admin), path = '/api/instances/' + inst.id;
-      const proposal = (extra = {}) => inst.append('agent', 'comment', { text: 'Approve the local result?', ask: 'proposal', to: actor, run: 1, ...extra });
+      const proposal = (extra = {}) => inst.append('agent', 'comment', { text: 'Approve the local result?', ask: 'proposal', to: actor, run: 1, authorityOwner: admin, authorityEpoch: 1, ...extra });
       const old = proposal();
       inst.append(actor, 'duplicate', { from: 'earlier' });
       const human = inst.append(actor, 'comment', { text: 'Not a proposal' });

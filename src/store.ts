@@ -498,7 +498,7 @@ export class Instance {
   // Closing makes the instance the period's record and an example for the next, approving nothing: the asks still waiting are
   // accepted as the agent said it did them. It commits the folder in the series owner's name. The instance is closed meanwhile, so nothing
   // changes it, but saved only once committed and packed: either failing, or a restart, leaves it open.
-  async close(by: Who, quiet = false) {
+  async close(by: Who, quiet = false, allow?: () => void) {
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.doc.status = 'closed';
     this.closing = true;
@@ -510,8 +510,9 @@ export class Instance {
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
         closeSync(fd);
       }
-      hash = await commit(this.dir, by, `Close ${this.label}`);
+      hash = await commit(this.dir, by, `Close ${this.label}`, undefined, allow ? { allow } : undefined);
       await pack(this.dir);
+      allow?.();
     } catch (e) {
       if (!this.hole) this.doc.status = 'open';
       throw e;

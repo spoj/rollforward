@@ -628,3 +628,33 @@ test('series-level wake-check stop retention is isolated per series across works
   assert.equal(quietRows.length, 1, 'quiet workspace stop survives noisy workspace eviction');
   assert.equal(quietRows[0].message, 'quiet stop must survive');
 });
+
+test('run-originated series wake-check whose target sibling appears mid-check retries through fire() and demotes to a pending owner request instead of waking the sibling', async () => {
+  const { sid, iid: authorId, check } = await fixture('RunMidSibling', `import json, os, time
+time.sleep(0.7)
+print(json.dumps({'decision': 'continue', 'message': 'run check finished'}))
+`, 'py', '2026-07-01');
+  // Seed a run-originated series wake (inst: authorId, request: false) for vacant label 2026-07-08.
+  const started = Promise.withResolvers<void>();
+  nextConfirmation = async () => { started.resolve(); };
+  const wakesFile = join(root, '.rf', 'wakes.json');
+  const w = JSON.parse(readFileSync(wakesFile, 'utf8'));
+  w.pending['run_late_sib'] = {
+    target: sid, at: iso(250), label: '2026-07-08', from: 'Test/RunMidSibling/2026-07-01',
+    inst: authorId, request: false, check, text: 'start next week',
+  };
+  writeFileSync(wakesFile, JSON.stringify(w, null, 1));
+  await started.promise;
+  await nap(150);
+  // While the check is running for the vacant label, create the real sibling 2026-07-08.
+  const { id: sibId } = await json(`/api/series/${sid}`, 'POST', { label: '2026-07-08', quiet: true });
+  // Check invalidates, retries through fire(), detects siblingWake, and demotes to a pending owner request without waking sibId.
+  const pendingReq = await until('run-originated late-sibling demotes to pending owner request', async () => {
+    const curW = JSON.parse(readFileSync(wakesFile, 'utf8'));
+    return Object.values(curW.requests ?? {}).find((r: any) => r.series === sid && r.target === sibId);
+  });
+  assert.ok(pendingReq, 'late-appearing sibling turns run-originated wake-check into a pending owner request');
+  await nap(400);
+  const sibDetail = await info(sibId);
+  assert.equal(sibDetail.log.some((e: any) => e.op === 'wake' || e.op === 'run'), false, 'sibling is never woken or run automatically');
+});

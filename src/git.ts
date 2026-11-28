@@ -1,5 +1,5 @@
-import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -33,11 +33,14 @@ export function pack(dir: string) {
 }
 
 // `after`, such as a run's sandbox stopping, comes first: the commit, and those queued after it, wait for it.
-export function commit(dir: string, who: Who, message: string, after?: Promise<unknown>): Promise<string> {
+// When `guard` is supplied, the commit is built on a private staging ref and published to refs/heads/main
+// synchronously only if `guard.allow()` passes, immediately followed by `guard.onPublished?.(hash)`.
+export type CommitGuard = { allow: () => void; onPublished?: (hash: string) => void };
+export function commit(dir: string, who: Who, message: string, after?: Promise<unknown>, guard?: CommitGuard): Promise<string> {
   if (gone.has(dir)) return Promise.reject(new Error('the instance was deleted, with its history'));
   const next = (queue.get(dir) ?? Promise.resolve()).then(() => after).then(() => {
     syncInstanceLog(dir);
-    return snapshot(dir, who, message);
+    return snapshot(dir, who, message, guard);
   });
   queue.set(dir, next.catch(() => {}));
   return next;
@@ -162,16 +165,16 @@ async function* files(dir: string, seen: Seen, now: Seen, holes: { left: bigint 
   } finally { closeSync(dfd); }
 }
 
-async function* stream(dir: string, who: Who, message: string, parent: string, seen: Seen, now: Seen) {
+async function* stream(dir: string, who: Who, message: string, parent: string, seen: Seen, now: Seen, ref = 'refs/heads/main') {
   const at = Math.floor(Date.now() / 1000), text = Buffer.from(`${message.trim()}\n`);
-  yield Buffer.from(`commit refs/heads/main\nauthor ${ident(who)} ${at} +0000\ncommitter rollforward <server@rollforward> ${at} +0000\ndata ${text.length}\n`);
+  yield Buffer.from(`commit ${ref}\nauthor ${ident(who)} ${at} +0000\ncommitter rollforward <server@rollforward> ${at} +0000\ndata ${text.length}\n`);
   yield text;
   yield Buffer.from(`${parent ? `from ${parent}\n` : ''}deleteall\n`);
   yield* files(dir, seen, now, { left: HOLES });
   yield Buffer.from('done\n');
 }
 
-async function snapshot(dir: string, who: Who, message: string): Promise<string> {
+async function snapshot(dir: string, who: Who, message: string, guard?: CommitGuard): Promise<string> {
   if (!existsSync(join(dir, '.git'))) {
     await git(dir, 'init', '-q', '-b', 'main');
     await git(dir, 'config', 'core.bigFileThreshold', '64m');
@@ -186,16 +189,27 @@ async function snapshot(dir: string, who: Who, message: string): Promise<string>
   }
   const seen: Seen = new Map(cached && typeof cached === 'object' && !Array.isArray(cached)
     ? Object.entries(cached).filter((e): e is [string, [string, string]] => Array.isArray(e[1]) && e[1].length === 2 && typeof e[1][0] === 'string' && typeof e[1][1] === 'string') : []);
+  const targetRef = guard ? `refs/rf-staging/${randomUUID()}` : 'refs/heads/main';
   const p = spawn('git', ['fast-import', '--quiet', '--done'], { cwd: dir, env, stdio: ['pipe', 'ignore', 'pipe'] });
   let err = '';
   p.stderr.on('data', c => (err += c));
   const exit = once(p, 'close');
-  const fed = await pipeline(stream(dir, who, message, parent, seen, now), p.stdin).then(() => undefined, (e: NodeJS.ErrnoException) => e);
+  const fed = await pipeline(stream(dir, who, message, parent, seen, now, targetRef), p.stdin).then(() => undefined, (e: NodeJS.ErrnoException) => e);
   const [code] = await exit;
   // A pipe broken or closed early means git stopped reading, and says why.
   if (fed && !['EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(fed.code!)) throw fed;
   if (code) throw new Error(`git fast-import failed: ${err.trim()}`);
-  const hash = await git(dir, 'rev-parse', 'refs/heads/main');
+  const hash = await git(dir, 'rev-parse', targetRef);
+  if (guard) {
+    try {
+      guard.allow();
+      const args = parent ? ['update-ref', 'refs/heads/main', hash, parent] : ['update-ref', 'refs/heads/main', hash];
+      execFileSync('git', args, { cwd: dir, env });
+      guard.onPublished?.(hash);
+    } finally {
+      try { execFileSync('git', ['update-ref', '-d', targetRef], { cwd: dir, env }); } catch {}
+    }
+  }
   try {
     writeFileSync(`${cache}.tmp`, JSON.stringify(Object.fromEntries(now)), 'latin1');
     renameSync(`${cache}.tmp`, cache);
