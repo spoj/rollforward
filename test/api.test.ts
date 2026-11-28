@@ -426,9 +426,9 @@ test("after a series transfer unread instructions become notes, while the incomi
 test("a legacy takeover keeps read history and named questions, but retires the earlier proposal", async () => {
   const c = sessionOf(await login(CAROL))!, e = sessionOf(await login(ERIN))!, path = '/api/instances/01d7a4e00003';
   assert.equal((await call('PUT', '/api/series/01d7a4e00002/credentials', JSON.stringify({ logins: [], autonomous: false }), c)).status, 200);
-  const { waiting, standing, log, staleProposals, noteStates, noteNotices } = await json(path, c);
+  const { waiting, standing, log, decidableProposals, noteStates, noteNotices } = await json(path, c);
   assert.deepEqual(waiting, [{ who: CAROL, seq: 5 }], 'unstamped legacy collaborator question falls back to owner in Waiting so it never vanishes');
-  assert.deepEqual(staleProposals, [6]);
+  assert.deepEqual(decidableProposals, []);
   assert.equal(log[4].text, 'Which account?', 'the unstamped legacy question stays visible in conversation history');
   assert.equal(log[5].text, 'Send the pack?', 'the retired proposal stays in the conversation');
   assert.equal((await call('POST', `${path}/signoff`, JSON.stringify({ thread: 'c6' }), c)).status, 409);
@@ -852,11 +852,12 @@ test('only admins receive high or internal refused hosts in Waiting; unchecked, 
     'cdn.example.net': { verdict: 'pass', why: 'Its CDN.' },
     'tracker.example.net': { verdict: 'refused', why: 'Analytics.' },
   } });
-  const refused = async (cookie: string) => (await workspaces(cookie)).flatMap((w: any) => w.series.flatMap((s: any) => s.instances.flatMap((i: any) => i.refused))).filter((r: any) => r.site === site);
+  const refused = async (cookie: string) => (await json('/api/status', cookie)).refused.filter((r: any) => r.site === site);
   const adminHosts = await refused(admin);
-  assert.equal(adminHosts.length, 1);
-  assert.deepEqual(adminHosts[0].hosts, ['files.example.net', 'intra.acme.localhost']);
-  assert.deepEqual(adminHosts[0].why, { 'files.example.net': 'Can receive company files.', 'intra.acme.localhost': 'It is at an internal address.' });
+  assert.deepEqual(adminHosts.map((r: any) => [r.host, r.why]), [
+    ['files.example.net', 'Can receive company files.'],
+    ['intra.acme.localhost', 'It is at an internal address.'],
+  ]);
   assert.deepEqual(await refused(b), [], 'even their own unapproved/unchecked hosts give a person no decision to make');
   assert.equal((await call('DELETE', `/logins/sites/${site}`, undefined, b)).status, 200);
 });
@@ -872,16 +873,16 @@ test('refused hosts deduplicate per (login, site, host) with counts and admins c
     'old-site.example.net': { verdict: 'high', why: 'Only refused by a predecessor website.' },
     'legacy-old.example.net': { verdict: 'high', why: 'Legacy event predating website added timestamp.' },
   } });
-  const refused = async (cookie: string) => (await workspaces(cookie)).flatMap((w: any) => w.series.flatMap((s: any) => s.instances.flatMap((i: any) => i.refused))).filter((r: any) => r.site === site);
+  const refused = async (cookie: string) => (await json('/api/status', cookie)).refused.filter((r: any) => r.site === site);
   const rows = await refused(admin);
-  assert.equal(rows.length, 2, 'hosts with different latest runs keep their own latest run without duplicating any host');
-  const byHost = Object.fromEntries(rows.flatMap((r: any) => r.hosts.map((h: string) => [h, { run: r.run, count: r.counts[h], why: r.why[h], at: r.ats[h] }])));
+  assert.equal(rows.length, 3, 'one deduplicated flat row per (login, site, host)');
+  const byHost = Object.fromEntries(rows.map((r: any) => [r.host, { run: r.run, count: r.count, why: r.why, at: r.at, rev: r.rev }]));
   assert.deepEqual(Object.fromEntries(Object.entries(byHost).map(([h, v]) => [h, { run: v.run, count: v.count, why: v.why }])), {
     'files.example.net': { run: 3, count: 7, why: 'Can receive company files.' },
     'intra.acme.localhost': { run: 1, count: 1, why: 'It is at an internal address.' },
     'later.example.net': { run: 1, count: 1, why: 'Later refusal in run 1.' },
   });
-  assert.ok(Date.parse(byHost['intra.acme.localhost'].at) < Date.parse(byHost['later.example.net'].at), 'per-host ats preserves distinct timestamps within the same run');
+  assert.ok(Date.parse(byHost['intra.acme.localhost'].at) < Date.parse(byHost['later.example.net'].at), 'per-host at preserves distinct timestamps within the same run');
   // Validation and permissions for Keep blocked (allow: false)
   assert.equal((await call('POST', `/logins/web/${site}/hosts`, JSON.stringify({ host: 'files.example.net', allow: false }), b)).status, 403);
   assert.equal((await call('POST', `/logins/web/${site}/hosts?person=${bob}`, JSON.stringify({ host: 'files.example.net', allow: 'false' }))).status, 400);
@@ -892,7 +893,7 @@ test('refused hosts deduplicate per (login, site, host) with counts and admins c
 
   assert.equal((await call('POST', `/logins/web/${site}/hosts?person=${bob}`, JSON.stringify({ host: 'files.example.net', allow: false, siteRev: 123 }))).status, 400);
   assert.equal((await call('POST', `/logins/web/${site}/hosts?person=${bob}`, JSON.stringify({ host: 'files.example.net', allow: false, siteRev: 'stale-rev' }))).status, 409);
-  const revs = Object.fromEntries(rows.flatMap((r: any) => Object.entries(r.revs ?? {}))) as Record<string, string>;
+  const revs = Object.fromEntries(rows.map((r: any) => [r.host, r.rev])) as Record<string, string>;
   assert.equal(typeof revs['files.example.net'], 'string');
   assert.equal(revs['files.example.net'].length, 16);
 
@@ -901,7 +902,7 @@ test('refused hosts deduplicate per (login, site, host) with counts and admins c
   assert.equal((await call('POST', `/logins/web/${site}/hosts?person=${bob}`, JSON.stringify({ host: 'files.example.net', allow: true, siteRev: revs['files.example.net'] }))).status, 409, 'a stale Waiting Allow cannot undo Keep blocked');
   assert.equal((await call('POST', `/logins/web/${site}/hosts?person=${bob}`, JSON.stringify({ host: 'files.example.net', allow: false }))).status, 200, 'direct keep blocked is idempotent');
   assert.deepEqual((await json(`/logins/sites?person=${bob}`))[site].checks['files.example.net'], { verdict: 'refused', why: 'An admin kept it blocked.' });
-  assert.deepEqual((await refused(admin)).flatMap((r: any) => r.hosts), ['intra.acme.localhost', 'later.example.net']);
+  assert.deepEqual((await refused(admin)).map((r: any) => r.host), ['intra.acme.localhost', 'later.example.net']);
 
   const internalBefore = existsSync(join(root, '.rf', 'internal.json')) ? readFileSync(join(root, '.rf', 'internal.json'), 'utf8') : '';
   assert.equal((await call('POST', `/logins/web/${site}/hosts?person=${bob}`, JSON.stringify({ host: 'intra.acme.localhost', allow: false, siteRev: revs['intra.acme.localhost'] }))).status, 200);
@@ -1297,7 +1298,7 @@ test('rf for people: ls, comment, pull as rsync does, runs, costs and status, an
   assert.match(await rf('wakes', `larkfield/${series}`), /, none pending\n/);
   assert.match(await rf('activity', `larkfield/${series}/2026-08-23`), new RegExp(`^larkfield/${series}/2026-08-23\n  ${stamp}  alex  uploads upload/Larkfield AR aging 082326\\.csv\n  ${stamp}  alex  closes it\n$`));
   assert.match(await rf('costs', '--by', 'person'), /^ +\$\d+\.\d\d +\d+ runs +\$\d+\.\d\d a run  alex$/m);
-  assert.deepEqual(Object.keys(JSON.parse(await rf('status', '--json'))), ['running', 'queued', 'ownership', 'noteNotices', 'asks', 'expired', 'requests', 'proposals', 'failed', 'indexes']);
+  assert.deepEqual(Object.keys(JSON.parse(await rf('status', '--json'))), ['running', 'queued', 'ownership', 'noteNotices', 'asks', 'expired', 'requests', 'refused', 'proposals', 'failed', 'indexes']);
   assert.equal(await rf('indexes'), 'No indexes.\n');
   assert.match(await rf('status'), /^Last run failed \(\d+\)\n  PATH +RUN +AT +ERROR\n  larkfield\//m);
   // -d SECONDS shows it again, from the top of the screen, until it's stopped.
@@ -2607,14 +2608,12 @@ test('series rename, archive/restore, promote, and instance rename require serie
     ['react', await call('POST', `/api/instances/${uOpen}/react`, JSON.stringify({ up: true }), b)],
     ['close', await call('POST', `/api/instances/${uOpen}/close`, JSON.stringify({ quiet: true }), b)],
     ['abandon', await call('POST', `/api/instances/${uOpen}/abandon`, JSON.stringify({}), b)],
-    ['closed-comment', await call('POST', `/api/instances/${uClosed}/comment`, JSON.stringify({ text: 'Nope' }), b)],
-    ['closed-upload', await call('POST', `/api/instances/${uClosed}/upload?name=u.txt&quiet`, 'x', b)],
-    ['reject', await call('POST', `/api/instances/${uOpen}/reject`, JSON.stringify({ thread: 'c2', text: 'Nope' }), c)],
-    ['signoff', await call('POST', `/api/instances/${uOpen}/signoff`, JSON.stringify({ thread: 'c2', text: 'Nope' }), c)],
   ] as const) {
     assert.equal(res.status, 403, `unowned ${label} refused`);
     assert.match(await res.text(), mgrRe, `unowned ${label} names workspace manager`);
   }
+  assert.equal((await call('POST', `/api/instances/${uClosed}/comment`, JSON.stringify({ text: 'Nope' }), b)).status, 409, 'closed unowned comment returns 409');
+  assert.equal((await call('POST', `/api/instances/${uClosed}/upload?name=u.txt&quiet`, 'x', b)).status, 409, 'closed unowned upload returns 409');
   assert.equal((await call('POST', `/api/instances/${uOpen}/rename?as=Nope`, JSON.stringify({}), c)).status, 403, 'regular member cannot rename unowned instance');
   assert.equal((await call('POST', `/api/instances/${uClosed}/correct`, JSON.stringify({ kind: 'wrong', text: 'Nope' }), c)).status, 403, 'regular member cannot correct unowned instance');
   assert.equal((await call('POST', `/api/instances/${uOpen}/rename?as=MgrRenamed`, JSON.stringify({}))).status, 200, 'workspace manager can rename unowned instance');

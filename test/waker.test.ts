@@ -930,7 +930,7 @@ test('first run message lists series owner unticked approved workspace websites 
 
 test('strict sibling-wake hardening: label-targeted wakes preserve owner schedules, pre-upgrade sibling wakes cannot run, demoted requests carry live provenance, and provisional close defers wakes', async () => {
   const { renameInstance } = await import('../src/store.ts');
-  const { active, byToken, deliver, standing, startWith, wakeWith } = await import('../src/waker.ts');
+  const { active, byToken, standing, startWith, wakeWith } = await import('../src/waker.ts');
   saveTree({ ...tree(), series: { ...tree().series, sstrict: { name: 'StrictWakes', workspace: 'w' } } });
   mkdirSync(join(tmp, 'series', 'sstrict'), { recursive: true });
   ownSeries('sstrict', alice, [], true);
@@ -984,7 +984,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   assert.ok(req, 'sibling wake demotes to pending owner request');
   assert.equal(req!.from, 'Acme/StrictWakes/2026-10-renamed', 'demoted request uses live renamed source path');
 
-  // 4. deliver() steers an already-running instance on quiet writes without starting a run when idle.
+  // 4. kick(inst, true) steers an already-running instance on quiet writes without starting a run when idle.
   const steered: string[] = [];
   const activeRun = {
     inst: sib, n: 2, runner: alice, authority: authority(sib), token: 'tok-deliver', cost: 0,
@@ -994,15 +994,15 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   active.set('sstrict', activeRun);
   try {
     sib.append(alice, 'comment', { thread: `c${sib.log.length + 1}`, text: 'Quiet steer while active', quiet: true, authorityOwner: alice, authorityEpoch: lease.epoch });
-    deliver(sib);
-    assert.equal(steered.length, 1, 'deliver() steers an already-running agent with quiet entries');
+    kick(sib, true);
+    assert.equal(steered.length, 1, 'kick(inst, true) steers an already-running agent with quiet entries');
     assert.match(steered[0], /Quiet steer while active/);
   } finally {
     active.delete('sstrict');
   }
   wakeWith(sib, [{ from: alice, text: 'Quiet idle', quiet: true }]);
-  deliver(sib);
-  assert.equal(active.has('sstrict'), false, 'deliver() never starts a run when idle');
+  kick(sib, true);
+  assert.equal(active.has('sstrict'), false, 'kick(inst, true) never starts a run when idle');
 
   // 5. Future vacant-label schedule from a run never overwrites human owner's pending schedule; weekly schedule with dated label demotes sibling occurrence #1 and executes vacant occurrence #2!
   saveTree({ ...tree(), series: { ...tree().series, sweekly: { name: 'WeeklyStrict', workspace: 'w' } } });

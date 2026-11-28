@@ -261,15 +261,10 @@ export function noted(seriesId: string) {
   if (a?.run) flush(a);
 }
 
-// A staged quiet write still reaches a run already active on this instance without starting a new run if idle.
-export function deliver(inst: Instance) {
-  const a = active.get(inst.seriesId);
-  if (a?.inst === inst && a.run) flush(a);
-}
-
-export function kick(inst: Instance) {
+export function kick(inst: Instance, quiet = false) {
   const a = active.get(inst.seriesId);
   if (a) return a.inst === inst && a.run && flush(a);
+  if (quiet) return;
   clearTimeout(debounce.get(inst.id));
   debounce.set(inst.id, setTimeout(() => { debounce.delete(inst.id); start(inst); }, 1500));
 }

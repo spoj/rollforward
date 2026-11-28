@@ -70,7 +70,7 @@ const ext = f => (f && f.includes('.') ? f.split('.').pop() : '').toUpperCase();
 
 let cardPv = null;
 // showClosed holds the series, and the workspaces for their Ungrouped tasks, whose closed instances the sidebar lists.
-let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), showArchived = false, pv = null, me = null;
+let tree = [], refused = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), showArchived = false, pv = null, me = null;
 let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, threads = [];
 // Each instance keeps its conversation's boxes, picked files and place to comment while the page stays open.
 const drafts = new Map();
@@ -183,10 +183,13 @@ async function refresh() {
   let [w, s, i] = found ?? [sorted(ws, wAct, w => w.name)[0]];
   s ??= w?.series.filter(s => !s.archived).sort(byAct(sAct))[0];
   i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
-  const path = i ? `/api/instances/${i.id}` : '', [d, st] = path ? await fetchInstance(path) : [null, null];
+  const path = i ? `/api/instances/${i.id}` : '', [[d, st], statusData] = await Promise.all([
+    path ? fetchInstance(path) : [null, null],
+    who.role === 'admin' ? api('/api/status').catch(() => null) : null,
+  ]);
   if (n !== refreshes) return;
   if ((!found || at) && w) history.replaceState(null, '', `#/${(i ?? s ?? w).id}`);
-  [tree, me] = [t, who];
+  [tree, me, refused] = [t, who, statusData?.refused ?? []];
   applyLogins(mine);
   land(w && { w, s, i }, path, d, st);
   if (at && i) showComment(+at.slice(1));
@@ -307,7 +310,7 @@ function land(next, path, d, st) {
     }
   }
 
-  if (cur?.i) Object.assign(cur.i, { unread: false, asks: cur.i.asks.filter(a => !a.from || a.who !== me.email) });
+  if (cur?.i) cur.i.unread = false;
   threads = threadsOf();
   if (st) [lines, linesKey] = st;
   const done = data && lastDone();
@@ -703,7 +706,6 @@ function renderLog(force = false) {
   if (ui.open && data && !$('#log').classList.contains('open')) $('#log').dataset.end = 'yes';
   $('#log').className = 'log' + (ui.open && data ? ' open' : '');
   if (!data || !ui.open) return;
-  $('#log').classList.toggle('not-owner', data.owner.by !== me.email);
   // A half-written comment or reply holds the conversation still, but note states and ownership still update.
   const shown = s => [...$('#conv').querySelectorAll(s)].filter(f => !f.closest('.reply[hidden]'));
   const drafting = shown('textarea, input[type=text]').some(t => t.value.trim()) || shown('input[type=file]').some(f => f.files.length);
@@ -720,7 +722,6 @@ function renderLog(force = false) {
     data.doc.status,
     data.answerableAsks ?? [],
     data.decidableProposals ?? [],
-    data.staleProposals ?? [],
     data.waiting.filter(w => w.who === me.email).map(w => w.seq),
     data.log.filter(e => e.op === 'withdraw' || e.op === 'signoff' || e.op === 'reject').map(e => `${e.op}:${e.on}`),
   ]);
@@ -1585,54 +1586,30 @@ function noteNoticeHtml(s, n) {
 function waiting() {
   const out = tree.filter(w => !w.archived && w.manage && w.proposal?.into === w.id).map(({ proposal: p }) => `<div class="wt">${person(p.by)} proposes ${proposalText(p)}`
     + ` <button class="btn" data-act="accept" data-id="${p.id}">Accept…</button><button class="btn" data-act="proposal-drop" data-id="${p.id}">Decline</button></div>`), at = (w, s, i) => `<a href="#/${i?.id ?? w.id}">${esc(w.name)}${s.single ? '' : ' · ' + esc(s.name)}${i ? ' · ' + esc(i.label) : ''}</a>`;
-  let actionable = out.length;
-  const openNotices = [], settledNotices = [], refusedByHost = new Map();
+  const openNotices = [], settledNotices = [];
   for (const w of tree.filter(w => !w.archived)) for (const s of w.series.filter(s => !s.archived)) {
     for (const n of s.noteNotices ?? []) (n.kind === 'settled' ? settledNotices : openNotices).push(noteNoticeHtml(s, n));
-    if (w.manage && s.ownerUnavailable) { out.push(ownershipHtml(w, s)); actionable++; }
+    if (w.manage && s.ownerUnavailable) out.push(ownershipHtml(w, s));
     for (const i of s.instances) {
-      const n = ['question', 'proposal', 'ask', 'note'].map(k => [k, i.asks.filter(a => a.who === me.email && a.kind === k && !a.from).length]).filter(([, c]) => c);
-      if (n.length) {
-        out.push(`<div class="wt">${at(w, s, i)}: ${n.map(([k, c]) => plural(c, k)).join(', ')} for you</div>`);
-        actionable += n.reduce((sum, [, c]) => sum + c, 0);
-      }
-      for (const a of i.asks.filter(a => a.who === me.email && a.from)) {
-        out.push(`<div class="wt"><a href="#/${i.id}">${person(a.from)} ${a.started ? 'started' : 'added a note to'} ${esc(s.name)} · ${esc(i.label)}</a></div>`);
-        actionable++;
-      }
-
-      if (me.role === 'admin') for (const r of i.refused ?? []) for (const x of r.hosts ?? []) {
-        const key = `${r.login}\0${r.site}\0${x}`, c = r.counts?.[x] ?? r.count ?? 1, hostAt = r.ats?.[x] ?? r.at ?? '', t = Date.parse(hostAt) || 0, rev = r.revs?.[x] ?? r.siteRev ?? '';
-        const prev = refusedByHost.get(key);
-        if (!prev) refusedByHost.set(key, { w, s, i, run: r.run, at: hostAt, t, login: r.login, site: r.site, siteRev: rev, host: x, why: r.why?.[x] ?? '', count: c });
-        else {
-          prev.count += c;
-          if (t > prev.t || (t === prev.t && (r.run ?? 0) >= (prev.run ?? 0))) Object.assign(prev, { w, s, i, run: r.run, at: hostAt, t, siteRev: rev || prev.siteRev, why: r.why?.[x] || prev.why });
-        }
-      }
-      if (i.wrong && i.owner === me.email) { out.push(`<div class="wt">${at(w, s, i)}: ${plural(i.wrong, 'correction')} say${i.wrong > 1 ? '' : 's'} it's wrong</div>`); actionable++; }
+      const n = ['question', 'proposal', 'ask', 'note'].map(k => [k, i.asks.filter(a => a.who === me.email && a.kind === k).length]).filter(([, c]) => c);
+      if (n.length) out.push(`<div class="wt">${at(w, s, i)}: ${n.map(([k, c]) => plural(c, k)).join(', ')} for you</div>`);
+      if (i.wrong && i.owner === me.email) out.push(`<div class="wt">${at(w, s, i)}: ${plural(i.wrong, 'correction')} say${i.wrong > 1 ? '' : 's'} it's wrong</div>`);
     }
     for (const r of s.requests.filter(() => s.owner === me.email)) {
       out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}"${r.target ? ` data-target="${esc(r.target)}"` : ''}>${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
-      actionable++;
     }
   }
-  const refusedRows = new Map();
-  for (const h of refusedByHost.values()) {
-    const rowKey = `${h.login}\0${h.site}\0${h.i.id}\0${h.run}`;
-    let row = refusedRows.get(rowKey);
-    if (!row) refusedRows.set(rowKey, row = { w: h.w, s: h.s, i: h.i, run: h.run, login: h.login, site: h.site, hosts: [] });
-    row.hosts.push(h);
+  if (me.role === 'admin') for (const r of refused) {
+    const w = tree.find(w => w.series.some(s => s.instances.some(i => i.id === r.inst)));
+    const s = w?.series.find(s => s.instances.some(i => i.id === r.inst));
+    const i = s?.instances.find(i => i.id === r.inst);
+    const loc = w && s && i ? at(w, s, i) : `<a href="#/${esc(r.inst)}">${esc(r.path ?? r.inst)}</a>`;
+    out.push(`<div class="wt">${loc}: run ${r.run}'s browser on ${r.login === me.email ? '' : `${person(r.login)}'s `}${esc(r.site)} was refused`
+      + ` <span class="creds">${esc(r.host)}${r.count > 1 ? ` <span class="sub">${r.count}\u00D7</span>` : ''}${r.why ? ` <span class="sub">${esc(r.why)}</span>` : ''} <a data-act="allow-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Allow</a> \u00b7 <a data-act="refuse-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Keep blocked</a></span></div>`);
   }
-  for (const r of refusedRows.values()) {
-    out.push(`<div class="wt">${at(r.w, r.s, r.i)}: run ${r.run}'s browser on ${r.login === me.email ? '' : `${person(r.login)}'s `}${esc(r.site)} was refused`
-      + r.hosts.map(x => ` <span class="creds">${esc(x.host)}${x.count > 1 ? ` <span class="sub">${x.count}\u00D7</span>` : ''}${x.why ? ` <span class="sub">${esc(x.why)}</span>` : ''} <a data-act="allow-host" data-site="${esc(r.site)}" data-host="${esc(x.host)}" data-person="${esc(r.login)}"${x.siteRev ? ` data-rev="${esc(x.siteRev)}"` : ''}>Allow</a> \u00b7 <a data-act="refuse-host" data-site="${esc(r.site)}" data-host="${esc(x.host)}" data-person="${esc(r.login)}"${x.siteRev ? ` data-rev="${esc(x.siteRev)}"` : ''}>Keep blocked</a></span>`).join('') + '</div>');
-    actionable += r.hosts.length;
-  }
-  for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) { out.push(grantHtml(g, 'wt')); actionable++; }
+  for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) out.push(grantHtml(g, 'wt'));
   out.push(...expired.map(l => `<div class="wt">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}. ${signInHtml(l.id, l.name)}</div>`));
-  actionable += expired.length;
-  const fyi = openNotices.length + settledNotices.length;
+  const actionable = out.length, fyi = openNotices.length + settledNotices.length;
   const settledHtml = settledNotices.length ? `<div class="wt-head"><span class="sub">Settled notes (${settledNotices.length})</span><button class="quiet" data-act="note-dismiss-all">Dismiss all</button></div>` + settledNotices.join('') : '';
   return { html: out.join('') + openNotices.join('') + settledHtml, count: actionable + fyi, actionable, fyi };
 }

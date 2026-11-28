@@ -532,7 +532,7 @@ export class Instance {
     if (guard && !guard()) return false;
     this.doc.status = 'abandoned';
     try {
-      this.append(by, 'abandon', {});
+      this.append(by, 'abandon');
     } catch (e) {
       if (!this.hole) this.doc.status = 'open';
       throw e;

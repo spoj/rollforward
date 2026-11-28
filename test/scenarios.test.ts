@@ -1399,8 +1399,8 @@ test("personal websites are checked after Save, grants reuse the profile without
   assert.deepEqual([checked.by, checked.person, checked.evidence, checked.queries, checked.profile], ['server', BOB, sent.evidence, [], portalProfile]);
   assert.deepEqual([(await listed(bob)).hosts, Object.fromEntries(Object.entries((await listed(bob)).checks).map(([h, c]: [string, any]) => [h, c.verdict]))],
     [[...hostsBefore, ...allowed], { 'assets.bobs.example.com': 'pass', 'bobs.example.com': 'pass', 'sso.idp.test': 'pass', 'cdn.idp.test': 'refused', 'cdn.bobs.example.com': 'pass', '10.9.8.7': 'internal', 'www.tracker.test': 'refused', 'static.cdnhost.test': 'pass', 'upload.elsewhere.test': 'high' }]);
-  const waits = async (cookie = bob) => (await (await call('GET', '/api', undefined, cookie)).json()).flatMap((w: any) => w.series.flatMap((s: any) => s.instances)).find((i: { id: string }) => i.id === id).refused.map((r: { login: string; hosts: string[]; why: object }) => [r.login, r.hosts, r.why]);
-  assert.deepEqual([await waits(), await waits(admin)], [[], [[BOB, ['upload.elsewhere.test', '10.9.8.7'], { 'upload.elsewhere.test': 'File sharing.', '10.9.8.7': 'It is at an internal address.' }]]], 'only high and internal hosts wait, on admins alone');
+  const waits = async (cookie = bob) => (await (await call('GET', '/api/status', undefined, cookie)).json()).refused.filter((r: { inst: string }) => r.inst === id).map((r: { login: string; host: string; why: string }) => [r.login, r.host, r.why]);
+  assert.deepEqual([await waits(), await waits(admin)], [[], [[BOB, 'upload.elsewhere.test', 'File sharing.'], [BOB, '10.9.8.7', 'It is at an internal address.']]], 'only high and internal hosts wait, on admins alone');
   assert.deepEqual(await said(await allow('upload.elsewhere.test')), [403, 'admins allow website hosts']);
   for (const host of ['upload.elsewhere.test', '10.9.8.7']) assert.equal((await allow(host, admin, `?person=${BOB}`)).status, 200);
   assert.deepEqual([await waits(admin), Object.keys(JSON.parse(readFileSync(join(root, '.rf', 'internal.json'), 'utf8')))], [[], ['10.9.8.7']], 'an internal host allowed is kept for every website');
