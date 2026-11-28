@@ -240,7 +240,6 @@ const {
   readBrowserAudit,
   reap,
   resetCapabilitiesCache,
-  setTestBeforeKeepHook,
   viewActivity,
 } = await import('../src/browsers.ts');
 
@@ -259,7 +258,6 @@ function makeInst(label: string) {
 }
 
 after(() => {
-  setTestBeforeKeepHook(undefined);
   mockService.close();
   rmSync(tmp, { recursive: true, force: true });
 });
@@ -473,12 +471,11 @@ test('crash-safe keep() failure retains journal + spool and reap() resumes idemp
   const id = await b.browser('erp');
   assert.ok(id);
 
-  // Fault-inject throw right before keep() exports to inst.dir
-  setTestBeforeKeepHook(openId => {
-    if (openId === id) throw new Error('simulated disk full during keep');
-  });
-  await assert.rejects(() => b.close('erp'), /simulated disk full during keep/);
-  setTestBeforeKeepHook(undefined);
+  // Inject keep() failure via a blocking file at inst.dir/browser so writeBrowserArtifact fails cleanly
+  const blocker = join(inst.dir, 'browser');
+  writeFileSync(blocker, 'block');
+  await assert.rejects(() => b.close('erp'), /not a regular directory/);
+  rmSync(blocker, { force: true });
 
   // Verify journal, host spool, AND remote sealed session are ALL retained!
   const j = JSON.parse(readFileSync(join(rfDir(), 'browsers.json'), 'utf8'));

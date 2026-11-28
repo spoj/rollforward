@@ -48,7 +48,7 @@ function request(method: string, path: string, body?: unknown, ms = method === '
         // be outside the promise, ending the server.
         let why;
         try { why = JSON.parse(data.toString()).error; } catch { why = `${res.statusCode} ${data.toString().slice(0, 200)}`; }
-        fail(Object.assign(new HttpError(502, `browser service: ${why}`), { upstreamStatus: res.statusCode }));
+        fail(new HttpError(502, `browser service: ${why}`, res.statusCode));
       });
     });
     req.on('error', e => fail(new HttpError(502, `the browser service at ${base} does not answer: ${e.message}`)));
@@ -134,7 +134,7 @@ export async function probeCapabilities(): Promise<BrowserCapabilities> {
     cachedCaps = { at: Date.now(), caps };
     return caps;
   } catch (e) {
-    const upstreamStatus = (e as { upstreamStatus?: number }).upstreamStatus;
+    const upstreamStatus = e instanceof HttpError ? e.upstreamStatus : undefined;
     // Only 404 indicates legacy v0.2.2; transient errors (timeout, 5xx, auth) must propagate rather than silently downgrading auditing.
     if (upstreamStatus === 404) {
       cachedCaps = { at: Date.now(), caps: LEGACY_CAPS };
@@ -148,7 +148,7 @@ export async function viewActivity(id: string, after = 0): Promise<unknown> {
   try {
     return await browserJson('GET', `/sessions/${id}/view/activity?after=${Math.max(0, Math.floor(after))}`, undefined, 5_000);
   } catch (e) {
-    const upstreamStatus = (e as { upstreamStatus?: number }).upstreamStatus;
+    const upstreamStatus = e instanceof HttpError ? e.upstreamStatus : undefined;
     if (upstreamStatus === 404 || upstreamStatus === 410) throw new HttpError(404, 'activity hud not available');
     throw e;
   }
@@ -163,15 +163,14 @@ const openSession = async (
   intent?: { run: number; series?: string },
 ): Promise<{ id: string; shots?: string; seal?: string; logV2?: string; cdpLog?: string; activity?: string }> => {
   let auditV2: Record<string, unknown> | undefined;
-  if (audit && process.env.RF_BROWSER_AUDIT_V2 !== '0') {
+  if (audit) {
     const caps = await probeCapabilities();
     if (caps.auditV2 >= 2 && caps.seal) {
-      const projection = process.env.RF_BROWSER_AUDIT_PROJECTION === 'semantic+samples' ? 'semantic+samples' : 'semantic';
       auditV2 = {
         v: 2,
-        projection,
-        cdp: process.env.RF_BROWSER_AUDIT_CDP !== '0',
-        hud: process.env.RF_BROWSER_AUDIT_HUD !== '0',
+        projection: 'semantic',
+        cdp: true,
+        hud: true,
         ...(intent && { intent }),
       };
     }
@@ -698,7 +697,6 @@ export type Opened = {
   generation: number;
   siteId?: string;
   // v2 fields
-  openId?: string;
   openIndex?: number;
   cdpFile?: string;
   auditV2?: boolean;
@@ -1062,7 +1060,6 @@ async function doDrainSession(
     return cur;
   };
   if (inst.hole || opts.abortIf?.()) return recordCursors();
-  const openId = b.openId ?? id;
   const deadline = opts.deadlineMs ? Date.now() + opts.deadlineMs : Date.now() + 10_000;
   const checkDeadline = () => {
     if (Date.now() > deadline) throw new HttpError(504, `browser audit drain timed out for session ${id}`);
@@ -1111,17 +1108,17 @@ async function doDrainSession(
   }
 
   // v2 durable host-spool drain (/log, /cdp-log, /shots)
-  const dir = spoolDirOf(openId);
+  const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const httpPath = join(dir, 'http.jsonl');
   const cdpPath = join(dir, 'cdp.jsonl');
   const httpState = repairJsonlStream(httpPath, b.logCursor ?? 0, opts.targetCursors?.log);
   const cdpState = repairJsonlStream(cdpPath, b.cdpFile ? (b.cdpCursor ?? 0) : 0, opts.targetCursors?.cdp);
-  const shotState = readShotSpool(openId, b.shotCursor ?? 0);
+  const shotState = readShotSpool(id, b.shotCursor ?? 0);
 
   // Reconcile any direct shots interrupted mid-publication on crash: promote if file+hash exist on disk, else drop from pending so it refetches!
   const closedAlready = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
-  reconcilePendingShots(openId, b, inst, shotState, closedAlready);
+  reconcilePendingShots(id, b, inst, shotState, closedAlready);
 
   // Resume strictly from durable spool high-water marks so crash recovery never skips unspooled remote records!
   let logCursor = httpState.maxCursor;
@@ -1169,7 +1166,7 @@ async function doDrainSession(
       try {
         page = await browserJson('GET', `/sessions/${id}/cdp-log?after=${cdpCursor}&limit=500`, undefined, 5_000);
       } catch (e) {
-        if ((e as { upstreamStatus?: number }).upstreamStatus === 404) {
+        if (e instanceof HttpError && e.upstreamStatus === 404) {
           if (opts.targetCursors && opts.targetCursors.cdp > cdpCursor) {
             throw new HttpError(502, `cdp-log 404 before reaching sealed cursor ${opts.targetCursors.cdp}`);
           }
@@ -1204,7 +1201,7 @@ async function doDrainSession(
     try {
       resp = await browserJson('GET', `/sessions/${id}/shots?after=${shotCursor}&v=2`, undefined, 5_000);
     } catch (e) {
-      if ((e as { upstreamStatus?: number }).upstreamStatus === 404) {
+      if (e instanceof HttpError && e.upstreamStatus === 404) {
         if (opts.targetCursors && opts.targetCursors.shot > shotCursor) {
           throw new HttpError(502, `shots 404 before reaching sealed cursor ${opts.targetCursors.shot}`);
         }
@@ -1249,16 +1246,16 @@ async function doDrainSession(
         };
         // Crash-safe two-step direct publication: record pending hash -> contained write -> idempotent append -> promote to published -> advance cursor!
         shotState.pending.push(meta);
-        writeShotSpool(openId, shotState);
+        writeShotSpool(id, shotState);
         writeBrowserArtifact(inst.dir, rel, buf);
-        if (!inst.log.some(e => e.op === 'shot' && e.sessionId === openId && e.shotSeq === item.seq)) {
-          inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: openId, shotSeq: item.seq, ...(trigger && { trigger }) });
+        if (!inst.log.some(e => e.op === 'shot' && e.sessionId === id && e.shotSeq === item.seq)) {
+          inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
         }
         shotState.pending = shotState.pending.filter(p => p.seq !== item.seq);
         shotState.published.push(meta);
         seenShotSeqs.add(item.seq);
         if (item.seq > shotCursor) shotCursor = item.seq;
-        writeShotSpool(openId, shotState);
+        writeShotSpool(id, shotState);
         shotsChanged = false;
       } else {
         // Overflow non-priority shots enter rolling 40-shot / 18 MiB host spool buffer (zero git deletions!).
@@ -1288,7 +1285,7 @@ async function doDrainSession(
         if (item.seq > shotCursor) shotCursor = item.seq;
         // Persist updated index BEFORE deleting evicted files so a crash never leaves shots.json pointing at deleted JPEGs!
         if (evictedFiles.length) {
-          writeShotSpool(openId, shotState);
+          writeShotSpool(id, shotState);
           for (const ef of evictedFiles) rmSync(ef, { force: true });
           shotsChanged = false;
         } else {
@@ -1297,9 +1294,9 @@ async function doDrainSession(
       }
     }
 
-    if (shotsChanged) writeShotSpool(openId, shotState);
+    if (shotsChanged) writeShotSpool(id, shotState);
     if (isEnv && typeof resp.nextSeq === 'number' && resp.nextSeq > shotCursor) {
-      if (!existsSync(join(dir, 'shots.json'))) writeShotSpool(openId, shotState);
+      if (!existsSync(join(dir, 'shots.json'))) writeShotSpool(id, shotState);
       shotCursor = resp.nextSeq;
     }
     b.shotCursor = shotCursor;
@@ -1376,12 +1373,6 @@ function keep(inst: Instance, b: Opened, { state, log }: { state: unknown; log: 
   if (Object.keys(hosts).length && source?.()) checkRefused(inst, b.run, b.email, b.site, log, source).catch(e => console.error(`checking the hosts ${b.site} was refused:`, e));
 }
 
-// Test fault-injection hook for verifying crash-safe keep() error retention.
-let testBeforeKeepHook: ((openId: string) => void) | undefined;
-export function setTestBeforeKeepHook(fn?: (openId: string) => void) {
-  testBeforeKeepHook = fn;
-}
-
 function evaluateBrowserPolicySummary(inst: Instance, runNum: number, httpEntries: Entry[]): { enriched: Entry[]; policySummary?: BrowserPolicySummary } {
   const cfg = loadExecPolicyConfig();
   const mode = cfg.mode === 'enforce' ? 'observe' : cfg.mode;
@@ -1452,21 +1443,20 @@ async function finalizeV2Session(
   source?: () => boolean,
   remoteAvailable = true,
 ): Promise<void> {
-  const openId = b.openId ?? id;
   // Deleted (`hole`) instance: skip spool expectations & manifest publication, reclaim remote session, and clear journal/spool cleanly.
   if (inst.hole) {
     if (remoteAvailable) {
       try {
         await browserJson('DELETE', `/sessions/${id}${b.phase === 'sealed' || b.phase === 'published' ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
       } catch (e) {
-        if ((e as { upstreamStatus?: number }).upstreamStatus !== 404) throw e;
+        if (!(e instanceof HttpError && e.upstreamStatus === 404)) throw e;
       }
     }
     const all = journal();
     delete all[id];
     setJournal(all);
     drainLiveCursors.delete(id);
-    rmSync(spoolDirOf(openId), { recursive: true, force: true });
+    rmSync(spoolDirOf(id), { recursive: true, force: true });
     return;
   }
   const persisted = journal()[id];
@@ -1527,7 +1517,7 @@ async function finalizeV2Session(
       // Never write `state` to spool or journal!
       updateJournal(id, { phase: 'sealed', sealCursors, sealGaps, sealedAt });
     } catch (e) {
-      if ((e as { upstreamStatus?: number }).upstreamStatus === 404) {
+      if (e instanceof HttpError && e.upstreamStatus === 404) {
         remoteAvailable = false;
         sealGaps = { ...sealGaps, remoteGone: true };
       } else {
@@ -1543,7 +1533,7 @@ async function finalizeV2Session(
 
   // Phase 3 & 4: Hash host spool BEFORE exporting to inst.dir/browser/, write manifest, run keep().
   if (b.phase !== 'published') {
-    const dir = spoolDirOf(openId);
+    const dir = spoolDirOf(id);
     const httpSpoolPath = join(dir, 'http.jsonl');
     const cdpSpoolPath = join(dir, 'cdp.jsonl');
     // Only durable local cursors establish that a spool file MUST already exist when the remote vanished before drain; frozen seal cursors remain the upper bound when present.
@@ -1554,8 +1544,8 @@ async function finalizeV2Session(
     const cdpSpool = repairJsonlStream(cdpSpoolPath, expectedCdp, hasFrozenSeal ? sealCursors.cdp : undefined);
     const httpRaw = httpSpool.entries as Entry[];
     const cdpRaw = cdpSpool.entries;
-    const shotState = readShotSpool(openId, expectedShot);
-    reconcilePendingShots(openId, b, inst, shotState, inst.log.some(e => e.op === 'close' || e.op === 'abandon'));
+    const shotState = readShotSpool(id, expectedShot);
+    reconcilePendingShots(id, b, inst, shotState, inst.log.some(e => e.op === 'close' || e.op === 'abandon'));
 
     // Evaluate Stage-1 execpolicy over drained browser writes for unified API+browser policy telemetry.
     const { enriched: httpEntries, policySummary } = evaluateBrowserPolicySummary(inst, b.run, httpRaw);
@@ -1582,7 +1572,7 @@ async function finalizeV2Session(
       const digest = sha256Hex(buf);
       if (r.sha256 && digest !== r.sha256) {
         if (remoteAvailable) {
-          throw new HttpError(500, `corrupt rolling shot ${r.spoolName} in host spool for ${openId}`);
+          throw new HttpError(500, `corrupt rolling shot ${r.spoolName} in host spool for ${id}`);
         }
         sealGaps = { ...sealGaps, droppedShots: sealGaps.droppedShots + 1, ackGap: sealGaps.ackGap ?? 'corrupt_rolling_shot' };
         continue;
@@ -1616,7 +1606,7 @@ async function finalizeV2Session(
     const manifest: BrowserAuditManifest = {
       version: 1,
       sessionId: id,
-      openId,
+      openId: id,
       inst: inst.id,
       run: b.run,
       site: b.site,
@@ -1640,80 +1630,76 @@ async function finalizeV2Session(
     };
 
     const instanceClosed = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
-    const keepAllowed = !inst.hole;
-    if (keepAllowed && !instanceClosed) {
+    if (!instanceClosed) {
       mkdirSync(manifestRoot(), { recursive: true, mode: 0o700 });
-      replaceFile(manifestPathOf(openId), JSON.stringify(manifest, null, 1));
+      replaceFile(manifestPathOf(id), JSON.stringify(manifest, null, 1));
     }
 
     // Export to inst.dir and append audit entry. If keep throws, RETAIN journal + spool for reap()!
-    testBeforeKeepHook?.(openId);
-    if (keepAllowed) {
-      writebackLoginState(inst, b, state);
-      if (!instanceClosed) {
-        writeBrowserArtifact(inst.dir, b.file, httpBytes);
-        if (b.cdpFile && cdpBytes) {
-          writeBrowserArtifact(inst.dir, b.cdpFile, cdpBytes);
+    writebackLoginState(inst, b, state);
+    if (!instanceClosed) {
+      writeBrowserArtifact(inst.dir, b.file, httpBytes);
+      if (b.cdpFile && cdpBytes) {
+        writeBrowserArtifact(inst.dir, b.cdpFile, cdpBytes);
+      }
+      for (const { meta, buf } of rollingToFlush) {
+        writeBrowserArtifact(inst.dir, meta.file, buf);
+        if (!inst.log.some(e => e.op === 'shot' && e.sessionId === id && e.shotSeq === meta.seq)) {
+          inst.append('server', 'shot', { run: b.run, site: b.site, file: meta.file, sessionId: id, shotSeq: meta.seq, ...(meta.trigger && { trigger: meta.trigger }) });
         }
-        for (const { meta, buf } of rollingToFlush) {
-          writeBrowserArtifact(inst.dir, meta.file, buf);
-          if (!inst.log.some(e => e.op === 'shot' && e.sessionId === openId && e.shotSeq === meta.seq)) {
-            inst.append('server', 'shot', { run: b.run, site: b.site, file: meta.file, sessionId: openId, shotSeq: meta.seq, ...(meta.trigger && { trigger: meta.trigger }) });
-          }
-        }
+      }
 
-        const httpReqs = httpEntries.filter(e => e.rec !== '_summary' && e.rec !== 'http_end');
-        const httpEndsByRef = new Map<number, Entry>();
-        for (const e of httpEntries) {
-          if (e.rec === 'http_end' && typeof e.ref === 'number') httpEndsByRef.set(e.ref, e);
-        }
-        const httpReqNs = new Set(httpReqs.map(e => e.n).filter((n): n is number => typeof n === 'number'));
-        const summaryRec = httpEntries.findLast(e => e.rec === '_summary');
-        const collapsedGetsCount = summaryRec?.collapsedGets
-          ? Object.values(summaryRec.collapsedGets).reduce((acc, v) => acc + (v?.count ?? 0), 0)
-          : 0;
-        const writes = httpReqs.filter(e => !e.blocked && (e.isWrite ?? !SAFE_METHODS.has(String(e.method ?? 'GET').toUpperCase()))).length;
-        const blocked = httpReqs.filter(e => e.blocked).length;
-        const attempts = httpReqs.length;
-        const forwarded = httpReqs.filter(e => !e.blocked && e.dispatch !== 'not_dispatched').length;
-        let errors = httpReqs.filter(e => {
-          if (e.blocked) return false;
-          const end = typeof e.n === 'number' ? httpEndsByRef.get(e.n) : undefined;
-          return Boolean(e.error || e.status >= 400 || end?.error || end?.incomplete);
-        }).length;
-        for (const [ref, end] of httpEndsByRef) {
-          if (!httpReqNs.has(ref) && (end.error || end.incomplete)) errors++;
-        }
-        const cdpCount = cdpRaw.filter(e => e.rec !== '_tap.summary').length;
-        const hosts: Record<string, number> = Object.create(null);
-        for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) {
-          hosts[h] = (hosts[h] ?? 0) + 1;
-        }
-        if (!inst.log.some(e => e.op === 'browser' && !e.action && e.sessionId === openId)) {
-          inst.append('server', 'browser', {
-            run: b.run,
-            site: b.site,
-            sessionId: openId,
-            ...(b.email && { login: b.email }),
-            ...(b.siteId && { siteId: b.siteId }),
-            requests: httpReqs.length,
-            attempts,
-            forwarded,
-            writes,
-            blocked,
-            ...(errors > 0 && { errors }),
-            ...(collapsedGetsCount > 0 && { collapsedGets: collapsedGetsCount }),
-            ...(cdpCount > 0 && { cdp: cdpCount }),
-            ...(allShots.length > 0 && { shots: allShots.length }),
-            file: b.file,
-            ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
-            ...(policySummary && { policy: policySummary }),
-            ...(Object.keys(hosts).length && { hosts }),
-          });
-        }
-        if (Object.keys(hosts).length && source?.()) {
-          checkRefused(inst, b.run, b.email, b.site, httpReqs, source).catch(e => console.error(`checking the hosts ${b.site} was refused:`, e));
-        }
+      const httpReqs = httpEntries.filter(e => e.rec !== '_summary' && e.rec !== 'http_end');
+      const httpEndsByRef = new Map<number, Entry>();
+      for (const e of httpEntries) {
+        if (e.rec === 'http_end' && typeof e.ref === 'number') httpEndsByRef.set(e.ref, e);
+      }
+      const httpReqNs = new Set(httpReqs.map(e => e.n).filter((n): n is number => typeof n === 'number'));
+      const summaryRec = httpEntries.findLast(e => e.rec === '_summary');
+      const collapsedGetsCount = summaryRec?.collapsedGets
+        ? Object.values(summaryRec.collapsedGets).reduce((acc, v) => acc + (v?.count ?? 0), 0)
+        : 0;
+      const writes = httpReqs.filter(e => !e.blocked && (e.isWrite ?? !SAFE_METHODS.has(String(e.method ?? 'GET').toUpperCase()))).length;
+      const blocked = httpReqs.filter(e => e.blocked).length;
+      const attempts = httpReqs.length;
+      const forwarded = httpReqs.filter(e => !e.blocked && e.dispatch !== 'not_dispatched').length;
+      let errors = httpReqs.filter(e => {
+        if (e.blocked) return false;
+        const end = typeof e.n === 'number' ? httpEndsByRef.get(e.n) : undefined;
+        return Boolean(e.error || e.status >= 400 || end?.error || end?.incomplete);
+      }).length;
+      for (const [ref, end] of httpEndsByRef) {
+        if (!httpReqNs.has(ref) && (end.error || end.incomplete)) errors++;
+      }
+      const cdpCount = cdpRaw.filter(e => e.rec !== '_tap.summary').length;
+      const hosts: Record<string, number> = Object.create(null);
+      for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) {
+        hosts[h] = (hosts[h] ?? 0) + 1;
+      }
+      if (!inst.log.some(e => e.op === 'browser' && !e.action && e.sessionId === id)) {
+        inst.append('server', 'browser', {
+          run: b.run,
+          site: b.site,
+          sessionId: id,
+          ...(b.email && { login: b.email }),
+          ...(b.siteId && { siteId: b.siteId }),
+          requests: httpReqs.length,
+          attempts,
+          forwarded,
+          writes,
+          blocked,
+          ...(errors > 0 && { errors }),
+          ...(collapsedGetsCount > 0 && { collapsedGets: collapsedGetsCount }),
+          ...(cdpCount > 0 && { cdp: cdpCount }),
+          ...(allShots.length > 0 && { shots: allShots.length }),
+          file: b.file,
+          ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
+          ...(policySummary && { policy: policySummary }),
+          ...(Object.keys(hosts).length && { hosts }),
+        });
+      }
+      if (Object.keys(hosts).length && source?.()) {
+        checkRefused(inst, b.run, b.email, b.site, httpReqs, source).catch(e => console.error(`checking the hosts ${b.site} was refused:`, e));
       }
     }
 
@@ -1729,21 +1715,7 @@ async function finalizeV2Session(
         throw new HttpError(502, `malformed DELETE ?sealed=1 ack for session ${id}`);
       }
     } catch (e) {
-      const upstreamStatus = (e as { upstreamStatus?: number }).upstreamStatus;
-      if (upstreamStatus === 404) {
-        // Already GC'd on browser service; record explicit gap in manifest if cursors were incomplete.
-        const mp = manifestPathOf(openId);
-        if (existsSync(mp)) {
-          try {
-            const m = JSON.parse(readFileSync(mp, 'utf8')) as BrowserAuditManifest;
-            const incomplete = m.finalCursors.log < sealCursors.log || m.finalCursors.cdp < sealCursors.cdp || m.finalCursors.shot < sealCursors.shot;
-            if (incomplete) {
-              m.gaps = { ...m.gaps, ackGap: 'session_gc_before_ack' };
-              replaceFile(mp, JSON.stringify(m, null, 1));
-            }
-          } catch {}
-        }
-      } else {
+      if (!(e instanceof HttpError && e.upstreamStatus === 404)) {
         // Keep phase: 'published' in journal so reap() retries DELETE cleanly.
         throw e;
       }
@@ -1755,7 +1727,7 @@ async function finalizeV2Session(
   delete all[id];
   setJournal(all);
   drainLiveCursors.delete(id);
-  rmSync(spoolDirOf(openId), { recursive: true, force: true });
+  rmSync(spoolDirOf(id), { recursive: true, force: true });
 }
 
 // ---- Closed-Session Browser Audit Manifest Reader & Integrity Verifier ----
@@ -2061,9 +2033,9 @@ export async function reap() {
   setJournal(all);
 
   // Clean up orphaned spool directories that have neither a journal entry nor a remote session.
-  const journalOpenIds = new Set(Object.entries(left).map(([id, b]) => b.openId ?? id));
+  const journalIds = new Set(Object.keys(left));
   for (const sp of spoolIds) {
-    if (!journalOpenIds.has(sp) && !remoteIds.has(sp)) {
+    if (!journalIds.has(sp) && !remoteIds.has(sp)) {
       rmSync(spoolDirOf(sp), { recursive: true, force: true });
     }
   }
@@ -2118,7 +2090,6 @@ export class Browsers {
   private ended = false;
   private cutted = false;
   private endListeners = new Set<() => void>();
-  private holds = new Map<string, Held>();
   shots = 0;
   constructor(inst: Instance, run: number) {
     this.inst = inst;
@@ -2208,11 +2179,7 @@ export class Browsers {
         continue;
       }
       const state = w ? JSON.parse(secret(email, login!.id)) : undefined;
-      if (writeback) {
-        const h = hold({ run: this, nudge: () => this.nudge(site, key) });
-        held.set(key, h);
-        this.holds.set(site, h);
-      }
+      if (writeback) held.set(key, hold({ run: this, nudge: () => this.nudge(site, key) }));
       const generation = w?.generation ?? 0, root = rfDir(), websiteGeneration = websiteGenerations.get(key), signing = signInGenerations.get(key);
       const source = w ? () => {
         const now = websitesOf(email)[site];
@@ -2239,7 +2206,7 @@ export class Browsers {
         const openedRec: Opened = {
           inst: this.inst.id, run: this.run, site, email, since: b.since, writeback, file, generation,
           ...(siteId && { siteId }),
-          ...(isV2 && { openId: id, openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const, logCursor: 0, cdpCursor: 0, shotCursor: 0 }),
+          ...(isV2 && { openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const, logCursor: 0, cdpCursor: 0, shotCursor: 0 }),
         };
         setJournal({ ...journal(), [id]: openedRec });
         if ((shotsPath || isV2) && !this.cutted) {
@@ -2343,7 +2310,6 @@ export class Browsers {
     const h = held.get(key);
     if (h?.run !== this) return;
     held.delete(key);
-    for (const [site, cur] of this.holds) if (cur === h) this.holds.delete(site);
     h.release();
   }
 
@@ -2433,7 +2399,6 @@ export class Browsers {
       file: b.file,
       generation: b.generation,
       ...(b.siteId && { siteId: b.siteId }),
-      openId: b.id,
       openIndex: b.openIndex ?? 1,
       ...(b.cdpFile && { cdpFile: b.cdpFile }),
       auditV2: b.auditV2,
@@ -2495,7 +2460,6 @@ export class Browsers {
             file,
             generation,
             ...(siteId && { siteId }),
-            openId: id,
             openIndex: openIndex ?? 1,
             ...(cdpFile && { cdpFile }),
             auditV2: true,
