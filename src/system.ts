@@ -70,7 +70,10 @@ export function appendLine(path: string, line: string, mode?: number, durable = 
     appendFileSync(fd, line + '\n');
     if (durable) fsyncSync(fd);
   } catch (e) {
-    ftruncateSync(fd, size);
+    try {
+      ftruncateSync(fd, size);
+      if (durable) fsyncSync(fd);
+    } catch {}
     throw e;
   } finally {
     closeSync(fd);

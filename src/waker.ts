@@ -867,7 +867,7 @@ function saveWakes(w: Wakes) {
         && m.entry.at === at && m.anchor.instance === target && m.entry.label === label && m.entry.source === source
         && m.entry.from === from && m.entry.text === text);
       message = recorded?.id ?? appendMessage(dir, target ? { instance: target } : {},
-        { seq: 1, by: source ? 'agent' : from, op: 'request', requestId: id, at, from, label, ...(source && { source }), ...(text !== undefined && { text }) }).id;
+        { seq: 1, by: source ? 'agent' : from, op: 'request', requestId: id, at, from, label, ...(source && { source }), ...(text !== undefined && { text }) }, true).id;
     }
     requests[id] = { series, label, ...(source && { inst: source }), ...(target && { target }), message };
   }

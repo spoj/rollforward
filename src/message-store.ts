@@ -332,10 +332,10 @@ export function syncStartupStreams(loaded: Map<string, Book>, liveIds: Set<strin
   dirtyEvents.clear();
   dirtyInstanceMessages.clear();
   for (const [dir, b] of loaded) {
-    fsyncExistingFile(messagesFile(dir));
     for (const id of b.live.keys()) {
       if (liveIds.has(id)) fsyncExistingFile(eventsFile(dir, id));
     }
+    fsyncExistingFile(messagesFile(dir));
   }
 }
 

@@ -553,7 +553,7 @@ export class Instance {
         for (const d of entries) {
           if (++ops >= 64) { ops = 0; await yieldTick(); }
           const name = d.name as unknown as Buffer;
-          if (refused(name.toString('latin1'), d.isSymbolicLink())) continue;
+          if (d.isDirectory() && refused(name.toString('latin1'), false)) continue;
           if (d.isSymbolicLink()) continue;
           const p = Buffer.concat([cur, sepBuf, name]);
           if (d.isDirectory()) {

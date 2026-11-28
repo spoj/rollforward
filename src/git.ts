@@ -279,7 +279,10 @@ export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) =>
   try {
     raw = readFileSync(file, 'utf8');
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+      fsyncDir(gitDir, false);
+      return;
+    }
     throw new Error(`failed to read pending publication journal ${file}: ${(e as Error).message}`);
   }
   let pending: { parent?: string; hash?: string } | undefined;
@@ -310,6 +313,7 @@ export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) =>
         throw new Error(`pending publication mismatch in ${dir}: decision recorded commit ${pending.hash} but main is ${head || 'unborn'}`);
       }
     }
+    try { execFileSync('git', ['read-tree', pending.hash], { cwd: dir, env }); } catch {}
   }
   rmSync(file, { force: true });
   fsyncDir(gitDir, true);

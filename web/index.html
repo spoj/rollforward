@@ -1822,6 +1822,7 @@ async function upload(files, pane, onto) {
   uploads.push(...mine);
   renderPanes();
   for (const u of mine) {
+    let failed = false;
     await new Promise((ok, fail) => {
       const x = new XMLHttpRequest();
       x.open('POST', `${path}/upload?pane=${pane}&name=${enc(u.f.name)}${onto ? '&onto=' + enc(onto) : ''}${quiet ? '&quiet=1' : ''}`);
@@ -1829,8 +1830,12 @@ async function upload(files, pane, onto) {
       x.onload = () => (x.status < 300 ? ok() : fail(new Error(x.responseText)));
       x.onerror = () => fail(new Error(`${u.f.name} didn't upload`));
       x.send(u.f);
-    }).catch(e => toast(e.message));
+    }).catch(e => { failed = true; toast(e.message); });
     uploads = uploads.filter(x => x !== u);
+    if (failed) {
+      uploads = uploads.filter(x => !mine.includes(x));
+      break;
+    }
   }
   await refresh();
   if (shown !== path) return;

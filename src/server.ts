@@ -1512,6 +1512,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         return send(res, 200, 'ok');
       } else {
         if (settings.owner !== by) throw new HttpError(403, 'only the series owner selects credentials');
+        checkAdmittedAuthority(id, tree().series[id].workspace);
         if (!Array.isArray(payload.logins) || typeof payload.autonomous !== 'boolean') throw new HttpError(400, 'select logins explicitly, including [], and an autonomous boolean');
         const { schedules, scheduleRevision } = seriesOwnerSchedules(id, tree().series[id].name);
         if (payload.autonomous && schedules.length > 0 && (payload.expectedEpoch !== settings.epoch || payload.expectedSchedules !== scheduleRevision)) {
@@ -1714,8 +1715,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (typeof payload.label === 'string') {
             if (payload.label !== targetInst.label)
               throw new HttpError(409, `${payload.label} was renamed to ${targetInst.label} — refresh and retry`);
-          } else if (targetInst.log.some(e => e.op === 'rename' && e.at >= r.at)) {
-            throw new HttpError(409, `target was renamed to ${targetInst.label} since this request was created — pass --label ${targetInst.label} to confirm or dismiss`);
+          } else if (targetInst.log.some(e => (e.op === 'rename' || e.op === 'move') && e.at >= r.at)) {
+            throw new HttpError(409, `target was renamed or moved to ${targetInst.label} since this request was created — pass --label ${targetInst.label} to confirm or dismiss`);
           }
         }
         const quiet = !!payload.quiet, provenance = { from: r.from, text: r.text, inst: r.inst, note: true, quiet };
@@ -2113,6 +2114,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
             allow: () => {
               if (recheck().mine) throw new HttpError(409, 'wait for the run to end');
               currentProposal();
+              if (!run) checkAdmittedAuthority(inst.seriesId, tree().series[inst.seriesId].workspace);
               if (inst.mutated !== snapMut) throw new HttpError(409, 'instance changed while signing off — retry');
             },
             onPublished: hash => {
@@ -2162,7 +2164,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
             throw err;
           }
         } finally {
-          if (inst.doc.status === 'closed' || inst.doc.status === 'abandoned') cancelWakes([inst.id]);
+          if (inst.doc.status === 'closed' || inst.doc.status === 'abandoned') {
+            try { cancelWakes([inst.id]); }
+            catch (err) { console.error(`failed to cancel wakes after terminal ${action} on ${inst.id}; startup will prune`, err); }
+          }
         }
         return 'ok';
       }
