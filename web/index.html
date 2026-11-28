@@ -390,7 +390,7 @@ function renderSide() {
     const series = sorted(w.series.filter(s => !s.single && listed(s, cur?.s?.id === s.id)), sAct, s => s.name).map(s => [s, wHit || hit(s.name) ? null : s.instances.filter(i => hit(i.label))]).filter(([, found]) => !found || found.length);
     const tasks = sorted(w.series.filter(s => s.single && listed(s, cur?.s?.id === s.id)).flatMap(s => s.instances.map(i => ({ ...i, notes: s.notes, _s: s }))), recent, i => i.label).filter(i => wHit || hit(i.label));
     const reqRow = (s, r) => `<div class="row req"><span class="nm" title="${esc(`${r.from} asks to ${r.target ? 'wake' : 'start'} ${r.label}${r.text ? `: ${r.text}` : ''}`)}"><span class="l">${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span></span>`
-      + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}"${r.target ? ` data-target="${r.target}"` : ''} title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
+      + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}"${r.target ? ` data-target="${r.target}" data-label="${esc(r.label)}"` : ''} title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
     if (!wHit && !series.length && !tasks.length) continue;
     shown++;
     if (!wHit) opened.add(w.id);
@@ -1618,7 +1618,7 @@ function waiting() {
       if (i.wrong && i.owner === me.email) { out.push(`<div class="wt">${at(w, s, i)}: ${plural(i.wrong, 'correction')} say${i.wrong > 1 ? '' : 's'} it's wrong</div>`); actionable++; }
     }
     for (const r of s.requests.filter(() => s.owner === me.email)) {
-      out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}"${r.target ? ` data-target="${esc(r.target)}"` : ''}>${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
+      out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}"${r.target ? ` data-target="${esc(r.target)}" data-label="${esc(r.label)}"` : ''}>${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
       actionable++;
     }
   }
@@ -2101,7 +2101,7 @@ async function onAct(act, el) {
     pv = { title: `Wakes of ${cur.i.label}`, settings: { kind: 'wakes' } };
     renderPv();
   }
-  if (act === 'req-start') go((await api(`/api/requests/${el.dataset.id}`, { method: 'POST', body: '{}' })).id);
+  if (act === 'req-start') go((await api(`/api/requests/${el.dataset.id}`, { method: 'POST', body: JSON.stringify(el.dataset.label ? { label: el.dataset.label } : {}) })).id);
   if (act === 'propose') {
     const series = $('#mvwhat').value;
     await api(`/api/proposals/${cur.w.id}`, { method: 'PUT', body: JSON.stringify({ kind: series ? 'move' : 'merge', series, to: $('#mvto').value }) });

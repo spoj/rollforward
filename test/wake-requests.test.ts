@@ -88,9 +88,10 @@ test('deleting a source clears its request bodies with or without scheduler refe
 test('restart finishes purging the target ID and label, not an unrelated explicit target with that old label', t => {
   const root = fixture(t), book = seriesDir('target'), old = createInstance('target', 'Period', by);
   const explicitOld = setWake(old.id, schedule).id;
-  const floating = setWake('target', { ...schedule, label: 'Period' }).id;
   fire();
   renameInstance(old, 'Revised');
+  const floating = setWake('target', { ...schedule, label: 'Period' }).id;
+  fire();
   const target = createInstance('target', 'Period', by), explicitTarget = setWake(target.id, schedule).id;
   fire();
   const saved = state(), slot = saved.requests[floating];

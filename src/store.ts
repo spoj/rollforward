@@ -1,9 +1,10 @@
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { open as openAsync, readdir as readdirAsync } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
-import { appendMessage, clearEventsDirty, deletedEntry, eventsFile, flushSeriesEvents, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, markEventsDirty, messagesAt, messagesFile, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
+import { appendMessage, clearEventsDirty, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, markEventsDirty, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, syncMessagesIfDirty, type Book, type Projection, type TornTails } from './message-store.ts';
 import { clearPendingPub, commit, committed, pack, resolveMainSync, rollbackRef, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
@@ -465,21 +466,11 @@ export class Instance {
     }
     const durable = Boolean(opts?.sync) || ['close', 'abandon'].includes(op);
     const evPath = eventsFile(this.series(), this.id);
-    if (durable) {
-      flushSeriesEvents(this.series());
-      let fd: number | undefined;
-      try {
-        fd = openSync(messagesFile(this.series()), 'r');
-        fsyncSync(fd);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      } finally {
-        if (fd !== undefined) closeSync(fd);
-      }
-    }
+    // Preserve cross-file sequence monotonicity: before writing seq S to events.jsonl, ensure any dirty prior seq < S in series messages.jsonl is durable.
+    syncMessagesIfDirty(this.series());
     appendLine(evPath, safeEntryJson(e), 0o600, durable);
-    if (durable) clearEventsDirty(this.series(), evPath);
-    else markEventsDirty(this.series(), evPath);
+    if (durable) clearEventsDirty(evPath);
+    else markEventsDirty(evPath);
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
     this.projection.update(e);
     this.mutated++;
@@ -543,21 +534,59 @@ export class Instance {
         console.error(`failed to roll back close on ${this.dir}; WAL retained for recovery`, rbErr);
       }
     };
+    const syncWorkingTree = async (rootDir: string) => {
+      const dirs: string[] = [rootDir];
+      const yieldTick = () => new Promise<void>(resolve => setImmediate(resolve));
+      let ops = 0;
+      for (let i = 0; i < dirs.length; i++) {
+        const cur = dirs[i];
+        let entries;
+        try { entries = await readdirAsync(cur, { withFileTypes: true }); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; throw e; }
+        for (const d of entries) {
+          if (++ops >= 64) { ops = 0; await yieldTick(); }
+          if (cur === rootDir && d.name === '.git') continue;
+          if (d.isSymbolicLink()) continue;
+          const p = join(cur, d.name);
+          if (d.isDirectory()) {
+            dirs.push(p);
+          } else if (d.isFile()) {
+            let fh;
+            try {
+              fh = await openAsync(p, constants.O_RDONLY | constants.O_NOFOLLOW);
+              await fh.sync();
+            } catch (e) {
+              const code = (e as NodeJS.ErrnoException).code;
+              if (code !== 'ENOENT' && code !== 'ELOOP') throw e;
+            } finally {
+              if (fh) await fh.close();
+            }
+          }
+        }
+      }
+      // Sync directories bottom-up so every nested file path and parent entry is durable.
+      for (let i = dirs.length - 1; i >= 0; i--) {
+        if (++ops >= 64) { ops = 0; await yieldTick(); }
+        let dfh;
+        try {
+          dfh = await openAsync(dirs[i], constants.O_RDONLY | constants.O_DIRECTORY);
+          await dfh.sync();
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'EINVAL' && code !== 'ENOTSUP' && code !== 'EROFS') throw e;
+        } finally {
+          if (dfh) await dfh.close();
+        }
+      }
+    };
     try {
       await committed(this.dir);
       prevHead = resolveMainSync(this.dir);
-      const dirsToSync = new Set<string>([this.dir]);
       for (const i of this.doc.items) if (i.file !== null) {
         const fd = openFile(this.dir, i.file);
         if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
-        try { fsyncSync(fd); } finally { closeSync(fd); }
-        dirsToSync.add(dirname(join(this.dir, i.file)));
+        closeSync(fd);
       }
-      for (const meta of ['screen.json', 'instance.json']) {
-        const fd = openFile(this.dir, meta);
-        if (fd !== undefined) try { fsyncSync(fd); } finally { closeSync(fd); }
-      }
-      for (const d of dirsToSync) syncDirectory(d);
       let snapMut = this.mutated;
       hash = await commit(this.dir, by, `Close ${this.label}`, undefined, {
         keepWal: true,
@@ -570,6 +599,7 @@ export class Instance {
       });
       try {
         await pack(this.dir);
+        await syncWorkingTree(this.dir);
         if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
         if (this.mutated !== snapMut) throw new HttpError(409, `${this.label} changed while closing — retry`);
         allow?.();
@@ -579,9 +609,10 @@ export class Instance {
         rollbackClose();
         throw e;
       }
-      clearPendingPub(this.dir);
       finalized = true;
       this.closing = false;
+      try { clearPendingPub(this.dir); }
+      catch (err) { console.error(`failed to remove close WAL for ${this.dir}; startup will reconcile`, err); }
       this.save(true);
     } catch (e) {
       if (!finalized && !this.hole) this.doc.status = 'open';

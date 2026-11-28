@@ -131,8 +131,8 @@ export const canSee = (who: Who, w: Workspace) => who.role === 'admin' || isIn(w
 export const canManage = (who: Who, w: Workspace) => who.role === 'admin' || isIn(who, w.owners);
 
 let accessClock = 0;
-const prevWsAccess = new Map<string, string>(), wsAccessGen = new Map<string, number>();
-const prevSeriesWs = new Map<string, string>(), seriesMoveGen = new Map<string, number>();
+const wsAccessGen = new Map<string, number>();
+const seriesMoveGen = new Map<string, number>();
 export const accessGeneration = () => accessClock;
 export const seriesAccessGeneration = (sid: string, wid: string) => Math.max(wsAccessGen.get(wid) ?? 0, seriesMoveGen.get(sid) ?? 0);
 
@@ -141,16 +141,21 @@ export function tree(): Tree {
 }
 
 export function saveTree(t: Tree, actor?: string) {
-  for (const [wid, w] of Object.entries(t.workspaces)) {
-    const sig = JSON.stringify([w.owners, w.members]);
-    const prev = prevWsAccess.get(wid);
-    if (prev !== undefined && prev !== sig) wsAccessGen.set(wid, ++accessClock);
-    prevWsAccess.set(wid, sig);
-  }
-  for (const [sid, s] of Object.entries(t.series)) {
-    const prev = prevSeriesWs.get(sid);
-    if (prev !== undefined && prev !== s.workspace) seriesMoveGen.set(sid, ++accessClock);
-    prevSeriesWs.set(sid, s.workspace);
+  const rawPrev = readJson<unknown>('tree.json', null);
+  const prev = rawPrev ? authorityTree(rawPrev) : undefined;
+  if (prev) {
+    for (const [wid, w] of Object.entries(t.workspaces)) {
+      const old = prev.workspaces[wid];
+      if (old && JSON.stringify([old.owners, old.members]) !== JSON.stringify([w.owners, w.members])) {
+        wsAccessGen.set(wid, ++accessClock);
+      }
+    }
+    for (const [sid, s] of Object.entries(t.series)) {
+      const old = prev.series[sid];
+      if (old && old.workspace !== s.workspace) {
+        seriesMoveGen.set(sid, ++accessClock);
+      }
+    }
   }
   writeJson('tree.json', { ...AUTHORITY_FORMAT, tree: t }, actor);
 }

@@ -310,32 +310,34 @@ export function instanceProjection(dir: string, instance: string, path: string, 
   return p;
 }
 
-const dirtyEventsBySeries = new Map<string, Set<string>>();
-export function markEventsDirty(dir: string, file: string) {
-  let set = dirtyEventsBySeries.get(dir);
-  if (!set) dirtyEventsBySeries.set(dir, set = new Set());
-  set.add(file);
-}
-export function clearEventsDirty(dir: string, file: string) {
-  dirtyEventsBySeries.get(dir)?.delete(file);
-}
-export function flushSeriesEvents(dir: string, also?: string) {
-  const set = dirtyEventsBySeries.get(dir);
-  const paths = new Set<string>(set ? [...set] : []);
-  if (also) paths.add(also);
-  for (const p of paths) {
-    let fd: number | undefined;
-    try {
-      fd = openSync(p, 'r');
-      fsyncSync(fd);
-      set?.delete(p);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') set?.delete(p);
-      else throw e;
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-    }
+const dirtyEvents = new Set<string>();
+const dirtyMessages = new Set<string>();
+
+function fsyncExistingFile(path: string) {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    fsyncSync(fd);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
+}
+
+export function markEventsDirty(file: string) { dirtyEvents.add(file); }
+export function clearEventsDirty(file: string) { dirtyEvents.delete(file); }
+
+export function syncEventsIfDirty(file: string) {
+  if (!dirtyEvents.has(file)) return;
+  fsyncExistingFile(file);
+  dirtyEvents.delete(file);
+}
+
+export function syncMessagesIfDirty(dir: string) {
+  if (!dirtyMessages.has(dir)) return;
+  fsyncExistingFile(messagesFile(dir));
+  dirtyMessages.delete(dir);
 }
 
 export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, sync = false): StoredMessage {
@@ -350,9 +352,12 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry, 
   const on = verdictTarget(entry);
   if (on !== undefined && b.notes.entries[on - 1]?.op !== 'note') throw new Error(`${dir}: verdict names no series note`);
   mkdirSync(dir, { recursive: true });
+  // Preserve cross-file sequence monotonicity: before writing seq S to messages.jsonl, ensure any dirty prior seq < S in this instance's events.jsonl is durable.
+  if (anchor.instance) syncEventsIfDirty(eventsFile(dir, anchor.instance));
   const durable = sync || entry.op === 'signoff';
-  if (durable) flushSeriesEvents(dir, anchor.instance ? eventsFile(dir, anchor.instance) : undefined);
   appendLine(messagesFile(dir), safeEntryJson(m), 0o600, durable);
+  if (durable) dirtyMessages.delete(dir);
+  else dirtyMessages.add(dir);
   b.messages.push(m);
   indexMessage(b, m);
   p?.update(entry);

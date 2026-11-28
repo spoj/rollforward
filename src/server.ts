@@ -406,7 +406,9 @@ function listing(me: Me) {
         scheduleRevision,
         wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: openNotes(discussion.notes).length,
         noteNotices: s.archived || w.archived ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
-        requests: Object.entries(w8.requests).filter(([, r]) => r.series === sid).map(([id, r]) => ({ id, ...r, who: asked(r) })),
+        requests: Object.entries(w8.requests).filter(([, r]) => r.series === sid).map(([id, r]) => ({
+          id, ...r, label: r.target ? (() => { try { return instance(r.target).label; } catch { return r.label; } })() : r.label, who: asked(r),
+        })),
         instances: periods.map(i => summary(i, me, id, w8, settings, wakesFor, w, us)),
       };
     });
@@ -665,7 +667,9 @@ async function status(me: Me) {
       who, login: l.name,
       holding: open.filter(i => held(i, l.id, who)).map(path),
     }))),
-    requests: Object.values(w8.requests).filter(r => seen.some(([sid]) => sid === r.series)).map(r => ({ who: asked(r), path: named(t, r.series), label: r.label, from: r.from, at: r.at, ...(r.target && { target: r.target }) })),
+    requests: Object.values(w8.requests).filter(r => seen.some(([sid]) => sid === r.series)).map(r => ({
+      who: asked(r), path: named(t, r.series), label: r.target ? (() => { try { return instance(r.target).label; } catch { return r.label; } })() : r.label, from: r.from, at: r.at, ...(r.target && { target: r.target }),
+    })),
     proposals: proposals(t).filter(p => [p.id, p.into].some(x => canSee(me, t.workspaces[x]))),
     failed: open.filter(i => active.get(i.seriesId)?.inst !== i).flatMap(i => {
       const d = i.log.findLast(e => e.op === 'done');
@@ -1704,6 +1708,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (targetInst.hole) throw new HttpError(409, `${targetInst.label} was deleted`);
           if (targetInst.closing) throw new HttpError(409, `${targetInst.label} is closing: try again once it finishes`);
           if (targetInst.doc.status !== 'open') throw new HttpError(409, `${targetInst.label} is ${targetInst.doc.status}`);
+          if (typeof payload.label === 'string' && payload.label !== targetInst.label)
+            throw new HttpError(409, `${payload.label} was renamed to ${targetInst.label} — refresh and retry`);
         }
         const quiet = !!payload.quiet, provenance = { from: r.from, text: r.text, inst: r.inst, note: true, quiet };
         const inst = targetInst ? wakeWith(targetInst, [provenance, { from: by, quiet }])

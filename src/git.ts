@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, fsyncSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { open as openAsync, readFile as readFileAsync, rename as renameAsync } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -254,7 +254,6 @@ export function clearPendingPub(dir: string) {
 
 export function reconcilePendingCommit(dir: string, hasCommit: (hash: string) => boolean) {
   const gitDir = join(dir, '.git'), file = join(gitDir, PENDING_PUB);
-  if (!existsSync(file)) return;
   let raw: string;
   try {
     raw = readFileSync(file, 'utf8');
@@ -535,6 +534,13 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
     await git(dir, 'init', '-q', '-b', 'main');
     await git(dir, 'config', 'core.bigFileThreshold', '64m');
     await git(dir, 'config', 'gc.auto', '0');
+  } else {
+    try {
+      lstatSync(join(dir, '.git', PENDING_PUB));
+      throw new Error(`unresolved pending publication journal in ${dir}; refusing further commits until reconciled`);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
   }
   const parent = await resolveMain(dir);
   const cache = join(dir, '.git', 'rf-seen.json'), now: Seen = new Map();
