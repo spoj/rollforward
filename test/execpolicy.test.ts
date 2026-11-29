@@ -979,9 +979,14 @@ test('unsupported execpolicy action 400 error lists all supported canonical acti
     () => validateAndNormalizeApprovalScope({ action: 'bogus_action' }, { workspace: 'ws1' }),
     (err: any) => err.status === 400
       && /supported:/.test(err.message)
-      && /graph:sendMail/.test(err.message)
-      && /databricks:sql/.test(err.message)
-      && /e1_ais_write/.test(err.message)
-      && /http_delete/.test(err.message),
+      && [
+        'graph:sendMail',
+        'graph:file_delete',
+        'graph:excel_write',
+        'databricks:sql',
+        'e1_ais_write',
+        'sharepoint_destructive_write',
+        'http_delete',
+      ].every(a => err.message.includes(a)),
   );
 });

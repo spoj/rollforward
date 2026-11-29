@@ -2931,6 +2931,7 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
     render();
   });
   assert.match((await page.textContent('.compose.view-only .sub')) ?? '', /^Owned by .+\. View-only here — leave feedback or requests in Series Notes\.$/);
+  assert.match(await page.textContent('#bar .state') ?? '', /^No run yet: .+ needs to select series credentials$/);
   assert.equal(await page.textContent('.compose.view-only [data-act=notes]'), 'Open Series Notes');
   assert.equal(await page.locator('#newcomment').count(), 0);
   assert.equal(await page.locator('#comment-request').count(), 0);
@@ -2944,6 +2945,12 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
     delete (window as any).__origCompose;
     render();
   });
+  await page.click('#bar .state [data-act=ticks]');
+  await page.waitForSelector('#pv [data-act=series-credentials]');
+  await page.click('#pv [data-act=series-credentials]');
+  await page.waitForSelector('#toasts .toast:text("Series credentials saved — comment or wake the instance to start a run")');
+  await page.mouse.click(5, 5);
+  assert.equal(await page.textContent('#bar .state'), 'No run yet');
 });
 
 test('markdown preview resolves relative image paths and dialog preserves scrollLeft on redraw', async () => {

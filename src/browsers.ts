@@ -265,9 +265,14 @@ function website(email: string, name: string): Website {
 // it. It is sealed with their login as they save it, and used again when they sign in again without a new one; never sent for a
 // run's browser.
 
-type SignIn = { email: string; site: string; name: string; token?: string; since: number; expires: number; website: Website; websiteGeneration?: number; generation: number; loginSince?: string };
+type SignIn = { email: string; site: string; name: string; token?: string; since: number; expires: number; website: Website; websiteGeneration?: number; generation: number; loginSince?: string; saving?: boolean };
 const signIns = new Map<string, SignIn>(), signInGenerations = new Map<string, number>();
 const signInTimers = new Map<string, { wipe?: ReturnType<typeof setTimeout>; sweep?: ReturnType<typeof setTimeout> }>();
+const MAX_TIMEOUT_MS = 0x7fffffff;
+function signInGraceMs() {
+  const n = Number(process.env.RF_SIGNIN_SWEEP_GRACE_MS ?? 60_000);
+  return Number.isFinite(n) ? Math.min(MAX_TIMEOUT_MS, Math.max(0, n)) : 60_000;
+}
 function clearSignInTimers(id: string) {
   const timers = signInTimers.get(id);
   if (!timers) return;
@@ -279,20 +284,23 @@ function dropSignIn(id: string) {
   clearSignInTimers(id);
   return signIns.delete(id);
 }
-function trackSignIn(id: string, signing: SignIn, ttlMs: number) {
+function trackSignIn(id: string, signing: SignIn) {
   clearSignInTimers(id);
   signIns.set(id, signing);
-  const graceMs = Math.max(0, Number(process.env.RF_SIGNIN_SWEEP_GRACE_MS ?? 60_000));
+  const remaining = Math.min(MAX_TIMEOUT_MS, Math.max(0, signing.expires - Date.now()));
+  const sweepDelay = Math.min(MAX_TIMEOUT_MS, remaining + signInGraceMs());
   const wipe = setTimeout(() => {
     if (signIns.get(id) === signing) signing.token = undefined;
-  }, Math.max(0, ttlMs));
+  }, remaining);
   wipe.unref();
   const sweep = setTimeout(() => {
-    if (signIns.get(id) === signing) {
+    signInTimers.delete(id);
+    if (signIns.get(id) === signing && !signing.saving) {
       dropSignIn(id);
       changes.emit('change', 'tree');
+      void close(id).catch(() => {});
     }
-  }, Math.max(0, ttlMs) + graceMs);
+  }, sweepDelay);
   sweep.unref();
   signInTimers.set(id, { wipe, sweep });
 }
@@ -338,7 +346,7 @@ export async function startSignIn(email: string, site: string, given: string, ca
     const now = currentSignIn(signing);
     if (internalHosts(now).join(',') !== openedInternal.join(',')) throw new HttpError(409, 'This sign-in was superseded; sign in again.');
   } catch (e) { await close(id); throw e; }
-  trackSignIn(id, signing, ttl_s * 1000);
+  trackSignIn(id, signing);
   return id;
 }
 
@@ -571,21 +579,30 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
   const until = keepalive === undefined ? undefined : Date.parse(String(keepalive));
   if (until !== undefined && !(until > Date.now() && until <= Date.now() + 7 * 86_400_000)) throw new HttpError(400, 'keepalive: a time within the next 7 days, until which your login is kept alive');
   const signing = signIns.get(id)!, { site, name, token, since, expires, generation } = signing, key = `${email} ${site}`;
+  if (save && signing.saving) throw new HttpError(409, 'This sign-in is being saved.');
   let expired = Date.now() >= expires;
   if (save && !expired) {
+    signing.saving = true;
     const log = await browserJson('GET', `/sessions/${id}/log`).catch(e => {
+      signing.saving = false;
       dropSignIn(id);
+      changes.emit('change', 'tree');
       if (sessionGone(e)) throw new HttpError(410, 'This sign-in expired; sign in again.');
       throw e;
     });
     try { currentSignIn(signing); } catch (e) {
+      signing.saving = false;
       if (signIns.get(id) === signing) {
         dropSignIn(id);
+        changes.emit('change', 'tree');
         await close(id).catch(err => { if (!sessionGone(err)) throw err; });
       }
       throw e;
     }
-    if (!log.some((e: Entry) => e.live)) throw new HttpError(409, 'Take control and sign in first, then Save login.');
+    if (!log.some((e: Entry) => e.live)) {
+      signing.saving = false;
+      throw new HttpError(409, 'Take control and sign in first, then Save login.');
+    }
   }
   if (!save && signInGenerations.get(key) === generation) signInGenerations.set(key, generation + 1);
   dropSignIn(id);
@@ -1203,7 +1220,7 @@ async function finalizeV2Session(
       try {
         await browserJson('DELETE', `/sessions/${id}${b.phase === 'sealed' || b.phase === 'published' ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
       } catch (e) {
-        if (!(e instanceof HttpError && e.upstreamStatus === 404)) throw e;
+        if (!sessionGone(e)) throw e;
       }
     }
     const all = journal();
@@ -2312,7 +2329,10 @@ export async function keepAlive(now?: Date) {
         if (!current()) continue;
         shown = await browserJson('GET', `/sessions/${id}/page`);
       } finally {
-        ({ state } = await close(id));
+        ({ state } = await close(id).catch(e => {
+          if (sessionGone(e)) return { state: null, log: [] as Entry[] };
+          throw e;
+        }));
       }
       if (!current()) continue;
       const after = logins(email).find(l => l.id === login.id)!;

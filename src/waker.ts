@@ -262,7 +262,7 @@ export function noted(seriesId: string) {
 export function kick(inst: Instance, quiet = false) {
   const a = active.get(inst.seriesId);
   if (a) return a.inst === inst && a.run && flush(a);
-  if (quiet) return;
+  if (quiet || !due(inst)) return;
   clearTimeout(debounce.get(inst.id));
   debounce.set(inst.id, setTimeout(() => { debounce.delete(inst.id); start(inst); }, 1500));
 }

@@ -384,15 +384,16 @@ Sign in to a VPN on the page. VPN access needs an explicit grant, even for admin
 
 async function find(path: string) {
   const [w, s, l, more] = path.replace(/\/+$/, '').split('/');
-  const series = s !== undefined && more === undefined ? (await get('/api')).find(x => x.name === w)?.series.find(x => x.name === s) : undefined;
+  const ws = s !== undefined && more === undefined ? (await get('/api')).find(x => x.name === w) : undefined;
+  const series = ws?.series.find(x => x.name === s);
   const inst = l === undefined ? undefined : series?.instances.find(i => i.label === l);
   if (!series || (l !== undefined && !inst)) throw new Error(`nothing you can see at ${path}`);
-  return { series, inst, at: inst ? `/api/instances/${inst.id}` : '' };
+  return { ws, series, inst, at: inst ? `/api/instances/${inst.id}` : '' };
 }
 async function instanceAt(path: string) {
-  const { series, inst, at } = await find(path);
+  const { ws, series, inst, at } = await find(path);
   if (!inst) throw new Error(`${path} is a series: name one of its instances, as rf ls lists them`);
-  return { series, inst, at };
+  return { ws, series, inst, at };
 }
 async function seriesAt(path: string) {
   const { series, inst } = await find(path);
@@ -406,6 +407,7 @@ async function workspaceNamed(name: string) {
 }
 // An instance's path as rf ls prints it, by its id.
 const pathOf = async (id: string) => (await get('/api')).flatMap(w => w.series.flatMap(s => s.instances.filter(i => i.id === id).map(i => `${w.name}/${s.name}/${i.label}`)))[0];
+const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 // Explicit series-wide offer selection.
 const ticks = () => flags.clear ? [] : String(flags.creds ?? flags.set ?? '').split(',').map(o => o.trim()).filter(Boolean);
 const consent = (offers: string[]) => `, series credentials: ${offers.join(', ') || 'no credentials'}; you explicitly consent to agents acting as you`;
@@ -693,7 +695,7 @@ if (cmd === 'login' && url) {
     ? `note ${r.kind}  ${r.path}#${r.id} by ${r.by} at ${when(r.at)}: ${gist(r.text, 120)}`
     : `${r.kind}  ${r.path ?? r.login}${r.since ? ` since ${when(r.since)}` : ''}${r.id ? `, ${r.kind === 'grant' ? 'grant' : 'request'} ${r.id}` : ''}: ${r.kind === 'grant' ? r.text : r.text.split('\n')[0].slice(0, 120)}`).join('\n') || 'Nothing waits on you.');
 } else if (cmd === 'show' && args.length === 1) {
-  const { inst, at } = await instanceAt(args[0]), { doc, log, run, queued, owner, waiting: w } = await get(at);
+  const { ws, series, inst, at } = await instanceAt(args[0]), { doc, log, run, queued, owner, waiting: w } = await get(at);
   const waiting = w.map(({ who, seq }) => {
     const e = log[seq - 1], first = log.find(x => `c${x.seq}` === e.thread);
     return { comment: `c${seq}`, thread: e.thread, kind: e.ask === true ? 'ask' : e.ask ?? 'note', for: who, by: e.by, item: first.item, ref: first.ref, text: e.text };
@@ -702,8 +704,18 @@ if (cmd === 'login' && url) {
   const seriesPath = args[0].replace(/\/+$/, '').split('/').slice(0, 2).join('/');
   if (flags.json) console.log(JSON.stringify({ path: args[0], id: inst.id, status: doc.status, owner: owner.by, consent: !!owner.consent, running: run, queued, items: doc.items, waiting, last_run: last, ...(doc.status === 'deleted' && { deleted: { by: log[0].by, at: log[0].at } }) }, null, 1));
   else {
-    const noConsent = doc.status === 'open' && !owner.consent ? `, no execution consent (run: rf series credentials ${JSON.stringify(seriesPath)})` : '';
-    console.log(doc.status === 'deleted' ? `${args[0]}  deleted by ${log[0].by} ${when(log[0].at)}` : `${args[0]}  ${doc.status}, series owner ${owner.by}${noConsent}${run ? `, run ${run.n} going, ${usdNote(run.cost, run.estimated)}` : queued ? ', queued' : ''}`);
+    let noConsent = '';
+    if (doc.status === 'open' && !ws?.archived && !series.archived && !owner.consent) {
+      if (!owner.by) noConsent = ', no series owner';
+      else {
+        const me = await get('/me');
+        noConsent = me.email === owner.by
+          ? `, no execution consent (run: rf series credentials ${shQuote(seriesPath)})`
+          : `, no execution consent (${owner.by} must select series credentials)`;
+      }
+    }
+    const ownerLabel = owner.by ? `series owner ${owner.by}` : 'no series owner';
+    console.log(doc.status === 'deleted' ? `${args[0]}  deleted by ${log[0].by} ${when(log[0].at)}` : `${args[0]}  ${doc.status}, ${ownerLabel}${owner.by ? noConsent : ''}${run ? `, run ${run.n} going, ${usdNote(run.cost, run.estimated)}` : queued ? ', queued' : ''}`);
     for (const i of doc.items) console.log(`  ${i.kind.padEnd(6)} ${i.id}  ${i.name}  ${i.file ?? 'no file yet'}${i.from?.length ? `  from ${i.from.join(', ')}` : ''}${i.headline ? `  ${i.headline}` : ''}`);
     for (const w of waiting) console.log(`${w.comment}  ${w.kind} for ${w.for}${w.comment === w.thread ? '' : ` in ${w.thread}`}${w.item ? `, on ${w.item}${w.ref ? ` at ${w.ref}` : ''}` : ''}: ${w.text.split('\n')[0].slice(0, 160)}`);
     if (last) console.log(`last run ${last.run}  ${usdNote(last.cost ?? 0, last.estimated)}${last.error ? `  ${last.error}` : ''}`);
@@ -770,8 +782,13 @@ else if (cmd === 'comment' && args.length < 2) {
     const seq = Number(posted.headers.get('X-RF-Comment-Seq')), { doc, log, owner, starts, standing } = await get(at), note = log.find(e => e.seq === seq)?.note;
     if (!starts && standing?.[seq] !== 'answer') {
       if (!owner.consent) {
-        const seriesPath = path.replace(/\/+$/, '').split('/').slice(0, 2).join('/');
-        console.log(`kept as a note, seq ${seq}: no run starts because ${owner.by || 'this series'} has no execution consent (run: rf series credentials ${JSON.stringify(seriesPath)})`);
+        if (!owner.by) console.log(`kept as a note, seq ${seq}: no run starts because this series has no owner`);
+        else {
+          const [me, livePath] = await Promise.all([get('/me'), pathOf(inst.id)]);
+          const seriesPath = (livePath ?? path).replace(/\/+$/, '').split('/').slice(0, 2).join('/');
+          if (me.email === owner.by) console.log(`kept as a note, seq ${seq}: no run starts because you have no execution consent on this series (run: rf series credentials ${shQuote(seriesPath)})`);
+          else console.log(`recorded for the series owner, ${owner.by}, seq ${seq}: no run starts until ${owner.by} selects series credentials`);
+        }
       } else console.log(`recorded for the series owner, ${owner.by}, seq ${seq}: no run starts`);
     }
     else if (!wait) console.log(`${note ? `a note for the series owner, ${owner.by}` : 'commented'}, seq ${seq}`);

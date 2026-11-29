@@ -455,13 +455,13 @@ function renderBar() {
   if (data) {
     const d = lastDone(), talk = data.waiting.length, mine = data.owner.by === me.email;
     const noConsent = !data.owner.consent && (mine
-      ? '<button class="quiet" data-act="ticks">select series credentials</button>, then comment or wake it, to start one'
+      ? '<button class="quiet inline-cta" data-act="ticks">select series credentials</button>, then comment or wake it, to start one'
       : data.owner.by ? `${esc(nameOf(data.owner.by))} needs to select series credentials` : 'series needs an owner and credentials');
     const state = gone() ? `Deleted by ${esc(nameOf(gone().by))} · ${when(gone().at)}`
       : archived() ? 'Archived · read-only' : data.doc.status !== 'open' ? 'Closed · read-only'
       : data.run ? `<span class="spin"></span>Agent working · run ${data.run.n}${steers() ? '<button class="quiet" data-act="interrupt">Interrupt</button>' : ''}`
       : data.queued ? '\u29D7 Queued'
-      : noConsent ? `${d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span> · ` : d ? `Last run ${hhmm(d.at)} · ` : 'No run yet: '}${noConsent}`
+      : noConsent ? `<span>${d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span> · ` : d ? `Last run ${hhmm(d.at)} · ` : 'No run yet: '}${noConsent}</span>`
       : d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
       : d ? `Agent idle · Last run ${hhmm(d.at)}` : 'No run yet';
     const next = open && cur.i.wakes[0];
@@ -1914,8 +1914,7 @@ async function onAct(act, el) {
     const picked = at ? at.querySelector('input[type=file]') : $('#newfiles');
     if (!text) return;
     const instance = cur.i.id, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
-    const qEl = $('#comment-quiet'), quiet = ownsInst() && !!(qEl ? qEl.checked : own.quiet);
-    const hadConsent = !!data.owner.consent, wasMine = ownsInst();
+    const qEl = $('#comment-quiet'), quiet = ownsInst() && !!qEl?.checked;
     if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
     await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
     if (box.value.trim() === text) box.value = '';
@@ -1926,7 +1925,8 @@ async function onAct(act, el) {
     own.replying.delete(+el.dataset.seq);
     own.on = own.ref = null;
     await refresh();
-    if (!quiet && wasMine && !hadConsent) toast('Kept as a note — select series credentials, then comment or wake it, to start a run');
+    if (!quiet && cur?.i?.id === instance && data?.owner?.by === me.email && !data.owner.consent && !data.run)
+      toast('Kept as a note — select series credentials, then comment or wake it, to start a run');
   }
   if (act === 'approve' || act === 'reject') {
     if (!canDecideProposal(data.log[+el.dataset.seq - 1])) return;
@@ -2018,7 +2018,7 @@ async function onAct(act, el) {
   if (act === 'rename' && editable() && steers()) { const path = instPath(); $('#bar .ren').disabled = true; editName($('#bar h1 .t'), cur.i.label, label => api(`${path}/rename?as=${enc(label)}`, { method: 'POST' })); }
   if (act === 'series-credentials') {
     const s = pv?.settings?.kind === 'series' ? pv.settings : cur.s;
-    const hadConsent = cur?.s?.id === s.id && !!data?.owner?.consent;
+    const hadConsent = !!s.consent;
     const body = { logins: ticked(), autonomous: $('#autonomous').checked, expectedEpoch: s.epoch, ...(s.scheduleRevision !== undefined && { expectedSchedules: s.scheduleRevision }) };
     try {
       await api(`/api/series/${s.id}/credentials`, { method: 'PUT', body: JSON.stringify(body) });

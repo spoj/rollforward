@@ -12,6 +12,7 @@ const root = mkdtempSync(join(tmpdir(), 'rf-website-check-')), email = 'alice@co
 const profile = { what: 'A business portal.', category: 'vendor', risk: 'low', flags: [] };
 let mode = 'normal', exaDown = false, blockFailure = false, blocked = new Set<string>(), serial = 0;
 let log: Record<string, unknown>[] = [], state: unknown = { cookies: [], origins: [] };
+let logStatus = 200, deleteStatus = 200, logGate: Promise<void> | undefined, onLog: (() => void) | undefined;
 let release: (() => void) | undefined, modelSeen: (() => void) | undefined, gate: Promise<void> | undefined;
 const openings: any[] = [], models: any[] = [], searches: any[] = [], blockQueries: string[][] = [], deleted: string[] = [];
 const service = createServer(async (req, res) => {
@@ -53,9 +54,13 @@ const service = createServer(async (req, res) => {
   }
   if (req.method === 'DELETE') {
     deleted.push(url.pathname);
+    if (deleteStatus !== 200) return void res.writeHead(deleteStatus).end('{"error":"session gone"}');
     return void res.end(url.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state, log }));
   }
   if (url.pathname.endsWith('/log')) {
+    onLog?.();
+    if (logGate) await logGate;
+    if (logStatus !== 200) return void res.writeHead(logStatus).end('{"error":"session gone"}');
     if (url.searchParams.has('after')) {
       const after = Number(url.searchParams.get('after') ?? '0');
       const entries = log.map((e, i) => ({ n: i + 1, ...e })).filter(e => e.n > after);
@@ -484,26 +489,69 @@ test('website checks record OpenRouter and Exa costs against server naming websi
   assert.ok(!dumped.includes('server-key') && !dumped.includes('exa-key'));
 });
 
-test('abandoned sign-ins are swept after TTL + grace and removeSite ends open sign-ins', async t => {
+test('abandoned sign-ins are swept after TTL + grace, sessionGone maps 404/410 to 410 expiry, concurrent save is 409, and removeSite ends open sign-ins', async t => {
   const prevTtl = process.env.RF_SIGNIN_S, prevGrace = process.env.RF_SIGNIN_SWEEP_GRACE_MS;
   t.after(() => {
+    logStatus = 200; deleteStatus = 200; logGate = undefined; onLog = undefined;
     if (prevTtl === undefined) delete process.env.RF_SIGNIN_S; else process.env.RF_SIGNIN_S = prevTtl;
     if (prevGrace === undefined) delete process.env.RF_SIGNIN_SWEEP_GRACE_MS; else process.env.RF_SIGNIN_SWEEP_GRACE_MS = prevGrace;
   });
-  process.env.RF_SIGNIN_S = '0.02';
-  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '30';
+  const waitUntil = async (fn: () => boolean, ms = 2000) => {
+    const end = Date.now() + ms;
+    while (!fn() && Date.now() < end) await new Promise(ok => setTimeout(ok, 15));
+    assert.equal(fn(), true);
+  };
+
+  process.env.RF_SIGNIN_S = '0.03';
+  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '60';
   await site('abandoned');
   const abandonedId = await startSignIn(email, 'abandoned', '');
   assert.equal(isSignIn(email, abandonedId), true);
-  await new Promise(ok => setTimeout(ok, 100));
-  assert.equal(isSignIn(email, abandonedId), false, 'abandoned sign-in is swept automatically');
+  await waitUntil(() => !isSignIn(email, abandonedId));
+  await waitUntil(() => deleted.includes(`/sessions/${abandonedId}`));
 
+  // Upstream 404 and 410 on GET /log or DELETE /sessions/:id map cleanly to 410 expired on save.
   process.env.RF_SIGNIN_S = '600';
   process.env.RF_SIGNIN_SWEEP_GRACE_MS = '60000';
+  await site('reclaimed');
+  for (const code of [404, 410]) {
+    logStatus = code;
+    const idLog = await startSignIn(email, 'reclaimed', '');
+    await assert.rejects(endSignIn(email, idLog, true), (e: any) => e.status === 410 && /expired/.test(e.message));
+    assert.equal(isSignIn(email, idLog), false);
+    logStatus = 200;
+
+    log = [{ method: 'GET', url: 'https://erp.company.test/', status: 200, live: true }];
+    deleteStatus = code;
+    const idDel = await startSignIn(email, 'reclaimed', '');
+    await assert.rejects(endSignIn(email, idDel, true), (e: any) => e.status === 410 && /expired/.test(e.message));
+    assert.equal(isSignIn(email, idDel), false);
+    deleteStatus = 200;
+  }
+
+  // Concurrent save is rejected with 409 rather than double-closing into 410.
+  await site('concurrent-save');
+  const cid = await startSignIn(email, 'concurrent-save', '');
+  let releaseLog!: () => void;
+  logGate = new Promise<void>(ok => { releaseLog = ok; });
+  const sawLog = new Promise<void>(ok => { onLog = ok; });
+  const firstSave = endSignIn(email, cid, true);
+  await sawLog;
+  await assert.rejects(endSignIn(email, cid, true), (e: any) => e.status === 409 && /being saved/.test(e.message));
+  logGate = undefined; onLog = undefined;
+  releaseLog();
+  await firstSave;
+
+  // removeSite closes its own open sign-in remotely, does not resurrect the site, and leaves other sites' sign-ins open.
   await site('removed-live');
+  await site('kept-live');
   const liveId = await startSignIn(email, 'removed-live', '');
-  assert.equal(isSignIn(email, liveId), true);
+  const keptId = await startSignIn(email, 'kept-live', '');
   const { removeSite } = await import('../src/browsers.ts');
   await removeSite(email, 'removed-live');
   assert.equal(isSignIn(email, liveId), false, 'removeSite ends open sign-in immediately');
+  assert.equal(deleted.includes(`/sessions/${liveId}`), true, 'removeSite sends DELETE to browser service');
+  assert.equal(websitesOf(email)['removed-live'], undefined, 'removeSite does not resurrect removed website');
+  assert.equal(isSignIn(email, keptId), true, 'other site open sign-in remains intact');
+  await endSignIn(email, keptId, false);
 });

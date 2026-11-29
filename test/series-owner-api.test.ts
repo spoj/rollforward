@@ -43,6 +43,14 @@ before(async () => {
   writeFileSync(join(root, '.rf', 'seal.key'), randomBytes(32), { mode: 0o600 });
   mkdirSync(join(root, '.rf', 'browser-spool'), { recursive: true });
   writeFileSync(join(root, '.rf', 'browser-spool', 'ephemeral.json'), '{}');
+  mkdirSync(join(root, '.rf', 'runs', 'r1'), { recursive: true });
+  writeFileSync(join(root, '.rf', 'runs', 'r1', 'meta.json'), '{}');
+  mkdirSync(join(root, '.rf', 'ca'), { recursive: true });
+  writeFileSync(join(root, '.rf', 'ca', 'ca.key'), 'private-ca-key', { mode: 0o600 });
+  writeFileSync(join(root, '.rf', 'ca', 'ca.crt'), 'public-ca-cert');
+  const aliceHash = createHash('sha256').update(alice).digest('hex').slice(0, 16);
+  mkdirSync(join(root, '.rf', 'people', aliceHash, 'index'), { recursive: true });
+  writeFileSync(join(root, '.rf', 'people', aliceHash, 'index', 'mail.ndjson.zst'), 'cache');
   mkdirSync(join(root, 'series', 'history'), { recursive: true });
   mkdirSync(join(root, 'series', 'unowned'));
   writeFileSync(join(root, 'series', 'unowned', 'series.json'), JSON.stringify({ version: 1, epoch: 0, since: '' }));
@@ -138,12 +146,14 @@ test('startup refuses legacy authority before backups, recovery or other data mu
   assert.equal(existsSync(join(legacy, '.rf', 'authority-format.json')), false);
 });
 
-test('startup .rf-backups excludes master keys and browser-spool', () => {
+test('startup .rf-backups excludes master keys, ca.key, browser-spool, runs, and per-user index caches', () => {
   const snaps = readdirSync(join(root, '.rf-backups'));
   assert.ok(snaps.length >= 1, 'startup created a .rf-backups snapshot');
   const snap = join(root, '.rf-backups', snaps.at(-1)!);
+  const aliceHash = createHash('sha256').update(alice).digest('hex').slice(0, 16);
   assert.equal(existsSync(join(snap, 'tree.json')), true);
-  for (const excluded of ['session.key', 'seal.key', 'browser-spool', 'index', 'runs']) {
+  assert.equal(existsSync(join(snap, 'ca', 'ca.crt')), true);
+  for (const excluded of ['session.key', 'seal.key', 'browser-spool', 'index', 'runs', join('ca', 'ca.key'), join('people', aliceHash, 'index')]) {
     assert.equal(existsSync(join(snap, excluded)), false, `.rf-backups must not copy ${excluded}`);
   }
 });
@@ -153,6 +163,7 @@ test('server auto-close outcomes and legacy abandons do not surface in recentOut
   const byId = (id: string) => insts.find((i: any) => i.id === id);
   assert.equal(byId('autoclosed').outcomes, 1);
   assert.equal(byId('autoclosed').recentOutcomes, 0, 'server auto-close outcome must not pollute Waiting');
+  assert.equal(byId('legacyaband').outcomes, 1, 'legacy abandon projects into outcomes');
   assert.equal(byId('legacyaband').recentOutcomes, 0, 'legacy abandon must not pollute Waiting');
   assert.equal(byId('peeroutcome').recentOutcomes, 1, 'collaborator outcome still surfaces in Waiting');
 });

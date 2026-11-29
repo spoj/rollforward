@@ -222,7 +222,7 @@ button.twisty:hover { background: var(--rule); color: var(--ink); }
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px 28px; border-bottom: 1px solid var(--rule); background: var(--sheet); }
 .menu { display: none; border: 1px solid var(--rule-2); background: var(--sheet); border-radius: var(--r1); padding: 6px 10px; }
 .crumb { font-size: 13px; color: var(--ink-3); }
-.quiet.series-notes { display: inline; padding: 0; color: inherit; font: inherit; text-decoration: underline; }
+.quiet.series-notes, .quiet.inline-cta { display: inline; padding: 0; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
 .bar h1 { margin: 2px 0 0; font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
 .bar .ttl { flex: 1 1 0; }
 .ren { all: unset; cursor: pointer; color: var(--ink-3); font-size: 15px; font-weight: 400; margin-left: 6px; }

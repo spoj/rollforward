@@ -21,12 +21,14 @@ rf comment --mine [--json]
   In your own instance, --ask asks for information and --propose asks for approval to act. Either waits on --to EMAIL,
   else the series owner. --scope JSON attaches a structured execpolicy approval scope to a proposal (owner-only signoff;
   omit --to or pass the series owner). Supported actions and required fields:
-    graph:sendMail: { "action", "domains": ["example.com"] } (1..16 exact ASCII domains, no wildcards)
-    databricks:sql: { "action", "sql": "..." } (optional "parameters", "warehouseId", "catalog", "schema")
-    e1_ais_write:   { "action", "target": "<E1 form name>" } (optional "host", "port", "site" or "connection")
-    graph:file_delete | graph:excel_write | sharepoint_destructive_write | http_delete:
-      { "action", "target": "<exact URL path>" } (optional "host", "port", "site" or "connection")
-  All scopes accept optional "maxUses" (1..20, default 1) and "connection" (not alongside "site"); server sets workspace.
+    graph:sendMail: { "action", "domains": ["example.com"] } (1..16 exact ASCII domains, no wildcards; optional "connection"; no "host"/"port"/"site")
+    databricks:sql: { "action", "sql": "..." } (optional "parameters", "warehouseId", "catalog", "schema", "connection"; no "host"/"port"/"site")
+    e1_ais_write:   { "action", "target": "<E1 form name>" } (optional "host", "port" [requires "host"], "site" or "connection")
+    graph:file_delete: { "action", "target": "<exact URL path>" } (optional "connection", "host": "graph.microsoft.com", "port"; omit "site")
+    graph:excel_write: { "action", "target": "<exact /workbook/ URL path>" } (optional "connection", "host": "graph.microsoft.com", "port"; omit "site")
+    sharepoint_destructive_write: { "action", "host": "<sharepoint host>", "target": "<exact /_api/ or /_vti_bin/ path>" } ("host" required; "ids" required for /deletebyids; optional "port", "site" or "connection")
+    http_delete:    { "action", "target": "<exact URL path>", ... } (requires "connection" or "site"+"host"; optional "host", "port" [requires "host"])
+  All scopes accept optional "maxUses" (1..20, default 1) and never both "site" and "connection"; the server sets workspace.
   Before acting on an approval, use git diff
   against the signoff commit to check that what you use is unchanged. Comments are not proposal decisions.
   --request marks a series-level request to propose, not authority to act. --for links a proposal to the note it addresses.

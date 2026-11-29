@@ -11,21 +11,29 @@ export type Via = { url: string; token: string; hosts: string[] };
 export const vpnDefinitions = () => readJson<Record<string, Vpn>>('vpns.json', {});
 type SignIn = { person: string; vpn: string; definitionGeneration?: number; generation: number; expires: number; saving?: boolean };
 const signIns = new Map<string, SignIn>(), signInTimers = new Map<string, ReturnType<typeof setTimeout>>(), generations = new Map<string, number>(), definitionGenerations = new Map<string, number>();
+const MAX_TIMEOUT_MS = 0x7fffffff;
+function signInGraceMs() {
+  const n = Number(process.env.RF_SIGNIN_SWEEP_GRACE_MS ?? 60_000);
+  return Number.isFinite(n) ? Math.min(MAX_TIMEOUT_MS, Math.max(0, n)) : 60_000;
+}
 function dropSignIn(id: string) {
   const t = signInTimers.get(id);
   if (t) { clearTimeout(t); signInTimers.delete(id); }
   return signIns.delete(id);
 }
-function trackSignIn(id: string, signing: SignIn, ttlMs: number) {
+function trackSignIn(id: string, signing: SignIn) {
   dropSignIn(id);
   signIns.set(id, signing);
-  const graceMs = Math.max(0, Number(process.env.RF_SIGNIN_SWEEP_GRACE_MS ?? 60_000));
+  const remaining = Math.min(MAX_TIMEOUT_MS, Math.max(0, signing.expires - Date.now()));
+  const sweepDelay = Math.min(MAX_TIMEOUT_MS, remaining + signInGraceMs());
   const t = setTimeout(() => {
+    signInTimers.delete(id);
     if (signIns.get(id) === signing && !signing.saving) {
       dropSignIn(id);
       changes.emit('change', 'tree');
+      void browserJson('DELETE', `/sessions/${id}`).catch(() => {});
     }
-  }, Math.max(0, ttlMs) + graceMs);
+  }, sweepDelay);
   t.unref();
   signInTimers.set(id, t);
 }
@@ -121,7 +129,7 @@ export async function startVpnSignIn(me: Me, name: string): Promise<string> {
   }
   const { id } = await browserJson('POST', '/sessions', { site: { hosts: [], open: true, except: except(), start_url: start.href }, ttl_s });
   try { currentVpnSignIn(signing); } catch (e) { await browserJson('DELETE', `/sessions/${id}`); throw e; }
-  trackSignIn(id, signing, ttl_s * 1000);
+  trackSignIn(id, signing);
   return id;
 }
 

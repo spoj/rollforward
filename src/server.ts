@@ -57,7 +57,12 @@ openStore(root, verifyOnly ? undefined : () => {
   mkdirSync(backups, { recursive: true, mode: 0o700 });
   cpSync(rfDir, join(backups, new Date().toISOString().replace(/[:.]/g, '-')), {
     recursive: true,
-    filter: p => !['index', 'runs', 'session.key', 'seal.key', 'browser-spool'].includes(relative(rfDir, p).split(sep)[0]),
+    filter: p => {
+      const parts = relative(rfDir, p).split(sep);
+      return !['index', 'runs', 'session.key', 'seal.key', 'browser-spool'].includes(parts[0])
+        && !(parts[0] === 'people' && parts[2] === 'index')
+        && !(parts[0] === 'ca' && parts[1] === 'ca.key');
+    },
   });
   for (const old of readdirSync(backups).sort().slice(0, -5)) rmSync(join(backups, old), { recursive: true });
 }, verifyOnly);
@@ -2409,8 +2414,8 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       send(res, 200, 'ok');
     }
     else if (/^\/logins\/sites\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
-      await removeSite(me.email, decodeURIComponent(url.pathname.split('/')[3]));
-      await closeUnlent();
+      try { await removeSite(me.email, decodeURIComponent(url.pathname.split('/')[3])); }
+      finally { await closeUnlent(); }
       send(res, 200, 'ok');
     }
     // Grants: a person asks to use their login to a website in a workspace, whose owners approve or deny it, and revoke it, as its

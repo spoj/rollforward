@@ -693,16 +693,51 @@ test('grant descriptions and the explicit via field disclose the client VPN even
   assert.match(card.description, /including submitting and approving/);
 });
 
-test('abandoned VPN sign-ins are swept automatically after TTL + grace', async t => {
+test('abandoned VPN sign-ins are swept after TTL + grace, saving guard prevents mid-save sweep, and 404/410 browser deletion maps cleanly', async t => {
   const prevTtl = process.env.RF_SIGNIN_S, prevGrace = process.env.RF_SIGNIN_SWEEP_GRACE_MS;
   t.after(() => {
     if (prevTtl === undefined) delete process.env.RF_SIGNIN_S; else process.env.RF_SIGNIN_S = prevTtl;
     if (prevGrace === undefined) delete process.env.RF_SIGNIN_SWEEP_GRACE_MS; else process.env.RF_SIGNIN_SWEEP_GRACE_MS = prevGrace;
   });
-  process.env.RF_SIGNIN_S = '0.02';
-  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '30';
+  const waitUntil = async (fn: () => boolean, ms = 2000) => {
+    const end = Date.now() + ms;
+    while (!fn() && Date.now() < end) await new Promise(ok => setTimeout(ok, 15));
+    assert.equal(fn(), true);
+  };
+
+  process.env.RF_SIGNIN_S = '0.03';
+  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '50';
   const id = await startVpnSignIn(alice, 'client');
   assert.equal(isVpnSignIn(alice.email, id), true);
+  await waitUntil(() => !isVpnSignIn(alice.email, id));
+  await waitUntil(() => !sessions.has(id));
+
+  // Remote 404 on DELETE (already reclaimed by rollforward-browser) returns 410 on save and succeeds on cancel.
+  process.env.RF_SIGNIN_S = '600';
+  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '60000';
+  const goneSave = await startVpnSignIn(alice, 'client');
+  sessions.delete(goneSave);
+  await assert.rejects(saveVpnSignIn(alice, goneSave), (e: any) => e.status === 410 && /expired/.test(e.message));
+  assert.equal(isVpnSignIn(alice.email, goneSave), false);
+
+  const goneCancel = await startVpnSignIn(alice, 'client');
+  sessions.delete(goneCancel);
+  await cancelVpnSignIn(alice, goneCancel);
+  assert.equal(isVpnSignIn(alice.email, goneCancel), false);
+
+  // Sweep does not drop an in-flight saveVpnSignIn while closeGate holds it.
+  process.env.RF_SIGNIN_S = '0.05';
+  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '20';
+  const savingId = await startVpnSignIn(alice, 'client');
+  let releaseClose!: () => void;
+  closeGate = new Promise<void>(ok => { releaseClose = ok; });
+  t.after(() => releaseClose());
+  const sawClose = new Promise<void>(ok => { onClose = ok; });
+  const saving = assert.rejects(saveVpnSignIn(alice, savingId), { status: 410 });
+  await sawClose;
   await new Promise(ok => setTimeout(ok, 100));
-  assert.equal(isVpnSignIn(alice.email, id), false);
+  assert.equal(isVpnSignIn(alice.email, savingId), true, 'sweep skips sign-in while saving is in flight');
+  releaseClose();
+  await saving;
+  assert.equal(isVpnSignIn(alice.email, savingId), false);
 });
