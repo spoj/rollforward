@@ -2,9 +2,9 @@ import { RpcClient, type JsonAgentSessionEvent } from '@earendil-works/pi-coding
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, posix, relative } from 'node:path';
+import { delimiter, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listenRun, PORT, sandboxArgs, unlistenRun } from './sandbox.ts';
 import { bundle } from './ca.ts';
@@ -77,15 +77,12 @@ export type View = { instance: string; dir: string; pylib: string; ro: [string, 
 // there, knew. The skills are the versions live as it starts, read-only at /skills/<id>, so a push applies from the next run.
 export function pi(o: { token: string; id: string; n: number; view: View; skills: { id: string; dir: string }[] }): RpcClient {
   const run = join(scratch, 'runs', o.token), home = join(run, 'home'), agentDir = join(home, '.pi', 'agent'), tmp = join(run, 'tmp');
-  const { instance, dir, pylib } = o.view, working = join(dir, 'working'), session = join(dir, 'session'), lib = `${posix.dirname(instance)}/.pylib`;
+  const { instance, dir, pylib } = o.view, working = join(dir, 'working'), session = join(dir, 'session');
   const socketDir = join(run, 'socket');
   for (const d of [agentDir, tmp, pylib, working, session, socketDir]) mkdirSync(d, { recursive: true });
   // The copy of the skills that earlier versions' runs kept in an open instance goes, with its next commit.
   rmSync(join(dir, 'skills'), { recursive: true, force: true });
   writeFileSync(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
-  // PYTHONPATH reaches the series' .pylib through a link in HOME, as a colon in its path, such as in a task named by its first
-  // prompt, would split it.
-  symlinkSync(lib, join(home, 'pylib'));
   listenRun(join(socketDir, 'rf.sock'), o.token);
   const local = `http://127.0.0.1:${PORT}`, proxy = `http://rf:${o.token}@127.0.0.1:${PORT}`;
   writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ steeringMode: 'all' }));
@@ -99,12 +96,13 @@ export function pi(o: { token: string; id: string; n: number; view: View; skills
       ...['bin', 'src', 'node_modules', 'package.json', 'prompt.md'].map(f => [join(app, f), `/app/${f}`] as [string, string]), ...o.skills.map(s => [s.dir, `/skills/${s.id}`] as [string, string]),
       ...(process.env.RF_SANDBOX_RO ?? '').split(delimiter).map(p => [p, p] as [string, string]),
     ].filter(([p]) => p && existsSync(p)),
-    work: { ro: o.view.ro.filter(([src]) => existsSync(src)), rw: [[working, `${instance}/working`], [session, `${instance}/session`], [pylib, lib]] },
+    rw: [[pylib, '/pylib']],
+    work: { ro: o.view.ro.filter(([src]) => existsSync(src)), rw: [[working, `${instance}/working`], [session, `${instance}/session`]] },
     env: {
       // The image's node, its venv's python and pip, and its programs; the host's time zone.
-      PATH: ['/app/bin', '/opt/venv/bin', '/usr/local/bin', '/usr/bin'].join(delimiter), LANG: 'C.UTF-8', TZ: Intl.DateTimeFormat().resolvedOptions().timeZone, PYTHONPATH: '/home/agent/pylib',
-      // A plain pip install, the venv's, lands in the series' .pylib, built for the Python runs use.
-      PIP_TARGET: lib, PI_CODING_AGENT_DIR: '/home/agent/.pi/agent', PI_OFFLINE: '1', PI_TELEMETRY: '0', OFFICECLI_NO_AUTO_RESIDENT: '1',
+      PATH: ['/app/bin', '/opt/venv/bin', '/usr/local/bin', '/usr/bin'].join(delimiter), LANG: 'C.UTF-8', TZ: Intl.DateTimeFormat().resolvedOptions().timeZone, PYTHONPATH: '/pylib',
+      // A plain pip install, the venv's, lands in the series' .pylib mounted at /pylib.
+      PIP_TARGET: '/pylib', PI_CODING_AGENT_DIR: '/home/agent/.pi/agent', PI_OFFLINE: '1', PI_TELEMETRY: '0', OFFICECLI_NO_AUTO_RESIDENT: '1',
       // playwright-cli's snapshots and screenshots, out of the instance, whose own folder is read-only.
       PLAYWRIGHT_MCP_OUTPUT_DIR: '/tmp/playwright-cli',
       // git reads the instance's repository from working/, across the mount between them.

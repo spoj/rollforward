@@ -19,7 +19,7 @@ import { grants, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, openNotes, type Note } from './messages.ts';
-import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
+import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
 const LIMIT_MS = Number(process.env.RF_LIMIT_MIN ?? 120) * 60_000;
@@ -225,29 +225,25 @@ export function reach(t: Tree, seriesId: string): string[] {
 export const named = (t: Tree, seriesId: string) => `${t.workspaces[t.series[seriesId].workspace].name}/${t.series[seriesId].name}`;
 export const archived = (t: Tree, seriesId: string) => !!(t.series[seriesId].archived || t.workspaces[t.series[seriesId].workspace].archived);
 
-// The run's view of the data, by name, built when it starts: /work/<workspace>/<series>/<label>/ for every instance in its reach but
-// an abandoned one, neither an example nor a starting point, and a deleted one, of which nothing is left, and each series' notes at
-// /work/<workspace>/<series>/.notes/; the company's AGENTS.md at /work/AGENTS.md and each workspace's at
-// /work/<workspace>/AGENTS.md; and the environment its runner's connections set.
+// The run's view of the data, by name, built when it starts: 1 read-only bind mount per reachable series
+// (`series/<sid>/content` -> `/work/<workspace>/<series>`), exposing every non-deleted instance (`<label>/`),
+// `.notes/` and `.check/working/`; plus company and workspace `AGENTS.md` files and the runner's connection env.
 export function view(inst: Instance, lease = authority(inst)): View {
   return seriesView(inst.seriesId, lease, inst);
 }
 
-function seriesView(seriesId: string, lease: Authority, cwdInst?: Instance, targetLabel?: string, emptyWorking?: string): View {
+export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instance): View {
   const t = tree(), at = (id: string) => `/work/${named(t, id)}`, series = [seriesId, ...reach(t, seriesId)];
-  const names = Object.fromEntries(series.flatMap(id => instances(id).filter(i => !['abandoned', 'deleted'].includes(i.doc.status)).map(i => {
+  const names = Object.fromEntries(series.flatMap(id => instances(id).filter(i => !i.hole).map(i => {
     i.syncLog();
     return [`${at(id)}/${i.label}`, i.id];
   })));
+  for (const id of series) syncNotes(seriesDir(id));
+  if (!cwdInst) ensureSeriesContent(seriesId);
   const agents = [...new Set(series.map(id => t.series[id].workspace))].map(w => [agentsFile(w), `/work/${t.workspaces[w].name}/AGENTS.md`] as [string, string]);
-  const noting = series.filter(id => !t.series[id].single || existsSync(notesDir(seriesDir(id)))).map(id => {
-    const dir = seriesDir(id);
-    syncNotes(dir);
-    return [notesDir(dir), `${at(id)}/.notes`] as [string, string];
-  });
-  const target = cwdInst ? `${at(seriesId)}/${cwdInst.label}` : `${at(seriesId)}/${targetLabel ?? 'next'}`;
-  const ro: [string, string][] = [[agentsFile(), '/work/AGENTS.md'], ...agents, ...noting, ...Object.entries(names).map(([path, id]) => [instance(id).dir, path] as [string, string])];
-  if (!cwdInst && emptyWorking) ro.push([emptyWorking, `${target}/working`]);
+  const seriesMounts = series.map(id => [join(seriesDir(id), 'content'), at(id)] as [string, string]);
+  const target = cwdInst ? `${at(seriesId)}/${cwdInst.label}` : `${at(seriesId)}/.check`;
+  const ro: [string, string][] = [[agentsFile(), '/work/AGENTS.md'], ...agents, ...seriesMounts];
   return {
     instance: target,
     dir: cwdInst ? cwdInst.dir : seriesDir(seriesId),
@@ -968,7 +964,7 @@ export function wakeCheckView(token: string) {
 
 async function checkWake(c: Check, from: string) {
   const { seriesId, inst, wake, id, token, authority: lease } = c, started = Date.now(), runDir = join(rfDir(), 'runs', token);
-  const index = join(runDir, 'index'), emptyWorking = join(runDir, 'working');
+  const index = join(runDir, 'index');
   const deadline = wake.deadline ? Date.parse(wake.deadline) : Infinity, expires = Math.min(deadline, started + 60_000);
   const indexCut = c.indexCut = new AbortController();
   const budget = AbortSignal.timeout(Math.max(1, expires - started)), signal = c.signal = AbortSignal.any([budget, c.cancel.signal, indexCut.signal]);
@@ -1007,8 +1003,7 @@ async function checkWake(c: Check, from: string) {
           host = i;
           break;
         }
-        if (!inst) mkdirSync(emptyWorking, { recursive: true });
-        const v = c.view = inst ? view(inst, lease) : seriesView(seriesId, lease, undefined, c.label, emptyWorking);
+        const v = c.view = inst ? view(inst, lease) : seriesView(seriesId, lease);
         const hostPath = host && Object.keys(v.names).find(p => v.names[p] === host.id);
         const script = hostPath ? `${hostPath}/${wake.check}` : undefined;
         if (!script) { failure = 'script not found in working/'; return; }
