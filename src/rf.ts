@@ -180,7 +180,7 @@ const wake = async () => {
 const outcome = async () => {
   const o: Record<string, string> = {}, words: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    const flag = /^--(on|in|see)$/.exec(args[i])?.[1];
+    const flag = /^--(on|in)$/.exec(args[i])?.[1];
     if (flag) {
       if (args[i + 1] === undefined) return { ok: false, text: `--${flag} takes a value` };
       o[flag] = args[++i];
@@ -190,14 +190,8 @@ const outcome = async () => {
   if (!path || !text.trim()) return usage('outcome');
   const found = await send('GET', `api/resolve?path=${encodeURIComponent(path)}`);
   if (!found.ok) return found;
-  let see: string | undefined;
-  if (o.see !== undefined) {
-    const seeFound = await send('GET', `api/resolve?path=${encodeURIComponent(o.see)}`);
-    if (!seeFound.ok) return seeFound;
-    see = JSON.parse(seeFound.text).id;
-  }
   const at = o.on?.indexOf('@') ?? -1, item = at >= 0 ? o.on!.slice(0, at) : o.on, ref = at >= 0 ? o.on!.slice(at + 1) : undefined;
-  return send('POST', `api/instances/${JSON.parse(found.text).id}/outcome`, JSON.stringify({ text, item, ref, see, thread: o.in }));
+  return send('POST', `api/instances/${JSON.parse(found.text).id}/outcome`, JSON.stringify({ text, item, ref, thread: o.in }));
 };
 
 async function settle() {

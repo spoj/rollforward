@@ -153,6 +153,26 @@ export function migrateStorageV2(
     throw new Error('COPY must not contain nested mountpoints');
   }
 
+  // Walk ALL files in COPY to refuse hard-linked files (nlink > 1, e.g. cp -al) or cross-filesystem entries.
+  {
+    const stack = [root];
+    while (stack.length) {
+      const dir = stack.pop()!;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        const fst = lstatSync(full);
+        if (fst.dev !== st.dev) {
+          throw new Error(`${full}: cross-filesystem entry in COPY`);
+        }
+        if (fst.isDirectory()) {
+          stack.push(full);
+        } else if (fst.isFile() && fst.nlink > 1) {
+          throw new Error(`${full}: hard-linked file in COPY (nlink=${fst.nlink}); copy ORIGINAL without hard links`);
+        }
+      }
+    }
+  }
+
   function pathIs(path: string, kind: 'file' | 'directory', optional = false): boolean {
     const found = lstatSync(path, { throwIfNoEntry: false });
     if (!found && optional) return false;
@@ -313,7 +333,7 @@ export function migrateStorageV2(
 
     let meta: Meta;
     try { meta = JSON.parse(readFileSync(metaPath, 'utf8')); } catch { throw new Error(`${metaPath}: invalid JSON`); }
-    if (!record(meta) || typeof meta.series !== 'string' || !Object.hasOwn(tree.series, meta.series) || typeof meta.label !== 'string') {
+    if (!record(meta) || typeof meta.series !== 'string' || !Object.hasOwn(tree.series, meta.series) || typeof meta.label !== 'string' || !meta.label) {
       throw new Error(`${metaPath}: invalid instance metadata or unknown series`);
     }
 
@@ -437,7 +457,6 @@ export function migrateStorageV2(
       const checkWorkingDir = join(checkDir, 'working');
       mkdirSync(checkWorkingDir, { recursive: true });
       chmodSync(checkWorkingDir, 0o555);
-      chmodSync(checkDir, 0o555);
 
       if (seriesHasNotes.get(sid)) {
         renameSync(join(sDir, 'notes'), join(contentDir, '.notes'));

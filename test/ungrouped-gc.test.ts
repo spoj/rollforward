@@ -122,9 +122,10 @@ test('sweepIdleUngrouped skips archived series/workspaces and respects abandon g
     warchInst.log.at(-1)!.at = oldAt;
     guardInst.log.at(-1)!.at = oldAt;
 
-    // P1 #7: close allow guard throwing aborts auto-close
+    // P1 #7: close allow guard throwing aborts auto-close without creating a spurious Close commit or .git
     await assert.rejects(guardInst.close({ name: 'server', email: 'server' }, { quiet: true, skipFileCheck: true, allow: () => { throw new Error('guarded'); } }), /guarded/);
     assert.equal(instance(guardInst.id).doc.status, 'open');
+    assert.equal(existsSync(join(guardInst.dir, '.git')), false, 'aborted close must not create a Close commit');
 
     // P1 #8: archived series and archived workspaces are skipped
     const closed = await sweepIdleUngrouped(now);

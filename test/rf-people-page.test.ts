@@ -101,7 +101,7 @@ test('R4-PEOPLE-02: terminal instance states redraw read-only conversation despi
     assert.equal(await page.inputValue('#conv #newcomment'), 'Unfinished comment on i1');
     assert.doesNotMatch(await page.textContent('#conv') ?? '', /Agent follow-up/);
 
-    // Transition i1 -> closed: conversation redraws read-only (no open compose/proposal buttons; shows Add a correction).
+    // Transition i1 -> closed: conversation redraws read-only (no open compose/proposal buttons; shows Record outcome).
     state.i1.summary.status = 'closed';
     state.i1.summary.asks = [];
     state.i1.detail.doc.status = 'closed';
@@ -109,7 +109,7 @@ test('R4-PEOPLE-02: terminal instance states redraw read-only conversation despi
     state.i1.detail.log.push({ seq: 4, at: '2026-11-15T10:05:00Z', by: person, op: 'close' });
     await page.evaluate(() => (window as any).patch(['i1']));
     assert.equal(await page.locator('#conv #newcomment, #conv [data-act=comment], #conv [data-act=reply]').count(), 0);
-    assert.equal(await page.locator('#conv [data-act=correct]').count(), 1);
+    assert.equal(await page.locator('#conv [data-act=outcome]').count(), 1);
     assert.match(await page.textContent('#conv') ?? '', /Agent follow-up/);
 
     // Navigate to i2, open a reply draft, then navigate back to closed i1 -> still read-only.
@@ -118,18 +118,21 @@ test('R4-PEOPLE-02: terminal instance states redraw read-only conversation despi
     await page.click('#conv .post[data-seq="2"] [data-act=reply]');
     await page.fill('#conv .post[data-seq="2"] .reply textarea', 'Unfinished reply on i2');
     await page.goto(`${origin}/#/i1`);
-    await page.waitForSelector('#conv [data-act=correct]');
+    await page.waitForSelector('#conv [data-act=outcome]');
     assert.equal(await page.locator('#conv #newcomment, #conv [data-act=reply]').count(), 0);
 
-    // Navigate back to i2 and transition i2 -> abandoned: redraws read-only without open controls or correction button.
+    // Navigate back to i2 and transition i2 -> closed with legacy abandon entry: redraws read-only without open controls and renders legacy abandon in Outcomes banner.
     await page.goto(`${origin}/#/i2`);
     await page.waitForSelector('#conv .post[data-seq="2"] .reply textarea');
-    state.i2.summary.status = 'abandoned';
-    state.i2.detail.doc.status = 'abandoned';
+    state.i2.summary.status = 'closed';
+    state.i2.summary.outcomes = 1;
+    state.i2.detail.doc.status = 'closed';
     state.i2.detail.waiting = [];
     state.i2.detail.log.push({ seq: 3, at: '2026-11-15T10:06:00Z', by: person, op: 'abandon' });
     await page.evaluate(() => (window as any).patch(['i2']));
-    assert.equal(await page.locator('#conv #newcomment, #conv .reply, #conv [data-act=reply], #conv [data-act=correct]').count(), 0);
+    assert.equal(await page.locator('#conv #newcomment, #conv .reply, #conv [data-act=reply]').count(), 0);
+    assert.equal(await page.locator('#conv [data-act=outcome]').count(), 1);
+    assert.match(await page.textContent('#corrs') ?? '', /Outcomes \(1\).*abandoned/);
 
     // Open i3, create draft and persist to sessionStorage, then transition i3 -> deleted.
     await page.goto(`${origin}/#/i3`);
@@ -154,7 +157,7 @@ test('R4-PEOPLE-02: terminal instance states redraw read-only conversation despi
 
     // Navigate away and back to deleted i3, and reload with synthetic sessionStorage draft -> stays empty tombstone.
     await page.goto(`${origin}/#/i1`);
-    await page.waitForSelector('#conv [data-act=correct]');
+    await page.waitForSelector('#conv [data-act=outcome]');
     await page.goto(`${origin}/#/i3`);
     await page.waitForSelector('#ins .empty');
     assert.doesNotMatch(await page.textContent('#conv') ?? '', /SECRET_DELETED_CONVERSATION/);

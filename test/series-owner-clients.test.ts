@@ -304,7 +304,8 @@ test('real owner clients preserve terminal history and task execution settings',
         }
         for (const [k, how] of ['approve', 'reject'].entries()) await api('POST', '/api/messages', { instance: id, id: `c${asks[n * 2 + k].seq}`, how, quiet: true }, who);
       }
-      await api('POST', `/api/instances/${id}/${id.startsWith('closed') ? 'close' : 'abandon'}`, { quiet: true });
+      await api('POST', `/api/instances/${id}/close`, { quiet: true });
+      if (!id.startsWith('closed')) await api('POST', `/api/instances/${id}/outcome`, { text: 'unused' });
     }
     const context = await browser.newContext();
     const [name, value] = cookies[owner].split('=');
@@ -317,7 +318,7 @@ test('real owner clients preserve terminal history and task execution settings',
         assert.equal(detail.starts, false);
         assert.equal(detail.queued, false);
         assert.equal(detail.run, null);
-        const disk = readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8');
+        const disk = readFileSync(join(root, 'series', 's', 'content', id, 'log.jsonl'), 'utf8');
         const cli = await promisify(execFile)(process.execPath, ['src/rf-people.ts', 'log', `Finance/History/${id}`, '--json'], { env: { PATH: process.env.PATH, HOME: tmp, LANG: 'C.UTF-8' } });
         await page.goto(`${base}/#/${id}`);
         await page.waitForFunction(id => cur?.i?.id === id && data?.doc.status !== 'open', id);

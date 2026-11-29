@@ -235,7 +235,7 @@ test('end-to-end production approval producer: rf comment --propose --scope -> s
   const signoffEntry = log2.find(e => e.op === 'signoff' && e.on === prop.seq);
   assert.ok(signoffEntry?.commit, 'owner signoff recorded git commit');
   const commitMsg = execFileSync('git', ['show', '-s', '--format=%B', signoffEntry.commit], {
-    cwd: join(root, 'instances', inst.id),
+    cwd: join(root, 'series', ser.id, 'content', '2026-11'),
     encoding: 'utf8',
   });
   assert.match(commitMsg, /ExecPolicy-Scope: .*"graph:file_delete"/, 'git signoff commit records exact approved scope');

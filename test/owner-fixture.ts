@@ -13,7 +13,7 @@ export function readFixtureTree(root: string): Tree {
   return authorityTree(data.minReader === '0.7.0' ? { ...data, version: AUTHORITY_FORMAT.version, minReader: AUTHORITY_FORMAT.minReader } : data);
 }
 export const writeFixtureTree = (root: string, tree: Tree) => writeFileSync(join(root, '.rf/tree.json'), JSON.stringify({ ...AUTHORITY_FORMAT, tree }));
-export const writeLegacyFixtureTree = (root: string, tree: Tree) => writeFileSync(join(root, '.rf/tree.json'), JSON.stringify({ ...AUTHORITY_FORMAT, minReader: '0.7.0', tree }));
+export const writeLegacyFixtureTree = (root: string, tree: Tree) => writeFileSync(join(root, '.rf/tree.json'), JSON.stringify({ format: AUTHORITY_FORMAT.format, version: 1, minReader: '0.7.0', state: 'complete', tree }));
 
 export function upgradeFixtureToV2(root: string) {
   const data = JSON.parse(readFileSync(join(root, '.rf/tree.json'), 'utf8'));
@@ -50,18 +50,6 @@ export function upgradeFixtureToV2(root: string) {
 
 export function migrateFixtureMessages(root: string) {
   const real = realpathSync(root);
-  const manifest = join(real, '.rf/tree.json');
-  const data = JSON.parse(readFileSync(manifest, 'utf8'));
-  if (data.version === 1) {
-    writeFileSync(manifest, JSON.stringify({ ...data, version: AUTHORITY_FORMAT.version }));
-  }
-  for (const sid of Object.keys((data.tree as Tree)?.series ?? {})) {
-    const sdir = join(real, 'series', sid), oldNotes = join(sdir, 'notes'), newNotes = notesDir(sdir);
-    if (existsSync(oldNotes) && !existsSync(newNotes)) {
-      mkdirSync(join(sdir, 'content'), { recursive: true });
-      renameSync(oldNotes, newNotes);
-    }
-  }
   migrateMessageCopy(real, true);
   upgradeFixtureToV2(real);
 }

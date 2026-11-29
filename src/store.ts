@@ -144,10 +144,13 @@ function isValidFolderLabel(s: unknown): s is string {
   try { return folderName(s) === s; } catch { return false; }
 }
 
-function readEventMeta(path: string): EventMeta {
+function readEventMeta(path: string, allowAnyLabel = false): EventMeta {
   const m = readMetadata<Record<string, unknown>>(path);
+  const validLabel = allowAnyLabel
+    ? (v: unknown): v is string => typeof v === 'string' && v.length > 0
+    : isValidFolderLabel;
   if (!m || typeof m !== 'object' || Array.isArray(m) || Object.keys(m).some(k => k !== 'label' && k !== 'was')
-    || !isValidFolderLabel(m.label) || (m.was !== undefined && (!isValidFolderLabel(m.was) || m.was === m.label)))
+    || !validLabel(m.label) || (m.was !== undefined && (!isValidFolderLabel(m.was) || m.was === m.label)))
     throw new Error(`${path}: invalid instance event metadata`);
   return m as EventMeta;
 }
@@ -236,11 +239,12 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
       }
       if (hasEvents && !hasMeta) throw new Error(`${evDir}: missing meta.json`);
       const metaPath = eventsMetaFile(dir, d.name), source = eventsFile(dir, d.name);
-      const meta = readEventMeta(metaPath);
       const events = readEntries(source, tails);
+      const deleted = events[0]?.op === 'delete';
+      const meta = readEventMeta(metaPath, deleted);
       if (metas.has(d.name) || deletedCandidates.some(x => x.id === d.name))
         throw new Error(`${evDir}: duplicate instance id ${d.name}`);
-      if (events[0]?.op === 'delete') {
+      if (deleted) {
         deletedCandidates.push({ id: d.name, sid, label: meta.label, events });
         eventsByInst.set(d.name, events);
         continue;
@@ -297,7 +301,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
       liveDirs.set(id, delDir);
     } else if (delSt) {
       throw new Error(`${delDir}: not a directory`);
-    } else if (!claimedContent.get(sid)?.has(label) && lstatSync(oldContentDir, { throwIfNoEntry: false })?.isDirectory()) {
+    } else if (isValidFolderLabel(label) && !claimedContent.get(sid)?.has(label) && lstatSync(oldContentDir, { throwIfNoEntry: false })?.isDirectory()) {
       claim(claimedContent, sid, label, oldContentDir);
       liveDirs.set(id, oldContentDir);
     } else {
@@ -397,6 +401,15 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
         const expectedStatus = terminal ? 'closed' : doc.status;
         if (doc.status !== expectedStatus) repairs.push(`${instDir}/screen.json: status ${doc.status} does not match ${expectedStatus}`);
         if (new Projection(() => join(instDir, 'log.jsonl'), log).needsSync()) repairs.push(`${instDir}/log.jsonl: projection out of sync`);
+      }
+    }
+    for (const sid of ids) {
+      const sdir = join(seriesRoot, sid);
+      if (existsSync(sdir)) {
+        const checkWorking = join(sdir, 'content', '.check', 'working');
+        if (!lstatSync(checkWorking, { throwIfNoEntry: false })?.isDirectory()) {
+          repairs.push(`${checkWorking}: missing .check/working directory`);
+        }
       }
     }
     for (const b of loaded.values()) {
@@ -599,7 +612,7 @@ export function createInstance(seriesId: string, label: string, by: string): Ins
   return inst;
 }
 
-export async function renameInstance(inst: Instance, label: string, opts?: { internal?: boolean; guard?: () => void }) {
+export async function renameInstance(inst: Instance, label: string, opts?: { internal?: boolean; guard?: () => string | void; onRenamed?: (next: string) => void }) {
   if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
   if (!opts?.internal && (inst.doc.status !== 'open' || inst.closing))
     throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
@@ -608,22 +621,30 @@ export async function renameInstance(inst: Instance, label: string, opts?: { int
     prior = committed(inst.id);
     await prior;
   } while (committed(inst.id) !== prior);
-  opts?.guard?.();
+  const guardedLabel = opts?.guard?.();
   if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
   if (!opts?.internal && (inst.doc.status !== 'open' || inst.closing))
     throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
   const old = inst.label;
-  const next = freeLabel(inst.seriesId, label);
+  const next = freeLabel(inst.seriesId, guardedLabel ?? label);
   const contentDir = join(inst.series(), 'content'), oldDir = inst.dir, newDir = join(contentDir, next);
   if (lstatSync(newDir, { throwIfNoEntry: false })) throw new HttpError(409, `${next} exists`);
   const metaPath = eventsMetaFile(inst.series(), inst.id);
   replaceFile(metaPath, JSON.stringify({ label: next, was: old }), true);
-  renameSync(oldDir, newDir);
+  try {
+    renameSync(oldDir, newDir);
+  } catch (e) {
+    if (!lstatSync(newDir, { throwIfNoEntry: false }) && lstatSync(oldDir, { throwIfNoEntry: false })) {
+      replaceFile(metaPath, JSON.stringify({ label: old }), true);
+    }
+    throw e;
+  }
   syncDirectory(contentDir);
   replaceFile(metaPath, JSON.stringify({ label: next }), true);
   inst.dir = newDir;
   index.set(inst.id, { series: inst.seriesId, label: next });
   if (!opts?.internal) replaceReadOnly(join(newDir, 'instance.json'), JSON.stringify({ id: inst.id, label: next, series: inst.seriesId }));
+  opts?.onRenamed?.(next);
   changes.emit('change', 'tree');
   changes.emit('change', inst.id);
 }
@@ -763,6 +784,8 @@ export class Instance {
     this.closing = true;
     try {
       await committed(this.id);
+      if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
+      allow?.();
       if (!skipFileCheck) {
         for (const i of this.doc.items) if (i.file !== null) {
           const fd = openFile(this.dir, i.file);
@@ -770,7 +793,12 @@ export class Instance {
           closeSync(fd);
         }
       }
-      const hash = await commit(this.id, by, `Close ${this.label}`);
+      const hash = await commit(this.id, by, `Close ${this.label}`, undefined, allow ? {
+        allow: () => {
+          if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
+          allow();
+        },
+      } : undefined);
       await pack(this.id);
       if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
       allow?.();

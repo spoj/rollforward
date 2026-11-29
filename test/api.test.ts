@@ -35,7 +35,18 @@ const shown = async (name: string) => (await seriesList()).find((s: { name: stri
 // Paths by id, found by name in larkfield: a series, or an instance and an action on it.
 const iid = async (name: string, label: string) => (await shown(name)).instances.find((i: { label: string }) => i.label === label).id;
 const at = async (name: string, label?: string, action?: string) => (label ? `/api/instances/${await iid(name, label)}${action ? `/${action}` : ''}` : `/api/series/${(await shown(name)).id}`);
-const dir = async (name: string, label: string) => join(root, 'instances', await iid(name, label));
+function instDir(id: string): string {
+  for (const sid of readdirSync(join(root, 'series'))) {
+    const metaPath = join(root, 'series', sid, 'events', id, 'meta.json');
+    if (!existsSync(metaPath)) continue;
+    const delDir = join(root, 'series', sid, 'deleted', id);
+    if (existsSync(delDir)) return delDir;
+    const { label } = JSON.parse(readFileSync(metaPath, 'utf8'));
+    return join(root, 'series', sid, 'content', label);
+  }
+  throw new Error(`no instance ${id}`);
+}
+const dir = async (name: string, label: string) => instDir(await iid(name, label));
 const create = async (name: string, label: string, cookie = admin) => call('POST', await at(name), JSON.stringify({ label }), cookie);
 async function grantFixtureWebsite(site: string, workspace: string) {
   const { personDir } = await import('../src/logins.ts'), file = join(personDir(adminEmail), 'websites.json');
@@ -189,7 +200,7 @@ after(async () => {
 test('GET /api lists the series and its instances with statuses', async () => {
   const s = await shown(series);
   assert.deepEqual(s.instances.map((i: { label: string; status: string }) => [i.label, i.status]), [
-    ['2026-08-23', 'closed'], ['2026-08-30', 'closed'], ['2026-08-30 copy', 'open'], ['2026-09-06', 'open'], ['scratch', 'abandoned'],
+    ['2026-08-23', 'closed'], ['2026-08-30', 'closed'], ['2026-08-30 copy', 'open'], ['2026-09-06', 'open'], ['scratch', 'closed'],
   ]);
 });
 
@@ -281,16 +292,16 @@ test('uploads and comment attachments are refused if their person loses workspac
       } finally { release(); }
       assert.equal((await request).status, expectedStatus, `${action} (${mode})`);
       assert.deepEqual(readdirSync(join(root, '.tmp')), []);
-      assert.deepEqual(readdirSync(join(root, 'instances', id, 'upload')), []);
+      assert.deepEqual(readdirSync(join(instDir(id), 'upload')), []);
       assert.equal((await json(`/api/instances/${id}`)).log.some((e: { op: string }) => e.op === 'upload' || e.op === 'attach'), false);
     }
     // Drain the instance's Git queue via a legitimate close and confirm zero refused files/commits ever entered Git history.
     if ((await json(`/api/instances/${id}`)).owner.by !== bob)
       assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
     assert.equal((await call('POST', `/api/instances/${id}/close`, JSON.stringify({ quiet: true }), b)).status, 200);
-    const commits = spawnSync('git', ['rev-list', '--count', 'refs/heads/main'], { cwd: join(root, 'instances', id), encoding: 'utf8' });
+    const commits = spawnSync('git', ['rev-list', '--count', 'refs/heads/main'], { cwd: instDir(id), encoding: 'utf8' });
     assert.equal(commits.stdout.trim(), '1', `${action}: only the final close commit exists in Git history`);
-    const tracked = spawnSync('git', ['ls-tree', '-r', '--name-only', 'refs/heads/main'], { cwd: join(root, 'instances', id), encoding: 'utf8' }).stdout;
+    const tracked = spawnSync('git', ['ls-tree', '-r', '--name-only', 'refs/heads/main'], { cwd: instDir(id), encoding: 'utf8' }).stdout;
     assert.doesNotMatch(tracked, /transfer-still-visible|epoch-roundtrip|remove-visibility/, `${action}: refused bodies never entered Git tree`);
   });
   assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
@@ -313,7 +324,7 @@ test('a JSON body holds 10 MB at most, and an upload, attachment or note file RF
   for (const path of [`/api/instances/${id}/upload?name=big.bin&quiet`, `/api/instances/${id}/attach?name=big.bin`, `/api/series/${sid}/attach?name=big.bin`])
     assert.deepEqual(await send(path, 5 * 2 ** 20 + 1), [413, 'an upload holds 5 MB at most'], path);
   assert.deepEqual(readdirSync(join(root, '.tmp')), []);
-  assert.deepEqual(readdirSync(join(root, 'instances', id, 'upload')), []);
+  assert.deepEqual(readdirSync(join(instDir(id), 'upload')), []);
   assert.equal((await call('POST', `/api/instances/${id}/upload?name=fits.bin&quiet`, new Uint8Array(5 * 2 ** 20))).status, 200);
 });
 
@@ -322,7 +333,7 @@ test("a copy an earlier version made keeps its conversation but counts only runs
   const before = (await json('/api/runs')).filter((r: { path: string }) => !r.path.endsWith('/2026-08-30 copy'));
   assert.ok((await json(`${source}/summary`)).cost > 0);
   const path = await at(series, '2026-08-30 copy'), sum = await json(`${path}/summary`);
-  assert.ok(readFileSync(join(root, 'instances', sum.id, 'log.jsonl'), 'utf8').startsWith(readFileSync(join(root, 'instances', source.split('/').pop()!, 'log.jsonl'), 'utf8')));
+  assert.ok(readFileSync(join(instDir(sum.id), 'log.jsonl'), 'utf8').startsWith(readFileSync(join(instDir(source.split('/').pop()!), 'log.jsonl'), 'utf8')));
   assert.deepEqual([sum.cost, await json('/api/runs')], [0, before]);
   const listed = (await shown(series)).instances.find((i: { id: string }) => i.id === sum.id);
   assert.equal(listed.cost, 0);
@@ -356,28 +367,26 @@ test("an instance says which of its files are new since the series' latest close
   writeFileSync(big, 'revised\n');
 });
 
-test('rename relabels an instance in any status in its instance.json and logs it; an existing label is refused, a former one free', async () => {
+test('rename relabels an open instance in its instance.json and logs it; closed instances return 409; an existing label is refused, a former one free', async () => {
   const rename = async (label: string, to: string) => call('POST', `${await at(series, label, 'rename')}?as=${encodeURIComponent(to)}`);
   const id = await iid(series, '2026-08-30 copy');
   assert.equal((await rename('2026-08-30 copy', '2026-08-30 rework')).status, 200);
-  assert.deepEqual(JSON.parse(readFileSync(join(root, 'instances', id, 'instance.json'), 'utf8')), { label: '2026-08-30 rework', series: (await shown(series)).id });
+  assert.deepEqual(JSON.parse(readFileSync(join(instDir(id), 'instance.json'), 'utf8')), { id, label: '2026-08-30 rework', series: (await shown(series)).id });
   assert.deepEqual((await json(await at(series, '2026-08-30 rework'))).log.at(-1).from, '2026-08-30 copy');
   assert.equal((await rename('2026-08-30 rework', '2026-09-06')).status, 409);
-  assert.equal((await rename('scratch', 'scratch 2')).status, 200, 'abandoned, or closed');
-  assert.deepEqual((await json(await at(series, 'scratch 2'))).log.at(-1).from, 'scratch');
-  assert.equal((await rename('2026-08-30 rework', 'scratch')).status, 200);
-  assert.equal((await rename('scratch', '2026-08-30 rework')).status, 200);
-  assert.equal((await rename('scratch 2', 'scratch')).status, 200);
+  assert.equal((await rename('scratch', 'scratch 2')).status, 409, 'closed (including legacy abandoned) instances cannot be renamed');
+  assert.equal((await rename('2026-08-30 rework', '2026-08-30 copy')).status, 200, 'former label is free');
+  assert.equal((await rename('2026-08-30 copy', '2026-08-30 rework')).status, 200);
 });
 
-test("only the series owner closes or abandons; old takeover and assignment APIs cannot change authority", async () => {
+test("only the series owner closes; abandon is removed (404); old takeover and assignment APIs cannot change authority", async () => {
   const id = await iid(series, '2026-09-06'), offer = 'web:portal', b = sessionOf(await login(bob))!;
   const owner = async () => (await json(`/api/instances/${id}`)).owner;
   const ws = `/api/workspaces/${(await named('larkfield')).id}`;
   assert.equal((await call('PUT', ws, JSON.stringify({ members: [bob] }))).status, 200);
   assert.deepEqual([(await owner()).by, (await owner()).logins], [adminEmail, []], 'canonical ownership does not come from the historical creator alex');
-  for (const action of ['close', 'abandon'])
-    assert.equal((await call('POST', `/api/instances/${id}/${action}`, undefined, b)).status, 403);
+  assert.equal((await call('POST', `/api/instances/${id}/close`, undefined, b)).status, 403);
+  assert.equal((await call('POST', `/api/instances/${id}/abandon`, undefined, b)).status, 404);
   const before = await owner();
   for (const action of ['takeover', 'assign', 'logins'])
     assert.equal((await call('POST', `/api/instances/${id}/${action}`, JSON.stringify({ logins: [offer] }))).status, 410);
@@ -418,7 +427,7 @@ test("after a series transfer unread instructions become notes, while the incomi
   assert.ok(owner.epoch > before.owner.epoch);
   assert.equal((await call('PUT', `/api/series/${sid}/credentials`, JSON.stringify({ logins: [], autonomous: false }), b)).status, 200);
   assert.equal((await json(`/api/instances/${id}`, b)).starts, true);
-  assert.equal((await call('POST', `/api/instances/${id}/abandon`, undefined, b)).status, 200);
+  assert.equal((await call('POST', `/api/instances/${id}/close`, undefined, b)).status, 200);
   assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [] }))).status, 200);
 });
@@ -438,7 +447,7 @@ test("a legacy takeover keeps read history and named questions, but retires the 
   const asks = (await workspaces(c)).find((w: { id: string }) => w.id === '01d7a4e00001').series[0].instances.find((i: { id: string }) => i.id === '01d7a4e00003').asks;
   assert.deepEqual(asks, [{ who: CAROL, kind: 'question' }], 'unstamped legacy question waits on owner rather than collaborator');
   assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ thread: 'c5', text: 'The HSBC one.' }), e)).status, 403, 'unstamped legacy question has no collaborator write path; owner reissues');
-  assert.equal((await call('POST', `${path}/abandon`, undefined, c)).status, 200);
+  assert.equal((await call('POST', `${path}/close`, undefined, c)).status, 200);
 });
 
 test("owners and managers explicitly transfer a whole series; collaborators cannot transfer it or start its requests", async () => {
@@ -471,40 +480,39 @@ test("owners and managers explicitly transfer a whole series; collaborators cann
   const run = log.find(e => e.op === 'run')!;
   assert.deepEqual([run.runner, run.initiator, run.authority.owner, run.authority.epoch], [carol, carol, carol, (await owner()).epoch]);
   await quiet();
-  assert.equal((await call('POST', `${path}/abandon`, undefined, c)).status, 200);
+  assert.equal((await call('POST', `${path}/close`, undefined, c)).status, 200);
   assert.equal((await transfer({ owner: adminEmail }, admin)).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ members: [] }))).status, 200);
 });
 
-test('close and abandon end an open instance; a closed one takes no actions', async () => {
+test('close ends an open instance; a closed one takes no actions; abandon is 404', async () => {
   assert.equal((await call('POST', await at(series, '2026-09-06', 'close'))).status, 200);
   const closed = await json(await at(series, '2026-09-06'));
   assert.equal(closed.doc.status, 'closed');
   assert.equal(closed.log.at(-1).op, 'close');
-  for (const action of ['upload', 'comment', 'close', 'abandon'])
+  for (const action of ['upload', 'comment', 'close'])
     assert.equal((await call('POST', `${await at(series, '2026-09-06', action)}?name=y.csv`, action === 'upload' ? 'x' : '{}')).status, 409, action);
-
-  assert.equal((await call('POST', await at(series, '2026-09-13', 'abandon'))).status, 200);
-  const ab = await json(await at(series, '2026-09-13'));
-  assert.equal(ab.doc.status, 'abandoned');
-  assert.equal(ab.log.at(-1).op, 'abandon');
+  assert.equal((await call('POST', await at(series, '2026-09-13', 'abandon'))).status, 404);
 });
 
-test('a closed instance takes corrections, later entries, each its own commit, saying it or an item of it is wrong or superseded, and where the change is', async () => {
-  const fix = async (label: string, body: object) => call('POST', await at(series, label, 'correct'), JSON.stringify(body)), see = await iid(series, '2026-09-13');
-  const r = await fix('2026-09-06', { kind: 'wrong', text: ' The rate was a day stale. ', see });
-  assert.match(await r.text(), /^2026-09-06 is marked wrong, seq \d+$/);
+test('a closed instance takes free-text outcomes, later entries, each its own commit, optionally linking a sibling instance', async () => {
+  const fix = async (label: string, body: object) => call('POST', await at(series, label, 'outcome'), JSON.stringify(body)), see = await iid(series, '2026-09-13');
+  const r = await fix('2026-09-06', { text: ' The rate was a day stale. ', see });
+  assert.match(await r.text(), /^recorded outcome on 2026-09-06, seq \d+$/);
   const { log } = await json(await at(series, '2026-09-06')), e = log.at(-1);
-  assert.deepEqual([e.by, e.op, e.kind, e.text, e.see], [adminEmail, 'correction', 'wrong', 'The rate was a day stale.', { inst: see, label: '2026-09-13' }]);
+  assert.deepEqual([e.by, e.op, e.text, e.see], [adminEmail, 'outcome', 'The rate was a day stale.', { inst: see, label: '2026-09-13' }]);
+  assert.equal('kind' in e, false);
   const back = (await json(await at(series, '2026-09-13'))).log.at(-1), head = async () => execFileSync('git', ['log', '-1', '--format=%an %s'], { cwd: await dir(series, '2026-09-06'), encoding: 'utf8' });
-  assert.deepEqual([back.op, back.inst, back.seq, back.kind], ['corrected', await iid(series, '2026-09-06'), e.seq, 'wrong'], 'the instance it names points back');
-  for (let i = 0; i < 50 && !(await head()).includes('Correction'); i++) await new Promise(ok => setTimeout(ok, 100));
-  assert.equal(await head(), 'Demo Admin Correction: 2026-09-06 is wrong, see 2026-09-13\n');
+  assert.deepEqual([back.op, back.inst, back.seq], ['corrected', await iid(series, '2026-09-06'), e.seq], 'the instance it names points back');
+  for (let i = 0; i < 50 && !(await head()).includes('Outcome'); i++) await new Promise(ok => setTimeout(ok, 100));
+  assert.equal(await head(), 'Demo Admin Outcome: 2026-09-06: The rate was a day stale., see 2026-09-13\n');
   const row = (await shown(series)).instances.find((i: { label: string }) => i.label === '2026-09-06');
-  assert.deepEqual([row.corrections, row.wrong], [1, 1], 'the series list counts them, and the wrong ones of the week for its series owner');
-  for (const [body, why] of [[{ kind: 'fine', text: 'x' }, /a correction is \{"kind": "wrong" or "superseded"/], [{ kind: 'wrong', text: 'x', item: 'nope' }, /no item nope; 2026-09-06's items: /], [{ kind: 'wrong', text: 'x', see, thread: 'c99' }, /no thread c99 in 2026-09-13/]] as [object, RegExp][])
+  assert.deepEqual([row.outcomes, row.recentOutcomes], [1, 0], 'the series list counts outcomes; owner-authored outcomes do not ping recentOutcomes');
+  for (const [body, why] of [[{ text: '   ' }, /an outcome is \{"text"/], [{ text: 'x', item: 'nope' }, /no item nope; 2026-09-06's items: /], [{ text: 'x', see, thread: 'c99' }, /no thread c99 in 2026-09-13/]] as [object, RegExp][])
     assert.match(await (await fix('2026-09-06', body)).text(), why);
-  assert.equal((await fix('2026-09-13', { kind: 'wrong', text: 'x' })).status, 409, 'only a closed instance');
+  assert.equal((await fix('2026-09-13', { text: 'x' })).status, 409, 'only a closed instance');
+  assert.equal((await call('POST', await at(series, '2026-09-06', 'correct'), JSON.stringify({ kind: 'wrong', text: 'old' }))).status, 404);
+  assert.equal((await call('POST', await at(series, '2026-09-13', 'close'))).status, 200);
 });
 
 test("series settings write series.json; a rename edits .rf/tree.json", async () => {
@@ -568,7 +576,7 @@ test("files: an instance's own download as attachments, as rf pull fetches them;
   const r = await call('GET', file(`upload/${name}`));
   assert.equal(r.status, 200);
   assert.match(r.headers.get('content-disposition')!, /^attachment/);
-  assert.ok((Buffer.from(await r.arrayBuffer())).equals(readFileSync(join(root, 'instances', id, 'upload', name))));
+  assert.ok((Buffer.from(await r.arrayBuffer())).equals(readFileSync(join(instDir(id), 'upload', name))));
   assert.equal((await call('GET', file('log.jsonl'))).status, 200);
   for (const rel of ['upload/../../screen.json', '../x/log.jsonl', './log.jsonl'])
     assert.equal((await call('GET', file(rel))).status, 400, rel);
@@ -589,7 +597,7 @@ test("rf pull's listing leaves out a folder whose name isn't UTF-8, as unzipping
 });
 
 test("a run's links, FIFOs and folders in working/ and session/ are never followed or read", async () => {
-  const id = await iid(series, '2026-08-30'), d = join(root, 'instances', id), file = (rel: string) => `/files/${id}/${encodeURIComponent(rel)}`;
+  const id = await iid(series, '2026-08-30'), d = instDir(id), file = (rel: string) => `/files/${id}/${encodeURIComponent(rel)}`;
   writeFileSync(join(d, 'working', 'real.txt'), 'mine');
   symlinkSync('/proc/self/environ', join(d, 'working', 'env.txt'));
   symlinkSync('real.txt', join(d, 'working', 'inside.txt'));
@@ -1042,8 +1050,8 @@ test("people see, set, move and cancel wakes, one-off or weekly, while only the 
   assert.equal((await call('PUT', await at(series), JSON.stringify({ share: false }))).status, 410);
   const third = await iid(series, 'third');
   await set(third, { at: later });
-  for (const label of ['2026-09-27', 'third']) assert.equal((await call('POST', `${await at(series, label, 'abandon')}`)).status, 200);
-  assert.deepEqual(Object.values(JSON.parse(readFileSync(wakes, 'utf8')).pending).filter((k: { target: string }) => k.target === third), [], "abandoning an instance cancels its wakes");
+  for (const label of ['2026-09-27', 'third']) assert.equal((await call('POST', `${await at(series, label, 'close')}`)).status, 200);
+  assert.deepEqual(Object.values(JSON.parse(readFileSync(wakes, 'utf8')).pending).filter((k: { target: string }) => k.target === third), [], "closing an instance cancels its wakes");
   await set(sep, { at: later });
   assert.equal((await call('PUT', await at(series), JSON.stringify({ archived: true }))).status, 200);
   assert.deepEqual(Object.values(JSON.parse(readFileSync(wakes, 'utf8')).pending), [], "archiving a series cancels its wakes and its instances'");
@@ -1077,7 +1085,7 @@ test("a series' notes: whoever sees it leaves one, with files, which starts no r
   const seriesDir = join(root, 'series', sid);
   const recorded = readMessages(seriesDir).filter(m => !m.anchor.instance && ['note', 'taken', 'aside'].includes(m.entry.op)).map(m => m.entry);
   assert.deepEqual(recorded.slice(-2).map(e => [e.op, e.text]), [['note', 'From October the rate is 5%'], ['aside', 'October is not ours']], 'the canonical log keeps both entries');
-  assert.deepEqual(readFileSync(join(seriesDir, 'notes', 'log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse), recorded, 'the projection preserves all entries');
+  assert.deepEqual(readFileSync(join(seriesDir, 'content', '.notes', 'log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse), recorded, 'the projection preserves all entries');
   assert.equal((await json('/api/runs')).length, before, 'a note starts no run');
   assert.equal((await call('PUT', ws, JSON.stringify({ owners: [], members: [] }))).status, 200);
 });
@@ -1161,7 +1169,7 @@ test("a quiet act starts no run, which the next run reads: an instance made quie
   await new Promise(r => setTimeout(r, 2500));
   const { log } = await json(path), said = log.at(-1);
   assert.deepEqual(log.map((e: { op: string; quiet?: true }) => [e.op, e.quiet]), [['create', undefined], ['upload', true], ['point', undefined], ['comment', true]], 'no wake, and no run');
-  const git = (...a: string[]) => execFileSync('git', ['-C', join(root, 'instances', id), ...a], { encoding: 'utf8' }).trim();
+  const git = (...a: string[]) => execFileSync('git', ['-C', instDir(id), ...a], { encoding: 'utf8' }).trim();
   assert.deepEqual(git('log', '--format=%ae %s').split('\n'), [`${adminEmail} Comment in ${said.thread}`, `${adminEmail} Upload upload/memo.txt`]);
   assert.match(git('show', 'HEAD:log.jsonl'), /"For the record\."/);
   assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ text: 'Index what came in.' }))).status, 200);
@@ -1183,7 +1191,7 @@ test("a comment's attachment is its person's act: recorded in the system's log a
   assert.deepEqual(acts.filter(a => a.op === 'attach' && a.instance === id).map(a => [a.by, a.file]), [[adminEmail, file]]);
   assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ text: 'Inputs come tomorrow.', quiet: true }))).status, 200);
   await new Promise(r => setTimeout(r, 2500));
-  const git = (...a: string[]) => execFileSync('git', ['-C', join(root, 'instances', id), ...a], { encoding: 'utf8' }).trim();
+  const git = (...a: string[]) => execFileSync('git', ['-C', instDir(id), ...a], { encoding: 'utf8' }).trim();
   assert.deepEqual(git('log', '--format=%ae %s', '--', file).split('\n'), [`${adminEmail} Attach ${file}`]);
 });
 
@@ -1379,8 +1387,8 @@ test("rf pull on Windows or macOS, whose disks ignore case, skips the second of 
 test("rf pull refuses a link where a folder goes, dangling ones too, but follows its destination's and replaces a file's own", async () => {
   const { id: workspace } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'Pulling' }))).json();
   const { instance } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace, single: true }))).json();
-  mkdirSync(join(root, 'instances', instance, 'working', 'nested'));
-  writeFileSync(join(root, 'instances', instance, 'working', 'nested', 'victim.txt'), 'from the server');
+  mkdirSync(join(instDir(instance), 'working', 'nested'));
+  writeFileSync(join(instDir(instance), 'working', 'nested', 'victim.txt'), 'from the server');
   const outside = join(tmp, 'pull-outside'), missing = join(tmp, 'pull-missing'), path = 'Pulling/Untitled/Untitled/';
   mkdirSync(outside);
   writeFileSync(join(outside, 'victim.txt'), 'local');
@@ -1567,14 +1575,16 @@ test('rf acts as the page does: react, series credentials and ownership, rename,
   await rf('series', 'credentials', 'Readings/Jots', '--clear', '--autonomous', 'false');
   assert.equal(await rf('close', 'Readings/Jots/a2'), 'closed Readings/Jots/a2\n');
   assert.equal(await rf('react', 'Readings/Jots/a2', 'none'), 'none on Readings/Jots/a2\n', 'a closed instance takes reactions');
-  assert.match(await rf('correct', 'Readings/Jots/a2', 'The rate was a day stale.', '--see', 'b1'), /^a2 is marked wrong, seq \d+\n$/);
-  await assert.rejects(rf('correct', 'Readings/Jots/a2', 'x', '--see', 'zz'), fails(1, /^rf: no instance zz in its series\n$/));
-  assert.equal(await rf('abandon', 'Readings/Jots/b1'), 'abandoned Readings/Jots/b1\n');
+  assert.match(await rf('outcome', 'Readings/Jots/a2', 'The rate was a day stale.', '--see', 'b1'), /^recorded outcome on a2, seq \d+\n$/);
+  await assert.rejects(rf('outcome', 'Readings/Jots/a2', 'x', '--see', 'zz'), fails(1, /^rf: no instance zz in its series\n$/));
+  await assert.rejects(rf('correct', 'Readings/Jots/a2', 'old'), fails(1, /use rf outcome/i));
+  await assert.rejects(rf('abandon', 'Readings/Jots/b1'), fails(1, /use rf close/i));
+  assert.equal(await rf('close', 'Readings/Jots/b1'), 'closed Readings/Jots/b1\n');
   const { instance } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: (await named('Readings')).id, single: true }))).json();
   assert.equal(await rf('close', 'Readings/Untitled/Untitled', '--as-series', 'Monthly jots'), 'closed Readings/Untitled/Untitled\n');
   const made = (await named('Readings')).series.find((x: { name: string }) => x.name === 'Monthly jots');
   assert.deepEqual([made.single, made.instances.map((i: { id: string; status: string }) => [i.id, i.status])], [false, [[instance, 'closed']]], 'the task became the first instance of the series');
-  assert.deepEqual((await rows()).filter(r => r.path.startsWith('Readings/Jots/')).map(r => [r.path, r.status]), [['Readings/Jots/a2', 'closed'], ['Readings/Jots/b1', 'abandoned']]);
+  assert.deepEqual((await rows()).filter(r => r.path.startsWith('Readings/Jots/')).map(r => [r.path, r.status]), [['Readings/Jots/a2', 'closed'], ['Readings/Jots/b1', 'closed']]);
 });
 
 test('rf new task refuses an existing task or series name before making anything', async () => {
@@ -1714,7 +1724,7 @@ test('the page hears of changes from an event stream, only of instances it can s
 });
 
 test('a preview queued while a working file changes is kept under the content the preview read', async () => {
-  const id = await iid(series, '2026-08-30'), folder = join(root, 'instances', id, 'working');
+  const id = await iid(series, '2026-08-30'), folder = join(instDir(id), 'working');
   const preview = (name: string) => call('GET', `/preview/${id}/working/${name}`);
   for (const name of ['race-hold-1.csv', 'race-hold-2.csv']) writeFileSync(join(folder, name), name);
   const holds = [preview('race-hold-1.csv'), preview('race-hold-2.csv')];
@@ -1742,8 +1752,8 @@ test('a preview queued while a working file changes is kept under the content th
     await Promise.all(holds);
   }
   assert.deepEqual((await (await queued!).json()).sheets[0].rows, [['value'], ['new']]);
-  mkdirSync(join(root, 'instances', id, 'upload'), { recursive: true });
-  writeFileSync(join(root, 'instances', id, 'upload', 'race-content.csv'), old);
+  mkdirSync(join(instDir(id), 'upload'), { recursive: true });
+  writeFileSync(join(instDir(id), 'upload', 'race-content.csv'), old);
   const upload = await call('GET', `/preview/${id}/upload/race-content.csv`);
   assert.deepEqual((await upload.json()).sheets[0].rows, [['value'], ['old']]);
   for (const f of readdirSync(join(root, '.previews'))) rmSync(join(root, '.previews', f));
@@ -2029,7 +2039,7 @@ test("whoever manages a workspace deletes an instance, in any status, once: all 
   const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'Purge' }))).json(), b = sessionOf(await login(bob))!;
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ owners: [adminEmail], members: [bob] }))).status, 200);
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'Payroll' }))).json();
-  const { id } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: '2026-11-07', quiet: true }))).json(), path = `/api/instances/${id}`, dir = join(root, 'instances', id);
+  const { id } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: '2026-11-07', quiet: true }))).json(), path = `/api/instances/${id}`;
   const bytes = 'name,pay\nann,100\n';
   assert.equal((await call('POST', `${path}/upload?name=salaries.csv&quiet`, bytes)).status, 200);
   assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ text: 'The password is hunter2.' }))).status, 200);
@@ -2046,13 +2056,15 @@ test("whoever manages a workspace deletes an instance, in any status, once: all 
   await assert.rejects(rf('delete', 'Purge/Payroll/2026-11-07'), fails(1, /can't be undone.*Confirm with --yes\n$/s), 'rf asks once, saying it cannot be undone');
   assert.equal(await rf('delete', 'Purge/Payroll/2026-11-07', '--yes'), 'deleted Purge/Payroll/2026-11-07\n');
 
-  assert.deepEqual(readdirSync(dir).sort(), ['instance.json', 'log.jsonl', 'screen.json'], 'upload/, working/, session/, names.tsv and .git/ go');
+  const delDir = join(root, 'series', sid, 'deleted', id);
+  assert.deepEqual(readdirSync(delDir).sort(), ['instance.json', 'log.jsonl', 'screen.json'], 'upload/, working/, session/, names.tsv and .git/ go');
+  assert.ok(!existsSync(join(root, 'series', sid, 'content', '2026-11-07')), 'content/<label> is removed on delete');
   assert.ok(!existsSync(kept), 'its previews go');
   const { doc, log } = await json(path);
   assert.deepEqual(doc, { rev: doc.rev, status: 'deleted', items: [] });
   assert.equal(log.length, 1, 'its log holds the delete entry alone');
   assert.deepEqual([log[0].op, log[0].by, log[0].runs.map((r: { runner: string }) => r.runner)], ['delete', adminEmail, [adminEmail]]);
-  assert.doesNotMatch(readFileSync(join(dir, 'log.jsonl'), 'utf8'), /hunter2|salaries/);
+  assert.doesNotMatch(readFileSync(join(delDir, 'log.jsonl'), 'utf8'), /hunter2|salaries/);
   const listed = (await workspaces()).find((w: { id: string }) => w.id === ws).series[0].instances[0];
   assert.deepEqual([listed.label, listed.status, listed.deleted.by], ['2026-11-07', 'deleted', adminEmail], 'its place, shown as deleted, by whom');
   assert.ok((await json('/api/runs')).some((r: { path: string }) => r.path === 'Purge/Payroll/2026-11-07'), 'its runs still count');
@@ -2062,13 +2074,14 @@ test("whoever manages a workspace deletes an instance, in any status, once: all 
 
   for (const action of ['delete', 'rename?as=x', 'react', 'comment', 'upload?name=y.csv'])
     assert.equal((await call('POST', `${path}/${action}`, action === 'react' ? JSON.stringify({ up: true }) : '{}')).status, 409, action);
-  assert.equal((await call('POST', `/api/series/${sid}`, JSON.stringify({ label: '2026-11-07', quiet: true }))).status, 409, 'its label stays taken');
-  assert.equal((await call('PUT', `/api/wakes/${sid}`, JSON.stringify({ at: '+1d', label: '2026-11-07' }))).status, 409, 'nothing wakes it');
   assert.equal((await call('GET', `/files/${id}/upload/salaries.csv`)).status, 404);
   assert.match(await rf('ls'), /^Purge\/Payroll\/2026-11-07  deleted by admin@demo\.test /m);
   assert.match(await rf('show', 'Purge/Payroll/2026-11-07'), /^Purge\/Payroll\/2026-11-07  deleted by admin@demo\.test /);
   assert.deepEqual(JSON.parse(await rf('show', 'Purge/Payroll/2026-11-07', '--json')).deleted, listed.deleted);
   assert.match(await rf('activity', 'Purge/Payroll'), /admin@demo\.test  deletes it/);
+  // In Storage v2, a deleted instance's label can be reused by both new instances and series wakes (M1).
+  assert.equal((await call('PUT', `/api/wakes/${sid}`, JSON.stringify({ at: '+1d', label: '2026-11-07' }))).status, 200, 'deleted label can be scheduled again');
+  assert.equal((await call('POST', `/api/series/${sid}`, JSON.stringify({ label: '2026-11-07', quiet: true }))).status, 200, 'deleted label can be reused');
 });
 
 test('deleting during a preview discards its answer and cached bytes, without removing another instance\'s copy', async () => {
@@ -2104,15 +2117,15 @@ test('deleting during a preview discards its answer and cached bytes, without re
   assert.ok(!existsSync(join(pulled, 'kept', 'upload', 'same.csv')));
 });
 
-test('a workspace owner deletes open, closed and abandoned instances in archives, while all other changes remain refused', async () => {
+test('a workspace owner deletes open and closed instances in archives, while all other changes remain refused', async () => {
   const b = sessionOf(await login(bob))!;
   assert.equal((await json('/me', b)).role, 'user');
-  for (const status of ['open', 'closed', 'abandoned']) {
+  for (const status of ['open', 'closed']) {
     const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: `Delete ${status}` }))).json();
     const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'Records' }))).json();
     const { id } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'period', quiet: true }))).json();
     const path = `/api/instances/${id}`;
-    if (status !== 'open') assert.equal((await call('POST', `${path}/${status === 'closed' ? 'close' : 'abandon'}`, '{}')).status, 200);
+    if (status !== 'open') assert.equal((await call('POST', `${path}/close`, '{}')).status, 200);
     assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ owners: [bob], members: [] }))).status, 200);
     const archive = status === 'open' ? `/api/workspaces/${ws}` : `/api/series/${sid}`;
     assert.equal((await call('PUT', archive, JSON.stringify({ archived: true }))).status, 200);
@@ -2218,7 +2231,7 @@ test('preview handles CSV cells larger than 128 KB and workbooks with missing cu
   const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'PreviewLarge' }))).json();
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'S' }))).json();
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }))).json();
-  const wdir = join(root, 'instances', inst, 'working');
+  const wdir = join(instDir(inst), 'working');
   writeFileSync(join(wdir, 'wide.csv'), `id,notes\n1,"${'x'.repeat(150_000)}"\n`);
   execFileSync('python3', ['-c', `
 import sys, zipfile
@@ -2246,7 +2259,7 @@ test('GET /api/files and rf pull skip unreadable folders and files in working/',
   const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'UnreadablePull' }))).json();
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'S' }))).json();
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }))).json();
-  const wdir = join(root, 'instances', inst, 'working'), dest = join(tmp, 'pulled-unreadable');
+  const wdir = join(instDir(inst), 'working'), dest = join(tmp, 'pulled-unreadable');
   mkdirSync(join(wdir, 'locked'), { recursive: true });
   writeFileSync(join(wdir, 'locked', 'inside.txt'), 'hidden');
   writeFileSync(join(wdir, 'secret.txt'), 'mode0');
@@ -2271,7 +2284,7 @@ test('rf pull --delete preserves excluded git directories and handles file-to-fo
   const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'PullDelete' }))).json();
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'S' }))).json();
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }))).json();
-  const wdir = join(root, 'instances', inst, 'working'), dest = join(tmp, 'pulled-git');
+  const wdir = join(instDir(inst), 'working'), dest = join(tmp, 'pulled-git');
   mkdirSync(dest, { recursive: true });
   execFileSync('git', ['init', '-q'], { cwd: dest });
   writeFileSync(join(wdir, 'report'), 'flat file');
@@ -2299,7 +2312,7 @@ test('rf pull --delete replaces a file or folder at the pull root', async () => 
   const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'PullRoot' }))).json();
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'S' }))).json();
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }))).json();
-  const report = join(root, 'instances', inst, 'working', 'report'), dest = join(tmp, 'pulled-root');
+  const report = join(instDir(inst), 'working', 'report'), dest = join(tmp, 'pulled-root');
   writeFileSync(report, 'flat file');
   await rf('pull', 'PullRoot/S/L1/working/report', dest, '--delete');
   assert.equal(readFileSync(join(dest, 'report'), 'utf8'), 'flat file');
@@ -2327,7 +2340,7 @@ test('previous detects in-place same-size edits even when mtime is restored', as
   const { id: p2 } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: '2026-03', quiet: true }))).json();
   await call('POST', `/api/instances/${p2}/upload?name=out.txt&pane=out&quiet=1`, 'aaa');
   const d0 = await json(`/api/instances/${p2}`);
-  const p2File = join(root, 'instances', p2, d0.doc.items[0].file);
+  const p2File = join(instDir(p2), d0.doc.items[0].file);
   utimesSync(p2File, 1.7e9, 1.7e9);
   await new Promise(r => setTimeout(r, 1100));
   assert.equal((await json(`/api/instances/${p2}`)).previous.changed[d0.doc.items[0].id], 'same');
@@ -2342,7 +2355,7 @@ test('GET /trace handles oversized and malformed session JSONL files and /commen
   const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'TraceSafe' }))).json();
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'S' }))).json();
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }))).json();
-  const sdir = join(root, 'instances', inst, 'session');
+  const sdir = join(instDir(inst), 'session');
   mkdirSync(sdir, { recursive: true });
   const s1 = join(sdir, '001.jsonl');
   writeFileSync(s1, `${JSON.stringify({ type: 'message', timestamp: '2026-01-01T00:00:00Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Hello trace' }] } })}\n`);
@@ -2367,7 +2380,7 @@ test('GET /trace preserves multi-MB sessions and complete records at the sampled
   const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'TraceBoundaries' }))).json();
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'S' }))).json();
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }))).json();
-  const sdir = join(root, 'instances', inst, 'session'), path = join(sdir, '001.jsonl');
+  const sdir = join(instDir(inst), 'session'), path = join(sdir, '001.jsonl');
   mkdirSync(sdir);
   const record = (text: string) => JSON.stringify({ type: 'message', message: { role: 'user', content: text } }) + '\n';
   const normal = Array.from({ length: 50_000 }, (_, i) => `row-${i}`);
@@ -2485,7 +2498,7 @@ test('an RF_ADMINS admin keeps workspace grants when another admin changes their
   }
 });
 
-test('/correct restricts a person’s see target to another non-deleted instance of the same series', async () => {
+test('/outcome restricts a person’s see target to another non-deleted instance of the same series', async () => {
   const { id: ws1 } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'CorrWs1' }))).json();
   const { id: ws2 } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'CorrWs2' }))).json();
   const { id: s1 } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws1, name: 'S1' }))).json();
@@ -2495,10 +2508,10 @@ test('/correct restricts a person’s see target to another non-deleted instance
   const { id: other } = await (await call('POST', `/api/series/${s2}`, JSON.stringify({ label: '2026-02', quiet: true }))).json();
   await call('POST', `/api/instances/${i1}/close`, JSON.stringify({ quiet: true }));
 
-  assert.equal((await call('POST', `/api/instances/${i1}/correct`, JSON.stringify({ kind: 'wrong', text: 'bad cross-series', see: other }))).status, 400);
+  assert.equal((await call('POST', `/api/instances/${i1}/outcome`, JSON.stringify({ text: 'bad cross-series', see: other }))).status, 400);
   assert.equal((await json(`/api/instances/${other}`)).log.some((e: any) => e.op === 'corrected'), false);
-  assert.equal((await call('POST', `/api/instances/${i1}/correct`, JSON.stringify({ kind: 'wrong', text: 'self', see: i1 }))).status, 400);
-  assert.equal((await call('POST', `/api/instances/${i1}/correct`, JSON.stringify({ kind: 'wrong', text: 'valid same-series', see: i2 }))).status, 200);
+  assert.equal((await call('POST', `/api/instances/${i1}/outcome`, JSON.stringify({ text: 'self', see: i1 }))).status, 400);
+  assert.equal((await call('POST', `/api/instances/${i1}/outcome`, JSON.stringify({ text: 'valid same-series', see: i2 }))).status, 200);
   assert.equal((await json(`/api/instances/${i2}`)).log.some((e: any) => e.op === 'corrected'), true);
 });
 
@@ -2580,13 +2593,13 @@ test('series rename, archive/restore, promote, and instance rename require serie
   assert.equal((await call('POST', `/api/series/${tid}/promote`, JSON.stringify({ name: 'HijackedTask' }), c)).status, 403);
   assert.equal((await call('POST', `/api/series/${tid}/promote`, JSON.stringify({ name: 'PromotedTask' }), b)).status, 200);
 
-  // Strict executive gates: non-owner react & closed-instance correct get 403; owner/manager correct succeeds.
+  // Strict executive gates: non-owner react & closed-instance outcome get 403; owner/manager outcome succeeds.
   assert.equal((await call('POST', `/api/instances/${iid}/react`, JSON.stringify({ up: true }), c)).status, 403);
   assert.equal((await call('POST', `/api/instances/${iid}/react`, JSON.stringify({ up: true }))).status, 403, 'non-owner manager cannot react');
   assert.equal((await call('POST', `/api/instances/${iid}/react`, JSON.stringify({ up: true }), b)).status, 200);
   assert.equal((await call('POST', `/api/instances/${iid}/close`, JSON.stringify({ quiet: true }), b)).status, 200);
-  assert.equal((await call('POST', `/api/instances/${iid}/correct`, JSON.stringify({ kind: 'wrong', text: 'Nope' }), c)).status, 403, 'regular member cannot correct closed instance');
-  assert.equal((await call('POST', `/api/instances/${iid}/correct`, JSON.stringify({ kind: 'wrong', text: 'Manager correction' }))).status, 200, 'workspace manager can correct closed instance');
+  assert.equal((await call('POST', `/api/instances/${iid}/outcome`, JSON.stringify({ text: 'Nope' }), c)).status, 403, 'regular member cannot record outcome on closed instance');
+  assert.equal((await call('POST', `/api/instances/${iid}/outcome`, JSON.stringify({ text: 'Manager outcome' }))).status, 200, 'workspace manager can record outcome on closed instance');
 
   // Series owner cannot mark their own series note as a request to themselves; series notes never initiate a run.
   assert.equal((await call('POST', `/api/series/${sid}/notes`, JSON.stringify({ text: 'Self request', request: true }), b)).status, 400, 'owner cannot mark own series note as request');
@@ -2607,7 +2620,6 @@ test('series rename, archive/restore, promote, and instance rename require serie
     ['attach', await call('POST', `/api/instances/${uOpen}/attach?name=a.txt`, 'x', b)],
     ['react', await call('POST', `/api/instances/${uOpen}/react`, JSON.stringify({ up: true }), b)],
     ['close', await call('POST', `/api/instances/${uOpen}/close`, JSON.stringify({ quiet: true }), b)],
-    ['abandon', await call('POST', `/api/instances/${uOpen}/abandon`, JSON.stringify({}), b)],
   ] as const) {
     assert.equal(res.status, 403, `unowned ${label} refused`);
     assert.match(await res.text(), mgrRe, `unowned ${label} names workspace manager`);
@@ -2615,9 +2627,9 @@ test('series rename, archive/restore, promote, and instance rename require serie
   assert.equal((await call('POST', `/api/instances/${uClosed}/comment`, JSON.stringify({ text: 'Nope' }), b)).status, 409, 'closed unowned comment returns 409');
   assert.equal((await call('POST', `/api/instances/${uClosed}/upload?name=u.txt&quiet`, 'x', b)).status, 409, 'closed unowned upload returns 409');
   assert.equal((await call('POST', `/api/instances/${uOpen}/rename?as=Nope`, JSON.stringify({}), c)).status, 403, 'regular member cannot rename unowned instance');
-  assert.equal((await call('POST', `/api/instances/${uClosed}/correct`, JSON.stringify({ kind: 'wrong', text: 'Nope' }), c)).status, 403, 'regular member cannot correct unowned instance');
+  assert.equal((await call('POST', `/api/instances/${uClosed}/outcome`, JSON.stringify({ text: 'Nope' }), c)).status, 403, 'regular member cannot record outcome on unowned instance');
   assert.equal((await call('POST', `/api/instances/${uOpen}/rename?as=MgrRenamed`, JSON.stringify({}))).status, 200, 'workspace manager can rename unowned instance');
-  assert.equal((await call('POST', `/api/instances/${uClosed}/correct`, JSON.stringify({ kind: 'wrong', text: 'Mgr correction' }))).status, 200, 'workspace manager can correct unowned closed instance');
+  assert.equal((await call('POST', `/api/instances/${uClosed}/outcome`, JSON.stringify({ text: 'Mgr outcome' }))).status, 200, 'workspace manager can record outcome on unowned closed instance');
   assert.equal((await call('POST', `/api/series/${unownedSid}/notes`, JSON.stringify({ text: 'Note on unowned series' }), c)).status, 200);
   assert.equal((await call('PUT', `/api/series/${unownedSid}/owner`, JSON.stringify({ owner: bob }))).status, 200, 'manager can still assign owner on unowned series');
 

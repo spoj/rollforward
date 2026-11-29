@@ -92,7 +92,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
           series: [{
             id: 's1', name: 'AP Close', single: false, archived: false, owner: me, ownerName: 'Alice',
             requests: [], wakes: [], notes: 0, noteNotices: [],
-            instances: [{ id: instId, label: '2026-11', status: 'open', active: false, asks: [], owner: me, acted: [], cost: 0, corrections: 0, wrong: [], refused: [] }],
+            instances: [{ id: instId, label: '2026-11', status: 'open', active: false, asks: [], owner: me, acted: [], cost: 0, outcomes: 0, recentOutcomes: 0, refused: [] }],
           }],
         }],
       });

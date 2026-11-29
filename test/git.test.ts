@@ -97,3 +97,9 @@ test('a commit skips symlinks inside a .gitmodules directory while keeping regul
   assert.deepEqual(paths, ['working/.gitmodules/kept.txt']);
   rmSync(dir, { recursive: true, force: true });
 });
+
+test('commit and pack refuse an unknown relative instance id instead of targeting a relative directory', async () => {
+  const who = { name: 'Agent', email: 'agent@x' };
+  await assert.rejects(commit('nonexistent-id-1234', who, 'Run 1'), /no directory for instance nonexistent-id-1234/);
+  await assert.rejects(pack('nonexistent-id-1234'), /no directory for instance nonexistent-id-1234/);
+});

@@ -113,7 +113,7 @@ test("git finds the instance's repository from working/, across the mount betwee
 });
 
 test("writes land only in the instance's working/ and session/ and the series' .pylib", async () => {
-  assert.equal(await sh('touch working/out.csv ../.pylib/pkg.py && echo ok'), 'ok');
+  assert.equal(await sh('touch working/out.csv /pylib/pkg.py && echo ok'), 'ok');
   assert.ok(existsSync(i('w2/working/out.csv')) && existsSync(join(root, 'series', 'weekly', '.pylib', 'pkg.py')));
   for (const p of ['../w1/working/x.csv', '../notes.md', 'screen.json', 'names.tsv', '../../Shared/r1/working/x.csv', '/work/x', '/app/x', '/skills/tool/x'])
     assert.match(await sh(`touch ${p} 2>&1`), /Read-only file system/, p);
@@ -149,7 +149,7 @@ test("the network is the server's socket: allowed hosts through its proxy, never
 
 test("a plain pip install lands in the series' .pylib, for the Python runs use, where later commands import it, a colon in its path and all", async () => {
   assert.match(await sh('pip --version'), /^pip [\d.]+ from \/opt\/venv\/lib\/python3\.13\/site-packages\/pip /, "the image's venv's pip");
-  assert.match(await sh('pip install -q --no-deps six 2>&1; python -c "import six, os; print(os.path.realpath(six.__file__))"'), /^\/work\/ws\/Weekly: AR\/\.pylib\/six\.py$/);
+  assert.match(await sh('pip install -q --no-deps six 2>&1; python -c "import six, os; print(os.path.realpath(six.__file__))"'), /^\/pylib\/six\.py$/);
 });
 
 test("a connection's host is the server's to answer, with rollforward's own certificate, which curl, Python and Node trust; its type's environment is set", async () => {

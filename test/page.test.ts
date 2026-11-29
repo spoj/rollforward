@@ -1,6 +1,5 @@
 import { after, before, test } from 'node:test';
-import { migrateMessageCopy } from '../scripts/migrate-messages.ts';
-import { fireFixtureRequests, readFixtureTree, writeLegacyFixtureTree } from './owner-fixture.ts';
+import { fireFixtureRequests, migrateFixtureMessages, readFixtureTree, writeLegacyFixtureTree } from './owner-fixture.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
@@ -152,7 +151,7 @@ before(async () => {
     writeFileSync(join(root, 'series', id, 'series.json'), JSON.stringify({ version: 1, owner, epoch: 1, since: at, consent: { by: owner, at, workspace: series.workspace, logins: [], autonomous: false } }));
   }
   writeLegacyFixtureTree(root, tree);
-  migrateMessageCopy(root, true);
+  migrateFixtureMessages(root);
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: join(tmp, 'home'), RF_SCRATCH: join(tmp, 'scratch') };
   mkdirSync(env.HOME!);
   delete env.OPENROUTER_API_KEY;
@@ -275,11 +274,11 @@ for (const kind of ['series', 'workspace']) test(`an archived ${kind} is read-on
       await tab.evaluate(id => { location.hash = '#/' + id; }, id);
       await tab.waitForSelector(`#bar h1 .t:text-is("${label}")`);
       assert.equal(await tab.textContent('#bar .state'), 'Archived · read-only');
-      assert.equal(await tab.locator('#bar .btn, #conv [data-act=correct]').count(), 0, 'closed instances cannot be corrected either');
+      assert.equal(await tab.locator('#bar .btn, #conv [data-act=outcome]').count(), 0, 'closed instances cannot record outcomes either');
       if (id === 'a5c0ff5e1f02') {
         await tab.click('.tile[data-item=notes]');
         await tab.waitForSelector('#card .say');
-        assert.equal(await tab.locator('#card [data-act=comment-on], #card [data-act=add], #card [data-act=correct]').count(), 0);
+        assert.equal(await tab.locator('#card [data-act=comment-on], #card [data-act=add], #card [data-act=outcome]').count(), 0);
         assert.equal(await tab.locator('#card a:text-is("Download")').count(), 1);
         await tab.click('#card [data-act=preview]');
         await tab.click('#pv .pt:text("2 checks pass")');
@@ -328,7 +327,7 @@ test("the workspace's + explicitly selects task consent, then its first prompt n
   assert.deepEqual(await page.locator('.row.grp ~ a.row.inst .l').allTextContents(), ['Apple orchard audit for 2026']);
 });
 
-test("only the series owner abandons, from the Close dialog, whose buttons for a task weigh the same, the series' name with the one that makes it", async () => {
+test("only the series owner closes, from the Close dialog, whose buttons for a task weigh the same, the series' name with the one that makes it", async () => {
   await page.click('.row.ser .l:text-is("Weekly borrowing base")');
   await page.waitForSelector('#bar [data-act=series-owner]');
   assert.deepEqual([await page.locator('#bar .btn').allTextContents(), await page.textContent('#bar .state'), await page.locator('#bar .creds').count()], [['No wake', 'Transfer series…'], 'Waiting for files', 0], 'Bob owns it; a manager may transfer the whole series, not run it');
@@ -345,17 +344,18 @@ test("only the series owner abandons, from the Close dialog, whose buttons for a
   await page.waitForSelector('#pv .saved:text-is("Saved")');
   await page.mouse.click(5, 5);
   await page.click('#bar [data-act=close]');
-  assert.deepEqual(await page.locator('#ask button').allTextContents(), ['Abandon instead', 'Close', 'Cancel']);
+  assert.deepEqual(await page.locator('#ask button').allTextContents(), ['Close', 'Cancel']);
   await page.click('#ask button:text-is("Cancel")');
   assert.match(await page.textContent('#bar .state') ?? '', /Waiting for files/);
   await page.click('#bar [data-act=close]');
-  await page.click('#ask button:text-is("Abandon instead")');
-  await page.waitForSelector('#bar .state:text("Abandoned")');
+  await page.click('#ask button:text-is("Close")');
+  await page.waitForSelector('#bar .state:text("Closed · read-only")');
+  assert.equal(await page.locator('#bar [data-act=rename]').count(), 0, 'closed instances cannot be renamed via UI');
   await page.click('.row.grp ~ a.row.inst .l:text-is("Apple orchard audit for 2026")');
   await page.click('#bar [data-act=close]');
-  assert.deepEqual(await page.$$eval('#ask .opt, #ask .abandon', os => os.map(o => [o.querySelector('button')!.className, o.textContent])), [
-    ['btn commit', 'Close taskcloses it as a one-off'], ['btn commit', 'Start series and closethis task becomes its first instance, an example for later ones'],
-    ['quiet', "Abandon instead: it stays as it is, but isn't an example or a starting point."]]);
+  assert.deepEqual(await page.$$eval('#ask .opt', os => os.map(o => [o.querySelector('button')!.className, o.textContent])), [
+    ['btn commit', 'Close taskcloses it as a one-off'], ['btn commit', 'Start series and closethis task becomes its first instance, an example for later ones']]);
+  assert.equal(await page.locator('#ask .abandon').count(), 0, 'no Abandon instead button');
   assert.equal(await page.locator('#ask .opts input').inputValue(), 'Apple orchard audit for 2026', "the series' name goes with its button");
   await page.click('#ask button:text-is("Cancel")');
   assert.deepEqual(native, [], "the browser's own dialogs never show");
@@ -459,7 +459,7 @@ test("a post's images show side by side, by their paths in the instance; a threa
 test('historical attachments use the stored instance and digest for preview and download', async () => {
   const base = new URL(page.url()).origin, show = `${base}/#/a5c0ff5e1f02`;
   const tab = await browser.newPage({ storageState: await page.context().storageState() }), bob = await browser.newPage();
-  const source = join(root, 'instances', pin.inst, pin.path);
+  const source = join(root, 'series', 'a5c0ff5e1f11', 'content', '2026-11', pin.path);
   try {
     await tab.goto(show);
     await tab.click('.tile[data-item=tie]');
@@ -721,7 +721,7 @@ test("the sidebar version is plain text for admins and everyone else", async () 
 });
 
 test("what the session names, such as a tool call's name, shows as text in the audit, never as markup", async () => {
-  appendFileSync(join(root, 'instances', '3d70f7ca6f20', 'session', 'main.jsonl'), JSON.stringify({ type: 'message', id: 'x1', parentId: 'm2', timestamp: '2026-08-30T23:03:00.000Z', message: { role: 'assistant', content: [{ type: 'toolCall', id: 't1', name: '<img src=x onerror="window.pwned=1">', arguments: {} }] } }) + '\n');
+  appendFileSync(join(root, 'series', 'd83e3e5c41da', 'content', '2026-08-30', 'session', 'main.jsonl'), JSON.stringify({ type: 'message', id: 'x1', parentId: 'm2', timestamp: '2026-08-30T23:03:00.000Z', message: { role: 'assistant', content: [{ type: 'toolCall', id: 't1', name: '<img src=x onerror="window.pwned=1">', arguments: {} }] } }) + '\n');
   await page.evaluate(() => { location.hash = '#/3d70f7ca6f20'; });
   await page.waitForSelector('#log.open');
   await page.click('#log [data-act=audit]');
@@ -879,7 +879,8 @@ test("a copy's history is the copied instance's: its asks and notes wait on no o
   await page.click('.tile[data-item=pack]');
   await page.locator('#card .cp').first().waitFor();
   assert.deepEqual(await Promise.all(['#conv .post[data-seq="2"] [data-mode=approve]', '.tile[data-item=pack] .sent', '#card .sent', '#needs .propose'].map(s => page.locator(s).count())), [0, 0, 0, 0]);
-  assert.equal((await page.request.post(new URL(`/api/instances/${id}/abandon`, page.url()).href, { data: {} })).status(), 200);
+  assert.equal((await page.request.post(new URL(`/api/instances/${id}/abandon`, page.url()).href, { data: {} })).status(), 404);
+  assert.equal((await page.request.post(new URL(`/api/instances/${id}/close`, page.url()).href, { data: {} })).status(), 200);
 });
 
 test("text left in a closed rejection box holds nothing still: once approved, a proposal offers no decision or Reply box", async () => {
@@ -1644,29 +1645,47 @@ test('a task closed as a one-off starts a series later, by its name alone, as it
   assert.deepEqual(await page.evaluate(() => tree.flatMap(w => w.series).filter(s => s.name === 'Stock counts').map(s => [s.single, s.instances.map(i => i.status)])), [[false, ['closed']]], 'no instance starts');
 });
 
-test("a closed instance is read with its corrections: one added on an item's card shows in a strip above it, on the item's tile, in the sidebar and in the audit", async () => {
+test("a closed instance is read with its outcomes: one added on an item's card shows in a strip above it, on the item's tile, in the sidebar and in the audit", async () => {
   await page.evaluate(() => { location.hash = '#/3d70f7ca6f20'; });
   await page.waitForSelector('#bar h1 .t:text-is("2026-08-30")');
+  assert.equal(await page.locator('#bar [data-act=rename]').count(), 0, 'closed instances cannot be renamed via UI');
+  assert.equal((await page.request.post(new URL('/api/instances/3d70f7ca6f20/rename?as=Nope', page.url()).href)).status(), 409);
+  assert.equal((await page.request.post(new URL('/api/instances/a5c0ff5e1f00/correct', page.url()).href, { data: { kind: 'wrong', text: 'Legacy route' } })).status(), 404);
   assert.equal(await page.locator('#corrs').isVisible(), false);
   await page.click('.tile .fn:text-is("AR aging")');
-  await page.click('#card [data-act=correct]');
+  await page.click('#card [data-act=outcome]');
+  assert.equal(await page.locator('#ask input[type=radio]').count(), 0, 'outcomes are kind-free free text');
   await page.fill('#cref', 'C12');
   await page.selectOption('#csee', { index: 1 });
   const see = await page.$eval('#csee', s => (s as HTMLSelectElement).selectedOptions[0].textContent);
   await page.fill('#ctext', 'The rate was 5%, not 4%.');
-  await page.click('#ask button:text-is("Add correction")');
+  await page.click('#ask button:text-is("Record outcome")');
   await page.waitForSelector('#corrs:not([hidden])');
-  assert.deepEqual(await page.locator('#corrs').innerText().then(t => t.split('\n').slice(0, 2)), ['Read with corrections (1)', `AR aging at C12 is wrong: The rate was 5%, not 4%. · see ${see}`]);
-  assert.match(await page.locator('.tile:has(.fn:text-is("AR aging")) .ext').innerText(), /Corrected/);
-  assert.equal(await page.textContent('.row.inst.on .corr'), 'corrected');
+  assert.deepEqual(await page.locator('#corrs').innerText().then(t => t.split('\n').slice(0, 2)), ['Outcomes (1)', `AR aging at C12: The rate was 5%, not 4%. · see ${see}`]);
+  assert.match(await page.locator('.tile:has(.fn:text-is("AR aging")) .ext').innerText(), /Outcome/);
+  assert.equal(await page.textContent('.row.inst.on .corr'), 'outcome');
   await page.click('#log .seg [data-act=audit]');
-  await page.locator('#audit .e', { hasText: 'marked AR aging at C12 wrong' }).waitFor();
+  await page.locator('#audit .e', { hasText: 'recorded an outcome on AR aging at C12' }).waitFor();
   await page.click('#log .seg [data-act=audit]');
-  assert.equal(await page.locator('#conv [data-act=correct]').count(), 1, 'the instance itself takes one from the conversation');
-  await page.evaluate(() => api('/api/instances/a5c0ff5e1f01/correct', { method: 'POST', body: JSON.stringify({ kind: 'wrong', text: 'The ledger total was off.' }) }));
+  assert.equal(await page.locator('#conv [data-act=outcome]').count(), 1, 'the instance itself takes one from the conversation');
+  // An outcome recorded by someone other than the series owner surfaces in Waiting on you.
+  const ws = '1b3031035ff6', before = await page.evaluate(id => tree.find(w => w.id === id), ws);
+  const putWs = (body: object) => page.evaluate(([id, b]) => fetch(`/api/workspaces/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) }).then(r => r.status), [ws, body] as const);
+  const bob = await browser.newPage();
+  try {
+    assert.equal(await putWs({ owners: [...new Set([...before.owners, 'bob@demo.test'])], members: before.members.filter((m: string) => m !== 'bob@demo.test') }), 200);
+    entra.who.as = 'bob@demo.test';
+    await bob.goto(new URL('/auth/login', page.url()).href);
+    await bob.waitForSelector('#tree .row.ws');
+    assert.equal((await bob.request.post(new URL('/api/instances/a5c0ff5e1f01/outcome', page.url()).href, { data: { text: 'The ledger total was off.' } })).status(), 200);
+  } finally {
+    entra.who.as = 'admin@demo.test';
+    await bob.close();
+    assert.equal(await putWs({ owners: before.owners, members: before.members }), 200);
+  }
   await page.evaluate(() => refresh());
   await page.click('[data-act=waiting]');
-  await page.locator('.wt', { hasText: "2026-11: 1 correction says it's wrong" }).waitFor();
+  await page.locator('.wt', { hasText: '2026-11: 1 outcome recorded' }).waitFor();
 });
 
 test("a sheet shows as its workbook does: number formats, bold, colours, column widths and merged cells, without its hidden rows and columns", async () => {
@@ -1705,7 +1724,7 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as src, zipfile.ZipFil
         dst.writestr(name, data)
 sys.stdout.buffer.write(out.getvalue())
 `], { input: readFileSync(join(app, 'test', 'formats.xlsx')) });
-  writeFileSync(join(root, 'instances', 'a5c0ff5e1f00', 'working', 'merged.xlsx'), book);
+  writeFileSync(join(root, 'series', 'a5c0ff5e1fee', 'content', '2026-12', 'working', 'merged.xlsx'), book);
   const response = await page.request.get(new URL('/preview/a5c0ff5e1f00/working/merged.xlsx', page.url()).href);
   assert.equal(response.status(), 200);
   const sheet = (await response.json()).sheets[0];
@@ -3144,13 +3163,13 @@ test('strict executive instances: owner quiet staging works for comments and upl
     await viewer.click('#conv .compose.view-only [data-act=notes]');
     await viewer.waitForSelector('#pv .pvh b:text-is("Notes on StrictPack")');
 
-    // Close the instance: plain workspace member sees no Add a correction; owner does.
+    // Close the instance: plain workspace member sees no Record outcome; owner does.
     await owner.evaluate(iid => api(`/api/instances/${iid}/close`, { method: 'POST', body: '{}' }), iid);
     await viewer.reload();
     await viewer.waitForSelector('#bar .state:has-text("Closed")');
-    assert.equal(await viewer.locator('#conv [data-act=correct]').count(), 0, 'plain member sees no Add a correction on closed instance');
+    assert.equal(await viewer.locator('#conv [data-act=outcome]').count(), 0, 'plain member sees no Record outcome on closed instance');
     await owner.reload();
-    await owner.waitForSelector('#conv [data-act=correct]');
+    await owner.waitForSelector('#conv [data-act=outcome]');
 
     await page.evaluate(ws => api(`/api/workspaces/${ws}`, { method: 'PUT', body: JSON.stringify({ archived: true }) }), ws);
   } finally {

@@ -22,6 +22,17 @@ const scripts: Script[] = [], byPrompt = new Map<string, Script>(), providers: u
 const checks: { provider: unknown; messages: { content: string }[] }[] = [], verdicts: (object | string)[] = [];
 const profile = { what: 'Example Company operates this business portal.', category: 'company', risk: 'low', flags: [] };
 const app = join(import.meta.dirname, '..'), tmp = mkdtempSync(join(tmpdir(), 'rf-scenario-')), root = join(tmp, 'data');
+function instDir(id: string): string {
+  for (const sid of readdirSync(join(root, 'series'))) {
+    const metaPath = join(root, 'series', sid, 'events', id, 'meta.json');
+    if (!existsSync(metaPath)) continue;
+    const delDir = join(root, 'series', sid, 'deleted', id);
+    if (existsSync(delDir)) return delDir;
+    const { label } = JSON.parse(readFileSync(metaPath, 'utf8'));
+    return join(root, 'series', sid, 'content', label);
+  }
+  throw new Error(`no instance ${id}`);
+}
 const ADMIN = 'admin@demo.test', BOB = 'bob@demo.test';
 let model: ReturnType<typeof createServer>, proc: ChildProcess, base = '', admin = '', bob = '', sessions = 0;
 // The browser service, a stand-in: the browsers it opens are b1, b2…, each with a person in control and a live view, and a websocket
@@ -224,16 +235,16 @@ test('a Pi killed mid-turn fails its run at once, frees its series, and starts a
 test("a series' .pylib runs nothing unasked in a later run, and each run entry hashes its listing, which the instance's pylib.tsv holds and its commit keeps", async () => {
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Pylib' })).json();
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Rec', logins: [], autonomous: false })).json();
-  const hooks = 'cd ../.pylib && mkdir -p pkg usercustomize/deep && echo X=1 > pkg/__init__.py && echo "print(\'HOOK\')" | tee sitecustomize.py usercustomize/__init__.py > evil.pth && chmod 0 usercustomize/deep && echo ok';
+  const hooks = 'cd /pylib && mkdir -p pkg usercustomize/deep && echo X=1 > pkg/__init__.py && echo "print(\'HOOK\')" | tee sitecustomize.py usercustomize/__init__.py > evil.pth && chmod 0 usercustomize/deep && echo ok';
   scripts.push({ bash: [hooks], report: 'Installed.', saw: [] });
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json();
   await runs(id, 1);
-  const next: Script = { bash: ['python -c "import pkg; print(pkg.X)"; ls -A ../.pylib; cat pylib.tsv'], report: 'Ran.', saw: [] };
+  const next: Script = { bash: ['python -c "import pkg; print(pkg.X)"; ls -A /pylib; cat pylib.tsv'], report: 'Ran.', saw: [] };
   scripts.push(next);
   assert.equal((await call('POST', `/api/instances/${id}/comment`, { text: 'Again.' })).status, 200);
   const log = await runs(id, 2), [one, two] = log.filter(e => e.op === 'run');
   assert.match(next.saw[0], /^1\npkg\npkg\/__init__\.py\t4\t\d{4}-\d\d-\d\dT[\d:.]+Z\n?$/, 'what pip would install runs; sitecustomize, usercustomize and .pth files are gone before it, and pylib.tsv lists the rest');
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: join(root, 'instances', id), encoding: 'utf8' });
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: instDir(id), encoding: 'utf8' });
   await until("run 2's commit", () => git('log', '-1', '--format=%s') === 'Run 2\n');
   const sha = (text: string) => createHash('sha256').update(text).digest('hex'), listed = git('show', 'HEAD:pylib.tsv');
   assert.ok(next.saw[0].endsWith(`\n${listed}`), "run 2's commit keeps the listing it started with");
@@ -345,7 +356,7 @@ test("a run meets its walls, wakes itself, and after a series transfer runs only
   assert.match(made.prompt!, /^Instance 2026-11, run 1\. Its series owner and captured execution person is Demo Admin <admin@demo\.test>, who delegates /, 'a new Pi hears its captured owner');
   assert.deepEqual([made.first, walls.first, woken.first], [1, 1, 1], 'every run starts a fresh conversation of its own prompt alone');
   assert.match(woken.prompt!, /^Instance 2026-11, run 3\. Its series owner and captured execution person is Demo Admin <admin@demo\.test>, who delegates no login to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. New log entries:/, 'every run hears its owner, selected credentials and new log entries');
-  const transcripts = readdirSync(join(root, 'instances', id, 'session'));
+  const transcripts = readdirSync(join(instDir(id), 'session'));
   assert.ok(['run-1', 'run-2', 'run-3'].every(r => transcripts.some(f => new RegExp(`_${r}-[0-9a-f]{16}\\.jsonl$`).test(f))), `a transcript per run: ${transcripts}`);
   assert.match(woken.saw[0], /m365:mail:admin@demo.test is outside this run's selected series credentials/);
   assert.deepEqual(log.filter(e => e.op === 'done').map(e => [e.run, e.aborted, e.cost]), [[1, false, 0.01], [2, false, +(walls.bash.length * 0.01 + 0.01 + 0.002).toFixed(4)], [3, false, 0.02]], "what its calls cost, Pi's and the script's");
@@ -441,7 +452,7 @@ test("from Interrupt on, a run's token opens nothing: what the run still sends a
     (rf comment . Late. > working/late 2>&1; rf wake . +1d >> working/late 2>&1; touch working/sent) &
     until [ -e working/sent ]; do echo .; sleep 0.05; done' & sleep 60`;
   scripts.push({ bash: [late], report: 'unreached', saw: [] });
-  const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json(), dir = join(root, 'instances', id);
+  const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json(), dir = instDir(id);
   await until('the run waiting', () => existsSync(join(dir, 'working', 'waiting')));
   assert.equal((await call('POST', `/api/instances/${id}/interrupt`)).status, 200);
   const log = await runs(id, 1);
@@ -457,7 +468,7 @@ test('a series transfer terminates a run whose in-sandbox Pi is frozen with SIGS
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, { members: [BOB] })).status, 200);
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Rec', logins: [], autonomous: false })).json();
   scripts.push({ bash: ['touch working/frozen && kill -STOP 2 && sleep 60'], report: 'unreached', saw: [] });
-  const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json(), dir = join(root, 'instances', id);
+  const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json(), dir = instDir(id);
   await until('Pi frozen', () => existsSync(join(dir, 'working', 'frozen')));
   await new Promise(ok => setTimeout(ok, 200));
   const r = await call('PUT', `/api/series/${series}/owner`, { owner: BOB });
@@ -468,15 +479,16 @@ test('a series transfer terminates a run whose in-sandbox Pi is frozen with SIGS
   assert.equal((await (await call('GET', `/api/instances/${id}`)).json()).owner.consent, undefined);
 });
 
-test('people rename the instance, its series and its workspace mid-run: the run carries on by the names it started with, and the next run has the new ones', async () => {
+test('people rename the series and workspace mid-run (own-series instance rename returns 409 while busy): the run carries on by the names it started with, and the next run has the new ones', async () => {
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Named' })).json();
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Before', logins: [], autonomous: true })).json();
   scripts.push({ bash: [], report: 'Nothing to roll forward yet.', saw: [] });
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json();
   await runs(id, 1);
   const rename = async () => {
-    for (const [path, body] of [[`/api/instances/${id}/rename?as=November`], [`/api/series/${series}`, { name: 'After' }], [`/api/workspaces/${ws}`, { name: 'Renamed' }]] as const)
-      assert.equal((await call(body ? 'PUT' : 'POST', path, body)).status, 200, path);
+    assert.equal((await call('POST', `/api/instances/${id}/rename?as=November`)).status, 409, 'own-series instance rename blocked while running');
+    for (const [path, body] of [[`/api/series/${series}`, { name: 'After' }], [`/api/workspaces/${ws}`, { name: 'Renamed' }]] as const)
+      assert.equal((await call('PUT', path, body)).status, 200, path);
     return 'pwd; cat names.tsv';
   };
   const during: Script = { bash: [rename, 'rf wake . +1d 2>&1; rf comment . Cited. 2>&1'], report: 'Renamed under me.', saw: [] };
@@ -487,9 +499,10 @@ test('people rename the instance, its series and its workspace mid-run: the run 
   const [pwd, ...names] = during.saw[0].trim().split('\n');
   assert.deepEqual([pwd, names.filter(l => l.startsWith(id))], ['/work/Named/Before/2026-11', [`${id}\t/work/Named/Before/2026-11`]]);
   assert.match(during.saw[1], /^set: \. wakes at .*\nsaid c\d+\s*$/);
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: join(root, 'instances', id), encoding: 'utf8' });
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: instDir(id), encoding: 'utf8' });
   await until("run 2's commit", () => git('log', '-1', '--format=%s') === 'Run 2\n');
   assert.ok(git('show', 'HEAD:names.tsv').includes(`${id}\t/work/Named/Before/2026-11\n`), "the run's commit holds the names its changes were written under");
+  assert.equal((await call('POST', `/api/instances/${id}/rename?as=November`)).status, 200, 'instance rename succeeds once run ends');
   assert.equal((await call('POST', `/api/instances/${id}/comment`, { text: 'Again.' })).status, 200);
   await runs(id, 3);
   const [now, ...renamed] = next.saw[0].trim().split('\n');
@@ -575,7 +588,7 @@ test("approvals are git commits: the agent commits a moment worth keeping and pr
   scripts.push({ bash: [], report: 'Nothing to roll forward yet.', saw: [] });
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-12' })).json();
   await runs(id, 1);
-  const dir = join(root, 'instances', id), git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  const dir = instDir(id), git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
   const ask: Script = {
     bash: [
       'echo 100 > working/pack.csv && rf commit Draft pack built 2>&1',
@@ -724,7 +737,7 @@ test("a run learns nothing of an instance in another workspace by acting on it, 
     probe('/api/messages', { instance: open, text: 'x', ask: 'question', to: 'nobody@demo.test' }),
     probe('/api/messages', { instance: open, text: 'x', thread: 'c99' }),
     probe('/api/messages', { instance: open, text: 'x', item: 'zzz' }),
-    probe(`/api/instances/${open}/correct`, {}),
+    probe(`/api/instances/${open}/outcome`, {}),
   ], report: 'Probed.', saw: [] };
   scripts.push(s);
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json();
@@ -775,7 +788,7 @@ test("a start drops the torn last line a kill left in an instance's log or the s
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Torn' })).json();
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Logs', logins: [], autonomous: false })).json();
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11', quiet: true })).json();
-  const log = join(root, 'instances', id, 'log.jsonl'), system = join(root, '.rf', 'log.jsonl'), was = readFileSync(log, 'utf8');
+  const log = join(instDir(id), 'log.jsonl'), system = join(root, '.rf', 'log.jsonl'), was = readFileSync(log, 'utf8');
   appendFileSync(log, '{"seq":99,"by":"ser');
   appendFileSync(system, '{"seq":99,"by":"ser');
   await cut();
@@ -790,7 +803,7 @@ test('a cut anywhere leaves the instance right, its log whole, and the next run 
   scripts.push({ bash: [], report: 'Nothing to roll forward yet.', saw: [] });
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json();
   await runs(id, 1);
-  const dir = join(root, 'instances', id), entries = () => readFileSync(join(dir, 'log.jsonl'), 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+  const dir = instDir(id), entries = () => readFileSync(join(dir, 'log.jsonl'), 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
   const commits = () => execFileSync('git', ['log', '--format=%s'], { cwd: dir, encoding: 'utf8' }).trim().split('\n');
   // The run a cut cut short ends as aborted, and the start wakes its instance, whose next run carries on to its end.
   const carriedOn = async (n: number, next: Script) => {
@@ -879,7 +892,7 @@ test('a stop, as an update makes, lets nothing more go out, and exits once what 
   assert.equal(proc.exitCode, null, 'the server waits for the statement it sent');
   answer();
   await once(proc, 'exit');
-  const log = readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)), sent = log.find(e => e.op === 'send');
+  const log = readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)), sent = log.find(e => e.op === 'send');
   assert.deepEqual(log.filter(e => e.op === 'call' && e.sent === sent.seq).map(e => e.status), [200], 'its answer, logged before the server went');
   scripts.push({ bash: [], report: 'Carried on after the stop.', saw: [] });
   await serve();
@@ -900,7 +913,7 @@ async function drainSeries(name: string, mode: boolean | 'ask' = false) {
   else await runs(id, 1);
   return { id: id as string, go };
 }
-const entries = (id: string) => readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+const entries = (id: string) => readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
 const started = (id: string) => entries(id).filter(e => e.op === 'run').length;
 
 test("an update's drain starts no run, though acts and due wakes are logged, counts runs going and not an ask waiting on a person, shows the count on the page, and answers drained once no run goes; what waited starts after the restart", async t => {
@@ -943,7 +956,7 @@ test("an update's drain starts no run, though acts and due wakes are logged, cou
     assert.equal(await draining(), 0);
     await page.locator('#draining', { hasText: 'An update is waiting for 0 runs to finish; new runs start after it.' }).waitFor();
     assert.ok(!pi(busy1.id) && !pi(busy2.id), 'drained runs have stopped their sandboxes');
-    assert.equal(execFileSync('git', ['log', '-1', '--format=%s'], { cwd: join(root, 'instances', busy2.id), encoding: 'utf8' }).trim(), 'Run 1', 'settled commit finished before /drained answered 200');
+    assert.equal(execFileSync('git', ['log', '-1', '--format=%s'], { cwd: instDir(busy2.id), encoding: 'utf8' }).trim(), 'Run 1', 'settled commit finished before /drained answered 200');
     proc.kill('SIGTERM');
     await once(proc, 'exit');
     scripts.push({ bash: [], report: 'After the update.', saw: [] }, { bash: [], report: 'Woken after the update.', saw: [] });
@@ -1049,7 +1062,7 @@ test('the process for Week 10 starts from closed Week 9, so carried rules are no
   assert.equal((await runs(id, 1)).find(e => e.op === 'done')!.rules, 1);
 });
 
-test("a later run corrects a closed instance, never changing it, linking the thread of its own that says why; the next instance's run hears of it", async () => {
+test("a later run records an outcome on a closed instance, never changing it, linking the thread of its own that says why; the next instance's run hears of it", async () => {
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Fixes' })).json();
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Fixed', logins: [], autonomous: false })).json();
   scripts.push({ bash: [], report: 'Built.', saw: [] });
@@ -1057,23 +1070,24 @@ test("a later run corrects a closed instance, never changing it, linking the thr
   await runs(first, 1);
   assert.equal((await call('POST', `/api/instances/${first}/close`)).status, 200);
   const fixing: Script = {
-    bash: ["t=$(rf comment . m1 used a stale rate. | cut -d' ' -f2); rf correct ../m1 --wrong --in $t The rate was a day stale. 2>&1", 'rf correct ../m1 --wrong 2>&1', 'rf correct . --superseded x 2>&1'],
-    report: 'Corrected m1.', saw: [],
+    bash: ["t=$(rf comment . m1 used a stale rate. | cut -d' ' -f2); rf outcome ../m1 --in $t The rate was a day stale. 2>&1", 'rf outcome ../m1 2>&1', 'rf outcome . x 2>&1'],
+    report: 'Recorded outcome on m1.', saw: [],
   };
   scripts.push(fixing);
   const { id: second } = await (await call('POST', `/api/series/${series}`, { label: 'm2' })).json();
   const log = await runs(second, 1), said = log.find(e => e.op === 'comment' && e.by === 'agent')!;
-  assert.match(fixing.saw[0], /^m1 is marked wrong, seq \d+\s*$/);
-  assert.match(fixing.saw[1], /^rf correct PATH/, 'no text, its usage');
-  assert.match(fixing.saw[2], /^m2 is open: only a closed instance takes corrections/);
+  assert.match(fixing.saw[0], /^recorded outcome on m1, seq \d+\s*$/);
+  assert.match(fixing.saw[1], /^rf outcome PATH/, 'no text, its usage');
+  assert.match(fixing.saw[2], /^m2 is open: only a closed instance takes outcomes/);
   const fix = (await (await call('GET', `/api/instances/${first}`)).json()).log.at(-1);
-  assert.deepEqual([fix.by, fix.op, fix.kind, fix.text, fix.see], ['agent', 'correction', 'wrong', 'The rate was a day stale.', { inst: second, label: 'm2', thread: said.thread }]);
-  assert.deepEqual(log.filter(e => e.op === 'corrected').map(e => [e.inst, e.seq, e.kind]), [[first, fix.seq, 'wrong']]);
+  assert.deepEqual([fix.by, fix.op, fix.text, fix.see], ['agent', 'outcome', 'The rate was a day stale.', { inst: second, label: 'm2', thread: said.thread }]);
+  assert.equal('kind' in fix, false);
+  assert.deepEqual(log.filter(e => e.op === 'corrected').map(e => [e.inst, e.seq]), [[first, fix.seq]]);
   const next: Script = { bash: [], report: 'Rolled forward.', saw: [] };
   scripts.push(next);
   const { id: third } = await (await call('POST', `/api/series/${series}`, { label: 'm3' })).json();
   await runs(third, 1);
-  assert.match(next.prompt!, new RegExp(`Corrections on earlier instances: m1 is wrong, "The rate was a day stale\\.", see m2 ${said.thread}\\.`));
+  assert.match(next.prompt!, new RegExp(`Outcomes on earlier instances: m1: "The rate was a day stale\\.", see m2 ${said.thread}\\.`));
 });
 
 test("a run leaves notes only at series level in its workspace (never inside another instance), settles its own series' open notes, and accepts a text-only named answer", async () => {
@@ -1215,7 +1229,7 @@ test("whoever sees an instance watches its run's browser live from the page, the
   assert.equal((await call('PUT', `/api/series/${series}/credentials`, { logins: ['web:portal'], autonomous: false })).status, 200);
   scripts.push({ bash: ['curl -s -m 5 -H "connection: upgrade" -H "upgrade: websocket" "$RF_BROWSERS/portal"; touch working/opened; sleep 120'], report: 'Never said.', saw: [] });
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json(), view = `/runs/${id}/portal/view`;
-  await until('the browser', () => existsSync(join(root, 'instances', id, 'working', 'opened')));
+  await until('the browser', () => existsSync(join(instDir(id), 'working', 'opened')));
   const shown = async (cookie: string) => (await (await call('GET', `/api/instances/${id}`, undefined, cookie)).json()).run, [his, mine] = [await shown(bob), await shown(admin)];
   assert.deepEqual([his.browsers, his.yours, mine.yours], [['portal'], [], ['portal']], "the page shows it to bob, who sees the instance, and it's the admin's to take control of, in their login");
   assert.equal(await (await call('GET', view, undefined, bob)).text(), 'the live view');
@@ -1229,7 +1243,7 @@ test("whoever sees an instance watches its run's browser live from the page, the
   assert.equal((await call('POST', `/api/instances/${id}/interrupt`)).status, 200, 'Stop browser');
   const done = (await runs(id, 1)).find(e => e.op === 'done')!;
   assert.equal(done.aborted, true);
-  await until('the browser closed', () => readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8').includes('"requests":'));
+  await until('the browser closed', () => readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').includes('"requests":'));
   const { log, run } = await (await call('GET', `/api/instances/${id}`, undefined, bob)).json();
   assert.deepEqual([log.find((e: { op: string }) => e.op === 'interrupt').by, log.filter((e: { op: string }) => e.op === 'browser').map((e: { by: string; site: string; action?: string }) => [e.by, e.site, e.action]), run],
     [ADMIN, [[ADMIN, 'portal', 'drive'], ['server', 'portal', undefined]], null], "the admin's control and interrupt logged as theirs, and the browser gone");
@@ -1249,7 +1263,7 @@ test("someone watching a run's browser live is cut off once they may no longer s
   assert.equal((await call('PUT', `/api/series/${series}/credentials`, { logins: ['web:watched'], autonomous: false })).status, 200);
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json();
   try {
-    await until('the browser', () => existsSync(join(root, 'instances', id, 'working', 'opened')));
+    await until('the browser', () => existsSync(join(instDir(id), 'working', 'opened')));
     let got = '', closed = false;
     connect(Number(new URL(base).port), '127.0.0.1').on('data', d => { got += d; }).on('close', () => { closed = true; })
       .write(`GET /runs/${id}/watched/view/watch HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: websocket\r\ncookie: ${bob}\r\norigin: ${base}\r\n\r\n`);
@@ -1398,13 +1412,13 @@ test("personal websites are checked after Save, grants reuse the profile without
   scripts.push({ bash: ['curl -s -m 5 -H "connection: upgrade" -H "upgrade: websocket" "$RF_BROWSERS/bobs"'], report: 'Pulled.', saw: [] });
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-12' }, bob)).json();
   await runs(id, 1);
-  await until('the hosts checked', () => readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8').includes('"action":"allowed"'));
+  await until('the hosts checked', () => readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').includes('"action":"allowed"'));
   assert.deepEqual(openings.at(-1)!.state, keptState, 'the run receives only cookies and origins allowed when saved, including a parent-domain cookie; late-approved SSO needs a new sign-in');
   const sent = JSON.parse(checks.at(-1)!.messages[1].content), hosts = refused.map(url => new URL(url).hostname);
   assert.deepEqual([sent.website.address, sent.website.profile, sent.unchecked], ['bobs.example.com', portalProfile, ['www.tracker.test', 'static.cdnhost.test', 'upload.elsewhere.test']]);
   assert.deepEqual(sent.evidence, { requests: Object.fromEntries(hosts.map(h => [h, { 403: 1 }])), kinds: Object.fromEntries(hosts.map(h => [h, { dest: [], from: [] }])), blocked: hosts, seconds: 0 });
   assert.doesNotMatch(JSON.stringify(sent), /https:\/\/|secret/);
-  const log = readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const log = readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   const allowed = ['cdn.bobs.example.com', 'static.cdnhost.test'], why = { 'cdn.bobs.example.com': "It is within example.com, the website's own domain.", 'static.cdnhost.test': 'Its CDN.' };
   assert.deepEqual(log.filter(e => e.action === 'allowed').map(e => [e.by, e.login, e.allowed, e.why]), [['server', BOB, allowed, why]]);
   const acts = () => readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
@@ -1515,7 +1529,7 @@ os.close(w); os.read(r, 1)' </dev/null >/dev/null 2>&1`;
     bash: [
       async () => {
         try { process.kill(bwrap1, 0); } catch (e) { bwrap1DeadAtRun2 = (e as NodeJS.ErrnoException).code === 'ESRCH'; }
-        commitAtRun2 = execFileSync('git', ['log', '-1', '--format=%s'], { cwd: join(root, 'instances', id), encoding: 'utf8' }).trim();
+        commitAtRun2 = execFileSync('git', ['log', '-1', '--format=%s'], { cwd: instDir(id), encoding: 'utf8' }).trim();
         await new Promise(ok => setTimeout(ok, 500));
         return 'ls working';
       },
@@ -1524,7 +1538,7 @@ os.close(w); os.read(r, 1)' </dev/null >/dev/null 2>&1`;
   };
   scripts.push(first, second);
   ({ id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json());
-  const dir = join(root, 'instances', id), git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  const dir = instDir(id), git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
   await runs(id, 1);
   assert.equal((await call('POST', `/api/instances/${id}/comment`, { text: 'Carry on at once.' })).status, 200);
   await until("run 1's commit", () => existsSync(join(dir, '.git')) && (() => { try { return git('log', '-1', '--format=%s') === 'Run 1'; } catch { return false; } })());
@@ -1572,12 +1586,12 @@ test("deleting an unrelated instance does not cut an in-flight run, while deleti
   await new Promise(ok => setTimeout(ok, 1500));
   assert.equal((await call('POST', `/api/instances/${going}/delete`)).status, 200);
   assert.ok(!pi(going), 'its sandbox stopped before the deletion answered');
-  assert.deepEqual(readdirSync(join(root, 'instances', going)).sort(), ['instance.json', 'log.jsonl', 'screen.json']);
+  assert.deepEqual(readdirSync(instDir(going)).sort(), ['instance.json', 'log.jsonl', 'screen.json']);
   const { log: hole } = await (await call('GET', `/api/instances/${going}`)).json();
   assert.deepEqual(hole.map((e: { op: string }) => e.op), ['delete']);
   assert.deepEqual(hole[0].runs.map((r: { outcome: string }) => r.outcome), ['cut'], 'its run, cut, still counts');
   await new Promise(ok => setTimeout(ok, 1500));
-  assert.deepEqual(readdirSync(join(root, 'instances', going)).sort(), ['instance.json', 'log.jsonl', 'screen.json'], 'nothing commits or writes there after');
+  assert.deepEqual(readdirSync(instDir(going)).sort(), ['instance.json', 'log.jsonl', 'screen.json'], 'nothing commits or writes there after');
   const path = 'Purge/Report/2026-11', before = (await (await call('GET', '/api/runs')).json()).filter(r => r.path === path);
   assert.ok(before.reduce((n, r) => n + r.cost, 0) > 0);
   const cost = (await (await call('GET', `/api/instances/${id}/summary`)).json()).cost;
@@ -1604,8 +1618,8 @@ test('closing a run browser writes its log before the run commits, and closing t
     const closeIdx = log.findIndex((e: { op: string }) => e.op === 'close');
     assert.ok(log.slice(0, closeIdx).some((e: { op: string; file?: string }) => e.op === 'browser' && e.file === 'browser/run 1 print.jsonl'));
     assert.deepEqual(log.slice(closeIdx + 1), []);
-    assert.ok(execFileSync('git', ['ls-tree', '-r', 'HEAD~1', '--name-only'], { cwd: join(root, 'instances', id), encoding: 'utf8' }).split('\n').includes('browser/run 1 print.jsonl'));
-    assert.equal(execFileSync('git', ['status', '--porcelain', 'browser'], { cwd: join(root, 'instances', id), encoding: 'utf8' }), '');
+    assert.ok(execFileSync('git', ['ls-tree', '-r', 'HEAD~1', '--name-only'], { cwd: instDir(id), encoding: 'utf8' }).split('\n').includes('browser/run 1 print.jsonl'));
+    assert.equal(execFileSync('git', ['status', '--porcelain', 'browser'], { cwd: instDir(id), encoding: 'utf8' }), '');
   } finally {
     closeDelayMs = 0;
   }
@@ -1661,16 +1675,16 @@ test('unticking logins during a run ends its Pi session instead of carrying the 
     report: 'Run 1 done.', saw: [],
   });
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, { label: '2026-11' })).json();
-  await until('run 1 in progress', () => existsSync(join(root, 'instances', inst, 'working', 'in-run')));
+  await until('run 1 in progress', () => existsSync(join(instDir(inst), 'working', 'in-run')));
   assert.equal((await call('PUT', `/api/series/${sid}/credentials`, { logins: [], autonomous: false })).status, 200);
-  writeFileSync(join(root, 'instances', inst, 'working', 'release'), 'go');
+  writeFileSync(join(instDir(inst), 'working', 'release'), 'go');
   await runs(inst, 1);
 
   scripts.push({ bash: ['true'], report: 'Run 2 done.', saw: [] });
   assert.equal((await call('POST', `/api/instances/${inst}/comment`, { text: 'Continue without login' })).status, 200);
   await runs(inst, 2);
 
-  const sessions = readdirSync(join(root, 'instances', inst, 'session')).filter(f => f.endsWith('.jsonl'));
+  const sessions = readdirSync(join(instDir(inst), 'session')).filter(f => f.endsWith('.jsonl'));
   assert.equal(sessions.length, 2, 'run 2 started a fresh Pi session after mid-run login untick');
 });
 
@@ -1740,7 +1754,14 @@ test("an admin's system monitor shows a run's processes and kills one the agent 
 });
 
 test("every entry names its source: a person, a run with immutable owner authority and initiator, an authority boundary, or its cause", () => {
-  const logs = new Map(readdirSync(join(root, 'instances')).map(id => [id, readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, any>)]));
+  const logs = new Map<string, Record<string, any>[]>();
+  for (const sid of readdirSync(join(root, 'series'))) {
+    const evRoot = join(root, 'series', sid, 'events');
+    if (!existsSync(evRoot)) continue;
+    for (const id of readdirSync(evRoot)) {
+      logs.set(id, readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, any>));
+    }
+  }
   for (const [id, log] of logs) for (const e of log) {
     const run = e.run !== undefined && logs.get(e.see?.inst ?? id)!.find(r => r.op === 'run' && r.run === e.run);
     const cause = typeof e.cause === 'number' && log[e.cause - 1];

@@ -1636,7 +1636,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (t.series[to] && !label) throw new HttpError(400, `waking a series starts a new instance: name it with a label${run ? '; to wake your own instance, name its folder: .' : ''}`);
     if (!t.series[to] && instance(to).doc.status !== 'open') throw new HttpError(409, `${instance(to).label} is ${instance(to).doc.status}: to record an outcome on a closed instance, use rf outcome (or Outcome… on its page)`);
     const first = new Date(at), starts = t.series[to] ? folderName(String(label)) : undefined;
-    if (starts && labels(to).some(l => l.label === starts && instance(l.id).hole)) throw new HttpError(409, `${starts} was deleted, and its label stays with it: choose another`);
     if (!run && check && !can(me, 'wake-check'))
       throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
     const created = setWake(to, {
@@ -1824,6 +1823,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     inst.append(by, 'react', { ...(on !== undefined && { on }), up });
     return send(res, 200, 'ok');
   }
+  if (!['attach', 'upload', 'comment', 'commit', 'signoff', 'reject', 'withdraw', 'interrupt', 'close'].includes(action ?? ''))
+    throw new HttpError(404, `no action ${action}`);
   if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
   // A quiet act, by quiet in its body or, for an upload, in its query, starts nothing: its entry says so, and its next run reads it.
   const quiet = action === 'upload' ? url.searchParams.has('quiet') : !!payload.quiet;
@@ -1934,22 +1935,29 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (inst.hole || inst.doc.status !== 'open' || inst.closing || busy(inst.seriesId)) return;
         const liveTree = tree(), liveS = liveTree.series[inst.seriesId];
         if (!liveS?.single) return;
-        const from = inst.label, nextName = freeName(liveTree, liveS.workspace, folderName(words));
-        if (nextName === from) return;
+        const from = inst.label, base = folderName(words);
+        if (freeName(liveTree, liveS.workspace, base) === from) return;
         try {
-          await renameInstance(inst, nextName, {
+          await renameInstance(inst, base, {
             guard: () => {
               if (inst.doc.status !== 'open' || inst.closing || busy(inst.seriesId)) throw new HttpError(409, 'busy');
+              const nowTree = tree(), nowS = nowTree.series[inst.seriesId];
+              if (!nowS?.single) throw new HttpError(409, 'no longer a task');
+              const nextName = freeName(nowTree, nowS.workspace, base);
+              if (nextName === inst.label) throw new HttpError(409, 'unchanged');
+              return nextName;
+            },
+            onRenamed: next => {
+              const afterTree = tree(), afterS = afterTree.series[inst.seriesId];
+              if (afterS) {
+                afterS.name = next;
+                saveTree(afterTree);
+              }
             },
           });
         } catch (err) {
           if (err instanceof HttpError && err.status === 409) return;
           throw err;
-        }
-        const afterTree = tree(), afterS = afterTree.series[inst.seriesId];
-        if (afterS) {
-          afterS.name = inst.label;
-          saveTree(afterTree);
         }
         inst.append('server', 'rename', { from, cause: said.seq });
       });

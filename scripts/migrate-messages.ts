@@ -2,7 +2,7 @@ import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, rea
 import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { AUTHORITY_FORMAT, authorityTree, checkSeriesAuthority } from '../src/authority-format.ts';
-import { deletedEntry, eventsFile, instanceAnchor, instanceMessage, jsonLines, messageFloor, messagesFile, notesFile, projectInstance, projectNotes, readEntries, readMessages, seriesNote, storedMessage, unprojectedMessage, validateInstanceLog, validateMessage, type StoredMessage } from '../src/message-store.ts';
+import { deletedEntry, eventsFile, instanceAnchor, instanceMessage, jsonLines, messageFloor, messagesFile, projectInstance, projectNotes, readEntries, readMessages, seriesNote, storedMessage, unprojectedMessage, validateInstanceLog, validateMessage, type StoredMessage } from '../src/message-store.ts';
 import { answered, answers, waitsOn } from '../src/messages.ts';
 import type { SeriesSettings } from '../src/series.ts';
 import type { Entry, Meta } from '../src/store.ts';
@@ -10,6 +10,8 @@ import { replaceFile } from '../src/system.ts';
 import { planSkillMigration, publishSkillMigration } from './migrate-skills.ts';
 
 const LEGACY_READER = '0.7.0'; // The exact minReader written by v0.7.9, not a semver range.
+const MESSAGE_FORMAT = { format: 'rollforward-series-owner', version: 1, minReader: '0.8.0', state: 'complete' } as const;
+const legacyNotesFile = (dir: string) => join(dir, 'notes', 'log.jsonl');
 type Pending = { entry: Entry; anchor: StoredMessage['anchor']; time: number; stream: string; legacyOpen?: true };
 type RequestRef = { series: string; label: string; inst?: string; target?: string; message?: number };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -41,11 +43,11 @@ export function migrateMessageCopy(copy: string, apply = false, progress?: (line
   absent(lock);
   const before = readFileSync(manifest, 'utf8'), envelope = JSON.parse(before);
   if (envelope?.state === 'incomplete') throw new Error('incomplete message conversion; discard this copy and start with a fresh stopped copy');
-  if (envelope?.state !== 'complete' || envelope.format !== AUTHORITY_FORMAT.format || envelope.version !== AUTHORITY_FORMAT.version
-    || Object.keys(envelope).length !== 5 || ![LEGACY_READER, AUTHORITY_FORMAT.minReader].includes(envelope.minReader))
+  if (envelope?.state !== 'complete' || envelope.format !== MESSAGE_FORMAT.format || envelope.version !== MESSAGE_FORMAT.version
+    || Object.keys(envelope).length !== 5 || ![LEGACY_READER, MESSAGE_FORMAT.minReader].includes(envelope.minReader))
     throw new Error('unsupported format: expected the complete v0.7.9 series-owner envelope');
-  const converted = envelope.minReader === AUTHORITY_FORMAT.minReader;
-  const tree = authorityTree({ ...envelope, minReader: AUTHORITY_FORMAT.minReader });
+  const converted = envelope.minReader === MESSAGE_FORMAT.minReader;
+  const tree = authorityTree({ ...envelope, version: AUTHORITY_FORMAT.version, minReader: AUTHORITY_FORMAT.minReader });
   const books = join(root, 'series'), instances = join(root, 'instances');
   pathIs(books, 'directory', true);
   const ids = pathIs(instances, 'directory', true) ? readdirSync(instances).sort() : [];
@@ -58,7 +60,7 @@ export function migrateMessageCopy(copy: string, apply = false, progress?: (line
   const openedBy = new Map<string, Record<string, unknown>>();
   const seen = join(rf, 'seen');
   for (const sid of Object.keys(tree.series).sort()) {
-    const dir = join(books, sid), notes = notesFile(dir);
+    const dir = join(books, sid), notes = legacyNotesFile(dir);
     pathIs(dir, 'directory');
     const settingsFile = join(dir, 'series.json');
     pathIs(settingsFile, 'file');
@@ -225,7 +227,7 @@ export function migrateMessageCopy(copy: string, apply = false, progress?: (line
     try {
       if (readFileSync(manifest, 'utf8') !== before || skills.some(v => lstatSync(v.dir, { throwIfNoEntry: false }) || readlinkSync(v.pointer) !== v.previous))
         throw new Error('the stopped copy changed during preflight');
-      replaceFile(manifest, JSON.stringify({ ...AUTHORITY_FORMAT, state: 'incomplete', tree }), true);
+      replaceFile(manifest, JSON.stringify({ ...MESSAGE_FORMAT, state: 'incomplete', tree }), true);
       for (const p of plans.values()) replaceFile(messagesFile(p.dir), jsonLines(p.records), true);
       const directories = new Set<string>();
       let written = 0;
@@ -243,7 +245,7 @@ export function migrateMessageCopy(copy: string, apply = false, progress?: (line
       }
       if (Object.keys(wakes.requests).length) replaceFile(wakesPath, JSON.stringify({ ...wakes, requests: Object.fromEntries(requests) }, null, 1), true);
       publishSkillMigration(skills);
-      replaceFile(manifest, JSON.stringify({ ...AUTHORITY_FORMAT, tree }), true);
+      replaceFile(manifest, JSON.stringify({ ...MESSAGE_FORMAT, tree }), true);
     } finally {
       closeSync(fd);
       unlinkSync(lock);

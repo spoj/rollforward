@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { migrateStorageV2 } from '../scripts/migrate-storage-v2.ts';
+import { instance, openStore } from '../src/store.ts';
+import { checkAuthorityFormat } from '../src/authority-format.ts';
 
 const SCRIPT = join(process.cwd(), 'scripts', 'migrate-storage-v2.ts');
 
@@ -220,8 +225,8 @@ test('preflight refuses duplicate non-deleted labels in the same series', () => 
   }
 });
 
-test('preflight refuses invalid labels (leading dot, slash, AGENTS.md, >200 bytes)', () => {
-  for (const badLabel of ['.hidden', '2026/05', 'AGENTS.md', 'a'.repeat(201)]) {
+test('preflight refuses invalid labels (.notes, .check, leading dot, slash, AGENTS.md, >200 bytes)', () => {
+  for (const badLabel of ['.notes', '.check', '.hidden', '.', '..', '2026/05', 'AGENTS.md', 'a'.repeat(201)]) {
     const { base, orig, copy } = makePair({
       instances: [
         { id: 'inst00000001', series: 'ser000000001', label: badLabel, status: 'open', events: [{ seq: 1, at: '2026-05-01T00:00:00.000Z', by: 'alice@example.com', op: 'create' }] },
@@ -377,13 +382,12 @@ test('--apply migrates full realistic v1 tree cleanly and keeps closed git repo 
     );
     assert.ok(existsSync(join(copy, 'series', s1Id, 'content', '.notes', 'log.jsonl')));
 
-    // .check/working created empty with mode 0555 on every series (including empty series).
+    // .check/working created empty with mode 0555 on every series (including empty series), matching ensureSeriesContent.
     for (const sid of [s1Id, s2Id]) {
       const checkDir = join(copy, 'series', sid, 'content', '.check');
       const checkWorking = join(checkDir, 'working');
       assert.ok(existsSync(checkWorking));
       assert.deepEqual(readdirSync(checkWorking), []);
-      assert.equal(statSync(checkDir).mode & 0o777, 0o555);
       assert.equal(statSync(checkWorking).mode & 0o777, 0o555);
     }
 
@@ -407,6 +411,105 @@ test('--apply migrates full realistic v1 tree cleanly and keeps closed git repo 
     // Re-running on converted COPY refuses cleanly (no resume state).
     assert.throws(() => migrateStorageV2(orig, copy, { apply: false }), /already version 2.*delete COPY and re-copy from ORIGINAL/);
     assert.throws(() => migrateStorageV2(orig, copy, { apply: true }), /already version 2.*delete COPY and re-copy from ORIGINAL/);
+  } finally {
+    cleanup(base);
+  }
+});
+
+test('Should-fix #4: preflight refuses hard-linked regular files anywhere in COPY (protects ORIGINAL against cp -al)', () => {
+  const { base, orig, copy } = makePair();
+  try {
+    const workFile = join(copy, 'instances', 'instopen0001', 'working', 'shared.txt');
+    const origWorkFile = join(orig, 'instances', 'instopen0001', 'working', 'shared.txt');
+    writeFileSync(origWorkFile, 'original bytes\n');
+    linkSync(origWorkFile, workFile);
+    assert.throws(() => migrateStorageV2(orig, copy), /hard-linked file in COPY/);
+  } finally {
+    cleanup(base);
+  }
+});
+
+test('F2 + e2e --verify-only: legacy deleted hole with invalid folder label migrates and boots read-only cleanly', async () => {
+  const { base, orig, copy, s1Id } = makePair({
+    instances: [
+      {
+        id: 'instopen0001',
+        series: 'ser000000001',
+        label: '2026-04',
+        status: 'open',
+        events: [{ seq: 1, at: '2026-04-01T00:00:00.000Z', by: 'alice@example.com', op: 'create' }],
+      },
+      {
+        id: 'insthole0002',
+        series: 'ser000000001',
+        label: '..legacy/bad',
+        status: 'deleted',
+        events: [{ seq: 1, at: '2026-01-10T00:00:00.000Z', by: 'alice@example.com', op: 'delete' }],
+      },
+      {
+        id: 'insthole0003',
+        series: 'ser000000001',
+        label: '.notes',
+        status: 'deleted',
+        events: [{ seq: 1, at: '2026-01-11T00:00:00.000Z', by: 'alice@example.com', op: 'delete' }],
+      },
+    ],
+  });
+  try {
+    // Strip upload/ and working/ from deleted tombstones so they match real v1 cleared holes.
+    for (const dir of [orig, copy]) {
+      for (const id of ['insthole0002', 'insthole0003']) {
+        rmSync(join(dir, 'instances', id, 'upload'), { recursive: true, force: true });
+        rmSync(join(dir, 'instances', id, 'working'), { recursive: true, force: true });
+      }
+      writeFileSync(join(dir, '.rf', 'users.json'), JSON.stringify({ 'alice@example.com': { role: 'admin', epoch: 1 } }));
+      writeFileSync(join(dir, '.rf', 'connections.json'), '{}');
+      mkdirSync(join(dir, 'agents'), { recursive: true });
+    }
+
+    const report = migrateStorageV2(orig, copy, { apply: true });
+    assert.equal(report.status, 'converted');
+    assert.equal(report.active, 1);
+    assert.equal(report.deleted, 2);
+    assert.deepEqual(JSON.parse(readFileSync(join(copy, 'series', s1Id, 'events', 'insthole0002', 'meta.json'), 'utf8')), { label: '..legacy/bad' });
+    assert.deepEqual(JSON.parse(readFileSync(join(copy, 'series', s1Id, 'events', 'insthole0003', 'meta.json'), 'utf8')), { label: '.notes' });
+
+    // Read-only openStore succeeds cleanly on the migrated copy!
+    checkAuthorityFormat(copy, true);
+    openStore(copy, undefined, true);
+    assert.equal(instance('insthole0002').hole, true);
+    assert.equal(instance('insthole0002').label, '..legacy/bad');
+    assert.equal(instance('insthole0003').hole, true);
+    assert.equal(instance('insthole0003').label, '.notes');
+
+    // End-to-end boot via `node src/server.ts COPY PORT --verify-only`!
+    const probe = createServer();
+    await new Promise<void>(ok => probe.listen(0, '127.0.0.1', ok));
+    const port = (probe.address() as { port: number }).port;
+    await new Promise<void>(ok => probe.close(() => ok()));
+    const app = spawn(process.execPath, ['src/server.ts', copy, String(port), '--verify-only'], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env, HOME: base, RF_SCRATCH: join(base, 'scratch'),
+        RF_OIDC_ISSUER: 'http://127.0.0.1:1', RF_OIDC_CLIENT_ID: 'local',
+        RF_PUBLIC_URL: 'http://127.0.0.1', RF_OIDC_REDIRECT_URI: 'http://127.0.0.1/auth/callback',
+        RF_MIN_FREE_GB: '0',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let info = '', errors = '';
+    app.stderr.on('data', b => { errors += b; });
+    try {
+      await new Promise<void>((ok, fail) => {
+        app.once('exit', code => fail(new Error(`--verify-only exited ${code}: ${errors}`)));
+        app.stdout.on('data', b => {
+          info += b;
+          if (/rollforward on http:\/\/127\.0\.0\.1:\d+, .*\(verification only\)/.test(info)) ok();
+        });
+      });
+    } finally {
+      if (app.exitCode === null) { app.kill('SIGTERM'); await once(app, 'exit'); }
+    }
   } finally {
     cleanup(base);
   }

@@ -2,7 +2,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { instanceDirOf, syncInstanceLog } from './store.ts';
@@ -23,11 +23,18 @@ const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev
 const git = async (dir: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd: dir, env })).stdout.trim();
 const queue = new Map<string, Promise<unknown>>();
 
+function resolveDir(id: string): string {
+  const dir = instanceDirOf(id);
+  if (dir) return dir;
+  if (isAbsolute(id)) return id;
+  throw new Error(`no directory for instance ${id}`);
+}
+
 // A closed instance's history no longer grows, so its objects go into one pack instead of a file each, and what a failed commit
 // left behind goes.
 export function pack(id: string) {
   if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
-  const next = (queue.get(id) ?? Promise.resolve()).then(() => git(instanceDirOf(id) ?? id, 'gc', '-q', '--prune=now'));
+  const next = (queue.get(id) ?? Promise.resolve()).then(() => git(resolveDir(id), 'gc', '-q', '--prune=now'));
   queue.set(id, next.catch(() => {}));
   return next;
 }
@@ -40,7 +47,7 @@ export function commit(id: string, who: Who, message: string, after?: Promise<un
   if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
   const next = (queue.get(id) ?? Promise.resolve()).then(() => after).then(() => {
     syncInstanceLog(id);
-    const dir = instanceDirOf(id) ?? id;
+    const dir = resolveDir(id);
     return snapshot(dir, who, message, guard);
   });
   queue.set(id, next.catch(() => {}));

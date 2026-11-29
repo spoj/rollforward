@@ -7,9 +7,9 @@ export const AUTHORITY_FORMAT = { format: 'rollforward-series-owner', version: 2
 
 export function authorityTree(data: any): Tree {
   if (data?.format === AUTHORITY_FORMAT.format) {
+    if (data.state !== 'complete') throw new Error('incomplete data conversion: delete the copy and re-run scripts/migrate-storage-v2.ts on a fresh stopped copy');
     if (data.version === 1) throw new Error('storage v1 data: convert a stopped copy with scripts/migrate-storage-v2.ts');
     if (data.version !== AUTHORITY_FORMAT.version) throw new Error('incompatible storage version: convert a stopped copy with scripts/migrate-storage-v2.ts');
-    if (data.state !== 'complete') throw new Error('incomplete data conversion: delete the copy and re-run scripts/migrate-storage-v2.ts on a fresh stopped copy');
     if (data.minReader !== AUTHORITY_FORMAT.minReader) throw new Error('incompatible storage format: convert a stopped copy with scripts/migrate-storage-v2.ts');
   }
   if (data?.format !== AUTHORITY_FORMAT.format || data.version !== AUTHORITY_FORMAT.version || data.minReader !== AUTHORITY_FORMAT.minReader || data.state !== 'complete'

@@ -9,13 +9,13 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { migrateMessageCopy } from '../scripts/migrate-messages.ts';
 import { checkAuthorityFormat } from '../src/authority-format.ts';
-import { eventsFile, jsonLines, messagesAt, messagesFile, notesFile, readEntries, storedMessage } from '../src/message-store.ts';
+import { eventsFile, jsonLines, messagesAt, messagesFile, notesFile, readEntries, readMessages, storedMessage } from '../src/message-store.ts';
 import { notes, openNotes } from '../src/messages.ts';
 import { instance, openStore, type Entry } from '../src/store.ts';
 import { initSystem } from '../src/system.ts';
 import { message, seriesConversation, view } from '../src/waker.ts';
 import { idp } from './idp.ts';
-import { snapshotFiles, writeLegacyFixtureTree } from './owner-fixture.ts';
+import { snapshotFiles, upgradeFixtureToV2, writeLegacyFixtureTree } from './owner-fixture.ts';
 
 const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
 const entry = (seq: number, minute: number, op: string, fields: object = {}): Entry =>
@@ -23,6 +23,7 @@ const entry = (seq: number, minute: number, op: string, fields: object = {}): En
 const treeFile = (root: string) => join(root, '.rf/tree.json');
 const script = join(import.meta.dirname, '../scripts/migrate-messages.ts');
 const book = (root: string) => join(root, 'series/book');
+const legacyNotesFile = (dir: string) => join(dir, 'notes', 'log.jsonl');
 
 function fixture(t: TestContext) {
   const tmp = mkdtempSync(join(tmpdir(), 'rf-migrate-messages-')), source = join(tmp, 'original'), copy = join(tmp, 'copy');
@@ -92,7 +93,7 @@ test('dry run, conversion, deterministic order and byte parity of public logs', 
   const { source, copy, cli, a, b, noteLog } = fixture(t);
   const original = snapshotFiles(source), counts = { series: 1, instances: 2, messages: 11, notes: 2, instanceMessages: 9, events: 6, requests: 0 };
   oldStartup(source);
-  assert.throws(() => checkAuthorityFormat(copy), /incompatible message format/);
+  assert.throws(() => checkAuthorityFormat(copy), /storage v1 data/);
   const dry = cli(copy, '--dry-run');
   assert.equal(dry.status, 0, dry.stderr);
   assert.deepEqual(JSON.parse(dry.stdout), { status: 'dry run', ...counts });
@@ -103,6 +104,18 @@ test('dry run, conversion, deterministic order and byte parity of public logs', 
   assert.deepEqual(JSON.parse(apply.stdout), { status: 'converted', ...counts });
   assert.match(apply.stderr, /Apply: writing canonical streams to the stopped copy/);
   assert.throws(() => oldStartup(copy), /old reader refuses/);
+  const done = snapshotFiles(copy);
+  for (const [path, data] of Object.entries(original)) if (path !== '.rf/tree.json') assert.equal(done[path], data, path);
+  assert.deepEqual(snapshotFiles(source), original);
+  assert.deepEqual(migrateMessageCopy(copy, true), { status: 'already converted', ...counts });
+  assert.deepEqual(snapshotFiles(copy), done);
+
+  const same = join(dirname(copy), 'second-copy');
+  cpSync(source, same, { recursive: true });
+  migrateMessageCopy(same, true);
+  assert.deepEqual(snapshotFiles(same), done);
+
+  upgradeFixtureToV2(copy);
   checkAuthorityFormat(copy);
   openStore(copy);
   assert.deepEqual(instance('a').log, a);
@@ -118,16 +131,6 @@ test('dry run, conversion, deterministic order and byte parity of public logs', 
   ]);
   assert.deepEqual(records.at(-1)?.anchor, { instance: 'a', item: 'pack', ref: 'C4' });
   assert.deepEqual(records[5].entry, a[5]);
-  const done = snapshotFiles(copy);
-  for (const [path, data] of Object.entries(original)) if (path !== '.rf/tree.json') assert.equal(done[path], data, path);
-  assert.deepEqual(snapshotFiles(source), original);
-  assert.deepEqual(migrateMessageCopy(copy, true), { status: 'already converted', ...counts });
-  assert.deepEqual(snapshotFiles(copy), done);
-
-  const same = join(dirname(copy), 'second-copy');
-  cpSync(source, same, { recursive: true });
-  migrateMessageCopy(same, true);
-  assert.deepEqual(snapshotFiles(same), done);
 });
 
 test('only historically open instance notes get the envelope flag', t => {
@@ -174,13 +177,14 @@ test('only historically open instance notes get the envelope flag', t => {
   // Another person's marker, and the owner's since date, do not tell us that the owner opened "unknown".
   writeFileSync(join(markers, `${other}.json`), JSON.stringify({ since: at(0), at: { unknown: 18 } }));
   migrateMessageCopy(copy, true);
+  upgradeFixtureToV2(copy);
   openStore(copy);
   const rows = messagesAt(book(copy));
   assert.deepEqual(rows.filter(m => m.legacyOpen).map(m => [m.anchor.instance, m.entry.seq]).sort(), [
     ['reply', 847], ['seen', 3], ['unknown', 11], ['unknown', 14],
   ]);
   for (const [id, log] of [['reply', replyHistory], ['unknown', noMarker]] as const) {
-    assert.equal(readFileSync(join(copy, 'instances', id, 'log.jsonl'), 'utf8'), jsonLines(log));
+    assert.equal(readFileSync(join(instance(id).dir, 'log.jsonl'), 'utf8'), jsonLines(log));
     for (const m of rows.filter(m => m.anchor.instance === id)) assert.equal(JSON.stringify(m.entry), JSON.stringify(log[m.entry.seq - 1]));
   }
 });
@@ -191,22 +195,24 @@ test('a missing owner read-marker file does not mark a colleague’s note read',
   const log = join(copy, 'instances/b/log.jsonl');
   writeFileSync(log, jsonLines([entry(1, 0, 'create', { by: 'owner@example.test' }), entry(2, 1, 'comment', { text: 'Unseen', thread: 'c2' })]));
   migrateMessageCopy(copy, true);
+  upgradeFixtureToV2(copy);
   openStore(copy);
   assert.equal(messagesAt(book(copy)).find(m => m.anchor.instance === 'b')?.legacyOpen, true);
 });
 
 test('nN note IDs and both legacy verdicts survive serialization', t => {
   const { copy } = fixture(t);
-  const file = notesFile(book(copy));
+  const file = legacyNotesFile(book(copy));
   const log = [
     entry(1, 2, 'note', { text: 'First' }), entry(2, 1, 'note', { text: 'Second' }),
     entry(3, 3, 'taken', { on: 1, text: 'Done' }), entry(4, 4, 'aside', { on: 2, text: 'No change' }),
   ];
   writeFileSync(file, jsonLines(log));
   migrateMessageCopy(copy, true);
+  upgradeFixtureToV2(copy);
   openStore(copy);
   assert.deepEqual(notes(book(copy)), [{ ...log[0], settled: log[2] }, { ...log[1], settled: log[3] }]);
-  assert.equal(readFileSync(file, 'utf8'), jsonLines(log));
+  assert.equal(readFileSync(notesFile(book(copy)), 'utf8'), jsonLines(log));
   assert.equal(jsonLines(messagesAt(book(copy)).filter(m => !m.anchor.instance).map(m => m.entry)), jsonLines(log));
 });
 
@@ -229,8 +235,7 @@ test('legacy scheduler requests keep their IDs, order, and canonical provenance'
   assert.deepEqual(migrateMessageCopy(copy, true), { status: 'converted', ...counts });
   assert.deepEqual(migrateMessageCopy(second, true), { status: 'converted', ...counts });
   assert.deepEqual(snapshotFiles(second), snapshotFiles(copy));
-  openStore(copy);
-  const requests = messagesAt(book(copy)).filter(m => m.entry.op === 'request');
+  const requests = readMessages(book(copy)).filter(m => m.entry.op === 'request');
   assert.deepEqual(requests.map(({ anchor, entry }) => ({ anchor, entry })), [
     { anchor: {}, entry: { seq: 1, at: at(3), op: 'request', requestId: 'slot', label: 'Next', from: wakes.requests.slot.from, by: wakes.requests.slot.from } },
     { anchor: { instance: 'a' }, entry: { seq: 1, at: at(3), op: 'request', requestId: 'targeted', label: 'A', source: 'b', from: wakes.requests.targeted.from, by: 'agent', text: wakes.requests.targeted.text } },
@@ -253,7 +258,7 @@ test('legacy scheduler requests keep their IDs, order, and canonical provenance'
     assert.throws(() => migrateMessageCopy(copy, true), /invalid request reference/);
     assert.deepEqual(snapshotFiles(copy), mismatch);
   }
-  const rows = messagesAt(book(copy)), decided = requests[1];
+  const rows = readMessages(book(copy)), decided = requests[1];
   const decision = storedMessage(rows.at(-1)!.id + 1, decided.anchor,
     entry(1, 12, 'request-decision', { requestId: 'targeted', request: decided.id, how: 'dismissed' }));
   writeFileSync(messagesFile(book(copy)), jsonLines([...rows.filter(m => m.id !== decided.id), decision]));
@@ -261,6 +266,9 @@ test('legacy scheduler requests keep their IDs, order, and canonical provenance'
   const stale = snapshotFiles(copy);
   assert.deepEqual(migrateMessageCopy(copy, true), { status: 'already converted', ...counts, requests: 2 });
   assert.deepEqual(snapshotFiles(copy), stale);
+  upgradeFixtureToV2(second);
+  openStore(second);
+  assert.equal(messagesAt(book(second)).filter(m => m.entry.op === 'request').length, 3);
 });
 
 test('legacy requests for or from a tombstone drop their bodies, but corrupt scheduler state refuses conversion', t => {
@@ -311,10 +319,11 @@ test('legacy pinned objects and local or sibling upload/working paths preserve e
   }
   writeFileSync(path, jsonLines([b[0], e, b[2]]));
   migrateMessageCopy(copy, true);
+  upgradeFixtureToV2(copy);
   openStore(copy);
   assert.equal(JSON.stringify(instance('b').log[1]), JSON.stringify(e));
   assert.equal(JSON.stringify(messagesAt(book(copy)).find(m => m.anchor.instance === 'b')?.entry), JSON.stringify(e));
-  assert.equal(readFileSync(path, 'utf8'), jsonLines([b[0], e, b[2]]));
+  assert.equal(readFileSync(join(instance('b').dir, 'log.jsonl'), 'utf8'), jsonLines([b[0], e, b[2]]));
 });
 
 test('run prompts only present migrated pins whose bytes still match in the captured view', t => {
@@ -333,8 +342,10 @@ test('run prompts only present migrated pins whose bytes still match in the capt
     { ...b[2], thread: 'c3', parent: undefined, files },
   ]));
   migrateMessageCopy(copy, true);
+  upgradeFixtureToV2(copy);
   openStore(copy);
   initSystem(copy);
+  const v2Report = join(instance('a').dir, pin.path);
   const lease = { version: 1 as const, owner, epoch: 1, workspace: 'w', logins: [], autonomous: false };
   const i = instance('b'), { names } = view(i, lease), atA = '/work/Workspace/Book/A';
   assert.equal(names[atA], 'a');
@@ -346,12 +357,12 @@ test('run prompts only present migrated pins whose bytes still match in the capt
   };
   assert.deepEqual(show(), { advice: `, ${atA}/${pin.path}, ${atA}/${legacy.path}, ${local}.`, files: [pin, legacy, local] });
   bytes[bytes.length - 1] = 0xfe; // Same path and size, different bytes.
-  writeFileSync(report, bytes);
+  writeFileSync(v2Report, bytes);
   assert.deepEqual(show(), { advice: `, ${atA}/${legacy.path}, ${local}.`, files: [legacy, local] }, 'changed bytes are not the pin');
-  rmSync(report);
+  rmSync(v2Report);
   assert.deepEqual(show(), { advice: `, ${atA}/${legacy.path}, ${local}.`, files: [legacy, local] });
   bytes[bytes.length - 1] = 0xff;
-  writeFileSync(report, bytes);
+  writeFileSync(v2Report, bytes);
   assert.deepEqual(show({ '/work/Workspace/Book/B': 'b' }), { advice: `, ${local}.`, files: [local] }, 'current reach does not expand the captured view');
   assert.deepEqual(i.log[1].files, files, 'prompt presentation does not rewrite history');
   assert.deepEqual(i.log[2].files, files);
@@ -360,7 +371,8 @@ test('run prompts only present migrated pins whose bytes still match in the capt
 test('live HTTP only admits paths from the attachment upload directory after conversion', { timeout: 10_000 }, async t => {
   const { copy, tmp } = fixture(t);
   migrateMessageCopy(copy, true);
-  const dir = join(copy, 'instances/b');
+  upgradeFixtureToV2(copy);
+  const dir = join(copy, 'series/book/content/B');
   mkdirSync(join(dir, 'working'), { recursive: true });
   writeFileSync(join(dir, 'working/report.csv'), 'report');
   mkdirSync(join(tmp, 'agent/usr'), { recursive: true });
@@ -412,10 +424,11 @@ test('a legacy tombstone retains wake-check audit, not bodies, and startup compl
   migrateMessageCopy(copy, true);
   assert.deepEqual(readEntries(eventsFile(book(copy), 'a')), [{ ...cut, wakeChecks: [audit] }]);
   assert.deepEqual(readEntries(log), readEntries(eventsFile(book(copy), 'a')));
+  upgradeFixtureToV2(copy);
   openStore(copy);
   assert.equal(messagesAt(book(copy)).some(m => m.anchor.instance === 'a'), false);
   assert.equal(instance('a').doc.status, 'deleted');
-  assert.deepEqual(readdirSync(dir).sort(), ['instance.json', 'log.jsonl', 'screen.json']);
+  assert.deepEqual(readdirSync(instance('a').dir).sort(), ['instance.json', 'log.jsonl', 'screen.json']);
 });
 
 test('invalid, linked and partially converted inputs refuse without any writes', t => {
@@ -434,7 +447,7 @@ test('invalid, linked and partially converted inputs refuse without any writes',
     assert.deepEqual(snapshotFiles(copy), before);
     writeFileSync(log, intact);
   }
-  const notes = notesFile(book(copy)), notesIntact = readFileSync(notes);
+  const notes = legacyNotesFile(book(copy)), notesIntact = readFileSync(notes);
   writeFileSync(notes, jsonLines(readEntries(notes).map(e => e.seq === 2 ? { ...e, seq: 3 } : e)));
   const noteGap = snapshotFiles(copy);
   assert.throws(() => migrateMessageCopy(copy, true), /invalid series note sequence/);
@@ -461,11 +474,11 @@ test('a failure after the incomplete fence blocks both startup gates and repeat 
     env: { PATH: process.env.PATH, HOME: tmp, RF_AGENT_ROOT: join(tmp, 'agent'), RF_SCRATCH: join(tmp, 'scratch') },
     encoding: 'utf8', timeout: 5000,
   });
-  const log = notesFile(book(copy));
+  const log = legacyNotesFile(book(copy));
   writeFileSync(log, jsonLines([entry(1, 1, 'note', { text: 'x'.repeat(4096) })]));
   const legacy = snapshotFiles(copy), newReader = gate();
   assert.equal(newReader.status, 1, newReader.stderr);
-  assert.match(newReader.stderr, /incompatible message format/);
+  assert.match(newReader.stderr, /storage v1 data/);
   assert.deepEqual(snapshotFiles(copy), legacy);
   const interrupted = spawnSync('bash', ['-c', 'trap "" XFSZ; ulimit -f 1; exec "$@"', 'limited',
     process.execPath, script, '--stopped-copy', copy, '--source', source, '--apply'], { encoding: 'utf8', timeout: 5000 });

@@ -185,6 +185,25 @@ test('crash-safe renameInstance recovery, guards, internal closed rename git-cle
   assert.equal(instance(reusable.id).dir, join(seriesDir('s'), 'deleted', reusable.id));
   assert.equal(instance(reused.id).hole, false);
   assert.equal(instance(reused.id).dir, join(seriesDir('s'), 'content', 'Q1'));
+
+  // 6) F1: createInstance and renameInstance reject .notes, .check, and any leading dot.
+  for (const bad of ['.notes', '.check', '.hidden', '.', '..']) {
+    assert.throws(() => createInstance('s', bad, alice), { status: 400 });
+    await assert.rejects(renameInstance(instance(reused.id), bad), { status: 400 });
+  }
+
+  // 7) Should-fix #2: if renameSync fails after writing meta.json { label, was }, meta.json is restored to { label: old }.
+  const contentDir = join(seriesDir('s'), 'content');
+  const q1MetaPath = eventsMetaFile(seriesDir('s'), reused.id);
+  chmodSync(contentDir, 0o555);
+  try {
+    await assert.rejects(renameInstance(instance(reused.id), 'Q1-fail'), /EACCES/);
+  } finally {
+    chmodSync(contentDir, 0o755);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(q1MetaPath, 'utf8')), { label: 'Q1' }, 'failed renameSync restores meta.json');
+  openStore(root, undefined, true);
+  assert.equal(instance(reused.id).label, 'Q1', 'failed rename is NOT rolled forward on restart');
 });
 
 test('read-only openStore (--verify-only) never mutates disk, maps legacy abandoned without rewriting screen.json, and fails when repair is needed', async t => {
@@ -231,6 +250,16 @@ test('read-only openStore (--verify-only) never mutates disk, maps legacy abando
   const projSnap = snapshotFiles(root);
   assert.throws(() => openStore(root, undefined, true), /projection out of sync/);
   assert.deepEqual(snapshotFiles(root), projSnap, 'readOnly openStore refuses stale projection without rewriting');
+  openStore(root);
+
+  // Repair case 4 (Should-fix #6): missing content/.check/working directory fails readOnly verification without creating it.
+  const checkWorking = join(seriesDir('s'), 'content', '.check', 'working');
+  rmSync(checkWorking, { recursive: true, force: true });
+  const checkSnap = snapshotFiles(root);
+  assert.throws(() => openStore(root, undefined, true), /missing \.check\/working/);
+  assert.deepEqual(snapshotFiles(root), checkSnap, 'readOnly openStore refuses missing .check/working without creating it');
+  openStore(root);
+  assert.equal(existsSync(checkWorking), true);
 });
 
 test('decoupled close, kind-free outcomes, legacy projection, prompt injection, summary metrics, and HTTP routes', async t => {
@@ -307,6 +336,12 @@ test('decoupled close, kind-free outcomes, legacy projection, prompt injection, 
   assert.equal('kind' in outEntries[0], false);
   assert.equal(outEntries[0].see.inst, q2);
   assert.equal(q2Detail.log.some((e: any) => e.op === 'corrected' && e.inst === q1), true);
+
+  // M1: PUT /api/wakes/:series allows reusing a deleted instance's label.
+  const { id: qDel } = await (await call('POST', `/api/series/${sid}`, { label: 'Q-Reuse', quiet: true }, aliceCookie)).json();
+  assert.equal((await call('POST', `/api/instances/${qDel}/delete`, {}, adminCookie)).status, 200);
+  const reuseWake = await call('PUT', `/api/wakes/${sid}`, { at: '+1h', label: 'Q-Reuse', text: 'reused slot' }, aliceCookie);
+  assert.equal(reuseWake.status, 200, await reuseWake.clone().text());
 
   // Stop server and check in-process outcomes(), closedBefore(), and message() projection with legacy ops!
   proc.kill('SIGTERM');

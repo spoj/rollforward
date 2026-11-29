@@ -1,5 +1,5 @@
 import { after, before, test } from 'node:test';
-import { migrateMessageCopy } from '../scripts/migrate-messages.ts';
+import { migrateFixtureMessages } from './owner-fixture.ts';
 import type { Tree } from '../src/system.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
@@ -125,7 +125,7 @@ before(async () => {
     { at: '2026-11-16T08:01:00.000Z', inst: 'instbet00002', run: 1, service: 'openrouter', cost: 0.50 },
   ].map(x => JSON.stringify(x) + '\n').join(''));
 
-  migrateMessageCopy(realpathSync(root), true);
+  migrateFixtureMessages(root);
 
   orMock = createHttpServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
@@ -198,7 +198,7 @@ test('R4-PEOPLE-01: find(path) rejects excess file segments and trims trailing s
   const febShow = await runRf(carol.home, ['show', 'larkfield/Bank pack/February', '--json']);
   assert.equal(febShow.code, 0);
   assert.equal(JSON.parse(febShow.stdout).owner, 'carol@demo.test', 'a different historical executor is not a second current owner');
-  assert.equal(existsSync(join(root, 'instances', 'instjan00001', 'working', 'good.csv')), true);
+  assert.equal(existsSync(join(root, 'series', 'serbank00001', 'content', 'January', 'working', 'good.csv')), true);
 
   const renExtra = await runRf(carol.home, ['rename', 'larkfield/Bank pack/February/upload/wrong.csv', 'wrong2.csv']);
   assert.equal(renExtra.code, 1);
@@ -779,8 +779,8 @@ test('rf waiting deduplicates refused hosts with per-host timestamps and counts;
       series: [{
         id: 's1', name: 'Ser', archived: false, requests: [],
         instances: [
-          { id: 'i1', label: 'Jan', owner: 'admin@demo.test', wrong: 2, active: t3 },
-          { id: 'i2', label: 'Feb', owner: 'bob@demo.test', wrong: 1, active: t2 },
+          { id: 'i1', label: 'Jan', owner: 'admin@demo.test', recentOutcomes: 2, active: t3 },
+          { id: 'i2', label: 'Feb', owner: 'bob@demo.test', recentOutcomes: 1, active: t2 },
         ],
       }],
     }]));
@@ -801,13 +801,13 @@ test('rf waiting deduplicates refused hosts with per-host timestamps and counts;
   assert.equal(rows.length, 3);
   const aRow = rows.find((r: any) => r.kind === 'refused' && r.host === 'a.test');
   const bRow = rows.find((r: any) => r.kind === 'refused' && r.host === 'b.test');
-  const cRow = rows.find((r: any) => r.kind === 'correction');
+  const cRow = rows.find((r: any) => r.kind === 'outcome');
   assert.equal(aRow.path, 'WS/Ser/Feb', 'server-deduped row links a.test to Feb (t2 > t1)');
   assert.equal(aRow.rev, 'rev-a-1', 'rf waiting --json preserves rev');
   assert.equal(aRow.count, 7, 'count reflects server total (2 + 5)');
   assert.match(aRow.text, /a\.test \(7×, File sharing\.\)/);
   assert.equal(bRow.path, 'WS/Ser/Jan', 'b.test stays linked to Jan (t3)');
-  assert.equal(cRow.path, 'WS/Ser/Jan', 'only the owner’s wrong corrections appear in rf waiting');
+  assert.equal(cRow.path, 'WS/Ser/Jan', 'only the owner’s recent outcomes appear in rf waiting');
   assert.equal(cRow.count, 2);
 
   const ref = await runRf(home, ['logins', 'refuse', 'portal', 'a.test', '--person', 'bob@demo.test', '--rev', aRow.rev]);

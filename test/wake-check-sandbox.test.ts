@@ -182,3 +182,42 @@ print(json.dumps({'decision': 'stop', 'message': 'Skill read ok: ' + helper.TAG}
   assert.deepEqual(result, { decision: 'stop', message: 'Skill read ok: v1-ok' });
   cleaned();
 });
+
+test('V1: missing-target wake-check imports from /pylib and receives EROFS when writing to /pylib', async () => {
+  const content = join(root, 'v1-content'), checkDir = join(content, '.check'), checkWorking = join(checkDir, 'working');
+  const prevDir = join(content, '2026-10');
+  mkdirSync(checkWorking, { recursive: true });
+  mkdirSync(join(prevDir, 'working'), { recursive: true });
+  writeFileSync(join(pylib, 'v1_pkg.py'), 'ANSWER = 42\n');
+  writeFileSync(join(prevDir, 'working', 'v1_check.py'), `
+import errno, json, os
+from pathlib import Path
+import v1_pkg
+assert v1_pkg.ANSWER == 42
+assert os.path.realpath(v1_pkg.__file__) == '/pylib/v1_pkg.py'
+try:
+    Path('/pylib/mutated.py').write_text('blocked')
+except OSError as e:
+    assert e.errno == errno.EROFS, f'expected EROFS, got {e.errno}'
+else:
+    raise AssertionError('/pylib was writable in wake-check')
+print(json.dumps({'decision': 'continue', 'message': f'pylib ok {v1_pkg.ANSWER}'}))
+`);
+  const missingView: View = {
+    instance: `${series}/.check`,
+    dir: root,
+    pylib,
+    ro: [[content, series]],
+    names: { [`${series}/2026-10`]: 'prev' },
+    series: { [series]: 'weekly' },
+    env: {},
+  };
+  const result = await runWakeCheck({
+    token, id: '', view: missingView,
+    script: `${series}/2026-10/working/v1_check.py`,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.deepEqual(result, { decision: 'continue', message: 'pylib ok 42' });
+  assert.equal(readdirSync(pylib).includes('mutated.py'), false);
+  cleaned();
+});
