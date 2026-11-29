@@ -483,3 +483,27 @@ test('website checks record OpenRouter and Exa costs against server naming websi
   const dumped = JSON.stringify({ exactActs, estAct, records: syncCosts() });
   assert.ok(!dumped.includes('server-key') && !dumped.includes('exa-key'));
 });
+
+test('abandoned sign-ins are swept after TTL + grace and removeSite ends open sign-ins', async t => {
+  const prevTtl = process.env.RF_SIGNIN_S, prevGrace = process.env.RF_SIGNIN_SWEEP_GRACE_MS;
+  t.after(() => {
+    if (prevTtl === undefined) delete process.env.RF_SIGNIN_S; else process.env.RF_SIGNIN_S = prevTtl;
+    if (prevGrace === undefined) delete process.env.RF_SIGNIN_SWEEP_GRACE_MS; else process.env.RF_SIGNIN_SWEEP_GRACE_MS = prevGrace;
+  });
+  process.env.RF_SIGNIN_S = '0.02';
+  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '30';
+  await site('abandoned');
+  const abandonedId = await startSignIn(email, 'abandoned', '');
+  assert.equal(isSignIn(email, abandonedId), true);
+  await new Promise(ok => setTimeout(ok, 100));
+  assert.equal(isSignIn(email, abandonedId), false, 'abandoned sign-in is swept automatically');
+
+  process.env.RF_SIGNIN_S = '600';
+  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '60000';
+  await site('removed-live');
+  const liveId = await startSignIn(email, 'removed-live', '');
+  assert.equal(isSignIn(email, liveId), true);
+  const { removeSite } = await import('../src/browsers.ts');
+  await removeSite(email, 'removed-live');
+  assert.equal(isSignIn(email, liveId), false, 'removeSite ends open sign-in immediately');
+});

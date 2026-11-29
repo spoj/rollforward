@@ -10,7 +10,25 @@ export type VpnRow = Vpn & { name: string; connected: boolean; since?: string; e
 export type Via = { url: string; token: string; hosts: string[] };
 export const vpnDefinitions = () => readJson<Record<string, Vpn>>('vpns.json', {});
 type SignIn = { person: string; vpn: string; definitionGeneration?: number; generation: number; expires: number; saving?: boolean };
-const signIns = new Map<string, SignIn>(), generations = new Map<string, number>(), definitionGenerations = new Map<string, number>();
+const signIns = new Map<string, SignIn>(), signInTimers = new Map<string, ReturnType<typeof setTimeout>>(), generations = new Map<string, number>(), definitionGenerations = new Map<string, number>();
+function dropSignIn(id: string) {
+  const t = signInTimers.get(id);
+  if (t) { clearTimeout(t); signInTimers.delete(id); }
+  return signIns.delete(id);
+}
+function trackSignIn(id: string, signing: SignIn, ttlMs: number) {
+  dropSignIn(id);
+  signIns.set(id, signing);
+  const graceMs = Math.max(0, Number(process.env.RF_SIGNIN_SWEEP_GRACE_MS ?? 60_000));
+  const t = setTimeout(() => {
+    if (signIns.get(id) === signing && !signing.saving) {
+      dropSignIn(id);
+      changes.emit('change', 'tree');
+    }
+  }, Math.max(0, ttlMs) + graceMs);
+  t.unref();
+  signInTimers.set(id, t);
+}
 const tunnels = new Map<string, { person: string; vpn: string; id: string; token: string; since: string }>();
 let changing: Promise<void> = Promise.resolve();
 
@@ -103,7 +121,7 @@ export async function startVpnSignIn(me: Me, name: string): Promise<string> {
   }
   const { id } = await browserJson('POST', '/sessions', { site: { hosts: [], open: true, except: except(), start_url: start.href }, ttl_s });
   try { currentVpnSignIn(signing); } catch (e) { await browserJson('DELETE', `/sessions/${id}`); throw e; }
-  signIns.set(id, signing);
+  trackSignIn(id, signing, ttl_s * 1000);
   return id;
 }
 
@@ -119,7 +137,10 @@ export async function saveVpnSignIn(me: Me, id: string, recheck?: () => void) {
   if (signing.saving) throw new HttpError(409, 'This VPN sign-in is being connected.');
   signing.saving = true;
   try {
-    const { state } = await browserJson('DELETE', `/sessions/${id}`);
+    const { state } = await browserJson('DELETE', `/sessions/${id}`).catch(e => {
+      if (e instanceof HttpError && (e.upstreamStatus === 404 || e.upstreamStatus === 410)) return { state: null };
+      throw e;
+    });
     recheck?.();
     if (Date.now() >= signing.expires || state === null) throw new HttpError(410, 'This VPN sign-in expired; sign in again.');
     const definition = currentVpnSignIn(signing), host = new URL(`https://${definition.gateway}`).hostname;
@@ -145,7 +166,7 @@ export async function saveVpnSignIn(me: Me, id: string, recheck?: () => void) {
       changes.emit('change', 'tree');
     });
   } finally {
-    signIns.delete(id);
+    dropSignIn(id);
     changes.emit('change', 'tree');
   }
 }
@@ -154,11 +175,13 @@ export async function cancelVpnSignIn(me: Me, id: string) {
   requireVpn(me);
   const signing = signIns.get(id);
   if (!signing || signing.person !== me.email) throw new HttpError(404, 'no such VPN sign-in');
-  signIns.delete(id);
+  dropSignIn(id);
   changes.emit('change', 'tree');
   const key = `${me.email} ${signing.vpn}`;
   if (generations.get(key) === signing.generation) generations.set(key, signing.generation + 1);
-  if (!signing.saving) await browserJson('DELETE', `/sessions/${id}`);
+  if (!signing.saving) await browserJson('DELETE', `/sessions/${id}`).catch(e => {
+    if (!(e instanceof HttpError && (e.upstreamStatus === 404 || e.upstreamStatus === 410))) throw e;
+  });
 }
 
 export async function dropUnpermittedVpns(only?: string) {
@@ -170,7 +193,7 @@ export async function dropUnpermittedVpns(only?: string) {
   for (const [id, s] of [...signIns]) {
     const me = asPerson(s.person);
     if ((only && s.person === only) || !me || !can(me, 'vpn')) {
-      signIns.delete(id);
+      dropSignIn(id);
       changes.emit('change', 'tree');
       if (!s.saving) await browserJson('DELETE', `/sessions/${id}`).catch(() => {});
     }
@@ -208,7 +231,7 @@ export async function reapVpns() {
   await changeTunnel(async () => {
     await Promise.all((await tunnelJson('GET', '/tunnels') as { id: string }[]).map(t => tunnelJson('DELETE', `/tunnels/${t.id}`)));
     tunnels.clear();
-    signIns.clear();
+    for (const id of [...signIns.keys()]) dropSignIn(id);
   });
 }
 

@@ -52,10 +52,13 @@ const initExecCfg = reloadExecPolicyConfig({ strict: true });
 configureExecPolicy(initExecCfg);
 setBrowserDecide(getExecPolicyDecider(), initExecCfg.decide?.deadlineMs);
 openStore(root, verifyOnly ? undefined : () => {
-  // Back up .rf/ after canonical validation but before repairs, keeping the newest five without disposable caches.
-  const backups = join(root, '.rf-backups');
+  // Back up .rf/ after canonical validation but before repairs, keeping the newest five without disposable caches or master keys.
+  const rfDir = join(root, '.rf'), backups = join(root, '.rf-backups');
   mkdirSync(backups, { recursive: true, mode: 0o700 });
-  cpSync(join(root, '.rf'), join(backups, new Date().toISOString().replace(/[:.]/g, '-')), { recursive: true, filter: p => !['index', 'runs'].includes(basename(p)) });
+  cpSync(rfDir, join(backups, new Date().toISOString().replace(/[:.]/g, '-')), {
+    recursive: true,
+    filter: p => !['index', 'runs', 'session.key', 'seal.key', 'browser-spool'].includes(relative(rfDir, p).split(sep)[0]),
+  });
   for (const old of readdirSync(backups).sort().slice(0, -5)) rmSync(join(backups, old), { recursive: true });
 }, verifyOnly);
 const authorityKey = (epoch: number, workspace: string) => `${epoch}:${workspace}`;
@@ -317,7 +320,7 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings 
     kept.set(i, k = {
       key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })),
       owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i),
-      outcomes: out.length, otherOutcomes: out.filter(e => e.by !== by).map(e => e.at),
+      outcomes: out.length, otherOutcomes: out.filter(e => e.by !== by && e.by !== 'server' && i.log[e.seq - 1]?.op !== 'abandon').map(e => e.at),
     });
   }
   return {
@@ -2405,7 +2408,11 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       finally { await closeUnlent(); }
       send(res, 200, 'ok');
     }
-    else if (/^\/logins\/sites\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') send(res, 200, (removeSite(me.email, decodeURIComponent(url.pathname.split('/')[3])), await closeUnlent(), 'ok'));
+    else if (/^\/logins\/sites\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
+      await removeSite(me.email, decodeURIComponent(url.pathname.split('/')[3]));
+      await closeUnlent();
+      send(res, 200, 'ok');
+    }
     // Grants: a person asks to use their login to a website in a workspace, whose owners approve or deny it, and revoke it, as its
     // person may withdraw it; revoked, that person's run browsers there in the workspace close at once.
     else if (url.pathname === '/grants' && req.method === 'GET') send(res, 200, visible(me));

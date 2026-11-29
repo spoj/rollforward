@@ -203,6 +203,7 @@ type Entry = {
   [k: string]: unknown;
 };
 const close = (id: string): Promise<{ state: unknown; log: Entry[] }> => browserJson('DELETE', `/sessions/${id}`);
+const sessionGone = (e: unknown) => e instanceof HttpError && (e.upstreamStatus === 404 || e.upstreamStatus === 410);
 
 // A websocket passed through to the service's `path`, with the key added.
 export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, path: string) {
@@ -266,6 +267,35 @@ function website(email: string, name: string): Website {
 
 type SignIn = { email: string; site: string; name: string; token?: string; since: number; expires: number; website: Website; websiteGeneration?: number; generation: number; loginSince?: string };
 const signIns = new Map<string, SignIn>(), signInGenerations = new Map<string, number>();
+const signInTimers = new Map<string, { wipe?: ReturnType<typeof setTimeout>; sweep?: ReturnType<typeof setTimeout> }>();
+function clearSignInTimers(id: string) {
+  const timers = signInTimers.get(id);
+  if (!timers) return;
+  if (timers.wipe) clearTimeout(timers.wipe);
+  if (timers.sweep) clearTimeout(timers.sweep);
+  signInTimers.delete(id);
+}
+function dropSignIn(id: string) {
+  clearSignInTimers(id);
+  return signIns.delete(id);
+}
+function trackSignIn(id: string, signing: SignIn, ttlMs: number) {
+  clearSignInTimers(id);
+  signIns.set(id, signing);
+  const graceMs = Math.max(0, Number(process.env.RF_SIGNIN_SWEEP_GRACE_MS ?? 60_000));
+  const wipe = setTimeout(() => {
+    if (signIns.get(id) === signing) signing.token = undefined;
+  }, Math.max(0, ttlMs));
+  wipe.unref();
+  const sweep = setTimeout(() => {
+    if (signIns.get(id) === signing) {
+      dropSignIn(id);
+      changes.emit('change', 'tree');
+    }
+  }, Math.max(0, ttlMs) + graceMs);
+  sweep.unref();
+  signInTimers.set(id, { wipe, sweep });
+}
 
 function currentSignIn(s: SignIn) {
   const key = `${s.email} ${s.site}`, w = websitesOf(s.email)[s.site];
@@ -308,7 +338,7 @@ export async function startSignIn(email: string, site: string, given: string, ca
     const now = currentSignIn(signing);
     if (internalHosts(now).join(',') !== openedInternal.join(',')) throw new HttpError(409, 'This sign-in was superseded; sign in again.');
   } catch (e) { await close(id); throw e; }
-  signIns.set(id, signing);
+  trackSignIn(id, signing, ttl_s * 1000);
   return id;
 }
 
@@ -460,7 +490,7 @@ export function passAllowed() {
 }
 
 // A website goes with its person's login to it and their grants for it, no one else's.
-export function removeSite(email: string, name: string) {
+export function removeSite(email: string, name: string): Promise<void> {
   website(email, name);
   const { [name]: _, ...rest } = websitesOf(email);
   saveWebsites(email, rest);
@@ -468,6 +498,7 @@ export function removeSite(email: string, name: string) {
   websiteGenerations.set(key, (websiteGenerations.get(key) ?? 0) + 1);
   forgetGrants(email, name);
   if (logins(email).some(l => l.id === `web:${name}`)) signOut(email, `web:${name}`);
+  return endSignIns(email, name);
 }
 
 // Admins may override a host verdict, including an exact internal host for everyone's websites.
@@ -542,20 +573,27 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
   const signing = signIns.get(id)!, { site, name, token, since, expires, generation } = signing, key = `${email} ${site}`;
   let expired = Date.now() >= expires;
   if (save && !expired) {
-    const log = await browserJson('GET', `/sessions/${id}/log`).catch(e => { signIns.delete(id); throw e; });
+    const log = await browserJson('GET', `/sessions/${id}/log`).catch(e => {
+      dropSignIn(id);
+      if (sessionGone(e)) throw new HttpError(410, 'This sign-in expired; sign in again.');
+      throw e;
+    });
     try { currentSignIn(signing); } catch (e) {
       if (signIns.get(id) === signing) {
-        signIns.delete(id);
-        await close(id);
+        dropSignIn(id);
+        await close(id).catch(err => { if (!sessionGone(err)) throw err; });
       }
       throw e;
     }
     if (!log.some((e: Entry) => e.live)) throw new HttpError(409, 'Take control and sign in first, then Save login.');
   }
   if (!save && signInGenerations.get(key) === generation) signInGenerations.set(key, generation + 1);
-  signIns.delete(id);
+  dropSignIn(id);
   changes.emit('change', 'tree');
-  const { state, log } = await close(id);
+  const { state, log } = await close(id).catch(e => {
+    if ((save || expired) && sessionGone(e)) return { state: null, log: [] as Entry[] };
+    throw e;
+  });
   expired ||= Date.now() >= expires || state === null;
   const requests: Trace['requests'] = Object.create(null), kinds: NonNullable<Trace['kinds']> = Object.create(null), blocked = { count: 0, hosts: [] as string[] }, failed: string[] = [];
   for (const e of log) {

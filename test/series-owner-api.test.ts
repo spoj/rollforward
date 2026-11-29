@@ -1,9 +1,9 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -39,6 +39,10 @@ before(async () => {
     series: { history: { name: 'History', workspace: 'ws' }, unowned: { name: 'Unowned', workspace: 'ws' } },
   });
   writeFileSync(join(root, '.rf', 'users.json'), JSON.stringify({ [alice]: { role: 'user' } }));
+  writeFileSync(join(root, '.rf', 'session.key'), randomBytes(32), { mode: 0o600 });
+  writeFileSync(join(root, '.rf', 'seal.key'), randomBytes(32), { mode: 0o600 });
+  mkdirSync(join(root, '.rf', 'browser-spool'), { recursive: true });
+  writeFileSync(join(root, '.rf', 'browser-spool', 'ephemeral.json'), '{}');
   mkdirSync(join(root, 'series', 'history'), { recursive: true });
   mkdirSync(join(root, 'series', 'unowned'));
   writeFileSync(join(root, 'series', 'unowned', 'series.json'), JSON.stringify({ version: 1, epoch: 0, since: '' }));
@@ -75,6 +79,19 @@ before(async () => {
     { by: 'server', op: 'run', run: 1, runner: alice, initiator: alice, provenance: { cause: 2 }, authority: { version: 1, owner: alice, epoch: 1, workspace: 'ws', logins: [], autonomous: false }, upto: 2 },
     { by: 'server', op: 'done', run: 1, seen: 2, cost: 0.1, aborted: false },
   ].map((e, i) => JSON.stringify({ seq: i + 1, at, ...e }) + '\n').join(''));
+  const nowAt = new Date().toISOString();
+  for (const [id, label, tail] of [
+    ['autoclosed', 'AutoClosed', [{ by: 'server', op: 'close' }, { by: 'server', op: 'outcome', text: 'Closed automatically after 24h idle' }]],
+    ['legacyaband', 'LegacyAband', [{ by: bob, op: 'abandon' }]],
+    ['peeroutcome', 'PeerOutcome', [{ by: alice, op: 'close' }, { by: colleague, op: 'outcome', text: 'Adjusted after close' }]],
+  ] as const) {
+    const dir = join(root, 'instances', id);
+    mkdirSync(join(dir, 'working'), { recursive: true });
+    mkdirSync(join(dir, 'upload'));
+    writeFileSync(join(dir, 'instance.json'), JSON.stringify({ label, series: 'history' }));
+    writeFileSync(join(dir, 'screen.json'), JSON.stringify({ rev: 1, status: 'closed', items: [] }));
+    writeFileSync(join(dir, 'log.jsonl'), [{ by: alice, op: 'create' }, ...tail].map((e, i) => JSON.stringify({ seq: i + 1, at: nowAt, ...e }) + '\n').join(''));
+  }
   for (const who of [alice, bob]) {
     const dir = join(root, '.rf', 'people', createHash('sha256').update(who).digest('hex').slice(0, 16));
     mkdirSync(dir, { recursive: true });
@@ -119,6 +136,25 @@ test('startup refuses legacy authority before backups, recovery or other data mu
   assert.equal(readFileSync(join(legacy, '.rf', 'tree.json'), 'utf8'), raw);
   assert.equal(existsSync(join(legacy, '.rf-backups')), false);
   assert.equal(existsSync(join(legacy, '.rf', 'authority-format.json')), false);
+});
+
+test('startup .rf-backups excludes master keys and browser-spool', () => {
+  const snaps = readdirSync(join(root, '.rf-backups'));
+  assert.ok(snaps.length >= 1, 'startup created a .rf-backups snapshot');
+  const snap = join(root, '.rf-backups', snaps.at(-1)!);
+  assert.equal(existsSync(join(snap, 'tree.json')), true);
+  for (const excluded of ['session.key', 'seal.key', 'browser-spool', 'index', 'runs']) {
+    assert.equal(existsSync(join(snap, excluded)), false, `.rf-backups must not copy ${excluded}`);
+  }
+});
+
+test('server auto-close outcomes and legacy abandons do not surface in recentOutcomes Waiting', async () => {
+  const insts = (await json('/api', alice)).flatMap((w: any) => w.series).find((s: any) => s.id === 'history').instances;
+  const byId = (id: string) => insts.find((i: any) => i.id === id);
+  assert.equal(byId('autoclosed').outcomes, 1);
+  assert.equal(byId('autoclosed').recentOutcomes, 0, 'server auto-close outcome must not pollute Waiting');
+  assert.equal(byId('legacyaband').recentOutcomes, 0, 'legacy abandon must not pollute Waiting');
+  assert.equal(byId('peeroutcome').recentOutcomes, 1, 'collaborator outcome still surfaces in Waiting');
 });
 
 test('managers are told about missing and ineligible series owners', async () => {

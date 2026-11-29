@@ -692,3 +692,17 @@ test('grant descriptions and the explicit via field disclose the client VPN even
   assert.match(card.description, /through client VPN client/);
   assert.match(card.description, /including submitting and approving/);
 });
+
+test('abandoned VPN sign-ins are swept automatically after TTL + grace', async t => {
+  const prevTtl = process.env.RF_SIGNIN_S, prevGrace = process.env.RF_SIGNIN_SWEEP_GRACE_MS;
+  t.after(() => {
+    if (prevTtl === undefined) delete process.env.RF_SIGNIN_S; else process.env.RF_SIGNIN_S = prevTtl;
+    if (prevGrace === undefined) delete process.env.RF_SIGNIN_SWEEP_GRACE_MS; else process.env.RF_SIGNIN_SWEEP_GRACE_MS = prevGrace;
+  });
+  process.env.RF_SIGNIN_S = '0.02';
+  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '30';
+  const id = await startVpnSignIn(alice, 'client');
+  assert.equal(isVpnSignIn(alice.email, id), true);
+  await new Promise(ok => setTimeout(ok, 100));
+  assert.equal(isVpnSignIn(alice.email, id), false);
+});

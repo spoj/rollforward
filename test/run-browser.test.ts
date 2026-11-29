@@ -669,13 +669,13 @@ test("saving a sign-in keeps its login alive until a time within the next 7 days
   assert.equal(logins(alice).find(l => l.id === 'web:crm')!.keepalive, undefined);
 });
 
-test("a sign-in whose website its person removed meanwhile, as from another tab, saves nothing", async t => {
+test("a sign-in whose website its person removed meanwhile, as from another tab, closes and saves nothing", async t => {
   sites({ crm: { url: 'https://crm.example.com', hosts: [], writeback: true } });
   const id = await startSignIn(alice, 'crm', '');
   t.after(async () => { if (isSignIn(alice, id)) await endSignIn(alice, id, false); });
-  removeSite(alice, 'crm');
-  await assert.rejects(endSignIn(alice, id, true), (e: { status: number; message: string }) => e.status === 409 && /superseded/.test(e.message));
+  await removeSite(alice, 'crm');
   assert.equal(isSignIn(alice, id), false);
+  await assert.rejects(endSignIn(alice, id, true), (e: { status: number; message: string }) => e.status === 404 && /no such sign-in/.test(e.message));
   assert.ok(!logins(alice).some(l => l.id === 'web:crm'));
 });
 
