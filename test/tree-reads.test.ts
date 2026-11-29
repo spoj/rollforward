@@ -2,6 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -98,4 +99,37 @@ test('a change reads tree.json once for all the event streams open, not for each
   } finally {
     open.abort();
   }
+});
+
+test('status with many expired logins reads tree.json, users.json, and each series.json in O(series), not O(expired * open)', async () => {
+  const usersPath = join(root, '.rf', 'users.json');
+  const allUsers = JSON.parse(readFileSync(usersPath, 'utf8'));
+  const at = new Date().toISOString();
+  const expiredPeople = 15;
+  for (let u = 0; u < expiredPeople; u++) {
+    const email = `exp${u}@demo.test`;
+    allUsers[email] = { name: `Expired ${u}`, role: 'user', groups: [], first_login: at, last_login: at };
+    const pdir = join(root, '.rf', 'people', createHash('sha256').update(email).digest('hex').slice(0, 16));
+    mkdirSync(pdir, { recursive: true });
+    writeFileSync(join(pdir, 'logins.json'), JSON.stringify([
+      { id: 'entra', kind: 'microsoft', name: 'Microsoft 365', since: at, offers: [], expired: true },
+      { id: 'web:erp', kind: 'web', name: 'ERP', since: at, offers: [], expired: true },
+    ]));
+  }
+  const adminDir = join(root, '.rf', 'people', createHash('sha256').update(admin).digest('hex').slice(0, 16));
+  mkdirSync(adminDir, { recursive: true });
+  writeFileSync(join(adminDir, 'logins.json'), JSON.stringify([
+    { id: 'entra', kind: 'microsoft', name: 'Microsoft 365', since: at, offers: [], expired: true },
+  ]));
+  writeFileSync(usersPath, JSON.stringify(allUsers));
+  const n = await reads(async () => {
+    const r = await fetch(`${base}/api/status`, { headers: { cookie } });
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.equal(body.expired.length, expiredPeople * 2 + 1);
+  });
+  assert.ok(n.tree < SERIES, `GET /api/status read tree.json ${n.tree} times for ${SERIES} series and ${expiredPeople * 2} expired logins`);
+  assert.ok(n.users < SERIES, `GET /api/status read users.json ${n.users} times for ${SERIES} series and ${expiredPeople * 2} expired logins`);
+  assert.ok(n.series <= SERIES, `GET /api/status read series.json ${n.series} times for ${SERIES} series and ${expiredPeople * 2} expired logins`);
+  assert.equal(n.logs, 0, 'status reuses the loaded logs');
 });

@@ -409,11 +409,11 @@ function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakes()) {
   return { schedules, scheduleRevision };
 }
 
-function listing(me: Me) {
-  const t = tree(), w8 = wakes(), wakesFor = wakesByTarget(w8), us = users(), instancesOf = instancesBySeries(), open = proposals(t), granted = visible(me).filter(g => ['pending', 'approved'].includes(g.state)), byName = (a: [string, { name: string }], b: [string, { name: string }]) => a[1].name.localeCompare(b[1].name);
+function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: Record<string, User>; instancesOf: ReturnType<typeof instancesBySeries>; settingsOf: (sid: string) => SeriesSettings }) {
+  const t = shared?.t ?? tree(), w8 = shared?.w8 ?? wakes(), wakesFor = wakesByTarget(w8), us = shared?.us ?? users(), instancesOf = shared?.instancesOf ?? instancesBySeries(), settingsOf = shared?.settingsOf ?? ((sid: string) => seriesSettings(seriesDir(sid))), open = proposals(t), granted = visible(me).filter(g => ['pending', 'approved'].includes(g.state)), byName = (a: [string, { name: string }], b: [string, { name: string }]) => a[1].name.localeCompare(b[1].name);
   return Object.entries(t.workspaces).filter(([, w]) => canSee(me, w)).sort(byName).map(([id, w]) => {
     const series = Object.entries(t.series).filter(([, s]) => s.workspace === id).sort(byName).map(([sid, s]) => {
-      const settings = seriesSettings(seriesDir(sid)), { owner, consent, epoch, since } = settings, person = owner && asPerson(owner, us[owner]);
+      const settings = settingsOf(sid), { owner, consent, epoch, since } = settings, person = owner && asPerson(owner, us[owner]);
       const periods = instancesOf(sid), discussion = seriesConversation(sid, periods, epoch);
       const { scheduleRevision } = seriesOwnerSchedules(sid, s.name, w8);
       return {
@@ -660,30 +660,41 @@ async function costs(me: Me, since: string, tz: string) {
 }
 
 async function status(me: Me) {
-  const t = tree(), w8 = wakes(), path = (i: Instance) => `${named(t, i.seriesId)}/${i.label}`;
+  const k = !verifyOnly && me.role === 'admin' ? await keyStatus() : null;
+  const t = tree(), w8 = wakes(), us = users(), instancesOf = instancesBySeries(), path = (i: Instance) => `${named(t, i.seriesId)}/${i.label}`;
+  const settingsCache = new Map<string, SeriesSettings>();
+  const settingsOf = (sid: string) => { let s = settingsCache.get(sid); if (!s) settingsCache.set(sid, s = seriesSettings(seriesDir(sid))); return s; };
+  const listed = listing(me, { t, w8, us, instancesOf, settingsOf });
   const seen = Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace]));
-  const open = seen.flatMap(([sid]) => instances(sid).filter(i => i.doc.status === 'open'));
-  const k = !verifyOnly && me.role === 'admin' ? await keyStatus() : null, listed = listing(me);
+  const seenIds = new Set(seen.map(([sid]) => sid));
+  const open = seen.flatMap(([sid]) => instancesOf(sid).filter(i => i.doc.status === 'open'));
+  const openByOwner = new Map<string, Instance[]>();
+  for (const i of open) {
+    const by = settingsOf(i.seriesId).owner ?? '';
+    let list = openByOwner.get(by);
+    if (!list) openByOwner.set(by, list = []);
+    list.push(i);
+  }
   const creditErr = !verifyOnly && me.role === 'admin' ? (k?.credit_error ?? openrouterCreditError()) : null;
   const noteNotices = listed.flatMap(w => w.series.flatMap(s => s.noteNotices.map(n => ({ ...n, path: `${w.name}/${s.name}${n.anchor ? `/${n.anchor.label}` : ''}` }))));
   return {
     ...(k?.low_credit && { low_credit: { remaining: k.remaining!, limit: k.limit, usage: k.usage, reset: k.reset, key: k.key } }),
     ...(creditErr && { credit_error: creditErr }),
-    running: seen.flatMap(([sid]) => active.get(sid) ?? []).map(a => ({ path: path(a.inst), run: a.n, owner: ownerOf(a.inst).by, at: a.inst.log.findLast(e => e.op === 'run')!.at, cost: +a.cost.toFixed(6), ...(a.estimated && { estimated: true }) })),
-    queued: open.flatMap(i => { const q = queued(i); return q ? [{ path: path(i), owner: ownerOf(i).by, ...q }] : []; }),
-    ownership: listed.filter(w => w.manage && !w.archived).flatMap(w => w.series.filter(s => !s.archived && s.ownerUnavailable).map(s => ({ id: s.id, path: `${w.name}/${s.name}`, text: s.owner ? `${users()[s.owner]?.name ?? s.owner} can no longer run ${s.name}` : `${s.name} has no owner` }))),
+    running: seen.flatMap(([sid]) => active.get(sid) ?? []).map(a => ({ path: path(a.inst), run: a.n, owner: settingsOf(a.inst.seriesId).owner ?? '', at: a.inst.log.findLast(e => e.op === 'run')!.at, cost: +a.cost.toFixed(6), ...(a.estimated && { estimated: true }) })),
+    queued: open.flatMap(i => { const q = queued(i); return q ? [{ path: path(i), owner: settingsOf(i.seriesId).owner ?? '', ...q }] : []; }),
+    ownership: listed.filter(w => w.manage && !w.archived).flatMap(w => w.series.filter(s => !s.archived && s.ownerUnavailable).map(s => ({ id: s.id, path: `${w.name}/${s.name}`, text: s.owner ? `${us[s.owner]?.name ?? s.owner} can no longer run ${s.name}` : `${s.name} has no owner` }))),
     noteNotices,
     asks: [
-      ...open.flatMap(i => waits(i, t.series[i.seriesId].workspace).map(({ who, e }) => ({ who, path: path(i), since: e.at, text: e.text as string, note: e.by !== 'agent' || !e.ask }))),
+      ...open.flatMap(i => waits(i, t.series[i.seriesId].workspace, settingsOf(i.seriesId)).map(({ who, e }) => ({ who, path: path(i), since: e.at, text: e.text as string, note: e.by !== 'agent' || !e.ask }))),
       // rf 0.19.2 reads only asks; projected notices are not actionable asks.
       ...noteNotices.filter(n => n.kind === 'open').map(n => ({ who: me.email, path: n.path, since: n.at, text: n.text, note: true, legacyNotice: true })),
     ],
-    expired: (me.role === 'admin' ? Object.keys(users()) : [me.email]).flatMap(who => logins(who).filter(l => l.expired).map(l => ({
+    expired: (me.role === 'admin' ? Object.keys(us) : [me.email]).flatMap(who => logins(who).filter(l => l.expired).map(l => ({
       who, login: l.name,
-      holding: open.filter(i => held(i, l.id, who)).map(path),
+      holding: (openByOwner.get(who) ?? []).filter(i => held(i, l.id, who, true, t, settingsOf(i.seriesId), us)).map(path),
     }))),
-    requests: Object.values(w8.requests).filter(r => seen.some(([sid]) => sid === r.series)).map(r => ({
-      who: asked(r), path: named(t, r.series), label: requestLabel(r), from: r.from, at: r.at, ...(r.target && { target: r.target }),
+    requests: Object.values(w8.requests).filter(r => seenIds.has(r.series)).map(r => ({
+      who: settingsOf(r.series).owner ?? null, path: named(t, r.series), label: requestLabel(r), from: r.from, at: r.at, ...(r.target && { target: r.target }),
     })),
     refused: refusedHosts(me),
     proposals: proposals(t).filter(p => [p.id, p.into].some(x => canSee(me, t.workspaces[x]))),

@@ -2,9 +2,9 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError, type Entry, type Instance } from './store.ts';
-import { canSee, changes, key, readJson, replaceFile, rfDir, tree } from './system.ts';
-import { asPerson } from './auth.ts';
-import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent } from './series.ts';
+import { canSee, changes, key, readJson, replaceFile, rfDir, tree, type Tree } from './system.ts';
+import { asPerson, type User } from './auth.ts';
+import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent, type SeriesSettings } from './series.ts';
 import { seriesDir } from './store.ts';
 import service from './connections/service.ts';
 
@@ -98,10 +98,10 @@ const ranBy = (e: Entry) => e.op === 'assign' ? e.to as string : e.by;
 // Who ran an instance as an entry, by its seq, was made, as the page shows history and costs count runs.
 export const runnerAt = (log: Entry[], seq: number) => ranBy(log.findLast(e => e.seq < seq && MADE.includes(e.op))!);
 
-export function ownerOf(inst: Instance | string): { by: string; logins: string[]; epoch: number; workspace: string; consent?: SeriesConsent } {
+export function ownerOf(inst: Instance | string, t?: Tree, settings?: SeriesSettings): { by: string; logins: string[]; epoch: number; workspace: string; consent?: SeriesConsent } {
   const sid = typeof inst === 'string' ? inst : inst.seriesId;
-  const s = seriesSettings(typeof inst === 'string' ? seriesDir(inst) : inst.series());
-  return { by: s.owner ?? '', logins: s.consent?.logins ?? [], epoch: s.epoch, workspace: tree().series[sid].workspace, consent: s.consent };
+  const s = settings ?? seriesSettings(typeof inst === 'string' ? seriesDir(inst) : inst.series());
+  return { by: s.owner ?? '', logins: s.consent?.logins ?? [], epoch: s.epoch, workspace: (t ?? tree()).series[sid].workspace, consent: s.consent };
 }
 
 export function authority(inst: Instance | string): Authority {
@@ -113,9 +113,9 @@ export function authority(inst: Instance | string): Authority {
   return { version: 1, owner: r.by, epoch: r.epoch, workspace: r.workspace, logins: [...r.logins], autonomous: r.consent.autonomous };
 }
 
-export function sameAuthority(inst: Instance | string, lease: Authority): boolean {
-  const r = ownerOf(inst), p = asPerson(r.by);
-  return !!p && canSee(p, tree().workspaces[r.workspace])
+export function sameAuthority(inst: Instance | string, lease: Authority, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): boolean {
+  const tr = t ?? tree(), r = ownerOf(inst, tr, settings), p = us ? (us[r.by] ? asPerson(r.by, us[r.by]) : null) : asPerson(r.by);
+  return !!p && canSee(p, tr.workspaces[r.workspace])
     && lease.version === 1 && lease.owner === r.by && lease.epoch === r.epoch && lease.workspace === r.workspace
     && !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace
     && lease.logins.every(l => r.logins.includes(l));

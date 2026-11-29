@@ -8,9 +8,9 @@ import { pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts'
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, type Snapshot } from './indexes.ts';
 import { act, canSee, changes, readJson, rfDir, tree, type Tree, writeJson } from './system.ts';
-import { asPerson, can, users } from './auth.ts';
+import { asPerson, can, users, type User } from './auth.ts';
 import { purgeBrowserManifests, websitesOf, type Browsers } from './browsers.ts';
-import { saveSeriesSettings, seriesSettings, type Authority } from './series.ts';
+import { saveSeriesSettings, seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
 import { authority, logins, ownerOf, runnerAt, sameAuthority } from './logins.ts';
@@ -72,14 +72,14 @@ const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?:
 
 // Human acts carry the owner/epoch at append time; autonomous entries carry an immutable lease.
 export type Standing = { word: 'runner' | 'answer' | 'note'; starts: boolean };
-export function standing(inst: Instance, e: Entry, upto = inst.log.length): Standing | undefined {
+export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): Standing | undefined {
   if (e.op !== 'wake' && !(['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || e.note))) return undefined;
   if (inst.doc.status !== 'open') return e.note ? { word: 'note', starts: false } : undefined;
-  const r = ownerOf(inst), line = inst.log.findLast(e => e.seq <= upto && e.op === 'authority')?.seq ?? 0;
+  const r = ownerOf(inst, t, settings), line = inst.log.findLast(e => e.seq <= upto && e.op === 'authority')?.seq ?? 0;
   const epoch = e.authorityEpoch ?? (e.seq > inst.log.length ? r.epoch : undefined);
   const owner = (e.authorityOwner ?? (e.seq > inst.log.length ? r.by : runnerAt(inst.log, e.seq))) as string | undefined;
   const lease = e.authority as Authority | undefined;
-  const stale = e.op === 'wake' ? !lease || !sameAuthority(inst, lease) : epoch !== r.epoch;
+  const stale = e.op === 'wake' ? !lease || !sameAuthority(inst, lease, t, settings, us) : epoch !== r.epoch;
   if ((e.seq < line && e.seq <= readAt(inst, line)) || (stale && e.seq <= seenBefore(inst))) return undefined;
   const sameSeries = !e.inst || (() => { try { return instance(e.inst as string).seriesId === inst.seriesId; } catch { return false; } })();
   const word = e.seq < line || e.note || e.informs || stale ? 'note'
@@ -1383,14 +1383,15 @@ export function recover() {
 
 // Whether a login of `who`'s that expired holds an instance's runs: the instance is open and theirs, a run of theirs met it since
 // the last assign, they haven't unticked or stopped using it since, and no sign-in woke it since.
-export function held(inst: Instance, login: string, who: string, ticked = true): boolean {
-  const r = ownerOf(inst);
-  if (inst.doc.status !== 'open' || r.by !== who) return false;
+export function held(inst: Instance, login: string, who: string, ticked = true, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): boolean {
+  if (inst.doc.status !== 'open') return false;
+  const r = ownerOf(inst, t, settings);
+  if (r.by !== who) return false;
   if (ticked && !['entra', 'openrouter'].includes(login) && !r.logins.some(t => t === login || t.startsWith(`${login}:`))) return false;
   if (ticked && login === 'openrouter' && !logins(who).find(l => l.id === 'openrouter')?.enabled) return false;
   const hit = inst.log.findLast(e => e.op === 'expired' && !e.left && e.login === login && e.runner === who);
   const run = hit?.run && inst.log.find(e => e.op === 'run' && e.run === hit.run), lease = (hit?.authority ?? (run && run.authority)) as Authority | undefined;
-  return !!hit && !!lease && sameAuthority(inst, lease) && !inst.log.some(e => e.seq > hit.seq && ((e.op === 'wake' && e.login === login) || standing(inst, e)?.starts));
+  return !!hit && !!lease && sameAuthority(inst, lease, t, settings, us) && !inst.log.some(e => e.seq > hit.seq && ((e.op === 'wake' && e.login === login) || standing(inst, e, inst.log.length, t, settings, us)?.starts));
 }
 
 // An open instance whose run met its runner's expired login carries on when they sign in to it again, or stop using an expired key.
