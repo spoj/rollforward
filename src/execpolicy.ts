@@ -323,7 +323,7 @@ export function validateAndNormalizeApprovalScope(
   }
   const action = obj.action.trim()
   if (!CANONICAL_SCOPE_ACTIONS.has(action)) {
-    throw new HttpError(400, `unsupported execpolicy action: ${obj.action}`)
+    throw new HttpError(400, `unsupported execpolicy action: ${obj.action} (supported: ${[...CANONICAL_SCOPE_ACTIONS].join(', ')})`)
   }
 
   let maxUses = 1

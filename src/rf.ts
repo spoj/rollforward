@@ -19,8 +19,14 @@ rf comment --mine [--json]
   In TEXT, [name](PATH) links a file and ![name](PATH) shows an image. Link a comment with cN, [name](#cN), or
   [name](../<label>#cN) for another instance. - reads TEXT from stdin.
   In your own instance, --ask asks for information and --propose asks for approval to act. Either waits on --to EMAIL,
-  else the series owner. --scope JSON attaches a structured execpolicy approval scope (action, exact target/domains/sql,
-  maxUses) to a proposal; the server validates it and shows the exact terms to the human signer.
+  else the series owner. --scope JSON attaches a structured execpolicy approval scope to a proposal (owner-only signoff;
+  omit --to or pass the series owner). Supported actions and required fields:
+    graph:sendMail: { "action", "domains": ["example.com"] } (1..16 exact ASCII domains, no wildcards)
+    databricks:sql: { "action", "sql": "..." } (optional "parameters", "warehouseId", "catalog", "schema")
+    e1_ais_write:   { "action", "target": "<E1 form name>" } (optional "host", "port", "site" or "connection")
+    graph:file_delete | graph:excel_write | sharepoint_destructive_write | http_delete:
+      { "action", "target": "<exact URL path>" } (optional "host", "port", "site" or "connection")
+  All scopes accept optional "maxUses" (1..20, default 1) and "connection" (not alongside "site"); server sets workspace.
   Before acting on an approval, use git diff
   against the signoff commit to check that what you use is unchanged. Comments are not proposal decisions.
   --request marks a series-level request to propose, not authority to act. --for links a proposal to the note it addresses.

@@ -973,3 +973,15 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
     mockOr.close();
   }
 });
+
+test('unsupported execpolicy action 400 error lists all supported canonical actions', () => {
+  assert.throws(
+    () => validateAndNormalizeApprovalScope({ action: 'bogus_action' }, { workspace: 'ws1' }),
+    (err: any) => err.status === 400
+      && /supported:/.test(err.message)
+      && /graph:sendMail/.test(err.message)
+      && /databricks:sql/.test(err.message)
+      && /e1_ais_write/.test(err.message)
+      && /http_delete/.test(err.message),
+  );
+});
