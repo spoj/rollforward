@@ -124,6 +124,49 @@ Run the image under podman, as a systemd service. The image is the agent image, 
 
   Then `systemctl --user enable --now rollforward-update.timer`; `journalctl --user -u rollforward-update` shows what it did. It restarts the server as above; `OnCalendar=*-*-* 02:00` in place of the two lines above updates at night only.
 
+## Upgrading to v0.13.0 (Manual)
+
+`v0.13.0` is a `Manual:` release: it upgrades the on-disk layout to **Storage v2** (`AUTHORITY_FORMAT` `version: 2`, `minReader: "0.13.0"`, moving `instances/<id>/` into `series/<sid>/content/<label>/` and `series/<sid>/deleted/<id>/`, moving `series/<sid>/notes/` to `series/<sid>/content/.notes/`, writing authoritative `events/<id>/meta.json`, and mounting `series/<sid>/.pylib` at `/pylib`), freezes closed instances (renaming a closed instance returns 409), and replaces `abandon`/`correct` with free-text post-close outcomes (`POST /api/instances/:id/outcome`, `rf outcome`). Because the tag carries a `Manual:` line, automatic updates pause until an operator performs this manual cutover. Do not point `v0.13.0` at a v1 data root, or `v0.12.x` at a converted v2 copy.
+
+### Pre-cutover checks (while v0.12.x is running)
+
+1. **Check for hardcoded `.pylib` paths:** `.pylib` moves out of `/work/<workspace>/<series>/.pylib` to `/pylib` (`PYTHONPATH=/pylib`, `PIP_TARGET=/pylib`). Grep live skills and active instance `working/` scripts/process files for `../.pylib` or `/.pylib` references so they can be updated if needed.
+2. **Prepare the v0.13.0 checkout and agent image** (or container image) beside the running v0.12.x deployment, keeping the v0.12.x checkout intact for rollback.
+
+### Offline stopped-copy migration
+
+1. **Pause updates, drain, and stop v0.12.x:**
+   - Stop the updater timer and any active update job: `systemctl --user disable --now rollforward-update.timer && systemctl --user stop rollforward-update.service`.
+   - Drain the server (`SIGUSR2` → wait for `GET /drained` to return 200), then stop `rollforward`. Keep all writers stopped until cutover or rollback completes.
+2. **Make an isolated stopped copy (`COPY`) of `DATA_ROOT` (`ORIGINAL`):**
+   - Copy `ORIGINAL` to a separate directory `COPY` on a single filesystem (preserving owner, permissions, and keys; use reflink copy where supported, never hard links to `ORIGINAL`). Leave `ORIGINAL` completely untouched as the rollback snapshot.
+3. **Dry-run preflight and review legacy abandoned instances:**
+
+       node scripts/migrate-storage-v2.ts "$ORIGINAL" "$COPY" --dry-run
+
+   - Preflight verifies that `ORIGINAL` and `COPY` are distinct directories on one filesystem with no nested mountpoints, no symlinks on metadata, no `.tmp/` entries, no stale `.git/*.lock` files, no `.git/{objects/info/alternates,config,gitdir}` references to `instances/`, valid v1 `.rf/tree.json` and metadata/logs, and valid unique `folderName()` labels for every non-deleted instance.
+   - **Review the full list of legacy `abandoned` instances printed by `--dry-run`.** In v0.13.0, legacy abandoned instances move into `content/<label>/` and become readable alongside closed instances (`delete` is the only hiding primitive). If any legacy abandoned instance contains sensitive material that should stay hidden, start `v0.12.x` on `ORIGINAL`, delete those instances with `rf delete` or **Delete…**, stop `v0.12.x` again, discard `COPY`, and re-copy from `ORIGINAL`.
+4. **Apply the migration to `COPY`:**
+
+       node scripts/migrate-storage-v2.ts "$ORIGINAL" "$COPY" --apply
+
+   - There is **no resume state**. If `--apply` fails or is interrupted at any point, delete `COPY` completely and start again from a fresh copy of `ORIGINAL`.
+   - On success, `instances/` is removed, every series has `content/<label>/`, `content/.check/working/` (`0555`), `content/.notes/` (if notes existed), `deleted/<id>/` (if any deleted holes existed), `events/<id>/meta.json`, untouched git-clean closed repos, and `.rf/tree.json` at `version: 2, minReader: "0.13.0", state: "complete"`.
+5. **Read-only smoke check with `--verify-only`:**
+   - Start `v0.13.0` pointing at `COPY` with `--verify-only` appended after the port (with the same keys and environment). In `v0.13.0`, `--verify-only` is strictly read-only: it never writes, truncates, or repairs, and exits non-zero if any startup repair would be needed.
+   - With an existing authenticated admin token, verify `GET /me` (`version: "v0.13.0"`, `verifyOnly: true`), `/api`, `/api/status`, closed instances, outcomes, and `rf pull` using `@rfany/rf@0.21.0`.
+6. **Cutover and CLI promotion:**
+   - Stop the `--verify-only` process, point the service at `COPY` without `--verify-only`, and start `v0.13.0`.
+   - Verify `GET /me` reports `v0.13.0` without `verifyOnly`, check a live page load and an instance view, then re-enable `rollforward-update.timer`.
+   - After activation is verified, promote `@rfany/rf@0.21.0` to `latest` from an authenticated npm workstation (`npm dist-tag add @rfany/rf@0.21.0 latest`).
+
+### Rolling back from v0.13.0
+
+- Stop the updater timer and stop the `v0.13.0` service.
+- Keep `COPY` preserved for inspection (do not overwrite `ORIGINAL`).
+- Point the service back at the untouched `ORIGINAL` `DATA_ROOT` and check out `v0.12.x` (with its matching keys and environment), then start `rollforward` and verify `/me`.
+- If `@rfany/rf@0.21.0` was already promoted to `latest`, restore the previous `0.20.x` `latest` dist-tag so clients match `v0.12.x`.
+
 ## Going back past v0.9.0
 
 v0.9.0 migrates `.rf/wakes.json` to `version: 2` (storing an explicit per-wake `request: true | false` flag and stripping legacy `authority`/`initiator` snapshots), after backing up `.rf/` on startup. Rolling back to v0.8.13 is degraded, not seamless:
