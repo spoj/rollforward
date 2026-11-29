@@ -25,9 +25,9 @@ let dir = '';
 // What changed, for the page's event stream: an instance's id, or "tree" for anything in .rf/ such as names, wakes or logins.
 export const changes = new EventEmitter().setMaxListeners(0);
 
-export function initSystem(root: string) {
+export function initSystem(root: string, readOnly = false) {
   dir = join(root, '.rf');
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!readOnly) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
 // Its objects have no prototype, so a key a request names, such as __proto__ or constructor, finds nothing that isn't there.

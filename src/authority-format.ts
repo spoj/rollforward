@@ -3,18 +3,20 @@ import { join } from 'node:path';
 import { messagesFile } from './message-store.ts';
 import { replaceFile, type Tree } from './system.ts';
 
-export const AUTHORITY_FORMAT = { format: 'rollforward-series-owner', version: 1, minReader: '0.8.0', state: 'complete' } as const;
+export const AUTHORITY_FORMAT = { format: 'rollforward-series-owner', version: 2, minReader: '0.13.0', state: 'complete' } as const;
 
 export function authorityTree(data: any): Tree {
-  if (data?.format === AUTHORITY_FORMAT.format && data.version === AUTHORITY_FORMAT.version) {
-    if (data.state !== 'complete') throw new Error('incomplete data conversion: restore the original and convert a fresh stopped copy');
-    if (data.minReader !== AUTHORITY_FORMAT.minReader) throw new Error('incompatible message format: convert a stopped v0.7.9 copy with scripts/migrate-messages.ts');
+  if (data?.format === AUTHORITY_FORMAT.format) {
+    if (data.version === 1) throw new Error('storage v1 data: convert a stopped copy with scripts/migrate-storage-v2.ts');
+    if (data.version !== AUTHORITY_FORMAT.version) throw new Error('incompatible storage version: convert a stopped copy with scripts/migrate-storage-v2.ts');
+    if (data.state !== 'complete') throw new Error('incomplete data conversion: delete the copy and re-run scripts/migrate-storage-v2.ts on a fresh stopped copy');
+    if (data.minReader !== AUTHORITY_FORMAT.minReader) throw new Error('incompatible storage format: convert a stopped copy with scripts/migrate-storage-v2.ts');
   }
   if (data?.format !== AUTHORITY_FORMAT.format || data.version !== AUTHORITY_FORMAT.version || data.minReader !== AUTHORITY_FORMAT.minReader || data.state !== 'complete'
     || 'workspaces' in data || 'series' in data || !data.tree || typeof data.tree !== 'object' || Array.isArray(data.tree)
     || !data.tree.workspaces || typeof data.tree.workspaces !== 'object' || Array.isArray(data.tree.workspaces)
     || !data.tree.series || typeof data.tree.series !== 'object' || Array.isArray(data.tree.series))
-    throw new Error('legacy data: convert it to series owners first (docs/deploy.md)');
+    throw new Error('legacy data: convert it with scripts/migrate-storage-v2.ts (docs/deploy.md)');
   for (const [id, w] of Object.entries(data.tree.workspaces) as [string, any][]) {
     if (!/^[\w-]+$/.test(id) || !w || typeof w.name !== 'string' || !Array.isArray(w.owners) || !w.owners.every((p: unknown) => typeof p === 'string')
       || !Array.isArray(w.members) || !w.members.every((p: unknown) => typeof p === 'string'))
@@ -27,10 +29,11 @@ export function authorityTree(data: any): Tree {
   return data.tree;
 }
 
-export function checkAuthorityFormat(root: string): void {
+export function checkAuthorityFormat(root: string, readOnly = false): void {
   const path = join(root, '.rf', 'tree.json');
   if (!existsSync(path)) {
-    if (existsSync(root) && readdirSync(root).length) throw new Error('legacy data: convert it to series owners first (docs/deploy.md)');
+    if (existsSync(root) && readdirSync(root).length) throw new Error('legacy data: convert it with scripts/migrate-storage-v2.ts (docs/deploy.md)');
+    if (readOnly) throw new Error('cannot initialize an empty data root in --verify-only mode');
     mkdirSync(join(root, '.rf'), { recursive: true, mode: 0o700 });
     const tree = { workspaces: {}, series: {} };
     replaceFile(path, JSON.stringify({ ...AUTHORITY_FORMAT, state: 'incomplete', tree }));

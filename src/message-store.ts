@@ -10,8 +10,10 @@ export const instanceMessage = (e: Entry) => ['comment', 'signoff', 'reject', 'w
 export const seriesNote = (op: string) => ['note', 'taken', 'aside'].includes(op);
 export const unprojectedMessage = (op: string) => ['request', 'request-decision', 'dismiss-note', 'note-verdict'].includes(op);
 export const eventsFile = (dir: string, instance: string) => join(dir, 'events', instance, 'events.jsonl');
+export const eventsMetaFile = (dir: string, instance: string) => join(dir, 'events', instance, 'meta.json');
 export const messagesFile = (dir: string) => join(dir, 'messages.jsonl');
-export const notesFile = (dir: string) => join(dir, 'notes', 'log.jsonl');
+export const notesDir = (dir: string) => join(dir, 'content', '.notes');
+export const notesFile = (dir: string) => join(dir, 'content', '.notes', 'log.jsonl');
 export const messageFloor = (dir: string) => join(dir, 'messages.floor');
 export const jsonLines = (entries: readonly unknown[]) => entries.map(e => safeEntryJson(e) + '\n').join('');
 export function safeEntryJson(value: unknown): string {
@@ -214,48 +216,73 @@ export function projectNotes(where: string, messages: readonly StoredMessage[]):
   return notes;
 }
 
+let readOnlyStore = false;
+export function setMessageStoreReadOnly(readOnly: boolean) { readOnlyStore = readOnly; }
+
 // Only the materialization may fail after a source write. Keep the accepted entry in memory and rebuild the projection on its next use.
 export class Projection {
   private dirty = true;
-  readonly path: string;
+  private readonly getPath: () => string;
   entries: Entry[];
-  constructor(path: string, entries: Entry[]) {
-    this.path = path;
+  constructor(path: string | (() => string), entries: Entry[]) {
+    this.getPath = typeof path === 'function' ? path : () => path;
     this.entries = entries;
+  }
+
+  get path(): string { return this.getPath(); }
+
+  markClean() { this.dirty = false; }
+
+  needsSync(): boolean {
+    if (!this.dirty) return false;
+    const path = this.path;
+    const st = lstatSync(path, { throwIfNoEntry: false });
+    if (!this.entries.length && !st) return false;
+    const text = jsonLines(this.entries);
+    const current = st?.isFile() && readFileSync(path);
+    let matches = Boolean(current && current.equals(Buffer.from(text)));
+    // The old log may have different JSON spacing; a matching projection shouldn't change what Git sees.
+    if (current && !matches) {
+      try { matches = jsonLines(parseLines(path, current)) === text; } catch { /* a broken projection is rebuilt */ }
+    }
+    return !matches;
   }
 
   sync() {
     if (!this.dirty) return;
-    const st = lstatSync(this.path, { throwIfNoEntry: false });
+    const path = this.path;
+    const st = lstatSync(path, { throwIfNoEntry: false });
     if (this.entries.length || st) {
       const text = jsonLines(this.entries);
-      const current = st?.isFile() && readFileSync(this.path);
-      let matches = current && current.equals(Buffer.from(text));
+      const current = st?.isFile() && readFileSync(path);
+      let matches = Boolean(current && current.equals(Buffer.from(text)));
       // The old log may have different JSON spacing; a matching projection shouldn't change what Git sees.
       if (current && !matches) {
-        try { matches = jsonLines(parseLines(this.path, current)) === text; } catch { /* a broken projection is rebuilt */ }
+        try { matches = jsonLines(parseLines(path, current)) === text; } catch { /* a broken projection is rebuilt */ }
       }
       if (!matches) {
-        mkdirSync(dirname(this.path), { recursive: true });
-        replaceFile(this.path, text);
+        if (readOnlyStore) throw new Error(`${path}: projection out of sync in read-only mode`);
+        mkdirSync(dirname(path), { recursive: true });
+        replaceFile(path, text);
       }
     }
     this.dirty = false;
   }
 
   update(update: Entry | Entry[]) {
+    const path = this.path;
     const incremental = !this.dirty && !Array.isArray(update);
     if (Array.isArray(update)) this.entries = update;
     else this.entries.push(update);
     this.dirty = true;
     try {
       if (incremental) {
-        mkdirSync(dirname(this.path), { recursive: true });
-        appendLine(this.path, JSON.stringify(update), 0o600);
+        mkdirSync(dirname(path), { recursive: true });
+        appendLine(path, JSON.stringify(update), 0o600);
         this.dirty = false;
       } else this.sync();
     } catch (e) {
-      console.error(`${this.path}: projection needs repair (${(e as NodeJS.ErrnoException).code ?? 'write failed'})`);
+      console.error(`${path}: projection needs repair (${(e as NodeJS.ErrnoException).code ?? 'write failed'})`);
     }
   }
 }
@@ -303,7 +330,7 @@ export const messagesAt = (dir: string): readonly StoredMessage[] => book(dir).m
 export const noteEntries = (dir: string): readonly Entry[] => book(dir).notes.entries;
 export const syncNotes = (dir: string) => book(dir).notes.sync();
 
-export function instanceProjection(dir: string, instance: string, path: string, log?: Entry[]) {
+export function instanceProjection(dir: string, instance: string, path: string | (() => string), log?: Entry[]) {
   const b = book(dir), source = eventsFile(dir, instance);
   const p = new Projection(path, log ?? projectInstance(source, readEntries(source), b.byInstance.get(instance) ?? []));
   b.live.set(instance, p);

@@ -5,7 +5,7 @@ import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSyn
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
-import { syncInstanceLog } from './store.ts';
+import { instanceDirOf, syncInstanceLog } from './store.ts';
 
 // Each run's end, each sign-off, each Close, each rf commit and each upload or comment that starts no run commits the whole instance
 // folder to its own repository, .git in the folder, which only the server writes and runs read. The server reads every file itself
@@ -25,10 +25,10 @@ const queue = new Map<string, Promise<unknown>>();
 
 // A closed instance's history no longer grows, so its objects go into one pack instead of a file each, and what a failed commit
 // left behind goes.
-export function pack(dir: string) {
-  if (gone.has(dir)) return Promise.reject(new Error('the instance was deleted, with its history'));
-  const next = (queue.get(dir) ?? Promise.resolve()).then(() => git(dir, 'gc', '-q', '--prune=now'));
-  queue.set(dir, next.catch(() => {}));
+export function pack(id: string) {
+  if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
+  const next = (queue.get(id) ?? Promise.resolve()).then(() => git(instanceDirOf(id) ?? id, 'gc', '-q', '--prune=now'));
+  queue.set(id, next.catch(() => {}));
   return next;
 }
 
@@ -36,24 +36,25 @@ export function pack(dir: string) {
 // When `guard` is supplied, the commit is built on a private staging ref and published to refs/heads/main
 // synchronously only if `guard.allow()` passes, immediately followed by `guard.onPublished?.(hash)`.
 export type CommitGuard = { allow: () => void; onPublished?: (hash: string) => void };
-export function commit(dir: string, who: Who, message: string, after?: Promise<unknown>, guard?: CommitGuard): Promise<string> {
-  if (gone.has(dir)) return Promise.reject(new Error('the instance was deleted, with its history'));
-  const next = (queue.get(dir) ?? Promise.resolve()).then(() => after).then(() => {
-    syncInstanceLog(dir);
+export function commit(id: string, who: Who, message: string, after?: Promise<unknown>, guard?: CommitGuard): Promise<string> {
+  if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
+  const next = (queue.get(id) ?? Promise.resolve()).then(() => after).then(() => {
+    syncInstanceLog(id);
+    const dir = instanceDirOf(id) ?? id;
     return snapshot(dir, who, message, guard);
   });
-  queue.set(dir, next.catch(() => {}));
+  queue.set(id, next.catch(() => {}));
   return next;
 }
 
 // Once the folder's commits queued so far are done.
-export const committed = (dir: string) => queue.get(dir);
+export const committed = (id: string) => queue.get(id);
 
 // A deleted instance's folder takes no more commits or packing; its history can go once those already queued have finished.
 const gone = new Set<string>();
-export function forget(dir: string): Promise<unknown> {
-  gone.add(dir);
-  return queue.get(dir) ?? Promise.resolve();
+export function forget(id: string): Promise<unknown> {
+  gone.add(id);
+  return queue.get(id) ?? Promise.resolve();
 }
 
 // The names git refuses, as its verify_path() does with core.protectNTFS, its default: .git in any case, or its short name git~1,

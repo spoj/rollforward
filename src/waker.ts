@@ -3,7 +3,7 @@ import { freemem } from 'node:os';
 import { closeSync, existsSync, fstatSync, mkdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
-import { agentsFile, closedBefore, createInstance, HttpError, instance, instanceDir, instances, instancesBySeries, labels, newId, openFile, seriesDir, type Entry, type Instance } from './store.ts';
+import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, seriesDir, type Entry, type Instance } from './store.ts';
 import { pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, type Snapshot } from './indexes.ts';
@@ -19,7 +19,7 @@ import { grants, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, openNotes, type Note } from './messages.ts';
-import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
+import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
 const LIMIT_MS = Number(process.env.RF_LIMIT_MIN ?? 120) * 60_000;
@@ -52,7 +52,7 @@ const retiring = new Set<Active>();
 
 type Check = { id: string; wake: Wake; seriesId: string; label?: string; inst?: Instance; authority: Authority; token: string; cancel: AbortController; signal?: AbortSignal; view?: View; indexes?: Snapshot; indexCut?: AbortController; ended?: Promise<void> };
 const checking = new Map<string, Check>();
-const busy = (series: string) => active.has(series) || checking.has(series);
+export const busy = (series: string) => active.has(series) || checking.has(series);
 
 function sees(i: Instance, t = tree()) {
   const r = ownerOf(i), owner = asPerson(r.by);
@@ -164,7 +164,10 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   let remaining = 64 * 1024 * 1024, chunk: Buffer | undefined;
   const files = (e: Entry) => visibleInstanceFiles(e, inst.id, id => id === inst.id || paths.has(id)).filter(f => {
     const { inst: id, path, sha256 } = typeof f === 'string' ? { inst: inst.id, path: f, sha256: undefined } : f;
-    const fd = openFile(instanceDir(id), path);
+    let target: Instance;
+    try { target = instance(id); } catch { return false; }
+    if (target.hole) return false;
+    const fd = openFile(target.dir, path);
     if (fd === undefined) return false;
     try {
       if (sha256 === undefined) return true;
@@ -237,13 +240,13 @@ function seriesView(seriesId: string, lease: Authority, cwdInst?: Instance, targ
     return [`${at(id)}/${i.label}`, i.id];
   })));
   const agents = [...new Set(series.map(id => t.series[id].workspace))].map(w => [agentsFile(w), `/work/${t.workspaces[w].name}/AGENTS.md`] as [string, string]);
-  const noting = series.filter(id => !t.series[id].single || existsSync(join(seriesDir(id), 'notes'))).map(id => {
+  const noting = series.filter(id => !t.series[id].single || existsSync(notesDir(seriesDir(id)))).map(id => {
     const dir = seriesDir(id);
     syncNotes(dir);
-    return [join(dir, 'notes'), `${at(id)}/.notes`] as [string, string];
+    return [notesDir(dir), `${at(id)}/.notes`] as [string, string];
   });
   const target = cwdInst ? `${at(seriesId)}/${cwdInst.label}` : `${at(seriesId)}/${targetLabel ?? 'next'}`;
-  const ro: [string, string][] = [[agentsFile(), '/work/AGENTS.md'], ...agents, ...noting, ...Object.entries(names).map(([path, id]) => [instanceDir(id), path] as [string, string])];
+  const ro: [string, string][] = [[agentsFile(), '/work/AGENTS.md'], ...agents, ...noting, ...Object.entries(names).map(([path, id]) => [instance(id).dir, path] as [string, string])];
   if (!cwdInst && emptyWorking) ro.push([emptyWorking, `${target}/working`]);
   return {
     instance: target,
@@ -302,7 +305,7 @@ async function begin(inst: Instance, tried: Set<Instance>) {
   tried.add(inst);
   // No replacement writer starts until every old process and browser of this series has retired.
   await Promise.all([...retiring].filter(a => a.inst.seriesId === inst.seriesId).map(a => a.ended));
-  await committed(inst.dir);
+  await committed(inst.id);
   const series = inst.seriesId;
   if ([...retiring].some(a => a.inst.seriesId === series)) return begin(inst, tried);
   const lastRun = inst.log.findLast(e => e.op === 'run');
@@ -484,7 +487,7 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
   if (!a.run && !a.ready) rmSync(join(rfDir(), 'runs', a.token), { recursive: true, force: true });
   const stopped = !a.run && !a.ready ? undefined : end(a.token, a.run ?? a.ready!);
   const closed = Promise.all([closing, stopped]);
-  const committed = commit(a.inst.dir, AGENT, commitSubject(a.n, error), closed).catch(e => a.inst.append('server', 'commit', { run: a.n, error: e.message }));
+  const committed = commit(a.inst.id, AGENT, commitSubject(a.n, error), closed).catch(e => a.inst.append('server', 'commit', { run: a.n, error: e.message }));
   retiring.add(a);
   a.ended = Promise.all([closed, committed]).finally(() => {
     retiring.delete(a);
@@ -540,7 +543,7 @@ export async function retireSeries(seriesId: string) {
   }
   await Promise.all([...runs.map(a => finishRun(a, true, CUT.authority)), check?.ended]);
   await Promise.all([...retiring].filter(a => a.inst.seriesId === seriesId).map(a => a.ended));
-  await Promise.all(instances(seriesId).filter(i => !i.hole).map(i => committed(i.dir)));
+  await Promise.all(instances(seriesId).filter(i => !i.hole).map(i => committed(i.id)));
 }
 
 function cut(a: Active, why: string) {
@@ -584,7 +587,7 @@ export async function remove(inst: Instance, by: string, fields: () => Record<st
     || (r.series === inst.seriesId && (task || !r.target && r.label === inst.label))) delete w.requests[id];
   delete w.fired[inst.id];
   saveWakes(w);
-  const commits = forget(inst.dir), deleted = inst.markDeleted(by, fields());
+  const commits = forget(inst.id), deleted = inst.markDeleted(by, fields());
   act(by, { method: 'POST', path: `/api/instances/${inst.id}/delete`, deleted: `${named(t, inst.seriesId)}/${inst.label}` });
   await Promise.all([...[...retiring].filter(a => a.inst === inst).map(a => a.ended), ...checks.map(c => c.ended), commits]);
   inst.clear();
@@ -646,7 +649,7 @@ export function correct(inst: Instance, by: string, c: { kind: string; item?: st
   const f = c.see?.append(by, 'corrected', { ...run, inst: inst.id, label: inst.label, seq: e.seq, kind: c.kind, ...(c.item && { item: c.item }) });
   const who = by === 'agent' ? AGENT : { name: users()[by]?.name ?? by, email: by };
   for (const [i, m, x] of [[inst, `Correction: ${c.item ?? inst.label} is ${c.kind}${c.see ? `, see ${c.see.label}` : ''}`, e], [c.see, `Corrected: ${inst.label}${c.item ? ` ${c.item}` : ''} is ${c.kind}`, f]] as const)
-    if (i?.doc.status === 'closed') commit(i.dir, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
+    if (i?.doc.status === 'closed') commit(i.id, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
   return e;
 }
 
@@ -951,7 +954,7 @@ function currentCheck(c: Check, w = wakes(), t = tree()) {
     if (instances(seriesId).filter(i => i.doc.status === 'open').length >= MAX_OPEN) return false;
     // If any instance with the target label now exists (open, closing, closed, abandoned, or deleted),
     // invalidate this missing-target check so fire() re-resolves against the real instance.
-    if (c.label && labels(seriesId).some(l => l.label === c.label)) return false;
+    if (c.label && instances(seriesId).some(i => !i.hole && i.label === c.label)) return false;
   }
   const reachable = [seriesId, ...reach(t, seriesId)];
   return !c.view || Object.values(c.view.series).every(id => reachable.includes(id));
@@ -1035,7 +1038,7 @@ async function checkWake(c: Check, from: string) {
     const liveWake = w.pending[id];
     if (!liveWake || !currentCheck(c, w)) {
       retryAgainstTarget = !inst && !!liveWake && !!c.label
-        && labels(seriesId).some(l => l.label === c.label && !instance(l.id).closing);
+        && instances(seriesId).some(i => !i.hole && i.label === c.label && !i.closing);
       return;
     }
     const forced = at >= deadline || (budget.aborted && expires === deadline);
@@ -1143,7 +1146,7 @@ export function fire() {
         continue;
       }
       const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
-      const known = t.series[target] ? labels(target).find(l => l.label === label)?.id : target, knownInst = known ? instance(known) : undefined;
+      const known = t.series[target] ? instances(target).find(i => !i.hole && i.label === label)?.id : target, knownInst = known ? instance(known) : undefined;
       // Defer without consuming or advancing the wake while a close/abandon is still committing or packing.
       if (knownInst?.closing) continue;
       // Where the run that set it is now, though it was renamed or moved since.
@@ -1365,7 +1368,7 @@ export function recover() {
       const held = Math.max(inst.log.findLast(e => e.op === 'authority')?.seq ?? 0, inst.log.findLast(e => e.op === 'interrupt')?.seq ?? 0);
       const lease = run.authority as Authority | undefined;
       if (lease?.autonomous && ownerOf(inst).consent?.autonomous && sameAuthority(inst, lease) && (held < run.seq || pending(inst, held).length)) inst.append('server', 'wake', { reason: `A restart cut run ${run.run}; carry on`, from: 'server', cause: done.seq, initiator: run.initiator, authority: lease, recovery: { run: run.run, reason: CUT.restart } });
-      commit(inst.dir, AGENT, `Run ${run.run}: ${CUT.restart}`).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
+      commit(inst.id, AGENT, `Run ${run.run}: ${CUT.restart}`).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
     }
     kick(inst);
   }
