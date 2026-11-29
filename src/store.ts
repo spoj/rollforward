@@ -103,6 +103,7 @@ export function wipe(path: Buffer) {
 export type Item = { id: string; name: string; kind: 'input' | 'step' | 'output'; file: string | null; from?: string[]; headline?: string; source?: string; destination?: string };
 export type Doc = { rev: number; status: 'open' | 'closed' | 'deleted'; items: Item[] };
 export type Entry = { seq: number; at: string; by: string; op: string; [k: string]: unknown };
+export type Outcome = { seq: number; at: string; by: string; run?: number; text: string; item?: string; ref?: string; see?: { inst: string; label: string; thread?: string } };
 
 export class HttpError extends Error {
   status: number;
@@ -513,7 +514,8 @@ export function instancesBySeries(): (seriesId: string) => Instance[] {
 }
 
 // The closed instances of its series before it, by label: the examples it rolls forward from.
-export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
+// Legacy abandoned instances are excluded from roll-forward examples.
+export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && !i.isLegacyAbandoned() && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
 
 // A workspace's, a series' or an instance's name is a folder's in a run's view, which holds 255 bytes: one over 200 is refused, leaving
 // room for a number freeName() adds.
@@ -659,13 +661,52 @@ export class Instance {
     return this.log[0]?.op === 'delete';
   }
 
+  isLegacyAbandoned(): boolean {
+    if (this.hole) return false;
+    const terminal = this.log.findLast(e => e.seq > this.copiedSeq && (e.op === 'close' || e.op === 'abandon'));
+    return terminal?.op === 'abandon';
+  }
+
+  // Post-close free-text outcome annotations since the latest duplication, projecting legacy correction and abandon ops on read.
+  outcomes(): Outcome[] {
+    if (this.hole) return [];
+    const out: Outcome[] = [];
+    for (const e of this.log) {
+      if (e.seq <= this.copiedSeq) continue;
+      if (e.op === 'outcome') {
+        out.push({
+          seq: e.seq, at: e.at, by: e.by,
+          ...(typeof e.run === 'number' && { run: e.run }),
+          text: String(e.text ?? ''),
+          ...(typeof e.item === 'string' && { item: e.item }),
+          ...(typeof e.ref === 'string' && { ref: e.ref }),
+          ...(e.see && typeof e.see === 'object' ? { see: e.see as { inst: string; label: string; thread?: string } } : {}),
+        });
+      } else if (e.op === 'correction') {
+        const raw = String(e.text ?? '');
+        const text = typeof e.kind === 'string' && e.kind ? `${e.kind}: ${raw}` : raw;
+        out.push({
+          seq: e.seq, at: e.at, by: e.by,
+          ...(typeof e.run === 'number' && { run: e.run }),
+          text,
+          ...(typeof e.item === 'string' && { item: e.item }),
+          ...(typeof e.ref === 'string' && { ref: e.ref }),
+          ...(e.see && typeof e.see === 'object' ? { see: e.see as { inst: string; label: string; thread?: string } } : {}),
+        });
+      } else if (e.op === 'abandon') {
+        out.push({ seq: e.seq, at: e.at, by: e.by, text: 'abandoned' });
+      }
+    }
+    return out;
+  }
+
   append(by: string, op: string, fields: Record<string, unknown> = {}): Entry {
     // Nothing more is said of a deleted instance, such as by a run its deletion cut, as it ends.
     if (this.hole) return { seq: 0, at: new Date().toISOString(), by, op, ...fields };
     const s = ['upload', 'comment', 'signoff', 'reject'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
     const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === tree().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
     if (instanceMessage(e)) return appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;
-    appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, ['close', 'abandon'].includes(op));
+    appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, op === 'close');
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
     this.projection.update(e);
     changes.emit('change', this.id);
@@ -708,18 +749,27 @@ export class Instance {
     return this.log.filter(e => e.seq > from && e.op === 'comment' && e.by === 'agent' && e.ask && !answered(this.log, e, this.log.length, owner));
   }
 
-  // Closing makes the instance the period's record and an example for the next, approving nothing: the asks still waiting are
-  // accepted as the agent said it did them. It commits the folder in the series owner's name. Status stays 'open' while `closing`
-  // holds the write lock, and flips to 'closed' only once the durable close event lands.
-  async close(by: Who, quiet = false, allow?: () => void) {
+  // Closing freezes the instance (open -> closed), approving nothing: the asks still waiting are accepted as the agent said it did
+  // them. It commits the folder in the caller's name. Status stays 'open' while `closing` holds the write lock, and flips to
+  // 'closed' only once the durable close event lands.
+  async close(
+    by: Who,
+    opts: boolean | { quiet?: boolean; skipFileCheck?: boolean; allow?: () => void } = false,
+    allowArg?: () => void,
+  ) {
+    const quiet = typeof opts === 'boolean' ? opts : !!opts.quiet;
+    const skipFileCheck = typeof opts === 'boolean' ? false : !!opts.skipFileCheck;
+    const allow = typeof opts === 'boolean' ? allowArg : (opts.allow ?? allowArg);
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.closing = true;
     try {
       await committed(this.id);
-      for (const i of this.doc.items) if (i.file !== null) {
-        const fd = openFile(this.dir, i.file);
-        if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
-        closeSync(fd);
+      if (!skipFileCheck) {
+        for (const i of this.doc.items) if (i.file !== null) {
+          const fd = openFile(this.dir, i.file);
+          if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
+          closeSync(fd);
+        }
       }
       const hash = await commit(this.id, by, `Close ${this.label}`);
       await pack(this.id);
@@ -732,26 +782,6 @@ export class Instance {
     } finally {
       this.closing = false;
     }
-  }
-
-  async abandon(by: string, guard?: () => boolean): Promise<boolean> {
-    this.closing = true;
-    try {
-      await committed(this.id);
-    } finally {
-      this.closing = false;
-    }
-    if (this.hole) throw new HttpError(409, `${this.label} was deleted`);
-    if (guard && !guard()) return false;
-    this.doc.status = 'closed';
-    try {
-      this.append(by, 'abandon');
-    } catch (e) {
-      if (!this.hole) this.doc.status = 'open';
-      throw e;
-    }
-    this.save();
-    return true;
   }
 
   // The tombstone precedes waiting for runs and commits: a restart finishes clearing the folder.

@@ -134,9 +134,9 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)], sites = websitesOf(by);
   const offers = new Map(logins(by).flatMap(l => l.offers.map(o => [o.id, o.name])));
   const delegated = (l: string) => l.startsWith('web:') && sites[l.slice(4)] ? `${l} at ${sites[l.slice(4)].url}` : offers.has(l) ? `${l} (${offers.get(l)})` : l;
-  // The corrections on the instances before it, so an error isn't rolled forward.
-  const fixed = !first ? [] : closedBefore(inst).flatMap(i => i.log.filter(e => e.op === 'correction').map(e => {
-    const see = e.see as { inst: string; label: string; thread?: string } | undefined;
+  // Outcomes recorded on closed instances before it, so context isn't lost on roll-forward.
+  const outcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => {
+    const see = e.see;
     const seeLabel = see && (() => {
       try {
         const s = instance(see.inst);
@@ -144,7 +144,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
         return s.seriesId === inst.seriesId ? s.label : `${tree().series[s.seriesId]?.name ?? ''}/${s.label}`.replace(/^\//, '');
       } catch { return see.label; }
     })();
-    return `${i.label}${e.item ? ` ${e.item}${e.ref ? `@${e.ref}` : ''}` : ''} is ${e.kind}, ${JSON.stringify(e.text)}${see ? `, see ${seeLabel}${see.thread ? ` ${see.thread}` : ''}` : ''}`;
+    return `${i.label}${e.item ? ` ${e.item}${e.ref ? `@${e.ref}` : ''}` : ''}: ${JSON.stringify(e.text)}${see ? `, see ${seeLabel}${see.thread ? ` ${see.thread}` : ''}` : ''}`;
   }));
   const from = (e: Note) => {
     if (e.by !== 'agent') return who(e.by);
@@ -203,7 +203,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   return `Instance ${inst.label}, run ${n}.`
     + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : `starting ${k.label}`} at ${k.at}${k.days ? `, then each ${k.days.join(', ')}` : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
-    + (fixed.length ? ` Corrections on earlier instances: ${fixed.join('; ')}.` : '')
+    + (outcomes.length ? ` Outcomes on earlier instances: ${outcomes.join('; ')}.` : '')
     + (asks.length ? ` Pending ${asks.length === 1 ? 'reply' : 'replies'}: ${asks.map(({ e, forWho }) => `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, ${JSON.stringify(e.text)}`).join('; ')}.` : '')
     + (series.length ? ` Open notes on the series: ${series.map(e => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${(e.files as string[] | undefined)?.map(f => `, ../.notes/${f}`).join('') ?? ''}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`).join('; ')}.` : '')
     + (here.length ? ` Open notes on this instance: ${here.map(e => `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${files(e).map(f => `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`).join('')}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`).join('; ')}.` : '')
@@ -636,15 +636,16 @@ export function queued(inst: Instance): { why: string; since: string } | undefin
   return { why, since: pending(inst, seenBefore(inst))[0]?.at ?? new Date().toISOString() };
 }
 
-// A correction: a closed instance is never changed, but takes later entries saying that one of its items, or itself, is wrong or
-// superseded, and where the change is, `see`, an instance, by its id and its label then, and its thread, which notes it too. Each is
-// a commit of each closed instance it lands in; an open one's next run commits it.
-export function correct(inst: Instance, by: string, c: { kind: string; item?: string; ref?: string; text: string; see?: Instance; thread?: string; run?: number }) {
-  const run = c.run && { run: c.run };
-  const e = inst.append(by, 'correction', { ...run, kind: c.kind, ...(c.item && { item: c.item }), ...(c.ref && { ref: c.ref }), text: c.text, ...(c.see && { see: { inst: c.see.id, label: c.see.label, ...(c.thread && { thread: c.thread }) } }) });
-  const f = c.see?.append(by, 'corrected', { ...run, inst: inst.id, label: inst.label, seq: e.seq, kind: c.kind, ...(c.item && { item: c.item }) });
-  const who = by === 'agent' ? AGENT : { name: users()[by]?.name ?? by, email: by };
-  for (const [i, m, x] of [[inst, `Correction: ${c.item ?? inst.label} is ${c.kind}${c.see ? `, see ${c.see.label}` : ''}`, e], [c.see, `Corrected: ${inst.label}${c.item ? ` ${c.item}` : ''} is ${c.kind}`, f]] as const)
+// An outcome annotation: a closed instance is never changed, but takes free-text outcome entries on itself or an item/ref,
+// optionally linking a sibling instance `see` (and `thread`), which records a `corrected` backlink. Each closed instance it
+// lands in is committed asynchronously; an open `see` commits on its next run.
+export function recordOutcome(inst: Instance, by: string, o: { item?: string; ref?: string; text: string; see?: Instance; thread?: string; run?: number }) {
+  const run = o.run && { run: o.run };
+  const e = inst.append(by, 'outcome', { ...run, ...(o.item && { item: o.item }), ...(o.ref && { ref: o.ref }), text: o.text, ...(o.see && { see: { inst: o.see.id, label: o.see.label, ...(o.thread && { thread: o.thread }) } }) });
+  const f = o.see?.append(by, 'corrected', { ...run, inst: inst.id, label: inst.label, seq: e.seq, ...(o.item && { item: o.item }) });
+  const who = by === 'agent' || by === 'server' ? AGENT : { name: users()[by]?.name ?? by, email: by };
+  const summaryText = o.text.replace(/\s+/g, ' ').slice(0, 80);
+  for (const [i, m, x] of [[inst, `Outcome: ${o.item ?? inst.label}: ${summaryText}${o.see ? `, see ${o.see.label}` : ''}`, e], [o.see, `Outcome on ${inst.label}${o.item ? ` ${o.item}` : ''}: ${summaryText}`, f]] as const)
     if (i?.doc.status === 'closed') commit(i.id, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
   return e;
 }
@@ -988,7 +989,7 @@ async function checkWake(c: Check, from: string) {
           : [
               author,
               ...instances(seriesId)
-                .filter(i => i.doc.status === 'closed' && (!c.label || i.label.localeCompare(c.label, 'en', { numeric: true }) < 0))
+                .filter(i => i.doc.status === 'closed' && !i.isLegacyAbandoned() && (!c.label || i.label.localeCompare(c.label, 'en', { numeric: true }) < 0))
                 .sort((a, b) => b.label.localeCompare(a.label, 'en', { numeric: true })),
               ...instances(seriesId)
                 .filter(i => i.doc.status === 'open' && (!c.label || i.label.localeCompare(c.label, 'en', { numeric: true }) < 0))
@@ -996,7 +997,7 @@ async function checkWake(c: Check, from: string) {
             ];
         let host: Instance | undefined;
         for (const i of candidates) {
-          if (!i || i.seriesId !== seriesId || ['abandoned', 'deleted'].includes(i.doc.status)) continue;
+          if (!i || i.seriesId !== seriesId || i.hole || i.isLegacyAbandoned()) continue;
           const fd = openFile(i.dir, wake.check!);
           if (fd === undefined) continue;
           closeSync(fd);
@@ -1255,7 +1256,9 @@ function isIdleUngroupedEligible(sid: string, inst: Instance, now: number, idleM
   return true;
 }
 
-// Auto-abandon open Ungrouped (single: true) instances that have been idle for >= 24h;
+const SKIP_SWEEP = Symbol('skip-sweep');
+
+// Auto-close open Ungrouped (single: true) instances that have been idle for >= 24h;
 // recurring series stay on their existing MAX_OPEN cap.
 export async function sweepIdleUngrouped(
   now = Date.now(),
@@ -1265,7 +1268,7 @@ export async function sweepIdleUngrouped(
   const cfg = ungroupedGcConfig();
   if (process.env.RF_UNGROUPED_GC_OWNERS !== undefined && !cfg.enabled) return [];
   const allowedOwners = cfg.owners;
-  const t = tree(), bySeries = instancesBySeries(), abandoned: string[] = [];
+  const t = tree(), bySeries = instancesBySeries(), closed: string[] = [];
   for (const [sid, s] of Object.entries(t.series)) {
     if (!s.single || archived(t, sid) || busy(sid)) continue;
     for (const inst of bySeries(sid)) {
@@ -1273,20 +1276,29 @@ export async function sweepIdleUngrouped(
       if (!isIdleUngroupedEligible(sid, inst, now, idleMs, allowedOwners)) continue;
       sweeping.add(inst.id);
       try {
-        const ok = await inst.abandon('server', () => isIdleUngroupedEligible(sid, inst, Math.max(now, Date.now()), idleMs, allowedOwners));
-        if (!ok) continue;
+        await inst.close(AGENT, {
+          quiet: true,
+          skipFileCheck: true,
+          allow: () => {
+            if (!isIdleUngroupedEligible(sid, inst, Math.max(now, Date.now()), idleMs, allowedOwners)) throw SKIP_SWEEP;
+          },
+        });
+        const text = 'Closed automatically after 24h idle';
+        const o = inst.append('server', 'outcome', { text });
+        await commit(inst.id, AGENT, `Outcome: ${text}`).catch(err => inst.append('server', 'commit', { cause: o.seq, error: err.message }));
         cancelWakes([inst.id]);
         changes.emit('change', inst.id);
         changes.emit('change', 'tree');
-        abandoned.push(inst.id);
+        closed.push(inst.id);
       } catch (e) {
-        console.error(`failed to auto-abandon idle ungrouped instance ${inst.id}`, e);
+        if (e === SKIP_SWEEP) continue;
+        console.error(`failed to auto-close idle ungrouped instance ${inst.id}`, e);
       } finally {
         sweeping.delete(inst.id);
       }
     }
   }
-  return abandoned;
+  return closed;
 }
 
 // Why a run was cut, its done's error, which `rf runs` tells from a failure: a restart, or a change that broke its lease (leases()).
@@ -1348,8 +1360,8 @@ export function recover() {
   // A deletion a restart cut is done: what's left of its folder goes.
   const t = tree();
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => i.hole)) inst.clear();
-  // Prune any pending wakes targeting instances that already closed or abandoned (e.g. if crash occurred before cancelWakes).
-  const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && (i.doc.status === 'closed' || i.doc.status === 'abandoned')).map(i => i.id));
+  // Prune any pending wakes targeting instances that are already closed (including legacy abandoned).
+  const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && i.doc.status === 'closed').map(i => i.id));
   if (terminal.length) cancelWakes(terminal);
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => !i.hole)) {
     for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock', 'refs/rf/staged']) rmSync(join(inst.dir, '.git', f), { force: true });

@@ -31,7 +31,7 @@ import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './serie
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, openNotes, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
-import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, correct, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
+import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -281,7 +281,7 @@ function guard(before: string[], after: string[], force: unknown) {
 }
 
 // The cached sidebar projection also depends on series authority, including consent additions that keep the same epoch.
-const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string }[]; owner: string; acted: string[]; cost: number; estimated: boolean; corrections: number; wrong: string[] }>();
+const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string }[]; owner: string; acted: string[]; cost: number; estimated: boolean; outcomes: number; otherOutcomes: string[] }>();
 function owner(inst: Instance) {
   const r = ownerOf(inst), offers = logins(r.by).flatMap(l => l.offers);
   return { ...r, name: users()[r.by]?.name ?? r.by, since: seriesSettings(inst.series()).since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
@@ -312,16 +312,22 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings 
   const key = `${i.log.length}:${i.doc.rev}:${JSON.stringify(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
   const news = i.log.findLast(e => e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)), s = seen(email);
   let k = kept.get(i);
-  if (k?.key !== key) kept.set(i, k = { key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })), owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i), corrections: i.log.filter(e => e.op === 'correction').length,
-    wrong: i.log.filter(e => e.op === 'correction' && e.kind === 'wrong').map(e => e.at) });
+  if (k?.key !== key) {
+    const out = i.outcomes();
+    kept.set(i, k = {
+      key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })),
+      owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i),
+      outcomes: out.length, otherOutcomes: out.filter(e => e.by !== by).map(e => e.at),
+    });
+  }
   return {
     id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.get(i.seriesId)?.inst === i, queued: !!queued(i),
     asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost: k.cost, ...(k.estimated && { estimated: true }), active: k.active,
-    unread: !!news && news.at > s.since && news.seq > (s.at[i.id] ?? 0), corrections: k.corrections,
+    unread: !!news && news.at > s.since && news.seq > (s.at[i.id] ?? 0), outcomes: k.outcomes,
     // A deleted instance's hole: who deleted it, and when.
     deleted: i.hole ? { by: i.log[0].by, at: i.log[0].at } : null,
-    // Corrections wait on the owner for a week; they are never withdrawn.
-    wrong: k.wrong.filter(fresh).length,
+    // Outcomes recorded by someone other than the series owner surface in Waiting for a week.
+    recentOutcomes: k.otherOutcomes.filter(fresh).length,
   };
 }
 
@@ -1151,7 +1157,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         && (n.see as { inst?: string } | undefined)?.inst === run.inst.id && (!n.anchor || paths.has(n.anchor.inst)))
         .map(n => ({ ...n, path: (n.anchor ? paths.get(n.anchor.inst)! : path).slice('/work/'.length) }))));
   }
-  if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'correct'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
+  if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
   const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
@@ -1628,7 +1634,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       throw new HttpError(400, 'backstopHours: an integer from 1 to 168 hours, and only with a check');
     if (archived(t, sid)) throw new HttpError(409, `${named(t, sid)} is archived`);
     if (t.series[to] && !label) throw new HttpError(400, `waking a series starts a new instance: name it with a label${run ? '; to wake your own instance, name its folder: .' : ''}`);
-    if (!t.series[to] && instance(to).doc.status !== 'open') throw new HttpError(409, `${instance(to).label} is ${instance(to).doc.status}: to record a correction on a closed instance, use rf correct --superseded (or Correct… on its page)`);
+    if (!t.series[to] && instance(to).doc.status !== 'open') throw new HttpError(409, `${instance(to).label} is ${instance(to).doc.status}: to record an outcome on a closed instance, use rf outcome (or Outcome… on its page)`);
     const first = new Date(at), starts = t.series[to] ? folderName(String(label)) : undefined;
     if (starts && labels(to).some(l => l.label === starts && instance(l.id).hole)) throw new HttpError(409, `${starts} was deleted, and its label stays with it: choose another`);
     if (!run && check && !can(me, 'wake-check'))
@@ -1790,23 +1796,23 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     });
     return send(res, 200, 'ok');
   }
-  if (action === 'correct') {
-    // On an item, at a ref if given, or on the instance; a run's links its own instance, a person's the instance and thread they name.
+  if (action === 'outcome') {
+    // Free-text outcome annotation on a closed instance (optionally anchored to an item/ref and/or linking a sibling `see` instance).
     if (run) {
-      if (run.inst.seriesId !== inst.seriesId) throw new HttpError(403, 'a run can only correct closed instances of its own series');
+      if (run.inst.seriesId !== inst.seriesId) throw new HttpError(403, 'a run can only record outcomes on closed instances of its own series');
     } else {
-      mustSteer(me, inst.seriesId, 'correct a closed instance', t);
+      mustSteer(me, inst.seriesId, 'record an outcome on a closed instance', t);
     }
-    const { kind: k, item, ref, text, thread } = payload, see = run ? run.inst : payload.see ? instance(String(payload.see)) : undefined;
-    if (inst.doc.status !== 'closed') throw new HttpError(409, `${inst.label} is ${inst.doc.status}: only a closed instance takes corrections, as nothing else changes it`);
+    const { item, ref, text, thread } = payload, see = run ? run.inst : payload.see ? instance(String(payload.see)) : undefined;
+    if (inst.doc.status !== 'closed') throw new HttpError(409, `${inst.label} is ${inst.doc.status}: only a closed instance takes outcomes, as nothing else changes it`);
     if (see && !run) mustSee(me, t.workspaces[t.series[see.seriesId].workspace]);
     if (see?.hole) throw new HttpError(409, `${see.label} was deleted`);
     if (see && !run && (see.seriesId !== inst.seriesId || see === inst)) throw new HttpError(400, `${see.label} is not another instance in ${t.series[inst.seriesId].name}`);
-    if (!['wrong', 'superseded'].includes(k) || typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'a correction is {"kind": "wrong" or "superseded", "text", "item", "ref", "see", "thread"}');
+    if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'an outcome is {"text", "item"?, "ref"?, "see"?, "thread"?} with non-empty text');
     if (item != null && !inst.doc.items.some(i => i.id === item)) throw new HttpError(400, `no item ${item}; ${inst.label}'s items: ${inst.doc.items.map(i => i.id).join(', ')}`);
     if (thread != null && !see?.threads().includes(thread)) throw new HttpError(400, `no thread ${thread} in ${see?.label ?? 'the instance it names'}`);
-    const e = correct(inst, by, { kind: k, ...(item != null && { item }), ...(ref && { ref: String(ref) }), text: text.trim(), ...(see && { see }), ...(thread != null && { thread }), ...(run && { run: run.n }) });
-    return send(res, 200, `${inst.label}${item ? ` ${item}` : ''} is marked ${k}, seq ${e.seq}`);
+    const e = recordOutcome(inst, by, { ...(item != null && { item }), ...(ref && { ref: String(ref) }), text: text.trim(), ...(see && { see }), ...(thread != null && { thread }), ...(run && { run: run.n }) });
+    return send(res, 200, `recorded outcome on ${inst.label}${item ? ` ${item}` : ''}, seq ${e.seq}`);
   }
   if (action === 'react' && !run) {
     // The series owner's thumbs up or down on a comment, or with no on on the instance, closed or not; null takes it back. It starts nothing:
@@ -1956,7 +1962,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const hash = await commit(inst.id, AGENT, message);
     inst.append('agent', 'commit', { run: run.n, message, commit: hash });
     return send(res, 200, `committed ${hash}`);
-  } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close', 'abandon'].includes(action)) {
+  } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close'].includes(action)) {
     const out = await inOrder(inst.id, async () => {
       const recheck = () => {
         recheckRequest(req);
@@ -1967,9 +1973,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         return { ws, who, mine: cur?.inst === inst ? cur : undefined };
       };
       const before = recheck();
-      if (['signoff', 'close', 'abandon'].includes(action)) {
+      if (action === 'signoff' || action === 'close') {
         if (before.mine) throw new HttpError(409, 'wait for the run to end');
-        if (action !== 'signoff') mustOwnSeries(before.who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+        if (action === 'close') mustOwnSeries(before.who, inst.seriesId, 'close it, making it the record');
       }
       const { thread, text, approved } = payload;
       const target = action === 'signoff' || action === 'reject' ? commentAt(inst.log, thread) : undefined;
@@ -2007,8 +2013,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (!ask) throw new HttpError(409, `${thread} is no proposal of the agent's`);
         currentProposal();
       }
-      if (['signoff', 'close', 'abandon'].includes(action)) {
-        if (action !== 'signoff') inst.closing = true;
+      if (action === 'signoff' || action === 'close') {
+        if (action === 'close') inst.closing = true;
         try {
           let prior;
           do {
@@ -2016,7 +2022,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
             await prior;
           } while (committed(inst.id) !== prior);
         } finally {
-          if (action !== 'signoff') inst.closing = false;
+          if (action === 'close') inst.closing = false;
         }
       }
       const { ws, who, mine } = recheck();
@@ -2054,17 +2060,17 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         await interrupt(inst, mine, who);
         return 'ok';
       }
-      if (action === 'close' || action === 'abandon') {
+      if (action === 'close') {
         if (mine) throw new HttpError(409, 'wait for the run to end');
-        mustOwnSeries(who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+        mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         const allowClose = () => {
           recheckRequest(req);
           mustUnarchived(by, inst.seriesId, who);
           const aNow = active.get(inst.seriesId);
           if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
-          mustOwnSeries(who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+          mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         };
-        await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by, () => { allowClose(); return true; }));
+        await inst.close(who, { quiet, allow: allowClose });
         cancelWakes([inst.id]);
         return 'ok';
       }
