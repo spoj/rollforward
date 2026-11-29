@@ -41,17 +41,17 @@ rf comment --mine [--json]
   2026-09-14T07:00+08:00. --days, such as mon-fri or mon,wed,fri, repeats it each week on those days at AT's time; a series'
   LABEL then holds the date AT falls on, or that of the day before it that it fires on, and moves on with it. A target has as many wakes as are set, firing at least 15 minutes
   apart; setting a series' wake for a LABEL already pending moves it. Each run's first message lists the wakes pending for
-  its instance and series, by ID, which --cancel cancels. A closed instance can't be woken: to record a correction on one,
-  use rf correct PATH --wrong|--superseded TEXT (after opening a new period if needed).
+  its instance and series, by ID, which --cancel cancels. A closed instance can't be woken: to record an outcome on one,
+  use rf outcome PATH TEXT (after opening a new period if needed).
   With the owner's wake-check capability, --check working/FILE.py or working/FILE.ts checks a wake of your own series in the
   read-only sandbox, with rf show, live skills at $RF_SKILLS and the selected indexes. Print just {"decision":"stop","message":"No new files"} or
   {"decision":"continue","message":"New file found"}. Errors or stale index caches (older than 150m by default, or --max-stale MIN)
   fall through to Pi. --deadline TIME (ISO with offset) makes Pi run by that time even if the check would stop; recurring
   --days checks also fall through to Pi after 24h of skipped checks by default (or --backstop-hours H).`,
-  correct: `rf correct PATH [--on ITEM[@REF]] --wrong|--superseded [--in THREAD] TEXT|-
-  Says that a closed instance of your own series, such as ../<label>, or an item of it, at a place in its file if given, is wrong
-  or superseded, and why, as a later entry it keeps; it is never changed. It links your instance, and THREAD of yours, where the
-  change is; each run's first message lists the corrections on the instances before it. - reads TEXT from stdin.`,
+  outcome: `rf outcome PATH [--on ITEM[@REF]] [--in THREAD] TEXT|-
+  Records a free-text outcome on a closed instance of your own series, such as ../<label>, or an item of it, at a place in
+  its file if given, as a later entry it keeps; it is never changed. It links your instance, and THREAD of yours, where the
+  follow-up is; each run's first message lists outcomes on the instances before it. - reads TEXT from stdin.`,
   delivered: `rf delivered ITEM --to WHERE --receipt WHAT
   Records that you delivered the output ITEM outside: where to, such as "E1, batch 4471" or the mail's recipients, and what
   proves it, such as the document number a website gave, or the Message-ID or the file's id and eTag Microsoft 365 gave.`,
@@ -71,6 +71,7 @@ const REPLACEMENTS = new Map([
   ['propose', `Use rf comment . --propose ${anchorOptions} [--to EMAIL] TEXT`],
   ['withdraw', 'Use rf settle cN withdrawn [--see cM] TEXT'],
   ['wakes', 'Pending wakes are listed in your first message; use rf wake TARGET AT ... or rf wake --cancel ID'],
+  ['correct', 'Use rf outcome PATH [--on ITEM[@REF]] [--in THREAD] TEXT'],
 ]);
 // node:http, not fetch, which gives up on an answer after 5 minutes.
 const send = (method: string, path: string, body?: string | Buffer) => new Promise<{ ok: boolean; status: number; text: string }>((ok, fail) => {
@@ -175,21 +176,28 @@ const wake = async () => {
   return { ok: true, text: `set: ${target} ${kind === 'series' ? `starts ${k.label}` : 'wakes'} at ${k.at}${k.days ? `, then each ${k.days.join(', ')}` : ''} (wake ${k.id})${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}` };
 };
 
-// rf correct PATH …: the folder becomes an id, then the correction goes to that instance.
-const correct = async () => {
+// rf outcome PATH …: the folder becomes an id, then the free-text outcome goes to that closed instance.
+const outcome = async () => {
   const o: Record<string, string> = {}, words: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    const flag = /^--(on|in|wrong|superseded)$/.exec(args[i])?.[1];
-    if (flag === 'wrong' || flag === 'superseded') o.kind = o.kind ? 'both' : flag;
-    else if (flag && args[i + 1] !== undefined) o[flag] = args[++i];
-    else words.push(args[i]);
+    const flag = /^--(on|in|see)$/.exec(args[i])?.[1];
+    if (flag) {
+      if (args[i + 1] === undefined) return { ok: false, text: `--${flag} takes a value` };
+      o[flag] = args[++i];
+    } else words.push(args[i]);
   }
   const [path, ...said] = words, text = said.join(' ') === '-' ? readFileSync(0, 'utf8') : said.join(' ');
-  if (!path || !text.trim() || !o.kind || o.kind === 'both') return usage('correct');
+  if (!path || !text.trim()) return usage('outcome');
   const found = await send('GET', `api/resolve?path=${encodeURIComponent(path)}`);
   if (!found.ok) return found;
+  let see: string | undefined;
+  if (o.see !== undefined) {
+    const seeFound = await send('GET', `api/resolve?path=${encodeURIComponent(o.see)}`);
+    if (!seeFound.ok) return seeFound;
+    see = JSON.parse(seeFound.text).id;
+  }
   const at = o.on?.indexOf('@') ?? -1, item = at >= 0 ? o.on!.slice(0, at) : o.on, ref = at >= 0 ? o.on!.slice(at + 1) : undefined;
-  return send('POST', `api/instances/${JSON.parse(found.text).id}/correct`, JSON.stringify({ kind: o.kind, item, ref, text, thread: o.in }));
+  return send('POST', `api/instances/${JSON.parse(found.text).id}/outcome`, JSON.stringify({ text, item, ref, see, thread: o.in }));
 };
 
 async function settle() {
@@ -214,13 +222,13 @@ else if (cmd === 'put' && args[0]) res = await send('PUT', `${own}/screen`, read
 else if (cmd === 'comment') res = await comment();
 else if (cmd === 'settle') res = await settle();
 else if (cmd === 'wake') res = await wake();
-else if (cmd === 'correct') res = await correct();
+else if (cmd === 'outcome') res = await outcome();
 else if (cmd === 'commit') {
   const words = args[0] === '-m' ? args.slice(1) : args, message = words.join(' ') === '-' ? readFileSync(0, 'utf8') : words.join(' ');
   res = message.trim() ? await send('POST', `${own}/commit`, JSON.stringify({ message })) : usage('commit');
 }
 else if (['expired', 'delivered'].includes(cmd) && args.length >= 1) res = await send('POST', `agent/${cmd}`, JSON.stringify({ args }));
-else if (cmd === 'help') res = { ok: true, text: REPLACEMENTS.get(args[0]) ?? HELP[args[0]] ?? USAGE };
+else if (cmd === 'help' || cmd === '--help' || cmd === '-h') res = { ok: true, text: REPLACEMENTS.get(args[0]) ?? HELP[args[0]] ?? USAGE };
 else res = usage(cmd);
 (res.ok ? console.log : console.error)(res.text);
 process.exitCode = res.ok ? 0 : 1;

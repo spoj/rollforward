@@ -105,7 +105,6 @@ a { color: inherit; }
 .vl > .note-notice { display: flex; align-items: baseline; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--rule); }
 .vl > .note-notice > span { flex: 1; min-width: 0; }
 .note-notice > b, .needs > .note-notice > b { color: var(--ink-3); font-size: 12px; }
-.inst.abandoned .nm { text-decoration: line-through; }
 .inst.deleted .nm { text-decoration: line-through; color: var(--ink-3); }
 .archived .nm { color: var(--ink-3); }
 .add { all: unset; cursor: pointer; flex: none; width: 24px; height: 24px; display: grid; place-items: center; border-radius: var(--r1); color: var(--ink-3); font-size: 17px; line-height: 1; }
@@ -367,8 +366,6 @@ dialog::backdrop { background: var(--backdrop); }
 .dlg .opt label { display: flex; align-items: center; gap: 6px; }
 .dlg input[type=radio] { width: auto; margin: 0; }
 .dlg :is(textarea, select) { font: inherit; font-size: 13px; color: var(--ink); padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); background: var(--sheet); max-width: 100%; }
-.dlg .abandon { margin-top: 14px; font-size: 12px; color: var(--ink-3); }
-.dlg .abandon .quiet { display: inline; padding: 0; text-decoration: underline; }
 .dlg pre.agents { max-height: 200px; overflow: auto; white-space: pre-wrap; font: 12px/1.45 var(--mono); background: var(--paper); border: 1px solid var(--rule); border-radius: var(--r1); padding: 8px 10px; }
 .dlg .err:empty { display: none; }
 .dlg .foot { display: flex; flex-direction: row-reverse; gap: 8px; margin-top: 16px; }

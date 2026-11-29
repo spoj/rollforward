@@ -49,10 +49,9 @@ rf approve PATH cN [TEXT] [--wake]   records content approval of proposal cN, no
 rf reject PATH cN [TEXT] [--wake]   rejects the agent's proposal cN, with feedback on missing information or changes;
                                   revised work takes a new proposal
 rf react PATH [cN] up|down|none   your thumbs up or down on comment cN, or on the instance, or none; quiet, open or closed
-rf close PATH [--as-series NAME]  the series owner makes it the record and an example,
+rf close PATH [--as-series NAME]  the series owner freezes it as the record and an example,
                                   approving nothing; a task closes as a one-off, or as the first instance of the series NAME it
                                   becomes
-rf abandon PATH                   the series owner leaves it as it is, neither an example nor a starting point
 rf delete PATH [--yes]            its workspace's owners and admins delete an instance, in any status, once they confirm, or
                                   with --yes: a run for it is cut, and all the server holds of it goes but its label and place,
                                   shown as deleted, by whom and when; it can't be undone, and copies outside the server stay
@@ -62,7 +61,7 @@ rf series owner SERIES [EMAIL] [--json]   the whole series' owner; EMAIL transfe
 rf series credentials SERIES [--set OFFER,...|--clear] [--autonomous true|false] [--json]
                                   credentials for every instance; only the owner saves consent, explicitly including [] with
                                   --clear; saving requires --autonomous true|false; no credentials transfer (schedules pause until opted in)
-rf rename PATH NAME               an instance, a series or a workspace, by its path
+rf rename PATH NAME               an open instance, a series or a workspace, by its path
 rf new task WORKSPACE [LABEL] [--creds OFFER,...|--clear] [--autonomous true|false] [--comment TEXT [--wake]]   a one-off task, Untitled until LABEL or its
                                   first comment names it; --wake starts its run on the comment; without --creds or --clear,
                                   no execution consent is granted; --clear explicitly permits work with no credentials
@@ -104,8 +103,8 @@ rf site ask NAME WORKSPACE REASON to use your login to NAME in WORKSPACE's runs,
 rf grants [WORKSPACE] [--json]    the grants to use websites, yours and those of the workspaces you own, with their states
 rf grant approve|deny ID [TEXT]   a request to use a website in a workspace you own, with TEXT for its asker
 rf grant revoke ID                a grant pending or approved, yours or in a workspace you own; its runs' browsers close
-rf correct PATH TEXT [--item ID] [--ref REF] [--superseded] [--see LABEL]   a closed instance, or its item ID at REF, is
-                                  wrong, or superseded, as LABEL, another instance of its series, shows; it can't be withdrawn
+rf outcome PATH TEXT [--item ID] [--ref REF] [--see LABEL]   records a free-text outcome on a closed instance, or its item ID
+                                  at REF, optionally linking LABEL, another instance of its series; it can't be withdrawn
 rf wake PATH AT [TEXT] [--label LABEL] [--days DAYS] [--check PATH [--deadline ISO] [--max-stale MIN] [--backstop-hours H]] | rf wake --cancel ID
                                   AT now, +<n>m|h|d or a date; PATH an open instance, or a series with LABEL; TEXT a short
                                   message for the run; the owner's now starts under current consent without autonomous opt-in;
@@ -135,8 +134,8 @@ rf runs [PATH] [--since DATE] [--failed] [--running] [--long MIN] [-d SECONDS] [
 rf costs [PATH] [--since DATE] [--by workspace|series|person|day|outcome] [--daily] [--json]   totals, runs and cost per run,
                                   plus server calls and OpenRouter key usage for admins; --daily lists each day by workspace,
                                   person, run and server; runs leave out those that were cut, as the next run carries each on
-rf activity [PATH] [--since DATE] [--json]   per instance, what people and the agent said, what people uploaded, closed and
-                                  deleted, and each run that failed
+rf activity [PATH] [--since DATE] [--json]   per instance, what people and the agent said, what people uploaded, closed,
+                                  recorded outcomes on and deleted, and each run that failed
 rf wakes [PATH] [--json]          each series' pending wakes and requests to start an instance, and when a wake of it last
                                   fired, and each instance's pending wakes
 rf people WORKSPACE [--set FILE|-] [-n] [--force]   its owners and admins: its people as lines of owner|member EMAIL-OR-GROUP,
@@ -184,7 +183,7 @@ What there is
 - A workspace holds series, and its people. A series is one recurring job; an instance is one period of it, labelled such as
   2026-08-23. A task is a one-off: a series of one instance, named by its label, until someone makes it a series. PATH is workspace/series/label, as rf ls prints it; for rf pull it may go deeper, into an instance's files.
 - An instance's screen is its items: inputs, outputs and steps, each pointing at a file, with what it's made from. Only the series
-  owner starts new instances, uploads or attaches files, posts comments, reacts, closes or abandons inside an instance. Their acts
+  owner starts new instances, uploads or attaches files, posts comments, reacts or closes inside an instance. Their acts
   and answers or decisions by whom the agent's ask named (--ask --to / --propose --to) start runs under current consent. Runs use the
   owner's selected credentials, across every instance. Without consent, nothing runs; selecting none permits work with no
   credentials. Scheduled and autonomous runs need a separate opt-in. Other collaborators leave notes, files and requests at the
@@ -209,7 +208,7 @@ What rf pull copies, the folders as the agent sees them
     log.jsonl                every event, by seq: by is a person's email, "server" or "agent"; op is upload, comment (thread, item,
                              ref, parent, text, files, ask, question or proposal, to), signoff (an approval of the proposal it names, on,
                              with its commit), reject, withdraw (the agent's, of its question or proposal on), react,
-                             commit, point and item (the screen changing), run, done (its cost, or error), close, and the rest
+                             commit, point and item (the screen changing), run, done (its cost, or error), close, outcome, and the rest
     upload/                  what people uploaded, their comments' attachments in upload/attachments/
     working/                 what the agent made, its scripts, and process.md, how it does this series
     session/                 each run's transcript: every message and tool call
@@ -226,7 +225,7 @@ Usual work
 - What waits on me: rf waiting, then rf show PATH, which names each comment that waits by its id. Note notices are FYI.
 - Answer a question: rf comment PATH --in cN --wait TEXT, which prints what the agent says back. Decide a proposal:
   rf approve PATH cN [TEXT] --wake, for the agent to go ahead, or rf reject PATH cN [TEXT] --wake. Close an
-  instance once it's the record: rf close PATH.
+  instance once it's the record: rf close PATH. Record a post-close outcome: rf outcome PATH TEXT.
 - Transfer a whole series, as its current owner or workspace manager: rf series owner SERIES EMAIL. The incoming owner
   selects credentials with rf series credentials SERIES --set OFFER,... --autonomous false, or --clear for none.
   Every instance may use that selection: this is not an instance setting. No self-takeover right for collaborators.
@@ -271,6 +270,8 @@ const replacement = new Map([
   ['ask', 'rf comment TARGET --ask TEXT'],
   ['propose', 'rf comment TARGET --propose TEXT'],
   ['withdraw', 'rf settle TARGET#cN withdrawn TEXT'],
+  ['correct', 'rf outcome PATH TEXT [--item ID] [--ref REF] [--see LABEL]'],
+  ['abandon', 'rf close PATH (and optionally rf outcome PATH TEXT)'],
 ]).get(cmd === 'help' ? argv[0] : cmd);
 if (replacement) throw new Error(`use ${replacement}`);
 
@@ -286,7 +287,7 @@ if (cmd === 'comment' || cmd === 'settle') {
 } else for (let i = 0; i < argv.length; i++) {
   const flag = argv[i] === '-n' ? 'dry-run' : argv[i] === '-d' ? 'delay' : argv[i].match(/^--(.+)$/)?.[1];
   if (!flag) args.push(argv[i]);
-  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'superseded', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled'].includes(flag)) flags[flag] = true;
+  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled'].includes(flag)) flags[flag] = true;
   else if (argv[i + 1] === undefined) throw new Error(`--${flag} takes a value`);
   else if (flag === 'exclude') excludes.push(argv[++i]);
   else flags[flag] = argv[++i];
@@ -296,11 +297,12 @@ if (cmd === '--version') {
   console.log(JSON.parse(readFileSync(new URL(import.meta.url.endsWith('.ts') ? '../cli/package.json' : 'package.json', import.meta.url), 'utf8')).version);
   process.exit();
 }
-if ((!cmd || cmd === 'help') && !existsSync(config)) {
-  console.log(!cmd ? usage() : args[0] ? usage(args[0]) : GUIDE);
+const isHelp = !cmd || cmd === 'help' || cmd === '--help' || cmd === '-h';
+if (isHelp && !existsSync(config)) {
+  console.log(!cmd || cmd === '--help' || cmd === '-h' ? usage() : args[0] ? usage(args[0]) : GUIDE);
   process.exit();
 }
-if (cmd !== 'login' && !existsSync(config)) throw new Error('sign in first: rf login URL');
+if (cmd !== 'login' && !isHelp && !existsSync(config)) throw new Error('sign in first: rf login URL');
 let { url, token, auth, resource } = cmd === 'login'
   ? { url: args[0]?.replace(/\/$/, ''), token: args[1], auth: flags.az ? 'az' : (typeof flags.auth === 'string' ? flags.auth : undefined), resource: typeof flags.resource === 'string' ? flags.resource : undefined }
   : JSON.parse(readFileSync(config, 'utf8'));
@@ -370,13 +372,13 @@ async function api(path: string, init: RequestInit = {}, accept: number[] = []) 
 const get = async (path: string) => (await api(path)).json();
 const post = (path: string, body: unknown, method = 'POST') => api(path, { method, body: JSON.stringify(body) });
 
-if (!cmd || cmd === 'help') {
+if (isHelp) {
   const me = await get('/me'), vpn = me.can.includes('vpn'), admin = me.role === 'admin';
   const guide = GUIDE + (vpn ? `\n\nClient VPNs
 ${usage('vpns', vpn, admin)}
 ${admin ? `${usage('vpn', vpn, admin)}\n` : ''}rf site set NAME --via VPN uses your connection to that client VPN for this website; --via '' clears it.
 Sign in to a VPN on the page. VPN access needs an explicit grant, even for admins.` : '');
-  console.log(!cmd || args[0] ? usage(args[0], vpn, admin) : guide);
+  console.log(!cmd || cmd === '--help' || cmd === '-h' || args[0] ? usage(args[0], vpn, admin) : guide);
   process.exit();
 }
 
@@ -683,7 +685,7 @@ if (cmd === 'login' && url) {
       return { kind: 'refused', path: r.path, since: r.at, site: r.site, host: r.host, person: r.login, why: r.why, count: r.count, ...(r.rev && { rev: r.rev }),
         text: `run ${r.run}'s browser on ${r.login}'s ${r.site} was refused ${meta ? `${r.host} (${meta})` : r.host}` };
     }),
-    ...all.filter(w => !w.archived).flatMap(w => w.series.filter(x => !x.archived).flatMap(x => x.instances.filter(i => i.wrong && i.owner === me.email).map(i => ({ kind: 'correction', path: `${w.name}/${x.name}/${i.label}`, since: i.active, count: i.wrong, text: `${i.wrong} correction${i.wrong === 1 ? '' : 's'} say${i.wrong === 1 ? 's' : ''} it's wrong` })))),
+    ...all.filter(w => !w.archived).flatMap(w => w.series.filter(x => !x.archived).flatMap(x => x.instances.filter(i => i.recentOutcomes && i.owner === me.email).map(i => ({ kind: 'outcome', path: `${w.name}/${x.name}/${i.label}`, since: i.active, count: i.recentOutcomes, text: `${i.recentOutcomes} outcome${i.recentOutcomes === 1 ? '' : 's'} recorded` })))),
     ...all.filter(w => w.manage).flatMap(w => w.grants.filter(g => g.state === 'pending').map(g => ({ kind: 'grant', path: w.name, since: g.at, id: g.id, text: grantText(g) }))),
   ];
   if (flags.json) console.log(JSON.stringify(rows, null, 1));
@@ -807,11 +809,11 @@ else if (cmd === 'comment' && args.length < 2) {
   const { inst } = await instanceAt(args[0]);
   await post('/api/messages', { instance: inst.id, id: args[1], how: cmd, text: args[2], quiet: !flags.wake });
   console.log(`${cmd === 'approve' ? 'approved' : 'rejected'} ${args[1]}`);
-} else if (['close', 'abandon', 'interrupt'].includes(cmd) && args.length === 1) {
+} else if (['close', 'interrupt'].includes(cmd) && args.length === 1) {
   const { series, at } = await instanceAt(args[0]);
   await post(`${at}/${cmd}`, { quiet: !flags.wake });
   if (cmd === 'close' && typeof flags['as-series'] === 'string') await post(`/api/series/${series.id}/promote`, { name: flags['as-series'] });
-  console.log(`${cmd === 'close' ? 'closed' : `${cmd}ed`} ${args[0]}`);
+  console.log(`${cmd === 'close' ? 'closed' : 'interrupted'} ${args[0]}`);
 } else if (cmd === 'delete' && args.length === 1) {
   // One confirm, which says it can't be undone and what stays outside the server.
   const { at } = await instanceAt(args[0]);
@@ -983,10 +985,12 @@ else if (cmd === 'comment' && args.length < 2) {
 } else if (cmd === 'logins' && args[0] === 'signout' && args.length === 2) {
   await api(`/logins/${encodeURIComponent(args[1])}`, { method: 'DELETE' });
   console.log(`signed out of ${args[1]}`);
-} else if (cmd === 'correct' && args.length === 2) {
+} else if (cmd === 'outcome' && args.length >= 2) {
+  const text = args.slice(1).join(' ');
+  if (!text.trim()) throw new Error('an outcome needs text');
   const { series, at } = await instanceAt(args[0]), see = flags.see === undefined ? undefined : series.instances.find(i => i.label === flags.see);
   if (flags.see !== undefined && !see) throw new Error(`no instance ${flags.see} in its series`);
-  console.log(await (await post(`${at}/correct`, { kind: flags.superseded ? 'superseded' : 'wrong', text: args[1], item: flags.item, ref: flags.ref, see: see?.id })).text());
+  console.log(await (await post(`${at}/outcome`, { text, item: flags.item, ref: flags.ref, see: see?.id })).text());
 } else if (cmd === 'upload' && args.length === 2) {
   const q = new URLSearchParams({ name: basename(args[1]), pane: flags.output ? 'out' : 'in', ...(typeof flags.onto === 'string' && { onto: flags.onto }), ...(!flags.wake && { quiet: '1' }) });
   await api(`${(await instanceAt(args[0])).at}/upload?${q}`, { method: 'POST', body: readFileSync(args[1]) });
@@ -1218,7 +1222,11 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
   else for (const b of blocks) {
     console.log(b.path);
     for (const e of b.entries) console.log(`  ${when(e.at)}  ${e.op === 'done' ? `run ${e.run} failed: ${e.error}`
-      : `${e.by}  ${e.op === 'comment' ? `says: ${e.text.split('\n')[0].slice(0, 200)}` : e.op === 'upload' ? `uploads ${e.file}` : `${{ close: 'closes', abandon: 'abandons', delete: 'deletes' }[e.op]} it`}`}`);
+      : `${e.by}  ${e.op === 'comment' ? `says: ${e.text.split('\n')[0].slice(0, 200)}`
+        : e.op === 'upload' ? `uploads ${e.file}`
+        : e.op === 'outcome' ? `records outcome: ${String(e.text ?? '').split('\n')[0].slice(0, 200)}`
+        : e.op === 'correction' ? `marks ${e.kind ?? 'outcome'}: ${String(e.text ?? '').split('\n')[0].slice(0, 200)}`
+        : `${{ close: 'closes', abandon: 'abandons', delete: 'deletes' }[e.op] ?? e.op} it`}`}`);
   }
 } else if (cmd === 'egress' && (!args.length || (args.length === 2 && ['add', 'remove'].includes(args[0])))) {
   let hosts: string[] = await (await api('/egress')).json();
