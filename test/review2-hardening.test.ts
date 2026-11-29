@@ -11,7 +11,7 @@ import { writeFixtureTree } from './owner-fixture.ts';
 
 const tmp = mkdtempSync(join(tmpdir(), 'rf-r2-hardening-')), root = join(tmp, 'data');
 const admin = 'admin@demo.test';
-let proc: ChildProcess, base: string, cookie = '', token = '', entra: Awaited<ReturnType<typeof idp>>, iid = '';
+let proc: ChildProcess, base: string, cookie = '', token = '', entra: Awaited<ReturnType<typeof idp>>, sid = '', iid = '';
 
 before(async () => {
   mkdirSync(join(root, '.rf'), { recursive: true });
@@ -34,7 +34,7 @@ before(async () => {
   const call = (method: string, path: string, body?: unknown) =>
     fetch(base + path, { method, headers: { cookie }, body: body === undefined ? undefined : JSON.stringify(body) });
   const ws = (await (await call('POST', '/api/workspaces', { name: 'W' })).json()).id;
-  const sid = (await (await call('POST', '/api/series', { workspace: ws, name: 'S', logins: [], autonomous: false })).json()).id;
+  sid = (await (await call('POST', '/api/series', { workspace: ws, name: 'S', logins: [], autonomous: false })).json()).id;
   iid = (await (await call('POST', `/api/series/${sid}`, { label: '2026-11', quiet: true })).json()).id;
   token = (await (await call('POST', '/tokens', { name: 'pull-test', days: 7 })).json()).token;
 });
@@ -46,7 +46,7 @@ after(async () => {
 });
 
 test('R2 #6: text & mail-attachment previews canonicalize query params for cache keys, serve hits FD-safely, and enforce RF_PREVIEW_CACHE_BYTES budget', async () => {
-  const dir = join(root, 'instances', iid, 'working'), previews = join(root, '.previews');
+  const dir = join(root, 'series', sid, 'content', '2026-11', 'working'), previews = join(root, '.previews');
   writeFileSync(join(dir, 'a.txt'), 'A'.repeat(500));
   writeFileSync(join(dir, 'b.txt'), 'B'.repeat(500));
   writeFileSync(join(dir, 'c.txt'), 'C'.repeat(500));
@@ -140,7 +140,7 @@ test('R2 #6: text & mail-attachment previews canonicalize query params for cache
 });
 
 test('R2 #7: rf pull writes via temp sibling and preserves the previous local file when replacement write fails', async () => {
-  const dir = join(root, 'instances', iid, 'working');
+  const dir = join(root, 'series', sid, 'content', '2026-11', 'working');
   // Seed a small original file, pull it, then replace it on server with a larger file (> 1024 bytes) that exceeds ulimit -f 1 (512 bytes).
   writeFileSync(join(dir, 'report.txt'), 'original-good-copy\n');
   const home = join(tmp, 'rf-home'), outDir = join(tmp, 'pulled');

@@ -7,8 +7,7 @@ import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { writeLegacyFixtureTree } from './owner-fixture.ts';
-import { migrateMessageCopy } from '../scripts/migrate-messages.ts';
+import { migrateFixtureMessages, writeLegacyFixtureTree } from './owner-fixture.ts';
 import { eventsFile, messagesFile } from '../src/message-store.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'rf-wake-check-deletion-'));
@@ -45,7 +44,7 @@ before(async () => {
   const session = join(root, 'instances', old, 'session');
   mkdirSync(session);
   writeFileSync(join(session, 'main.jsonl'), JSON.stringify({ type: 'message', timestamp: at, message: { role: 'user', content: message } }) + '\n');
-  migrateMessageCopy(root, true);
+  migrateFixtureMessages(root);
   process.argv[2] = root;
   Object.assign(process.env, { RF_AGENT_ROOT: root, RF_SCRATCH: join(root, 'scratch'),
     RF_OIDC_ISSUER: 'https://issuer.demo.test', RF_OIDC_CLIENT_ID: 'fixture', RF_PUBLIC_URL: 'https://rf.demo.test' });
@@ -83,7 +82,7 @@ test('deleting a wake-check stop keeps its zero-cost row without storing its mes
   assert.deepEqual(live.map((f: { path: string }) => f.path).sort(), ['instance.json', 'log.jsonl', 'screen.json'].map(f => `${path}/${f}`));
   assert.deepEqual(JSON.parse(await request('/api/runs')).find(r => r.path === path), { path, ...row, message }, 'live rows still report the stop message');
   await request(`/api/instances/${fresh}/delete`, 'POST');
-  const stored = JSON.parse(readFileSync(join(root, 'instances', fresh, 'log.jsonl'), 'utf8'));
+  const stored = JSON.parse(readFileSync(join(root, 'series', series, 'deleted', fresh, 'log.jsonl'), 'utf8'));
   assert.deepEqual(stored.wakeChecks, [row], 'the new tombstone never stores the message');
   assert.doesNotMatch(readFileSync(messagesFile(join(root, 'series', series)), 'utf8'), /Synthetic wake check/);
   assert.deepEqual(JSON.parse(await request('/api/runs')).find(r => r.path === path), { path, ...row });

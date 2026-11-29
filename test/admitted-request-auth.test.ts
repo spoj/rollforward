@@ -266,7 +266,7 @@ for (const action of ['reject', 'owner', 'credentials']) test(`a ${action} reque
     const authority = (await import('./src/logins.ts')).authority(inst);
     inst.append('agent', 'comment', { text: 'Approve?', thread: 'c2', ask: 'proposal', run: 1, authorityOwner: authority.owner, authorityEpoch: authority.epoch });
     inst.append('agent', 'comment', { text: 'Other proposal?', thread: 'c3', ask: 'proposal', run: 1, authorityOwner: authority.owner, authorityEpoch: authority.epoch });
-    const hold = Promise.withResolvers(), prior = action === 'reject' ? git.commit(inst.dir, { name: 'Admin', email: '${ADMIN}' }, 'prior', hold.promise) : Promise.resolve();
+    const hold = Promise.withResolvers(), prior = action === 'reject' ? git.commit(inst.id, { name: 'Admin', email: '${ADMIN}' }, 'prior', hold.promise) : Promise.resolve();
     armed = true;
     const first = action === 'reject' ? call(path + '/signoff', { thread: 'c2', quiet: true })
       : fetch(base + '/api/series/' + sid + '/credentials', { method: 'PUT', headers: { cookie }, body: '{"logins":[],"autonomous":false}' });
@@ -332,6 +332,6 @@ test('valid note attachments remain streaming and may exceed the JSON body limit
   const finish = await delayed('POST', `/api/series/${sid}/attach?name=large.txt`, { cookie: admin }, data);
   assert.equal(readdirSync(join(root, '.tmp')).length, 1);
   assert.equal(await finish(), 200);
-  assert.equal(readFileSync(join(root, 'series', sid, 'notes', 'files', 'large.txt'), 'utf8'), data);
+  assert.equal(readFileSync(join(root, 'series', sid, 'content', '.notes', 'files', 'large.txt'), 'utf8'), data);
   assert.deepEqual(readdirSync(join(root, '.tmp')), []);
 });

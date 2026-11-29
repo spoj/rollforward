@@ -16,7 +16,7 @@ import { openStore } from '../src/store.ts';
 import type { Instance } from '../src/store.ts';
 
 const USER = 'alice@demo.test';
-const tmp = mkdtempSync(join(tmpdir(), 'rf-def-conn-')), instDir = join(tmp, 'instances', 'i1'), seriesDir = join(tmp, 'series', 's1');
+const tmp = mkdtempSync(join(tmpdir(), 'rf-def-conn-')), instDir = join(tmp, 'mock-inst', 'i1'), seriesDir = join(tmp, 'series', 's1');
 const calls: { op: string; data: any }[] = [];
 const upstreamPaths: string[] = [];
 

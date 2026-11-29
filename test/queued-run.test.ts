@@ -90,7 +90,7 @@ for (const action of ['interrupt', 'owner-transfer']) test(`agent bodies finishi
       }
       const gitHold = Promise.withResolvers();
       let committed = false;
-      const prior = git.commit(inst.dir, git.AGENT, 'prior', gitHold.promise).then(() => { committed = true; });
+      const prior = git.commit(inst.id, git.AGENT, 'prior', gitHold.promise).then(() => { committed = true; });
       const stopping = fetch(base + (action === 'owner-transfer' ? '/api/series/s/owner' : '/api/instances/' + inst.id + '/interrupt'), {
         method: action === 'owner-transfer' ? 'PUT' : 'POST', headers: { cookie }, body: JSON.stringify(action === 'owner-transfer' ? { owner: bob } : {}),
       });
@@ -168,8 +168,8 @@ for (const mode of ['body', 'queue', 'screen']) test(`an admitted agent request 
       let signing;
       if (mode === 'queue') {
         const proposal = inst.append('agent', 'comment', { text: 'Approve the result?', ask: 'proposal', run: 1 });
-        git.commit(inst.dir, git.AGENT, 'prior', rpc.promise);
-        target = inst.dir;
+        git.commit(inst.id, git.AGENT, 'prior', rpc.promise);
+        target = inst.id;
         signing = fetch(base + '/api/instances/' + inst.id + '/signoff', { method: 'POST', headers: { cookie }, body: JSON.stringify({ thread: 'c' + proposal.seq, quiet: true }) });
         await entered.promise;
       }

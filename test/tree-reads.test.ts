@@ -8,8 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { idp } from './idp.ts';
-import { writeLegacyFixtureTree } from './owner-fixture.ts';
-import { migrateMessageCopy } from '../scripts/migrate-messages.ts';
+import { migrateFixtureMessages, writeLegacyFixtureTree } from './owner-fixture.ts';
 
 // Every open page asks for /api again as each run goes, and hears every change on its event stream, so neither reads .rf/tree.json
 // or .rf/users.json for each instance, series or stream: on a thousand instances and ninety open pages, that kept the server's one
@@ -48,7 +47,7 @@ before(async () => {
     }
   }
   writeLegacyFixtureTree(root, { workspaces: { w: { name: 'Books', owners: [], members: [] } }, series });
-  migrateMessageCopy(root, true);
+  migrateFixtureMessages(root);
   entra = await idp();
   const probe = createServer();
   await new Promise<void>(ok => probe.listen(0, '127.0.0.1', ok));

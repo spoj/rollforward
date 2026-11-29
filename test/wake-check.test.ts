@@ -101,8 +101,8 @@ after(async () => {
 async function fixture(name: string, script: string, ext = 'py', label = '2026-11') {
   const { id: sid } = await json('/api/series', 'POST', { workspace, name, logins: [], autonomous: true });
   const { id: iid } = await json(`/api/series/${sid}`, 'POST', { label, quiet: true });
-  const dir = join(root, 'instances', iid, 'working'), check = `working/check.${ext}`;
-  writeFileSync(join(root, 'instances', iid, check), script);
+  const instDir = join(root, 'series', sid, 'content', label), dir = join(instDir, 'working'), check = `working/check.${ext}`;
+  writeFileSync(join(instDir, check), script);
   return { sid, iid, dir, check };
 }
 
@@ -450,7 +450,7 @@ test('weekly series wake-check returning stop 4 times leaks 0 empty open instanc
   const modeFile = join(tmp, 'weekly-noleak-mode.txt');
   writeFileSync(modeFile, 'stop');
   // Seed a closed period holding the check script (which reads a sibling file via Python or simply switches after 4 stops via RF_INDEX? No, bwrap cannot see tmp outside /work, so put mode file inside the closed instance's working/ or update the script file in the closed instance's working/!).
-  const { iid, sid, check } = await fixture('WeeklyNoLeak', `print('{"decision":"stop","message":"Quiet week"}')\n`, 'py', '2026-01-01');
+  const { iid, sid, dir, check } = await fixture('WeeklyNoLeak', `print('{"decision":"stop","message":"Quiet week"}')\n`, 'py', '2026-01-01');
   const close = await call('POST', `/api/instances/${iid}/close`, { quiet: true });
   assert.equal(close.status, 200, await close.text());
 
@@ -476,7 +476,7 @@ test('weekly series wake-check returning stop 4 times leaks 0 empty open instanc
   }
 
   // On the 5th firing, switch the check script to return `continue`: must create the new period cleanly and run Pi with 4 skipped checks.
-  const scriptPath = join(root, 'instances', iid, check);
+  const scriptPath = join(dir, '..', check);
   writeFileSync(scriptPath, `print('{"decision":"continue","message":"New batch ready"}')\n`);
   const w5 = JSON.parse(readFileSync(wakesFile, 'utf8'));
   const expectedLabel = w5.pending[created.id].label;
@@ -536,8 +536,8 @@ test('series-level wake-check open fallback selects open period before target la
   const { id: sid } = await json('/api/series', 'POST', { workspace, name: 'OpenFallback', logins: [], autonomous: true });
   const { id: marId } = await json(`/api/series/${sid}`, 'POST', { label: '2026-03', quiet: true });
   const { id: mayId } = await json(`/api/series/${sid}`, 'POST', { label: '2026-05', quiet: true });
-  writeFileSync(join(root, 'instances', marId, 'working', 'pick.py'), `print('{"decision":"stop","message":"picked march"}')\n`);
-  writeFileSync(join(root, 'instances', mayId, 'working', 'pick.py'), `print('{"decision":"continue","message":"wrongly picked may"}')\n`);
+  writeFileSync(join(root, 'series', sid, 'content', '2026-03', 'working', 'pick.py'), `print('{"decision":"stop","message":"picked march"}')\n`);
+  writeFileSync(join(root, 'series', sid, 'content', '2026-05', 'working', 'pick.py'), `print('{"decision":"continue","message":"wrongly picked may"}')\n`);
 
   await json(`/api/wakes/${sid}`, 'PUT', { at: iso(1200), label: '2026-04', check: 'working/pick.py' });
   const row = await until('april check picks march and stops', async () => {
@@ -569,7 +569,7 @@ else:
   await started.promise;
   await nap(200);
   const { id: realId } = await json(`/api/series/${sid}`, 'POST', { label: '2026-06-08', quiet: true });
-  writeFileSync(join(root, 'instances', realId, 'working', 'real.txt'), 'real-payload');
+  writeFileSync(join(root, 'series', sid, 'content', '2026-06-08', 'working', 'real.txt'), 'real-payload');
 
   // The invalidated empty-view check must NOT record a series stop or consume the wake;
   // instead the wake re-runs against the real instance, sees working/real.txt, and wakes Pi.
@@ -590,8 +590,8 @@ test('series-level wake-check stop retention is isolated per series across works
   const { id: sidB } = await json('/api/series', 'POST', { workspace: wsB, name: 'Quiet', logins: [], autonomous: true });
   const { id: instA } = await json(`/api/series/${sidA}`, 'POST', { label: '2026-01', quiet: true });
   const { id: instB } = await json(`/api/series/${sidB}`, 'POST', { label: '2026-01', quiet: true });
-  writeFileSync(join(root, 'instances', instA, 'working', 'chk.py'), `print('{"decision":"stop","message":"noisy stop"}')\n`);
-  writeFileSync(join(root, 'instances', instB, 'working', 'chk.py'), `print('{"decision":"stop","message":"quiet stop must survive"}')\n`);
+  writeFileSync(join(root, 'series', sidA, 'content', '2026-01', 'working', 'chk.py'), `print('{"decision":"stop","message":"noisy stop"}')\n`);
+  writeFileSync(join(root, 'series', sidB, 'content', '2026-01', 'working', 'chk.py'), `print('{"decision":"stop","message":"quiet stop must survive"}')\n`);
   assert.equal((await call('POST', `/api/instances/${instA}/close`, {})).status, 200);
   assert.equal((await call('POST', `/api/instances/${instB}/close`, {})).status, 200);
 

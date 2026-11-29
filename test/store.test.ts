@@ -17,8 +17,8 @@ test('deleting during a close never restores the instance or writes a close over
   const tmp = mkdtempSync(join(tmpdir(), 'rf-'));
   openStore(tmp);
   const inst = createInstance('monthly', 'deleted', 'alex'), gate = Promise.withResolvers<void>();
-  const last = commit(inst.dir, alex, 'Last run', gate.promise), closing = inst.close(alex);
-  const forgotten = forget(inst.dir);
+  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex);
+  const forgotten = forget(inst.id);
   inst.markDeleted(alex.email, { cost: 0, runs: [] });
   const refused = assert.rejects(closing, /deleted/);
   gate.resolve();
@@ -35,7 +35,7 @@ test('Close checks item files after the preceding run finishes stopping', async 
   const file = join(inst.dir, 'working', 'pack.csv');
   writeFileSync(file, 'approved output');
   inst.put(JSON.stringify({ ...inst.doc, items: [{ id: 'pack', name: 'Pack', kind: 'output', file: 'working/pack.csv' }] }), 1);
-  const last = commit(inst.dir, alex, 'Last run', gate.promise), closing = inst.close(alex);
+  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex);
   const refused = assert.rejects(closing, { status: 409, message: 'pack: no file working/pack.csv' });
   rmSync(file);
   gate.resolve();
@@ -235,7 +235,7 @@ const cutShort = (script: string) => execFileSync('bash', ['-c', `trap '' XFSZ; 
 test('a partial append rolls back, and a torn canonical line is dropped on restart without using the projection', t => {
   const tmp = mkdtempSync(join(tmpdir(), 'rf-'));
   openStore(tmp);
-  const id = createInstance('monthly', 'torn', 'alex').id, log = join(tmp, 'instances', id, 'log.jsonl');
+  const inst = createInstance('monthly', 'torn', 'alex'), id = inst.id, log = join(inst.dir, 'log.jsonl');
   const [kept, code] = cutShort(`
     import { instance, openStore } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, '..', 'src', 'store.ts')).href)};
     openStore(${JSON.stringify(tmp)});
@@ -306,7 +306,7 @@ test("a file whose name passes the 255 bytes a name holds, as an Outlook mail sa
   rmSync(tmp, { recursive: true, force: true });
 });
 
-test('a createInstance cut short leaves no instance behind, and openStore removes an uncreated instance folder while keeping a deleted hole', t => {
+test('a createInstance cut short leaves no instance behind, and openStore removes unpublished create metadata while keeping a deleted hole', t => {
   const tmp = mkdtempSync(join(tmpdir(), 'rf-'));
   openStore(tmp);
   const out = execFileSync('bash', ['-c', `trap '' XFSZ; ulimit -f 1; exec "${process.execPath}" --input-type=module -e "$0"`, `
@@ -316,25 +316,22 @@ test('a createInstance cut short leaves no instance behind, and openStore remove
     openStore(${JSON.stringify(tmp)});
     let code = '';
     try { createInstance('monthly', 'cut', 'alex'.repeat(300)); } catch (e) { code = e.code; }
-    console.log(JSON.stringify({ code, dirs: readdirSync(join(${JSON.stringify(tmp)}, 'instances')), indexed: labels('monthly') }));
+    const content = readdirSync(join(${JSON.stringify(tmp)}, 'series', 'monthly', 'content')).filter(n => !n.startsWith('.'));
+    console.log(JSON.stringify({ code, dirs: content, indexed: labels('monthly') }));
   `], { encoding: 'utf8' }).trim();
   assert.deepEqual(JSON.parse(out), { code: 'EFBIG', dirs: [], indexed: [] });
 
   const hole = createInstance('monthly', 'hole', 'alex');
   hole.markDeleted('alex', { cost: 0, runs: [] });
-  mkdirSync(join(tmp, 'instances', 'deadbeef0001', 'upload'), { recursive: true });
-  const torn = join(tmp, 'instances', 'deadbeef0002');
-  mkdirSync(torn, { recursive: true });
-  writeFileSync(join(torn, 'instance.json'), JSON.stringify({ label: 'torn', series: 'monthly' }));
-  writeFileSync(join(torn, 'log.jsonl'), '{"seq":1,"by":"al');
-  const said = t.mock.method(console, 'error', () => {});
-  assert.throws(() => openStore(tmp), /ENOENT.*events\.jsonl/, 'published instances cannot fall back to old projections');
-  assert.equal(readFileSync(join(torn, 'log.jsonl'), 'utf8'), '{"seq":1,"by":"al');
-  rmSync(torn, { recursive: true });
+  const stray = join(tmp, 'series', 'monthly', 'content', 'stray');
+  mkdirSync(stray, { recursive: true });
+  writeFileSync(join(stray, 'log.jsonl'), '{"seq":1,"by":"al');
+  assert.throws(() => openStore(tmp), /unindexed entry in content directory/, 'stray content folder without events/meta is refused');
+  assert.equal(readFileSync(join(stray, 'log.jsonl'), 'utf8'), '{"seq":1,"by":"al');
+  rmSync(stray, { recursive: true });
   openStore(tmp);
   assert.equal(instance(hole.id).hole, true);
-  assert.throws(() => instance('deadbeef0001'), /no instance/);
-  assert.ok(said.mock.calls.some(c => String(c.arguments[0]).includes('removed an uncreated instance')));
+  assert.equal(instance(hole.id).dir, join(tmp, 'series', 'monthly', 'deleted', hole.id));
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -381,26 +378,12 @@ test('close and abandon persist their terminal audit event before screen.json, r
     assert.equal(failClose.doc.status, 'closed');
     assert.equal(JSON.parse(readFileSync(join(failClose.dir, 'screen.json'), 'utf8')).status, 'closed');
 
-    // 2) Abandon fails if append fails: never leaves terminal screen.json without audit event.
-    const failAbandon = createInstance('monthly', '2026-02', owner);
-    const origAbandonAppend = failAbandon.append.bind(failAbandon);
-    failAbandon.append = ((by: string, op: string, fields?: Record<string, unknown>) => {
-      if (op === 'abandon') throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
-      return origAbandonAppend(by, op, fields);
-    }) as typeof failAbandon.append;
-    await assert.rejects(failAbandon.abandon(owner), /ENOSPC/);
-    assert.equal(failAbandon.doc.status, 'open');
-    assert.equal(JSON.parse(readFileSync(join(failAbandon.dir, 'screen.json'), 'utf8')).status, 'open');
-    assert.equal(failAbandon.log.some(e => e.op === 'abandon'), false);
-
-    // 3) Simulated crash between durable close/abandon append and screen.json save:
-    // openStore() repairs screen.json, and recover() prunes pending wakes on closed/abandoned instances
+    // 2) Simulated crash between durable close append and screen.json save:
+    // openStore() repairs screen.json, and recover() prunes pending wakes on closed instances
     // even across a second restart after screen.json is already terminal.
     const cutClose = createInstance('monthly', '20261124', owner);
-    const cutAbandon = createInstance('monthly', '2026-04', owner);
     const later = createInstance('monthly', '20261125', owner);
     setWake(cutClose.id, { at: new Date(Date.now() + 3600_000).toISOString(), from: owner, text: 'pending close' });
-    setWake(cutAbandon.id, { at: new Date(Date.now() + 3600_000).toISOString(), from: owner, text: 'pending abandon' });
     setWake(later.id, { at: new Date(Date.now() + 3600_000).toISOString(), from: owner, text: 'keep open wake' });
 
     cutClose.save = () => {
@@ -411,25 +394,14 @@ test('close and abandon persist their terminal audit event before screen.json, r
     await assert.rejects(cutClose.close(who, true), /simulated crash before screen save/);
     assert.equal(JSON.parse(readFileSync(join(cutClose.dir, 'screen.json'), 'utf8')).status, 'open');
 
-    cutAbandon.save = () => {
-      assert.equal(JSON.parse(readFileSync(join(cutAbandon.dir, 'screen.json'), 'utf8')).status, 'open');
-      assert.equal(cutAbandon.log.at(-1)!.op, 'abandon');
-      throw new Error('simulated crash before screen save');
-    };
-    await assert.rejects(cutAbandon.abandon(owner), /simulated crash before screen save/);
-    assert.equal(JSON.parse(readFileSync(join(cutAbandon.dir, 'screen.json'), 'utf8')).status, 'open');
-
     // First restart repairs screen.json; second restart runs with screen.json already terminal.
     openStore(tmp);
     assert.equal(instance(cutClose.id).doc.status, 'closed');
     assert.equal(JSON.parse(readFileSync(join(cutClose.dir, 'screen.json'), 'utf8')).status, 'closed');
-    assert.equal(instance(cutAbandon.id).doc.status, 'abandoned');
-    assert.equal(JSON.parse(readFileSync(join(cutAbandon.dir, 'screen.json'), 'utf8')).status, 'abandoned');
     openStore(tmp);
 
     recover();
     assert.deepEqual(wakesOf(cutClose.id), [], 'recover() prunes pending wakes targeting closed instance');
-    assert.deepEqual(wakesOf(cutAbandon.id), [], 'recover() prunes pending wakes targeting abandoned instance');
     assert.equal(wakesOf(later.id).length, 1, 'recover() preserves pending wakes targeting open instances');
     assert.equal(instance(later.id).log.filter(e => e.op === 'wake').length, 0, 'closing 20261124 never wakes open 20261125');
 
@@ -449,7 +421,7 @@ test('close and abandon persist their terminal audit event before screen.json, r
     writeFileSync(itemFile, 'data');
     raceInst.put(JSON.stringify({ ...raceInst.doc, items: [{ id: 'pack', name: 'Pack', kind: 'output', file: 'working/pack.csv' }] }), 1);
     const gate = Promise.withResolvers<void>();
-    const hold = commit(raceInst.dir, who, 'Hold commit', gate.promise);
+    const hold = commit(raceInst.id, who, 'Hold commit', gate.promise);
     const wakeAt = new Date(Date.now() - 1000).toISOString();
     setWake(raceInst.id, { at: wakeAt, from: owner, text: 'must survive failed close' });
     const closingPromise = raceInst.close(who);

@@ -2,7 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,7 +76,20 @@ async function stopServer() {
 }
 
 const call = (method: string, path: string, body?: unknown) => fetch(base + path, { method, headers: { cookie }, body: body === undefined ? undefined : JSON.stringify(body) });
-const entries = (id: string) => readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+function logPathOf(id: string): string {
+  const seriesRoot = join(root, 'series');
+  if (existsSync(seriesRoot)) {
+    for (const sid of readdirSync(seriesRoot)) {
+      const meta = join(seriesRoot, sid, 'events', id, 'meta.json');
+      if (existsSync(meta)) {
+        const { label } = JSON.parse(readFileSync(meta, 'utf8'));
+        return join(seriesRoot, sid, 'content', label, 'log.jsonl');
+      }
+    }
+  }
+  return join(root, 'instances', id, 'log.jsonl');
+}
+const entries = (id: string) => readFileSync(logPathOf(id), 'utf8').trim().split('\n').map(l => JSON.parse(l));
 async function until(what: string, ok: () => boolean | Promise<boolean>) {
   for (let i = 0; i < 200; i++) {
     if (await ok()) return;

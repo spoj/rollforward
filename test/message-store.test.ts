@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { checkAuthorityFormat } from '../src/authority-format.ts';
 import { commit } from '../src/git.ts';
-import { appendMessage, eventsFile, jsonLines, messagesAt, messagesFile, notesFile, readEntries, storedMessage, visibleInstanceFiles } from '../src/message-store.ts';
+import { appendMessage, eventsFile, eventsMetaFile, jsonLines, messagesAt, messagesFile, notesDir, notesFile, readEntries, storedMessage, visibleInstanceFiles } from '../src/message-store.ts';
 import { addNote, conversation, notes } from '../src/messages.ts';
 import { saveSeriesSettings } from '../src/series.ts';
 import { createInstance, instance, instances, openStore, replaceReadOnly, seriesDir, type Entry } from '../src/store.ts';
@@ -41,10 +41,10 @@ test('writes route to a single source, keep public projections, and mount/commit
     { id: 2, anchor: { instance: inst.id, item: 'pack', ref: 'C3' }, kind: 'settle', entry: done },
     { id: 3, anchor: {}, kind: 'comment', entry: note }, request, decision,
   ]);
-  const hash = await commit(inst.dir, { name: 'Owner', email: by }, 'Public projection');
+  const hash = await commit(inst.id, { name: 'Owner', email: by }, 'Public projection');
   assert.deepEqual(execFileSync('git', ['ls-tree', '--name-only', hash], { cwd: inst.dir, encoding: 'utf8' }).trim().split('\n'),
     ['instance.json', 'log.jsonl', 'screen.json']);
-  assert.deepEqual(readdirSync(join(dir, 'notes')), ['log.jsonl']);
+  assert.deepEqual(readdirSync(notesDir(dir)), ['log.jsonl']);
   openStore(root);
   assert.deepEqual(instance(inst.id).log, inst.log);
   assert.equal(notes(dir)[0].seq, 1);
@@ -69,17 +69,18 @@ test('recovery uses a complete canonical append, not stale, forged or missing pr
 });
 
 function interruptedCreate(root: string, dir: string) {
-  const id = '0123456789ab', stage = join(root, '.tmp', id), dest = join(root, 'instances', id);
-  const source = eventsFile(dir, id), create = { seq: 1, at, by, op: 'create' };
+  const id = '0123456789ab', stage = join(root, '.tmp', id), dest = join(dir, 'content', 'Interrupted');
+  const source = eventsFile(dir, id), metaPath = eventsMetaFile(dir, id), create = { seq: 1, at, by, op: 'create' };
   mkdirSync(join(stage, 'upload'), { recursive: true });
   mkdirSync(join(stage, 'working'));
-  replaceReadOnly(join(stage, 'instance.json'), JSON.stringify({ label: 'Interrupted', series: 's' }));
+  replaceReadOnly(join(stage, 'instance.json'), JSON.stringify({ id, label: 'Interrupted', series: 's' }));
   replaceReadOnly(join(stage, 'screen.json'), JSON.stringify({ rev: 1, status: 'open', items: [] }, null, 1));
   mkdirSync(dirname(source), { recursive: true });
+  writeFileSync(metaPath, JSON.stringify({ label: 'Interrupted' }), { flush: true });
   writeFileSync(source, jsonLines([create]), { flush: true });
   const fd = openSync(dirname(source), 'r');
   try { fsyncSync(fd); } finally { closeSync(fd); }
-  return { id, stage, dest, source, create };
+  return { id, stage, dest, source, metaPath, create };
 }
 
 function snapshot(root: string) {
@@ -118,7 +119,7 @@ test('an actual create interrupted at the publication rename leaves recoverable 
     import { createInstance, openStore } from ${JSON.stringify(new URL('../src/store.ts', import.meta.url).href)};
     const root = ${JSON.stringify(root)}, rename = fs.renameSync;
     fs.renameSync = (from, to) => {
-      if (to.startsWith(root + '/instances/')) process.exit(75);
+      if (to.includes('/content/Interrupted')) process.exit(75);
       return rename(from, to);
     };
     syncBuiltinESMExports();
@@ -161,7 +162,7 @@ for (const problem of ['later event', 'torn canonical tail', 'linked source', 'l
     }
     const before = snapshot(root);
     assert.throws(() => openStore(root, () => assert.fail('backup must wait for validation')),
-      /instance\.json|unknown instance|torn last line|invalid instance sequence/);
+      /content folder|unknown instance|torn last line|invalid instance sequence|unexpected file|missing create/);
     assert.deepEqual(snapshot(root), before);
   });
 }
@@ -195,8 +196,8 @@ test('startup rolls back torn canonical tails and leaves uncommitted creates alo
 
 for (const [problem, diagnostic] of [
   ['events', /invalid instance sequence/], ['messages', /invalid JSONL/], ['screen', /screen\.json/], ['decision reference', /invalid request decision reference/],
-  ['missing metadata', /instance\.json|unknown instance/], ['orphan event stream', /instance\.json|unknown instance/],
-  ['metadata and source both missing', /instance\.json: no instance metadata; folder is not empty/],
+  ['missing metadata', /missing meta\.json|unknown instance/], ['orphan event stream', /missing meta\.json|content folder|unknown instance/],
+  ['metadata and source both missing', /unindexed entry in content directory/],
 ] as const) {
   test(`startup refuses ${problem} before disk changes or backup`, t => {
     const { root, dir, inst } = fixture(t);
@@ -205,8 +206,6 @@ for (const [problem, diagnostic] of [
     const log = join(inst.dir, 'log.jsonl');
     writeFileSync(log, jsonLines([inst.log[0]]));
     rmSync(notesFile(dir));
-    const orphan = join(root, 'instances', 'uncreated');
-    mkdirSync(join(orphan, 'upload'), { recursive: true });
     const hole = createInstance('s', 'Cut deletion', by);
     const privateComment = hole.append(by, 'comment', { text: 'Not purged yet' });
     writeFileSync(eventsFile(dir, hole.id), jsonLines([{ seq: privateComment.seq + 1, at, by, op: 'delete' }]));
@@ -224,11 +223,11 @@ for (const [problem, diagnostic] of [
     if (problem === 'screen') replaceReadOnly(join(later.dir, 'screen.json'), '{"rev":1,"status":"deleted","items":null}');
     if (problem === 'missing metadata') {
       later.append(by, 'comment', { text: 'Cannot place this message' });
-      rmSync(join(later.dir, 'instance.json'));
+      rmSync(eventsMetaFile(badDir, later.id));
     }
-    if (problem === 'orphan event stream') rmSync(join(later.dir, 'instance.json'));
+    if (problem === 'orphan event stream') rmSync(eventsMetaFile(badDir, later.id));
     if (problem === 'metadata and source both missing') {
-      rmSync(join(later.dir, 'instance.json'));
+      rmSync(eventsMetaFile(badDir, later.id));
       rmSync(eventsFile(badDir, later.id));
       mkdirSync(join(later.dir, '.git'));
       writeFileSync(join(later.dir, 'working', 'private'), 'keep');
@@ -361,7 +360,7 @@ for (const task of [false, true]) for (const cut of [false, true]) {
     sibling?.append('agent', 'comment', { text: 'Separate conversation', see });
     const note = addNote(dir, by, 'note', { text: 'Series note', files: ['files/series.txt'], see });
     const attached = 'upload/attachments/remove.txt';
-    for (const file of [join(inst.dir, attached), join(dir, 'notes/files/series.txt')]) {
+    for (const file of [join(inst.dir, attached), join(notesDir(dir), 'files/series.txt')]) {
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, 'attachment');
     }
@@ -369,13 +368,13 @@ for (const task of [false, true]) for (const cut of [false, true]) {
     inst.append(by, 'settle', { on: 2, how: 'aside', text: 'Private instance explanation' });
     const request = appendMessage(dir, { instance: inst.id }, { seq: 1, at, by, op: 'request', requestId: 'req', label: inst.label, from: by, text: 'Private instance request' });
     appendMessage(dir, { instance: inst.id }, { seq: 1, at, by, op: 'request-decision', requestId: 'req', request: request.id, how: 'dismissed' });
-    const last = messagesAt(dir).at(-1)!.id, source = eventsFile(dir, inst.id), projection = join(inst.dir, 'log.jsonl');
+    const last = messagesAt(dir).at(-1)!.id, source = eventsFile(dir, inst.id), oldProjection = join(inst.dir, 'log.jsonl');
     const fields = { cost: 0, runs: [] };
     const tombstone: Entry = { seq: inst.log.length + 1, at, by, op: 'delete', ...fields };
     if (cut) {
       // Kill point: the canonical tombstone was committed, but files, old projections and messages are still present.
       writeFileSync(source, jsonLines([tombstone]));
-      assert.match(readFileSync(projection, 'utf8'), /Private instance text/);
+      assert.match(readFileSync(oldProjection, 'utf8'), /Private instance text/);
       assert.match(readFileSync(messagesFile(dir), 'utf8'), /remove\.txt/);
     } else {
       inst.markDeleted(by, fields);
@@ -383,20 +382,22 @@ for (const task of [false, true]) for (const cut of [false, true]) {
       assert.doesNotMatch(readFileSync(messagesFile(dir), 'utf8'), /Private instance|remove\.txt/);
     }
     openStore(root);
-    assert.deepEqual(readdirSync(inst.dir).sort(), ['instance.json', 'log.jsonl', 'screen.json']);
-    assert.equal(instance(inst.id).doc.status, 'deleted');
-    assert.deepEqual(readEntries(projection), readEntries(source));
+    const reloaded = instance(inst.id);
+    assert.equal(reloaded.dir, join(dir, 'deleted', inst.id));
+    assert.deepEqual(readdirSync(reloaded.dir).sort(), ['instance.json', 'log.jsonl', 'screen.json']);
+    assert.equal(reloaded.doc.status, 'deleted');
+    assert.deepEqual(readEntries(join(reloaded.dir, 'log.jsonl')), readEntries(source));
     assert.deepEqual(readEntries(source).map(e => e.op), ['delete']);
     assert.doesNotMatch(readFileSync(messagesFile(dir), 'utf8'), /Private instance|remove\.txt/);
     assert.equal(messagesAt(dir).some(m => m.anchor.instance === inst.id), false);
     if (task) {
       assert.deepEqual(messagesAt(dir), []);
-      assert.equal(existsSync(join(dir, 'notes')), false);
+      assert.equal(existsSync(notesDir(dir)), false);
     } else {
       assert.deepEqual(notes(dir), [{ ...note, settled: undefined }]);
       assert.equal(instance(sibling!.id).log[1].text, 'Separate conversation');
       assert.deepEqual(instance(sibling!.id).log[1].see, see);
-      assert.ok(existsSync(join(dir, 'notes/files/series.txt')));
+      assert.ok(existsSync(join(notesDir(dir), 'files/series.txt')));
       assert.equal(appendMessage(dir, {}, { seq: 1, at, by, op: 'request', requestId: 'new', label: 'Future', from: by }).id, last + 1, 'purged IDs are not recycled');
     }
   });

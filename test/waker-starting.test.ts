@@ -143,7 +143,7 @@ for (const phase of ['startup', 'prompt']) test(`shutdown sends no new work afte
       recover();
       assert.equal(inst.log.findLast(e => e.op === 'done').error, 'a restart cut the run');
       assert.ok(inst.log.findLast(e => e.op === 'wake'));
-      await committed(inst.dir);
+      await committed(inst.id);
     `], { cwd: join(import.meta.dirname, '..'), env: { ...process.env, RF_MIN_FREE_GB: '0' }, timeout: 10_000, stdio: 'pipe' });
   } catch (e) {
     assert.fail((e as { stderr: Buffer }).stderr.toString());

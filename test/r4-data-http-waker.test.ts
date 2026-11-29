@@ -310,13 +310,13 @@ test('R4-DATA-04: streaming upload/attach recheck archive, proposals refuse movi
       const call = (method, path, body) => fetch(base + path, { method, headers: { cookie }, ...(body && { body: JSON.stringify(body) }) });
 
       const results = [];
-      for (const action of ['close', 'abandon']) for (const scope of ['series', 'workspaces']) {
+      for (const action of ['close']) for (const scope of ['series', 'workspaces']) {
         const ws = await (await call('POST', '/api/workspaces', { name: action + '-' + scope })).json();
         const ser = await (await call('POST', '/api/series', { workspace: ws.id, name: 'S' })).json();
         const obj = await (await call('POST', '/api/series/' + ser.id, { label: 'one', quiet: true })).json();
         const inst = store.instance(obj.id);
         const hold = Promise.withResolvers();
-        const prior = git.commit(inst.dir, { name: 'Admin', email: admin }, 'prior', hold.promise);
+        const prior = git.commit(inst.id, { name: 'Admin', email: admin }, 'prior', hold.promise);
         const fin = call('POST', '/api/instances/' + inst.id + '/' + action, { quiet: true });
         await new Promise(r => setTimeout(r, 40));
         const arch = await call('PUT', '/api/' + scope + '/' + (scope === 'series' ? ser.id : ws.id), { archived: true });
@@ -358,10 +358,10 @@ test('R4-DATA-10 (BURST1-07): move/merge updates colliding single task label (no
 
     assert.equal((await call('PUT', `/api/proposals/${wsSrc.id}`, JSON.stringify({ kind, ...(kind === 'move' && { series: srcTask.id }), to: wsDst.id }))).status, 200);
 
-    // GET preview must NOT mutate source task's instance.json label
+    // GET preview must NOT mutate source task's meta.json label
     const preview = await json(`/api/proposals/${wsSrc.id}`);
     assert.ok(preview.series.some((s: any) => s.id === srcTask.id && s.to.endsWith('/Untitled 2')));
-    assert.equal(JSON.parse(readFileSync(join(root, 'instances', srcTask.instance, 'instance.json'), 'utf8')).label, 'Untitled', 'GET preview must not mutate instance label');
+    assert.equal(JSON.parse(readFileSync(join(root, 'series', srcTask.id, 'events', srcTask.instance, 'meta.json'), 'utf8')).label, 'Untitled', 'GET preview must not mutate instance label');
 
     assert.equal((await call('POST', `/api/proposals/${wsSrc.id}`, JSON.stringify({ owners: [], members: [] }))).status, 200);
 
@@ -372,11 +372,11 @@ test('R4-DATA-10 (BURST1-07): move/merge updates colliding single task label (no
 
     const dst = (await json('/api')).find((w: any) => w.id === wsDst.id);
     const movedTask = dst.series.find((s: any) => s.id === srcTask.id);
-    const diskLabel = JSON.parse(readFileSync(join(root, 'instances', srcTask.instance, 'instance.json'), 'utf8')).label;
+    const diskLabel = JSON.parse(readFileSync(join(root, 'series', srcTask.id, 'events', srcTask.instance, 'meta.json'), 'utf8')).label;
     assert.equal(movedTask.name, 'Untitled 2');
     assert.equal(movedTask.instances[0].label, 'Untitled 2');
     assert.equal(diskLabel, 'Untitled 2');
-    assert.equal(JSON.parse(readFileSync(join(root, 'instances', dstTask.instance, 'instance.json'), 'utf8')).label, 'Untitled');
+    assert.equal(JSON.parse(readFileSync(join(root, 'series', dstTask.id, 'events', dstTask.instance, 'meta.json'), 'utf8')).label, 'Untitled');
 
     const seenNames = new Set<string>();
     for (const s of dst.series) {

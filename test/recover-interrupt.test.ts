@@ -20,7 +20,7 @@ for (const after of ['nothing', 'comment', 'quiet']) test(`restart during an int
   mkdirSync(join(root, 'series', 's'), { recursive: true });
   ownSeries('s', alice, [], true);
   const inst = createInstance('s', 'Interrupted', alice);
-  t.after(async () => { await committed(inst.dir); rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { await committed(inst.id); rmSync(root, { recursive: true, force: true }); });
   const first = inst.append(alice, 'comment', { text: 'Work.' });
   inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst), upto: first.seq, provenance: { cause: first.seq } });
   inst.append(alice, 'interrupt');

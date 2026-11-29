@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-for (const action of ['signoff', 'close', 'abandon']) for (const change of ['token', 'session', 'access', 'archive', 'status', 'owner', 'run', 'later-commit', 'unchanged', 'initial-run', ...(action !== 'signoff' ? ['initial-owner'] : [])]) {
+for (const action of ['signoff', 'close']) for (const change of ['token', 'session', 'access', 'archive', 'status', 'owner', 'run', 'later-commit', 'unchanged', 'initial-run', ...(action !== 'signoff' ? ['initial-owner'] : [])]) {
   test(`${action} revalidates at the Git wait boundary: ${change}`, () => {
     const root = mkdtempSync(join(tmpdir(), 'rf-deferred-auth-'));
     try {
@@ -62,8 +62,8 @@ for (const action of ['signoff', 'close', 'abandon']) for (const change of ['tok
         const token = auth.newToken(actor, 'deferred', 1), tokenId = auth.myTokens(actor).at(-1).id;
         const inst = createInstance('s', 'Deferred', actor);
         const ask = inst.append('agent', 'comment', { text: 'Approve the result?', thread: 'c2', ask: 'proposal', run: 1 });
-        target = inst.dir;
-        const hold = Promise.withResolvers(), prior = git.commit(inst.dir, git.AGENT, 'prior', hold.promise);
+        target = inst.id;
+        const hold = Promise.withResolvers(), prior = git.commit(inst.id, git.AGENT, 'prior', hold.promise);
         if (change === 'initial-run') active.set('s', { inst, workspace: 'w', view: { series: {} } });
         if (change === 'initial-owner') ownSeries('s', admin);
         armed = true;
@@ -83,8 +83,8 @@ for (const action of ['signoff', 'close', 'abandon']) for (const change of ['tok
         let last = prior, release = hold;
         if (change === 'later-commit') {
           release = Promise.withResolvers();
-          last = git.commit(inst.dir, git.AGENT, 'later prior', release.promise);
-          laterTail = git.committed(inst.dir);
+          last = git.commit(inst.id, git.AGENT, 'later prior', release.promise);
+          laterTail = git.committed(inst.id);
           hold.resolve();
           await prior;
           await Promise.race([waitingLater.promise, response.then(r => { throw new Error('action skipped the later Git wait: ' + r.status); })]);
@@ -100,7 +100,7 @@ for (const action of ['signoff', 'close', 'abandon']) for (const change of ['tok
           expected = change === 'access' ? 404 : 409;
         }
         if (change === 'status') {
-          inst.doc.status = 'abandoned';
+          inst.doc.status = 'closed';
           inst.save();
           expected = 409;
         }
@@ -124,7 +124,7 @@ for (const action of ['signoff', 'close', 'abandon']) for (const change of ['tok
           assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: inst.dir, encoding: 'utf8' }).trim(), hash, 'refused action must not create a human commit');
         } else {
           assert.equal(inst.log.at(-1).op, action);
-          assert.equal(inst.doc.status, action === 'close' ? 'closed' : action === 'abandon' ? 'abandoned' : 'open');
+          assert.equal(inst.doc.status, action === 'close' ? 'closed' : 'open');
         }
         assert.equal(result.status, expected, detail);
         process.exit(0);
