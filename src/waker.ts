@@ -1233,7 +1233,7 @@ function hasLoginHold(inst: Instance): boolean {
   return false;
 }
 
-function isIdleUngroupedEligible(sid: string, inst: Instance, now: number, idleMs: number, allowedOwners?: Set<string>): boolean {
+function isIdleUngroupedEligible(sid: string, inst: Instance, now: number, idleMs: number, allowedOwners?: Set<string>, ignoreClosing = false): boolean {
   const t = tree();
   const s = t.series[sid];
   if (!s || !s.single || archived(t, sid) || busy(sid)) return false;
@@ -1241,7 +1241,7 @@ function isIdleUngroupedEligible(sid: string, inst: Instance, now: number, idleM
     const owner = ownerOf(sid).by?.toLowerCase();
     if (!owner || !allowedOwners.has(owner)) return false;
   }
-  if (inst.hole || inst.closing || inst.doc.status !== 'open') return false;
+  if (inst.hole || (!ignoreClosing && inst.closing) || inst.doc.status !== 'open') return false;
   if (debounce.has(inst.id) || waiting.has(inst) || starting.has(inst.id) || due(inst) || hasLoginHold(inst)) return false;
   const w = wakes();
   for (const k of Object.values(w.pending)) {
@@ -1280,7 +1280,7 @@ export async function sweepIdleUngrouped(
           quiet: true,
           skipFileCheck: true,
           allow: () => {
-            if (!isIdleUngroupedEligible(sid, inst, Math.max(now, Date.now()), idleMs, allowedOwners)) throw SKIP_SWEEP;
+            if (!isIdleUngroupedEligible(sid, inst, Math.max(now, Date.now()), idleMs, allowedOwners, true)) throw SKIP_SWEEP;
           },
         });
         const text = 'Closed automatically after 24h idle';

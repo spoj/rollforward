@@ -189,7 +189,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
     throw new Error('legacy instances/ directory found: convert a stopped copy with scripts/migrate-storage-v2.ts');
   const seriesRoot = join(dataRoot, 'series');
   const metas = new Map<string, Meta>(), liveDirs = new Map<string, string>();
-  const emptyEventDirs: string[] = [], tmpEventFiles: string[] = [], tails: TornTails = new Map();
+  const emptyEventDirs: string[] = [], tails: TornTails = new Map();
   const unpublishedMetaDirs: { evDir: string; files: string[] }[] = [];
   const orphanCandidates: { id: string; sid: string; label: string; source: string; metaPath: string; evDir: string }[] = [];
   const pendingRenames: { id: string; sid: string; from: string; to: string; metaPath: string; label: string }[] = [];
@@ -225,7 +225,6 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
       const hasMeta = files.some(f => f.name === 'meta.json');
       if (!hasEvents && !hasMeta) {
         if (!files.length) emptyEventDirs.push(evDir);
-        else tmpEventFiles.push(...files.map(f => join(evDir, f.name)));
         continue;
       }
       if (!hasEvents && hasMeta) {
@@ -273,6 +272,8 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
       }
       const instPath = join(contentDir, meta.label), st = lstatSync(instPath, { throwIfNoEntry: false });
       if (st?.isDirectory()) {
+        if (!lstatSync(join(instPath, 'instance.json'), { throwIfNoEntry: false })?.isFile())
+          throw new Error(`${instPath}: missing instance.json in content folder`);
         claim(claimedContent, sid, meta.label, metaPath);
         metas.set(d.name, { series: sid, label: meta.label });
         liveDirs.set(d.name, instPath);
@@ -372,7 +373,6 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
     for (const r of pendingRenames) repairs.push(`${r.metaPath}: interrupted rename from ${r.from} to ${r.to}`);
     for (const c of pendingMetaCleanups) repairs.push(`${c.metaPath}: stale rename marker`);
     for (const d of emptyEventDirs) repairs.push(`${d}: empty event directory`);
-    for (const f of tmpEventFiles) repairs.push(`${f}: leftover temporary event file`);
     for (const u of unpublishedMetaDirs) repairs.push(`${u.evDir}: unpublished create metadata`);
     for (const o of orphanCandidates) repairs.push(`${o.source}: unpublished create event`);
     for (const [id, { doc, log, dir: instDir }] of replayed) {
@@ -438,7 +438,6 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
   }
   // The server can clear .tmp only once removal is durable, even after an interrupted repair.
   for (const dir of emptyEventDirs) syncDirectory(dir);
-  for (const file of tmpEventFiles) unlinkSync(file);
   for (const u of unpublishedMetaDirs) {
     for (const f of u.files) unlinkSync(f);
     syncDirectory(u.evDir);
