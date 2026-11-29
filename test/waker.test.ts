@@ -18,7 +18,7 @@ process.env.RF_WAKE_TICK_MS = '50';
 process.env.RF_MIN_FREE_GB = '0';
 const entra = await idp();
 Object.assign(process.env, entra.env('http://127.0.0.1:1'));
-const { active, byToken, cancelWakes, correct, fire, held, kick, message, recover, remove, resolveFor, setWake, startWaking, view, wakes, wakesOf, weekly } = await import('../src/waker.ts');
+const { active, byToken, cancelWakes, fire, held, kick, message, recordOutcome, recover, remove, resolveFor, setWake, startWaking, view, wakes, wakesOf, weekly } = await import('../src/waker.ts');
 const { authority, personDir, saveLogin, signOut } = await import('../src/logins.ts');
 const { keepSignIn } = await import('../src/entra.ts');
 const tmp = mkdtempSync(join(tmpdir(), 'rf-wake-')), alice = 'alice@demo.test';
@@ -111,9 +111,9 @@ test("a run names a series or an instance by its folder, from its own instance's
   assert.throws(() => resolveFor(run, '../2026-13'), /no instance 2026-13 in Bank rec/);
 });
 
-test('a run names folders by the names it started with, though people renamed them since', () => {
+test('a run names folders by the names it started with, though people renamed them since', async () => {
   const nov = make('s1', '2026-11'), started = { inst: sep, authority: authority(sep), view: view(sep) } as unknown as Active, t = tree();
-  renameInstance(nov, 'November');
+  await renameInstance(nov, 'November');
   saveTree({ ...t, series: { ...t.series, s2: { ...t.series.s2, name: 'BB' } } });
   assert.equal(resolveFor(started, '../2026-11'), nov.id);
   assert.equal(resolveFor(started, '../../Borrowing base'), 's2');
@@ -153,7 +153,7 @@ test('a process.md a run made unreadable is none to the server, so the next run 
   locked.append(alice, 'comment', { thread: 'n1', text: 'go' });
   kick(locked);
   while (!locked.log.some(e => e.op === 'done')) await new Promise(r => setTimeout(r, 5));
-  await committed(locked.dir);
+  await committed(locked.id);
   assert.equal(statSync(md).mode & 0o777, 0o400);
 });
 
@@ -165,7 +165,7 @@ test('a process.md over 1 MB is none to the server, which would fail to read one
   kick(huge);
   while (!huge.log.some(e => e.op === 'done')) await new Promise(r => setTimeout(r, 5));
   rmSync(md);
-  await committed(huge.dir);
+  await committed(huge.id);
 });
 
 test("a series schedule needs autonomous consent, rejects cross-series agent wakes, and becomes a request with 3 open instances", async () => {
@@ -230,11 +230,11 @@ test("closing an instance finalizes only that instance and does not wake later o
 
 test("a commit a restart cut leaves git's locks, which the next start clears for the instance's next commit", async () => {
   const cut = make('s3', 'locked'), { commit } = await import('../src/git.ts'), who = { name: 'Alice', email: alice };
-  await commit(cut.dir, who, 'first');
+  await commit(cut.id, who, 'first');
   for (const f of ['index.lock', 'refs/heads/main.lock']) writeFileSync(join(cut.dir, '.git', f), '');
-  await assert.rejects(commit(cut.dir, who, 'refused'), /lock/);
+  await assert.rejects(commit(cut.id, who, 'refused'), /lock/);
   recover();
-  assert.match(await commit(cut.dir, who, 'second'), /^[0-9a-f]{40}$/);
+  assert.match(await commit(cut.id, who, 'second'), /^[0-9a-f]{40}$/);
 });
 
 test('a run a restart cut ends as aborted, with what its calls cost so far, and its instance is woken to carry on', async () => {
@@ -379,11 +379,11 @@ test("a copy of an instance closed with an act its run never read starts nothing
   assert.ok(!ops(copy).includes('run'));
 });
 
-test("a task's run sees its own instance alone in its series' folder, and the series in reach, not their packages", () => {
+test("a task's run sees its own series content mount and reachable series mounts, not their packages", () => {
   const v = view(make('s4', 'Lunch'));
   assert.equal(v.instance, '/work/Acme/Lunch/Lunch');
-  assert.deepEqual(v.ro.map(([, at]) => at).filter(at => at.startsWith('/work/Acme/Lunch/')), ['/work/Acme/Lunch/Lunch']);
-  assert.ok(v.ro.some(([, at]) => at.startsWith('/work/Acme/Bank rec/')) && !v.ro.some(([, at]) => at.endsWith('/.pylib')), "another series' .pylib is its own runs' code");
+  assert.deepEqual(v.ro.map(([, at]) => at).filter(at => at.startsWith('/work/Acme/Lunch')), ['/work/Acme/Lunch']);
+  assert.ok(v.ro.some(([, at]) => at === '/work/Acme/Bank rec') && !v.ro.some(([, at]) => at.endsWith('/.pylib')), "another series' .pylib is its own runs' code");
 });
 
 test("collaborator notes and schedules start nothing, but named answers start owner execution", async () => {
@@ -526,20 +526,20 @@ test("a weekly wake fires on its days at its time and moves on, a series' label 
   cancelWakes(['s6', daily.id]);
 });
 
-test("a run's first message lists manual corrections on its series' closed instances before it; closing <label>-r2 does not auto-supersede <label>", async () => {
+test("a run's first message lists outcomes on its series' closed instances before it; closing <label>-r2 does not auto-supersede <label>", async () => {
   const q3 = make('s2', 'q3');
   await q3.close({ email: alice, name: 'Alice' });
   const r2 = make('s2', 'q3-r2'), q4 = make('s2', 'q4');
-  correct(q3, alice, { kind: 'wrong', text: 'The rate was a day stale.' });
-  assert.match(message(q4, 1, q4.log, true), / Corrections on earlier instances: q3 is wrong, "The rate was a day stale\."\. New log entries:/);
-  assert.doesNotMatch(message(q4, 2, q4.log), /Corrections/, 'the first message only');
+  recordOutcome(q3, alice, { text: 'The rate was a day stale.' });
+  assert.match(message(q4, 1, q4.log, true), / Outcomes on earlier instances: q3: "The rate was a day stale\."\. New log entries:/);
+  assert.doesNotMatch(message(q4, 2, q4.log), /Outcomes/, 'the first message only');
   const q3LogLen = q3.log.length;
   await r2.close({ email: alice, name: 'Alice' });
   assert.equal(q3.log.length, q3LogLen, 'closing q3-r2 does not mutate q3 automatically');
   assert.equal(r2.log.some(e => e.op === 'corrected'), false);
-  // Explicit manual correction still works and shows up in q4's prompt.
-  correct(q3, alice, { kind: 'superseded', text: 'q3-r2 supersedes it', see: r2 });
-  assert.match(message(q4, 1, q4.log, true), /Corrections on earlier instances: q3 is wrong, "The rate was a day stale\."; q3 is superseded, "q3-r2 supersedes it", see q3-r2\. New/);
+  // Explicit manual outcome still works and shows up in q4's prompt.
+  recordOutcome(q3, alice, { text: 'q3-r2 supersedes it', see: r2 });
+  assert.match(message(q4, 1, q4.log, true), /Outcomes on earlier instances: q3: "The rate was a day stale\."; q3: "q3-r2 supersedes it", see q3-r2\. New/);
   await settle();
 });
 
@@ -568,7 +568,7 @@ test('deletion records its tombstone before waiting for a starting sandbox, and 
   const removing = remove(own, alice, () => ({ cost: 0, runs: [] })).then(() => { done = true; });
   assert.equal(byToken.has(a.token), false);
   assert.equal(cdpOpen, false, 'deletion cuts CDP before waiting for startup or teardown');
-  assert.equal(new Instance(own.dir).hole, true, 'a restart already finds the tombstone');
+  assert.equal(new Instance(own.id, own.dir).hole, true, 'a restart already finds the tombstone');
   const removingRead = remove(read, alice, () => ({ cost: 0, runs: [] })).then(() => { readDone = true; });
   await new Promise(ok => setImmediate(ok));
   assert.deepEqual([done, readDone], [false, true], 'deleting an instance in the retiring reader view does not wait on it');
@@ -604,8 +604,8 @@ test("a run's first message lists its series' open notes, each with who left it 
   addNote(book, alice, 'aside', { on: old.seq, text: 'not so' });
   assert.deepEqual(notes(book).map(n => [n.seq, n.settled?.op]), [[1, undefined], [2, undefined], [3, 'aside']]);
   assert.match(message(oct, 9, [], true, notes(book).filter(n => !n.settled)), new RegExp(`Open notes on the series: n1, from .+ <${alice}> at [^,]+, "use the new rate", \\.\\./\\.notes/files/rates\\.csv; n2, from the agent of Acme/Bank rec/2026-10, run 3, for .+ <${alice}> at [^,]+, "the bank moved"\\. New log entries:`));
-  const read = view(oct).ro.filter(([, at]) => at.endsWith('/.notes'));
-  assert.deepEqual(read.filter(([, at]) => /Bank rec|Close|Lunch/.test(at)), [[join(book, 'notes'), '/work/Acme/Bank rec/.notes'], [join(tmp, 'series', 's5', 'notes'), '/work/Main/Close/.notes']], "its own series', and those in reach, but a task's");
+  const read = view(oct).ro.filter(([, at]) => /Bank rec|Close/.test(at));
+  assert.deepEqual(read, [[join(book, 'content'), '/work/Acme/Bank rec'], [join(tmp, 'series', 's5', 'content'), '/work/Main/Close']], "series content mounts expose each reachable series' .notes/");
 });
 
 test("a note reaches a run going at once, though it starts none: another person's comment, and a note left on its series", async () => {
@@ -801,9 +801,9 @@ test('message resolves the live label of a correction see target after that inst
   const c1 = createInstance('scorr', '2026-01', alice);
   await c1.close({ name: 'Alice', email: alice });
   const c2 = createInstance('scorr', '2026-02', alice);
-  correct(c1, alice, { kind: 'wrong', text: 'Fixed in Feb', see: c2 });
-  await committed(c1.dir);
-  renameInstance(c2, '2026-02-rev2');
+  recordOutcome(c1, alice, { text: 'Fixed in Feb', see: c2 });
+  await committed(c1.id);
+  await renameInstance(c2, '2026-02-rev2');
   const c3 = createInstance('scorr', '2026-03', alice);
   assert.match(message(c3, 1, c3.log, true), /see 2026-02-rev2/);
 });
@@ -840,11 +840,11 @@ test('recover cleans git locks on closed instances too, and a confirm 401 after 
   try {
     kick(race);
     await entered.promise;
-    race.doc.status = 'abandoned';
-    race.append(racer, 'abandon');
+    race.doc.status = 'closed';
+    race.append(racer, 'close');
     gate.resolve();
     await new Promise(r => setTimeout(r, 150));
-    assert.equal(race.log.at(-1)!.op, 'abandon');
+    assert.equal(race.log.at(-1)!.op, 'close');
   } finally {
     globalThis.fetch = fetchWas;
   }
@@ -964,7 +964,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   }
 
   // 3. Provisional close (closing = true) defers sibling wake instead of consuming it; once open again, rename updates demoted request `from`.
-  renameInstance(src, '2026-10-renamed');
+  await renameInstance(src, '2026-10-renamed');
   const past = new Date(Date.now() - 3_600_000).toISOString();
   const w0 = readJson<ReturnType<typeof wakes>>('wakes.json', { pending: {}, fired: {}, requests: {} });
   w0.pending[sibSched.id].at = past;
@@ -1068,9 +1068,9 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   // 8. Guarded git commit leaves refs/heads/main untouched and cleans up refs/rf/staged when allow() throws.
   const { commit: gitCommit } = await import('../src/git.ts');
   const { execFileSync: execGit } = await import('node:child_process');
-  const baseHash = await gitCommit(promptInst.dir, { name: 'Alice', email: alice }, 'Initial commit');
+  const baseHash = await gitCommit(promptInst.id, { name: 'Alice', email: alice }, 'Initial commit');
   await assert.rejects(
-    gitCommit(promptInst.dir, { name: 'Bob', email: 'bob@demo.test' }, 'Refused signoff\n\nSigned-off-by: Bob <bob@demo.test>', undefined, {
+    gitCommit(promptInst.id, { name: 'Bob', email: 'bob@demo.test' }, 'Refused signoff\n\nSigned-off-by: Bob <bob@demo.test>', undefined, {
       allow: () => { throw new Error('revoked mid-commit'); },
     }),
     /revoked mid-commit/,

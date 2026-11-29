@@ -2186,8 +2186,7 @@ export class Browsers {
         if (this.ended || this.inst.hole || b.shot?.equals(png)) return;
         b.shot = png;
         const file = `browser/run ${this.run} ${site} ${++this.shots}.png`;
-        mkdirSync(join(this.inst.dir, 'browser'), { recursive: true });
-        replaceReadOnly(join(this.inst.dir, file), png);
+        writeBrowserArtifact(this.inst.dir, file, png);
         this.inst.append('server', 'shot', { run: this.run, site, file });
         return;
       }

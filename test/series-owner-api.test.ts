@@ -10,8 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { idp } from './idp.ts';
-import { writeLegacyFixtureTree } from './owner-fixture.ts';
-import { migrateMessageCopy } from '../scripts/migrate-messages.ts';
+import { migrateFixtureMessages, writeLegacyFixtureTree } from './owner-fixture.ts';
 
 const admin = 'admin@demo.test', alice = 'alice@demo.test', bob = 'bob@demo.test', colleague = 'colleague@demo.test';
 const tmp = mkdtempSync(join(tmpdir(), 'rf-owner-api-')), root = join(tmp, 'data');
@@ -81,7 +80,7 @@ before(async () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'logins.json'), JSON.stringify([{ id: 'synthetic', kind: 'synthetic', name: 'Synthetic', since: at, offers: [{ id: 'source:x', name: 'X' }, { id: 'source:y', name: 'Y' }, { id: 'web:unapproved', name: 'Unapproved' }] }]));
   }
-  migrateMessageCopy(root, true);
+  migrateFixtureMessages(root);
   const probe = createServer();
   await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
   const port = (probe.address() as { port: number }).port;
@@ -116,7 +115,7 @@ test('startup refuses legacy authority before backups, recovery or other data mu
   writeFileSync(join(legacy, '.rf', 'tree.json'), raw);
   const child = spawnSync(process.execPath, ['src/server.ts', legacy, '0'], { env: { ...process.env, ...entra.env(base) }, encoding: 'utf8', timeout: 5000 });
   assert.notEqual(child.status, 0);
-  assert.match(child.stderr, /legacy data: convert it to series owners first \(docs\/deploy\.md\)/);
+  assert.match(child.stderr, /legacy data: convert it with scripts\/migrate-storage-v2\.ts \(docs\/deploy\.md\)/);
   assert.equal(readFileSync(join(legacy, '.rf', 'tree.json'), 'utf8'), raw);
   assert.equal(existsSync(join(legacy, '.rf-backups')), false);
   assert.equal(existsSync(join(legacy, '.rf', 'authority-format.json')), false);
@@ -292,7 +291,7 @@ test('a named collaborator can decide only an explicitly stamped current-epoch p
 
 test('transfer clears consent, updates all projections and retains immutable execution history', async () => {
   const before = await json('/api/runs'), epoch = settings('history').epoch;
-  const closedHistory = readFileSync(join(root, 'instances/caused/log.jsonl'), 'utf8');
+  const closedHistory = readFileSync(join(root, 'series/history/content/Cause/log.jsonl'), 'utf8');
   assert.equal(before.find(r => r.path.endsWith('/Past')).runner, 'executor@demo.test');
   assert.equal(before.find(r => r.path.endsWith('/Past')).initiator, 'initiator@demo.test');
   assert.deepEqual(before.find(r => r.path.endsWith('/Cause')).started, { op: 'comment', by: alice });
@@ -302,7 +301,7 @@ test('transfer clears consent, updates all projections and retains immutable exe
   assert.equal((await request('PUT', '/api/series/history/owner', { owner: 'group-id' })).status, 400);
   await ok('PUT', '/api/series/history/owner', { owner: bob });
   assert.equal(settings('history').owner, bob);
-  assert.equal(readFileSync(join(root, 'instances/caused/log.jsonl'), 'utf8'), closedHistory, 'transfer does not append bookkeeping to closed records');
+  assert.equal(readFileSync(join(root, 'series/history/content/Cause/log.jsonl'), 'utf8'), closedHistory, 'transfer does not append bookkeeping to closed records');
   assert.equal(settings('history').consent, undefined);
   assert.equal(settings('history').epoch, epoch + 1);
   const detail = await json('/api/instances/historical');

@@ -85,11 +85,11 @@ test('deleting a source clears its request bodies with or without scheduler refe
   assert.deepEqual(Object.keys(wakes().requests), [unrelated]);
 });
 
-test('restart finishes purging the target ID and label, not an unrelated explicit target with that old label', t => {
+test('restart finishes purging the target ID and label, not an unrelated explicit target with that old label', async t => {
   const root = fixture(t), book = seriesDir('target'), old = createInstance('target', 'Period', by);
   const explicitOld = setWake(old.id, schedule).id;
   fire();
-  renameInstance(old, 'Revised');
+  await renameInstance(old, 'Revised');
   const floating = setWake('target', { ...schedule, label: 'Period' }).id;
   fire();
   const target = createInstance('target', 'Period', by), explicitTarget = setWake(target.id, schedule).id;

@@ -188,7 +188,7 @@ test('deleting instances preserves daily run key provenance and UTC shared-key O
       assert.equal(del.status, 200, id);
     }
 
-    const tinyTombstone = JSON.parse(readFileSync(join(root, 'instances/legacytiny/log.jsonl'), 'utf8'));
+    const tinyTombstone = JSON.parse(readFileSync(join(root, 'series/r4ser/deleted/legacytiny/log.jsonl'), 'utf8'));
     assert.deepEqual(tinyTombstone.runs[0].openrouterByDay, { [yesterday]: { cost: 0.000003 }, [today]: { cost: 0.000003 } });
 
     const after = await getCosts();
@@ -214,7 +214,7 @@ test('deleting instances preserves daily run key provenance and UTC shared-key O
       assert.equal(r.openrouterByDay, undefined);
     }
     for (const id of ids) {
-      const raw = readFileSync(join(root, 'instances', id, 'log.jsonl'), 'utf8');
+      const raw = readFileSync(join(root, 'series/r4ser/deleted', id, 'log.jsonl'), 'utf8');
       assert.doesNotMatch(raw, /\/api\/v1\/messages|\/search/);
     }
 
@@ -223,11 +223,13 @@ test('deleting instances preserves daily run key provenance and UTC shared-key O
     await once(srv.child, 'exit');
     srv = undefined;
 
-    const holeDir = join(root, 'instances/oldhole');
+    const holeDir = join(root, 'series/r4ser/deleted/oldhole');
     mkdirSync(holeDir, { recursive: true });
     writeFileSync(join(holeDir, 'instance.json'), JSON.stringify({ label: 'oldhole', series: 'r4ser' }));
     writeFileSync(join(holeDir, 'screen.json'), JSON.stringify({ rev: 2, status: 'deleted', items: [] }));
     const holeEvents = eventsFile(join(root, 'series/r4ser'), 'oldhole');
+    mkdirSync(join(root, 'series/r4ser/events/oldhole'), { recursive: true });
+    writeFileSync(join(root, 'series/r4ser/events/oldhole/meta.json'), JSON.stringify({ label: 'oldhole' }));
     mkdirSync(dirname(holeEvents), { recursive: true });
     writeFileSync(holeEvents, JSON.stringify({
       seq: 7, at, by: admin, op: 'delete', cost: 0.5,

@@ -40,11 +40,13 @@ test('sweepIdleUngrouped abandons single:true open instances idle >= 24h and lea
     oldInst.log.at(-1)!.at = oldAt;
     recInst.log.at(-1)!.at = oldAt;
 
-    const abandoned = await sweepIdleUngrouped(now);
-    assert.deepEqual(abandoned, [oldInst.id]);
-    assert.equal(instance(oldInst.id).doc.status, 'abandoned');
-    assert.equal(instance(oldInst.id).log.at(-1)?.op, 'abandon');
+    const closed = await sweepIdleUngrouped(now);
+    assert.deepEqual(closed, [oldInst.id]);
+    assert.equal(instance(oldInst.id).doc.status, 'closed');
+    assert.equal(instance(oldInst.id).log.at(-2)?.op, 'close');
+    assert.equal(instance(oldInst.id).log.at(-1)?.op, 'outcome');
     assert.equal(instance(oldInst.id).log.at(-1)?.by, 'server');
+    assert.equal(instance(oldInst.id).log.at(-1)?.text, 'Closed automatically after 24h idle');
     assert.equal(instance(newInst.id).doc.status, 'open');
     assert.equal(instance(recInst.id).doc.status, 'open');
   } finally {
@@ -84,10 +86,10 @@ test('sweepIdleUngrouped skips single:true open instances that have a pending wa
       checks: [],
     });
 
-    const abandoned = await sweepIdleUngrouped(now);
-    assert.deepEqual(abandoned, [idleInst.id]);
+    const closed = await sweepIdleUngrouped(now);
+    assert.deepEqual(closed, [idleInst.id]);
     assert.equal(instance(wakedInst.id).doc.status, 'open');
-    assert.equal(instance(idleInst.id).doc.status, 'abandoned');
+    assert.equal(instance(idleInst.id).doc.status, 'closed');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -120,13 +122,13 @@ test('sweepIdleUngrouped skips archived series/workspaces and respects abandon g
     warchInst.log.at(-1)!.at = oldAt;
     guardInst.log.at(-1)!.at = oldAt;
 
-    // P1 #7: abandon guard returning false aborts abandonment
-    assert.equal(await guardInst.abandon('server', () => false), false);
+    // P1 #7: close allow guard throwing aborts auto-close
+    await assert.rejects(guardInst.close({ name: 'server', email: 'server' }, { quiet: true, skipFileCheck: true, allow: () => { throw new Error('guarded'); } }), /guarded/);
     assert.equal(instance(guardInst.id).doc.status, 'open');
 
     // P1 #8: archived series and archived workspaces are skipped
-    const abandoned = await sweepIdleUngrouped(now);
-    assert.deepEqual(abandoned, [guardInst.id]);
+    const closed = await sweepIdleUngrouped(now);
+    assert.deepEqual(closed, [guardInst.id]);
     assert.equal(instance(archInst.id).doc.status, 'open');
     assert.equal(instance(warchInst.id).doc.status, 'open');
   } finally {
@@ -373,12 +375,12 @@ test('sweepIdleUngrouped respects RF_UNGROUPED_GC_OWNERS allowlist, rejects empt
 
     // Named pilot owner selects only alice's idle task, skipping bob's, alice's due task, and alice's login-held task (P1-6)
     process.env.RF_UNGROUPED_GC_OWNERS = 'alice@example.com';
-    const abandoned = await sweepIdleUngrouped(now);
-    assert.deepEqual(abandoned, [aliceInst.id]);
-    assert.equal(instance(aliceInst.id).doc.status, 'abandoned');
+    const closed = await sweepIdleUngrouped(now);
+    assert.deepEqual(closed, [aliceInst.id]);
+    assert.equal(instance(aliceInst.id).doc.status, 'closed');
     assert.equal(instance(bobInst.id).doc.status, 'open');
     assert.equal(instance(dueInst.id).doc.status, 'open');
-    assert.equal(instance(heldInst.id).doc.status, 'open', 'login-held task must NOT be abandoned by GC');
+    assert.equal(instance(heldInst.id).doc.status, 'open', 'login-held task must NOT be closed by GC');
   } finally {
     if (prevOwners === undefined) delete process.env.RF_UNGROUPED_GC_OWNERS;
     else process.env.RF_UNGROUPED_GC_OWNERS = prevOwners;

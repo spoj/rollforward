@@ -61,8 +61,8 @@ test('invalid signoffs reject every semantic failure before waiting for existing
       const valid = proposal();
       writeFileSync(inst.dir + '/working/result.txt', 'Local result to approve');
       const hold = Promise.withResolvers();
-      const prior = git.commit(inst.dir, git.AGENT, 'prior', hold.promise);
-      target = inst.dir;
+      const prior = git.commit(inst.id, git.AGENT, 'prior', hold.promise);
+      target = inst.id;
       const before = ['screen.json', 'log.jsonl'].map(file => readFileSync(inst.dir + '/' + file, 'utf8'));
       const cases = [
         [{ thread: 'c999' }, 409, "c999 is no proposal of the agent's"],
@@ -161,7 +161,7 @@ test('invalid signoff cannot delay Interrupt revocation when confirmation starts
       await confirming.promise;
       const hold = Promise.withResolvers();
       let gitFinished = false;
-      const prior = git.commit(inst.dir, git.AGENT, 'prior', hold.promise).then(hash => { gitFinished = true; return hash; });
+      const prior = git.commit(inst.id, git.AGENT, 'prior', hold.promise).then(hash => { gitFinished = true; return hash; });
       armed = true;
       const invalid = fetch(base + path + '/signoff', { method: 'POST', headers: { cookie: bc }, body: JSON.stringify({ thread: 'c999', quiet: true }) });
       await Promise.race([invalid, entered.promise]);

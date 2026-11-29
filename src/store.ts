@@ -1,9 +1,9 @@
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { basename, dirname, extname, join, posix, sep } from 'node:path';
+import { dirname, extname, join, posix, sep } from 'node:path';
 import { appendLine, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
-import { appendMessage, deletedEntry, eventsFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, projectInstance, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, startMessageStore, type Book, type Projection, type TornTails } from './message-store.ts';
+import { appendMessage, deletedEntry, eventsFile, eventsMetaFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, notesDir, projectInstance, Projection, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, setMessageStoreReadOnly, startMessageStore, type Book, type TornTails } from './message-store.ts';
 import { commit, committed, pack, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
@@ -24,7 +24,7 @@ export function replaceReadOnly(path: string, data: string | Buffer) {
 // that isn't normal or climbs with .. names nothing. The real path of what was opened is checked, so a folder swapped for a link
 // meanwhile is refused too; and what a run made unreadable, or changed as it was opened, is none either.
 export function openFile(base: string, rel: string): number | undefined {
-  if (normalize(rel) !== rel || rel.split('/').includes('..')) return undefined;
+  if (!rel || rel.startsWith('/') || rel.includes('\\') || normalize(rel) !== rel || rel.split('/').includes('..')) return undefined;
   const path = join(base, rel);
   try {
     if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return undefined;
@@ -101,8 +101,9 @@ export function wipe(path: Buffer) {
 }
 
 export type Item = { id: string; name: string; kind: 'input' | 'step' | 'output'; file: string | null; from?: string[]; headline?: string; source?: string; destination?: string };
-export type Doc = { rev: number; status: 'open' | 'closed' | 'abandoned' | 'deleted'; items: Item[] };
+export type Doc = { rev: number; status: 'open' | 'closed' | 'deleted'; items: Item[] };
 export type Entry = { seq: number; at: string; by: string; op: string; [k: string]: unknown };
+export type Outcome = { seq: number; at: string; by: string; run?: number; text: string; item?: string; ref?: string; see?: { inst: string; label: string; thread?: string } };
 
 export class HttpError extends Error {
   status: number;
@@ -114,9 +115,10 @@ export class HttpError extends Error {
   }
 }
 
-// The instance index comes from instances/<id>/instance.json. The private canonical logs live outside those mounted instance
-// folders, under series/<id>/.
+// The instance index comes from series/<sid>/events/<id>/meta.json. Open and closed instances live under
+// series/<sid>/content/<label>/; deleted tombstones live under series/<sid>/deleted/<id>/.
 export type Meta = { label: string; series: string };
+type EventMeta = { label: string; was?: string };
 
 let root = '';
 let index = new Map<string, Meta>();
@@ -137,12 +139,26 @@ function startupDirectory(path: string) {
   return readdirSync(path, { withFileTypes: true });
 }
 
+function isValidFolderLabel(s: unknown): s is string {
+  if (typeof s !== 'string' || !s) return false;
+  try { return folderName(s) === s; } catch { return false; }
+}
+
+function readEventMeta(path: string): EventMeta {
+  const m = readMetadata<Record<string, unknown>>(path);
+  if (!m || typeof m !== 'object' || Array.isArray(m) || Object.keys(m).some(k => k !== 'label' && k !== 'was')
+    || !isValidFolderLabel(m.label) || (m.was !== undefined && (!isValidFolderLabel(m.was) || m.was === m.label)))
+    throw new Error(`${path}: invalid instance event metadata`);
+  return m as EventMeta;
+}
+
 function readScreen(dir: string): Doc {
-  const path = join(dir, 'screen.json'), doc = readMetadata<Doc>(path);
+  const path = join(dir, 'screen.json'), doc = readMetadata<Doc & { status: Doc['status'] | 'abandoned' }>(path);
   if (doc === undefined) return { rev: 0, status: 'open', items: [] };
   if (!doc || !Number.isSafeInteger(doc.rev) || doc.rev < 0 || !['open', 'closed', 'abandoned', 'deleted'].includes(doc.status) || !Array.isArray(doc.items))
     throw new Error(`${path}: invalid screen metadata`);
-  return doc;
+  // Map legacy 'abandoned' to 'closed' on read without rewriting screen.json.
+  return doc.status === 'abandoned' ? { ...doc, status: 'closed' } : doc as Doc;
 }
 
 const initialScreen = JSON.stringify({ rev: 1, status: 'open', items: [] }, null, 1);
@@ -153,69 +169,169 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-export function openStore(dataRoot: string, beforeRepair?: () => void) {
+export function ensureSeriesContent(seriesId: string) {
+  const content = join(seriesDir(seriesId), 'content');
+  const check = join(content, '.check');
+  const working = join(check, 'working');
+  mkdirSync(content, { recursive: true });
+  if (!existsSync(working)) {
+    mkdirSync(check, { recursive: true });
+    mkdirSync(working, { mode: 0o555 });
+    chmodSync(working, 0o555);
+  }
+}
+
+export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly = false) {
   const manifest = readMetadata<unknown>(join(dataRoot, '.rf', 'tree.json'));
   const authority = manifest === undefined ? undefined : authorityTree(manifest), series = authority?.series ?? {};
   if (authority) checkSeriesAuthority(dataRoot, authority);
-  const folders = join(dataRoot, 'instances'), seriesRoot = join(dataRoot, 'series');
-  const metas = new Map<string, Meta>(), uncreated: string[] = [], emptyEventDirs: string[] = [], tails: TornTails = new Map();
-  const orphanCandidates: { id: string; sid: string; source: string }[] = [];
-  for (const d of startupDirectory(folders)) {
-    const dir = join(folders, d.name), path = join(dir, 'instance.json');
-    const m = d.isDirectory() ? readMetadata<Meta>(path) : undefined;
-    if (m === undefined) {
-      uncreated.push(dir);
-      continue;
-    }
-    if (!/^[\w-]+$/.test(d.name) || typeof m?.series !== 'string' || !/^[\w-]+$/.test(m.series) || typeof m.label !== 'string')
-      throw new Error(`${path}: invalid instance metadata`);
-    metas.set(d.name, m);
-  }
-  const loaded = new Map<string, Book>(), ids = new Set([...Object.keys(series), ...Array.from(metas.values(), m => m.series)]);
+  if (lstatSync(join(dataRoot, 'instances'), { throwIfNoEntry: false }))
+    throw new Error('legacy instances/ directory found: convert a stopped copy with scripts/migrate-storage-v2.ts');
+  const seriesRoot = join(dataRoot, 'series');
+  const metas = new Map<string, Meta>(), liveDirs = new Map<string, string>();
+  const emptyEventDirs: string[] = [], tails: TornTails = new Map();
+  const unpublishedMetaDirs: { evDir: string; files: string[] }[] = [];
+  const orphanCandidates: { id: string; sid: string; label: string; source: string; metaPath: string; evDir: string }[] = [];
+  const pendingRenames: { id: string; sid: string; from: string; to: string; metaPath: string; label: string }[] = [];
+  const pendingMetaCleanups: { metaPath: string; label: string }[] = [];
+  const deletedCandidates: { id: string; sid: string; label: string; events: Entry[] }[] = [];
+  const eventsByInst = new Map<string, Entry[]>();
+  const claimedContent = new Map<string, Set<string>>();
+  const claimedDeleted = new Map<string, Set<string>>();
+  const claim = (map: Map<string, Set<string>>, sid: string, name: string, where: string) => {
+    let set = map.get(sid);
+    if (!set) map.set(sid, set = new Set());
+    if (set.has(name)) throw new Error(`${where}: duplicate instance label ${name} in series ${sid}`);
+    set.add(name);
+  };
+
+  const loaded = new Map<string, Book>(), ids = new Set(Object.keys(series));
   for (const d of startupDirectory(seriesRoot)) {
     const dir = join(seriesRoot, d.name);
     if (!d.isDirectory() || !/^[\w-]+$/.test(d.name)) throw new Error(`${dir}: invalid series directory`);
     if (!ids.has(d.name) && readdirSync(dir, { withFileTypes: true }).some(e => !(e.name === '.pylib' && e.isDirectory()))) ids.add(d.name);
   }
+
   for (const sid of ids) {
-    const dir = join(seriesRoot, sid), b = readBook(dir, readMessages(dir, tails));
+    const dir = join(seriesRoot, sid), contentDir = join(dir, 'content');
+    const b = readBook(dir, readMessages(dir, tails));
+    for (const d of startupDirectory(join(dir, 'events'))) {
+      const evDir = join(dir, 'events', d.name);
+      if (!d.isDirectory() || !/^[\w-]+$/.test(d.name)) throw new Error(`${evDir}: invalid event directory`);
+      const files = startupDirectory(evDir);
+      const allowed = new Set(['events.jsonl', 'events.jsonl.tmp', 'meta.json', 'meta.json.tmp']);
+      if (files.some(f => !f.isFile() || !allowed.has(f.name))) throw new Error(`${evDir}: unexpected file in events directory`);
+      const hasEvents = files.some(f => f.name === 'events.jsonl');
+      const hasMeta = files.some(f => f.name === 'meta.json');
+      if (!hasEvents && !hasMeta) {
+        if (!files.length) emptyEventDirs.push(evDir);
+        continue;
+      }
+      if (!hasEvents && hasMeta) {
+        const meta = readEventMeta(eventsMetaFile(dir, d.name));
+        if (lstatSync(join(contentDir, meta.label), { throwIfNoEntry: false }))
+          throw new Error(`${evDir}: missing events.jsonl for existing content/${meta.label}`);
+        unpublishedMetaDirs.push({ evDir, files: files.map(f => join(evDir, f.name)) });
+        continue;
+      }
+      if (hasEvents && !hasMeta) throw new Error(`${evDir}: missing meta.json`);
+      const metaPath = eventsMetaFile(dir, d.name), source = eventsFile(dir, d.name);
+      const meta = readEventMeta(metaPath);
+      const events = readEntries(source, tails);
+      if (metas.has(d.name) || deletedCandidates.some(x => x.id === d.name))
+        throw new Error(`${evDir}: duplicate instance id ${d.name}`);
+      if (events[0]?.op === 'delete') {
+        deletedCandidates.push({ id: d.name, sid, label: meta.label, events });
+        eventsByInst.set(d.name, events);
+        continue;
+      }
+      if (meta.was !== undefined) {
+        const newPath = join(contentDir, meta.label), oldPath = join(contentDir, meta.was);
+        const hasNew = lstatSync(newPath, { throwIfNoEntry: false });
+        const hasOld = lstatSync(oldPath, { throwIfNoEntry: false });
+        if (hasNew && hasOld) throw new Error(`${metaPath}: both content/${meta.was} and content/${meta.label} exist`);
+        if (!hasNew && hasOld) {
+          if (!hasOld.isDirectory()) throw new Error(`${oldPath}: not a directory`);
+          claim(claimedContent, sid, meta.was, metaPath);
+          claim(claimedContent, sid, meta.label, metaPath);
+          pendingRenames.push({ id: d.name, sid, from: oldPath, to: newPath, metaPath, label: meta.label });
+          metas.set(d.name, { series: sid, label: meta.label });
+          liveDirs.set(d.name, oldPath);
+          eventsByInst.set(d.name, events);
+        } else if (hasNew && !hasOld) {
+          if (!hasNew.isDirectory()) throw new Error(`${newPath}: not a directory`);
+          claim(claimedContent, sid, meta.label, metaPath);
+          pendingMetaCleanups.push({ metaPath, label: meta.label });
+          metas.set(d.name, { series: sid, label: meta.label });
+          liveDirs.set(d.name, newPath);
+          eventsByInst.set(d.name, events);
+        } else {
+          throw new Error(`${metaPath}: neither content/${meta.was} nor content/${meta.label} exists`);
+        }
+        continue;
+      }
+      const instPath = join(contentDir, meta.label), st = lstatSync(instPath, { throwIfNoEntry: false });
+      if (st?.isDirectory()) {
+        if (!lstatSync(join(instPath, 'instance.json'), { throwIfNoEntry: false })?.isFile())
+          throw new Error(`${instPath}: missing instance.json in content folder`);
+        claim(claimedContent, sid, meta.label, metaPath);
+        metas.set(d.name, { series: sid, label: meta.label });
+        liveDirs.set(d.name, instPath);
+        eventsByInst.set(d.name, events);
+      } else if (!st) {
+        orphanCandidates.push({ id: d.name, sid, label: meta.label, source, metaPath, evDir });
+      } else {
+        throw new Error(`${instPath}: not a directory`);
+      }
+    }
+    loaded.set(dir, b);
+  }
+
+  for (const { id, sid, label } of deletedCandidates) {
+    metas.set(id, { series: sid, label });
+    claim(claimedDeleted, sid, id, join(seriesRoot, sid, 'deleted', id));
+    const delDir = join(seriesRoot, sid, 'deleted', id);
+    const oldContentDir = join(seriesRoot, sid, 'content', label);
+    const delSt = lstatSync(delDir, { throwIfNoEntry: false });
+    if (delSt?.isDirectory()) {
+      liveDirs.set(id, delDir);
+    } else if (delSt) {
+      throw new Error(`${delDir}: not a directory`);
+    } else if (!claimedContent.get(sid)?.has(label) && lstatSync(oldContentDir, { throwIfNoEntry: false })?.isDirectory()) {
+      claim(claimedContent, sid, label, oldContentDir);
+      liveDirs.set(id, oldContentDir);
+    } else {
+      liveDirs.set(id, delDir);
+    }
+  }
+
+  for (const sid of ids) {
+    const dir = join(seriesRoot, sid), b = loaded.get(dir)!;
     for (const m of b.messages) {
       if (m.anchor.instance && metas.get(m.anchor.instance)?.series !== sid)
         throw new Error(`${dir}: message ${m.id} anchors to an unknown instance`);
       if (m.entry.op === 'request' && typeof m.entry.source === 'string' && !metas.has(m.entry.source))
         throw new Error(`${dir}: request ${m.id} names an unknown source instance`);
     }
-    for (const d of startupDirectory(join(dir, 'events'))) {
-      const path = eventsFile(dir, d.name), meta = metas.get(d.name);
-      if (d.isDirectory() && meta?.series === sid) continue;
-      if (d.isDirectory() && !meta) {
-        const files = startupDirectory(dirname(path));
-        if (files.every(f => f.name === 'events.jsonl.tmp' && f.isFile())) {
-          if (!files.length) emptyEventDirs.push(dirname(path));
-          continue;
-        }
-        if (files.length === 1 && files[0].name === 'events.jsonl' && files[0].isFile()) {
-          orphanCandidates.push({ id: d.name, sid, source: path });
-          continue;
-        }
+    for (const d of startupDirectory(join(dir, 'content'))) {
+      if (d.name === '.notes' || d.name === '.check') {
+        if (!d.isDirectory()) throw new Error(`${join(dir, 'content', d.name)}: not a directory`);
+        continue;
       }
-      throw new Error(`${path}: no matching instance.json metadata`);
+      if (!d.isDirectory() || !claimedContent.get(sid)?.has(d.name))
+        throw new Error(`${join(dir, 'content', d.name)}: unindexed entry in content directory`);
     }
-    loaded.set(dir, b);
-  }
-  const replayed = new Map<string, { doc: Doc; log: Entry[] }>(), redacted = new Map<string, Entry>();
-  for (const [id, m] of metas) {
-    const dir = join(seriesRoot, m.series), path = eventsFile(dir, id), events = readEntries(path, tails);
-    const log = projectInstance(path, events, loaded.get(dir)!.byInstance.get(id) ?? []);
-    if (log[0].op === 'delete' && log[0] !== events[0]) redacted.set(path, log[0]);
-    replayed.set(id, { doc: readScreen(join(folders, id)), log });
+    for (const d of startupDirectory(join(dir, 'deleted'))) {
+      if (!d.isDirectory() || !claimedDeleted.get(sid)?.has(d.name))
+        throw new Error(`${join(dir, 'deleted', d.name)}: unindexed entry in deleted directory`);
+    }
   }
 
   // Publication moves this exact scratch folder away. A lone create row without that evidence is not safe to drop.
   const scratch = join(dataRoot, '.tmp');
-  for (const { id, sid, source } of orphanCandidates) {
-    const invalid = new Error(`${source}: no matching instance.json metadata or unpublished create`), stage = join(scratch, id);
-    if (!/^[a-f0-9]{12}$/.test(id) || lstatSync(join(folders, id), { throwIfNoEntry: false })) throw invalid;
+  for (const { id, sid, label, source } of orphanCandidates) {
+    const invalid = new Error(`${source}: no matching content folder or unpublished create`), stage = join(scratch, id);
+    if (!/^[a-f0-9]{12}$/.test(id) || lstatSync(join(seriesRoot, sid, 'content', label), { throwIfNoEntry: false })) throw invalid;
     if (!lstatSync(scratch, { throwIfNoEntry: false })?.isDirectory() || !lstatSync(stage, { throwIfNoEntry: false })?.isDirectory()) throw invalid;
     const names = new Set(readdirSync(stage));
     if (!['instance.json', 'screen.json', ...createFolders].every(name => names.delete(name)) || names.size > 1) throw invalid;
@@ -225,8 +341,10 @@ export function openStore(dataRoot: string, beforeRepair?: () => void) {
       const path = join(stage, name);
       if (!lstatSync(path).isDirectory() || readdirSync(path).length) throw invalid;
     }
-    const m = readMetadata<Meta>(join(stage, 'instance.json')), screen = join(stage, 'screen.json');
-    if (m?.series !== sid || typeof m.label !== 'string' || !m.label || Object.keys(m).length !== 2) throw invalid;
+    const m = readMetadata<Meta & { id?: string }>(join(stage, 'instance.json')), screen = join(stage, 'screen.json');
+    const keys = m ? Object.keys(m) : [];
+    if (m?.series !== sid || m.label !== label || (m.id !== undefined && m.id !== id)
+      || keys.some(k => !['id', 'series', 'label'].includes(k))) throw invalid;
     if (!lstatSync(screen).isFile() || readFileSync(screen, 'utf8') !== initialScreen) throw invalid;
     // Even a torn second row could be history; don't pass the tail repair map.
     const events = readEntries(source), [e] = events;
@@ -239,40 +357,108 @@ export function openStore(dataRoot: string, beforeRepair?: () => void) {
     }
   }
 
-  const emptyCreateDirs = uncreated.map(dir => {
-    const path = join(dir, 'instance.json');
-    if (!lstatSync(dir).isDirectory()) throw new Error(`${path}: no instance metadata`);
-    const children = startupDirectory(dir);
-    if (children.some(d => !createFolders.includes(d.name) || !d.isDirectory() || readdirSync(join(dir, d.name)).length))
-      throw new Error(`${path}: no instance metadata; folder is not empty`);
-    return [dir, children.map(d => join(dir, d.name))] as const;
-  });
+  const replayed = new Map<string, { doc: Doc; log: Entry[]; dir: string }>(), redacted = new Map<string, Entry>();
+  for (const [id, m] of metas) {
+    const dir = join(seriesRoot, m.series), path = eventsFile(dir, id), events = eventsByInst.get(id)!;
+    const log = projectInstance(path, events, loaded.get(dir)!.byInstance.get(id) ?? []);
+    if (log[0].op === 'delete' && log[0] !== events[0]) redacted.set(path, log[0]);
+    const instDir = liveDirs.get(id)!;
+    replayed.set(id, { doc: existsSync(instDir) ? readScreen(instDir) : { rev: 0, status: 'open', items: [] }, log, dir: instDir });
+  }
+
+  if (readOnly) {
+    const repairs: string[] = [];
+    for (const [path, { dropped }] of tails) repairs.push(`${path}: torn last line (${dropped} bytes)`);
+    for (const path of redacted.keys()) repairs.push(`${path}: deleted tombstone needs redaction`);
+    for (const r of pendingRenames) repairs.push(`${r.metaPath}: interrupted rename from ${r.from} to ${r.to}`);
+    for (const c of pendingMetaCleanups) repairs.push(`${c.metaPath}: stale rename marker`);
+    for (const d of emptyEventDirs) repairs.push(`${d}: empty event directory`);
+    for (const u of unpublishedMetaDirs) repairs.push(`${u.evDir}: unpublished create metadata`);
+    for (const o of orphanCandidates) repairs.push(`${o.source}: unpublished create event`);
+    for (const [id, { doc, log, dir: instDir }] of replayed) {
+      const m = metas.get(id)!, sdir = join(seriesRoot, m.series);
+      if (log[0]?.op === 'delete') {
+        const expectedDel = join(sdir, 'deleted', id);
+        if (instDir !== expectedDel) repairs.push(`${instDir}: deleted instance not yet moved to ${expectedDel}`);
+        else if (!existsSync(expectedDel)) repairs.push(`${expectedDel}: missing deleted tombstone folder`);
+        else {
+          const names = readdirSync(expectedDel);
+          if (names.some(n => !HOLE.includes(n))) repairs.push(`${expectedDel}: deleted folder contains extra files`);
+          if (doc.status !== 'deleted' || doc.items.length) repairs.push(`${expectedDel}/screen.json: deleted status mismatch`);
+          if (new Projection(() => join(expectedDel, 'log.jsonl'), log).needsSync()) repairs.push(`${expectedDel}/log.jsonl: projection out of sync`);
+        }
+        if (Object.hasOwn(series, m.series) && series[m.series].single) {
+          if (existsSync(join(sdir, '.pylib'))) repairs.push(`${join(sdir, '.pylib')}: deleted task .pylib not cleared`);
+          if (existsSync(notesDir(sdir))) repairs.push(`${notesDir(sdir)}: deleted task notes not cleared`);
+        }
+      } else {
+        const copiedSeq = log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
+        const terminal = log.findLast(e => e.seq > copiedSeq && (e.op === 'close' || e.op === 'abandon'));
+        const expectedStatus = terminal ? 'closed' : doc.status;
+        if (doc.status !== expectedStatus) repairs.push(`${instDir}/screen.json: status ${doc.status} does not match ${expectedStatus}`);
+        if (new Projection(() => join(instDir, 'log.jsonl'), log).needsSync()) repairs.push(`${instDir}/log.jsonl: projection out of sync`);
+      }
+    }
+    for (const b of loaded.values()) {
+      if (b.notes.needsSync()) repairs.push(`${b.notes.path}: notes projection out of sync`);
+    }
+    if (repairs.length) throw new Error(`read-only verification failed; data store needs repair:\n- ${repairs.join('\n- ')}`);
+    setMessageStoreReadOnly(true);
+    root = dataRoot;
+    index = metas;
+    cache.clear();
+    installMessageBooks(loaded);
+    for (const [id, state] of replayed) {
+      const inst = new Instance(id, state.dir, state);
+      inst.markLogClean();
+      cache.set(id, inst);
+    }
+    for (const b of loaded.values()) b.notes.markClean();
+    return;
+  }
 
   // A bad stream anywhere must not change even a recoverable stream elsewhere.
+  setMessageStoreReadOnly(false);
   beforeRepair?.();
-  for (const dir of [folders, seriesRoot, join(dataRoot, 'agents')]) mkdirSync(dir, { recursive: true });
+  for (const dir of [seriesRoot, join(dataRoot, 'agents')]) mkdirSync(dir, { recursive: true });
   for (const [path, { end, dropped }] of tails) {
     truncateSync(path, end);
     console.error(`${path}: dropped a torn last line, ${dropped} bytes`);
   }
   for (const [path, tombstone] of redacted) replaceFile(path, jsonLines([tombstone]), true);
+  for (const r of pendingRenames) {
+    renameSync(r.from, r.to);
+    syncDirectory(dirname(r.to));
+    replaceFile(r.metaPath, JSON.stringify({ label: r.label }), true);
+    replayed.get(r.id)!.dir = r.to;
+    console.error(`${r.metaPath}: finished interrupted rename to ${r.label}`);
+  }
+  for (const c of pendingMetaCleanups) {
+    replaceFile(c.metaPath, JSON.stringify({ label: c.label }), true);
+  }
   // The server can clear .tmp only once removal is durable, even after an interrupted repair.
   for (const dir of emptyEventDirs) syncDirectory(dir);
-  for (const { source } of orphanCandidates) {
-    unlinkSync(source);
-    syncDirectory(dirname(source));
-    console.error(`${source}: removed an unpublished create event`);
+  for (const u of unpublishedMetaDirs) {
+    for (const f of u.files) unlinkSync(f);
+    syncDirectory(u.evDir);
+    rmdirSync(u.evDir);
+    syncDirectory(dirname(u.evDir));
+    console.error(`${u.evDir}: removed unpublished create metadata`);
   }
-  for (const [dir, children] of emptyCreateDirs) {
-    for (const child of children) rmdirSync(child);
-    rmdirSync(dir);
-    console.error(`${dir}: removed an uncreated instance`);
+  for (const { source, metaPath, evDir } of orphanCandidates) {
+    unlinkSync(source);
+    unlinkSync(metaPath);
+    syncDirectory(evDir);
+    rmdirSync(evDir);
+    syncDirectory(dirname(evDir));
+    console.error(`${source}: removed an unpublished create event`);
   }
   root = dataRoot;
   index = metas;
   cache.clear();
   installMessageBooks(loaded);
-  for (const [id, state] of replayed) cache.set(id, new Instance(instanceDir(id), state));
+  for (const sid of ids) if (existsSync(join(seriesRoot, sid))) ensureSeriesContent(sid);
+  for (const [id, state] of replayed) cache.set(id, new Instance(id, state.dir, state));
   for (const inst of cache.values()) {
     if (inst.hole) inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single);
     else {
@@ -285,7 +471,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void) {
 
 export const newId = () => randomBytes(6).toString('hex');
 export const seriesDir = (id: string) => join(root, 'series', id);
-export const instanceDir = (id: string) => join(root, 'instances', id);
+export const instanceDirOf = (id: string) => cache.get(id)?.dir;
 // AGENTS.md files: agents/company.md, the admins', and agents/<workspace id>.md, each workspace's owners'.
 export const agentsFile = (id = 'company') => join(root, 'agents', `${id}.md`);
 
@@ -295,9 +481,8 @@ export function instance(id: string): Instance {
   return inst;
 }
 
-export function syncInstanceLog(dir: string) {
-  const inst = cache.get(basename(dir));
-  if (inst?.dir === dir) inst.syncLog();
+export function syncInstanceLog(id: string) {
+  cache.get(id)?.syncLog();
 }
 
 const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCompare(b.label, 'en', { numeric: true });
@@ -328,7 +513,8 @@ export function instancesBySeries(): (seriesId: string) => Instance[] {
 }
 
 // The closed instances of its series before it, by label: the examples it rolls forward from.
-export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
+// Legacy abandoned instances are excluded from roll-forward examples.
+export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && !i.isLegacyAbandoned() && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
 
 // A workspace's, a series' or an instance's name is a folder's in a run's view, which holds 255 bytes: one over 200 is refused, leaving
 // room for a number freeName() adds.
@@ -365,47 +551,47 @@ export function keep(dir: string, folder: string, name: string, tmp: string): st
   return file;
 }
 
-function setMeta(id: string, meta: Meta) {
-  replaceReadOnly(join(instanceDir(id), 'instance.json'), JSON.stringify(meta));
-  index.set(id, meta);
-  changes.emit('change', 'tree');
-}
-
 function freeLabel(seriesId: string, label: string): string {
   const name = folderName(label);
-  if (labels(seriesId).some(l => l.label === name)) throw new HttpError(409, `${name} exists`);
+  if (instances(seriesId).some(i => !i.hole && i.label === name)) throw new HttpError(409, `${name} exists`);
   return name;
 }
 
 // A new instance starts empty. Its creator is recorded separately from its series owner.
 export function createInstance(seriesId: string, label: string, by: string): Instance {
-  const name = freeLabel(seriesId, label), id = newId(), stage = join(root, '.tmp', id), dir = instanceDir(id), meta = { label: name, series: seriesId };
-  const book = seriesDir(seriesId), source = eventsFile(book, id), events = dirname(dirname(source)), scratch = dirname(stage);
+  const name = freeLabel(seriesId, label), id = newId(), stage = join(root, '.tmp', id);
+  const book = seriesDir(seriesId), contentDir = join(book, 'content'), dir = join(contentDir, name);
+  if (lstatSync(dir, { throwIfNoEntry: false })) throw new HttpError(409, `${name} exists`);
+  const meta = { label: name, series: seriesId }, fileMeta = { id, label: name, series: seriesId };
+  const source = eventsFile(book, id), metaPath = eventsMetaFile(book, id), events = dirname(dirname(source)), scratch = dirname(stage);
   if (!existsSync(book)) startMessageStore(book);
+  ensureSeriesContent(seriesId);
   messagesAt(book);
   mkdirSync(scratch, { recursive: true });
   mkdirSync(stage);
   const create = jsonLines([{ seq: 1, at: new Date().toISOString(), by, op: 'create' }]);
   try {
-    for (const name of createFolders) mkdirSync(join(stage, name));
-    writeFileSync(join(stage, 'instance.json'), JSON.stringify(meta), { mode: 0o444, flush: true });
+    for (const folder of createFolders) mkdirSync(join(stage, folder));
+    writeFileSync(join(stage, 'instance.json'), JSON.stringify(fileMeta), { mode: 0o444, flush: true });
     writeFileSync(join(stage, 'screen.json'), initialScreen, { mode: 0o444, flush: true });
     writeFileSync(join(stage, 'log.jsonl'), create, { mode: 0o600, flush: true });
     mkdirSync(events, { recursive: true, mode: 0o700 });
     mkdirSync(dirname(source), { mode: 0o700 });
-    // Make the scratch proof and all parent links durable before publishing a canonical event.
-    for (const path of [stage, scratch, events, book, dirname(book), realpathSync(root)]) syncDirectory(path);
+    // Make the scratch proof and all parent links durable before publishing canonical metadata and events.
+    for (const path of [stage, scratch, events, contentDir, book, dirname(book), realpathSync(root)]) syncDirectory(path);
   } catch (e) {
     wipe(Buffer.from(stage));
     throw e;
   }
-  // Once the source rename can have happened, leave its staging proof on failure.
+  // Once meta.json / events.jsonl can have been published, leave its staging proof on failure.
+  replaceFile(metaPath, JSON.stringify({ label: name }), true);
   replaceFile(source, create, true);
+  if (lstatSync(dir, { throwIfNoEntry: false })) throw new HttpError(409, `${name} exists`);
   renameSync(stage, dir);
-  syncDirectory(dirname(dir));
+  syncDirectory(contentDir);
   syncDirectory(scratch);
   index.set(id, meta);
-  const inst = new Instance(dir);
+  const inst = new Instance(id, dir);
   inst.syncLog();
   cache.set(id, inst);
   changes.emit('change', 'tree');
@@ -413,8 +599,33 @@ export function createInstance(seriesId: string, label: string, by: string): Ins
   return inst;
 }
 
-export function renameInstance(inst: Instance, label: string) {
-  setMeta(inst.id, { ...inst.meta, label: freeLabel(inst.seriesId, label) });
+export async function renameInstance(inst: Instance, label: string, opts?: { internal?: boolean; guard?: () => void }) {
+  if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
+  if (!opts?.internal && (inst.doc.status !== 'open' || inst.closing))
+    throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
+  let prior;
+  do {
+    prior = committed(inst.id);
+    await prior;
+  } while (committed(inst.id) !== prior);
+  opts?.guard?.();
+  if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
+  if (!opts?.internal && (inst.doc.status !== 'open' || inst.closing))
+    throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
+  const old = inst.label;
+  const next = freeLabel(inst.seriesId, label);
+  const contentDir = join(inst.series(), 'content'), oldDir = inst.dir, newDir = join(contentDir, next);
+  if (lstatSync(newDir, { throwIfNoEntry: false })) throw new HttpError(409, `${next} exists`);
+  const metaPath = eventsMetaFile(inst.series(), inst.id);
+  replaceFile(metaPath, JSON.stringify({ label: next, was: old }), true);
+  renameSync(oldDir, newDir);
+  syncDirectory(contentDir);
+  replaceFile(metaPath, JSON.stringify({ label: next }), true);
+  inst.dir = newDir;
+  index.set(inst.id, { series: inst.seriesId, label: next });
+  if (!opts?.internal) replaceReadOnly(join(newDir, 'instance.json'), JSON.stringify({ id: inst.id, label: next, series: inst.seriesId }));
+  changes.emit('change', 'tree');
+  changes.emit('change', inst.id);
 }
 
 export class Instance {
@@ -428,24 +639,64 @@ export class Instance {
   private copiedSeq: number;
   closing = false;
 
-  constructor(dir: string, state?: { doc: Doc; log: Entry[] }) {
+  constructor(id: string, dir: string, state?: { doc: Doc; log: Entry[] }) {
+    this.id = id;
     this.dir = dir;
-    this.id = basename(dir);
     this.doc = state?.doc ?? readScreen(dir);
-    this.projection = instanceProjection(this.series(), this.id, join(dir, 'log.jsonl'), state?.log);
+    this.projection = instanceProjection(this.series(), this.id, () => join(this.dir, 'log.jsonl'), state?.log);
     this.copiedSeq = this.log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
     if (this.hole) this.doc = { rev: this.doc.rev, status: 'deleted', items: [] };
     else {
       const terminal = this.log.findLast(e => e.seq > this.copiedSeq && (e.op === 'close' || e.op === 'abandon'));
-      if (terminal) this.doc = { ...this.doc, status: terminal.op === 'close' ? 'closed' : 'abandoned' };
+      if (terminal) this.doc = { ...this.doc, status: 'closed' };
     }
   }
 
   syncLog() { this.projection.sync(); }
+  markLogClean() { this.projection.markClean(); }
 
   // Deleted: its log is its delete entry alone.
   get hole(): boolean {
     return this.log[0]?.op === 'delete';
+  }
+
+  isLegacyAbandoned(): boolean {
+    if (this.hole) return false;
+    const terminal = this.log.findLast(e => e.seq > this.copiedSeq && (e.op === 'close' || e.op === 'abandon'));
+    return terminal?.op === 'abandon';
+  }
+
+  // Post-close free-text outcome annotations since the latest duplication, projecting legacy correction and abandon ops on read.
+  outcomes(): Outcome[] {
+    if (this.hole) return [];
+    const out: Outcome[] = [];
+    for (const e of this.log) {
+      if (e.seq <= this.copiedSeq) continue;
+      if (e.op === 'outcome') {
+        out.push({
+          seq: e.seq, at: e.at, by: e.by,
+          ...(typeof e.run === 'number' && { run: e.run }),
+          text: String(e.text ?? ''),
+          ...(typeof e.item === 'string' && { item: e.item }),
+          ...(typeof e.ref === 'string' && { ref: e.ref }),
+          ...(e.see && typeof e.see === 'object' ? { see: e.see as { inst: string; label: string; thread?: string } } : {}),
+        });
+      } else if (e.op === 'correction') {
+        const raw = String(e.text ?? '');
+        const text = typeof e.kind === 'string' && e.kind ? `${e.kind}: ${raw}` : raw;
+        out.push({
+          seq: e.seq, at: e.at, by: e.by,
+          ...(typeof e.run === 'number' && { run: e.run }),
+          text,
+          ...(typeof e.item === 'string' && { item: e.item }),
+          ...(typeof e.ref === 'string' && { ref: e.ref }),
+          ...(e.see && typeof e.see === 'object' ? { see: e.see as { inst: string; label: string; thread?: string } } : {}),
+        });
+      } else if (e.op === 'abandon') {
+        out.push({ seq: e.seq, at: e.at, by: e.by, text: 'abandoned' });
+      }
+    }
+    return out;
   }
 
   append(by: string, op: string, fields: Record<string, unknown> = {}): Entry {
@@ -454,7 +705,7 @@ export class Instance {
     const s = ['upload', 'comment', 'signoff', 'reject'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
     const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === tree().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
     if (instanceMessage(e)) return appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;
-    appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, ['close', 'abandon'].includes(op));
+    appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, op === 'close');
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
     this.projection.update(e);
     changes.emit('change', this.id);
@@ -497,21 +748,30 @@ export class Instance {
     return this.log.filter(e => e.seq > from && e.op === 'comment' && e.by === 'agent' && e.ask && !answered(this.log, e, this.log.length, owner));
   }
 
-  // Closing makes the instance the period's record and an example for the next, approving nothing: the asks still waiting are
-  // accepted as the agent said it did them. It commits the folder in the series owner's name. Status stays 'open' while `closing`
-  // holds the write lock, and flips to 'closed' only once the durable close event lands.
-  async close(by: Who, quiet = false, allow?: () => void) {
+  // Closing freezes the instance (open -> closed), approving nothing: the asks still waiting are accepted as the agent said it did
+  // them. It commits the folder in the caller's name. Status stays 'open' while `closing` holds the write lock, and flips to
+  // 'closed' only once the durable close event lands.
+  async close(
+    by: Who,
+    opts: boolean | { quiet?: boolean; skipFileCheck?: boolean; allow?: () => void } = false,
+    allowArg?: () => void,
+  ) {
+    const quiet = typeof opts === 'boolean' ? opts : !!opts.quiet;
+    const skipFileCheck = typeof opts === 'boolean' ? false : !!opts.skipFileCheck;
+    const allow = typeof opts === 'boolean' ? allowArg : (opts.allow ?? allowArg);
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.closing = true;
     try {
-      await committed(this.dir);
-      for (const i of this.doc.items) if (i.file !== null) {
-        const fd = openFile(this.dir, i.file);
-        if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
-        closeSync(fd);
+      await committed(this.id);
+      if (!skipFileCheck) {
+        for (const i of this.doc.items) if (i.file !== null) {
+          const fd = openFile(this.dir, i.file);
+          if (fd === undefined) throw new HttpError(409, `${i.id}: no file ${i.file}`);
+          closeSync(fd);
+        }
       }
-      const hash = await commit(this.dir, by, `Close ${this.label}`);
-      await pack(this.dir);
+      const hash = await commit(this.id, by, `Close ${this.label}`);
+      await pack(this.id);
       if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
       allow?.();
       // Persist the terminal audit event durably before screen.json: once logged, the close is final.
@@ -521,26 +781,6 @@ export class Instance {
     } finally {
       this.closing = false;
     }
-  }
-
-  async abandon(by: string, guard?: () => boolean): Promise<boolean> {
-    this.closing = true;
-    try {
-      await committed(this.dir);
-    } finally {
-      this.closing = false;
-    }
-    if (this.hole) throw new HttpError(409, `${this.label} was deleted`);
-    if (guard && !guard()) return false;
-    this.doc.status = 'abandoned';
-    try {
-      this.append(by, 'abandon');
-    } catch (e) {
-      if (!this.hole) this.doc.status = 'open';
-      throw e;
-    }
-    this.save();
-    return true;
   }
 
   // The tombstone precedes waiting for runs and commits: a restart finishes clearing the folder.
@@ -556,14 +796,39 @@ export class Instance {
 
   clear(task = !!tree().series[this.seriesId]?.single) {
     purgeMessages(this.series(), this.id, this.label, task);
+    const delRoot = join(this.series(), 'deleted'), delDir = join(delRoot, this.id);
+    if (this.dir !== delDir) {
+      mkdirSync(delRoot, { recursive: true });
+      const hasOld = !!lstatSync(this.dir, { throwIfNoEntry: false });
+      const hasDel = !!lstatSync(delDir, { throwIfNoEntry: false });
+      if (hasOld && !hasDel) {
+        const oldParent = dirname(this.dir);
+        renameSync(this.dir, delDir);
+        syncDirectory(oldParent);
+        syncDirectory(delRoot);
+      } else if (hasOld && hasDel) {
+        wipe(Buffer.from(this.dir));
+      } else if (!hasDel) {
+        mkdirSync(delDir, { recursive: true });
+      }
+      this.dir = delDir;
+    } else if (!existsSync(delDir)) {
+      mkdirSync(delDir, { recursive: true });
+    }
     this.syncLog();
+    if (!lstatSync(join(this.dir, 'instance.json'), { throwIfNoEntry: false })?.isFile()) {
+      replaceReadOnly(join(this.dir, 'instance.json'), JSON.stringify({ id: this.id, label: this.label, series: this.seriesId }));
+    }
     const was = readScreen(this.dir);
-    if (was.status !== 'deleted' || was.items.length) {
+    if (was.status !== 'deleted' || was.items.length || !lstatSync(join(this.dir, 'screen.json'), { throwIfNoEntry: false })?.isFile()) {
       this.doc = { rev: this.doc.rev, status: 'deleted', items: [] };
       this.save();
     }
     for (const name of readdirSync(this.dir, { encoding: 'buffer' })) if (!HOLE.includes(name.toString('latin1'))) wipe(Buffer.concat([Buffer.from(this.dir + sep), name]));
-    if (task) for (const name of ['.pylib', 'notes']) wipe(Buffer.from(join(this.series(), name)));
+    if (task) {
+      wipe(Buffer.from(join(this.series(), '.pylib')));
+      wipe(Buffer.from(notesDir(this.series())));
+    }
     if (/^[a-zA-Z0-9_-]{1,80}$/.test(this.id)) rmSync(join(root, '.rf', 'browser-manifests', this.id), { recursive: true, force: true });
   }
 

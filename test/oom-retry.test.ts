@@ -87,7 +87,7 @@ test('autonomous series: confirmed OOM wakes 1 fresh run with truthful done.seen
     kick(inst);
     await waitRun(2);
     await new Promise(r => setTimeout(r, 150));
-    await committed(inst.dir);
+    await committed(inst.id);
 
     assert.equal(runs, 2, '1st OOM retried once; 2nd consecutive OOM stopped cleanly');
     const [d1, d2] = inst.log.filter(e => e.op === 'done');
@@ -110,7 +110,7 @@ test('autonomous series: confirmed OOM wakes 1 fresh run with truthful done.seen
     inst.append(alice, 'comment', { thread: 'c2', text: 'Run heavy step.' });
     kick(inst);
     await waitRun(5);
-    await committed(inst.dir);
+    await committed(inst.id);
     assert.equal(runs, 5, 'consecutive OOM counter reset after a successful run');
     assert.equal(inst.log.filter(e => e.op === 'wake').length, 2);
   `);
@@ -164,7 +164,7 @@ test('non-autonomous series: confirmed OOM stops cleanly with truthful done.seen
     kick(inst);
     await done1.promise;
     await new Promise(r => setTimeout(r, 150));
-    await committed(inst.dir);
+    await committed(inst.id);
 
     assert.equal(runs, 1, 'non-autonomous series does not auto-retry OOM');
     const [d1] = inst.log.filter(e => e.op === 'done');
@@ -296,7 +296,7 @@ test('interrupted, revoked-consent, archived, or non-OOM runs do not auto-retry 
     await new Promise(r => setTimeout(r, 150));
     assert.equal(runsByInst.get(iErr.id), 1);
     assert.equal(iErr.log.filter(e => e.op === 'wake').length, 0);
-    await Promise.all([iInt, iRev, iArc, iErr].map(i => committed(i.dir)));
+    await Promise.all([iInt, iRev, iArc, iErr].map(i => committed(i.id)));
   `);
 });
 
@@ -371,7 +371,7 @@ test('Interrupt arriving during post-OOM drainCalls() suppresses OOM auto-retry'
     await interrupted;
     await stopDone.promise;
     await new Promise(r => setTimeout(r, 150));
-    await committed(inst.dir);
+    await committed(inst.id);
 
     assert.equal(runs, 1, 'no retry run started after Interrupt during post-OOM drain');
     assert.equal(inst.log.filter(e => e.op === 'wake').length, 0, 'OOM wake suppressed by Interrupt during drainCalls');
@@ -458,7 +458,7 @@ test('archiving cancels pending OOM retry across restore while legacy why:archiv
     iLeg.append(alice, 'interrupt', { quiet: true, why: 'archived' });
     kick(iLeg);
     await stopDone.get(iLeg.id).promise;
-    await committed(iLeg.dir);
+    await committed(iLeg.id);
     assert.equal(runsByInst.get(iLeg.id), 1, 'owner comment queued before archive still runs after restore');
   `);
 });

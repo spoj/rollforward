@@ -84,9 +84,9 @@ for (const action of ['interrupt', 'transfer', 'same-instance']) test(action ===
       let cuts = 0;
       old.browsers = { cut: () => { cuts++; }, end: async () => { browserClosing.resolve(); await browserGate.promise; } };
       const gitGate = Promise.withResolvers();
-      const finalGit = git.commit(second.dir, git.AGENT, 'old run Git tail', gitGate.promise);
-      const hold = Promise.withResolvers(), prior = git.commit(first.dir, git.AGENT, 'prior local Git work', hold.promise);
-      target = first.dir;
+      const finalGit = git.commit(second.id, git.AGENT, 'old run Git tail', gitGate.promise);
+      const hold = Promise.withResolvers(), prior = git.commit(first.id, git.AGENT, 'prior local Git work', hold.promise);
+      target = first.id;
       let signed = false;
       const signing = call('POST', '/api/instances/' + first.id + '/signoff', { thread: 'c' + proposal.seq, text: 'Approved locally.', quiet: true }, actor).then(r => { signed = true; return r; });
       await entered.promise;

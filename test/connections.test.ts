@@ -20,7 +20,7 @@ import type { AgentRun } from '../src/agent-api.ts';
 // run reaches it, through the sandbox's proxy, with the host's own address and rollforward's certificate authority, and the
 // runner's login, or the server's key, put in on the way. Every item names its parent, up to its drive's root.
 const ALICE = 'alice@demo.test', AP = 'ap@demo.test';
-const tmp = mkdtempSync(join(tmpdir(), 'rf-conn-')), seriesDir = join(tmp, 'series', 'weekly'), instDir = join(tmp, 'instances', 'w1');
+const tmp = mkdtempSync(join(tmpdir(), 'rf-conn-')), seriesDir = join(tmp, 'series', 'weekly'), instDir = join(tmp, 'mock-inst', 'w1');
 const methods: string[] = [], log: { op: string; data: any }[] = [], writes: { method: string; path: string; auth?: string; type?: string; body: Buffer }[] = [];
 const statements: { statement: string; warehouse_id: string }[] = [];
 let graph: Server, services: Server, refreshes = 0;

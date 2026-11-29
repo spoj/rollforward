@@ -1,12 +1,12 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { accessSync, closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type ReadStream } from 'node:fs';
+import { accessSync, closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type ReadStream } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentsFile, closedBefore, createInstance, keep, renameInstance, replaceReadOnly, HttpError, instance, instanceDir, instances, instancesBySeries, labels, newId, openFile, openStore, readFile, folderName, seriesDir, type Entry, type Instance } from './store.ts';
+import { agentsFile, closedBefore, createInstance, ensureSeriesContent, keep, renameInstance, replaceReadOnly, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, readFile, folderName, seriesDir, type Entry, type Instance } from './store.ts';
 import { AGENT, commit, committed, refused } from './git.ts';
 import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
@@ -30,8 +30,8 @@ import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './m
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, openNotes, post, waitsOn, type ScopedNote } from './messages.ts';
-import { appendMessage } from './message-store.ts';
-import { active, archived, byToken, cancelPendingOom, cancelWake, cancelWakes, correct, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
+import { appendMessage, notesDir } from './message-store.ts';
+import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -46,8 +46,8 @@ if (process.argv[4] !== undefined && (!verifyOnly || process.argv.length !== 5))
 const host = verifyOnly ? '127.0.0.1' : process.env.RF_HOST ?? '127.0.0.1';
 const tmpDir = join(root, '.tmp'), previews = join(root, '.previews');
 if (!existsSync(join(agentRoot, 'usr'))) throw new Error(`no agent image at ${agentRoot}: node scripts/agent.ts unpacks agent-${agentId}, which this checkout runs`);
-checkAuthorityFormat(root);
-initSystem(root);
+checkAuthorityFormat(root, verifyOnly);
+initSystem(root, verifyOnly);
 const initExecCfg = reloadExecPolicyConfig({ strict: true });
 configureExecPolicy(initExecCfg);
 setBrowserDecide(getExecPolicyDecider(), initExecCfg.decide?.deadlineMs);
@@ -57,7 +57,7 @@ openStore(root, verifyOnly ? undefined : () => {
   mkdirSync(backups, { recursive: true, mode: 0o700 });
   cpSync(join(root, '.rf'), join(backups, new Date().toISOString().replace(/[:.]/g, '-')), { recursive: true, filter: p => !['index', 'runs'].includes(basename(p)) });
   for (const old of readdirSync(backups).sort().slice(0, -5)) rmSync(join(backups, old), { recursive: true });
-});
+}, verifyOnly);
 const authorityKey = (epoch: number, workspace: string) => `${epoch}:${workspace}`;
 const authorityBoundaries = new Map(Object.entries(tree().series).map(([sid, s]) => [sid, authorityKey(seriesSettings(seriesDir(sid)).epoch, s.workspace)]));
 changes.on('change', (id: string, actor?: string) => {
@@ -76,11 +76,12 @@ if (!verifyOnly && !existsSync(join(root, '.rf', 'connections.json'))) writeJson
 // A file's sha256, kept by its inode, size and nanosecond change times once a second old, as each view of an instance compares its
 // files again; streamed, as a run may leave a file of any size.
 const sums = new Map<string, [string, string]>();
-async function sha256(dir: string, file: string): Promise<string | undefined> {
-  const fd = openFile(dir, file);
+async function sha256(inst: Instance, file: string): Promise<string | undefined> {
+  const fd = openFile(inst.dir, file);
   if (fd === undefined) return undefined;
   const st = fstatSync(fd, { bigint: true }), key = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-  const fresh = st.ctimeNs > BigInt(Date.now() - 1000) * 1_000_000n, hit = sums.get(join(dir, file));
+  const cacheKey = `${inst.id}:${file}`;
+  const fresh = st.ctimeNs > BigInt(Date.now() - 1000) * 1_000_000n, hit = sums.get(cacheKey);
   if (hit?.[0] === key) {
     closeSync(fd);
     return hit[1];
@@ -88,7 +89,7 @@ async function sha256(dir: string, file: string): Promise<string | undefined> {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream('', { fd })) hash.update(chunk);
   const sum = hash.digest('hex');
-  if (!fresh) sums.set(join(dir, file), [key, sum]);
+  if (!fresh) sums.set(cacheKey, [key, sum]);
   return sum;
 }
 
@@ -99,8 +100,8 @@ async function previous(inst: Instance, items = inst.doc.items, currentSums?: Re
   if (!prev) return null;
   return { label: prev.label, changed: Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => {
     const was = prev.doc.items.find(p => p.id === i.id)?.file;
-    const now = was && (currentSums ? currentSums[i.id] : await sha256(inst.dir, i.file!));
-    return [i.id, !was ? 'new' : now && now === await sha256(prev.dir, was) ? 'same' : 'changed'];
+    const now = was && (currentSums ? currentSums[i.id] : await sha256(inst, i.file!));
+    return [i.id, !was ? 'new' : now && now === await sha256(prev, was) ? 'same' : 'changed'];
   }))) };
 }
 
@@ -280,7 +281,7 @@ function guard(before: string[], after: string[], force: unknown) {
 }
 
 // The cached sidebar projection also depends on series authority, including consent additions that keep the same epoch.
-const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string }[]; owner: string; acted: string[]; cost: number; estimated: boolean; corrections: number; wrong: string[] }>();
+const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string }[]; owner: string; acted: string[]; cost: number; estimated: boolean; outcomes: number; otherOutcomes: string[] }>();
 function owner(inst: Instance) {
   const r = ownerOf(inst), offers = logins(r.by).flatMap(l => l.offers);
   return { ...r, name: users()[r.by]?.name ?? r.by, since: seriesSettings(inst.series()).since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
@@ -311,16 +312,22 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings 
   const key = `${i.log.length}:${i.doc.rev}:${JSON.stringify(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
   const news = i.log.findLast(e => e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)), s = seen(email);
   let k = kept.get(i);
-  if (k?.key !== key) kept.set(i, k = { key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })), owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i), corrections: i.log.filter(e => e.op === 'correction').length,
-    wrong: i.log.filter(e => e.op === 'correction' && e.kind === 'wrong').map(e => e.at) });
+  if (k?.key !== key) {
+    const out = i.outcomes();
+    kept.set(i, k = {
+      key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })),
+      owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i),
+      outcomes: out.length, otherOutcomes: out.filter(e => e.by !== by).map(e => e.at),
+    });
+  }
   return {
     id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.get(i.seriesId)?.inst === i, queued: !!queued(i),
     asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost: k.cost, ...(k.estimated && { estimated: true }), active: k.active,
-    unread: !!news && news.at > s.since && news.seq > (s.at[i.id] ?? 0), corrections: k.corrections,
+    unread: !!news && news.at > s.since && news.seq > (s.at[i.id] ?? 0), outcomes: k.outcomes,
     // A deleted instance's hole: who deleted it, and when.
     deleted: i.hole ? { by: i.log[0].by, at: i.log[0].at } : null,
-    // Corrections wait on the owner for a week; they are never withdrawn.
-    wrong: k.wrong.filter(fresh).length,
+    // Outcomes recorded by someone other than the series owner surface in Waiting for a week.
+    recentOutcomes: k.otherOutcomes.filter(fresh).length,
   };
 }
 
@@ -715,12 +722,12 @@ function* jsonlLines(dir: string, name: string): Generator<string> {
 
 function trace(inst: Instance) {
   const dir = join(inst.dir, 'session');
-  if (inst.doc.status === 'deleted') return [];
+  if (inst.doc.status === 'deleted' || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
   type Line = { kind: string; text: string; at?: string; result?: string; lines?: number; error?: boolean };
   const out: Line[] = [], calls = new Map<string, Line>();
-  for (const f of existsSync(dir) ? readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort() : []) {
+  for (const f of readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort()) {
     // A line a restart cut left half written is skipped, as Pi skips it.
-    for (const line of jsonlLines(dir, f)) {
+    for (const line of jsonlLines(inst.dir, `session/${f}`)) {
       let e;
       try { e = JSON.parse(line); } catch { continue; }
       if (e?.type !== 'message' || !e.message || typeof e.message !== 'object') continue;
@@ -770,15 +777,19 @@ function pullable(me: Me, path: string) {
   if (existsSync(agentsFile())) add('AGENTS.md', agentsFile(), { text: text(agentsFile()) });
   for (const [wid, w] of Object.entries(t.workspaces).filter(([, w]) => canSee(me, w))) {
     if (existsSync(agentsFile(wid))) add(`${w.name}/AGENTS.md`, agentsFile(wid), { text: text(agentsFile(wid)) });
-    for (const [sid, s] of Object.entries(t.series).filter(([, s]) => s.workspace === wid)) for (const l of labels(sid)) {
-      const at = `${w.name}/${s.name}/${l.label}`, dir = instanceDir(l.id), inst = instance(l.id);
-      if (!near(at)) continue;
-      inst.syncLog();
-      if (inst.hole) {
-        add(`${at}/instance.json`, join(dir, 'instance.json'), { text: text(join(dir, 'instance.json')) });
-        add(`${at}/screen.json`, join(dir, 'screen.json'), { text: JSON.stringify(inst.doc) });
-        add(`${at}/log.jsonl`, join(dir, 'log.jsonl'), { text: JSON.stringify(inst.log[0]) + '\n' });
-      } else for (const f of walk(dir)) add(`${at}/${relative(dir, f).split(sep).join('/')}`, f, { url: `/files/${l.id}/${relative(dir, f).split(sep).map(encodeURIComponent).join('/')}` });
+    for (const [sid, s] of Object.entries(t.series).filter(([, s]) => s.workspace === wid)) {
+      const periods = instances(sid), liveLabels = new Set(periods.filter(i => !i.hole).map(i => i.label));
+      for (const inst of periods) {
+        if (inst.hole && liveLabels.has(inst.label)) continue;
+        const at = `${w.name}/${s.name}/${inst.label}`, dir = inst.dir;
+        if (!near(at)) continue;
+        inst.syncLog();
+        if (inst.hole) {
+          add(`${at}/instance.json`, join(dir, 'instance.json'), { text: text(join(dir, 'instance.json')) });
+          add(`${at}/screen.json`, join(dir, 'screen.json'), { text: JSON.stringify(inst.doc) });
+          add(`${at}/log.jsonl`, join(dir, 'log.jsonl'), { text: JSON.stringify(inst.log[0]) + '\n' });
+        } else for (const f of walk(dir)) add(`${at}/${relative(dir, f).split(sep).join('/')}`, f, { url: `/files/${inst.id}/${relative(dir, f).split(sep).map(encodeURIComponent).join('/')}` });
+      }
     }
   }
   return out.filter(f => !path || f.path === path || f.path.startsWith(path + '/'));
@@ -1146,7 +1157,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         && (n.see as { inst?: string } | undefined)?.inst === run.inst.id && (!n.anchor || paths.has(n.anchor.inst)))
         .map(n => ({ ...n, path: (n.anchor ? paths.get(n.anchor.inst)! : path).slice('/work/'.length) }))));
   }
-  if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'correct'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
+  if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
   const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
@@ -1415,7 +1426,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     saveTree(t, by);
     await Promise.all(retirements);
     for (const m of moved) {
-      if (t.series[m.id].single && instances(m.id)[0] && instances(m.id)[0].label !== t.series[m.id].name) renameInstance(instances(m.id)[0], t.series[m.id].name);
+      const taskInst = t.series[m.id].single ? instances(m.id)[0] : undefined;
+      if (taskInst && !taskInst.hole && taskInst.label !== t.series[m.id].name) {
+        await inOrder(m.id, () => renameInstance(taskInst, t.series[m.id].name, { internal: true }));
+      }
       for (const i of instances(m.id)) i.append(by, 'move', { from: m.from, to: m.to });
     }
     return send(res, 200, 'ok');
@@ -1432,6 +1446,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     t.series[sid] = { name, workspace, ...(single && { single: true }) };
     mkdirSync(seriesDir(sid));
     saveSeriesSettings(seriesDir(sid), { version: 1, owner: by, epoch: 1, since: at, ...(ticks && { consent: { by, at, workspace, logins: ticks, autonomous } }) });
+    ensureSeriesContent(sid);
     saveTree(t);
     try {
       return send(res, 200, { id: sid, ...(single && { instance: createInstance(sid, name, by).id }) });
@@ -1505,7 +1520,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     // A series or task takes comments even if nothing is running. Their attachments stay in the Notes view.
     const book = seriesDir(id);
     if (action === 'files' && req.method === 'GET') {
-      const fd = openFile(join(book, 'notes', 'files'), other);
+      const fd = openFile(join(notesDir(book), 'files'), other);
       if (fd === undefined) throw new HttpError(404, 'no such file');
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox", 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(other)}` });
       return sendStream(createReadStream('', { fd }), res);
@@ -1518,7 +1533,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         recheckRequest(req);
         mustUnarchived(by, id, me, !!run);
         mustKeepNotes(id);
-        return send(res, 200, { file: keep(join(book, 'notes'), 'files', url.searchParams.get('name') ?? 'file', tmp) });
+        return send(res, 200, { file: keep(notesDir(book), 'files', url.searchParams.get('name') ?? 'file', tmp) });
       } finally {
         rmSync(tmp, { force: true });
       }
@@ -1532,7 +1547,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (request !== undefined && typeof request !== 'boolean') throw new HttpError(400, 'request must be true or false');
       if (request && !run && by === seriesSettings(book).owner) throw new HttpError(400, 'only a collaborator or run asks the series owner to decide');
       for (const f of files) {
-        const fd = typeof f === 'string' && /^files\/[^./][^/]*$/.test(f) ? openFile(join(book, 'notes'), f) : undefined;
+        const fd = typeof f === 'string' && /^files\/[^./][^/]*$/.test(f) ? openFile(notesDir(book), f) : undefined;
         if (fd === undefined) throw new HttpError(400, `no attachment ${f}`);
         closeSync(fd);
       }
@@ -1619,7 +1634,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       throw new HttpError(400, 'backstopHours: an integer from 1 to 168 hours, and only with a check');
     if (archived(t, sid)) throw new HttpError(409, `${named(t, sid)} is archived`);
     if (t.series[to] && !label) throw new HttpError(400, `waking a series starts a new instance: name it with a label${run ? '; to wake your own instance, name its folder: .' : ''}`);
-    if (!t.series[to] && instance(to).doc.status !== 'open') throw new HttpError(409, `${instance(to).label} is ${instance(to).doc.status}: to record a correction on a closed instance, use rf correct --superseded (or Correct… on its page)`);
+    if (!t.series[to] && instance(to).doc.status !== 'open') throw new HttpError(409, `${instance(to).label} is ${instance(to).doc.status}: to record an outcome on a closed instance, use rf outcome (or Outcome… on its page)`);
     const first = new Date(at), starts = t.series[to] ? folderName(String(label)) : undefined;
     if (starts && labels(to).some(l => l.label === starts && instance(l.id).hole)) throw new HttpError(409, `${starts} was deleted, and its label stays with it: choose another`);
     if (!run && check && !can(me, 'wake-check'))
@@ -1676,7 +1691,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   // Each entry's standing, by its seq, a note's entry saying note too; and whether a comment of yours would start a run now.
   if (!action) {
     const items = inst.doc.items;
-    const itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst.dir, i.file!)])));
+    const itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst, i.file!)])));
     const prev = await previous(inst, items, itemSums);
     if (!verifyOnly) see(by, inst.id, inst.log.at(-1)!.seq);
     const liveTree = tree(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
@@ -1744,40 +1759,60 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         ...(wakeChecks.length && { wakeChecks }) };
     });
     for (const p of readdirSync(previews)) if (p.startsWith(inst.id + '-')) rmSync(join(previews, p));
-    for (const k of sums.keys()) if (k.startsWith(inst.dir + sep)) sums.delete(k);
+    for (const k of sums.keys()) if (k.startsWith(inst.id + ':')) sums.delete(k);
     return send(res, 200, 'ok');
   }
   if (action === 'rename') {
-    // In any status, and mid-run: a run keeps the names it started with (view()).
-    mustSteer(me, inst.seriesId, 'rename this instance', t);
-    const from = inst.label, s = t.series[inst.seriesId], to = folderName(url.searchParams.get('as') ?? '');
-    // A task's name is its label.
-    if (s.single && to !== s.name && Object.values(t.series).some(x => x.workspace === s.workspace && x.name === to)) throw new HttpError(409, `${to} exists`);
-    renameInstance(inst, to);
-    if (s.single) {
-      s.name = to;
-      saveTree(t);
-    }
-    inst.append(by, 'rename', { from });
+    const to = folderName(url.searchParams.get('as') ?? '');
+    await inOrder(inst.seriesId, async () => {
+      recheckRequest(req);
+      const { who } = mustUnarchived(by, inst.seriesId, me);
+      const liveTree = tree();
+      mustSteer(who, inst.seriesId, 'rename this instance', liveTree);
+      if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
+      if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
+      if (busy(inst.seriesId)) throw new HttpError(409, 'wait for the active run or wake check in this series to finish before renaming');
+      const s = liveTree.series[inst.seriesId];
+      if (s.single && to !== s.name && Object.values(liveTree.series).some(x => x.workspace === s.workspace && x.name === to)) throw new HttpError(409, `${to} exists`);
+      const from = inst.label;
+      await renameInstance(inst, to, {
+        guard: () => {
+          recheckRequest(req);
+          const { who: nowWho } = mustUnarchived(by, inst.seriesId, me);
+          const nowTree = tree();
+          mustSteer(nowWho, inst.seriesId, 'rename this instance', nowTree);
+          if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
+          if (busy(inst.seriesId)) throw new HttpError(409, 'wait for the active run or wake check in this series to finish before renaming');
+          const nowS = nowTree.series[inst.seriesId];
+          if (nowS.single && to !== nowS.name && Object.values(nowTree.series).some(x => x.workspace === nowS.workspace && x.name === to)) throw new HttpError(409, `${to} exists`);
+        },
+      });
+      const afterTree = tree(), afterS = afterTree.series[inst.seriesId];
+      if (afterS.single) {
+        afterS.name = inst.label;
+        saveTree(afterTree);
+      }
+      inst.append(by, 'rename', { from });
+    });
     return send(res, 200, 'ok');
   }
-  if (action === 'correct') {
-    // On an item, at a ref if given, or on the instance; a run's links its own instance, a person's the instance and thread they name.
+  if (action === 'outcome') {
+    // Free-text outcome annotation on a closed instance (optionally anchored to an item/ref and/or linking a sibling `see` instance).
     if (run) {
-      if (run.inst.seriesId !== inst.seriesId) throw new HttpError(403, 'a run can only correct closed instances of its own series');
+      if (run.inst.seriesId !== inst.seriesId) throw new HttpError(403, 'a run can only record outcomes on closed instances of its own series');
     } else {
-      mustSteer(me, inst.seriesId, 'correct a closed instance', t);
+      mustSteer(me, inst.seriesId, 'record an outcome on a closed instance', t);
     }
-    const { kind: k, item, ref, text, thread } = payload, see = run ? run.inst : payload.see ? instance(String(payload.see)) : undefined;
-    if (inst.doc.status !== 'closed') throw new HttpError(409, `${inst.label} is ${inst.doc.status}: only a closed instance takes corrections, as nothing else changes it`);
+    const { item, ref, text, thread } = payload, see = run ? run.inst : payload.see ? instance(String(payload.see)) : undefined;
+    if (inst.doc.status !== 'closed') throw new HttpError(409, `${inst.label} is ${inst.doc.status}: only a closed instance takes outcomes, as nothing else changes it`);
     if (see && !run) mustSee(me, t.workspaces[t.series[see.seriesId].workspace]);
     if (see?.hole) throw new HttpError(409, `${see.label} was deleted`);
     if (see && !run && (see.seriesId !== inst.seriesId || see === inst)) throw new HttpError(400, `${see.label} is not another instance in ${t.series[inst.seriesId].name}`);
-    if (!['wrong', 'superseded'].includes(k) || typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'a correction is {"kind": "wrong" or "superseded", "text", "item", "ref", "see", "thread"}');
+    if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'an outcome is {"text", "item"?, "ref"?, "see"?, "thread"?} with non-empty text');
     if (item != null && !inst.doc.items.some(i => i.id === item)) throw new HttpError(400, `no item ${item}; ${inst.label}'s items: ${inst.doc.items.map(i => i.id).join(', ')}`);
     if (thread != null && !see?.threads().includes(thread)) throw new HttpError(400, `no thread ${thread} in ${see?.label ?? 'the instance it names'}`);
-    const e = correct(inst, by, { kind: k, ...(item != null && { item }), ...(ref && { ref: String(ref) }), text: text.trim(), ...(see && { see }), ...(thread != null && { thread }), ...(run && { run: run.n }) });
-    return send(res, 200, `${inst.label}${item ? ` ${item}` : ''} is marked ${k}, seq ${e.seq}`);
+    const e = recordOutcome(inst, by, { ...(item != null && { item }), ...(ref && { ref: String(ref) }), text: text.trim(), ...(see && { see }), ...(thread != null && { thread }), ...(run && { run: run.n }) });
+    return send(res, 200, `recorded outcome on ${inst.label}${item ? ` ${item}` : ''}, seq ${e.seq}`);
   }
   if (action === 'react' && !run) {
     // The series owner's thumbs up or down on a comment, or with no on on the instance, closed or not; null takes it back. It starts nothing:
@@ -1805,7 +1840,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       // No entry of the instance's names it until a comment does: the system's log records it, and it's committed at once in its
       // person's name, unless a run of the instance is going, whose end commits it.
       act(by, { op: 'attach', instance: inst.id, file });
-      if (active.get(inst.seriesId)?.inst !== inst) commit(inst.dir, me, `Attach ${file}`).catch(err => inst.append('server', 'commit', { error: err.message }));
+      if (active.get(inst.seriesId)?.inst !== inst) commit(inst.id, me, `Attach ${file}`).catch(err => inst.append('server', 'commit', { error: err.message }));
       return send(res, 200, { file });
     } finally {
       rmSync(tmp, { force: true });
@@ -1821,7 +1856,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       mustOwnSeries(me, inst.seriesId, 'upload files to this instance — attach files in Series Notes instead');
       const up = inst.upload(by, url.searchParams.get('name') ?? 'file', tmp, hash.digest('hex'), pane, url.searchParams.get('onto'), quiet);
       // What starts no run, quiet or a note, is committed at once in its person's name; a run going commits it as it ends.
-      if (!standing(inst, up)!.starts && active.get(inst.seriesId)?.inst !== inst) commit(inst.dir, me, `Upload ${up.file}`).catch(err => inst.append('server', 'commit', { cause: up.seq, error: err.message }));
+      if (!standing(inst, up)!.starts && active.get(inst.seriesId)?.inst !== inst) commit(inst.id, me, `Upload ${up.file}`).catch(err => inst.append('server', 'commit', { cause: up.seq, error: err.message }));
     } finally {
       rmSync(tmp, { force: true });
     }
@@ -1895,21 +1930,39 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     // Until a task is renamed, its owner's first root prompt's opening words name it.
     const s = t.series[inst.seriesId], words = text.trim().split(/\s+/).slice(0, 6).join(' ').replace(/^\.+/, '').slice(0, 60);
     if (s.single && !under && words && words !== 'AGENTS.md' && !inst.log.some(e => e.op === 'rename' || (e.op === 'comment' && e !== said && isPerson(e) && !e.parent))) {
-      const from = inst.label;
-      s.name = freeName(t, s.workspace, folderName(words));
-      saveTree(t);
-      renameInstance(inst, s.name);
-      inst.append('server', 'rename', { from, cause: said.seq });
+      await inOrder(inst.seriesId, async () => {
+        if (inst.hole || inst.doc.status !== 'open' || inst.closing || busy(inst.seriesId)) return;
+        const liveTree = tree(), liveS = liveTree.series[inst.seriesId];
+        if (!liveS?.single) return;
+        const from = inst.label, nextName = freeName(liveTree, liveS.workspace, folderName(words));
+        if (nextName === from) return;
+        try {
+          await renameInstance(inst, nextName, {
+            guard: () => {
+              if (inst.doc.status !== 'open' || inst.closing || busy(inst.seriesId)) throw new HttpError(409, 'busy');
+            },
+          });
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 409) return;
+          throw err;
+        }
+        const afterTree = tree(), afterS = afterTree.series[inst.seriesId];
+        if (afterS) {
+          afterS.name = inst.label;
+          saveTree(afterTree);
+        }
+        inst.append('server', 'rename', { from, cause: said.seq });
+      });
     }
-    if (!standing(inst, said)!.starts && active.get(inst.seriesId)?.inst !== inst) commit(inst.dir, me, `Comment in ${said.thread}`).catch(err => inst.append('server', 'commit', { cause: said.seq, error: err.message }));
+    if (!standing(inst, said)!.starts && active.get(inst.seriesId)?.inst !== inst) commit(inst.id, me, `Comment in ${said.thread}`).catch(err => inst.append('server', 'commit', { cause: said.seq, error: err.message }));
   } else if (action === 'commit' && run) {
     // The agent commits the folder at a moment worth keeping, in its own name.
     const message = typeof payload.message === 'string' ? payload.message.trim() : '';
     if (!message) throw new HttpError(400, 'a commit has a message');
-    const hash = await commit(inst.dir, AGENT, message);
+    const hash = await commit(inst.id, AGENT, message);
     inst.append('agent', 'commit', { run: run.n, message, commit: hash });
     return send(res, 200, `committed ${hash}`);
-  } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close', 'abandon'].includes(action)) {
+  } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close'].includes(action)) {
     const out = await inOrder(inst.id, async () => {
       const recheck = () => {
         recheckRequest(req);
@@ -1920,9 +1973,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         return { ws, who, mine: cur?.inst === inst ? cur : undefined };
       };
       const before = recheck();
-      if (['signoff', 'close', 'abandon'].includes(action)) {
+      if (action === 'signoff' || action === 'close') {
         if (before.mine) throw new HttpError(409, 'wait for the run to end');
-        if (action !== 'signoff') mustOwnSeries(before.who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+        if (action === 'close') mustOwnSeries(before.who, inst.seriesId, 'close it, making it the record');
       }
       const { thread, text, approved } = payload;
       const target = action === 'signoff' || action === 'reject' ? commentAt(inst.log, thread) : undefined;
@@ -1960,16 +2013,16 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (!ask) throw new HttpError(409, `${thread} is no proposal of the agent's`);
         currentProposal();
       }
-      if (['signoff', 'close', 'abandon'].includes(action)) {
-        if (action !== 'signoff') inst.closing = true;
+      if (action === 'signoff' || action === 'close') {
+        if (action === 'close') inst.closing = true;
         try {
           let prior;
           do {
-            prior = committed(inst.dir);
+            prior = committed(inst.id);
             await prior;
-          } while (committed(inst.dir) !== prior);
+          } while (committed(inst.id) !== prior);
         } finally {
-          if (action !== 'signoff') inst.closing = false;
+          if (action === 'close') inst.closing = false;
         }
       }
       const { ws, who, mine } = recheck();
@@ -1981,7 +2034,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         else {
           if (mine) throw new HttpError(409, 'wait for the run to end');
           const scopeLine = ask.execpolicy ? `ExecPolicy-Scope: ${JSON.stringify(ask.execpolicy)}` : '';
-          await commit(inst.dir, who, [ask.text, scopeLine, note, `Signed-off-by: ${who.name} <${who.email}>`].filter(Boolean).join('\n\n'), undefined, {
+          await commit(inst.id, who, [ask.text, scopeLine, note, `Signed-off-by: ${who.name} <${who.email}>`].filter(Boolean).join('\n\n'), undefined, {
             allow: () => {
               if (recheck().mine) throw new HttpError(409, 'wait for the run to end');
               currentProposal();
@@ -2007,17 +2060,17 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         await interrupt(inst, mine, who);
         return 'ok';
       }
-      if (action === 'close' || action === 'abandon') {
+      if (action === 'close') {
         if (mine) throw new HttpError(409, 'wait for the run to end');
-        mustOwnSeries(who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+        mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         const allowClose = () => {
           recheckRequest(req);
           mustUnarchived(by, inst.seriesId, who);
           const aNow = active.get(inst.seriesId);
           if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
-          mustOwnSeries(who, inst.seriesId, action === 'close' ? 'close it, making it the record' : 'abandon it');
+          mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         };
-        await (action === 'close' ? inst.close(who, quiet, allowClose) : inst.abandon(by, () => { allowClose(); return true; }));
+        await inst.close(who, { quiet, allow: allowClose });
         cancelWakes([inst.id]);
         return 'ok';
       }

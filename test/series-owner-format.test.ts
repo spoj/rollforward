@@ -30,7 +30,7 @@ test('tree readers and writers use only the versioned shape', t => {
   assert.deepEqual(JSON.parse(JSON.stringify(tree())), value);
   assert.deepEqual(JSON.parse(readFileSync(join(root, '.rf/tree.json'), 'utf8')), { ...AUTHORITY_FORMAT, tree: value });
   writeFileSync(join(root, '.rf/tree.json'), JSON.stringify(value));
-  assert.throws(() => tree(), { message: 'legacy data: convert it to series owners first (docs/deploy.md)' });
+  assert.throws(() => tree(), { message: 'legacy data: convert it with scripts/migrate-storage-v2.ts (docs/deploy.md)' });
 });
 
 test('nonempty legacy and sidecar-only roots refuse without writes', t => {
@@ -39,7 +39,7 @@ test('nonempty legacy and sidecar-only roots refuse without writes', t => {
   mkdirSync(join(root, '.rf'));
   writeFileSync(join(root, '.rf/tree.json'), '{"workspaces":{},"series":{}}');
   const before = snapshotFiles(root);
-  assert.throws(() => checkAuthorityFormat(root), { message: 'legacy data: convert it to series owners first (docs/deploy.md)' });
+  assert.throws(() => checkAuthorityFormat(root), { message: 'legacy data: convert it with scripts/migrate-storage-v2.ts (docs/deploy.md)' });
   assert.deepEqual(snapshotFiles(root), before);
 });
 
