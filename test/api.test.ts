@@ -1547,6 +1547,10 @@ test('rf acts as the page does: react, series credentials and ownership, rename,
   assert.equal(await rf('rename', 'Reads/Notes', 'Jots'), 'renamed Reads/Notes Jots\n');
   assert.equal(await rf('rename', 'Reads', 'Readings'), 'renamed Reads Readings\n');
   assert.deepEqual((await rows()).filter(r => r.path.startsWith('Readings/')).map(r => r.path), ['Readings/Jots', 'Readings/Jots/a2']);
+  // Unconsented task surfaces missing execution consent in both rf show and rf comment.
+  assert.match(await rf('new', 'task', 'Readings', 'NoConsentTask'), /no execution consent/);
+  assert.match(await rf('show', 'Readings/NoConsentTask/NoConsentTask'), /no execution consent \(run: rf series credentials "Readings\/NoConsentTask"\)/);
+  assert.match(await rf('comment', 'Readings/NoConsentTask/NoConsentTask', 'Try running', '--wake'), /kept as a note, seq \d+: no run starts because .* has no execution consent \(run: rf series credentials "Readings\/NoConsentTask"\)/);
   const { id: sid } = (await rows()).find(r => r.path === 'Readings/Jots')!;
   assert.equal((await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'b1' }), b)).status, 403);
   const { id: his } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'b1', quiet: true }))).json();

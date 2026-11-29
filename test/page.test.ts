@@ -330,7 +330,7 @@ test("the workspace's + explicitly selects task consent, then its first prompt n
 test("only the series owner closes, from the Close dialog, whose buttons for a task weigh the same, the series' name with the one that makes it", async () => {
   await page.click('.row.ser .l:text-is("Weekly borrowing base")');
   await page.waitForSelector('#bar [data-act=series-owner]');
-  assert.deepEqual([await page.locator('#bar .btn').allTextContents(), await page.textContent('#bar .state'), await page.locator('#bar .creds').count()], [['No wake', 'Transfer series…'], 'Waiting for files', 0], 'Bob owns it; a manager may transfer the whole series, not run it');
+  assert.deepEqual([await page.locator('#bar .btn').allTextContents(), await page.textContent('#bar .state'), await page.locator('#bar .creds').count()], [['No wake', 'Transfer series…'], 'No run yet', 0], 'Bob owns it; a manager may transfer the whole series, not run it');
   await page.click('#bar [data-act=wakes]');
   assert.equal(await page.textContent('#pv .pvh b'), 'Wakes of 2026-09-06 b', 'a collaborator may propose a wake');
   await page.mouse.click(5, 5);
@@ -338,7 +338,8 @@ test("only the series owner closes, from the Close dialog, whose buttons for a t
   await page.selectOption('#ownerto', 'admin@demo.test');
   await page.click('#ask button[value=ok]');
   await page.waitForSelector('#bar .creds:text-is("Series credentials: consent needed")');
-  await page.click('#bar .creds');
+  assert.equal(await page.textContent('#bar .state'), 'No run yet: select series credentials, then comment or wake it, to start one');
+  await page.click('#bar .state [data-act=ticks]');
   await page.waitForSelector('#pv [data-act=series-credentials]');
   await page.click('#pv [data-act=series-credentials]');
   await page.waitForSelector('#pv .saved:text-is("Saved")');
@@ -346,7 +347,7 @@ test("only the series owner closes, from the Close dialog, whose buttons for a t
   await page.click('#bar [data-act=close]');
   assert.deepEqual(await page.locator('#ask button').allTextContents(), ['Close', 'Cancel']);
   await page.click('#ask button:text-is("Cancel")');
-  assert.match(await page.textContent('#bar .state') ?? '', /Waiting for files/);
+  assert.match(await page.textContent('#bar .state') ?? '', /No run yet/);
   await page.click('#bar [data-act=close]');
   await page.click('#ask button:text-is("Close")');
   await page.waitForSelector('#bar .state:text("Closed · read-only")');
@@ -1890,7 +1891,7 @@ test("a series' + makes an instance that waits for its first upload or comment, 
   await page.waitForSelector('#bar h1 .t:text-is("2027-01")');
   await new Promise(r => setTimeout(r, 2000));
   assert.deepEqual(await page.evaluate(() => data.log.map(e => e.op)), ['create'], 'no wake, and no run');
-  assert.match(await page.textContent('#bar .state') ?? '', /^Waiting for files/);
+  assert.match(await page.textContent('#bar .state') ?? '', /^No run yet/);
   await page.fill('#newcomment', 'Roll it forward.');
   await page.click('[data-act=comment]');
   await page.waitForSelector('#bar .state .bad:text("Run 1 failed")');
@@ -2904,6 +2905,10 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
   await page.waitForFunction((id: string) => cur?.i?.id === id, inst);
   await page.waitForSelector('.compose .sub');
   assert.equal(await page.textContent('.compose .sub'), 'Save series credentials to start runs');
+  assert.equal(await page.textContent('#bar .state'), 'No run yet: select series credentials, then comment or wake it, to start one');
+  await page.fill('#newcomment', 'Please start this');
+  await page.click('.compose [data-act=comment]');
+  await page.waitForSelector('#toasts .toast:text("Kept as a note — select series credentials, then comment or wake it, to start a run")');
   assert.equal(await page.getAttribute('#newcomment', 'placeholder'), "Comment (won't start a run until you save series credentials)");
   assert.equal(await page.textContent('.compose [data-act=comment]'), 'Comment');
   assert.equal(await page.locator('#comment-quiet').count(), 0, 'owner without consent does not see quiet-staging toggle');
