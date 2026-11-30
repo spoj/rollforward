@@ -174,8 +174,12 @@ try {
   console.log(`${target} failed: ${(e as Error).message}`);
 }
 // Recorded first, so a way back that fails too doesn't try that release again at the next tick.
-mkdirSync(dirname(state), { recursive: true });
-writeFileSync(state, JSON.stringify({ bad: [...bad, target] }));
+try {
+  mkdirSync(dirname(state), { recursive: true });
+  writeFileSync(state, JSON.stringify({ bad: [...bad, target] }));
+} catch (e) {
+  console.log(`recording bad release ${target} failed: ${(e as Error).message}`);
+}
 try {
   move(target, current);
   console.log(`back on ${current}; ${target} won't be tried again`);

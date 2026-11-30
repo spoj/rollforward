@@ -752,3 +752,61 @@ test('B-48: updater exits cleanly when lock is held and recovers after holder cr
     if (holder.exitCode === null && holder.signalCode === null) { holder.kill('SIGKILL'); await once(holder, 'exit'); }
   }
 });
+
+test('A2-16: bad-release bookkeeping write failure (ENOSPC) still rolls back and restarts service', () => {
+  const diskFullHome = mkdtempSync(join(tmp, 'a216-enospc-'));
+  const hook = `
+    import cp from 'node:child_process';
+    import fs from 'node:fs';
+    import timers from 'node:timers/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const commands = [];
+    const exists = fs.existsSync, writeFile = fs.writeFileSync;
+    fs.existsSync = p => String(p).includes('/.agent/') || exists(p);
+    fs.writeFileSync = (p, ...args) => {
+      if (String(p).endsWith('rollforward-update.json')) {
+        const err = new Error('ENOSPC: no space left on device');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return writeFile(p, ...args);
+    };
+    cp.execFileSync = (cmd, args) => {
+      commands.push([cmd, ...args]);
+      if (cmd === 'systemctl') return '';
+      if (cmd !== 'git') throw Error('unexpected command: ' + cmd);
+      if (args[0] === 'describe') return 'v0.5.0';
+      if (args[0] === 'ls-tree') return 'agent/Containerfile';
+      if (args[0] === 'show') return fs.readFileSync(${JSON.stringify(join(app, 'agent', 'Containerfile'))});
+      if (args[0] === 'checkout' && args.at(-1) === 'v0.5.1') throw Error('ENOSPC during checkout');
+      if (['diff', 'fetch', 'checkout'].includes(args[0])) return '';
+      throw Error('unexpected git command: ' + args);
+    };
+    timers.setTimeout = async () => {};
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/releases')) return Response.json([{ tag_name: 'v0.5.1', body: 'Urgent: ok', html_url: 'mock' }]);
+      if (s.includes('/check-runs')) return Response.json({ check_runs: [{ status: 'completed', conclusion: 'success' }] });
+      throw Error('unexpected fetch: ' + s);
+    };
+    syncBuiltinESMExports();
+    process.on('exit', () => console.log('A216_RESULT ' + JSON.stringify({ commands })));
+  `;
+  const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, join(app, 'scripts', 'update.ts'), 'http://health.test/'], {
+    cwd: app, env: { ...process.env, HOME: diskFullHome }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, 'update exits non-zero after failed target + rollback');
+  assert.match(result.stdout, /recording bad release v0\.5\.1 failed: ENOSPC/);
+  assert.match(result.stdout, /back on v0\.5\.0/);
+  const report = JSON.parse(result.stdout.match(/A216_RESULT (.*)/)![1]);
+  assert.deepEqual(
+    report.commands.filter((c: string[]) => c[0] === 'git' && c[1] === 'checkout').map((c: string[]) => c.at(-1)),
+    ['v0.5.1', 'v0.5.0'],
+    'rolled back checkout to v0.5.0 despite bookkeeping write failure',
+  );
+  assert.ok(
+    report.commands.some((c: string[]) => c[0] === 'systemctl' && c.includes('start') && c.includes('rollforward')),
+    'restarted rollforward service during rollback',
+  );
+});

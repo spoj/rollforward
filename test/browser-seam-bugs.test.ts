@@ -45,6 +45,10 @@ type MockSession = {
 const remoteSessions = new Map<string, MockSession>();
 let sealFailStatus = 0;
 let deleteFailStatus = 0;
+let capFailStatus = 0;
+let sealAbortMidBodyOnce = false;
+const deleteFailIds = new Set<string>();
+const ttlSealedIds = new Set<string>();
 let defaultShotCount = 1;
 let defaultBackState: unknown = cookieState('refreshed');
 const sealGates = new Map<string, PromiseWithResolvers<void>>();
@@ -61,6 +65,7 @@ let upgradeMode: '101-close' | '404-split' = '101-close';
 const mockService = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://127.0.0.1');
   if (req.method === 'GET' && u.pathname === '/capabilities') {
+    if (capFailStatus) return void res.writeHead(capFailStatus).end('{"error":"capabilities unavailable"}');
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.4', auditV2: 2, seal: true, activity: true }));
   }
   if (req.method === 'GET' && u.pathname === '/sessions') {
@@ -118,6 +123,13 @@ const mockService = createServer(async (req, res) => {
     try {
       sealSeen.get(id)?.resolve();
       await sealGates.get(id)?.promise;
+      if (sealAbortMidBodyOnce) {
+        sealAbortMidBodyOnce = false;
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': '500' });
+        res.write('{"sealed":true,"part');
+        setTimeout(() => res.socket?.destroy(), 5);
+        return;
+      }
       if (sealFailStatus) return void res.writeHead(sealFailStatus).end('{"error":"seal unavailable"}');
       sess.sealed = true;
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
@@ -171,14 +183,23 @@ const mockService = createServer(async (req, res) => {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ url: 'https://erp.example.com/app', password: false }));
   }
   if (rest === '' && req.method === 'DELETE') {
-    if (deleteFailStatus) return void res.writeHead(deleteFailStatus).end('{"error":"delete unavailable"}');
+    if (deleteFailStatus || deleteFailIds.has(id)) return void res.writeHead(deleteFailStatus || 503).end('{"error":"delete unavailable"}');
     remoteSessions.delete(id);
+    ttlSealedIds.delete(id);
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(
       u.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state: sess.state, log: sess.http }),
     );
   }
+  if (rest.startsWith('/files/') && ttlSealedIds.has(id)) {
+    return void res.writeHead(410).end('{"error":"session sealed"}');
+  }
   res.writeHead(404).end('{"error":"not found"}');
 }).on('upgrade', (req, socket) => {
+  const m = /^\/sessions\/([^/]+)\/cdp/.exec(req.url ?? '');
+  if (m && ttlSealedIds.has(m[1])) {
+    socket.end('HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\n\r\nsealed');
+    return;
+  }
   if (upgradeMode === '404-split') {
     socket.write('HTTP/1.1 ');
     setTimeout(() => socket.end('404 Not Found\r\ncontent-type: text/plain\r\n\r\ngone'), 5);
@@ -201,7 +222,7 @@ Object.assign(process.env, {
   RF_MAX_RUNS: '0',
 });
 
-const { Browsers, keepAlive, passUpgrade, readBrowserAudit, reap, upgradeBrowser } = await import('../src/browsers.ts');
+const { BrowserIncompatibleError, Browsers, keepAlive, passUpgrade, readBrowserAudit, reap, releaseReapHolds, upgradeBrowser } = await import('../src/browsers.ts');
 const { recover } = await import('../src/waker.ts');
 
 let root = '';
@@ -265,6 +286,11 @@ beforeEach(() => {
   remoteSessions.clear();
   sealFailStatus = 0;
   deleteFailStatus = 0;
+  capFailStatus = 0;
+  sealAbortMidBodyOnce = false;
+  deleteFailIds.clear();
+  ttlSealedIds.clear();
+  releaseReapHolds();
   defaultShotCount = 1;
   defaultBackState = cookieState('refreshed');
   sealGates.clear();
@@ -669,4 +695,276 @@ test('B-32: server.ts retries transient startup reap() failures with backoff and
   assert.equal(remoteSessions.has(liveId), true, 'live session untouched by skipLive reap');
   assert.equal(remoteSessions.has('orphan-other'), false, 'orphan session still reaped by skipLive reap');
   await liveRun.end();
+});
+
+test('A2-03: evictGone on TTL-sealed session (404 on /cdp) salvages login state, audit tail, and reclaims sealed slot', TEST_OPTS, async () => {
+  setupLogin('before-ttl-seal');
+  defaultBackState = cookieState('salvaged-after-ttl-seal');
+  const inst = makeRunningInstance('a203-ttl');
+  const run = new Browsers(inst, 1);
+  const id1 = await run.browser('erp');
+  assert.ok(id1);
+  const sess = remoteSessions.get(id1)!;
+  sess.http.push({
+    n: 2, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 2,
+    t: '2026-11-30T10:00:05Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+    path: '/api/post', url: 'https://erp.example.com/api/post', method: 'POST', effectiveMethod: 'POST',
+    methodSource: 'wire', isWrite: true, prefixBytes: 32, bodyComplete: true, decodeComplete: true,
+    completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [],
+    status: 200, dispatch: 'dispatched',
+  });
+  // Session hit TTL on remote: /cdp returns 404 (and /files returns 410), yet /seal + /log + DELETE?sealed=1 still succeed!
+  ttlSealedIds.add(id1);
+
+  const sock = new PassThrough();
+  const chunks: Buffer[] = [];
+  const ended = Promise.withResolvers<void>();
+  sock.on('data', c => chunks.push(Buffer.from(c)));
+  sock.on('end', () => ended.resolve());
+  const req = { headers: { host: '127.0.0.1', upgrade: 'websocket', connection: 'Upgrade' } } as IncomingMessage;
+  await waitWithTimeout(upgradeBrowser(run, 'erp', req, sock, Buffer.alloc(0)), 3_000, 'upgrade hitting TTL-sealed 404');
+  await waitWithTimeout(ended.promise, 3_000, '404 forwarded');
+  assert.match(Buffer.concat(chunks).toString('latin1'), /^HTTP\/1\.1 404 Not Found/);
+
+  // Wait for evictGone's normal finalization to reclaim the remote sealed slot
+  for (let i = 0; i < 60 && remoteSessions.has(id1); i++) await sleep(10);
+  assert.equal(remoteSessions.has(id1), false, 'TTL-sealed remote slot reclaimed via DELETE?sealed=1');
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), cookieState('salvaged-after-ttl-seal'), 'login state salvaged from TTL-sealed session');
+
+  const audit = readBrowserAudit(inst, id1);
+  assert.equal(audit.integrity.ok, true);
+  assert.equal(audit.manifest.gaps.remoteGone, undefined, 'not marked remoteGone when /seal succeeded');
+  assert.equal(audit.http.length, 2, 'full audit tail drained before eviction cleanup');
+
+  await run.end();
+});
+
+test('A2-04: reap() reserves writeback keys synchronously before network await and pins across 502 retry; BrowserIncompatibleError releases hold', TEST_OPTS, async () => {
+  setupLogin('pre-restart');
+  const inst = makeRunningInstance('a204-old');
+  remoteSessions.set('a204-sess', { sealed: false, state: cookieState('recovered-from-old-session'), http: [], cdp: [], shots: [] });
+  writeJson('browsers.json', {
+    'a204-sess': {
+      inst: inst.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z',
+      writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open',
+    },
+  });
+
+  // Initial reap() fails transiently with 502 on /capabilities -> hold MUST remain pinned!
+  capFailStatus = 502;
+  await assert.rejects(() => reap(), /capabilities unavailable/);
+
+  // A new run tries to open `erp` while retry has not yet run: it MUST wait on the startup reap hold!
+  const newRun = new Browsers(makeRunningInstance('a204-new'), 1);
+  let newRunOpened = false;
+  defaultBackState = cookieState('refreshed-by-new-run');
+  const openPromise = newRun.browser('erp').then(id => { newRunOpened = true; return id; });
+  await sleep(50);
+  assert.equal(newRunOpened, false, 'new run must wait while startup reap hold is pinned across 502 retry');
+
+  // Service recovers and scheduled retry runs reap({ skipLive: true }) -> finalizes old session first, then releases hold!
+  capFailStatus = 0;
+  const retry = await reap({ skipLive: true });
+  await waitWithTimeout(retry.closed, 3_000, 'reap retry completed');
+
+  const newId = await waitWithTimeout(openPromise, 3_000, 'new run acquired lock after reap retry');
+  assert.ok(newId);
+  // Old session wrote back first, and new run now writes back its fresher login without rollback!
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), cookieState('recovered-from-old-session'));
+  await newRun.end();
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), cookieState('refreshed-by-new-run'));
+
+  // BrowserIncompatibleError (404 on /capabilities) MUST NOT leak the reserved hold!
+  const instIncompat = makeRunningInstance('a204-incompat');
+  writeJson('browsers.json', {
+    'a204-incompat-sess': {
+      inst: instIncompat.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z',
+      writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open',
+    },
+  });
+  capFailStatus = 404;
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError);
+  capFailStatus = 0;
+  writeJson('browsers.json', {});
+  const afterIncompat = new Browsers(makeRunningInstance('a204-after'), 1);
+  const idAfter = await waitWithTimeout(afterIncompat.browser('erp'), 3_000, 'no leaked hold after BrowserIncompatibleError');
+  assert.ok(idAfter);
+  await afterIncompat.end();
+});
+
+test('A2-11: mid-body stream abort in call() becomes retryable HttpError(502) so finalizeV2Session retries cleanly', TEST_OPTS, async () => {
+  setupLogin('before-midbody');
+  defaultBackState = cookieState('after-midbody-retry');
+  const inst = makeRunningInstance('a211-midbody');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+
+  sealAbortMidBodyOnce = true;
+  await b.close('erp');
+
+  assert.equal(remoteSessions.has(id), false, 'reclaimed after retry');
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), cookieState('after-midbody-retry'), 'state salvaged on retry');
+  assert.equal(readBrowserAudit(inst, id).integrity.ok, true);
+});
+
+test('A2-12: unsealed DELETE fallback after /seal failure salvages BOTH state and HTTP log before publishing manifest', TEST_OPTS, async () => {
+  setupLogin('before-a212');
+  defaultBackState = cookieState('salvaged-a212-state');
+  const inst = makeRunningInstance('a212-unsealed-log');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+  const sess = remoteSessions.get(id)!;
+  sess.http.push({
+    n: 2, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 2,
+    t: '2026-11-30T10:00:02Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+    path: '/api/submit', url: 'https://erp.example.com/api/submit', method: 'POST', effectiveMethod: 'POST',
+    methodSource: 'wire', isWrite: true, prefixBytes: 40, bodyComplete: true, decodeComplete: true,
+    completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [],
+    status: 200, dispatch: 'dispatched',
+  });
+  // Pre-seed cursor 1 in local spool to also verify cursor deduping when merging DELETE's log
+  mkdirSync(join(rfDir(), 'browser-spool', id), { recursive: true });
+  writeFileSync(join(rfDir(), 'browser-spool', id, 'http.jsonl'), JSON.stringify(sess.http[0]) + '\n');
+
+  sealFailStatus = 503;
+  deleteFailStatus = 0;
+  await b.close('erp');
+  sealFailStatus = 0;
+
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), cookieState('salvaged-a212-state'));
+  const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.integrity.ok, true, 'manifest SHA-256 matches salvaged http.jsonl');
+  assert.equal(audit.manifest.gaps.ackGap, 'seal_failed', 'explicit gap retained for unavailable CDP/shots');
+  assert.equal(audit.manifest.finalCursors.log, 2);
+  assert.equal(audit.http.length, 2, 'salvaged HTTP write merged without duplicating cursor 1');
+  const logEntry = inst.log.find(e => e.op === 'browser' && e.sessionId === id);
+  assert.equal(logEntry?.requests, 2);
+  assert.equal(logEntry?.writes, 1);
+});
+
+test('A2-15: Browsers.close() waits for all sibling site finalizations via allSettled before rethrowing first rejection', TEST_OPTS, async () => {
+  // Configure two sites (erp + crm) for the same run
+  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+    erp: { url: 'https://erp.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z', profile: { what: 'ERP', category: 'company', risk: 'low', flags: [] }, checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } },
+    crm: { url: 'https://crm.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z', profile: { what: 'CRM', category: 'company', risk: 'low', flags: [] }, checks: { 'crm.example.com': { verdict: 'pass', why: 'ok' } } },
+  }));
+  writeJson('grants.json', {
+    g1: { workspace: 'w', person: ALICE, site: 'erp', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
+    g2: { workspace: 'w', person: ALICE, site: 'crm', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
+  });
+  saveLogin(ALICE, { id: 'web:crm', kind: 'website', name: 'crm', since: '2026-11-30T00:00:00Z', offers: [{ id: 'web:crm', name: 'crm' }] }, JSON.stringify(cookieState('crm-init')));
+  const sid = `s-${++instSeq}-a215`;
+  saveTree({ ...tree(), series: { ...tree().series, [sid]: { name: 'Seam', workspace: 'w' } } });
+  const sdir = join(root, 'series', sid);
+  startMessageStore(sdir);
+  const inst = createInstance(sid, 'a215', ALICE);
+  writeFileSync(join(sdir, 'series.json'), JSON.stringify({
+    version: 1, owner: ALICE, epoch: 1, since: '2026-11-30T00:00:00Z',
+    consent: { by: ALICE, at: '2026-11-30T00:00:00Z', workspace: 'w', logins: ['web:erp', 'web:crm'], autonomous: false },
+  }));
+  inst.append('server', 'run', { run: 1, runner: ALICE, initiator: ALICE, authority: authority(inst) });
+
+  const b = new Browsers(inst, 1);
+  const erpId = (await b.browser('erp'))!;
+  const crmId = (await b.browser('crm'))!;
+
+  // erp fails DELETE immediately, while crm's seal is gated
+  deleteFailIds.add(erpId);
+  const crmGate = Promise.withResolvers<void>();
+  const crmSeen = Promise.withResolvers<void>();
+  sealGates.set(crmId, crmGate);
+  sealSeen.set(crmId, crmSeen);
+
+  let endSettled = false;
+  const endPromise = b.end().catch(e => { endSettled = true; return e; });
+  await waitWithTimeout(crmSeen.promise, 3_000, 'crm seal started');
+  await sleep(50);
+  assert.equal(endSettled, false, 'end() must wait for sibling crm finalization even after erp failed');
+
+  crmGate.resolve();
+  const err = await waitWithTimeout(endPromise, 3_000, 'end() rejected after sibling finished');
+  assert.match(String(err), /delete unavailable/);
+  assert.equal(existsSync(join(inst.dir, 'browser/run 1 crm.jsonl')), true, 'sibling crm audit file exported BEFORE end() returned');
+  assert.equal(readBrowserAudit(inst, crmId).integrity.ok, true);
+  deleteFailIds.delete(erpId);
+  await (await reap()).closed;
+});
+
+test('A2-17: passUpgrade strips IPv6 brackets when dialing socket while keeping bracketed Host header', TEST_OPTS, async t => {
+  const seenHeaders: { host?: string; path?: string } = {};
+  const ipv6Srv = createServer().on('upgrade', (req, socket) => {
+    seenHeaders.host = req.headers.host;
+    seenHeaders.path = req.url;
+    socket.end('HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n');
+  });
+  let port = 0;
+  try {
+    await new Promise<void>((ok, fail) => {
+      ipv6Srv.once('error', fail);
+      ipv6Srv.listen(0, '::1', () => ok());
+    });
+    port = (ipv6Srv.address() as { port: number }).port;
+  } catch (e: any) {
+    if (e?.code === 'EADDRNOTAVAIL' || e?.code === 'EAFNOSUPPORT') { t.skip('IPv6 loopback unavailable'); return; }
+    throw e;
+  }
+  t.after(() => { ipv6Srv.closeAllConnections(); ipv6Srv.close(); });
+
+  const script = `
+    import { PassThrough } from 'node:stream';
+    const { passUpgrade } = await import(${JSON.stringify(join(import.meta.dirname, '../src/browsers.ts'))});
+    const sock = new PassThrough();
+    const chunks = [];
+    sock.on('data', c => chunks.push(Buffer.from(c)));
+    sock.on('close', () => {
+      process.stdout.write('UPGRADE_OK ' + Buffer.concat(chunks).toString('latin1').split('\\r\\n')[0] + '\\n');
+      process.exit(0);
+    });
+    passUpgrade({ headers: { upgrade: 'websocket', connection: 'Upgrade' } }, sock, Buffer.alloc(0), '/sessions/v6/cdp');
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, RF_BROWSER_URL: `http://[::1]:${port}`, RF_BROWSER_KEY: 'v6-key' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '', err = '';
+  child.stdout!.on('data', d => { out += String(d); });
+  child.stderr!.on('data', d => { err += String(d); });
+  const [code] = await waitWithTimeout(once(child, 'exit'), 5_000, 'ipv6 passUpgrade child');
+  assert.equal(code, 0, out + err);
+  assert.match(out, /UPGRADE_OK HTTP\/1\.1 101 Switching Protocols/);
+  assert.equal(seenHeaders.host, `[::1]:${port}`, 'HTTP Host header preserved IPv6 brackets');
+  assert.equal(seenHeaders.path, '/sessions/v6/cdp');
+});
+
+test('A2-18: keepAlive checks live current clock so slow earlier work past deadline prevents opening or saving', TEST_OPTS, async () => {
+  // Use fresh site names so lastTurn from B-22 (2028 clock) does not collide
+  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+    slow1: { url: 'https://erp.example.com/', hosts: [], writeback: false, keepalive: '/app', every: 1, added: '2026-11-30T00:00:00Z', checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } },
+    late2: { url: 'https://erp.example.com/', hosts: [], writeback: false, keepalive: '/app', every: 1, added: '2026-11-30T00:00:00Z', checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } },
+  }));
+  writeJson('grants.json', {
+    g1: { workspace: 'w', person: ALICE, site: 'slow1', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
+    g2: { workspace: 'w', person: ALICE, site: 'late2', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
+  });
+  const deadline = new Date(Date.now() + 40).toISOString();
+  saveLogin(ALICE, { id: 'web:slow1', kind: 'website', name: 'slow1', since: '2026-11-30T00:00:00Z', offers: [{ id: 'web:slow1', name: 'slow1' }], keepalive: deadline }, JSON.stringify(cookieState('slow1-orig')));
+  saveLogin(ALICE, { id: 'web:late2', kind: 'website', name: 'late2', since: '2026-11-30T00:00:00Z', offers: [{ id: 'web:late2', name: 'late2' }], keepalive: deadline }, JSON.stringify(cookieState('late2-orig')));
+  defaultBackState = cookieState('should-not-overwrite-past-deadline');
+
+  pageGate = Promise.withResolvers<void>();
+  pageSeen = Promise.withResolvers<void>();
+  const kaPromise = keepAlive();
+  await waitWithTimeout(pageSeen.promise, 3_000, 'slow1 reached /page');
+  // Delay past the keepalive deadline while slow1 is in flight
+  await sleep(80);
+  pageGate.resolve();
+  await waitWithTimeout(kaPromise, 3_000, 'keepAlive finished');
+  pageGate = undefined;
+  pageSeen = undefined;
+
+  assert.equal(openCount, 1, 'late2 must NOT be opened once real clock passed its deadline');
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:slow1')), cookieState('slow1-orig'), 'slow1 must NOT be saved once real clock passed its deadline');
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:late2')), cookieState('late2-orig'), 'late2 login untouched');
 });

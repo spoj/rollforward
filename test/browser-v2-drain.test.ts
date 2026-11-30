@@ -811,10 +811,11 @@ test('remote 404 evicts dead bySite entry from doDrain()/shoot(), print shoot(),
   await assert.rejects(() => b.shoot(), /no such session/);
   assert.equal(b.bySite.has('erp'), false, 'dead website entry evicted synchronously from bySite');
 
-  // Subsequent shoot() is a no-op and makes zero requests to the dead session.
-  const reqCountAfterEvict = sessionReqLog.length;
+  // Subsequent shoot() is a no-op and makes zero polling requests to the dead session.
+  const pollReqs = () => sessionReqLog.filter(r => !r.startsWith('POST ') || !r.endsWith('/seal'));
+  const reqCountAfterEvict = pollReqs().length;
   await b.shoot();
-  assert.equal(sessionReqLog.length, reqCountAfterEvict, 'no further polling against evicted session');
+  assert.equal(pollReqs().length, reqCountAfterEvict, 'no further polling against evicted session');
 
   // Re-opening acquires writeback lock cleanly and opens a brand new session.
   const id2 = await b.browser('erp');
@@ -840,12 +841,82 @@ test('remote 404 evicts dead bySite entry from doDrain()/shoot(), print shoot(),
   sessionReqLog = [];
   await assert.rejects(() => b.shoot(), /no such session/);
   assert.equal(b.bySite.has('print'), false, 'dead print entry evicted from bySite');
-  const printReqAfter = sessionReqLog.length;
+  const printReqAfter = pollReqs().length;
   await b.shoot();
-  assert.equal(sessionReqLog.length, printReqAfter, 'subsequent shoot() does not re-hit dead print session');
+  assert.equal(pollReqs().length, printReqAfter, 'subsequent shoot() does not re-hit dead print session');
 
   const print2 = await b.browser('print');
   assert.ok(print2 && print2 !== print1, 'reopened fresh print session after eviction');
   await b.end();
   await drainBrowserJudgments();
+});
+
+test('A2-13 & A2-19: resuming phase=published generates missing policy sidecar, and late http_end updates status and clears provisional incomplete', async () => {
+  const inst = makeInst('a213-a219');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+  const sess = remoteSessions.get(id)!;
+  sess.http = [
+    {
+      n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+      t: '2026-11-27T10:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/api/slow-write', url: 'https://erp.example.com/api/slow-write',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      prefixBytes: 60, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'generic', op: 'post', resource: '/api/slow-write', coverage: 'complete' }],
+      status: 0, incomplete: true, dispatch: 'dispatched',
+    },
+    {
+      n: 2, rec: 'http_end', ref: 1, t: '2026-11-27T10:00:42Z',
+      status: 201, incomplete: false, reqBytes: 60, resBytes: 512, ms: 41000,
+    },
+    {
+      n: 3, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 3,
+      t: '2026-11-27T10:00:43Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/api/stalled', url: 'https://erp.example.com/api/stalled',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      prefixBytes: 10, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'generic', op: 'post', resource: '/api/stalled', coverage: 'complete' }],
+      status: 0, incomplete: true, dispatch: 'dispatched',
+    },
+    {
+      n: 4, rec: 'http_end', ref: 3, t: '2026-11-27T10:01:00Z',
+      incomplete: true, liveAtEnd: true, ms: 17000,
+    },
+  ];
+  sess.sealed = true; // prevent mock from appending default ref:1 incomplete:true http_end
+
+  // First close fails at DELETE after writing manifest and phase='published' (skipping Phase 7)
+  deleteFailStatus = 500;
+  await assert.rejects(() => b.close('erp'), /delete failed/);
+  deleteFailStatus = 0;
+  await drainBrowserJudgments();
+  const sidecarPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`);
+  assert.equal(existsSync(sidecarPath), false, 'sidecar was skipped on failed DELETE');
+  assert.equal(JSON.parse(readFileSync(join(rfDir(), 'browsers.json'), 'utf8'))[id]?.phase, 'published');
+
+  // Resuming via reap() retries DELETE, loads existing manifest, and schedules missing policy sidecar
+  const r = await reap();
+  await r.closed;
+  await drainBrowserJudgments();
+  assert.equal(existsSync(sidecarPath), true, 'reap() resumed phase=published and wrote missing policy sidecar');
+
+  const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.integrity.ok, true);
+  assert.equal(audit.policy?.totalWrites, 2, 'sidecar evaluated both writes');
+
+  // Verify A2-19: late http_end updated status to 201 and cleared provisional incomplete; unfinished entry stayed incomplete
+  const slowWrite = audit.http.find((e: any) => e.n === 1);
+  assert.equal(slowWrite?.status, 201);
+  assert.equal(slowWrite?.incomplete, undefined);
+  assert.equal(slowWrite?.ms, 41000);
+  assert.equal(slowWrite?.resBytes, 512);
+
+  const stalled = audit.http.find((e: any) => e.n === 3);
+  assert.equal(stalled?.status, 0);
+  assert.equal(stalled?.incomplete, true);
+  assert.equal(stalled?.liveAtEnd, true);
 });

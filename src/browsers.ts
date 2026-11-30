@@ -59,9 +59,14 @@ function request(method: string, path: string, body?: unknown, ms = method === '
 async function call(method: string, path: string, body?: unknown, ms?: number) {
   const res = await request(method, path, body, ms), chunks: Buffer[] = [];
   let size = 0;
-  for await (const c of res as AsyncIterable<Buffer>) {
-    if ((size += c.length) > 64 << 20) { res.destroy(); throw new HttpError(502, 'browser service: response exceeded 64 MB'); }
-    chunks.push(c);
+  try {
+    for await (const c of res as AsyncIterable<Buffer>) {
+      if ((size += c.length) > 64 << 20) { res.destroy(); throw new HttpError(502, 'browser service: response exceeded 64 MB'); }
+      chunks.push(c);
+    }
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(502, `browser service: ${(e as Error).message}`);
   }
   return Buffer.concat(chunks);
 }
@@ -224,7 +229,8 @@ const sessionGone = (e: unknown) => e instanceof HttpError && (e.upstreamStatus 
 // A websocket passed through to the service's `path`, with the key added.
 export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, path: string, onGone?: () => void) {
   const port = Number(u.port || (tls ? 443 : 80));
-  const up = tls ? tlsConnect({ host: u.hostname, port, servername: isIP(u.hostname) ? undefined : u.hostname }) : connect(port, u.hostname);
+  const dialHost = u.hostname.replace(/^\[(.*)\]$/, '$1');
+  const up = tls ? tlsConnect({ host: dialHost, port, servername: isIP(dialHost) ? undefined : dialHost }) : connect(port, dialHost);
   const closeDownstream = () => {
     if (socket.destroyed) return;
     if (!socket.writableEnded || socket.writableFinished) {
@@ -743,10 +749,21 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
 // turn or a browser a restart left, and its release.
 type Held = { run?: Browsers; by?: string; released: Promise<void>; release(): void; waiters: number; closing?: boolean; nudge?: () => boolean };
 const held = new Map<string, Held>();
+const reapHolds = new Map<string, Held>();
 function hold(extra: Partial<Pick<Held, 'run' | 'by' | 'closing' | 'nudge'>> = {}): Held {
   let release!: () => void;
   const released = new Promise<void>(ok => { release = ok; });
   return { ...extra, released, release, waiters: 0 };
+}
+function releaseReapHold(key: string) {
+  const h = reapHolds.get(key);
+  if (!h) return;
+  reapHolds.delete(key);
+  if (held.get(key) === h) held.delete(key);
+  h.release();
+}
+export function releaseReapHolds() {
+  for (const key of [...reapHolds.keys()]) releaseReapHold(key);
 }
 const IDLE_MS = Number(process.env.RF_BROWSER_IDLE_MS ?? 5 * 60_000);
 
@@ -1387,6 +1404,32 @@ async function finalizeV2Session(
     }
   }
 
+  let deleted = false;
+  let deferredDeleteErr: unknown;
+  // Unsealed DELETE fallback when /seal failed all attempts: reclaim before publishing so returned
+  // state and HTTP log entries are merged into the spool before computing manifest/hashes/counts.
+  if (!wasPublished && !sealCursors && remoteAvailable) {
+    try {
+      const delRes: any = await browserJson('DELETE', `/sessions/${id}`, undefined, CLOSE_MS);
+      deleted = true;
+      if (delRes && typeof delRes === 'object') {
+        if (state == null && delRes.state != null && (!source || source())) state = delRes.state;
+        if (Array.isArray(delRes.log) && delRes.log.length) {
+          const dir = spoolDirOf(id);
+          const curHttp = repairJsonlStream(join(dir, 'http.jsonl'));
+          appendSpoolEntries(join(dir, 'http.jsonl'), delRes.log, curHttp.maxCursor);
+        }
+      }
+    } catch (e) {
+      if (sessionGone(e)) {
+        remoteAvailable = false;
+        sealGaps = { ...sealGaps, remoteGone: true };
+      } else {
+        deferredDeleteErr = e;
+      }
+    }
+  }
+
   let publishedManifest: BrowserAuditManifest | undefined;
 
   // Phase 3 & 4: Hash host spool BEFORE exporting to inst.dir/browser/, write manifest, export artifacts.
@@ -1492,18 +1535,18 @@ async function finalizeV2Session(
   }
 
   // Phase 5: Acknowledge remote reclamation via DELETE /sessions/:id?sealed=1 (or unsealed DELETE if /seal failed)
-  if (remoteAvailable) {
-    let delRes: any;
+  if (deferredDeleteErr !== undefined) {
+    // Retain phase: 'published' in journal + spool so reap() retries DELETE even when /seal failed.
+    throw deferredDeleteErr;
+  }
+  if (remoteAvailable && !deleted) {
     try {
-      delRes = await browserJson('DELETE', `/sessions/${id}${sealCursors ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
+      await browserJson('DELETE', `/sessions/${id}${sealCursors ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
     } catch (e) {
       if (!sessionGone(e)) {
         // Retain phase: 'published' in journal + spool so reap() retries DELETE even when /seal failed.
         throw e;
       }
-    }
-    if (!wasPublished && !sealCursors && state == null && delRes && typeof delRes === 'object' && delRes.state != null && (!source || source())) {
-      writebackLoginState(inst, b, delRes.state);
     }
   }
 
@@ -1514,6 +1557,9 @@ async function finalizeV2Session(
   rmSync(spoolDirOf(id), { recursive: true, force: true });
 
   // Phase 7: Post-publish observe-only Stage-1 / Stage-2 policy sidecar (async, never mutates http.jsonl or blocks close).
+  if (!publishedManifest && !inst.hole && !readPolicySidecar(inst.id, id)) {
+    try { publishedManifest = loadAuditManifest(inst, id); } catch {}
+  }
   if (publishedManifest && !inst.hole) {
     const jp = judgeBrowserSession(inst, publishedManifest, { decide })
       .then(() => {})
@@ -1592,17 +1638,23 @@ function mergeHttpEntries(raw: any[]): any[] {
   for (const e of raw) {
     if (!e || e.rec === '_summary' || e.rec === 'http_end') continue;
     const end = typeof e.n === 'number' ? endsByRef.get(e.n) : undefined;
-    merged.push(end ? {
+    if (!end) {
+      merged.push(e);
+      continue;
+    }
+    const next: any = {
       ...e,
       ...(end.error && !e.error ? { error: end.error } : {}),
       ...(end.incomplete ? { incomplete: true } : {}),
       ...(end.liveAtEnd ? { liveAtEnd: true } : {}),
-      ...(typeof end.status === 'number' && !e.status ? { status: end.status } : {}),
+      ...(typeof end.status === 'number' && end.status > 0 ? { status: end.status } : {}),
       ...(typeof end.reqBytes === 'number' ? { reqBytes: end.reqBytes } : {}),
       ...(typeof end.resBytes === 'number' ? { resBytes: end.resBytes } : {}),
       ...(typeof end.ms === 'number' ? { ms: end.ms } : {}),
       ...(end.policy && !e.policy ? { policy: end.policy } : {}),
-    } : e);
+    };
+    if (!end.incomplete) delete next.incomplete;
+    merged.push(next);
   }
   return merged;
 }
@@ -1907,7 +1959,31 @@ async function checkRefused(inst: Instance, run: number, email: string, site: st
 // and closing leftover sign-in sessions cleanly.
 export async function reap(opts?: { skipLive?: boolean }) {
   migrateBrowserManifests();
-  await probeCapabilities();
+  // Reserve pending writeback keys synchronously from the local journal BEFORE the first network await,
+  // keeping them pinned across transient probe/reap retries so new runs cannot refresh and get rolled back.
+  const preLeft = journal();
+  const pendingKeys = new Set<string>();
+  for (const [id, b] of Object.entries(preLeft)) {
+    if (opts?.skipLive && liveSessions.has(id)) continue;
+    if (b?.auditV2 && b.writeback && b.phase !== 'published') {
+      const key = `${b.email} ${b.site}`;
+      pendingKeys.add(key);
+      if (!reapHolds.has(key) && !held.has(key)) {
+        const h = hold({ by: 'restart', closing: true });
+        reapHolds.set(key, h);
+        held.set(key, h);
+      }
+    }
+  }
+  for (const key of [...reapHolds.keys()]) {
+    if (!pendingKeys.has(key)) releaseReapHold(key);
+  }
+  try {
+    await probeCapabilities();
+  } catch (e) {
+    if (e instanceof BrowserIncompatibleError) releaseReapHolds();
+    throw e;
+  }
   const left = journal();
   const sessions: { id: string }[] = await browserJson('GET', '/sessions', undefined, 10_000);
   const remoteIds = new Set(sessions.map(o => o.id));
@@ -1959,6 +2035,10 @@ export async function reap(opts?: { skipLive?: boolean }) {
     }
   }
 
+  for (const key of [...reapHolds.keys()]) {
+    if (!byKey.has(key)) releaseReapHold(key);
+  }
+
   let hadFailure = false;
   const reapOne = async (id: string) => {
     const b = left[id];
@@ -1986,9 +2066,10 @@ export async function reap(opts?: { skipLive?: boolean }) {
 
   const tasks: Promise<void>[] = unkeyed.map(id => reapOne(id));
   for (const [key, ids] of byKey) {
-    let initialHold: Held | undefined;
-    if (!opts?.skipLive || !held.has(key)) {
+    let initialHold = reapHolds.get(key);
+    if (!initialHold && (!opts?.skipLive || !held.has(key))) {
       initialHold = hold({ by: 'restart', closing: true });
+      reapHolds.set(key, initialHold);
       held.set(key, initialHold);
     }
     tasks.push((async () => {
@@ -1997,6 +2078,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
         const other = held.get(key);
         if (!other) {
           h = hold({ by: 'restart', closing: true });
+          reapHolds.set(key, h);
           held.set(key, h);
           break;
         }
@@ -2011,8 +2093,16 @@ export async function reap(opts?: { skipLive?: boolean }) {
       try {
         for (const id of ids) await reapOne(id);
       } finally {
-        if (held.get(key) === h) held.delete(key);
-        h.release();
+        const curJournal = journal();
+        const stillPending = ids.some(id => {
+          const cur = curJournal[id];
+          return Boolean(cur?.auditV2 && cur.writeback && cur.phase !== 'published');
+        });
+        if (!stillPending) {
+          if (reapHolds.get(key) === h) reapHolds.delete(key);
+          if (held.get(key) === h) held.delete(key);
+          h.release();
+        }
       }
     })());
   }
@@ -2382,15 +2472,20 @@ export class Browsers {
       ...[...this.opening.values()].map(p => p.catch(() => {})),
     ]);
     if (this.bySite.size) await this.close();
-    if (this.closing.size) await Promise.all([...this.closing]);
+    if (this.closing.size) {
+      const rest = await Promise.allSettled([...this.closing]);
+      const restFailed = rest.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (restFailed) throw restFailed.reason;
+    }
     const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (failed) throw failed.reason;
   }
 
   // Evict a session that the browser service reported gone (404/410) so polling stops and the next connection opens a fresh browser.
+  // Run normal finalization (not remoteGone) so TTL-sealed audited sessions still salvage state and audit tail via /seal.
   evictGone(site: string, id: string, skipConn?: Duplex) {
     if (this.ended || this.bySite.get(site)?.id !== id) return;
-    void this.close(site, { skipConn, remoteGone: true }).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: (e as Error).message }));
+    void this.close(site, { skipConn }).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: (e as Error).message }));
   }
 
   private drain(b: Open): Promise<void> {
@@ -2446,7 +2541,7 @@ export class Browsers {
   // back refreshed, unless it expired or its person signed in to it anew since the browser opened, which a stale state would
   // overwrite, and lets the next run have its person's browser there.
   close(only?: string, opts?: { skipConn?: Duplex; remoteGone?: boolean }) {
-    const closing = Promise.all([...this.bySite].filter(([site]) => !only || site === only).map(async ([site, b]) => {
+    const closing = Promise.allSettled([...this.bySite].filter(([site]) => !only || site === only).map(async ([site, b]) => {
       const { id, email, since, writeback, file, cdpFile, openIndex, generation, siteId, source, idle, shotPoll } = b;
       this.bySite.delete(site);
       clearTimeout(idle);
@@ -2475,7 +2570,10 @@ export class Browsers {
       } finally {
         if (writeback) this.release(`${email} ${site}`);
       }
-    })).finally(() => this.closing.delete(closing));
+    })).then(results => {
+      const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (failed) throw failed.reason;
+    }).finally(() => this.closing.delete(closing));
     this.closing.add(closing);
     return closing;
   }
@@ -2493,7 +2591,8 @@ const lastTurn = new Map<string, number>();
 const keepAliveInFlight = new Set<string>();
 
 export async function keepAlive(now?: Date) {
-  const sweep = now ? now.getTime() : Date.now(), at = new Date(sweep).toISOString();
+  const started = Date.now(), sweep = now ? now.getTime() : started;
+  const nowIso = () => new Date(now ? sweep + (Date.now() - started) : Date.now()).toISOString();
   const root = rfDir(), keeping = Object.entries(users()).filter(([email, u]) => { const p = asPerson(email, u); return p && can(p, 'keepalive'); }).map(([email]) => email);
   for (const email of keeping) for (const [site, w] of Object.entries(websitesOf(email))) {
     const key = `${email} ${site}`;
@@ -2504,7 +2603,7 @@ export async function keepAlive(now?: Date) {
     const current = () => {
       const p = asPerson(email), next = websitesOf(email)[site], after = logins(email).find(l => l.id === login.id);
       return rfDir() === root && !!p && can(p, 'keepalive') && !!next && next.url === w.url && next.via === w.via && next.added === w.added && (next.generation ?? 0) === (w.generation ?? 0)
-        && after?.since === login.since && !after.expired && (after.keepalive ?? '') > at && approved(site, email);
+        && after?.since === login.since && !after.expired && (after.keepalive ?? '') > nowIso() && approved(site, email);
     };
     if (!current()) continue;
     const other = held.get(key);

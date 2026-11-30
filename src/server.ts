@@ -20,7 +20,7 @@ import { checkLogins } from './entra.ts';
 import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
 import { reloadExecPolicyConfig, validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, BrowserIncompatibleError, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, reap, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, BrowserIncompatibleError, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, reap, refuseHost, releaseReapHolds, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -2609,6 +2609,7 @@ function scheduleReapRetry(attempt: number) {
       if (r.failed()) scheduleReapRetry(attempt + 1);
     } catch (e) {
       if (e instanceof BrowserIncompatibleError) {
+        releaseReapHolds();
         console.error('the browser service is incompatible; stopping reap retries:', e.message);
         return;
       }
@@ -2641,6 +2642,7 @@ process.on('SIGTERM', async () => {
   reapStopped = true;
   clearTimeout(reapRetryTimer);
   reapRetryTimer = undefined;
+  releaseReapHolds();
   if (verifyOnly) process.exit();
   stop();
   await Promise.all([callsAnswered(10_000), drainWebsiteChecks(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000)]);

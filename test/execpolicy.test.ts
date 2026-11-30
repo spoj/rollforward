@@ -1139,3 +1139,28 @@ test('B-14, B-15, B-16, B-17, B-38: path redaction bypass, unparseable URL fallb
   const cappedForm = buildFormBodyShape('constructor=a&toString=b&valueOf=c', 2);
   assert.equal(Object.keys(cappedForm).length, 2);
 });
+
+test('A2-08: redacts 32+ char high-entropy hex tokens in URL paths while preserving UUIDs, numeric IDs, and normal segments', () => {
+  const hex32 = '4f9a1c7b2e8d6035a1b9c4e7f2083d5a';
+  const hex64 = '9e8d7c6b5a4f3021fedcba98765432100123456789abcdef13579bdf2468ace0';
+  const uuid = '550e8400-e29b-41d4-a716-446655440000';
+  const num32 = '12345678901234567890123456789012';
+  const lowEntropyHex = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  const reset = sanitizeUrl(`https://portal.example.com/reset-password/${hex32}/confirm`);
+  assert.equal(reset.path, '/reset-password/[REDACTED:seg]/confirm');
+  assert.equal(reset.url.includes(hex32), false);
+
+  const sha = sanitizeUrl(`https://portal.example.com/verify/${hex64}`);
+  assert.equal(sha.path, '/verify/[REDACTED:seg]');
+  assert.equal(sha.url.includes(hex64), false);
+
+  const uuidUrl = sanitizeUrl(`https://portal.example.com/api/v2/orders/${uuid}/status`);
+  assert.equal(uuidUrl.path, `/api/v2/orders/${uuid}/status`);
+
+  const numUrl = sanitizeUrl(`https://portal.example.com/invoices/${num32}`);
+  assert.equal(numUrl.path, `/invoices/${num32}`);
+
+  const lowUrl = sanitizeUrl(`https://portal.example.com/items/${lowEntropyHex}`);
+  assert.equal(lowUrl.path, `/items/${lowEntropyHex}`);
+});
