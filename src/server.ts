@@ -31,7 +31,7 @@ import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './serie
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, openNotes, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
-import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
+import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1034,10 +1034,14 @@ async function file(me: Me, res: ServerResponse, url: URL, preview: boolean) {
 // second each, so the page refreshes on change instead of polling. A change reads its instance's workspace once, as the first stream
 // that needs it asks, for all the streams open.
 const streams = new Set<(id: string, workspace: () => Workspace) => void>();
+// The tree as the streams last read it, until a tree change: an instance's change comes with each entry appended, many a second,
+// and reading tree.json whole for each, only to know its workspace, held the event loop.
+let streamTree: Tree | undefined;
 changes.on('change', (id: string) => {
+  if (id === 'tree') streamTree = undefined;
   let w: Workspace | undefined;
   const workspace = () => {
-    if (!w) { const t = tree(); w = t.workspaces[t.series[instance(id).seriesId].workspace]; }
+    if (!w) { const t = streamTree ??= tree(); w = t.workspaces[t.series[instance(id).seriesId].workspace]; }
     return w;
   };
   for (const on of streams) {
@@ -1717,7 +1721,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const liveTree = tree(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
     const openNow = inst.doc.status === 'open';
     const who = owner(inst), current = { ...who, workspace: s.workspace };
-    const said = new Map(inst.log.flatMap(e => { const st = standing(inst, e); return st ? [[e.seq, st.word]] : []; }));
+    const stOf = standingOf(inst), said = new Map(inst.log.flatMap(e => { const st = stOf(e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id), own = discussion.notes.filter(n => !n.anchor || n.anchor.inst === inst.id);
     return send(res, 200, { doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),

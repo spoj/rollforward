@@ -67,3 +67,43 @@ test('upserting a person with nothing new writes nothing and emits no tree chang
     } finally { changes.off('change', count); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+// pending() and the instance view take each entry's standing over a whole log, thousands of entries long. What standing() reads,
+// tree.json above all, is read once for the pass, not once per entry.
+test("a pass over a log's standings reads tree.json once, however long the log", () => {
+  const root = mkdtempSync(join(tmpdir(), 'rf-standing-cost-'));
+  try {
+    const out = execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
+      import { mock } from 'node:test';
+      const system = await import('./src/system.ts');
+      const reads = new Map();
+      mock.module('./src/system.ts', { namedExports: { ...system, readJson: (name, fallback) => { reads.set(name, (reads.get(name) ?? 0) + 1); return system.readJson(name, fallback); } } });
+      const { initSystem, saveTree, writeJson } = await import('./src/system.ts');
+      const { createInstance, openStore, seriesDir } = await import('./src/store.ts');
+      const { startMessageStore } = await import('./src/message-store.ts');
+      const { pending, standingOf } = await import('./src/waker.ts');
+      const { ownSeries } = await import('./test/owner-fixture.ts');
+      const { mkdirSync } = await import('node:fs');
+      const root = ${JSON.stringify(root)}, alice = 'alice@demo.test';
+      initSystem(root);
+      openStore(root);
+      saveTree({ workspaces: { w: { name: 'Work', owners: [alice], members: [] } }, series: { s: { name: 'Series', workspace: 'w' } } });
+      writeJson('users.json', { [alice]: { role: 'user' } });
+      mkdirSync(seriesDir('s'), { recursive: true });
+      startMessageStore(seriesDir('s'));
+      ownSeries('s', alice);
+      const inst = createInstance('s', 'May', alice);
+      for (let i = 0; i < 40; i++) inst.append(alice, 'comment', { text: 'note ' + i });
+      reads.clear();
+      const due = pending(inst, 0);
+      const forPending = reads.get('tree.json') ?? 0;
+      reads.clear();
+      const st = standingOf(inst), words = inst.log.map(e => st(e)?.word).filter(Boolean);
+      console.log(JSON.stringify({ forPending, forView: reads.get('tree.json') ?? 0, due: due.length, words: words.length }));
+    `], { cwd: join(import.meta.dirname, '..'), encoding: 'utf8' });
+    const r = JSON.parse(out.trim().split('\n').at(-1)!);
+    assert.ok(r.words >= 40, `the comments stand: ${JSON.stringify(r)}`);
+    assert.ok(r.forPending <= 2, `pending() read tree.json ${r.forPending} times over a 40-comment log`);
+    assert.ok(r.forView <= 2, `a standings pass read tree.json ${r.forView} times over a 40-comment log`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

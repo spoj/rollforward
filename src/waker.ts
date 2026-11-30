@@ -72,8 +72,10 @@ const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?:
 
 // Human acts carry the owner/epoch at append time; autonomous entries carry an immutable lease.
 export type Standing = { word: 'runner' | 'answer' | 'note'; starts: boolean };
+// Whether an entry can stand at all: a wake, or a person's or a note's upload, comment, signoff or reject.
+const stands = (e: Entry) => e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note));
 export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): Standing | undefined {
-  if (e.op !== 'wake' && !(['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || e.note))) return undefined;
+  if (!stands(e)) return undefined;
   if (inst.doc.status !== 'open') return e.note ? { word: 'note', starts: false } : undefined;
   const r = ownerOf(inst, t, settings), line = inst.log.findLast(e => e.seq <= upto && e.op === 'authority')?.seq ?? 0;
   const epoch = e.authorityEpoch ?? (e.seq > inst.log.length ? r.epoch : undefined);
@@ -97,8 +99,20 @@ function readAt(inst: Instance, line: number): number {
 // A wake as it fires: its standing, which its entry keeps.
 const woken = (inst: Instance, wake: Woken) => standing(inst, { seq: inst.log.length + 1, at: '', by: 'server', op: 'wake', ...wake })!;
 
+// standing() over a pass of a log: what it reads, tree.json, the series' settings and users.json, each parsed whole on every call,
+// read once for the pass and only once an entry can stand, rather than per entry, as logs run to thousands of entries.
+export function standingOf(inst: Instance): (e: Entry, upto?: number) => Standing | undefined {
+  let read: { t: Tree; settings: SeriesSettings; us: Record<string, User> } | undefined;
+  return (e, upto = inst.log.length) => {
+    if (!stands(e)) return undefined;
+    read ??= { t: tree(), settings: seriesSettings(inst.series()), us: users() };
+    return standing(inst, e, upto, read.t, read.settings, read.us);
+  };
+}
+
 export function pending(inst: Instance, seen: number, upto = inst.log.length): Entry[] {
-  return inst.log.filter(e => e.seq > seen && e.seq <= upto && standing(inst, e, upto)?.starts);
+  const st = standingOf(inst);
+  return inst.log.filter(e => e.seq > seen && e.seq <= upto && st(e, upto)?.starts);
 }
 
 // Whether an instance has something for a run: what came since its last run, or since an Interrupt or a failed or cut run, which
@@ -130,7 +144,7 @@ export function seriesConversation(id: string, periods = instances(id), epoch = 
 
 // Messages describe the captured lease, never a later-expanded series selection.
 export function message(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}): string {
-  const us = users(), who = (by: string) => `${us[by]?.name || by} <${by}>`;
+  const us = users(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
   const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)], sites = websitesOf(by);
   const offers = new Map(logins(by).flatMap(l => l.offers.map(o => [o.id, o.name])));
   const delegated = (l: string) => l.startsWith('web:') && sites[l.slice(4)] ? `${l} at ${sites[l.slice(4)].url}` : offers.has(l) ? `${l} (${offers.get(l)})` : l;
@@ -209,7 +223,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     + (here.length ? ` Open notes on this instance: ${here.map(e => `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${files(e).map(f => `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`).join('')}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`).join('; ')}.` : '')
     + (skipped.length ? ` Skipped wake checks before this run: ${skipped.map(s => `${s.count} (${s.since} to ${s.until}${s.lastMessage ? `, last: ${JSON.stringify(s.lastMessage)}` : ''})`).join('; ')}.` : '')
     + ' New log entries:\n'
-    + entries.filter(told).map(e => JSON.stringify({ ...e, ...(standing(inst, e)?.word === 'note' && { note: true }),
+    + entries.filter(told).map(e => JSON.stringify({ ...e, ...(stOf(e)?.word === 'note' && { note: true }),
       ...(e.files && { files: files(e) }) })).join('\n');
 }
 
