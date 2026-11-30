@@ -362,6 +362,11 @@ function websiteEpoch(email: string, site: string, w = websitesOf(email)[site]):
   return w && JSON.stringify([rfDir(), w.url, w.added, w.via ?? '', w.generation ?? 0, websiteGenerations.get(`${email} ${site}`) ?? 0]);
 }
 
+function sessionEpoch(email: string, site: string, login = logins(email).find(l => l.id === `web:${site}`), w = websitesOf(email)[site]): string | undefined {
+  const we = websiteEpoch(email, site, w);
+  return we && JSON.stringify([we, login?.since ?? null]);
+}
+
 function loginEpoch(email: string, site: string, login = logins(email).find(l => l.id === `web:${site}`), w = websitesOf(email)[site]): string | undefined {
   const we = websiteEpoch(email, site, w);
   return we && JSON.stringify([we, signInGenerations.get(`${email} ${site}`) ?? 0, login?.since ?? null]);
@@ -1130,11 +1135,15 @@ async function drainV2Streams(
       consume: (resp, cursor) => {
         const items: any[] = Array.isArray(resp?.items) ? resp.items : [];
         let changed = false;
+        const nextPublished = [...state.shotState.published];
+        let nextDropped = state.shotState.droppedShots;
+        let nextCursor = state.shotState.cursor ?? 0;
+        const addedSeqs: number[] = [];
         for (const item of items) {
           if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
           if (seenShotSeqs.has(item.seq) || item.seq <= cursor) { if (item.seq > cursor) cursor = item.seq; continue; }
           const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
-          if (state.shotState.published.length < MAX_SHOTS && !closedAlready) {
+          if (nextPublished.length < MAX_SHOTS && !closedAlready) {
             const buf = Buffer.from(item.jpeg, 'base64'), rel = v2ShotRelPath(b, item.seq);
             const meta: ShotManifestItem = {
               seq: item.seq, at: typeof item.at === 'string' ? item.at : new Date().toISOString(), url: typeof item.url === 'string' ? item.url : '',
@@ -1146,21 +1155,26 @@ async function drainV2Streams(
               inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
               loggedShots.add(item.seq);
             }
-            state.shotState.published.push(meta);
-            seenShotSeqs.add(item.seq);
+            nextPublished.push(meta);
+            addedSeqs.push(item.seq);
           } else {
-            state.shotState.droppedShots++;
+            nextDropped++;
           }
           cursor = item.seq;
-          state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, item.seq);
+          nextCursor = Math.max(nextCursor, item.seq);
           changed = true;
         }
         if (typeof resp?.nextSeq === 'number' && resp.nextSeq > cursor) {
           cursor = resp.nextSeq;
-          state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, resp.nextSeq);
+          nextCursor = Math.max(nextCursor, resp.nextSeq);
           changed = true;
         }
-        if (changed) writeShotSpool(id, state.shotState);
+        if (changed) {
+          const nextShotState: ShotSpoolState = { published: nextPublished, droppedShots: nextDropped, cursor: nextCursor };
+          writeShotSpool(id, nextShotState);
+          state.shotState = nextShotState;
+          for (const seq of addedSeqs) seenShotSeqs.add(seq);
+        }
         return { cursor, count: items.length };
       },
     });
@@ -1301,7 +1315,7 @@ export async function judgeBrowserSession(
 
 type RemoteDisposition = 'live' | 'gone' | 'reclaimed';
 type SealResult = { state: unknown; sealCursors?: { log: number; cdp: number; shot: number }; baseGaps: SealGaps; sealedAt: string; remote: RemoteDisposition; failureReason?: 'seal_failed' | 'drain_failed' };
-type SpoolInit = { drainState: DrainState; anomalies: number };
+type SpoolInit = { drainState: DrainState; httpAnomalies: number; cdpAnomalies: number; shotAnomalies: number };
 
 function gapsOf(f: { base: SealGaps; remoteGone: boolean; failureReason?: 'seal_failed' | 'drain_failed'; spoolAnomalies: number; droppedShots: number; incompleteDrain: boolean }): SealGaps {
   const ackGap = f.base.ackGap ?? f.failureReason ?? (f.incompleteDrain ? (f.remoteGone ? 'remote_gone_before_drain' : 'drain_incomplete') : undefined);
@@ -1335,7 +1349,9 @@ function loadSpool(id: string): SpoolInit {
   const dir = spoolDirOf(id), http = repairJsonlStream(join(dir, 'http.jsonl')), cdp = repairJsonlStream(join(dir, 'cdp.jsonl')), shots = readShotSpool(id);
   return {
     drainState: { logCursor: http.maxCursor, cdpCursor: cdp.maxCursor, shotCursor: Math.max(shots.state.cursor ?? 0, ...shots.state.published.map(s => s.seq)), shotState: shots.state },
-    anomalies: http.anomalies + cdp.anomalies + shots.anomalies,
+    httpAnomalies: http.anomalies,
+    cdpAnomalies: cdp.anomalies,
+    shotAnomalies: shots.anomalies,
   };
 }
 
@@ -1407,7 +1423,14 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     version: 1, sessionId: id, openId: id, inst: inst.id, run: b.run, site: b.site, openIndex: b.openIndex ?? 1, email: b.email, file: b.file,
     ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
     descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V, sealedAt: sr.sealedAt, finalCursors,
-    gaps: gapsOf({ base: sr.baseGaps, remoteGone: sr.remote === 'gone', failureReason: sr.failureReason, spoolAnomalies: spool.anomalies, droppedShots: shotState.droppedShots, incompleteDrain }),
+    gaps: gapsOf({
+      base: sr.baseGaps,
+      remoteGone: sr.remote === 'gone',
+      failureReason: sr.failureReason,
+      spoolAnomalies: Math.max(spool.httpAnomalies, httpSpool.anomalies) + Math.max(spool.cdpAnomalies, cdpSpool.anomalies) + spool.shotAnomalies,
+      droppedShots: shotState.droppedShots,
+      incompleteDrain,
+    }),
     artifacts, shots: allShots,
   };
 
@@ -2093,10 +2116,10 @@ export class Browsers {
       const { email, login } = use(this.inst, this.run, `web:${site}`), had = this.bySite.get(site), ws = tree().series[this.inst.seriesId]?.workspace;
       if (!approved(site, email, ws)) throw Object.assign(new HttpError(403, unapproved(email, site, ws)), { refused: true });
       if (login.expired) throw Object.assign(new HttpError(409, `${email}'s login to ${site} has expired: they sign in to it again on the Logins page, and the instance carries on`), { login: login.id, since: loginGeneration(login) ?? '' });
-      const w = website(email, site), epoch = loginEpoch(email, site, login);
+      const w = website(email, site), epoch = sessionEpoch(email, site, login, w);
       if (had && (had.rec.email !== email || had.epoch !== epoch)) throw new HttpError(409, `this run's browser on ${site} has a superseded login`);
       const via = await vpnVia(email, w), current = use(this.inst, this.run, `web:${site}`), latest = website(email, site);
-      if (this.ended || current.email !== email || current.login.expired || loginEpoch(email, site, current.login) !== epoch) throw new HttpError(409, `this run's login to ${site} changed while connecting`);
+      if (this.ended || current.email !== email || current.login.expired || sessionEpoch(email, site, current.login, latest) !== epoch) throw new HttpError(409, `this run's login to ${site} changed while connecting`);
       if (this.bySite.get(site) !== had) return this.lent(site, quiet);
       if (!approved(site, email, tree().series[this.inst.seriesId]?.workspace)) throw Object.assign(new HttpError(403, `${email}'s grant to use ${site} was revoked; this run goes on without it`), { refused: true });
       if (had) {
@@ -2140,9 +2163,10 @@ export class Browsers {
       }
       const state = w ? JSON.parse(secret(email, login!.id)) : undefined;
       const internal = w ? internalHosts(w) : [], allowed = w ? allowedHosts(w) : [];
-      const epoch = w ? loginEpoch(email, site, login) : undefined;
+      const reuseEpoch = w ? sessionEpoch(email, site, login, w) : undefined;
+      const writeEpoch = w ? loginEpoch(email, site, login, w) : undefined;
       const source = w ? () => {
-        if (loginEpoch(email, site) !== epoch) return false;
+        if (loginEpoch(email, site) !== writeEpoch) return false;
         try {
           const cur = use(this.inst, this.run, `web:${site}`);
           return cur.email === email && !cur.login.expired && approved(site, email, tree().series[this.inst.seriesId]?.workspace);
@@ -2170,7 +2194,7 @@ export class Browsers {
           ...(siteId && { siteId }),
           openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const,
         };
-        const b: Open = { id, rec, hasShots, lease, epoch, source, conns: 0, via, internal, allowed, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } };
+        const b: Open = { id, rec, hasShots, lease, epoch: reuseEpoch, source, conns: 0, via, internal, allowed, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } };
         this.opens.set(site, n);
         this.bySite.set(site, b);
         setJournal({ ...journal(), [id]: rec });

@@ -1287,10 +1287,39 @@ test('T2-1: unified E1-AIS classifier covers browser body-shape, formRequests ba
   assert.equal(overDepth.output.actions[0].family, 'e1-ais');
   assert.equal(overDepth.output.actions[0].details?.malformedE1Action, true);
 
-  // 5. Unattributed mutation (formServiceAction without formName) and dataServiceType on browser surface
-  const noForm = mkBrowser('/custom/ais', { formServiceAction: 'W' });
+  // 5. Unattributed mutation (formRequests batch item without formName), dataServiceType, and GraphQL/non-E1 boundaries
+  const noForm = mkBrowser('/custom/ais', { formRequests: [{ formServiceAction: 'W' }] });
   assert.equal(noForm.output.actions[0].family, 'e1-ais');
   assert.equal(noForm.output.actions[0].details?.unattributedMutation, true);
+
+  const gqlWithE1Key = mkBrowser('/graphql', { query: 'query Inv { ok }', formServiceAction: 'R' });
+  assert.equal(gqlWithE1Key.genericFallback, true);
+  assert.equal(gqlWithE1Key.output.actions[0].family, 'rest');
+
+  const persistedGql = mkBrowser('/custom/api', { extensions: { persistedQuery: { version: 1 } }, formServiceAction: 'R' });
+  assert.equal(persistedGql.genericFallback, true);
+
+  const nonE1Batch = mkBrowser('/custom/form', { formRequests: [{ formName: 'Jane.Doe' }] });
+  assert.equal(nonE1Batch.genericFallback, true);
+  assert.equal(nonE1Batch.output.actions[0].family, 'rest');
+
+  const e1WithQueryField = mkBrowser('/custom/ais', { formName: 'P4210', formServiceAction: 'U', query: 'open orders' });
+  assert.equal(e1WithQueryField.genericFallback, false);
+  assert.equal(e1WithQueryField.output.actions[0].family, 'e1-ais');
+  assert.equal(e1WithQueryField.output.actions[0].op, 'ais:U');
+
+  const hugeBatch = mkBrowser('/custom/ais', {
+    formRequests: Array.from({ length: 120 }, (_, i) => ({
+      formName: `P${String(i).padStart(4, '0')}_LONG_ORDER_ENTRY_FORM`,
+      formServiceAction: 'U',
+    })),
+  });
+  assert.equal(hugeBatch.output.actions[0].family, 'e1-ais');
+  assert.equal(hugeBatch.output.actions[0].details?.mutatingFormsTruncated, true);
+  assert.equal(hugeBatch.output.actions[0].details?.unattributedMutation, undefined);
+  assert.equal(hugeBatch.output.actions[0].coverage, 'partial');
+  assert.equal(hugeBatch.output.completeness.extract, 'partial');
+  assert.ok(Buffer.byteLength(JSON.stringify(hugeBatch.output.actions[0].details?.mutatingForms)) <= 2048);
 
   const ds = mkBrowser('/custom/ds', { targetName: 'F0411', targetType: 'table', dataServiceType: 'BROWSE' });
   assert.equal(ds.output.actions[0].family, 'e1-ais');

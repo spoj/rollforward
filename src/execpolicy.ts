@@ -690,7 +690,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
   if (actClass === 'e1_ais_write') {
     if (isDelete) return false
     const e1Act = safe.actions.find(a => isE1WriteAction(a))
-    if (!e1Act || isE1AmbiguousOrMalformed(e1Act)) return false
+    if (!e1Act || isE1AmbiguousOrMalformed(e1Act) || e1Act.details?.mutatingFormsTruncated === true) return false
     const hasTarget = typeof scope.target === 'string' && scope.target.trim().length > 0
     const hasDigest = scope.targetDigest !== undefined
     if (!hasTarget && !hasDigest) return false
