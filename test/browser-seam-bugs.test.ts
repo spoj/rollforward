@@ -500,7 +500,9 @@ test('B-23: Browsers.connected checks session id and upgradeBrowser retries inst
 });
 
 test('B-24: finalizeV2Session retains journal on unsealed DELETE failure and salvages state when unsealed DELETE succeeds', TEST_OPTS, async () => {
-  // Part 1: seal fails (503) AND DELETE fails (503) -> must retain phase: 'published' + spool and throw
+  // Part 1: seal fails (503) AND DELETE fails (503) -> must retain phase: 'open' + spool and throw so reap() retries /seal and salvages state+log
+  setupLogin('before-outage-recovery');
+  defaultBackState = cookieState('recovered-after-outage');
   const inst1 = makeRunningInstance('b24-fail');
   const b1 = new Browsers(inst1, 1);
   const id1 = await b1.browser('erp');
@@ -509,15 +511,16 @@ test('B-24: finalizeV2Session retains journal on unsealed DELETE failure and sal
   deleteFailStatus = 503;
   await assert.rejects(() => b1.close('erp'), /delete unavailable/);
   const jAfterFail = readJson<Record<string, any>>('browsers.json', {});
-  assert.equal(jAfterFail[id1]?.phase, 'published', 'journal retained as published for reap() retry');
+  assert.equal(jAfterFail[id1]?.phase, 'open', 'journal retained as open so reap() retries /seal and recovers state/log');
   assert.equal(remoteSessions.has(id1), true, 'remote session still present until retry');
 
   sealFailStatus = 0;
   deleteFailStatus = 0;
   const r = await reap();
-  await waitWithTimeout(r.closed, 3_000, 'reap retry DELETE');
+  await waitWithTimeout(r.closed, 3_000, 'reap retry /seal+DELETE');
   assert.equal(remoteSessions.has(id1), false, 'reap() reclaimed orphaned remote session');
   assert.equal(readJson<Record<string, any>>('browsers.json', {})[id1], undefined, 'journal cleaned up after DELETE ack');
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), cookieState('recovered-after-outage'), 'reap() retry salvaged refreshed state after outage');
 
   // Part 2: seal fails (503) but unsealed DELETE succeeds returning { state, log } -> must salvage state!
   setupLogin('before-unsealed-salvage');

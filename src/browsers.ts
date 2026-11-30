@@ -797,6 +797,7 @@ export type Opened = {
   sealCursors?: { log: number; cdp: number; shot: number };
   sealGaps?: SealGaps;
   sealedAt?: string;
+  writebackDone?: true;
 };
 
 export type ShotManifestItem = {
@@ -1405,9 +1406,10 @@ async function finalizeV2Session(
   }
 
   let deleted = false;
-  let deferredDeleteErr: unknown;
   // Unsealed DELETE fallback when /seal failed all attempts: reclaim before publishing so returned
   // state and HTTP log entries are merged into the spool before computing manifest/hashes/counts.
+  // If DELETE also fails transiently, leave phase as 'open' and rethrow so reap() retries /seal
+  // cleanly once the service recovers instead of discarding state and audit data.
   if (!wasPublished && !sealCursors && remoteAvailable) {
     try {
       const delRes: any = await browserJson('DELETE', `/sessions/${id}`, undefined, CLOSE_MS);
@@ -1425,7 +1427,7 @@ async function finalizeV2Session(
         remoteAvailable = false;
         sealGaps = { ...sealGaps, remoteGone: true };
       } else {
-        deferredDeleteErr = e;
+        throw e;
       }
     }
   }
@@ -1496,7 +1498,11 @@ async function finalizeV2Session(
     }
 
     // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
-    if (state != null) writebackLoginState(inst, b, state);
+    if (state != null && !b.writebackDone) {
+      writebackLoginState(inst, b, state);
+      b.writebackDone = true;
+      updateJournal(id, { writebackDone: true });
+    }
     if (!instanceClosed) {
       writeBrowserArtifact(inst.dir, b.file, httpBytes);
       if (b.cdpFile && cdpBytes) writeBrowserArtifact(inst.dir, b.cdpFile, cdpBytes);
@@ -1535,10 +1541,6 @@ async function finalizeV2Session(
   }
 
   // Phase 5: Acknowledge remote reclamation via DELETE /sessions/:id?sealed=1 (or unsealed DELETE if /seal failed)
-  if (deferredDeleteErr !== undefined) {
-    // Retain phase: 'published' in journal + spool so reap() retries DELETE even when /seal failed.
-    throw deferredDeleteErr;
-  }
   if (remoteAvailable && !deleted) {
     try {
       await browserJson('DELETE', `/sessions/${id}${sealCursors ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
@@ -1965,7 +1967,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const pendingKeys = new Set<string>();
   for (const [id, b] of Object.entries(preLeft)) {
     if (opts?.skipLive && liveSessions.has(id)) continue;
-    if (b?.auditV2 && b.writeback && b.phase !== 'published') {
+    if (b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone) {
       const key = `${b.email} ${b.site}`;
       pendingKeys.add(key);
       if (!reapHolds.has(key) && !held.has(key)) {
@@ -2025,7 +2027,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const byKey = new Map<string, string[]>();
   for (const id of unionIds) {
     const b = left[id];
-    if (b?.writeback && b.phase !== 'published') {
+    if (b?.writeback && b.phase !== 'published' && !b.writebackDone) {
       const key = `${b.email} ${b.site}`;
       let list = byKey.get(key);
       if (!list) { list = []; byKey.set(key, list); }
@@ -2096,7 +2098,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
         const curJournal = journal();
         const stillPending = ids.some(id => {
           const cur = curJournal[id];
-          return Boolean(cur?.auditV2 && cur.writeback && cur.phase !== 'published');
+          return Boolean(cur?.auditV2 && cur.writeback && cur.phase !== 'published' && !cur.writebackDone);
         });
         if (!stillPending) {
           if (reapHolds.get(key) === h) reapHolds.delete(key);
