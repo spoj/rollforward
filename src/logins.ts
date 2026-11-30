@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError, type Entry, type Instance } from './store.ts';
 import { canSee, changes, key, readJson, replaceFile, rfDir, tree, type Tree } from './system.ts';
-import { asPerson, type User } from './auth.ts';
+import { asPerson, users, type User } from './auth.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent, type SeriesSettings } from './series.ts';
 import { seriesDir } from './store.ts';
 import service from './connections/service.ts';
@@ -148,15 +148,20 @@ changes.on('offers-withdrawn', (email: string, offers: string[]) => {
 });
 
 let checkingConsent = false;
+// Every series' consent against its owner's current logins and grants, at each tree change: users.json and each owner's logins
+// read once for them all, as a deployment has hundreds of series and this holds the event loop while it runs.
 changes.on('change', (id: string) => {
   if (id !== 'tree' || checkingConsent) return;
   checkingConsent = true;
   try {
-    const t = tree(), grants = Object.values(readJson<Record<string, { state: string; site: string; person: string; workspace: string }>>('grants.json', {}));
+    const t = tree(), us = users(), grants = Object.values(readJson<Record<string, { state: string; site: string; person: string; workspace: string }>>('grants.json', {}));
+    const offered = new Map<string, Set<string>>();
     for (const [sid, meta] of Object.entries(t.series)) {
       const s = seriesSettings(seriesDir(sid));
       if (!s.consent) continue;
-      const p = asPerson(s.owner!), offers = new Set(logins(s.owner!).flatMap(l => l.offers.map(o => o.id)));
+      const owner = s.owner!, p = us[owner] ? asPerson(owner, us[owner]) : null;
+      let offers = offered.get(owner);
+      if (!offers) offered.set(owner, offers = new Set(logins(owner).flatMap(l => l.offers.map(o => o.id))));
       const ticks = s.consent.logins.filter(o => offers.has(o) && (!o.startsWith('web:') || grants.some(g => g.state === 'approved' && g.site === o.slice(4) && g.person === s.owner && g.workspace === meta.workspace)));
       const visible = !!p && canSee(p, t.workspaces[meta.workspace]) && s.consent.workspace === meta.workspace;
       if (visible && ticks.length === s.consent.logins.length) continue;

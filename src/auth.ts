@@ -70,9 +70,15 @@ function recordRevocation(email: string, oid?: string, at = Date.now()) {
   writeJson('revoked-principals.json', rev);
 }
 
+// A record as JSON with its keys in order, so two alike but for the order their fields were set in compare equal.
+const canonical = (v: unknown) => JSON.stringify(v, (_, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x);
+
+// Nothing new, as when each run's confirm() finds the same groups, writes nothing: a write is a tree change, which every open page
+// and the consent recheck of every series answer.
 export function upsertUser(email: string, change: Partial<User>): User {
   const all = users(), id = email.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+$/.test(id)) throw new HttpError(400, `not an email address: ${email}`);
+  const before = all[id] ? canonical(all[id]) : undefined;
   // A new person's epoch is the time, so a cookie from someone of that address removed before is not theirs.
   all[id] = { role: 'user', created: new Date().toISOString(), ...(!all[id] && { epoch: Date.now() }), ...all[id], ...change };
   // Disabling: a new epoch makes every cookie signed for the old one stop working, and revoked_before invalidates prior JWTs.
@@ -81,6 +87,7 @@ export function upsertUser(email: string, change: Partial<User>): User {
     all[id].revoked_before = Date.now();
     recordRevocation(id, all[id].oid, all[id].revoked_before);
   }
+  if (canonical(all[id]) === before) return all[id];
   writeJson('users.json', all);
   return all[id];
 }
