@@ -168,6 +168,8 @@ button.twisty:hover { background: var(--rule); color: var(--ink); }
 .setting .cog { font-size: 15px; }
 .setting .go-on { margin-left: auto; font-size: 18px; line-height: 1; }
 .release { padding: 11px 12px; border-radius: var(--r1); background: var(--version-bg); font-size: 13px; text-align: right; overflow-wrap: anywhere; }
+button.release { border: 0; font-family: inherit; color: inherit; cursor: pointer; }
+button.release:hover { text-decoration: underline; }
 .sidefold { all: unset; justify-self: end; padding: 0 8px; border-radius: var(--r1); font-size: 18px; line-height: 26px; color: var(--ink-2); cursor: pointer; }
 .sidefold:hover { background: var(--hover); color: var(--ink); }
 @media (min-width: 801px) {

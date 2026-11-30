@@ -13,7 +13,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, authenticate, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, saveTree, see, seen, tree, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -1059,6 +1059,8 @@ function events(me: Me, req: IncomingMessage, res: ServerResponse) {
 const text = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : '');
 // The deployment's brand, the admins': a text and a logo, which top the sidebar and are the page's title and icon.
 const brand = () => readJson<{ text?: string; logo?: string; type?: string }>('brand.json', {});
+// The deployment's user guide, the admins': a PDF, which the version at the foot of the sidebar opens for everyone signed in.
+const guide = () => join(rfDir(), 'guide.pdf');
 // Each request's JSON body, as read, for the system's log.
 const bodies = new WeakMap<IncomingMessage, object>();
 const messageWrites = new WeakSet<IncomingMessage>();
@@ -2222,7 +2224,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     if (verifyOnly) {
       const p = url.pathname;
       if (req.method !== 'GET' || p === redirectPath && url.searchParams.has('state') ||
-        !(['/', '/me', '/logins', '/brand/logo', '/api', '/api/events', '/api/status', '/api/files', '/api/runs', '/api/activity', '/api/messages'].includes(p)
+        !(['/', '/me', '/logins', '/brand/logo', '/guide', '/api', '/api/events', '/api/status', '/api/files', '/api/runs', '/api/activity', '/api/messages'].includes(p)
           || /^\/(?:css\/|files\/|api\/series\/[\w-]+\/files\/)/.test(p)
           || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace))?|series\/[\w-]+\/notes)$/.test(p)))
         throw new HttpError(503, 'verification only: no work starts and no writes are accepted');
@@ -2262,7 +2264,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       const { text, logo } = brand(), k = !verifyOnly && me.role === 'admin' ? await keyStatus() : null;
       const creditErr = !verifyOnly && me.role === 'admin' ? (k?.credit_error ?? openrouterCreditError()) : null;
       send(res, 200, {
-        ...me, names: names(me), browsers: !!process.env.RF_BROWSER_URL, brand: { text: text || null, logo: !!logo }, themeLogo: !!themeLogo, can: CAPS.filter(c => can(me, c)), version, draining: updating(), ...(verifyOnly && { verifyOnly: true }),
+        ...me, names: names(me), browsers: !!process.env.RF_BROWSER_URL, brand: { text: text || null, logo: !!logo }, guide: existsSync(guide()), themeLogo: !!themeLogo, can: CAPS.filter(c => can(me, c)), version, draining: updating(), ...(verifyOnly && { verifyOnly: true }),
         ...(k?.low_credit && { low_credit: { remaining: k.remaining!, limit: k.limit, usage: k.usage, reset: k.reset, key: k.key } }),
         ...(creditErr && { credit_error: creditErr }),
       });
@@ -2331,6 +2333,20 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       }
       writeJson('brand.json', b);
       send(res, 200, 'saved');
+    } else if (url.pathname === '/guide' && req.method === 'GET') {
+      if (!existsSync(guide())) throw new HttpError(404, 'no user guide');
+      res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="user-guide.pdf"', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' });
+      res.end(readFileSync(guide()));
+    } else if (url.pathname === '/guide') {
+      if (me.role !== 'admin') throw new HttpError(403, "the deployment's user guide is the admins'");
+      if (req.method === 'PUT') {
+        const pdf = await body(req);
+        if (pdf.subarray(0, 5).toString('latin1') !== '%PDF-') throw new HttpError(400, 'a user guide is a PDF file');
+        replaceFile(guide(), pdf);
+      } else if (req.method === 'DELETE') rmSync(guide(), { force: true });
+      else throw new HttpError(405, 'GET reads it; admins PUT a PDF or DELETE it');
+      changes.emit('change', 'tree', me.email);
+      send(res, 200, req.method === 'PUT' ? 'saved' : 'removed');
     }
     else if (url.pathname === '/api/events') events(me, req, res);
     else if (url.pathname === '/api') send(res, 200, listing(me));

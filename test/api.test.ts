@@ -1239,7 +1239,7 @@ const rf = (...args: string[]) => new Promise<string>((ok, fail) => {
 });
 const fails = (code: number, out: RegExp) => (e: { code: number; message: string }) => e.code === code && out.test(e.message);
 
-test('rf for people: ls, comment, pull as rsync does, runs, costs and status, and admins manage people and the brand from it', async () => {
+test('rf for people: ls, comment, pull as rsync does, runs, costs and status, and admins manage people, the brand and the user guide from it', async () => {
   const { token } = await (await call('POST', '/tokens', JSON.stringify({ name: 'cli', days: 1 }))).json();
   mkdirSync(home);
   assert.equal((await rf('login', base, token)).trim(), `signed in as ${adminEmail}`);
@@ -1343,6 +1343,19 @@ test('rf for people: ls, comment, pull as rsync does, runs, costs and status, an
   await rf('brand', '--clear');
   assert.deepEqual((await json('/me')).brand, { text: null, logo: false });
   assert.equal((await call('GET', '/brand/logo')).status, 404);
+
+  const guideFile = join(tmp, 'guide.pdf'), pdf = Buffer.from('%PDF-1.4\n%%EOF\n');
+  writeFileSync(guideFile, pdf);
+  assert.equal((await rf('guide')).trim(), 'no user guide');
+  assert.equal((await call('GET', '/guide')).status, 404);
+  assert.equal((await rf('guide', guideFile)).trim(), 'a user guide, which the version at the foot of the sidebar opens');
+  assert.equal((await json('/me')).guide, true);
+  const bobs = sessionOf(await login(bob))!, guide = await call('GET', '/guide', undefined, bobs);
+  assert.deepEqual([guide.headers.get('content-type'), Buffer.from(await guide.arrayBuffer())], ['application/pdf', pdf], 'everyone signed in reads it');
+  assert.equal((await call('PUT', '/guide', pdf, bobs)).status, 403, "the user guide is the admins'");
+  await assert.rejects(rf('guide', join(app, 'README.md')), /a user guide is a PDF file/);
+  assert.equal((await rf('guide', '--clear')).trim(), 'no user guide');
+  assert.equal((await call('GET', '/guide')).status, 404);
   assert.equal((await rf('can', 'create', `${bob}, 0B8E5C8A-6D3E-4C21-9F2A-1D2E3F4A5B6C`)).trim(), `create: ${bob}, 0b8e5c8a-6d3e-4c21-9f2a-1d2e3f4a5b6c`);
   assert.equal((await rf('can')).trim(), `publish: admins only\ncreate: ${bob}, 0b8e5c8a-6d3e-4c21-9f2a-1d2e3f4a5b6c\nkeepalive: admins only\nwake-check: no one`);
   assert.equal((await rf('can', 'create', '--clear')).trim(), 'create: admins only');
