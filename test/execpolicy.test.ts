@@ -990,3 +990,152 @@ test('unsupported execpolicy action 400 error lists all supported canonical acti
       ].every(a => err.message.includes(a)),
   );
 });
+
+test('B-05: E1 AIS blocks whitespace-padded commands, non-identifier commands, nested formRequest.actionRequest, and over-nested containers', () => {
+  const mkE1 = (path: string, body: unknown) => buildApiRequestDescriptor({
+    connection: 'erp',
+    connectionType: 'service',
+    method: 'POST',
+    url: new URL(`https://erp.example.com${path}`),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify(body)),
+    bodyComplete: true,
+  }).descriptor;
+
+  // 1. Whitespace-padded " DoAction " must NEVER bypass e1_ais_write
+  const padded = mkE1('/jderest/v2/formservice', {
+    formName: 'P0411_W0411A',
+    formServiceAction: 'R',
+    formActions: [{ command: ' DoAction ', controlID: '12' }],
+  });
+  assert.equal(padded.safe.actions[0].details?.hasMutatingFormAction, true);
+  assert.equal(padded.safe.actions[0].details?.malformedE1Action, true);
+  assert.deepEqual(padded.safe.actions[0].details?.mutatingForms, ['P0411_W0411A']);
+  const paddedDec = stage1(padded.safe, () => undefined, { mode: 'enforce' });
+  assert.equal(paddedDec.action, 'escalate');
+  assert.equal(paddedDec.ruleId, 'e1_ais_ambiguous_or_malformed');
+
+  // 2. Non-STRUCT_IDENT_RE command must set malformedE1Action and fail closed
+  const badIdent = mkE1('/jderest/v2/formservice', {
+    formName: 'P0411_W0411A',
+    formServiceAction: 'R',
+    formActions: [{ command: 'DoAction;evil', controlID: '12' }],
+  });
+  assert.equal(badIdent.safe.actions[0].details?.malformedE1Action, true);
+  const badIdentDec = stage1(badIdent.safe, () => undefined, { mode: 'enforce' });
+  assert.equal(badIdentDec.action, 'escalate');
+  assert.equal(badIdentDec.ruleId, 'e1_ais_ambiguous_or_malformed');
+
+  // 3. Nested formRequest.actionRequest.formActions must be caught and classified as e1_ais_write
+  const nested = mkE1('/jderest/v2/appstack', {
+    formRequest: {
+      formName: 'P0411_W0411A',
+      formServiceAction: 'R',
+      actionRequest: {
+        formActions: [{ command: 'DoAction', controlID: '12' }],
+      },
+    },
+  });
+  assert.equal(nested.safe.actions[0].details?.hasMutatingFormAction, true);
+  assert.equal(nested.safe.actions[0].details?.malformedE1Action, undefined);
+  assert.deepEqual(nested.safe.actions[0].details?.mutatingForms, ['P0411_W0411A']);
+  const nestedDec = stage1(nested.safe, () => undefined, { mode: 'enforce' });
+  assert.equal(nestedDec.action, 'requireApproval');
+  assert.equal(nestedDec.ruleId, 'e1_ais_write');
+
+  // 4. Excessive nesting beyond depth 4 must fail closed as malformed
+  const deep = mkE1('/jderest/v2/appstack', {
+    formRequest: {
+      formRequest: {
+        formRequest: {
+          formRequest: {
+            actionRequest: {
+              formActions: [{ command: 'DoAction', controlID: '12' }],
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(deep.safe.actions[0].details?.malformedE1Action, true);
+  const deepDec = stage1(deep.safe, () => undefined, { mode: 'enforce' });
+  assert.equal(deepDec.action, 'escalate');
+  assert.equal(deepDec.ruleId, 'e1_ais_ambiguous_or_malformed');
+});
+
+test('B-14, B-15, B-16, B-17, B-38: path redaction bypass, unparseable URL fallback, pre-truncation header scrub, valueless form keys, and prototype-safe body shapes', () => {
+  // B-14: [REDACTED prefix inside path segment must not bypass redaction
+  const b14 = sanitizeUrl('https://app.example/cb/[REDACTED]_ghp_1234567890abcdefghij123456');
+  assert.equal(b14.url, 'https://app.example/cb/[REDACTED:seg]');
+  assert.equal(b14.path, '/cb/[REDACTED:seg]');
+  assert.equal(b14.url.includes('ghp_'), false);
+
+  const b14Entropy = sanitizeUrl('https://app.example/cb/[REDACTED]-aB3dE9fG2hJ5kL8mN1pQ4rS7tU0vW');
+  assert.equal(b14Entropy.path, '/cb/[REDACTED:seg]');
+  assert.equal(b14Entropy.url.includes('aB3dE9fG2'), false);
+
+  const b14Exact = sanitizeUrl('https://app.example/cb/[REDACTED:seg]/[REDACTED]');
+  assert.equal(b14Exact.path, '/cb/[REDACTED:seg]/[REDACTED]');
+
+  // B-15: Unparseable URLs must strip #fragment, strip userinfo, and sanitize path segments
+  const b15Frag = sanitizeUrl('/oauth/callback#access_token=my_secret_oauth_token_12345');
+  assert.equal(b15Frag.url, '/oauth/callback');
+  assert.equal(b15Frag.url.includes('my_secret_oauth_token_12345'), false);
+
+  const b15UserinfoPath = sanitizeUrl('https://admin:SuperSecretPass@bad host/reset/aB3dE9fG2hJ5kL8mN1pQ4rS7tU0vW');
+  assert.equal(b15UserinfoPath.url.includes('admin'), false);
+  assert.equal(b15UserinfoPath.url.includes('SuperSecretPass'), false);
+  assert.equal(b15UserinfoPath.url.includes('aB3dE9fG2hJ5kL8mN1pQ4rS7tU0vW'), false);
+  assert.equal(b15UserinfoPath.url, 'https://bad host/reset/[REDACTED:seg]');
+
+  const b15Combined = sanitizeUrl('https://admin:p@ss@bad host/reset/aB3dE9fG2hJ5kL8mN1pQ4rS7tU0vW?verification_code=999888#access_token=tok12345');
+  assert.equal(b15Combined.url, 'https://bad host/reset/[REDACTED:seg]?verification_code=[REDACTED]');
+
+  // B-16: Override headers must scrub secrets BEFORE 256-byte truncation
+  const headerPart = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9';
+  const payloadPart = 'eyJ' + 'A'.repeat(240);
+  const sigPart = 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  const longJwt = `${headerPart}.${payloadPart}.${sigPart}`;
+  assert.ok(Buffer.byteLength(longJwt, 'utf8') > 256);
+
+  const mOverride = parseSemanticMethods('POST', {
+    'x-http-method-override': longJwt,
+    'x-http-method': `POST, ${longJwt}`,
+    'x-method-override': 'aB3dE9fG2hJ5kL8mN1pQ4rS7tU0vWxYz0123456789'.repeat(8),
+  });
+  assert.equal(mOverride.hdr?.['x-http-method-override'], '[REDACTED]');
+  assert.equal(mOverride.hdr?.['x-http-method'], 'POST, [REDACTED]');
+  assert.equal(mOverride.hdr?.['x-method-override'], '[REDACTED]');
+  assert.equal(JSON.stringify(mOverride.hdr).includes(headerPart), false);
+  assert.equal(JSON.stringify(mOverride.hdr).includes(sigPart), false);
+
+  // B-17: buildFormBodyShape maps valueless entries (!hasEq) to '<valueless>' instead of emitting raw token as key
+  const formShape = buildFormBodyShape('MyRawSecretPass!2026&user=alice');
+  assert.deepEqual(formShape, { '<valueless>': 'empty', user: 'string' });
+  assert.equal(JSON.stringify(formShape).includes('MyRawSecretPass'), false);
+
+  // B-38: buildBodyShape and buildFormBodyShape must not collide with Object.prototype keys
+  const protoJson = JSON.parse('{"constructor":"abc","toString":42,"valueOf":true,"hasOwnProperty":null,"__proto__":"xyz"}');
+  const jsonShape = buildBodyShape(protoJson);
+  assert.equal(Object.getPrototypeOf(jsonShape), Object.prototype);
+  assert.equal(Object.hasOwn(jsonShape, 'constructor'), true);
+  assert.equal(jsonShape.constructor, 'string');
+  assert.equal(jsonShape.toString, 'number');
+  assert.equal(jsonShape.valueOf, 'boolean');
+  assert.equal(jsonShape.hasOwnProperty, 'null');
+  assert.equal(Object.hasOwn(jsonShape, '__proto__'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(jsonShape, '__proto__')?.value, 'string');
+
+  const cappedJson = buildBodyShape(JSON.parse('{"constructor":"a","toString":"b","valueOf":"c"}'), 6, 2);
+  assert.equal(Object.keys(cappedJson).length, 2);
+
+  const protoForm = buildFormBodyShape('constructor=abc&toString=42&__proto__=true');
+  assert.equal(Object.getPrototypeOf(protoForm), Object.prototype);
+  assert.equal(protoForm.constructor, 'string');
+  assert.equal(protoForm.toString, 'number');
+  assert.equal(Object.hasOwn(protoForm, '__proto__'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(protoForm, '__proto__')?.value, 'boolean');
+
+  const cappedForm = buildFormBodyShape('constructor=a&toString=b&valueOf=c', 2);
+  assert.equal(Object.keys(cappedForm).length, 2);
+});

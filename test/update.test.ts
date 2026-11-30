@@ -565,3 +565,190 @@ test('fractional millisecond drain budgets still use valid HTTP timeout delays',
   const result = await spawnUpdater(work, { RF_DRAIN_MIN: '0.000123' }).done;
   assert.equal(result.code, 0, result.out);
 });
+
+for (const withLinkHeader of [true, false]) test(`B-31: paginates /releases past 100 newer releases (${withLinkHeader ? 'Link header' : 'full page fallback'}) and stops before a Manual prerelease on page 2`, () => {
+  const pageHome = mkdtempSync(join(tmp, 'b31-page-'));
+  const hook = `
+    import cp from 'node:child_process';
+    import fs from 'node:fs';
+    import timers from 'node:timers/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const commands = [], pagesRequested = [];
+    const exists = fs.existsSync, readdir = fs.readdirSync;
+    fs.existsSync = p => String(p).includes('/.agent/') || exists(p);
+    fs.readdirSync = (p, ...args) => String(p) === ${JSON.stringify(join(app, '.agent'))} ? [] : readdir(p, ...args);
+    cp.execFileSync = (cmd, args) => {
+      commands.push([cmd, ...args]);
+      if (cmd === 'systemctl') return '';
+      if (cmd !== 'git') throw Error('unexpected command: ' + cmd);
+      if (args[0] === 'describe') return 'v0.5.0';
+      if (args[0] === 'ls-tree') return 'agent/Containerfile';
+      if (args[0] === 'show') return fs.readFileSync(${JSON.stringify(join(app, 'agent', 'Containerfile'))});
+      if (['diff', 'fetch', 'checkout'].includes(args[0])) return '';
+      throw Error('unexpected git command: ' + args);
+    };
+    timers.setTimeout = async () => {};
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      tag_name: 'v0.6.' + (100 - i),
+      body: 'Urgent: newer release',
+      prerelease: false,
+      html_url: 'mock://v0.6.' + (100 - i),
+    }));
+    const page2 = [
+      { tag_name: 'v0.6.0', body: 'Manual: migration required', prerelease: true, html_url: 'mock://v0.6.0' },
+      { tag_name: 'v0.5.9', body: 'Urgent: last safe release before barrier', prerelease: false, html_url: 'mock://v0.5.9' },
+      { tag_name: 'v0.5.0', body: 'current', prerelease: false, html_url: 'mock://v0.5.0' },
+    ];
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/releases')) {
+        const page = Number(new URL(s).searchParams.get('page') ?? '1');
+        pagesRequested.push(page);
+        if (page === 1) {
+          const headers = ${withLinkHeader ? `{ link: '<https://api.github.com/repos/spoj/rollforward/releases?per_page=100&page=2>; rel="next"' }` : `{}`};
+          return Response.json(page1, { headers });
+        }
+        if (page === 2) return Response.json(page2);
+        return Response.json([]);
+      }
+      if (s.includes('/check-runs')) return Response.json({ check_runs: [{ status: 'completed', conclusion: 'success' }] });
+      if (s === 'http://health.test/') return new Response('ok');
+      throw Error('unexpected fetch: ' + s);
+    };
+    syncBuiltinESMExports();
+    process.on('exit', () => console.log('B31_RESULT ' + JSON.stringify({ pagesRequested, commands })));
+  `;
+  const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, join(app, 'scripts', 'update.ts'), 'http://health.test/'], {
+    cwd: app, env: { ...process.env, HOME: pageHome }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /v0\.6\.0 needs a person first: mock:\/\/v0\.6\.0/);
+  const report = JSON.parse(result.stdout.match(/B31_RESULT (.*)/)![1]);
+  assert.deepEqual(report.pagesRequested, [1, 2]);
+  assert.deepEqual(report.commands.filter((c: string[]) => c[0] === 'git' && c[1] === 'checkout').map((c: string[]) => c.at(-1)), ['v0.5.9']);
+});
+
+test('B-31: refuses to auto-update if /releases pagination fails before reaching current', () => {
+  const failHome = mkdtempSync(join(tmp, 'b31-fail-'));
+  const hook = `
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const commands = [];
+    cp.execFileSync = (cmd, args) => {
+      commands.push([cmd, ...args]);
+      if (cmd === 'git' && args[0] === 'describe') return 'v0.5.0';
+      throw Error('unexpected command: ' + cmd + ' ' + args.join(' '));
+    };
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      tag_name: 'v0.6.' + (100 - i),
+      body: 'Urgent: newer release',
+      prerelease: false,
+      html_url: 'mock://v0.6.' + (100 - i),
+    }));
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/releases')) {
+        const page = Number(new URL(s).searchParams.get('page') ?? '1');
+        if (page === 1) {
+          return Response.json(page1, {
+            headers: { link: '<https://api.github.com/repos/spoj/rollforward/releases?per_page=100&page=2>; rel="next"' },
+          });
+        }
+        return new Response('rate limited', { status: 500 });
+      }
+      throw Error('unexpected fetch: ' + s);
+    };
+    syncBuiltinESMExports();
+    process.on('exit', () => console.log('B31_FAIL ' + JSON.stringify({ commands })));
+  `;
+  const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, join(app, 'scripts', 'update.ts'), 'http://health.test/'], {
+    cwd: app, env: { ...process.env, HOME: failHome }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.notEqual(result.status, 0, 'must fail closed on page 2 error');
+  assert.match(result.stderr, /GitHub answered 500 for \/releases\?per_page=100&page=2/);
+  const report = JSON.parse(result.stdout.match(/B31_FAIL (.*)/)![1]);
+  assert.deepEqual(report.commands.filter((c: string[]) => c[0] === 'systemctl' || (c[0] === 'git' && c[1] === 'checkout')), []);
+});
+
+test('B-48: updater exits cleanly when lock is held and recovers after holder crash without wedging', async () => {
+  const lockHome = mkdtempSync(join(tmp, 'b48-lock-'));
+  const stateDir = join(lockHome, '.local', 'state');
+  const lockPath = join(stateDir, 'rollforward-update.lock');
+  mkdirSync(stateDir, { recursive: true });
+
+  // Hold the exclusive flock in an independent Node process (mirroring scripts/update.ts) and signal once acquired.
+  const holderScript = `
+    import { openSync } from 'node:fs';
+    import { spawnSync } from 'node:child_process';
+    const fd = openSync(${JSON.stringify(lockPath)}, 'a', 0o600);
+    const r = spawnSync('flock', ['-n', '-x', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+    if (r.status !== 0) process.exit(2);
+    process.stdout.write('LOCKED\\n');
+    setInterval(() => {}, 10_000);
+  `;
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', holderScript], { stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    await new Promise<void>((ok, fail) => {
+      holder.stdout!.on('data', d => String(d).includes('LOCKED') && ok());
+      holder.once('exit', code => fail(new Error(`lock holder exited early (${code})`)));
+    });
+
+    const hook = `
+      import cp from 'node:child_process';
+      import fs from 'node:fs';
+      import timers from 'node:timers/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+      const commands = [];
+      const exists = fs.existsSync, readdir = fs.readdirSync;
+      fs.existsSync = p => String(p).includes('/.agent/') || exists(p);
+      fs.readdirSync = (p, ...args) => String(p) === ${JSON.stringify(join(app, '.agent'))} ? [] : readdir(p, ...args);
+      cp.execFileSync = (cmd, args) => {
+        commands.push([cmd, ...args]);
+        if (cmd === 'systemctl') return '';
+        if (cmd !== 'git') throw Error('unexpected command: ' + cmd);
+        if (args[0] === 'describe') return 'v0.5.0';
+        if (args[0] === 'ls-tree') return 'agent/Containerfile';
+        if (args[0] === 'show') return fs.readFileSync(${JSON.stringify(join(app, 'agent', 'Containerfile'))});
+        if (['diff', 'fetch', 'checkout'].includes(args[0])) return '';
+        throw Error('unexpected git command: ' + args);
+      };
+      timers.setTimeout = async () => {};
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        if (s.includes('/releases')) return Response.json([{ tag_name: 'v0.5.1', body: 'Urgent: ok', html_url: 'mock' }]);
+        if (s.includes('/check-runs')) return Response.json({ check_runs: [{ status: 'completed', conclusion: 'success' }] });
+        if (s === 'http://health.test/') return new Response('ok');
+        throw Error('unexpected fetch: ' + s);
+      };
+      syncBuiltinESMExports();
+      process.on('exit', () => console.log('B48_RESULT ' + JSON.stringify({ commands })));
+    `;
+
+    // While holder is alive, updater must exit 0 immediately without running git/systemctl/fetch.
+    const blocked = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, join(app, 'scripts', 'update.ts'), 'http://health.test/'], {
+      cwd: app, env: { ...process.env, HOME: lockHome }, encoding: 'utf8', timeout: 5000,
+    });
+    assert.ifError(blocked.error);
+    assert.equal(blocked.status, 0, blocked.stdout + blocked.stderr);
+    assert.match(blocked.stdout, /another update is already running/);
+    assert.deepEqual(JSON.parse(blocked.stdout.match(/B48_RESULT (.*)/)![1]).commands, []);
+
+    // Crash the holder with SIGKILL (lockfile remains on disk): next updater must NOT wedge.
+    holder.kill('SIGKILL');
+    await once(holder, 'exit');
+    assert.equal(existsSync(lockPath), true, 'lockfile still exists after crash');
+
+    const recovered = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, join(app, 'scripts', 'update.ts'), 'http://health.test/'], {
+      cwd: app, env: { ...process.env, HOME: lockHome }, encoding: 'utf8', timeout: 5000,
+    });
+    assert.ifError(recovered.error);
+    assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr);
+    assert.match(recovered.stdout, /on v0\.5\.1/);
+    const report = JSON.parse(recovered.stdout.match(/B48_RESULT (.*)/)![1]);
+    assert.deepEqual(report.commands.filter((c: string[]) => c[0] === 'git' && c[1] === 'checkout').map((c: string[]) => c.at(-1)), ['v0.5.1']);
+  } finally {
+    if (holder.exitCode === null && holder.signalCode === null) { holder.kill('SIGKILL'); await once(holder, 'exit'); }
+  }
+});

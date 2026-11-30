@@ -5,8 +5,8 @@
 // server doesn't answer HEALTH after the move, the checkout goes back, and that release isn't tried again; if going back fails too,
 // the server starts as the checkout is, never left stopped.
 //   node scripts/update.ts HEALTH
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -15,15 +15,67 @@ import { AGENTS, agentId, download, id, remove, unpack } from '../src/agent.ts';
 
 const repo = 'spoj/rollforward', health = process.argv[2], limit = Number(process.env.RF_DRAIN_MIN ?? 15) * 60_000;
 if (!Number.isFinite(limit) || limit < 0 || limit > 2_147_483_647) throw new Error('RF_DRAIN_MIN must be between 0 and 35791 minutes');
-const app = join(dirname(fileURLToPath(import.meta.url)), '..'), state = join(homedir(), '.local', 'state', 'rollforward-update.json');
+const app = join(dirname(fileURLToPath(import.meta.url)), '..');
+const stateDir = join(homedir(), '.local', 'state');
+const state = join(stateDir, 'rollforward-update.json');
+const lockPath = join(stateDir, 'rollforward-update.lock');
+
+// Non-blocking exclusive kernel flock on an open file description: released automatically by the OS on exit or crash (never wedges on stale locks).
+mkdirSync(stateDir, { recursive: true });
+const lockFd = openSync(lockPath, 'a', 0o600);
+const lockRes = spawnSync('flock', ['-n', '-x', '-E', '75', '3'], { stdio: ['ignore', 'ignore', 'pipe', lockFd] });
+if (lockRes.error) {
+  closeSync(lockFd);
+  throw lockRes.error;
+}
+if (lockRes.status === 75) {
+  closeSync(lockFd);
+  console.log('another update is already running');
+  process.exit(0);
+}
+if (lockRes.status !== 0) {
+  closeSync(lockFd);
+  throw new Error(`flock failed (${lockRes.status}): ${String(lockRes.stderr ?? '').trim()}`);
+}
+process.on('exit', () => { try { closeSync(lockFd); } catch {} });
+
 const sh = (cmd: string, ...args: string[]) => execFileSync(cmd, args, { cwd: app, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
-async function github(path: string) {
+async function githubResponse(path: string) {
   const r = await fetch(`https://api.github.com/repos/${repo}${path}`, { headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(30_000) });
   if (!r.ok) throw new Error(`GitHub answered ${r.status} for ${path}`);
-  return r.json();
+  return { data: await r.json(), link: r.headers.get('link') };
+}
+async function github(path: string) {
+  return (await githubResponse(path)).data;
 }
 const parts = (tag: string) => tag.slice(1).split('.').map(Number);
 const later = (a: string, b: string) => { const x = parts(a), y = parts(b), i = x.findIndex((n, k) => n !== y[k]); return i >= 0 && x[i] > y[i]; };
+
+const MAX_RELEASE_PAGES = 20;
+async function fetchReleases(cur: string) {
+  const seen = new Map<string, any>();
+  for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+    const { data, link } = await githubResponse(`/releases?per_page=100&page=${page}`);
+    if (!Array.isArray(data)) throw new Error(`GitHub answered non-array for /releases?per_page=100&page=${page}`);
+    let sawCurrent = false;
+    let semverCount = 0;
+    let sawLater = false;
+    for (const r of data) {
+      if (r?.draft || typeof r?.tag_name !== 'string' || !/^v\d+\.\d+\.\d+$/.test(r.tag_name)) continue;
+      semverCount++;
+      if (r.tag_name === cur) sawCurrent = true;
+      else if (later(r.tag_name, cur)) {
+        sawLater = true;
+        if (!seen.has(r.tag_name)) seen.set(r.tag_name, r);
+      }
+    }
+    const hasNext = link !== null ? /<[^>]+>;\s*rel=["']?next["']?/i.test(link) : data.length >= 100;
+    if (sawCurrent || (semverCount > 0 && !sawLater) || !hasNext) {
+      return [...seen.values()].sort((a: any, b: any) => (later(a.tag_name, b.tag_name) ? 1 : -1));
+    }
+  }
+  throw new Error(`GitHub /releases exceeded ${MAX_RELEASE_PAGES} pages before reaching ${cur}`);
+}
 
 let current = '';
 try {
@@ -34,8 +86,7 @@ try {
   process.exit(1);
 }
 const bad: string[] = existsSync(state) ? JSON.parse(readFileSync(state, 'utf8')).bad : [];
-const releases = (await github('/releases?per_page=100')).filter((r: any) => !r.draft && /^v\d+\.\d+\.\d+$/.test(r.tag_name) && later(r.tag_name, current))
-  .sort((a: any, b: any) => (later(a.tag_name, b.tag_name) ? 1 : -1));
+const releases = await fetchReleases(current);
 const stop = releases.findIndex((r: any) => r.prerelease);
 if (stop >= 0) console.log(`${releases[stop].tag_name} needs a person first: ${releases[stop].html_url}`);
 const target: string | undefined = releases.slice(0, stop < 0 ? undefined : stop).map((r: any) => r.tag_name).filter((t: string) => !bad.includes(t)).at(-1);
