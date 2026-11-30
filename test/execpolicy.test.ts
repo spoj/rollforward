@@ -18,7 +18,10 @@ import {
   computeSqlContextDigest,
   computeTargetDigest,
   extractSemantic,
+  extractSemanticWithBody,
   hasStrongIfMatch,
+  inspectE1Payload,
+  isE1BodyShape,
   parseSemanticMethods,
 } from '../src/extract.ts';
 import {
@@ -1163,4 +1166,184 @@ test('A2-08: redacts 32+ char high-entropy hex tokens in URL paths while preserv
 
   const lowUrl = sanitizeUrl(`https://portal.example.com/items/${lowEntropyHex}`);
   assert.equal(lowUrl.path, `/items/${lowEntropyHex}`);
+});
+
+test('T2-1: unified E1-AIS classifier covers browser body-shape, formRequests batches, scalar precedence, cycles, and single-parse extractSemanticWithBody', () => {
+  const mkBrowser = (path: string, body: unknown, opts?: { reqType?: string; isLive?: boolean; isWrite?: boolean; rawBuf?: Buffer }) =>
+    extractSemanticWithBody({
+      url: new URL(`https://erp.example.com${path}`),
+      sanitizedPath: path,
+      method: opts?.isWrite === false ? 'GET' : 'POST',
+      effectiveMethod: opts?.isWrite === false ? 'GET' : 'POST',
+      kind: 'http',
+      surface: 'browser',
+      rawHeaders: { 'content-type': opts?.reqType ?? 'application/json' },
+      reqType: opts?.reqType ?? 'application/json',
+      decodedBuf: opts?.rawBuf ?? Buffer.from(JSON.stringify(body)),
+      bodyComplete: true,
+      transport: 'complete',
+      isWrite: opts?.isWrite ?? true,
+      isLive: opts?.isLive,
+    });
+
+  // 1. Browser E1 body-shape on non-/jderest/ path preserves rich details and matches ExecPolicy
+  const shape = mkBrowser('/custom/ais', {
+    formName: 'P0411_W0411A',
+    version: 'ZJDE0001',
+    formServiceAction: 'U',
+    formActions: [
+      { command: 'SetControlValue', controlID: '18', value: 'Secret Vendor Note' },
+      { command: 'DoAction', controlID: '12' },
+    ],
+  });
+  assert.equal(shape.genericFallback, false);
+  assert.equal(shape.output.actions.length, 1);
+  assert.equal(shape.output.actions[0].family, 'e1-ais');
+  assert.equal(shape.output.actions[0].op, 'ais:U');
+  assert.equal(shape.output.actions[0].resource, 'P0411_W0411A');
+  assert.equal(shape.output.actions[0].details?.version, 'ZJDE0001');
+  assert.deepEqual(shape.output.actions[0].details?.mutatingForms, ['P0411_W0411A']);
+  assert.deepEqual(shape.output.actions[0].details?.formActions, [
+    { command: 'SetControlValue', controlID: '18' },
+    { command: 'DoAction', controlID: '12' },
+  ]);
+  assert.equal(JSON.stringify(shape.output).includes('Secret Vendor Note'), false);
+
+  // 2. Browser body-shape now inspects formRequests[] batches and prioritizes mutating scalar W over R
+  const batchShape = mkBrowser('/custom/batch', {
+    formRequests: [
+      { formName: 'P0411_W0411A', formServiceAction: 'R' },
+      { formName: 'P0411_W0411B', formServiceAction: 'W', formActions: [{ command: 'DoAction', controlID: '99' }] },
+    ],
+  });
+  assert.equal(batchShape.genericFallback, false);
+  assert.equal(batchShape.output.actions[0].family, 'e1-ais');
+  assert.equal(batchShape.output.actions[0].op, 'ais:W');
+  assert.equal(batchShape.output.actions[0].details?.action, 'W');
+  assert.deepEqual(batchShape.output.actions[0].details?.mutatingForms, ['P0411_W0411B']);
+  const batchSafe = {
+    descV: 1 as const, redactV: 1 as const, extractorV: 1 as const, surface: 'browser' as const, target: { site: 'e1' },
+    seq: 1, t: '', kind: 'http' as const, scheme: 'https' as const, authority: 'erp.example.com', path: '/custom/batch',
+    url: 'https://erp.example.com/custom/batch', method: 'POST', effectiveMethod: 'POST', methodSource: 'wire' as const,
+    isWrite: true, prefixBytes: 100, bodyComplete: true, decodeComplete: true,
+    completeness: batchShape.output.completeness, actions: batchShape.output.actions,
+  };
+  const scopeA = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp.example.com', site: 'e1' }, { workspace: 'w' });
+  const logA: Entry[] = [
+    { seq: 1, at: '2026-11-30T00:00:00Z', by: 'alice@demo.test', op: 'create' },
+    { seq: 2, at: '2026-11-30T00:01:00Z', by: 'agent', op: 'comment', ask: 'proposal', text: 'A only', execpolicy: scopeA },
+    { seq: 3, at: '2026-11-30T00:02:00Z', by: 'alice@demo.test', op: 'signoff', on: 2, text: 'Ok' },
+  ];
+  assert.equal(findCurrentEpochApproval(logA, { owner: 'alice@demo.test', workspace: 'w', safe: batchSafe }).approved, false);
+
+  // 3. Nested formRequest.actionRequest past empty root formActions[] + whitespace-padded command emits trimmed command & malformed flag
+  const shadowed = mkBrowser('/custom/ais', {
+    formName: 'P0411_W0411A',
+    formServiceAction: 'R',
+    formActions: [],
+    formRequest: {
+      version: 'ZJDE0002',
+      actionRequest: {
+        formActions: [{ command: ' DoAction ', controlID: '12' }],
+      },
+    },
+  });
+  assert.equal(shadowed.output.actions[0].family, 'e1-ais');
+  assert.equal(shadowed.output.actions[0].details?.version, 'ZJDE0002');
+  assert.equal(shadowed.output.actions[0].details?.hasMutatingFormAction, true);
+  assert.equal(shadowed.output.actions[0].details?.malformedE1Action, true);
+  assert.deepEqual(shadowed.output.actions[0].details?.mutatingForms, ['P0411_W0411A']);
+  assert.deepEqual(shadowed.output.actions[0].details?.formActions, [{ command: 'DoAction', controlID: '12' }]);
+
+  // 4. Cycle-safe BFS on programmatic cyclic E1 containers & over-depth browser body-shape
+  const cyclic: Record<string, unknown> = { formName: 'P0411_W0411A', formServiceAction: 'R' };
+  cyclic.formRequest = cyclic;
+  assert.equal(isE1BodyShape(cyclic), true);
+  const cyclicAct = inspectE1Payload({
+    endpoint: 'ais',
+    effectiveMethod: 'POST',
+    sanitizedPath: '/custom/ais',
+    isWrite: true,
+    defaultCov: 'complete',
+    obj: cyclic,
+    parsedJson: cyclic,
+    structuredJsonParseFailed: false,
+    makeTargetDigest: () => '0'.repeat(64),
+  });
+  assert.equal(cyclicAct.details?.malformedE1Action, true);
+
+  const overDepth = mkBrowser('/custom/ais', {
+    formRequest: {
+      formRequest: {
+        formRequest: {
+          formRequest: {
+            actionRequest: { formActions: [{ command: 'DoAction', controlID: '12' }] },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(overDepth.genericFallback, false);
+  assert.equal(overDepth.output.actions[0].family, 'e1-ais');
+  assert.equal(overDepth.output.actions[0].details?.malformedE1Action, true);
+
+  // 5. Unattributed mutation (formServiceAction without formName) and dataServiceType on browser surface
+  const noForm = mkBrowser('/custom/ais', { formServiceAction: 'W' });
+  assert.equal(noForm.output.actions[0].family, 'e1-ais');
+  assert.equal(noForm.output.actions[0].details?.unattributedMutation, true);
+
+  const ds = mkBrowser('/custom/ds', { targetName: 'F0411', targetType: 'table', dataServiceType: 'BROWSE' });
+  assert.equal(ds.output.actions[0].family, 'e1-ais');
+  assert.equal(ds.output.actions[0].details?.dataServiceType, 'BROWSE');
+  assert.equal(ds.output.actions[0].details?.targetType, 'table');
+
+  // 6. Non-E1 browser JSON and API surface non-/jderest/ stay non-E1; single-parse body exposed only on extractSemanticWithBody
+  const nonE1 = mkBrowser('/contact', { formName: 'contact', email: 'a@b.com' });
+  assert.equal(nonE1.genericFallback, true);
+  assert.equal(nonE1.output.actions[0].family, 'rest');
+  assert.equal(nonE1.body.isJson, true);
+  assert.equal(nonE1.body.isBinary, false);
+  assert.equal(nonE1.body.obj?.formName, 'contact');
+  assert.equal(typeof nonE1.body.decodedText, 'string');
+
+  const gqlFallback = mkBrowser('/graphql', { query: 'query GetUser { ok }' });
+  assert.equal(gqlFallback.genericFallback, true);
+  assert.equal(gqlFallback.body.obj?.query, 'query GetUser { ok }');
+
+  const soapFallback = mkBrowser('/VoucherManager', null, {
+    reqType: 'text/xml',
+    rawBuf: Buffer.from('<soap:Envelope><soap:Body><ReadVoucher/></soap:Body></soap:Envelope>'),
+  });
+  assert.equal(soapFallback.genericFallback, true);
+  assert.equal(soapFallback.body.isBinary, false);
+  assert.ok(soapFallback.body.decodedText?.includes('<ReadVoucher/>'));
+
+  const apiNonJderest = buildApiRequestDescriptor({
+    connection: 'erp',
+    connectionType: 'service',
+    method: 'POST',
+    url: new URL('https://erp.rf.internal/custom/ais'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(apiNonJderest.safe.actions[0].family, 'service');
+
+  // Public extractSemantic() output must remain free of raw body text / parsed JSON
+  const pubOut = extractSemantic({
+    url: new URL('https://app.example/graphql'),
+    sanitizedPath: '/graphql',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    surface: 'browser',
+    rawHeaders: { 'content-type': 'application/json' },
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({ query: 'query SecretQuery { x }' })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+  });
+  assert.equal('body' in pubOut, false);
+  assert.equal(JSON.stringify(pubOut).includes('SecretQuery'), false);
 });
