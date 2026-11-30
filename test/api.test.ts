@@ -1344,9 +1344,7 @@ test('rf for people: ls, comment, pull as rsync does, runs, costs and status, an
   assert.deepEqual((await json('/me')).brand, { text: null, logo: false });
   assert.equal((await call('GET', '/brand/logo')).status, 404);
 
-  const guideFile = join(tmp, 'guide.pdf'), pdf = Buffer.from('%PDF-1.4
-%%EOF
-');
+  const guideFile = join(tmp, 'guide.pdf'), pdf = Buffer.from('%PDF-1.4\n%%EOF\n');
   writeFileSync(guideFile, pdf);
   assert.equal((await rf('guide')).trim(), 'no user guide');
   assert.equal((await call('GET', '/guide')).status, 404);
