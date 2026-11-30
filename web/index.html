@@ -433,10 +433,11 @@ function renderSide() {
     if (href) $(`#tree [href="${CSS.escape(href)}"]`)?.focus();
     if (note) $(`#tree [data-act="notes"][data-id="${CSS.escape(note)}"]`)?.focus();
   }
-  // The foot: Logins and tokens, the version the server runs, and « to fold the sidebar to a rail, as this browser keeps it.
-  const folded = $('.app').classList.contains('folded');
+  // The foot: Logins and tokens, the version the server runs, which opens the user guide where admins gave one, and « to fold the
+  // sidebar to a rail, as this browser keeps it.
+  const folded = $('.app').classList.contains('folded'), release = `rollforward${me.version ? ` ${esc(me.version)}` : ''}`;
   put($('#sidefoot'), `<button class="setting" data-act="logins" title="Logins and tokens"><span class="cog">\u2699</span>Logins &amp; tokens<span class="go-on">\u203A</span></button>`
-    + (me.version ? `<div class="release">rollforward ${esc(me.version)}</div>` : '')
+    + (me.guide ? `<button class="release" data-act="guide" title="Open the user guide">${release}</button>` : me.version ? `<div class="release">${release}</div>` : '')
     + `<button class="sidefold" data-act="fold-side" title="${folded ? 'Open' : 'Fold'} the sidebar">${folded ? '\u00BB' : '\u00AB'}${folded && waits ? `<span class="dot${actionable ? '' : ' fyi'}"></span>` : ''}</button>`);
 }
 
@@ -1222,6 +1223,7 @@ function renderPv() {
   if (pv.att) h += `<div class="sub" style="padding:8px 14px"><a data-act="attachment-back">\u2190 ${esc(pv.title)}</a> \u00b7 ${esc(pv.att.title)}</div>` + previewBody(pv.att);
   else if (pv.browserAudit) h += `<div class="pvb">${browserAuditHtml(pv.browserAudit)}</div>`;
   else if (pv.path) h += previewBody(pv);
+  else if (pv.guide) h += '<div class="pvb"><iframe src="/guide" title="User guide" style="width:100%;height:100%;border:0"></iframe></div>';
   else if (pv.saving) h += '<div class="pvb"><div class="empty" role="status">Saving login…</div></div>';
   else if (pv.signinSaved) h += '<div class="pvb"><div class="empty" role="status">Login saved. Close this and open Logins again.</div></div>';
   else if (pv.signin) h += pv.signinExpired ? '<div class="pvb"><div class="empty" role="status">Sign-in expired. Close this and sign in again.</div></div>'
@@ -2318,6 +2320,7 @@ async function onAct(act, el) {
     $('#pv details[open].website').scrollIntoView({ block: 'nearest' });
   }
   if (act === 'logins') await openLogins();
+  if (act === 'guide') { pv = { title: 'User guide', guide: true }; renderPv(); }
   if (act === 'tokens') await openTokens();
   if (act === 'new-token') {
     const p = pv, n = accountOpens, name = $('#tname').value.trim();

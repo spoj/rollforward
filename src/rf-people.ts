@@ -168,6 +168,8 @@ rf connection remove NAME
 rf brand [--text TEXT] [--logo FILE] [--clear]   the deployment's text and logo, a .png, .jpg, .gif, .webp or .svg, which top
                                   the sidebar and are the page's title and icon; --clear goes back to the plain look, and with
                                   no option it prints them
+rf guide [FILE.pdf | --clear]     the deployment's user guide, a PDF, which everyone opens from the version at the foot of the
+                                  sidebar; FILE replaces it, --clear takes it away, and either way it says whether there is one
 rf can [CAP [EMAIL|GROUP,... | --add EMAIL|GROUP,... | --remove EMAIL|GROUP,... | --clear]]
                                   grants to emails and Entra group ids. A bare list replaces the grants; --add and --remove
                                   change only the named grantees; --clear grants to no one. With no change it lists them.
@@ -1307,6 +1309,11 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
     const { brand } = await get('/me'), { text, logo } = brand;
     console.log(flags.json ? JSON.stringify(brand) : text || logo ? `${text ?? 'no text'}, ${logo ? 'with a logo' : 'no logo'}` : 'no brand: the plain look');
   }
+} else if (cmd === 'guide' && args.length <= 1 && !(args.length && flags.clear)) {
+  if (args.length) await api('/guide', { method: 'PUT', body: readFileSync(args[0]) });
+  if (flags.clear) await api('/guide', { method: 'DELETE' });
+  const { guide } = await get('/me');
+  console.log(flags.json ? JSON.stringify({ guide }) : guide ? 'a user guide, which the version at the foot of the sidebar opens' : 'no user guide');
 } else if (cmd === 'can' && args.length <= 2) {
   const [cap, list] = args, edits = [list, flags.add, flags.remove, flags.clear].filter(x => x !== undefined);
   if (edits.length > 1 || (edits.length && !cap)) {

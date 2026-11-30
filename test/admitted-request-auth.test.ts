@@ -116,6 +116,7 @@ for (const credential of ['session', 'token']) {
 
 for (const credential of ['session', 'token']) for (const [method, path, body] of [
   ['PUT', '/brand', '{"text":"must-not-change"}'],
+  ['PUT', '/guide', '%PDF-1.4 must-not-change'],
   ['PUT', '/agents', 'must-not-change'],
   ['PUT', '/users', '{"roles":{"injected@demo.test":"admin"}}'],
   ['PUT', '/connections/late', '{"type":"graph"}'],
