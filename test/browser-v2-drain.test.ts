@@ -27,6 +27,7 @@ let logFailStatus = 0;
 let shotsDelayMs = 0;
 let shotsFailStatus = 0;
 let sealReturnNullState = false;
+let sessionReqLog: string[] = [];
 let remoteSessions = new Map<string, {
   sealed: boolean;
   state: unknown;
@@ -103,6 +104,7 @@ const mockService = createServer(async (req, res) => {
   const m = /^\/sessions\/([^/]+)(.*)$/.exec(u.pathname);
   if (!m) return void res.writeHead(404).end('{"error":"not found"}');
   const [, id, rest] = m;
+  sessionReqLog.push(`${req.method} /sessions/${id}${rest}`);
   const sess = remoteSessions.get(id);
   if (!sess) return void res.writeHead(404).end('{"error":"no such session"}');
 
@@ -203,6 +205,14 @@ const mockService = createServer(async (req, res) => {
       state: sess.state,
       log: [{ t: '2026-11-27T10:00:01Z', method: 'GET', url: 'https://erp.example.com/', status: 200 }],
     }));
+  }
+
+  if (rest === '/screenshot' && req.method === 'GET') {
+    return void res.writeHead(200, { 'content-type': 'image/png' }).end(Buffer.from('png-shot'));
+  }
+
+  if (rest.startsWith('/files/') && req.method === 'GET') {
+    return void res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"no such file"}');
   }
 
   res.writeHead(404).end('{"error":"unknown"}');
@@ -784,4 +794,58 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   assert.equal(audit.manifest.policySummary?.escalate, 2);
   assert.deepEqual(audit.http.find((e: any) => e.n === 3)?.policy?.stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
   assert.deepEqual(audit.http.find((e: any) => e.n === 4)?.policy?.stage2, { action: 'deny', reason: 'stage2_error' });
+});
+
+test('remote 404 evicts dead bySite entry from doDrain()/shoot(), print shoot(), and download() without evicting on missing-file 404', async () => {
+  const inst = makeInst('evict-gone-404');
+  const b = new Browsers(inst, 1);
+
+  // 1. Website session: doDrain()/shoot() hitting 404 evicts dead entry, finalizes with remoteGone, stops polling, and lets next browser() reopen.
+  const id1 = await b.browser('erp');
+  assert.ok(id1);
+  assert.equal(b.bySite.get('erp')?.id, id1);
+
+  // Simulate remote browser service restart.
+  remoteSessions.delete(id1);
+  sessionReqLog = [];
+  await assert.rejects(() => b.shoot(), /no such session/);
+  assert.equal(b.bySite.has('erp'), false, 'dead website entry evicted synchronously from bySite');
+
+  // Subsequent shoot() is a no-op and makes zero requests to the dead session.
+  const reqCountAfterEvict = sessionReqLog.length;
+  await b.shoot();
+  assert.equal(sessionReqLog.length, reqCountAfterEvict, 'no further polling against evicted session');
+
+  // Re-opening acquires writeback lock cleanly and opens a brand new session.
+  const id2 = await b.browser('erp');
+  assert.ok(id2 && id2 !== id1, `opened fresh session (${id2}) after evicting ${id1}`);
+  const deadManifestPath = join(rfDir(), 'browser-manifests', inst.id, `${id1}.json`);
+  assert.equal(existsSync(deadManifestPath), true, 'evicted session manifest finalized');
+  const deadManifest = JSON.parse(readFileSync(deadManifestPath, 'utf8'));
+  assert.equal(deadManifest.gaps.remoteGone, true, 'evicted session manifest records remoteGone');
+
+  // 2. download(): missing-file 404 on a live session does NOT evict; dead-session 404 DOES evict.
+  const fakeRes = { writeHead() { return this; }, end() {} } as any;
+  await assert.rejects(() => b.download('erp', 'tmp/missing.csv', fakeRes), /no such file/);
+  assert.equal(b.bySite.get('erp')?.id, id2, 'missing-file 404 keeps live session in bySite');
+
+  remoteSessions.delete(id2);
+  await assert.rejects(() => b.download('erp', 'tmp/missing.csv', fakeRes), /no such session/);
+  assert.equal(b.bySite.has('erp'), false, 'session-gone 404 in download() evicts dead session');
+
+  // 3. Print session: shoot() hitting 404 on /screenshot evicts dead entry and allows reopening.
+  const print1 = await b.browser('print');
+  assert.ok(print1);
+  remoteSessions.delete(print1);
+  sessionReqLog = [];
+  await assert.rejects(() => b.shoot(), /no such session/);
+  assert.equal(b.bySite.has('print'), false, 'dead print entry evicted from bySite');
+  const printReqAfter = sessionReqLog.length;
+  await b.shoot();
+  assert.equal(sessionReqLog.length, printReqAfter, 'subsequent shoot() does not re-hit dead print session');
+
+  const print2 = await b.browser('print');
+  assert.ok(print2 && print2 !== print1, 'reopened fresh print session after eviction');
+  await b.end();
+  await drainBrowserJudgments();
 });

@@ -206,7 +206,7 @@ const close = (id: string): Promise<{ state: unknown; log: Entry[] }> => browser
 const sessionGone = (e: unknown) => e instanceof HttpError && (e.upstreamStatus === 404 || e.upstreamStatus === 410);
 
 // A websocket passed through to the service's `path`, with the key added.
-export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, path: string) {
+export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, path: string, onGone?: () => void) {
   const port = Number(u.port || (tls ? 443 : 80));
   const up = tls ? tlsConnect({ host: u.hostname, port, servername: isIP(u.hostname) ? undefined : u.hostname }) : connect(port, u.hostname);
   up.on('error', () => socket.destroy());
@@ -220,7 +220,57 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
   }
   up.write(`GET ${path} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`);
   up.write(head);
-  socket.pipe(up).pipe(socket);
+  socket.pipe(up);
+  if (!onGone) {
+    up.pipe(socket);
+    return;
+  }
+  let prefix = Buffer.alloc(0);
+  let done = false;
+  const checkStatus = (line: string) => {
+    const status = Number(/^HTTP\/\d+\.\d+\s+(\d{3})\b/.exec(line)?.[1]);
+    if (status === 404 || status === 410) {
+      try { onGone(); } catch {}
+    }
+  };
+  const onEnd = () => {
+    if (done) return;
+    done = true;
+    up.off('data', onData);
+    const buffered = prefix;
+    prefix = Buffer.alloc(0);
+    if (buffered.length) {
+      const eol = buffered.indexOf('\r\n');
+      checkStatus((eol === -1 ? buffered : buffered.subarray(0, eol)).toString('latin1'));
+      if (!socket.destroyed) socket.write(buffered);
+    }
+    if (!socket.destroyed) socket.end();
+  };
+  const onData = (chunk: Buffer) => {
+    prefix = prefix.length ? Buffer.concat([prefix, chunk]) : chunk;
+    const eol = prefix.indexOf('\r\n');
+    if (eol === -1 && prefix.length < 1024) return;
+    done = true;
+    up.off('data', onData);
+    up.off('end', onEnd);
+    const buffered = prefix;
+    prefix = Buffer.alloc(0);
+    checkStatus((eol === -1 ? buffered : buffered.subarray(0, eol)).toString('latin1'));
+    if (socket.destroyed) return;
+    const ok = socket.write(buffered);
+    if (up.readableEnded) {
+      socket.end();
+      return;
+    }
+    up.pipe(socket);
+    if (!ok) {
+      up.pause();
+      socket.once('drain', () => { if (!up.destroyed && !socket.destroyed) up.resume(); });
+    }
+  };
+  up.on('data', onData);
+  up.once('end', onEnd);
+  up.once('close', () => { prefix = Buffer.alloc(0); });
 }
 
 // ---- Websites, each person's own, in their folder beside their logins (logins.ts): by a name of theirs, the https address where they
@@ -1289,7 +1339,7 @@ async function finalizeV2Session(
         break;
       } catch (e) {
         if (!(e instanceof HttpError) || e.status === 500) throw e;
-        if (e.upstreamStatus === 404) {
+        if (sessionGone(e)) {
           remoteAvailable = false;
           sealGaps = { ...sealGaps, remoteGone: true };
           break;
@@ -1411,7 +1461,7 @@ async function finalizeV2Session(
     try {
       await browserJson('DELETE', `/sessions/${id}${sealCursors ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
     } catch (e) {
-      if (!(e instanceof HttpError && e.upstreamStatus === 404)) {
+      if (!sessionGone(e)) {
         // Keep phase: 'published' in journal so reap() retries DELETE cleanly when sealed; best-effort if seal itself failed.
         if (sealCursors) throw e;
       }
@@ -2036,7 +2086,7 @@ export class Browsers {
           openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const,
         };
         setJournal({ ...journal(), [id]: openedRec });
-        if (w && !this.cutted) {
+        if (w && !this.cutted && !this.ended) {
           b.shotPoll = setInterval(() => { void this.drain(b).catch(() => {}); }, 15_000);
           b.shotPoll.unref?.();
         }
@@ -2056,7 +2106,7 @@ export class Browsers {
         this.idle(site, b);
         return id;
       }).catch(e => {
-        if (writeback) this.release(key);
+        if (writeback && !held.get(key)?.closing) this.release(key);
         throw e;
       }).finally(() => this.opening.delete(site));
       this.opening.set(site, ready);
@@ -2187,7 +2237,15 @@ export class Browsers {
     try {
       const { had } = await this.lent(site);
       if (!had) throw new HttpError(409, `no browser on ${site} in this run: connect to it at $RF_BROWSERS/${site} first`);
-      const file = await request('GET', files(had.id, path));
+      let file: IncomingMessage;
+      try {
+        file = await request('GET', files(had.id, path));
+      } catch (e) {
+        if (sessionGone(e) && (e.upstreamStatus === 410 || /no such session|session gone/i.test(e.message))) {
+          this.evictGone(site, had.id);
+        }
+        throw e;
+      }
       try { if (this.ended) throw new HttpError(409, 'run stopped'); lender(this.inst, this.run); } catch (e) { file.destroy(); throw e; }
       file.on('data', c => (bytes += c.length));
       res.writeHead(200, { 'content-type': file.headers['content-type'] ?? 'application/octet-stream' });
@@ -2202,11 +2260,25 @@ export class Browsers {
   }
 
   // The run ended: its browsers close, and a connection still waiting for its person's browser on a website gets none.
-  end() {
+  async end() {
     this.ended = true;
+    this.cutted = false;
     this.resolveEnd();
     this.close();
-    return Promise.all([...this.closing, ...[...this.opening.values()].map(p => p.catch(() => {}))]);
+    const settled = await Promise.allSettled([
+      ...this.closing,
+      ...[...this.opening.values()].map(p => p.catch(() => {})),
+    ]);
+    if (this.bySite.size) await this.close();
+    if (this.closing.size) await Promise.all([...this.closing]);
+    const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed) throw failed.reason;
+  }
+
+  // Evict a session that the browser service reported gone (404/410) so polling stops and the next connection opens a fresh browser.
+  evictGone(site: string, id: string, skipConn?: Duplex) {
+    if (this.ended || this.bySite.get(site)?.id !== id) return;
+    void this.close(site, { skipConn, remoteGone: true }).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: (e as Error).message }));
   }
 
   private drain(b: Open): Promise<void> {
@@ -2225,6 +2297,9 @@ export class Browsers {
       await drainV2Streams(b.id, { run: this.run, site: b.site, openIndex: b.openIndex, cdpFile: b.cdpFile, hasShots: b.hasShots }, this.inst, state, {
         abortIf: () => this.ended,
       });
+    } catch (e) {
+      if (sessionGone(e)) this.evictGone(b.site, b.id);
+      throw e;
     } finally {
       b.logCursor = Math.max(b.logCursor, state.logCursor);
       b.cdpCursor = Math.max(b.cdpCursor, state.cdpCursor);
@@ -2237,7 +2312,13 @@ export class Browsers {
   async shoot() {
     await Promise.all([...this.bySite].map(async ([site, b]) => {
       if (site === PRINT) {
-        const png = await call('GET', `/sessions/${b.id}/screenshot`);
+        let png: Buffer;
+        try {
+          png = await call('GET', `/sessions/${b.id}/screenshot`);
+        } catch (e) {
+          if (sessionGone(e)) this.evictGone(site, b.id);
+          throw e;
+        }
         if (this.ended || this.inst.hole || b.shot?.equals(png)) return;
         b.shot = png;
         const file = `browser/run ${this.run} ${site} ${++this.shots}.png`;
@@ -2252,7 +2333,7 @@ export class Browsers {
   // The run's browsers, or the one on `only`, close: each leaves its request log, and one that writes its state back hands its login
   // back refreshed, unless it expired or its person signed in to it anew since the browser opened, which a stale state would
   // overwrite, and lets the next run have its person's browser there.
-  close(only?: string) {
+  close(only?: string, opts?: { skipConn?: Duplex; remoteGone?: boolean }) {
     const closing = Promise.all([...this.bySite].filter(([site]) => !only || site === only).map(async ([site, b]) => {
       const { id, email, since, writeback, file, cdpFile, openIndex, generation, siteId, source, idle, shotPoll } = b;
       this.bySite.delete(site);
@@ -2260,7 +2341,7 @@ export class Browsers {
       clearInterval(shotPoll);
       const h = writeback ? held.get(`${email} ${site}`) : undefined;
       if (h?.run === this) h.closing = true;
-      for (const [conn, on] of this.conns) if (on === site) conn.destroy();
+      for (const [conn, on] of this.conns) if (on === site && conn !== opts?.skipConn) conn.destroy();
       try {
         await b.draining?.catch(() => {});
         const cur = journal()[id] ?? {
@@ -2278,7 +2359,7 @@ export class Browsers {
           auditV2: true,
           phase: 'open' as const,
         };
-        await finalizeV2Session(id, cur, this.inst, source, true, this.decide);
+        await finalizeV2Session(id, cur, this.inst, source, !opts?.remoteGone, this.decide);
       } finally {
         if (writeback) this.release(`${email} ${site}`);
       }
@@ -2388,7 +2469,7 @@ export async function upgradeBrowser(b: Browsers, site: string, req: IncomingMes
       return;
     }
     b.connected(site, socket);
-    passUpgrade(req, socket, head, `/sessions/${id}/cdp`);
+    passUpgrade(req, socket, head, `/sessions/${id}/cdp`, () => b.evictGone(site, id, socket));
   } catch (e) {
     const status = (e as HttpError).status ?? 500;
     if (!socket.destroyed) socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\ncontent-type: text/plain\r\n\r\n${(e as Error).message}\n`);

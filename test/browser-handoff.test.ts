@@ -77,7 +77,17 @@ const service = createServer(async (req, res) => {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ url: 'https://crm.example.com/app', password: false }));
   }
   res.writeHead(404).end('{}');
-}).on('upgrade', (_req, socket) => socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n'));
+}).on('upgrade', (req, socket) => {
+  const m = /^\/sessions\/([^/]+)\/cdp$/.exec(new URL(req.url!, 'http://browser.test').pathname);
+  if (m && !openSessions.has(m[1])) {
+    // Split the status line across two writes to exercise incremental peeking in passUpgrade.
+    socket.write('HTTP/1.1 ');
+    setTimeout(() => socket.end('404 Not Found\r\ncontent-type: application/json\r\n\r\n{"error":"no such session"}'), 5);
+    return;
+  }
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n');
+  socket.end(Buffer.from([0x81, 0x02, 0x6f, 0x6b]));
+});
 
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const IDLE_MS = 2000;
@@ -649,4 +659,99 @@ test('removeHost invalidates open run browsers and destroys active CDP connectio
   assert.equal(conn.destroyed, true, 'active CDP connection is cut when an allowed host is removed');
   assert.equal(run.bySite.size, 0, 'open run browser session is closed when allowed hosts shrink');
   assert.ok(closedIds.includes(id), 'browser service session was closed');
+});
+
+test('cut() followed by end() while writeback openSession is in flight closes session and releases lock', TEST_OPTS, async () => {
+  // Case 1: cut() then end() BEFORE POST /sessions resolves.
+  openGate = Promise.withResolvers<void>();
+  openSeen = Promise.withResolvers<void>();
+  const runA = track(new Browsers(running('cut-end-mid-open-a'), 1));
+  const pA = runA.browser('crm');
+  await waitWithTimeout(openSeen.promise, 5_000, 'POST /sessions (case 1)');
+
+  runA.cut();
+  const endingA = runA.end();
+  const gate1 = openGate;
+  openGate = undefined;
+  gate1.resolve();
+
+  assert.equal(await waitWithTimeout(pA, 5_000, 'pA settle'), undefined);
+  await waitWithTimeout(endingA, 5_000, 'runA.end() settle');
+  assert.equal(runA.bySite.size, 0, 'dead mid-open entry removed from bySite');
+  assert.equal(closedIds.length, 1, 'remote session was closed after cut()+end()');
+  assert.equal(openSessions.size, 0, 'no leaked remote container');
+  assert.deepEqual(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})), [], 'journal cleaned up');
+
+  // Lock in `held` must be released immediately so another run can open right away.
+  const runB = track(new Browsers(running('cut-end-mid-open-b'), 1));
+  const t0 = Date.now();
+  const idB = await waitWithTimeout(runB.browser('crm'), FAST_BOUND_MS, 'runB acquires released writeback lock');
+  assert.ok(idB);
+  assert.ok(Date.now() - t0 < FAST_BOUND_MS);
+  await runB.end();
+
+  // Case 2: cut() -> POST /sessions resolves during drainCalls -> end() called afterwards.
+  closedIds.length = 0;
+  openGate = Promise.withResolvers<void>();
+  openSeen = Promise.withResolvers<void>();
+  const runC = track(new Browsers(running('cut-resolve-end-c'), 1));
+  const pC = runC.browser('crm');
+  await waitWithTimeout(openSeen.promise, 5_000, 'POST /sessions (case 2)');
+
+  runC.cut();
+  const gate2 = openGate;
+  openGate = undefined;
+  gate2.resolve();
+  assert.equal(await waitWithTimeout(pC, 5_000, 'pC settle after cut'), undefined);
+  assert.equal(closedIds.length, 0, 'cut() alone still defers close for reap()');
+
+  await waitWithTimeout(runC.end(), 5_000, 'runC.end() closes cut-deferred session');
+  assert.equal(runC.bySite.size, 0);
+  assert.equal(closedIds.length, 1, 'end() closed the session that resolved after cut()');
+  assert.equal(openSessions.size, 0);
+
+  const runD = track(new Browsers(running('cut-resolve-end-d'), 1));
+  const idD = await waitWithTimeout(runD.browser('crm'), FAST_BOUND_MS, 'runD acquires released writeback lock');
+  assert.ok(idD);
+  await runD.end();
+});
+
+test('upgradeBrowser hitting upstream 404 evicts dead session so subsequent upgrade opens a fresh browser and preserves 101 frames', TEST_OPTS, async () => {
+  const run = track(new Browsers(running('upgrade-404-evict'), 1));
+  const id1 = await run.browser('crm');
+  assert.ok(id1);
+  assert.equal(run.bySite.get('crm')?.id, id1);
+
+  // Simulate remote browser service restart / session expiry.
+  openSessions.delete(id1);
+
+  const readAll = (stream: PassThrough) => new Promise<Buffer>(ok => {
+    const chunks: Buffer[] = [];
+    stream.on('data', c => chunks.push(Buffer.from(c)));
+    stream.on('end', () => ok(Buffer.concat(chunks)));
+  });
+
+  const req = { headers: { host: '127.0.0.1', upgrade: 'websocket', connection: 'Upgrade' } } as IncomingMessage;
+  const sock1 = new PassThrough();
+  const resp1P = readAll(sock1);
+  await waitWithTimeout(upgradeBrowser(run, 'crm', req, sock1, Buffer.alloc(0)), 5_000, 'first upgradeBrowser');
+  const resp1 = (await waitWithTimeout(resp1P, 5_000, '404 response body')).toString('utf8');
+  assert.match(resp1, /^HTTP\/1\.1 404 Not Found\r\n/);
+  assert.match(resp1, /no such session/);
+  assert.equal(run.bySite.size, 0, 'upstream 404 evicted dead entry from bySite');
+
+  // Immediately reconnect on the same run: must open a fresh session and preserve trailing WS bytes intact.
+  const sock2 = new PassThrough();
+  const resp2P = readAll(sock2);
+  await waitWithTimeout(upgradeBrowser(run, 'crm', req, sock2, Buffer.alloc(0)), 5_000, 'second upgradeBrowser');
+  const resp2 = await waitWithTimeout(resp2P, 5_000, '101 response + trailing frame');
+  const headEnd = resp2.indexOf('\r\n\r\n');
+  assert.ok(headEnd > 0);
+  assert.match(resp2.subarray(0, headEnd).toString('latin1'), /^HTTP\/1\.1 101 Switching Protocols\r\n/);
+  assert.deepEqual(resp2.subarray(headEnd + 4), Buffer.from([0x81, 0x02, 0x6f, 0x6b]), 'coalesced binary WS frame preserved byte-for-byte');
+
+  const id2 = run.bySite.get('crm')?.id;
+  assert.ok(id2 && id2 !== id1, `opened fresh session (${id2}) after evicting dead session (${id1})`);
+  assert.equal(openSessions.has(id2), true);
+  assert.equal(readJson<Record<string, unknown>>('browsers.json', {})[id1], undefined, 'evicted session journal cleared');
 });
