@@ -2591,18 +2591,56 @@ process.on('SIGHUP', () => {
     console.error('execpolicy config reload failed; keeping previous config:', (e as Error).message);
   }
 });
+let reapRetryTimer: NodeJS.Timeout | undefined;
+let reapStopped = false;
+let reaped: Promise<unknown> | undefined;
+const REAP_RETRY_BASE_MS = Math.max(10, Number(process.env.RF_REAP_RETRY_MS ?? 5_000));
+const REAP_RETRY_MAX_MS = Math.max(REAP_RETRY_BASE_MS, Number(process.env.RF_REAP_RETRY_MAX_MS ?? 5 * 60_000));
+function scheduleReapRetry(attempt: number) {
+  if (reapStopped || !process.env.RF_BROWSER_URL) return;
+  clearTimeout(reapRetryTimer);
+  const delay = Math.min(REAP_RETRY_MAX_MS, REAP_RETRY_BASE_MS * (1 << Math.min(attempt - 1, 10)));
+  reapRetryTimer = setTimeout(async () => {
+    reapRetryTimer = undefined;
+    if (reapStopped) return;
+    try {
+      const r = await reap({ skipLive: true });
+      await r.closed;
+      if (r.failed()) scheduleReapRetry(attempt + 1);
+    } catch (e) {
+      if (e instanceof BrowserIncompatibleError) {
+        console.error('the browser service is incompatible; stopping reap retries:', e.message);
+        return;
+      }
+      console.error('the browser service: startup reap retry failed', e);
+      scheduleReapRetry(attempt + 1);
+    }
+  }, delay);
+  reapRetryTimer.unref();
+}
+
 if (!verifyOnly) {
   passAllowed();
   migrateBrowserManifests();
   await enrolFlagged();
-  if (process.env.RF_BROWSER_URL) await reap().catch(e => {
-    if (e instanceof BrowserIncompatibleError) throw e;
-    console.error('the browser service: browsers a restart left open are still open', e);
-  });
+  if (process.env.RF_BROWSER_URL) {
+    try {
+      const r = await reap();
+      reaped = r.closed;
+      void r.closed.then(() => { if (r.failed()) scheduleReapRetry(1); });
+    } catch (e) {
+      if (e instanceof BrowserIncompatibleError) throw e;
+      console.error('the browser service: browsers a restart left open are still open', e);
+      scheduleReapRetry(1);
+    }
+  }
   await reapVpns().catch(e => console.error('the tunnel service: tunnels a restart left may still be open, and VPNs fail until it answers', e));
 }
 // A stop, as an update's, cuts the runs (waker.ts stop()) and exits once what they had sent is answered and logged, within 10 s.
 process.on('SIGTERM', async () => {
+  reapStopped = true;
+  clearTimeout(reapRetryTimer);
+  reapRetryTimer = undefined;
   if (verifyOnly) process.exit();
   stop();
   await Promise.all([callsAnswered(10_000), drainWebsiteChecks(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000)]);
@@ -2611,10 +2649,15 @@ process.on('SIGTERM', async () => {
 server.listen(port, host, () => {
   if (verifyOnly) return console.log(`rollforward on http://${host}:${port}, data in ${root} (verification only)`);
   startIndexing();
-  startWaking();
+  startWaking(reaped);
+  let keepAliveRunning = false;
   if (process.env.RF_BROWSER_URL) setInterval(() => {
     lapse();
-    keepAlive().catch(e => console.error('keeping logins alive:', e));
+    if (keepAliveRunning) return;
+    keepAliveRunning = true;
+    keepAlive()
+      .catch(e => console.error('keeping logins alive:', e))
+      .finally(() => { keepAliveRunning = false; });
   }, 60_000).unref();
   // The server's OpenRouter keys, as soon as it starts, every RF_KEY_TTL_MS, and 30 s after each UTC midnight, when OpenRouter resets
   // daily limits, so calls go back to the first key at once (connections.ts serverKey()).

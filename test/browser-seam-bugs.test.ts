@@ -1,0 +1,672 @@
+import { after, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer, type IncomingMessage } from 'node:http';
+import { connect as tcpConnect, createServer as createTcpServer } from 'node:net';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { createInstance, openStore } from '../src/store.ts';
+import { startMessageStore } from '../src/message-store.ts';
+import { initSystem, readJson, rfDir, saveTree, tree, writeJson } from '../src/system.ts';
+import { authority, logins, personDir, saveLogin, secret } from '../src/logins.ts';
+import { committed } from '../src/git.ts';
+
+const TEST_OPTS = { timeout: 20_000 };
+const ALICE = 'alice@demo.test';
+const sleep = (ms: number) => new Promise(ok => setTimeout(ok, ms));
+async function waitWithTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, fail) => { timer = setTimeout(() => fail(new Error(`timed out after ${ms}ms waiting for ${label}`)), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+const cookieState = (value: string) => ({
+  cookies: [{ name: 'sid', value, domain: 'erp.example.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }],
+  origins: [],
+});
+
+let seq = 0;
+type MockSession = {
+  sealed: boolean;
+  state: unknown;
+  http: any[];
+  cdp: any[];
+  shots: any[];
+};
+const remoteSessions = new Map<string, MockSession>();
+let sealFailStatus = 0;
+let deleteFailStatus = 0;
+let defaultShotCount = 1;
+let defaultBackState: unknown = cookieState('refreshed');
+const sealGates = new Map<string, PromiseWithResolvers<void>>();
+const sealSeen = new Map<string, PromiseWithResolvers<void>>();
+const sealOrder: string[] = [];
+let activeSeals = 0;
+let maxConcurrentSeals = 0;
+let pageGate: PromiseWithResolvers<void> | undefined;
+let pageSeen: PromiseWithResolvers<void> | undefined;
+let openCount = 0;
+let pageVisits = 0;
+let upgradeMode: '101-close' | '404-split' = '101-close';
+
+const mockService = createServer(async (req, res) => {
+  const u = new URL(req.url!, 'http://127.0.0.1');
+  if (req.method === 'GET' && u.pathname === '/capabilities') {
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.4', auditV2: 2, seal: true, activity: true }));
+  }
+  if (req.method === 'GET' && u.pathname === '/sessions') {
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...remoteSessions.keys()].map(id => ({ id }))));
+  }
+  if (req.method === 'POST' && u.pathname === '/sessions') {
+    openCount++;
+    const raw = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString();
+    const body = JSON.parse(raw);
+    const id = `seam${++seq}`;
+    const shots = Array.from({ length: defaultShotCount }, (_, i) => ({
+      seq: i + 1,
+      at: '2026-11-30T10:00:01Z',
+      url: 'https://erp.example.com/app',
+      trigger: 'nav',
+      httpCursor: 1,
+      cdpCursor: 0,
+      jpeg: Buffer.from(`jpg-${i + 1}`).toString('base64'),
+    }));
+    remoteSessions.set(id, {
+      sealed: false,
+      state: defaultBackState,
+      http: [{
+        n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+        t: '2026-11-30T10:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+        path: '/app', url: 'https://erp.example.com/app', method: 'GET', effectiveMethod: 'GET',
+        methodSource: 'wire', isWrite: false, prefixBytes: 0, bodyComplete: true, decodeComplete: true,
+        completeness: { transport: 'not-read', decode: 'none', extract: 'none' }, actions: [],
+        status: 200, dispatch: 'dispatched',
+      }],
+      cdp: [],
+      shots,
+    });
+    return void res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({
+      id,
+      cdp: `/sessions/${id}/cdp`,
+      view: `/sessions/${id}/view`,
+      ...(body.audit && { shots: `/sessions/${id}/shots` }),
+      seal: `/sessions/${id}/seal`,
+      logV2: `/sessions/${id}/log`,
+      cdpLog: `/sessions/${id}/cdp-log`,
+      activity: `/sessions/${id}/view/activity`,
+    }));
+  }
+  const m = /^\/sessions\/([^/]+)(.*)$/.exec(u.pathname);
+  if (!m) return void res.writeHead(404).end('{"error":"not found"}');
+  const [, id, rest] = m;
+  const sess = remoteSessions.get(id);
+  if (!sess) return void res.writeHead(404).end('{"error":"no such session"}');
+
+  if (rest === '/seal' && req.method === 'POST') {
+    sealOrder.push(id);
+    activeSeals++;
+    maxConcurrentSeals = Math.max(maxConcurrentSeals, activeSeals);
+    try {
+      sealSeen.get(id)?.resolve();
+      await sealGates.get(id)?.promise;
+      if (sealFailStatus) return void res.writeHead(sealFailStatus).end('{"error":"seal unavailable"}');
+      sess.sealed = true;
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        sealed: true,
+        state: sess.state,
+        logCursor: sess.http.at(-1)?.n ?? 0,
+        cdpCursor: sess.cdp.at(-1)?.n ?? 0,
+        shotCursor: sess.shots.at(-1)?.seq ?? 0,
+        gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+      }));
+    } finally {
+      activeSeals--;
+    }
+  }
+  if (rest === '/log' && req.method === 'GET') {
+    const afterCursor = Number(u.searchParams.get('after') ?? '0');
+    const entries = sess.http.filter(e => e.n > afterCursor);
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      oldestCursor: sess.http[0]?.n ?? 0,
+      nextCursor: sess.http.at(-1)?.n ?? afterCursor,
+      hasMore: false,
+      dropped: 0,
+      entries,
+    }));
+  }
+  if (rest === '/cdp-log' && req.method === 'GET') {
+    const afterCursor = Number(u.searchParams.get('after') ?? '0');
+    const entries = sess.cdp.filter(e => e.n > afterCursor);
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      oldestCursor: sess.cdp[0]?.n ?? 0,
+      nextCursor: sess.cdp.at(-1)?.n ?? afterCursor,
+      hasMore: false,
+      dropped: 0,
+      entries,
+    }));
+  }
+  if (rest === '/shots' && req.method === 'GET') {
+    const afterCursor = Number(u.searchParams.get('after') ?? '0');
+    const allAfter = sess.shots.filter(s => s.seq > afterCursor);
+    const page = allAfter.slice(0, 50);
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      items: page,
+      nextSeq: page.at(-1)?.seq ?? afterCursor,
+      hasMore: allAfter.length > page.length,
+    }));
+  }
+  if (rest === '/page' && req.method === 'GET') {
+    pageVisits++;
+    pageSeen?.resolve();
+    await pageGate?.promise;
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ url: 'https://erp.example.com/app', password: false }));
+  }
+  if (rest === '' && req.method === 'DELETE') {
+    if (deleteFailStatus) return void res.writeHead(deleteFailStatus).end('{"error":"delete unavailable"}');
+    remoteSessions.delete(id);
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(
+      u.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state: sess.state, log: sess.http }),
+    );
+  }
+  res.writeHead(404).end('{"error":"not found"}');
+}).on('upgrade', (req, socket) => {
+  if (upgradeMode === '404-split') {
+    socket.write('HTTP/1.1 ');
+    setTimeout(() => socket.end('404 Not Found\r\ncontent-type: text/plain\r\n\r\ngone'), 5);
+    return;
+  }
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n');
+  setTimeout(() => socket.end(Buffer.from([0x81, 0x02, 0x6f, 0x6b])), 10);
+});
+
+await new Promise<void>(ok => mockService.listen(0, '127.0.0.1', ok));
+const servicePort = (mockService.address() as { port: number }).port;
+
+Object.assign(process.env, {
+  RF_BROWSER_URL: `http://127.0.0.1:${servicePort}`,
+  RF_BROWSER_KEY: 'seam-test-key',
+  RF_BROWSER_IDLE_MS: '2000',
+  RF_BROWSER_CLOSE_MS: '2000',
+  RF_BROWSER_FINALIZE_ATTEMPTS: '2',
+  RF_BROWSER_FINALIZE_BACKOFF_MS: '5',
+  RF_MAX_RUNS: '0',
+});
+
+const { Browsers, keepAlive, passUpgrade, readBrowserAudit, reap, upgradeBrowser } = await import('../src/browsers.ts');
+const { recover } = await import('../src/waker.ts');
+
+let root = '';
+let instSeq = 0;
+let kaClock = new Date(2028, 1, 1, 9, 0).getTime();
+
+function setupSite(extra: Record<string, unknown> = {}) {
+  mkdirSync(personDir(ALICE), { recursive: true });
+  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+    erp: {
+      url: 'https://erp.example.com/',
+      hosts: [],
+      writeback: true,
+      added: '2026-11-30T00:00:00Z',
+      profile: { what: 'ERP', category: 'company', risk: 'low', flags: [] },
+      checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } },
+      ...extra,
+    },
+  }));
+}
+
+function setupLogin(cookieVal = 'initial', keepalive?: string) {
+  saveLogin(ALICE, {
+    id: 'web:erp',
+    kind: 'website',
+    name: 'erp',
+    since: '2026-11-30T00:00:00Z',
+    offers: [{ id: 'web:erp', name: 'erp' }],
+    ...(keepalive ? { keepalive } : {}),
+  }, JSON.stringify(cookieState(cookieVal)));
+}
+
+function makeRunningInstance(label: string) {
+  const sid = `s-${++instSeq}-${label}`;
+  saveTree({ ...tree(), series: { ...tree().series, [sid]: { name: 'Seam', workspace: 'w' } } });
+  const sdir = join(root, 'series', sid);
+  startMessageStore(sdir);
+  const inst = createInstance(sid, label, ALICE);
+  writeFileSync(join(sdir, 'series.json'), JSON.stringify({
+    version: 1,
+    owner: ALICE,
+    epoch: 1,
+    since: '2026-11-30T00:00:00Z',
+    consent: { by: ALICE, at: '2026-11-30T00:00:00Z', workspace: 'w', logins: ['web:erp'], autonomous: false },
+  }));
+  inst.append('server', 'run', { run: 1, runner: ALICE, initiator: ALICE, authority: authority(inst) });
+  return inst;
+}
+
+beforeEach(() => {
+  if (root) rmSync(root, { recursive: true, force: true });
+  root = mkdtempSync(join(tmpdir(), 'rf-browsers-seam-'));
+  initSystem(root);
+  openStore(root);
+  saveTree({ workspaces: { w: { name: 'W', owners: [ALICE], members: [] } }, series: {} });
+  writeJson('users.json', { [ALICE]: { role: 'admin' } });
+  writeJson('capabilities.json', { keepalive: [ALICE] });
+  writeJson('grants.json', {
+    g1: { workspace: 'w', person: ALICE, site: 'erp', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
+  });
+  remoteSessions.clear();
+  sealFailStatus = 0;
+  deleteFailStatus = 0;
+  defaultShotCount = 1;
+  defaultBackState = cookieState('refreshed');
+  sealGates.clear();
+  sealSeen.clear();
+  sealOrder.length = 0;
+  activeSeals = 0;
+  maxConcurrentSeals = 0;
+  pageGate = undefined;
+  pageSeen = undefined;
+  openCount = 0;
+  pageVisits = 0;
+  upgradeMode = '101-close';
+  setupSite();
+  setupLogin('initial');
+});
+
+after(() => {
+  mockService.closeAllConnections();
+  mockService.close();
+  if (root) rmSync(root, { recursive: true, force: true });
+});
+
+test('B-12: passUpgrade destroys half-open downstream socket on clean upstream close (both with and without onGone)', TEST_OPTS, async () => {
+  for (const mode of ['no-onGone', 'onGone-101', 'onGone-404-split'] as const) {
+    upgradeMode = mode === 'onGone-404-split' ? '404-split' : '101-close';
+    let onGoneCalled = false;
+    const proxyClosed = Promise.withResolvers<void>();
+    const proxy = createTcpServer(sock => {
+      sock.on('close', () => proxyClosed.resolve());
+      const req = { headers: { host: '127.0.0.1', upgrade: 'websocket', connection: 'Upgrade' } } as IncomingMessage;
+      passUpgrade(req, sock, Buffer.alloc(0), '/sessions/fake/cdp', mode === 'no-onGone' ? undefined : () => { onGoneCalled = true; });
+    });
+    await new Promise<void>(ok => proxy.listen(0, '127.0.0.1', ok));
+    try {
+      // Half-open TCP client that intentionally never sends FIN back to proxy.
+      const cli = tcpConnect({ port: (proxy.address() as { port: number }).port, host: '127.0.0.1', allowHalfOpen: true });
+      const chunks: Buffer[] = [];
+      const cliEnd = Promise.withResolvers<void>();
+      cli.on('data', c => chunks.push(Buffer.from(c)));
+      cli.on('end', () => cliEnd.resolve());
+
+      await waitWithTimeout(cliEnd.promise, 3_000, `${mode} client FIN`);
+      await waitWithTimeout(proxyClosed.promise, 3_000, `${mode} proxy downstream socket close`);
+      const received = Buffer.concat(chunks);
+      if (mode === 'onGone-404-split') {
+        assert.match(received.toString('utf8'), /^HTTP\/1\.1 404 Not Found\r\n[\s\S]*gone$/);
+        assert.equal(onGoneCalled, true);
+      } else {
+        assert.ok(received.toString('latin1').startsWith('HTTP/1.1 101 Switching Protocols\r\n'));
+        assert.deepEqual(received.subarray(received.indexOf('\r\n\r\n') + 4), Buffer.from([0x81, 0x02, 0x6f, 0x6b]));
+        assert.equal(onGoneCalled, false);
+      }
+      cli.destroy();
+    } finally {
+      proxy.close();
+    }
+  }
+});
+
+test('B-21: reap() does not clobber held for duplicate writeback keys, serializes them, and never deadlocks waiters', TEST_OPTS, async () => {
+  // Case 1: published entry + open entry sharing same writeback key
+  const inst1 = makeRunningInstance('b21-pub');
+  const inst2 = makeRunningInstance('b21-open');
+  remoteSessions.set('s-pub', { sealed: true, state: null, http: [], cdp: [], shots: [] });
+  remoteSessions.set('s-open', { sealed: false, state: cookieState('from-open-reap'), http: [], cdp: [], shots: [] });
+  writeJson('browsers.json', {
+    's-pub': { inst: inst1.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'published', sealCursors: { log: 0, cdp: 0, shot: 0 } },
+    's-open': { inst: inst2.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
+  });
+
+  const gate = Promise.withResolvers<void>();
+  const seen = Promise.withResolvers<void>();
+  sealGates.set('s-open', gate);
+  sealSeen.set('s-open', seen);
+
+  const reaped = await reap();
+  await waitWithTimeout(seen.promise, 3_000, 's-open seal reached');
+  // s-pub finishes DELETE without touching held lock owned by s-open.
+  for (let i = 0; i < 40 && remoteSessions.has('s-pub'); i++) await sleep(10);
+  assert.equal(remoteSessions.has('s-pub'), false, 'published entry reclaimed immediately');
+
+  // Run 3 and Run 4 arrive while s-open is still finalizing: Run 3 MUST still wait on s-open!
+  const run3 = new Browsers(makeRunningInstance('b21-run3'), 1);
+  const run4 = new Browsers(makeRunningInstance('b21-run4'), 1);
+  let run3Opened = false;
+  const p3 = run3.browser('erp').then(id => { run3Opened = true; return id; });
+  await sleep(40);
+  assert.equal(run3Opened, false, 'Run 3 must remain blocked until s-open completes writeback');
+
+  gate.resolve();
+  await waitWithTimeout(reaped.closed, 3_000, 'reap closed');
+  const id3 = await waitWithTimeout(p3, 3_000, 'Run 3 acquired lock after s-open');
+  assert.ok(id3);
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), cookieState('from-open-reap'));
+
+  const p4 = run4.browser('erp');
+  await sleep(20);
+  defaultBackState = cookieState('from-run3');
+  await run3.end();
+  const id4 = await waitWithTimeout(p4, 3_000, 'Run 4 woke without deadlock');
+  assert.ok(id4);
+  await run4.end();
+
+  // Case 2: two open writeback entries for same key must serialize (maxConcurrentSeals === 1)
+  sealOrder.length = 0;
+  maxConcurrentSeals = 0;
+  const instA = makeRunningInstance('b21-a');
+  const instB = makeRunningInstance('b21-b');
+  remoteSessions.set('s-a', { sealed: false, state: cookieState('state-a'), http: [], cdp: [], shots: [] });
+  remoteSessions.set('s-b', { sealed: false, state: cookieState('state-b'), http: [], cdp: [], shots: [] });
+  writeJson('browsers.json', {
+    's-a': { inst: instA.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
+    's-b': { inst: instB.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
+  });
+  const gateA = Promise.withResolvers<void>();
+  const seenA = Promise.withResolvers<void>();
+  sealGates.set('s-a', gateA);
+  sealSeen.set('s-a', seenA);
+  const reaped2 = await reap();
+  await waitWithTimeout(seenA.promise, 3_000, 's-a seal started');
+  await sleep(30);
+  assert.deepEqual(sealOrder, ['s-a'], 's-b must wait until s-a finishes for same writeback key');
+  gateA.resolve();
+  await waitWithTimeout(reaped2.closed, 3_000, 'second reap closed');
+  assert.deepEqual(sealOrder, ['s-a', 's-b']);
+  assert.equal(maxConcurrentSeals, 1);
+});
+
+test('B-22: keepAlive prevents overlapping runs for same non-writeback key and does not stamp lastTurn when held', TEST_OPTS, async () => {
+  const future = new Date(kaClock + 86_400_000).toISOString();
+
+  // Part 1: non-writeback site with every: 1 taking >1m across overlapping keepAlive() calls
+  setupSite({ writeback: false, keepalive: '/app', every: 1 });
+  setupLogin('ka-seed', future);
+  pageGate = Promise.withResolvers<void>();
+  pageSeen = Promise.withResolvers<void>();
+
+  kaClock += 20 * 60_000;
+  const first = keepAlive(new Date(kaClock));
+  await waitWithTimeout(pageSeen.promise, 3_000, 'first keepAlive reached /page');
+  assert.equal(openCount, 1);
+
+  // Overlapping tick > every minutes later must skip because key is still in flight.
+  await keepAlive(new Date(kaClock + 2 * 60_000));
+  assert.equal(openCount, 1, 'overlapping keepAlive must not open second concurrent session for same key');
+  pageGate.resolve();
+  await waitWithTimeout(first, 3_000, 'first keepAlive completed');
+  pageGate = undefined;
+  pageSeen = undefined;
+
+  // Part 2: momentarily held writeback site must NOT be skipped for a full `every` interval
+  setupSite({ writeback: true, keepalive: '/app', every: 10 });
+  setupLogin('ka-wb', future);
+  const run = new Browsers(makeRunningInstance('b22-held'), 1);
+  await run.browser('erp');
+  const conn = new PassThrough();
+  assert.equal(run.connected('erp', run.bySite.get('erp')!.id, conn), true);
+
+  kaClock += 20 * 60_000;
+  const visitsBefore = pageVisits;
+  await keepAlive(new Date(kaClock));
+  assert.equal(pageVisits, visitsBefore, 'skipped while active run holds site');
+
+  conn.destroy();
+  await run.end();
+
+  // Only 1 minute later (< every=10): keepAlive must run immediately since lastTurn was not stamped while held.
+  await keepAlive(new Date(kaClock + 60_000));
+  assert.equal(pageVisits, visitsBefore + 1, 'keepAlive runs immediately once active run releases lock');
+});
+
+test('B-23: Browsers.connected checks session id and upgradeBrowser retries instead of throwing 500 TypeError', TEST_OPTS, async () => {
+  const run = new Browsers(makeRunningInstance('b23'), 1);
+  const id1 = await run.browser('erp');
+  assert.ok(id1);
+  assert.equal(run.connected('erp', 'wrong-session-id', new PassThrough()), false);
+  assert.equal(run.bySite.get('erp')?.conns, 0);
+  assert.equal(run.connected('missing-site', id1, new PassThrough()), false);
+
+  // Simulate race: first b.browser() resolves to id1 after id1 was evicted from bySite.
+  const origBrowser = run.browser.bind(run);
+  let calls = 0;
+  run.browser = (async (site: string, conn?: any) => {
+    calls++;
+    if (calls === 1) {
+      await run.close(site);
+      return id1;
+    }
+    return origBrowser(site, conn);
+  }) as typeof run.browser;
+
+  const sock = new PassThrough();
+  const chunks: Buffer[] = [];
+  const ended = Promise.withResolvers<void>();
+  sock.on('data', c => chunks.push(Buffer.from(c)));
+  sock.on('end', () => ended.resolve());
+
+  const req = { headers: { host: '127.0.0.1', upgrade: 'websocket', connection: 'Upgrade' } } as IncomingMessage;
+  await waitWithTimeout(upgradeBrowser(run, 'erp', req, sock, Buffer.alloc(0)), 3_000, 'upgradeBrowser retry');
+  await waitWithTimeout(ended.promise, 3_000, 'upgraded response');
+
+  assert.equal(calls, 2, 'upgradeBrowser retried b.browser() after connected() returned false');
+  assert.match(Buffer.concat(chunks).toString('latin1'), /^HTTP\/1\.1 101 Switching Protocols\r\n/);
+  const id2 = run.bySite.get('erp')?.id;
+  assert.ok(id2 && id2 !== id1);
+  await run.end();
+});
+
+test('B-24: finalizeV2Session retains journal on unsealed DELETE failure and salvages state when unsealed DELETE succeeds', TEST_OPTS, async () => {
+  // Part 1: seal fails (503) AND DELETE fails (503) -> must retain phase: 'published' + spool and throw
+  const inst1 = makeRunningInstance('b24-fail');
+  const b1 = new Browsers(inst1, 1);
+  const id1 = await b1.browser('erp');
+  assert.ok(id1);
+  sealFailStatus = 503;
+  deleteFailStatus = 503;
+  await assert.rejects(() => b1.close('erp'), /delete unavailable/);
+  const jAfterFail = readJson<Record<string, any>>('browsers.json', {});
+  assert.equal(jAfterFail[id1]?.phase, 'published', 'journal retained as published for reap() retry');
+  assert.equal(remoteSessions.has(id1), true, 'remote session still present until retry');
+
+  sealFailStatus = 0;
+  deleteFailStatus = 0;
+  const r = await reap();
+  await waitWithTimeout(r.closed, 3_000, 'reap retry DELETE');
+  assert.equal(remoteSessions.has(id1), false, 'reap() reclaimed orphaned remote session');
+  assert.equal(readJson<Record<string, any>>('browsers.json', {})[id1], undefined, 'journal cleaned up after DELETE ack');
+
+  // Part 2: seal fails (503) but unsealed DELETE succeeds returning { state, log } -> must salvage state!
+  setupLogin('before-unsealed-salvage');
+  defaultBackState = cookieState('salvaged-from-delete');
+  const inst2 = makeRunningInstance('b24-salvage');
+  const b2 = new Browsers(inst2, 1);
+  const id2 = await b2.browser('erp');
+  assert.ok(id2);
+  sealFailStatus = 503;
+  deleteFailStatus = 0;
+  await b2.close('erp');
+  sealFailStatus = 0;
+  assert.deepEqual(JSON.parse(secret(ALICE, 'web:erp')), cookieState('salvaged-from-delete'), 'unsealed DELETE state salvaged for writeback');
+  assert.equal(readJson<Record<string, any>>('browsers.json', {})[id2], undefined);
+});
+
+test('B-40: sessions exceeding MAX_SHOTS (120) advance recoveredShot via shotSpool.state.cursor without false drain_incomplete', TEST_OPTS, async () => {
+  defaultShotCount = 125;
+  const inst = makeRunningInstance('b40-shots');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+  await b.close('erp');
+
+  const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.integrity.ok, true);
+  assert.equal(audit.manifest.shots.length, 120);
+  assert.equal(audit.manifest.gaps.droppedShots, 5);
+  assert.equal(audit.manifest.finalCursors.shot, 125);
+  assert.equal(audit.manifest.gaps.ackGap, undefined, 'must not stamp drain_incomplete when shots were capped at MAX_SHOTS');
+});
+
+test('B-46: recover(reap().closed) waits for browser reap before committing restart-cut run artifacts', TEST_OPTS, async () => {
+  const inst = makeRunningInstance('b46-commit');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+  b.cut();
+
+  const gate = Promise.withResolvers<void>();
+  const seen = Promise.withResolvers<void>();
+  sealGates.set(id, gate);
+  sealSeen.set(id, seen);
+
+  const r = await reap();
+  await waitWithTimeout(seen.promise, 3_000, 'reap seal reached');
+  recover(r.closed);
+
+  // While reap is still blocked, the recovery commit must wait rather than commit prematurely without browser files.
+  await sleep(60);
+  assert.equal(existsSync(join(inst.dir, 'browser/run 1 erp.jsonl')), false);
+
+  gate.resolve();
+  await waitWithTimeout(r.closed, 3_000, 'reap finished');
+  await waitWithTimeout(committed(inst.id) ?? Promise.resolve(), 5_000, 'recovery commit finished');
+
+  const committedFiles = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: inst.dir, encoding: 'utf8' }).trim().split('\n');
+  assert.ok(committedFiles.includes('browser/run 1 erp.jsonl'), `recovery commit includes browser log: ${committedFiles.join(', ')}`);
+  assert.ok(committedFiles.some(f => f.startsWith('browser/') && f.endsWith('.jpg')), `recovery commit includes recovered shot: ${committedFiles.join(', ')}`);
+});
+
+test('B-32: server.ts retries transient startup reap() failures with backoff and reconciles journal once service recovers', TEST_OPTS, async t => {
+  // Prepare a data root with a restart-cut instance + journaled session
+  const srvRoot = mkdtempSync(join(tmpdir(), 'rf-b32-'));
+  t.after(() => rmSync(srvRoot, { recursive: true, force: true }));
+  initSystem(srvRoot);
+  openStore(srvRoot);
+  saveTree({ workspaces: { w: { name: 'W', owners: [ALICE], members: [] } }, series: { s1: { name: 'S1', workspace: 'w' } } });
+  writeJson('users.json', { [ALICE]: { role: 'admin' } });
+  writeJson('capabilities.json', { keepalive: [ALICE] });
+  writeJson('grants.json', {
+    g1: { workspace: 'w', person: ALICE, site: 'erp', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
+  });
+  mkdirSync(personDir(ALICE), { recursive: true });
+  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+    erp: { url: 'https://erp.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z', checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } },
+  }));
+  saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'erp', since: '2026-11-30T00:00:00Z', offers: [{ id: 'web:erp', name: 'erp' }] }, JSON.stringify(cookieState('pre-restart')));
+  const sdir = join(srvRoot, 'series', 's1');
+  startMessageStore(sdir);
+  const inst = createInstance('s1', 'b32-inst', ALICE);
+  writeFileSync(join(sdir, 'series.json'), JSON.stringify({
+    version: 1, owner: ALICE, epoch: 1, since: '2026-11-30T00:00:00Z',
+    consent: { by: ALICE, at: '2026-11-30T00:00:00Z', workspace: 'w', logins: ['web:erp'], autonomous: false },
+  }));
+  inst.append('server', 'run', { run: 1, runner: ALICE, initiator: ALICE, authority: authority(inst) });
+  writeJson('browsers.json', {
+    'leftover-b32': {
+      inst: inst.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z',
+      writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open',
+    },
+  });
+  // Restore current test process store pointer to `root`
+  initSystem(root);
+  openStore(root);
+
+  let capAttempts = 0;
+  let deletedLeftover = false;
+  const flakyService = createServer((req, res) => {
+    const u = new URL(req.url!, 'http://127.0.0.1');
+    if (u.pathname === '/capabilities') {
+      capAttempts++;
+      if (capAttempts <= 2) return void res.writeHead(503).end('{"error":"starting up"}');
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.4', auditV2: 2, seal: true, activity: true }));
+    }
+    if (u.pathname === '/sessions' && req.method === 'GET') {
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(deletedLeftover ? [] : [{ id: 'leftover-b32' }]));
+    }
+    if (u.pathname === '/sessions/leftover-b32/seal' && req.method === 'POST') {
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        sealed: true, state: cookieState('recovered-after-retry'), logCursor: 0, cdpCursor: 0, shotCursor: 0,
+        gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+      }));
+    }
+    if (u.pathname === '/sessions/leftover-b32' && req.method === 'DELETE') {
+      deletedLeftover = true;
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ deleted: true }));
+    }
+    res.writeHead(404).end('{}');
+  });
+  await new Promise<void>(ok => flakyService.listen(0, '127.0.0.1', ok));
+  const probe = createServer();
+  await new Promise<void>(ok => probe.listen(0, '127.0.0.1', ok));
+  const srvPort = (probe.address() as { port: number }).port;
+  await new Promise<void>(ok => probe.close(() => ok()));
+
+  const proc = spawn(process.execPath, [join(import.meta.dirname, '../src/server.ts'), srvRoot, String(srvPort)], {
+    env: {
+      ...process.env,
+      RF_BROWSER_URL: `http://127.0.0.1:${(flakyService.address() as { port: number }).port}`,
+      RF_BROWSER_KEY: 'b32-key',
+      RF_PUBLIC_URL: `http://127.0.0.1:${srvPort}`,
+      RF_OIDC_ISSUER: 'https://login.test',
+      RF_OIDC_CLIENT_ID: 'client',
+      RF_REAP_RETRY_MS: '60',
+      RF_REAP_RETRY_MAX_MS: '240',
+      RF_MAX_RUNS: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(async () => {
+    if (proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await once(proc, 'exit');
+    }
+    flakyService.closeAllConnections();
+    flakyService.close();
+  });
+
+  const ready = new Promise<void>((ok, fail) => {
+    proc.stdout!.on('data', d => String(d).includes('rollforward on') && ok());
+    proc.on('exit', code => fail(new Error(`server exited early with ${code}`)));
+  });
+  await waitWithTimeout(ready, 5_000, 'server listening despite initial 503');
+  assert.equal(capAttempts >= 1, true);
+
+  // Wait for bounded exponential backoff retry to succeed and clean up browsers.json.
+  for (let i = 0; i < 60; i++) {
+    const j = JSON.parse(readFileSync(join(srvRoot, '.rf', 'browsers.json'), 'utf8'));
+    if (deletedLeftover && Object.keys(j).length === 0) break;
+    await sleep(50);
+  }
+  assert.equal(capAttempts >= 3, true, `expected >= 3 capability attempts (got ${capAttempts})`);
+  assert.equal(deletedLeftover, true, 'leftover remote session reaped after transient outage recovered');
+  assert.deepEqual(JSON.parse(readFileSync(join(srvRoot, '.rf', 'browsers.json'), 'utf8')), {}, 'journal cleared after retry');
+  assert.equal(existsSync(join(inst.dir, 'browser/run 1 erp.jsonl')), true, 'browser audit log exported on retry');
+
+  // Also verify reap({ skipLive: true }) leaves live sessions opened by this process untouched.
+  const liveRun = new Browsers(makeRunningInstance('b32-live'), 1);
+  const liveId = await liveRun.browser('erp');
+  assert.ok(liveId);
+  remoteSessions.set('orphan-other', { sealed: false, state: null, http: [], cdp: [], shots: [] });
+  const rSkip = await reap({ skipLive: true });
+  await waitWithTimeout(rSkip.closed, 3_000, 'reap skipLive');
+  assert.equal(remoteSessions.has(liveId), true, 'live session untouched by skipLive reap');
+  assert.equal(remoteSessions.has('orphan-other'), false, 'orphan session still reaped by skipLive reap');
+  await liveRun.end();
+});

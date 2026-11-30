@@ -1369,7 +1369,7 @@ export function migrateWakes() {
 
 // Recovery accounts for the captured executor and resumes only a still-valid captured authority.
 // No git runs at startup, so interrupted commit locks can be removed.
-export function recover() {
+export function recover(after?: Promise<unknown>) {
   migrateWakes();
   // A deletion a restart cut is done: what's left of its folder goes.
   const t = tree();
@@ -1377,6 +1377,7 @@ export function recover() {
   // Prune any pending wakes targeting instances that are already closed (including legacy abandoned).
   const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && i.doc.status === 'closed').map(i => i.id));
   if (terminal.length) cancelWakes(terminal);
+  const wait = after?.catch(() => {});
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => !i.hole)) {
     for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock', 'refs/rf/staged']) rmSync(join(inst.dir, '.git', f), { force: true });
     if (inst.doc.status !== 'open') continue;
@@ -1389,7 +1390,7 @@ export function recover() {
       const held = Math.max(inst.log.findLast(e => e.op === 'authority')?.seq ?? 0, inst.log.findLast(e => e.op === 'interrupt')?.seq ?? 0);
       const lease = run.authority as Authority | undefined;
       if (lease?.autonomous && ownerOf(inst).consent?.autonomous && sameAuthority(inst, lease) && (held < run.seq || pending(inst, held).length)) inst.append('server', 'wake', { reason: `A restart cut run ${run.run}; carry on`, from: 'server', cause: done.seq, initiator: run.initiator, authority: lease, recovery: { run: run.run, reason: CUT.restart } });
-      commit(inst.id, AGENT, `Run ${run.run}: ${CUT.restart}`).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
+      commit(inst.id, AGENT, `Run ${run.run}: ${CUT.restart}`, wait).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
     }
     kick(inst);
   }
@@ -1420,8 +1421,8 @@ changes.on('login', (email: string, id: string, name: string) => {
   }
 });
 
-export function startWaking() {
-  recover();
+export function startWaking(after?: Promise<unknown>) {
+  recover(after);
   fire();
   setInterval(fire, Number(process.env.RF_WAKE_TICK_MS ?? 60_000)).unref();
 }
