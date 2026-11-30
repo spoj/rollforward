@@ -364,7 +364,7 @@ function websiteEpoch(email: string, site: string, w = websitesOf(email)[site]):
 
 function loginEpoch(email: string, site: string, login = logins(email).find(l => l.id === `web:${site}`), w = websitesOf(email)[site]): string | undefined {
   const we = websiteEpoch(email, site, w);
-  return we && JSON.stringify([we, signInGenerations.get(`${email} ${site}`) ?? 0, login?.since ?? null, Boolean(login?.expired)]);
+  return we && JSON.stringify([we, signInGenerations.get(`${email} ${site}`) ?? 0, login?.since ?? null]);
 }
 
 const signInTimers = new Map<string, { wipe?: ReturnType<typeof setTimeout>; sweep?: ReturnType<typeof setTimeout> }>();
@@ -2096,7 +2096,7 @@ export class Browsers {
       const w = website(email, site), epoch = loginEpoch(email, site, login);
       if (had && (had.rec.email !== email || had.epoch !== epoch)) throw new HttpError(409, `this run's browser on ${site} has a superseded login`);
       const via = await vpnVia(email, w), current = use(this.inst, this.run, `web:${site}`), latest = website(email, site);
-      if (this.ended || current.email !== email || loginEpoch(email, site, current.login) !== epoch) throw new HttpError(409, `this run's login to ${site} changed while connecting`);
+      if (this.ended || current.email !== email || current.login.expired || loginEpoch(email, site, current.login) !== epoch) throw new HttpError(409, `this run's login to ${site} changed while connecting`);
       if (this.bySite.get(site) !== had) return this.lent(site, quiet);
       if (!approved(site, email, tree().series[this.inst.seriesId]?.workspace)) throw Object.assign(new HttpError(403, `${email}'s grant to use ${site} was revoked; this run goes on without it`), { refused: true });
       if (had) {
@@ -2145,7 +2145,7 @@ export class Browsers {
         if (loginEpoch(email, site) !== epoch) return false;
         try {
           const cur = use(this.inst, this.run, `web:${site}`);
-          return cur.email === email && approved(site, email, tree().series[this.inst.seriesId]?.workspace);
+          return cur.email === email && !cur.login.expired && approved(site, email, tree().series[this.inst.seriesId]?.workspace);
         } catch (e) {
           if (e instanceof HttpError) return false;
           throw e;
@@ -2468,7 +2468,7 @@ export async function keepAlive(now?: Date) {
     const epoch = loginEpoch(email, site, login, w);
     const current = () => {
       const p = asPerson(email), after = logins(email).find(l => l.id === login.id);
-      return !!p && can(p, 'keepalive') && loginEpoch(email, site, after) === epoch && (after?.keepalive ?? '') > nowIso() && approved(site, email);
+      return !!p && can(p, 'keepalive') && !after?.expired && loginEpoch(email, site, after) === epoch && (after?.keepalive ?? '') > nowIso() && approved(site, email);
     };
     if (!current()) continue;
     const other = leases.get(key);
