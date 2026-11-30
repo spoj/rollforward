@@ -810,3 +810,53 @@ test('A2-16: bad-release bookkeeping write failure (ENOSPC) still rolls back and
     'restarted rollforward service during rollback',
   );
 });
+
+test('T2-3: pre-deploy systemctl stop failure does not blacklist target or run rollback checkout', () => {
+  const stopFailHome = mkdtempSync(join(tmp, 't23-stop-fail-'));
+  const hook = `
+    import cp from 'node:child_process';
+    import fs from 'node:fs';
+    import timers from 'node:timers/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const commands = [];
+    const exists = fs.existsSync;
+    fs.existsSync = p => String(p).includes('/.agent/') || exists(p);
+    cp.execFileSync = (cmd, args) => {
+      commands.push([cmd, ...args]);
+      if (cmd === 'systemctl' && args.includes('stop')) throw Error('transient dbus timeout');
+      if (cmd === 'systemctl') return '';
+      if (cmd !== 'git') throw Error('unexpected command: ' + cmd);
+      if (args[0] === 'describe') return 'v0.5.0';
+      if (args[0] === 'ls-tree') return 'agent/Containerfile';
+      if (args[0] === 'show') return fs.readFileSync(${JSON.stringify(join(app, 'agent', 'Containerfile'))});
+      if (['diff', 'fetch'].includes(args[0])) return '';
+      throw Error('unexpected git command: ' + args);
+    };
+    timers.setTimeout = async () => {};
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/releases')) return Response.json([{ tag_name: 'v0.5.1', body: 'Urgent: ok', html_url: 'mock' }]);
+      if (s.includes('/check-runs')) return Response.json({ check_runs: [{ status: 'completed', conclusion: 'success' }] });
+      throw Error('unexpected fetch: ' + s);
+    };
+    syncBuiltinESMExports();
+    process.on('exit', () => console.log('T23_RESULT ' + JSON.stringify({ commands })));
+  `;
+  const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, join(app, 'scripts', 'update.ts'), 'http://health.test/'], {
+    cwd: app, env: { ...process.env, HOME: stopFailHome }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, 'update exits non-zero when systemctl stop fails');
+  assert.match(result.stdout, /v0\.5\.1 failed: transient dbus timeout/);
+  assert.equal(existsSync(join(stopFailHome, '.local', 'state', 'rollforward-update.json')), false, 'must NOT blacklist untried target on pre-deploy stop failure');
+  const report = JSON.parse(result.stdout.match(/T23_RESULT (.*)/)![1]);
+  assert.deepEqual(
+    report.commands.filter((c: string[]) => c[0] === 'git' && c[1] === 'checkout'),
+    [],
+    'must not touch git checkout when stop fails',
+  );
+  assert.ok(
+    report.commands.some((c: string[]) => c[0] === 'systemctl' && c.includes('restart') && c.includes('rollforward')),
+    'restarts rollforward so service is not left drained',
+  );
+});

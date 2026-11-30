@@ -120,8 +120,9 @@ async function drain() {
 
 // The checkout at `to`, with what changed since `from` installed, and the server started on it. It stops first, so the old process
 // never serves the new files; the runs it cuts end as aborted, and their instances are woken to carry on as it starts.
-function move(from: string, to: string) {
+function move(from: string, to: string, onDeployStart?: () => void) {
   sh('systemctl', '--user', 'stop', 'rollforward');
+  onDeployStart?.();
   sh('git', 'checkout', '-q', '--detach', to);
   if (changed(from, to, 'package-lock.json')) sh('npm', 'ci', '--omit=dev', '--no-audit', '--no-fund', '--offline');
   sh('systemctl', '--user', 'start', 'rollforward');
@@ -160,8 +161,9 @@ try {
 const urgent = releases.slice(0, releases.findIndex((r: any) => r.tag_name === target) + 1).find((r: any) => /^Urgent:/m.test(r.body ?? ''));
 if (urgent) console.log(`${urgent.tag_name} is urgent: the runs going are cut`);
 else await drain();
+let deployStarted = false;
 try {
-  move(current, target);
+  move(current, target, () => { deployStarted = true; });
   if (await answers()) {
     console.log(`on ${target}`);
     // Only this image and the one before, for a person's move back, are kept; one that won't go, as one a stray mount holds,
@@ -172,11 +174,16 @@ try {
   console.log(`${target} didn't answer ${health}`);
 } catch (e) {
   console.log(`${target} failed: ${(e as Error).message}`);
+  if (!deployStarted) {
+    // Failed before touching checkout (e.g. systemctl stop): do not blacklist target, ensure service isn't left drained.
+    try { sh('systemctl', '--user', 'restart', 'rollforward'); } catch {}
+    process.exit(1);
+  }
 }
 // Recorded first, so a way back that fails too doesn't try that release again at the next tick.
 try {
   mkdirSync(dirname(state), { recursive: true });
-  writeFileSync(state, JSON.stringify({ bad: [...bad, target] }));
+  writeFileSync(state, JSON.stringify({ bad: [...new Set([...bad, target])] }));
 } catch (e) {
   console.log(`recording bad release ${target} failed: ${(e as Error).message}`);
 }
