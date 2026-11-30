@@ -170,7 +170,7 @@ after(async () => {
 
 test("after each tool call, offline print browsers are shot unless their page looks the same, kept read-only and logged", async () => {
   const inst = running('2026-11', [], 2), browsers = new Browsers(inst, 2);
-  browsers.bySite.set('print', { id: 'b1', email: '', since: '', writeback: false, file: 'browser/run 2 print.jsonl', generation: 0, conns: 0, internal: [] });
+  browsers.bySite.set('print', { id: 'b1', rec: { inst: inst.id, run: 2, site: 'print', email: '', since: '', writeback: false, file: 'browser/run 2 print.jsonl', generation: 0, openIndex: 1, auditV2: true, phase: 'open' }, hasShots: false, conns: 0, internal: [], allowed: [], shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } });
   await browsers.shoot();
   await browsers.shoot();
   page = Buffer.from('page 2');
@@ -186,7 +186,7 @@ test("the agent says a website signed it out: its runner's login is marked expir
   sites({ erp: { url: 'https://erp.example.com', hosts: [], writeback: true } });
   saveLogin(alice, erp, '{}');
   const inst = running('2026-12', ['web:erp']), browsers = new Browsers(inst, 1);
-  browsers.bySite.set('erp', { id: 'b1', email: alice, since: '', writeback: true, file: 'browser/run 1 erp.jsonl', conns: 0 });
+  browsers.bySite.set('erp', { id: 'b1', rec: { inst: inst.id, run: 1, site: 'erp', email: alice, since: '', writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, openIndex: 1, auditV2: true, phase: 'open' }, hasShots: false, conns: 0, internal: [], allowed: [], shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } });
   assert.equal(await browsers.expire('erp'), `recorded: erp signed ${alice} out; they sign in to it again on the Logins page, and the instance carries on`);
   assert.equal(logins(alice).find(l => l.id === 'web:erp')!.expired, true);
   assert.deepEqual(inst.log.filter(e => e.op === 'expired').map(e => [e.by, e.run, e.login, e.name, e.runner]), [['server', 1, 'web:erp', 'erp', alice]], 'logged, so the instance carries on once they sign in again');
@@ -197,7 +197,7 @@ test("the agent says a website signed it out: its runner's login is marked expir
 
 test('an answer of the browser service that is no JSON, as a proxy in front of it may give, fails that call alone', async () => {
   const inst = running('2027-01', [], 3), browsers = new Browsers(inst, 3);
-  browsers.bySite.set('print', { id: 'gone', email: '', since: '', writeback: false, file: 'browser/run 3 print.jsonl', generation: 0, conns: 0, internal: [] });
+  browsers.bySite.set('print', { id: 'gone', rec: { inst: inst.id, run: 3, site: 'print', email: '', since: '', writeback: false, file: 'browser/run 3 print.jsonl', generation: 0, openIndex: 1, auditV2: true, phase: 'open' }, hasShots: false, conns: 0, internal: [], allowed: [], shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } });
   await assert.rejects(browsers.shoot(), (e: { status: number; message: string }) => e.status === 502 && e.message.startsWith('browser service: 404 page'));
 });
 

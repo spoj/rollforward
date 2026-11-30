@@ -28,7 +28,7 @@ const service = createServer(async (req, res) => {
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'fake-browser', RF_TUNNEL_URL: base });
-const { addSite, keepAlive, removeSite, setSite, websitesOf } = await import('../src/browsers.ts');
+const { addSite, endSignIn, keepAlive, removeSite, setSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
 const { revoke } = await import('../src/grants.ts');
 after(() => new Promise<void>(ok => service.close(() => ok())));
 beforeEach(t => {
@@ -100,3 +100,29 @@ for (const expired of [false, true]) test(`valid keepalive ${expired ? 'marks a 
   if (expired) assert.equal(readFileSync(file, 'utf8'), before);
   else assert.notEqual(readFileSync(file, 'utf8'), before);
 });
+
+for (const kind of ['concurrent sign-in', 'same-url replacement'] as const) {
+  test(`T2-2: keepAlive aborts mid-turn on ${kind} (generation bump)`, { timeout: 5000 }, async t => {
+    await setup();
+    gate = { path: 'GET /sessions/portal/page', seen: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+    const keeping = keepAlive(new Date(turn));
+    t.after(async () => { gate?.release.resolve(); await keeping; });
+    await gate.seen.promise;
+    let signInId: string | undefined;
+    if (kind === 'concurrent sign-in') {
+      signInId = await startSignIn(email, 'portal', '');
+    } else {
+      await removeSite(email, 'portal');
+      await addSite(email, 'portal', 'https://portal.review.test/');
+      saveLogin(email, { id: 'web:portal', kind: 'website', name: 'portal', since: 'original-portal', keepalive: new Date(Date.now() + 7 * 86_400_000).toISOString(), offers: [{ id: 'web:portal', name: 'portal' }] }, JSON.stringify({ cookies: [{ domain: 'portal.review.test', value: 'original' }], origins: [] }));
+      writeJson('grants.json', { portal: { workspace: 'w', person: email, site: 'portal', at: '', reason: 'work', state: 'approved' } });
+    }
+    const file = join(personDir(email), 'web:portal.sealed'), before = readFileSync(file, 'utf8');
+    gate.release.resolve();
+    await keeping;
+    if (signInId) await endSignIn(email, signInId, false).catch(() => {});
+    assert.equal(readFileSync(file, 'utf8'), before, 'stale keepalive must not overwrite sealed state after generation bump');
+    assert.equal(JSON.parse(secret(email, 'web:portal')).cookies[0].value, 'original');
+    assert.equal(Boolean(logins(email).find(l => l.id === 'web:portal')?.expired), false);
+  });
+}

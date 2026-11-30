@@ -971,3 +971,20 @@ test('A2-18: keepAlive checks live current clock so slow earlier work past deadl
   assert.deepEqual(JSON.parse(secret(ALICE, 'web:slow1')), cookieState('slow1-orig'), 'slow1 must NOT be saved once real clock passed its deadline');
   assert.deepEqual(JSON.parse(secret(ALICE, 'web:late2')), cookieState('late2-orig'), 'late2 login untouched');
 });
+
+test('T2-2: Browsers.lent() catches site replacement under the same name (added or url change with identical login.since and generation)', TEST_OPTS, async () => {
+  for (const patch of [{ added: '2026-12-01T00:00:00Z' }, { url: 'https://erp-other.example.com/' }]) {
+    setupSite();
+    setupLogin('initial');
+    const inst = makeRunningInstance('t22-lent-replace');
+    const run = new Browsers(inst, 1);
+    const id = await run.browser('erp');
+    assert.ok(id);
+    assert.equal((await run.lent('erp')).had?.id, id);
+
+    // Replace site entry under the same name while keeping generation, login.since, and series authority intact.
+    setupSite(patch);
+    await assert.rejects(run.lent('erp'), (e: any) => e.status === 409 && /superseded/.test(e.message));
+    await run.end();
+  }
+});

@@ -355,8 +355,18 @@ function website(email: string, name: string): Website {
 // it. It is sealed with their login as they save it, and used again when they sign in again without a new one; never sent for a
 // run's browser.
 
-type SignIn = { email: string; site: string; name: string; token?: string; since: number; expires: number; website: Website; websiteGeneration?: number; generation: number; loginSince?: string; saving?: boolean };
+type SignIn = { email: string; site: string; name: string; token?: string; since: number; expires: number; website: Website; epoch: string; generation: number; saving?: boolean };
 const signIns = new Map<string, SignIn>(), signInGenerations = new Map<string, number>();
+
+function websiteEpoch(email: string, site: string, w = websitesOf(email)[site]): string | undefined {
+  return w && JSON.stringify([rfDir(), w.url, w.added, w.via ?? '', w.generation ?? 0, websiteGenerations.get(`${email} ${site}`) ?? 0]);
+}
+
+function loginEpoch(email: string, site: string, login = logins(email).find(l => l.id === `web:${site}`), w = websitesOf(email)[site]): string | undefined {
+  const we = websiteEpoch(email, site, w);
+  return we && JSON.stringify([we, signInGenerations.get(`${email} ${site}`) ?? 0, login?.since ?? null, Boolean(login?.expired)]);
+}
+
 const signInTimers = new Map<string, { wipe?: ReturnType<typeof setTimeout>; sweep?: ReturnType<typeof setTimeout> }>();
 const MAX_TIMEOUT_MS = 0x7fffffff;
 function signInGraceMs() {
@@ -396,15 +406,14 @@ function trackSignIn(id: string, signing: SignIn) {
 }
 
 function currentSignIn(s: SignIn) {
-  const key = `${s.email} ${s.site}`, w = websitesOf(s.email)[s.site];
-  if (!w || w.url !== s.website.url || w.via !== s.website.via || w.header !== s.website.header || w.added !== s.website.added || websiteGenerations.get(key) !== s.websiteGeneration || signInGenerations.get(key) !== s.generation || logins(s.email).find(l => l.id === `web:${s.site}`)?.since !== s.loginSince)
+  const w = websitesOf(s.email)[s.site];
+  if (!w || w.header !== s.website.header || loginEpoch(s.email, s.site) !== s.epoch)
     throw new HttpError(409, 'This sign-in was superseded; sign in again.');
   return w;
 }
 
 export async function startSignIn(email: string, site: string, given: string, caller?: Me, recheck?: () => void): Promise<string> {
   const w = website(email, site), kept = `web:${site}.header`, key = `${email} ${site}`;
-  const websiteGeneration = websiteGenerations.get(key), loginSince = logins(email).find(l => l.id === `web:${site}`)?.since;
   let token;
   if (w.header) {
     token = given.trim() || (existsSync(join(personDir(email), `${kept}.sealed`)) ? secret(email, kept) : '');
@@ -415,7 +424,7 @@ export async function startSignIn(email: string, site: string, given: string, ca
   signInGenerations.set(key, generation);
   changes.emit('change', 'tree');
   const ttl_s = Number(process.env.RF_SIGNIN_S ?? 600), since = Date.now();
-  const signing: SignIn = { email, site, name: site, token, since, expires: since + ttl_s * 1000, website: w, websiteGeneration, generation, loginSince };
+  const signing: SignIn = { email, site, name: site, token, since, expires: since + ttl_s * 1000, website: w, epoch: loginEpoch(email, site)!, generation };
   await checkHost(new URL(w.url).hostname, !!w.via);
   const via = await vpnVia(email, w, caller);
   recheck?.();
@@ -495,12 +504,12 @@ export async function setSite(by: Me, name: string, change: Record<string, unkno
     onMutated?.();
   }
   if (change.internal === undefined) return;
-  const next = website(person, name), let_ = change.internal === true || change.internal === 'true', siteKey = `${person} ${name}`, beforeGen = websiteGenerations.get(siteKey);
+  const next = website(person, name), let_ = change.internal === true || change.internal === 'true', beforeEpoch = websiteEpoch(person, name);
   const candidates = [...new Set([...reached(next), ...Object.keys(next.checks ?? {})])].filter(h => !throughVpn(next, h) && !h.startsWith('*.'));
   const hosts = let_ ? (await Promise.all(candidates.map(async h => await resolvesInternal(h) && h))).filter(h => h) as string[] : candidates.filter(h => letIn()[h]);
   recheck?.();
   const latest = website(person, name);
-  if (latest.url !== next.url || latest.via !== next.via || latest.added !== next.added || (latest.generation ?? 0) !== (next.generation ?? 0) || websiteGenerations.get(siteKey) !== beforeGen)
+  if (websiteEpoch(person, name) !== beforeEpoch)
     throw new HttpError(409, `${name} changed while updating internal access; retry`);
   const effective = let_ ? hosts.filter(h => !throughVpn(latest, h) && (reached(latest).includes(h) || latest.checks?.[h]?.verdict === 'internal')) : hosts;
   setLetIn(effective, by.email, let_);
@@ -602,13 +611,13 @@ export function removeSite(email: string, name: string): Promise<void> {
 // Admins may override a host verdict, including an exact internal host for everyone's websites.
 export async function allowHost(by: Me, site: string, host: string, email = by.email, recheck?: () => void, expectedRev?: string) {
   if (by.role !== 'admin') throw new HttpError(403, 'admins allow website hosts');
-  const before = website(email, site), h = host.trim().toLowerCase(), beforeId = siteIdentity(before), siteKey = `${email} ${site}`, beforeSiteGen = websiteGenerations.get(siteKey);
+  const before = website(email, site), h = host.trim().toLowerCase(), beforeEpoch = websiteEpoch(email, site);
   if (expectedRev !== undefined) assertWaitingDecision(site, before, h, expectedRev);
   const routed = throughVpn(before, h), inside = !routed && await resolvesInternal(h);
   await checkHost(h, routed || inside);
   recheck?.();
   const w = website(email, site);
-  if (siteIdentity(w) !== beforeId || w.via !== before.via || (w.generation ?? 0) !== (before.generation ?? 0) || websiteGenerations.get(siteKey) !== beforeSiteGen)
+  if (websiteEpoch(email, site) !== beforeEpoch)
     throw new HttpError(409, `${site} was replaced or changed while deciding ${h}; retry`);
   if (expectedRev !== undefined) assertWaitingDecision(site, w, h, expectedRev);
   changeWebsite(email, site, { hosts: [...new Set([...w.hosts, h])], checks: { ...w.checks, [h]: { verdict: 'pass', why: 'An admin allowed it.' } } });
@@ -628,13 +637,13 @@ export async function allowHost(by: Me, site: string, host: string, email = by.e
 // Admins may keep a high-risk or internal host blocked so it stays refused and leaves Waiting on you.
 export async function refuseHost(by: Me, site: string, host: string, email = by.email, recheck?: () => void, expectedRev?: string) {
   if (by.role !== 'admin') throw new HttpError(403, 'admins decide website hosts');
-  const before = website(email, site), h = host.trim().toLowerCase(), beforeId = siteIdentity(before), siteKey = `${email} ${site}`, beforeSiteGen = websiteGenerations.get(siteKey);
+  const before = website(email, site), h = host.trim().toLowerCase(), beforeEpoch = websiteEpoch(email, site);
   if (expectedRev !== undefined) assertWaitingDecision(site, before, h, expectedRev);
   if (!h || h.startsWith('*.')) throw new HttpError(400, `${h || '(empty)'}: name an exact host to keep blocked`);
   if (!Object.hasOwn(before.checks ?? {}, h)) await checkHost(h, true);
   recheck?.();
   const w = website(email, site);
-  if (siteIdentity(w) !== beforeId || w.via !== before.via || (w.generation ?? 0) !== (before.generation ?? 0) || websiteGenerations.get(siteKey) !== beforeSiteGen)
+  if (websiteEpoch(email, site) !== beforeEpoch)
     throw new HttpError(409, `${site} was replaced or changed while deciding ${h}; retry`);
   if (expectedRev !== undefined) assertWaitingDecision(site, w, h, expectedRev);
   if (reached(w).some(p => covers(p, h))) throw new HttpError(409, `${site} already reaches ${h}`);
@@ -745,26 +754,44 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
 // connection is open while another run or a keepalive waits for it, and hands its login back refreshed, unless its person signed out
 // or signed in to it anew meanwhile. Elsewhere each run's browser starts from the login as its person saved it, and nothing comes back.
 
-// The run holding each person's browser on a website that writes its state back, by person and website, or none for a keepalive's
-// turn or a browser a restart left, and its release.
-type Held = { run?: Browsers; by?: string; released: Promise<void>; release(): void; waiters: number; closing?: boolean; nudge?: () => boolean };
-const held = new Map<string, Held>();
-const reapHolds = new Map<string, Held>();
-function hold(extra: Partial<Pick<Held, 'run' | 'by' | 'closing' | 'nudge'>> = {}): Held {
-  let release!: () => void;
-  const released = new Promise<void>(ok => { release = ok; });
-  return { ...extra, released, release, waiters: 0 };
+// Exclusive writeback lease per person and website: owned by a run's Browsers, a keepalive turn, or startup restart recovery.
+type LeaseOwner = Browsers | 'restart' | 'keepalive';
+class WritebackLease {
+  key: string; owner: LeaseOwner; nudge?: () => boolean; released: Promise<void>;
+  private resolveRelease: () => void; waiters = 0; closing = false;
+  constructor(key: string, owner: LeaseOwner, nudge?: () => boolean) {
+    this.key = key; this.owner = owner; this.nudge = nudge;
+    ({ promise: this.released, resolve: this.resolveRelease } = Promise.withResolvers<void>());
+  }
+  release() { if (leases.get(this.key) === this) leases.delete(this.key); this.resolveRelease(); }
 }
-function releaseReapHold(key: string) {
-  const h = reapHolds.get(key);
-  if (!h) return;
-  reapHolds.delete(key);
-  if (held.get(key) === h) held.delete(key);
-  h.release();
+const leases = new Map<string, WritebackLease>();
+function tryTakeLease(key: string, owner: LeaseOwner, nudge?: () => boolean) {
+  if (leases.has(key)) return undefined;
+  const lease = new WritebackLease(key, owner, nudge);
+  leases.set(key, lease);
+  return lease;
+}
+async function waitForLease(lease: WritebackLease, signal?: AbortSignal, conn?: Duplex) {
+  if (signal?.aborted || conn?.destroyed) return;
+  lease.waiters++;
+  lease.nudge?.();
+  const racers: Promise<void>[] = [lease.released];
+  let onAbort: (() => void) | undefined, onClose: (() => void) | undefined;
+  try {
+    if (signal) racers.push(new Promise<void>(ok => { if (signal.aborted) return ok(); onAbort = ok; signal.addEventListener('abort', ok, { once: true }); }));
+    if (conn) racers.push(new Promise<void>(ok => { if (conn.destroyed) return ok(); onClose = ok; conn.once('close', ok); }));
+    await (racers.length === 1 ? lease.released : Promise.race(racers));
+  } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    if (conn && onClose) conn.off('close', onClose);
+    lease.waiters--;
+  }
 }
 export function releaseReapHolds() {
-  for (const key of [...reapHolds.keys()]) releaseReapHold(key);
+  for (const lease of [...leases.values()]) if (lease.owner === 'restart') lease.release();
 }
+const needsWritebackHold = (b: Opened | undefined) => Boolean(b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone);
 const IDLE_MS = Number(process.env.RF_BROWSER_IDLE_MS ?? 5 * 60_000);
 
 // The runs' browsers open on the service, by id, in .rf/browsers.json, so those a restart cut from their runs still leave what
@@ -1045,139 +1072,103 @@ function v2ShotRelPath(b: Pick<Opened, 'run' | 'site' | 'openIndex'>, seq: numbe
   return `browser/run ${b.run} ${b.site}${idx} s${seq}.jpg`;
 }
 
+type DrainState = { logCursor: number; cdpCursor: number; shotCursor: number; shotState: ShotSpoolState };
+
+async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCursor'>(
+  state: DrainState, key: K,
+  opts: { path: (c: number) => string; target?: number; tolerate404: boolean; shouldStop: () => boolean; consume: (page: any, c: number) => { cursor: number; count: number } },
+) {
+  if (opts.target !== undefined && opts.target <= state[key]) return;
+  for (;;) {
+    if (opts.shouldStop()) return;
+    let page: any;
+    try { page = await browserJson('GET', opts.path(state[key]), undefined, 5_000); }
+    catch (e) {
+      if (opts.tolerate404 && e instanceof HttpError && e.upstreamStatus === 404 && !(opts.target !== undefined && opts.target > state[key])) break;
+      throw e;
+    }
+    const prev = state[key], { cursor, count } = opts.consume(page, prev);
+    state[key] = cursor;
+    if (!page?.hasMore || (count === 0 && cursor <= prev)) break;
+  }
+}
+
+const consumeJsonlPage = (filePath: string) => (page: any, cursor: number) => {
+  const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
+  const next = typeof page?.nextCursor === 'number' ? page.nextCursor : 0;
+  cursor = entries.length ? Math.max(cursor, appendSpoolEntries(filePath, entries, cursor), next) : Math.max(cursor, next);
+  return { cursor, count: entries.length };
+};
+
 async function drainV2Streams(
   id: string,
   b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile'> & { hasShots?: boolean },
   inst: Instance,
-  state: { logCursor: number; cdpCursor: number; shotCursor: number; shotState: ShotSpoolState },
+  state: DrainState,
   opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean } = {},
-): Promise<void> {
-  if (inst.hole || opts.abortIf?.()) return;
+) {
+  const shouldStop = () => inst.hole || Boolean(opts.abortIf?.());
+  if (shouldStop()) return;
   const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const httpPath = join(dir, 'http.jsonl');
-  const cdpPath = join(dir, 'cdp.jsonl');
   const closedAlready = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
-  const loggedShots = new Set<number>();
-  for (const e of inst.log) {
-    if (e.op === 'shot' && e.sessionId === id && typeof e.shotSeq === 'number') loggedShots.add(e.shotSeq);
-  }
+  const loggedShots = new Set<number>(inst.log.filter(e => e.op === 'shot' && e.sessionId === id && typeof e.shotSeq === 'number').map(e => e.shotSeq as number));
   const seenShotSeqs = new Set<number>(state.shotState.published.map(s => s.seq));
 
   // 1. Drain HTTP log pages (per-page 5s timeout only; no overall deadline)
-  if (!opts.targetCursors || opts.targetCursors.log > state.logCursor) for (;;) {
-    if (inst.hole || opts.abortIf?.()) return;
-    const page = await browserJson('GET', `/sessions/${id}/log?after=${state.logCursor}&limit=500`, undefined, 5_000);
-    const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
-    const prev = state.logCursor;
-    if (entries.length) {
-      const appendedMax = appendSpoolEntries(httpPath, entries, state.logCursor);
-      state.logCursor = Math.max(state.logCursor, appendedMax, typeof page.nextCursor === 'number' ? page.nextCursor : 0);
-    } else if (typeof page?.nextCursor === 'number' && page.nextCursor > state.logCursor) {
-      state.logCursor = page.nextCursor;
-    }
-    if (!page?.hasMore || (entries.length === 0 && state.logCursor <= prev)) break;
-  }
+  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, consume: consumeJsonlPage(join(dir, 'http.jsonl')) });
 
   // 2. Drain CDP log pages
-  if (b.cdpFile && (!opts.targetCursors || opts.targetCursors.cdp > state.cdpCursor)) {
-    for (;;) {
-      if (inst.hole || opts.abortIf?.()) return;
-      let page: any;
-      try {
-        page = await browserJson('GET', `/sessions/${id}/cdp-log?after=${state.cdpCursor}&limit=500`, undefined, 5_000);
-      } catch (e) {
-        if (e instanceof HttpError && e.upstreamStatus === 404) {
-          if (opts.targetCursors && opts.targetCursors.cdp > state.cdpCursor) throw e;
-          break;
-        }
-        throw e;
-      }
-      const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
-      const prev = state.cdpCursor;
-      if (entries.length) {
-        const appendedMax = appendSpoolEntries(cdpPath, entries, state.cdpCursor);
-        state.cdpCursor = Math.max(state.cdpCursor, appendedMax, typeof page.nextCursor === 'number' ? page.nextCursor : 0);
-      } else if (typeof page?.nextCursor === 'number' && page.nextCursor > state.cdpCursor) {
-        state.cdpCursor = page.nextCursor;
-      }
-      if (!page?.hasMore || (entries.length === 0 && state.cdpCursor <= prev)) break;
-    }
+  if (b.cdpFile) {
+    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, consume: consumeJsonlPage(join(dir, 'cdp.jsonl')) });
   }
 
   // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
-  if (opts.targetCursors ? opts.targetCursors.shot > state.shotCursor : b.hasShots !== false) {
-    for (;;) {
-      if (inst.hole || opts.abortIf?.()) return;
-      let resp: any;
-      try {
-        resp = await browserJson('GET', `/sessions/${id}/shots?after=${state.shotCursor}`, undefined, 5_000);
-      } catch (e) {
-        if (e instanceof HttpError && e.upstreamStatus === 404) {
-          if (opts.targetCursors && opts.targetCursors.shot > state.shotCursor) throw e;
-          break;
-        }
-        throw e;
-      }
-      const items: any[] = Array.isArray(resp?.items) ? resp.items : [];
-      const prev = state.shotCursor;
-      let changed = false;
-
-      for (const item of items) {
-        if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
-        if (seenShotSeqs.has(item.seq) || item.seq <= state.shotCursor) {
-          if (item.seq > state.shotCursor) state.shotCursor = item.seq;
-          continue;
-        }
-        const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
-        if (state.shotState.published.length < MAX_SHOTS && !closedAlready) {
-          const buf = Buffer.from(item.jpeg, 'base64');
-          const rel = v2ShotRelPath(b, item.seq);
-          const meta: ShotManifestItem = {
-            seq: item.seq,
-            at: typeof item.at === 'string' ? item.at : new Date().toISOString(),
-            url: typeof item.url === 'string' ? item.url : '',
-            ...(trigger && { trigger }),
-            ...(typeof item.httpCursor === 'number' && { httpCursor: item.httpCursor }),
-            ...(typeof item.cdpCursor === 'number' && { cdpCursor: item.cdpCursor }),
-            file: rel,
-            sha256: sha256Hex(buf),
-          };
-          writeBrowserArtifact(inst.dir, rel, buf);
-          if (!loggedShots.has(item.seq)) {
-            inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
-            loggedShots.add(item.seq);
+  if (opts.targetCursors || b.hasShots !== false) {
+    await drainPagedStream(state, 'shotCursor', {
+      path: c => `/sessions/${id}/shots?after=${c}`, target: opts.targetCursors?.shot, tolerate404: true, shouldStop,
+      consume: (resp, cursor) => {
+        const items: any[] = Array.isArray(resp?.items) ? resp.items : [];
+        let changed = false;
+        for (const item of items) {
+          if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
+          if (seenShotSeqs.has(item.seq) || item.seq <= cursor) { if (item.seq > cursor) cursor = item.seq; continue; }
+          const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
+          if (state.shotState.published.length < MAX_SHOTS && !closedAlready) {
+            const buf = Buffer.from(item.jpeg, 'base64'), rel = v2ShotRelPath(b, item.seq);
+            const meta: ShotManifestItem = {
+              seq: item.seq, at: typeof item.at === 'string' ? item.at : new Date().toISOString(), url: typeof item.url === 'string' ? item.url : '',
+              ...(trigger && { trigger }), ...(typeof item.httpCursor === 'number' && { httpCursor: item.httpCursor }), ...(typeof item.cdpCursor === 'number' && { cdpCursor: item.cdpCursor }),
+              file: rel, sha256: sha256Hex(buf),
+            };
+            writeBrowserArtifact(inst.dir, rel, buf);
+            if (!loggedShots.has(item.seq)) {
+              inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
+              loggedShots.add(item.seq);
+            }
+            state.shotState.published.push(meta);
+            seenShotSeqs.add(item.seq);
+          } else {
+            state.shotState.droppedShots++;
           }
-          state.shotState.published.push(meta);
-          seenShotSeqs.add(item.seq);
-        } else {
-          state.shotState.droppedShots++;
+          cursor = item.seq;
+          state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, item.seq);
+          changed = true;
         }
-        state.shotCursor = item.seq;
-        state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, item.seq);
-        changed = true;
-      }
-
-      if (typeof resp?.nextSeq === 'number' && resp.nextSeq > state.shotCursor) {
-        state.shotCursor = resp.nextSeq;
-        state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, resp.nextSeq);
-        changed = true;
-      }
-      if (changed) writeShotSpool(id, state.shotState);
-
-      if (!resp?.hasMore || (items.length === 0 && state.shotCursor <= prev)) break;
-    }
+        if (typeof resp?.nextSeq === 'number' && resp.nextSeq > cursor) {
+          cursor = resp.nextSeq;
+          state.shotState.cursor = Math.max(state.shotState.cursor ?? 0, resp.nextSeq);
+          changed = true;
+        }
+        if (changed) writeShotSpool(id, state.shotState);
+        return { cursor, count: items.length };
+      },
+    });
   }
 
   if (opts.targetCursors) {
-    const missingLog = state.logCursor < opts.targetCursors.log;
-    const missingCdp = Boolean(b.cdpFile) && state.cdpCursor < opts.targetCursors.cdp;
-    const missingShot = state.shotCursor < opts.targetCursors.shot;
-    if (missingLog || missingCdp || missingShot) {
-      throw new HttpError(
-        502,
-        `incomplete browser audit drain for ${id}: log ${state.logCursor}/${opts.targetCursors.log}, cdp ${state.cdpCursor}/${opts.targetCursors.cdp}, shot ${state.shotCursor}/${opts.targetCursors.shot}`,
-      );
+    if (state.logCursor < opts.targetCursors.log || (Boolean(b.cdpFile) && state.cdpCursor < opts.targetCursors.cdp) || state.shotCursor < opts.targetCursors.shot) {
+      throw new HttpError(502, `incomplete browser audit drain for ${id}: log ${state.logCursor}/${opts.targetCursors.log}, cdp ${state.cdpCursor}/${opts.targetCursors.cdp}, shot ${state.shotCursor}/${opts.targetCursors.shot}`);
     }
   }
 }
@@ -1308,267 +1299,185 @@ export async function judgeBrowserSession(
   return sidecar;
 }
 
-async function finalizeV2Session(
-  id: string,
-  b: Opened,
-  inst: Instance,
-  source?: () => boolean,
-  remoteAvailable = true,
-  decide?: BrowserDecide,
-): Promise<void> {
-  // Deleted (`hole`) instance: skip spool expectations & manifest publication, reclaim remote session, and clear journal/spool cleanly.
-  if (inst.hole) {
-    if (remoteAvailable) {
-      try {
-        await browserJson('DELETE', `/sessions/${id}${b.phase === 'sealed' || b.phase === 'published' ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
-      } catch (e) {
-        if (!sessionGone(e)) throw e;
-      }
-    }
-    const all = journal();
-    delete all[id];
-    setJournal(all);
-    rmSync(spoolDirOf(id), { recursive: true, force: true });
-    return;
-  }
+type RemoteDisposition = 'live' | 'gone' | 'reclaimed';
+type SealResult = { state: unknown; sealCursors?: { log: number; cdp: number; shot: number }; baseGaps: SealGaps; sealedAt: string; remote: RemoteDisposition; failureReason?: 'seal_failed' | 'drain_failed' };
+type SpoolInit = { drainState: DrainState; anomalies: number };
 
-  const wasPublished = b.phase === 'published';
-  let state: unknown = null;
-  let sealCursors = b.sealCursors;
-  let sealGaps: SealGaps = { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0, ...b.sealGaps };
-  let sealedAt = b.sealedAt ?? new Date().toISOString();
-  let initHttpAnomalies = 0, initCdpAnomalies = 0, initShotAnomalies = 0;
+function gapsOf(f: { base: SealGaps; remoteGone: boolean; failureReason?: 'seal_failed' | 'drain_failed'; spoolAnomalies: number; droppedShots: number; incompleteDrain: boolean }): SealGaps {
+  const ackGap = f.base.ackGap ?? f.failureReason ?? (f.incompleteDrain ? (f.remoteGone ? 'remote_gone_before_drain' : 'drain_incomplete') : undefined);
+  const spoolAnomalies = (f.base.spoolAnomalies ?? 0) + f.spoolAnomalies;
+  const remoteGone = f.base.remoteGone || f.remoteGone;
+  return {
+    droppedGets: f.base.droppedGets, droppedCdp: f.base.droppedCdp, droppedShots: f.base.droppedShots + f.droppedShots, refusedFull: f.base.refusedFull,
+    ...(spoolAnomalies > 0 && { spoolAnomalies }), ...(remoteGone && { remoteGone: true }), ...(ackGap !== undefined && { ackGap }),
+  };
+}
 
-  // Phase 1 & 2: Seal remote session + paginated drain to sealCursors with in-process backoff retry;
-  // after retries or remoteGone, fall through to publish with gaps rather than wedging the session.
-  if (b.phase !== 'published' && !remoteAvailable) {
-    sealGaps = { ...sealGaps, remoteGone: true };
-  }
-  if (b.phase !== 'published' && remoteAvailable) {
-    const dir = spoolDirOf(id);
-    const initHttp = repairJsonlStream(join(dir, 'http.jsonl'));
-    const initCdp = repairJsonlStream(join(dir, 'cdp.jsonl'));
-    const initShots = readShotSpool(id);
-    initHttpAnomalies = initHttp.anomalies;
-    initCdpAnomalies = initCdp.anomalies;
-    initShotAnomalies = initShots.anomalies;
-    const drainState = {
-      logCursor: initHttp.maxCursor,
-      cdpCursor: initCdp.maxCursor,
-      shotCursor: Math.max(initShots.state.cursor ?? 0, ...initShots.state.published.map(s => s.seq)),
-      shotState: initShots.state,
-    };
-    const attempts = FINALIZE_ATTEMPTS();
-    const backoffMs = FINALIZE_BACKOFF_MS();
-    const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
-
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      if (attempt > 0 && backoffMs > 0) {
-        await new Promise(r => setTimeout(r, backoffMs * (1 << (attempt - 1))));
-      }
-      try {
-        const snap = await browserJson('POST', `/sessions/${id}/seal`, {}, CLOSE_MS);
-        if (!snap || snap.sealed !== true || !isInt(snap.logCursor) || !isInt(snap.cdpCursor) || !isInt(snap.shotCursor)) {
-          throw new HttpError(502, `malformed /seal response for session ${id}`);
-        }
-        state = snap.state ?? null;
-        sealCursors = { log: snap.logCursor, cdp: snap.cdpCursor, shot: snap.shotCursor };
-        const g = snap.gaps ?? {};
-        sealGaps = {
-          droppedGets: Number(g.droppedGets) || 0,
-          droppedCdp: Number(g.droppedCdp) || 0,
-          droppedShots: Number(g.droppedShots) || 0,
-          refusedFull: Number(g.refusedFull) || 0,
-        };
-        sealedAt = new Date().toISOString();
-        b.phase = 'sealed';
-        b.sealCursors = sealCursors;
-        b.sealGaps = sealGaps;
-        b.sealedAt = sealedAt;
-        // Never write `state` to spool or journal!
-        updateJournal(id, { phase: 'sealed', sealCursors, sealGaps, sealedAt });
-
-        await drainV2Streams(id, b, inst, drainState, { targetCursors: sealCursors });
-        break;
-      } catch (e) {
-        if (!(e instanceof HttpError) || e.status === 500) throw e;
-        if (sessionGone(e)) {
-          remoteAvailable = false;
-          sealGaps = { ...sealGaps, remoteGone: true };
-          break;
-        }
-        if (attempt + 1 === attempts) {
-          console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps:`, e);
-          sealGaps = { ...sealGaps, ackGap: sealGaps.ackGap ?? (sealCursors ? 'drain_failed' : 'seal_failed') };
-        }
-      }
-    }
-  }
-
-  let deleted = false;
-  // Unsealed DELETE fallback when /seal failed all attempts: reclaim before publishing so returned
-  // state and HTTP log entries are merged into the spool before computing manifest/hashes/counts.
-  // If DELETE also fails transiently, leave phase as 'open' and rethrow so reap() retries /seal
-  // cleanly once the service recovers instead of discarding state and audit data.
-  if (!wasPublished && !sealCursors && remoteAvailable) {
-    try {
-      const delRes: any = await browserJson('DELETE', `/sessions/${id}`, undefined, CLOSE_MS);
-      deleted = true;
-      if (delRes && typeof delRes === 'object') {
-        if (state == null && delRes.state != null && (!source || source())) state = delRes.state;
-        if (Array.isArray(delRes.log) && delRes.log.length) {
-          const dir = spoolDirOf(id);
-          const curHttp = repairJsonlStream(join(dir, 'http.jsonl'));
-          appendSpoolEntries(join(dir, 'http.jsonl'), delRes.log, curHttp.maxCursor);
-        }
-      }
-    } catch (e) {
-      if (sessionGone(e)) {
-        remoteAvailable = false;
-        sealGaps = { ...sealGaps, remoteGone: true };
-      } else {
-        throw e;
-      }
-    }
-  }
-
-  let publishedManifest: BrowserAuditManifest | undefined;
-
-  // Phase 3 & 4: Hash host spool BEFORE exporting to inst.dir/browser/, write manifest, export artifacts.
-  if (b.phase !== 'published') {
-    const dir = spoolDirOf(id);
-    const httpSpool = repairJsonlStream(join(dir, 'http.jsonl'));
-    const cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
-    const shotSpool = readShotSpool(id);
-    const anomalies = Math.max(initHttpAnomalies, httpSpool.anomalies) + Math.max(initCdpAnomalies, cdpSpool.anomalies) + Math.max(initShotAnomalies, shotSpool.anomalies);
-    if (anomalies > 0) sealGaps = { ...sealGaps, spoolAnomalies: (sealGaps.spoolAnomalies ?? 0) + anomalies };
-    if (shotSpool.state.droppedShots > 0) sealGaps = { ...sealGaps, droppedShots: sealGaps.droppedShots + shotSpool.state.droppedShots };
-
-    const httpEntries = httpSpool.entries as Entry[];
-    const cdpRaw = cdpSpool.entries;
-
-    // Never mutate http.jsonl; serialize verbatim from the drained v2 log.
-    const httpBytes = Buffer.from(httpEntries.map(e => JSON.stringify(e) + '\n').join(''), 'utf8');
-    const cdpBytes = cdpRaw.length ? Buffer.from(cdpRaw.map(e => JSON.stringify(e) + '\n').join(''), 'utf8') : undefined;
-
-    // Hash host-held spool files BEFORE exporting to inst.dir/browser/!
-    const artifacts: Record<string, string> = {};
-    artifacts[b.file] = sha256Hex(httpBytes);
-    if (b.cdpFile && cdpBytes) artifacts[b.cdpFile] = sha256Hex(cdpBytes);
-
-    const allShots = [...shotSpool.state.published].sort((a, c) => a.seq - c.seq);
-    for (const s of allShots) artifacts[s.file] = s.sha256;
-
-    const recoveredLog = httpSpool.maxCursor;
-    const recoveredCdp = cdpSpool.maxCursor;
-    const recoveredShot = Math.max(shotSpool.state.cursor ?? 0, ...allShots.map(s => s.seq));
-    if (sealCursors && (recoveredLog < sealCursors.log || (b.cdpFile && recoveredCdp < sealCursors.cdp) || recoveredShot < sealCursors.shot)) {
-      sealGaps = { ...sealGaps, ...(!remoteAvailable && { remoteGone: true }), ackGap: sealGaps.ackGap ?? (remoteAvailable ? 'drain_incomplete' : 'remote_gone_before_drain') };
-    }
-
-    const manifest: BrowserAuditManifest = {
-      version: 1,
-      sessionId: id,
-      openId: id,
-      inst: inst.id,
-      run: b.run,
-      site: b.site,
-      openIndex: b.openIndex ?? 1,
-      email: b.email,
-      file: b.file,
-      ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
-      descV: DESC_V,
-      redactV: REDACT_V,
-      extractorV: EXTRACTOR_V,
-      sealedAt,
-      finalCursors: {
-        log: recoveredLog,
-        cdp: recoveredCdp,
-        shot: recoveredShot,
-      },
-      gaps: sealGaps,
-      artifacts,
-      shots: allShots,
-    };
-
-    const instanceClosed = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
-    if (!instanceClosed) {
-      mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
-      replaceFile(manifestPathOf(inst.id, id), JSON.stringify(manifest, null, 1));
-    }
-
-    // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
-    if (state != null && !b.writebackDone) {
-      writebackLoginState(inst, b, state);
-      b.writebackDone = true;
-      updateJournal(id, { writebackDone: true });
-    }
-    if (!instanceClosed) {
-      writeBrowserArtifact(inst.dir, b.file, httpBytes);
-      if (b.cdpFile && cdpBytes) writeBrowserArtifact(inst.dir, b.cdpFile, cdpBytes);
-      publishedManifest = manifest;
-
-      const httpReqs = httpEntries.filter(e => e.rec !== '_summary' && e.rec !== 'http_end');
-      const writes = httpReqs.filter(e => !e.blocked && (e.isWrite ?? !SAFE_METHODS.has(String(e.method ?? 'GET').toUpperCase()))).length;
-      const blocked = httpReqs.filter(e => e.blocked).length;
-      const hosts: Record<string, number> = Object.create(null);
-      for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) {
-        hosts[h] = (hosts[h] ?? 0) + 1;
-      }
-      if (!inst.log.some(e => e.op === 'browser' && !e.action && e.sessionId === id)) {
-        inst.append('server', 'browser', {
-          run: b.run,
-          site: b.site,
-          sessionId: id,
-          ...(b.email && { login: b.email }),
-          ...(b.siteId && { siteId: b.siteId }),
-          requests: httpReqs.length,
-          writes,
-          blocked,
-          ...(allShots.length > 0 && { shots: allShots.length }),
-          file: b.file,
-          ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
-          ...(Object.keys(hosts).length && { hosts }),
-        });
-      }
-      if (Object.keys(hosts).length && source?.()) {
-        checkRefused(inst, b.run, b.email, b.site, httpReqs, source).catch(e => console.error(`checking the hosts ${b.site} was refused:`, e));
-      }
-    }
-
-    b.phase = 'published';
-    updateJournal(id, { phase: 'published' });
-  }
-
-  // Phase 5: Acknowledge remote reclamation via DELETE /sessions/:id?sealed=1 (or unsealed DELETE if /seal failed)
-  if (remoteAvailable && !deleted) {
-    try {
-      await browserJson('DELETE', `/sessions/${id}${sealCursors ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
-    } catch (e) {
-      if (!sessionGone(e)) {
-        // Retain phase: 'published' in journal + spool so reap() retries DELETE even when /seal failed.
-        throw e;
-      }
-    }
-  }
-
-  // Phase 6: Cleanup journal entry and host spool ONLY after keep() + DELETE ack succeed!
+function forgetSession(id: string) {
   const all = journal();
   delete all[id];
   setJournal(all);
   rmSync(spoolDirOf(id), { recursive: true, force: true });
+}
 
-  // Phase 7: Post-publish observe-only Stage-1 / Stage-2 policy sidecar (async, never mutates http.jsonl or blocks close).
-  if (!publishedManifest && !inst.hole && !readPolicySidecar(inst.id, id)) {
-    try { publishedManifest = loadAuditManifest(inst, id); } catch {}
+function ensurePolicySidecar(inst: Instance, id: string, manifest?: BrowserAuditManifest, decide?: BrowserDecide) {
+  if (inst.hole) return;
+  if (!manifest && !readPolicySidecar(inst.id, id)) try { manifest = loadAuditManifest(inst, id); } catch {}
+  if (!manifest) return;
+  const jp = judgeBrowserSession(inst, manifest, { decide })
+    .then(() => {})
+    .catch(e => console.error(`judging browser session ${id}:`, e))
+    .finally(() => pendingBrowserJudgments.delete(jp));
+  pendingBrowserJudgments.add(jp);
+}
+
+function loadSpool(id: string): SpoolInit {
+  const dir = spoolDirOf(id), http = repairJsonlStream(join(dir, 'http.jsonl')), cdp = repairJsonlStream(join(dir, 'cdp.jsonl')), shots = readShotSpool(id);
+  return {
+    drainState: { logCursor: http.maxCursor, cdpCursor: cdp.maxCursor, shotCursor: Math.max(shots.state.cursor ?? 0, ...shots.state.published.map(s => s.seq)), shotState: shots.state },
+    anomalies: http.anomalies + cdp.anomalies + shots.anomalies,
+  };
+}
+
+async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: DrainState, remoteAvailable: boolean): Promise<SealResult> {
+  let state: unknown = null, sealCursors = b.sealCursors, sealedAt = b.sealedAt ?? new Date().toISOString();
+  let baseGaps: SealGaps = { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0, ...b.sealGaps };
+  if (!remoteAvailable) return { state, sealCursors, baseGaps, sealedAt, remote: 'gone' };
+
+  const attempts = FINALIZE_ATTEMPTS(), backoffMs = FINALIZE_BACKOFF_MS();
+  const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0 && backoffMs > 0) await new Promise(r => setTimeout(r, backoffMs * (1 << (attempt - 1))));
+    try {
+      const snap = await browserJson('POST', `/sessions/${id}/seal`, {}, CLOSE_MS);
+      if (!snap || snap.sealed !== true || !isInt(snap.logCursor) || !isInt(snap.cdpCursor) || !isInt(snap.shotCursor)) {
+        throw new HttpError(502, `malformed /seal response for session ${id}`);
+      }
+      state = snap.state ?? null;
+      sealCursors = { log: snap.logCursor, cdp: snap.cdpCursor, shot: snap.shotCursor };
+      const g = snap.gaps ?? {};
+      baseGaps = { droppedGets: Number(g.droppedGets) || 0, droppedCdp: Number(g.droppedCdp) || 0, droppedShots: Number(g.droppedShots) || 0, refusedFull: Number(g.refusedFull) || 0 };
+      sealedAt = new Date().toISOString();
+      Object.assign(b, { phase: 'sealed' as const, sealCursors, sealGaps: baseGaps, sealedAt });
+      // Never write `state` to spool or journal!
+      updateJournal(id, { phase: 'sealed', sealCursors, sealGaps: baseGaps, sealedAt });
+      await drainV2Streams(id, b, inst, drainState, { targetCursors: sealCursors });
+      return { state, sealCursors, baseGaps, sealedAt, remote: 'live' };
+    } catch (e) {
+      if (!(e instanceof HttpError) || e.status === 500) throw e;
+      if (sessionGone(e)) return { state, sealCursors, baseGaps, sealedAt, remote: 'gone' };
+      if (attempt + 1 === attempts) {
+        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps:`, e);
+        return { state, sealCursors, baseGaps, sealedAt, remote: 'live', failureReason: sealCursors ? 'drain_failed' : 'seal_failed' };
+      }
+    }
   }
-  if (publishedManifest && !inst.hole) {
-    const jp = judgeBrowserSession(inst, publishedManifest, { decide })
-      .then(() => {})
-      .catch(e => console.error(`judging browser session ${id}:`, e))
-      .finally(() => pendingBrowserJudgments.delete(jp));
-    pendingBrowserJudgments.add(jp);
+  return { state, sealCursors, baseGaps, sealedAt, remote: 'live' };
+}
+
+async function salvageUnsealedDelete(id: string, drainState: DrainState, state: unknown, source?: () => boolean): Promise<{ state: unknown; remote: RemoteDisposition }> {
+  try {
+    const delRes: any = await browserJson('DELETE', `/sessions/${id}`, undefined, CLOSE_MS);
+    if (delRes && typeof delRes === 'object') {
+      if (state == null && delRes.state != null && (!source || source())) state = delRes.state;
+      if (Array.isArray(delRes.log) && delRes.log.length) drainState.logCursor = appendSpoolEntries(join(spoolDirOf(id), 'http.jsonl'), delRes.log, drainState.logCursor);
+    }
+    return { state, remote: 'reclaimed' };
+  } catch (e) {
+    if (sessionGone(e)) return { state, remote: 'gone' };
+    throw e;
   }
+}
+
+function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResult, spool: SpoolInit, source?: () => boolean): BrowserAuditManifest | undefined {
+  const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl')), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
+  const shotState = spool.drainState.shotState, httpEntries = httpSpool.entries as Entry[], cdpRaw = cdpSpool.entries;
+
+  // Never mutate http.jsonl; serialize verbatim from the drained v2 log and hash BEFORE exporting to inst.dir/browser/.
+  const httpBytes = Buffer.from(httpEntries.map(e => JSON.stringify(e) + '\n').join(''), 'utf8');
+  const cdpBytes = cdpRaw.length ? Buffer.from(cdpRaw.map(e => JSON.stringify(e) + '\n').join(''), 'utf8') : undefined;
+  const allShots = [...shotState.published].sort((a, c) => a.seq - c.seq);
+  const artifacts: Record<string, string> = { [b.file]: sha256Hex(httpBytes), ...(b.cdpFile && cdpBytes && { [b.cdpFile]: sha256Hex(cdpBytes) }) };
+  for (const s of allShots) artifacts[s.file] = s.sha256;
+
+  const finalCursors = { log: httpSpool.maxCursor, cdp: cdpSpool.maxCursor, shot: Math.max(shotState.cursor ?? 0, ...allShots.map(s => s.seq)) };
+  const incompleteDrain = Boolean(sr.sealCursors && (finalCursors.log < sr.sealCursors.log || (b.cdpFile && finalCursors.cdp < sr.sealCursors.cdp) || finalCursors.shot < sr.sealCursors.shot));
+  const manifest: BrowserAuditManifest = {
+    version: 1, sessionId: id, openId: id, inst: inst.id, run: b.run, site: b.site, openIndex: b.openIndex ?? 1, email: b.email, file: b.file,
+    ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
+    descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V, sealedAt: sr.sealedAt, finalCursors,
+    gaps: gapsOf({ base: sr.baseGaps, remoteGone: sr.remote === 'gone', failureReason: sr.failureReason, spoolAnomalies: spool.anomalies, droppedShots: shotState.droppedShots, incompleteDrain }),
+    artifacts, shots: allShots,
+  };
+
+  const instanceClosed = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
+  if (!instanceClosed) {
+    mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
+    replaceFile(manifestPathOf(inst.id, id), JSON.stringify(manifest, null, 1));
+  }
+
+  // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
+  if (sr.state != null && !b.writebackDone) {
+    writebackLoginState(inst, b, sr.state);
+    b.writebackDone = true;
+    updateJournal(id, { writebackDone: true });
+  }
+  let publishedManifest: BrowserAuditManifest | undefined;
+  if (!instanceClosed) {
+    writeBrowserArtifact(inst.dir, b.file, httpBytes);
+    if (b.cdpFile && cdpBytes) writeBrowserArtifact(inst.dir, b.cdpFile, cdpBytes);
+    publishedManifest = manifest;
+
+    const httpReqs = httpEntries.filter(e => e.rec !== '_summary' && e.rec !== 'http_end');
+    const writes = httpReqs.filter(e => !e.blocked && (e.isWrite ?? !SAFE_METHODS.has(String(e.method ?? 'GET').toUpperCase()))).length;
+    const blocked = httpReqs.filter(e => e.blocked).length;
+    const hosts: Record<string, number> = Object.create(null);
+    for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) hosts[h] = (hosts[h] ?? 0) + 1;
+    if (!inst.log.some(e => e.op === 'browser' && !e.action && e.sessionId === id)) {
+      inst.append('server', 'browser', {
+        run: b.run, site: b.site, sessionId: id, ...(b.email && { login: b.email }), ...(b.siteId && { siteId: b.siteId }),
+        requests: httpReqs.length, writes, blocked, ...(allShots.length > 0 && { shots: allShots.length }),
+        file: b.file, ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }), ...(Object.keys(hosts).length && { hosts }),
+      });
+    }
+    if (Object.keys(hosts).length && source?.()) {
+      checkRefused(inst, b.run, b.email, b.site, httpReqs, source).catch(e => console.error(`checking the hosts ${b.site} was refused:`, e));
+    }
+  }
+
+  b.phase = 'published';
+  updateJournal(id, { phase: 'published' });
+  return publishedManifest;
+}
+
+async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed: boolean) {
+  if (remote === 'live') {
+    try { await browserJson('DELETE', `/sessions/${id}${sealed ? '?sealed=1' : ''}`, undefined, CLOSE_MS); }
+    catch (e) { if (!sessionGone(e)) throw e; }
+  }
+  forgetSession(id);
+}
+
+async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide) {
+  if (inst.hole) return ackRemoteAndForget(id, remoteAvailable ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
+
+  let publishedManifest: BrowserAuditManifest | undefined;
+  let remote: RemoteDisposition = remoteAvailable ? 'live' : 'gone';
+  let sealed = Boolean(b.sealCursors);
+
+  if (b.phase !== 'published') {
+    const spool = loadSpool(id);
+    const sr = await sealAndDrain(id, b, inst, spool.drainState, remoteAvailable);
+    sealed = Boolean(sr.sealCursors);
+    // Unsealed DELETE fallback when /seal failed all attempts; rethrows on transient error keeping phase 'open'.
+    if (!sealed && sr.remote === 'live') ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
+    remote = sr.remote;
+    publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source);
+  }
+
+  await ackRemoteAndForget(id, remote, sealed);
+  ensurePolicySidecar(inst, id, publishedManifest, decide);
 }
 
 // ---- Closed-Session Browser Audit Manifest Reader & Integrity Verifier ----
@@ -1799,11 +1708,8 @@ export async function drainWebsiteChecks(ms: number) {
 
 export async function checkWebsite(email: string, site: string, given?: Trace, source?: () => boolean): Promise<Profile> {
   if (source && !source()) throw new HttpError(409, `${site}'s browser source is no longer authorized`);
-  const w = website(email, site), login = logins(email).find(l => l.id === `web:${site}`), trace = given ?? login?.trace, address = new URL(w.url).hostname, siteKey = `${email} ${site}`, generation = websiteGenerations.get(siteKey), signing = signInGenerations.get(siteKey), root = rfDir(), key = `${root} ${siteKey}`, evidence = JSON.stringify(trace) ?? '';
-  const current = () => {
-    const now = websitesOf(email)[site];
-    return (!source || source()) && rfDir() === root && !!now && now.url === w.url && now.via === w.via && now.added === w.added && websiteGenerations.get(siteKey) === generation && signInGenerations.get(siteKey) === signing && logins(email).find(l => l.id === `web:${site}`)?.since === login?.since;
-  };
+  const w = website(email, site), login = logins(email).find(l => l.id === `web:${site}`), trace = given ?? login?.trace, address = new URL(w.url).hostname, epoch = loginEpoch(email, site, login), key = `${rfDir()} ${email} ${site}`, evidence = JSON.stringify(trace) ?? '';
+  const current = () => (!source || source()) && loginEpoch(email, site) === epoch;
   const before = websiteChecks.get(key);
   if (before?.current()) {
     if (before.trace === evidence && before.source === source) return before.promise;
@@ -1821,7 +1727,7 @@ export async function checkWebsite(email: string, site: string, given?: Trace, s
   let profile = w.profile && !('curated' in w.profile) ? w.profile : undefined, failed: string | undefined, checkCost = 0, checkEstimated = false;
   const settle = (decisions: NonNullable<Website['checks']>, result?: Profile) => {
     const now = websitesOf(email)[site];
-    if (!current()) throw new HttpError(409, `${site} was removed, replaced or signed out while it was checked`);
+    if (!now || !current()) throw new HttpError(409, `${site} was removed, replaced or signed out while it was checked`);
     const fresh = Object.fromEntries(Object.entries(decisions).filter(([h]) => !now.checks?.[h] || (now.checks[h].verdict === 'internal' && (!!letIn()[h] || throughVpn(now, h)))));
     const hosts = now.hosts.filter(p => p.startsWith('*.') || (fresh[p]?.verdict ?? 'pass') === 'pass'), all = { ...now.checks, ...fresh };
     const allowed = Object.keys(all).filter(h => all[h].verdict === 'pass' && !reached({ ...now, hosts }).some(p => covers(p, h)));
@@ -1967,18 +1873,15 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const pendingKeys = new Set<string>();
   for (const [id, b] of Object.entries(preLeft)) {
     if (opts?.skipLive && liveSessions.has(id)) continue;
-    if (b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone) {
+    if (needsWritebackHold(b)) {
       const key = `${b.email} ${b.site}`;
       pendingKeys.add(key);
-      if (!reapHolds.has(key) && !held.has(key)) {
-        const h = hold({ by: 'restart', closing: true });
-        reapHolds.set(key, h);
-        held.set(key, h);
-      }
+      const lease = tryTakeLease(key, 'restart');
+      if (lease) lease.closing = true;
     }
   }
-  for (const key of [...reapHolds.keys()]) {
-    if (!pendingKeys.has(key)) releaseReapHold(key);
+  for (const lease of [...leases.values()]) {
+    if (lease.owner === 'restart' && !pendingKeys.has(lease.key)) lease.release();
   }
   try {
     await probeCapabilities();
@@ -2017,9 +1920,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const journalIds = new Set(Object.keys(journal()));
   for (const sp of spoolIds) {
     if (opts?.skipLive && liveSessions.has(sp)) continue;
-    if (!journalIds.has(sp) && !remoteIds.has(sp)) {
-      rmSync(spoolDirOf(sp), { recursive: true, force: true });
-    }
+    if (!journalIds.has(sp) && !remoteIds.has(sp)) rmSync(spoolDirOf(sp), { recursive: true, force: true });
   }
 
   const unionIds = [...new Set([...remoteIds, ...Object.keys(left)])];
@@ -2027,7 +1928,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const byKey = new Map<string, string[]>();
   for (const id of unionIds) {
     const b = left[id];
-    if (b?.writeback && b.phase !== 'published' && !b.writebackDone) {
+    if (needsWritebackHold(b)) {
       const key = `${b.email} ${b.site}`;
       let list = byKey.get(key);
       if (!list) { list = []; byKey.set(key, list); }
@@ -2037,8 +1938,8 @@ export async function reap(opts?: { skipLive?: boolean }) {
     }
   }
 
-  for (const key of [...reapHolds.keys()]) {
-    if (!byKey.has(key)) releaseReapHold(key);
+  for (const lease of [...leases.values()]) {
+    if (lease.owner === 'restart' && !byKey.has(lease.key)) lease.release();
   }
 
   let hadFailure = false;
@@ -2050,10 +1951,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
         try { inst = instance(b.inst); } catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
         if (!inst) {
           if (remoteIds.has(id)) await close(id).catch(() => {});
-          const cur = journal();
-          delete cur[id];
-          setJournal(cur);
-          rmSync(spoolDirOf(id), { recursive: true, force: true });
+          forgetSession(id);
         } else {
           await finalizeV2Session(id, b, inst, undefined, remoteIds.has(id));
         }
@@ -2068,43 +1966,24 @@ export async function reap(opts?: { skipLive?: boolean }) {
 
   const tasks: Promise<void>[] = unkeyed.map(id => reapOne(id));
   for (const [key, ids] of byKey) {
-    let initialHold = reapHolds.get(key);
-    if (!initialHold && (!opts?.skipLive || !held.has(key))) {
-      initialHold = hold({ by: 'restart', closing: true });
-      reapHolds.set(key, initialHold);
-      held.set(key, initialHold);
-    }
+    const existing = leases.get(key);
+    if (!opts?.skipLive && existing && existing.owner !== 'restart') existing.release();
+    const cur = leases.get(key);
+    const initialLease = cur?.owner === 'restart' ? cur : tryTakeLease(key, 'restart');
+    if (initialLease) initialLease.closing = true;
     tasks.push((async () => {
-      let h = initialHold;
-      while (!h) {
-        const other = held.get(key);
-        if (!other) {
-          h = hold({ by: 'restart', closing: true });
-          reapHolds.set(key, h);
-          held.set(key, h);
-          break;
-        }
-        other.waiters++;
-        other.nudge?.();
-        try {
-          await other.released;
-        } finally {
-          other.waiters--;
-        }
+      let lease = initialLease;
+      while (!lease) {
+        lease = tryTakeLease(key, 'restart');
+        if (lease) { lease.closing = true; break; }
+        const other = leases.get(key);
+        if (other) await waitForLease(other);
       }
       try {
         for (const id of ids) await reapOne(id);
       } finally {
         const curJournal = journal();
-        const stillPending = ids.some(id => {
-          const cur = curJournal[id];
-          return Boolean(cur?.auditV2 && cur.writeback && cur.phase !== 'published' && !cur.writebackDone);
-        });
-        if (!stillPending) {
-          if (reapHolds.get(key) === h) reapHolds.delete(key);
-          if (held.get(key) === h) held.delete(key);
-          h.release();
-        }
+        if (!ids.some(id => needsWritebackHold(curJournal[id]))) lease.release();
       }
     })());
   }
@@ -2115,18 +1994,51 @@ export async function reap(opts?: { skipLive?: boolean }) {
   };
 }
 
+export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; stop(): void }> {
+  let timer: NodeJS.Timeout | undefined, stopped = false;
+  const baseMs = Math.max(10, Number(process.env.RF_REAP_RETRY_MS ?? 5_000));
+  const maxMs = Math.max(baseMs, Number(process.env.RF_REAP_RETRY_MAX_MS ?? 5 * 60_000));
+  const stop = () => { stopped = true; clearTimeout(timer); timer = undefined; releaseReapHolds(); };
+  const retry = (attempt: number) => {
+    if (stopped || !process.env.RF_BROWSER_URL) return;
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      timer = undefined;
+      if (stopped) return;
+      try {
+        const r = await reap({ skipLive: true });
+        await r.closed;
+        if (r.failed()) retry(attempt + 1);
+      } catch (e) {
+        if (e instanceof BrowserIncompatibleError) {
+          releaseReapHolds();
+          console.error('the browser service is incompatible; stopping reap retries:', e.message);
+          return;
+        }
+        console.error('the browser service: startup reap retry failed', e);
+        retry(attempt + 1);
+      }
+    }, Math.min(maxMs, baseMs * (1 << Math.min(attempt - 1, 10))));
+    timer.unref();
+  };
+  try {
+    const r = await reap();
+    void r.closed.then(() => { if (r.failed()) retry(1); });
+    return { closed: r.closed, stop };
+  } catch (e) {
+    if (e instanceof BrowserIncompatibleError) throw e;
+    console.error('the browser service: browsers a restart left open are still open', e);
+    retry(1);
+    return { stop };
+  }
+}
+
 type Open = {
   id: string;
-  site: string;
-  email: string;
-  since: string;
-  writeback: boolean;
-  file: string;
-  cdpFile?: string;
-  openIndex: number;
+  rec: Opened;
   hasShots: boolean;
-  generation: number;
-  siteId?: string;
+  lease?: WritebackLease;
+  epoch?: string;
   source?: () => boolean;
   conns: number;
   used?: boolean;
@@ -2153,18 +2065,16 @@ export class Browsers {
   private refused = new Set<string>();
   private expired = new Set<string>();
   private conns = new Map<Duplex, string>();
-  private holds = new Map<string, Held>();
-  private ended = false;
-  private cutted = false;
-  private endedPromise: Promise<void>;
-  private resolveEnd!: () => void;
+  private state: 'live' | 'cut' | 'ended' = 'live';
+  private life = new AbortController();
+  private get ended() { return this.state !== 'live'; }
+  private get cutted() { return this.state === 'cut'; }
   private decide?: BrowserDecide;
   shots = 0;
   constructor(inst: Instance, run: number, decide?: BrowserDecide) {
     this.inst = inst;
     this.run = run;
     if (typeof decide === 'function') this.decide = decide;
-    this.endedPromise = new Promise<void>(ok => { this.resolveEnd = ok; });
   }
 
   private logExpired(login: string, since: string, site: string, runner: string) {
@@ -2183,10 +2093,10 @@ export class Browsers {
       const { email, login } = use(this.inst, this.run, `web:${site}`), had = this.bySite.get(site), ws = tree().series[this.inst.seriesId]?.workspace;
       if (!approved(site, email, ws)) throw Object.assign(new HttpError(403, unapproved(email, site, ws)), { refused: true });
       if (login.expired) throw Object.assign(new HttpError(409, `${email}'s login to ${site} has expired: they sign in to it again on the Logins page, and the instance carries on`), { login: login.id, since: loginGeneration(login) ?? '' });
-      const generation = website(email, site).generation ?? 0;
-      if (had && (had.email !== email || had.since !== login.since || had.generation !== generation)) throw new HttpError(409, `this run's browser on ${site} has a superseded login`);
-      const w = website(email, site), via = await vpnVia(email, w), current = use(this.inst, this.run, `web:${site}`), latest = website(email, site);
-      if (this.ended || current.email !== email || current.login.since !== login.since || current.login.expired || (latest.generation ?? 0) !== generation || latest.via !== w.via) throw new HttpError(409, `this run's login to ${site} changed while connecting`);
+      const w = website(email, site), epoch = loginEpoch(email, site, login);
+      if (had && (had.rec.email !== email || had.epoch !== epoch)) throw new HttpError(409, `this run's browser on ${site} has a superseded login`);
+      const via = await vpnVia(email, w), current = use(this.inst, this.run, `web:${site}`), latest = website(email, site);
+      if (this.ended || current.email !== email || loginEpoch(email, site, current.login) !== epoch) throw new HttpError(409, `this run's login to ${site} changed while connecting`);
       if (this.bySite.get(site) !== had) return this.lent(site, quiet);
       if (!approved(site, email, tree().series[this.inst.seriesId]?.workspace)) throw Object.assign(new HttpError(403, `${email}'s grant to use ${site} was revoked; this run goes on without it`), { refused: true });
       if (had) {
@@ -2220,46 +2130,34 @@ export class Browsers {
       if (this.ended) return undefined;
       if (had) return had.id;
       if (this.opening.has(site)) return this.opening.get(site);
-      const w = site === PRINT ? undefined : website(email, site), writeback = !!w?.writeback, key = `${email} ${site}`, other = writeback ? held.get(key) : undefined;
+      const w = site === PRINT ? undefined : website(email, site), writeback = !!w?.writeback, key = `${email} ${site}`, other = writeback ? leases.get(key) : undefined;
       if (other) {
         if (this.ended || conn?.destroyed) return undefined;
-        if (!waited) this.inst.append('server', 'browser', { run: this.run, site, login: email, action: 'wait', held: other.run ? `${tree().series[other.run.inst.seriesId]?.name}/${other.run.inst.label}` : other.by ?? 'keepalive' });
-        other.waiters++;
-        other.nudge?.();
-        let onClose: (() => void) | undefined;
-        try {
-          const connClose = conn ? new Promise<void>(ok => {
-            if (conn.destroyed) return ok();
-            onClose = ok;
-            conn.once('close', ok);
-          }) : undefined;
-          await Promise.race(connClose ? [other.released, this.endedPromise, connClose] : [other.released, this.endedPromise]);
-        } finally {
-          if (conn && onClose) conn.off('close', onClose);
-          other.waiters--;
-        }
+        if (!waited) this.inst.append('server', 'browser', { run: this.run, site, login: email, action: 'wait', held: other.owner instanceof Browsers ? `${tree().series[other.owner.inst.seriesId]?.name}/${other.owner.inst.label}` : other.owner });
+        await waitForLease(other, this.life.signal, conn);
         if (this.ended || conn?.destroyed) return undefined;
         continue;
       }
       const state = w ? JSON.parse(secret(email, login!.id)) : undefined;
-      if (writeback) {
-        const h = hold({ run: this, nudge: () => this.nudge(site, key) });
-        this.holds.set(key, h);
-        held.set(key, h);
-      }
-      const generation = w?.generation ?? 0, root = rfDir(), websiteGeneration = websiteGenerations.get(key), signing = signInGenerations.get(key);
+      const internal = w ? internalHosts(w) : [], allowed = w ? allowedHosts(w) : [];
+      const epoch = w ? loginEpoch(email, site, login) : undefined;
       const source = w ? () => {
-        const now = websitesOf(email)[site];
-        if (rfDir() !== root || !now || now.url !== w.url || now.via !== w.via || now.added !== w.added || (now.generation ?? 0) !== generation || websiteGenerations.get(key) !== websiteGeneration || signInGenerations.get(key) !== signing) return false;
+        if (loginEpoch(email, site) !== epoch) return false;
         try {
-          const lent = use(this.inst, this.run, `web:${site}`);
-          return lent.email === email && lent.login.since === login!.since && !lent.login.expired && approved(site, email, tree().series[this.inst.seriesId]?.workspace);
+          const cur = use(this.inst, this.run, `web:${site}`);
+          return cur.email === email && approved(site, email, tree().series[this.inst.seriesId]?.workspace);
         } catch (e) {
           if (e instanceof HttpError) return false;
           throw e;
         }
       } : undefined;
-      const internal = w ? internalHosts(w) : [], allowed = w ? allowedHosts(w) : [], opening = w ? openSession(w, 7200, state, via, this.run > 0, { run: this.run, series: this.inst.seriesId }) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined }));
+      let lease: WritebackLease | undefined;
+      if (writeback) {
+        lease = tryTakeLease(key, this, () => this.nudge(site, lease!));
+        if (!lease) continue;
+      }
+      const generation = w?.generation ?? 0;
+      const opening = w ? openSession(w, 7200, state, via, this.run > 0, { run: this.run, series: this.inst.seriesId }) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined }));
       const ready = opening.then(async ({ id, shots: shotsPath, cdpLog }) => {
         const n = (this.opens.get(site) ?? 0) + 1;
         const suffix = n > 1 ? ` ${n}` : '';
@@ -2267,15 +2165,15 @@ export class Browsers {
         const hasShots = Boolean(shotsPath);
         const cdpFile = cdpLog ? `browser/run ${this.run} ${site}${suffix}.cdp.jsonl` : undefined;
         const siteId = w ? siteIdentity(w) : undefined;
-        const b: Open = { id, site, email, since: login?.since ?? '', writeback, file, cdpFile, openIndex: n, hasShots, generation, siteId, source, conns: 0, via, internal, allowed, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } };
-        this.opens.set(site, n);
-        this.bySite.set(site, b);
-        const openedRec: Opened = {
-          inst: this.inst.id, run: this.run, site, email, since: b.since, writeback, file, generation,
+        const rec: Opened = {
+          inst: this.inst.id, run: this.run, site, email, since: login?.since ?? '', writeback, file, generation,
           ...(siteId && { siteId }),
           openIndex: n, ...(cdpFile && { cdpFile }), auditV2: true, phase: 'open' as const,
         };
-        setJournal({ ...journal(), [id]: openedRec });
+        const b: Open = { id, rec, hasShots, lease, epoch, source, conns: 0, via, internal, allowed, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } };
+        this.opens.set(site, n);
+        this.bySite.set(site, b);
+        setJournal({ ...journal(), [id]: rec });
         if (w && !this.cutted && !this.ended) {
           b.shotPoll = setInterval(() => { void this.drain(b).catch(() => {}); }, 15_000);
           b.shotPoll.unref?.();
@@ -2296,7 +2194,7 @@ export class Browsers {
         this.idle(site, b);
         return id;
       }).catch(e => {
-        if (writeback && !(this.holds.get(key) ?? held.get(key))?.closing) this.release(key);
+        if (lease && !lease.closing) lease.release();
         throw e;
       }).finally(() => this.opening.delete(site));
       this.opening.set(site, ready);
@@ -2340,9 +2238,8 @@ export class Browsers {
 
   // A stop cuts every connection to the run's browsers; the browsers stay open for the next start to close (reap()).
   cut() {
-    this.ended = true;
-    this.cutted = true;
-    this.resolveEnd();
+    this.state = 'cut';
+    this.life.abort();
     for (const b of this.bySite.values()) {
       clearTimeout(b.idle);
       b.idle = undefined;
@@ -2355,16 +2252,14 @@ export class Browsers {
     clearTimeout(b.idle);
     b.idle = undefined;
     if (this.ended || b.conns > 0) return;
-    if (!b.writeback && site !== PRINT) return;
-    const h = b.writeback ? held.get(`${b.email} ${site}`) : undefined;
-    const wait = site === PRINT || (b.used && h?.run === this && h.waiters > 0) ? 0 : IDLE_MS;
+    if (!b.rec.writeback && site !== PRINT) return;
+    const wait = site === PRINT || (b.used && b.lease && b.lease.waiters > 0) ? 0 : IDLE_MS;
     b.idle = setTimeout(() => this.close(site).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: e.message })), wait);
   }
 
-  private nudge(site: string, key: string): boolean {
-    const h = held.get(key);
-    if (h?.run !== this) return false;
-    if (h.closing) return true;
+  private nudge(site: string, lease: WritebackLease): boolean {
+    if (leases.get(lease.key) !== lease) return false;
+    if (lease.closing) return true;
     if (this.ended) return false;
     const b = this.bySite.get(site);
     if (!b || b.conns > 0 || !b.used) return false;
@@ -2372,21 +2267,6 @@ export class Browsers {
     b.idle = undefined;
     void this.close(site).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: e.message }));
     return true;
-  }
-
-  private release(key: string) {
-    const h = this.holds.get(key);
-    if (h) {
-      this.holds.delete(key);
-      if (held.get(key) === h) held.delete(key);
-      h.release();
-      return;
-    }
-    const cur = held.get(key);
-    if (cur?.run === this) {
-      held.delete(key);
-      cur.release();
-    }
   }
 
   async closeUnlent() {
@@ -2407,7 +2287,7 @@ export class Browsers {
 
   // Those of them in `email`'s login, which they may take control of from the page.
   yours(email: string): string[] {
-    return [...this.bySite].filter(([, b]) => b.email === email).map(([site]) => site);
+    return [...this.bySite].filter(([, b]) => b.rec.email === email).map(([site]) => site);
   }
 
   // Its person taking control of the run's browser on `site` over `conn`, which holds it open as the agent's connections do: logged
@@ -2465,9 +2345,8 @@ export class Browsers {
 
   // The run ended: its browsers close, and a connection still waiting for its person's browser on a website gets none.
   async end() {
-    this.ended = true;
-    this.cutted = false;
-    this.resolveEnd();
+    this.state = 'ended';
+    this.life.abort();
     this.close();
     const settled = await Promise.allSettled([
       ...this.closing,
@@ -2484,7 +2363,7 @@ export class Browsers {
   }
 
   // Evict a session that the browser service reported gone (404/410) so polling stops and the next connection opens a fresh browser.
-  // Run normal finalization (not remoteGone) so TTL-sealed audited sessions still salvage state and audit tail via /seal.
+  // Run normal finalization so TTL-sealed audited sessions still salvage state and audit tail via /seal.
   evictGone(site: string, id: string, skipConn?: Duplex) {
     if (this.ended || this.bySite.get(site)?.id !== id) return;
     void this.close(site, { skipConn }).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: (e as Error).message }));
@@ -2503,11 +2382,11 @@ export class Browsers {
   private async doDrain(b: Open): Promise<void> {
     const state = { logCursor: b.logCursor, cdpCursor: b.cdpCursor, shotCursor: b.shotSeq, shotState: b.shotState };
     try {
-      await drainV2Streams(b.id, { run: this.run, site: b.site, openIndex: b.openIndex, cdpFile: b.cdpFile, hasShots: b.hasShots }, this.inst, state, {
+      await drainV2Streams(b.id, { ...b.rec, hasShots: b.hasShots }, this.inst, state, {
         abortIf: () => this.ended,
       });
     } catch (e) {
-      if (sessionGone(e)) this.evictGone(b.site, b.id);
+      if (sessionGone(e)) this.evictGone(b.rec.site, b.id);
       throw e;
     } finally {
       b.logCursor = Math.max(b.logCursor, state.logCursor);
@@ -2542,35 +2421,19 @@ export class Browsers {
   // The run's browsers, or the one on `only`, close: each leaves its request log, and one that writes its state back hands its login
   // back refreshed, unless it expired or its person signed in to it anew since the browser opened, which a stale state would
   // overwrite, and lets the next run have its person's browser there.
-  close(only?: string, opts?: { skipConn?: Duplex; remoteGone?: boolean }) {
+  close(only?: string, opts?: { skipConn?: Duplex }) {
     const closing = Promise.allSettled([...this.bySite].filter(([site]) => !only || site === only).map(async ([site, b]) => {
-      const { id, email, since, writeback, file, cdpFile, openIndex, generation, siteId, source, idle, shotPoll } = b;
+      const { id, rec, lease, source, idle, shotPoll } = b;
       this.bySite.delete(site);
       clearTimeout(idle);
       clearInterval(shotPoll);
-      const h = writeback ? (this.holds.get(`${email} ${site}`) ?? held.get(`${email} ${site}`)) : undefined;
-      if (h?.run === this) h.closing = true;
+      if (lease) lease.closing = true;
       for (const [conn, on] of this.conns) if (on === site && conn !== opts?.skipConn) conn.destroy();
       try {
         await b.draining?.catch(() => {});
-        const cur = journal()[id] ?? {
-          inst: this.inst.id,
-          run: this.run,
-          site,
-          email,
-          since,
-          writeback,
-          file,
-          generation,
-          ...(siteId && { siteId }),
-          openIndex: openIndex ?? 1,
-          ...(cdpFile && { cdpFile }),
-          auditV2: true,
-          phase: 'open' as const,
-        };
-        await finalizeV2Session(id, cur, this.inst, source, !opts?.remoteGone, this.decide);
+        await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide);
       } finally {
-        if (writeback) this.release(`${email} ${site}`);
+        lease?.release();
       }
     })).then(results => {
       const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
@@ -2595,28 +2458,27 @@ const keepAliveInFlight = new Set<string>();
 export async function keepAlive(now?: Date) {
   const started = Date.now(), sweep = now ? now.getTime() : started;
   const nowIso = () => new Date(now ? sweep + (Date.now() - started) : Date.now()).toISOString();
-  const root = rfDir(), keeping = Object.entries(users()).filter(([email, u]) => { const p = asPerson(email, u); return p && can(p, 'keepalive'); }).map(([email]) => email);
+  const keeping = Object.entries(users()).filter(([email, u]) => { const p = asPerson(email, u); return p && can(p, 'keepalive'); }).map(([email]) => email);
   for (const email of keeping) for (const [site, w] of Object.entries(websitesOf(email))) {
     const key = `${email} ${site}`;
     if (keepAliveInFlight.has(key)) continue;
     if (sweep - (lastTurn.get(key) ?? 0) < (w.every ?? 10) * 60_000) continue;
     const login = logins(email).find(l => l.id === `web:${site}`);
-    if (!login) continue;
+    if (!login || login.expired) continue;
+    const epoch = loginEpoch(email, site, login, w);
     const current = () => {
-      const p = asPerson(email), next = websitesOf(email)[site], after = logins(email).find(l => l.id === login.id);
-      return rfDir() === root && !!p && can(p, 'keepalive') && !!next && next.url === w.url && next.via === w.via && next.added === w.added && (next.generation ?? 0) === (w.generation ?? 0)
-        && after?.since === login.since && !after.expired && (after.keepalive ?? '') > nowIso() && approved(site, email);
+      const p = asPerson(email), after = logins(email).find(l => l.id === login.id);
+      return !!p && can(p, 'keepalive') && loginEpoch(email, site, after) === epoch && (after?.keepalive ?? '') > nowIso() && approved(site, email);
     };
     if (!current()) continue;
-    const other = held.get(key);
+    const other = leases.get(key);
     if (other) {
       other.nudge?.();
       continue;
     }
     keepAliveInFlight.add(key);
     lastTurn.set(key, sweep);
-    const h = w.writeback ? hold() : undefined;
-    if (h) held.set(key, h);
+    const lease = w.writeback ? tryTakeLease(key, 'keepalive') : undefined;
     try {
       const via = await vpnVia(email, w);
       if (!current()) continue;
@@ -2640,10 +2502,7 @@ export async function keepAlive(now?: Date) {
       console.error(`keeping ${email}'s login to ${site} alive:`, e);
     } finally {
       keepAliveInFlight.delete(key);
-      if (h) {
-        if (held.get(key) === h) held.delete(key);
-        h.release();
-      }
+      lease?.release();
     }
   }
 }
