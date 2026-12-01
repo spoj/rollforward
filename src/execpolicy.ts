@@ -452,6 +452,9 @@ export function validateAndNormalizeApprovalScope(
       throw new HttpError(400, 'e1_ais_write scope requires a concrete E1 form name target (no wildcards or paths)')
     }
     const target = obj.target.trim()
+    if (containsRawSecret(target)) {
+      throw new HttpError(400, 'execpolicy target must not contain raw secrets or credentials')
+    }
     let host: string | undefined
     if (obj.host !== undefined) {
       if (typeof obj.host !== 'string' || !isValidHostname(obj.host)) {
@@ -607,7 +610,27 @@ export function validateAndNormalizeApprovalScope(
   }
   const foldGraph = connType === 'graph' || host === 'graph.microsoft.com'
   const canonicalTarget = canonicalizeTargetPath(rawPathname, foldGraph) + rawSearch
-  if (containsRawSecret(canonicalTarget) || containsRawSecret(decodedTargetPath.decodedPath + rawSearch)) {
+  const secretCheckCandidates = [canonicalTarget, decodedTargetPath.decodedPath + rawSearch]
+  if (rawSearch) {
+    let decodedSearch: string
+    try {
+      decodedSearch = decodeURIComponent(rawSearch)
+    } catch {
+      throw new HttpError(400, `${action} target query contains invalid percent-encoding`)
+    }
+    secretCheckCandidates.push(decodedTargetPath.decodedPath + decodedSearch)
+    try {
+      const twice = decodeURIComponent(decodedSearch)
+      if (twice !== decodedSearch) secretCheckCandidates.push(decodedTargetPath.decodedPath + twice)
+    } catch {}
+    const queryPairs = '?' + [...parsedTargetUrl.searchParams.entries()].map(([k, v]) => `${k}=${v}`).join('&')
+    secretCheckCandidates.push(queryPairs)
+    try {
+      const queryPairsTwice = decodeURIComponent(queryPairs)
+      if (queryPairsTwice !== queryPairs) secretCheckCandidates.push(queryPairsTwice)
+    } catch {}
+  }
+  if (secretCheckCandidates.some(containsRawSecret)) {
     throw new HttpError(400, 'execpolicy target must not contain raw secrets or credentials')
   }
   const targetDigest = computeTargetDigest({

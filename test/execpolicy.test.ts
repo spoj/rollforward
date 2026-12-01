@@ -919,12 +919,27 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   assert.equal(xlEncScope.target, "/v1.0/drives/d1/items/i1/workbook/worksheets('Nov%202026%20%C3%A9%5B1%5D')/range(address='A1:B2')");
   assert.equal(engine.evaluate(xlEncDesc, { mode: 'enforce', log: makeApprovedLog(xlEncScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_excel_write_approved');
 
-  // Percent-encoded secret in Graph target must be rejected after canonicalization (never stored in proposal/signoff commit)
+  // Percent-encoded secrets in Graph/path target segments or query strings, and raw secrets in E1 target, must be rejected!
+  for (const secretTarget of [
+    '/v1.0/drives/d1/items/ghp%5F1234567890abcdefghijklmnopqrstuvwxyz1234',
+    '/v1.0/drives/d1/items/i1?k=ghp%5F1234567890abcdefghijklmnopqrstuvwxyz1234',
+    '/v1.0/drives/d1/items/i1?auth=Bearer+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+    '/v1.0/drives/d1/items/i1?k=ghp%255F1234567890abcdefghijklmnopqrstuvwxyz1234',
+  ]) {
+    assert.throws(
+      () => validateAndNormalizeApprovalScope({
+        action: 'graph:file_delete',
+        target: secretTarget,
+        connection: 'graph',
+      }, { workspace: 'w', connections: conns }),
+      /must not contain raw secrets/,
+    );
+  }
   assert.throws(
     () => validateAndNormalizeApprovalScope({
-      action: 'graph:file_delete',
-      target: '/v1.0/drives/d1/items/ghp%5F1234567890abcdefghijklmnopqrstuvwxyz1234',
-      connection: 'graph',
+      action: 'e1_ais_write',
+      target: 'ghp_1234567890abcdefghijklmnopqrstuvwxyz1234',
+      connection: 'erp',
     }, { workspace: 'w', connections: conns }),
     /must not contain raw secrets/,
   );
