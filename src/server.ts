@@ -1121,15 +1121,32 @@ changes.on('change', (id: string) => {
   }
 });
 
+// An instance's sidebar row as someone sees it, with its series' notes: what /summary answers, and what a v2 event carries.
+function rowOf(inst: Instance, me: Me, t: Readonly<Tree> = treeView()) {
+  const settings = seriesSettings(inst.series()), s = t.series[inst.seriesId], discussion = seriesConversation(inst.seriesId, undefined, settings.epoch);
+  return { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: openNotes(discussion.notes).length,
+    noteNotices: archived(t, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, me.email, settings.owner, s.name) } };
+}
+
 // A 'tree' change reaches every open page at once; each page then asks for its whole sidebar, so its streams wait 1 to 2 s, not
-// all 1 s, spreading what would land together.
+// all 1 s, spreading what would land together. With v=2 an instance's change carries its row as the person sees it, made as it's
+// sent, so the page needn't ask for it; without, as the CLI and older pages read it, the id alone.
 const TREE_SPREAD_MS = 1000;
-function events(me: Me, req: IncomingMessage, res: ServerResponse) {
+function events(me: Me, req: IncomingMessage, res: ServerResponse, v2 = false) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).flushHeaders(); // the page hears it's open at once
   const due = new Map<string, NodeJS.Timeout>(), beat = setInterval(() => res.write(': beat\n\n'), 30_000);
+  const message = (id: string) => {
+    if (!v2) return id;
+    if (id === 'tree') return JSON.stringify({ id });
+    try { return JSON.stringify({ id, summary: rowOf(instance(id), me) }); } catch (e) {
+      // Gone meanwhile, the page asks; anything else is said, and the page asks all the same, as the stream mustn't break.
+      if (!(e instanceof HttpError)) console.error('event row failed', id, e);
+      return JSON.stringify({ id });
+    }
+  };
   const send = (id: string) => {
     if (due.has(id)) return;
-    due.set(id, setTimeout(() => { due.delete(id); res.write(`data: ${id}\n\n`); }, 1000 + (id === 'tree' ? Math.random() * TREE_SPREAD_MS : 0)));
+    due.set(id, setTimeout(() => { due.delete(id); res.write(`data: ${message(id)}\n\n`); }, 1000 + (id === 'tree' ? Math.random() * TREE_SPREAD_MS : 0)));
   };
   const on = (id: string, workspace: () => Workspace) => {
     if (due.has(id) || (id !== 'tree' && !canSee(me, workspace()))) return;
@@ -1838,12 +1855,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     return send(res, 200, { sessions: listBrowserAudits(inst.id) });
   }
-  if (action === 'summary') {
-    const settings = seriesSettings(inst.series()), s = t.series[inst.seriesId], discussion = seriesConversation(inst.seriesId, undefined, settings.epoch);
-    const instance = summary(inst, me, s.workspace, undefined, settings);
-    return send(res, 200, { ...instance, seriesNotes: { notes: openNotes(discussion.notes).length,
-      noteNotices: archived(t, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } });
-  }
+  if (action === 'summary') return send(res, 200, rowOf(inst, me, t));
   // The screen: anyone who sees the instance reads it; only its own run writes it.
   if (action === 'screen' && req.method === 'GET') return send(res, 200, inst.doc);
   if (action === 'screen' && req.method === 'PUT' && run) {
@@ -2443,7 +2455,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       changes.emit('change', 'tree', me.email);
       send(res, 200, req.method === 'PUT' ? 'saved' : 'removed');
     }
-    else if (url.pathname === '/api/events') events(me, req, res);
+    else if (url.pathname === '/api/events') events(me, req, res, url.searchParams.get('v') === '2');
     else if (url.pathname === '/api') send(res, 200, listing(me));
     else if (url.pathname === '/api/files') send(res, 200, pullable(me, url.searchParams.get('path') ?? ''));
     else if (url.pathname === '/api/runs') send(res, 200, runs(me, url.searchParams.get('since') ?? ''));
