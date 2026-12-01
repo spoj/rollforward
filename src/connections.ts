@@ -708,26 +708,22 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     // A POST's or PATCH's body, a JSON one, or any to the server's own services, is read whole, for the policy, up to 32 MB, the
     // most any of their hosts takes; a JSON body goes on as the JSON it read, as it rewrote
-    // it, never as bytes another parser might read otherwise, such as a key twice. A deployment's service takes ordinary bodies
-    // streamed as bytes (as a file's content is), except JSON writes on structured E1 (/jderest/) or SharePoint (/_api/, /_vti_bin/)
-    // routes, which buffer whole up to 32 MB and forward verbatim so >64 KiB payloads can be inspected without truncating.
+    // it, never as bytes another parser might read otherwise, such as a key twice. A deployment's service takes ordinary binary/text
+    // bodies streamed as bytes (as a file's content is), while JSON writes on service routes buffer whole up to 32 MB and forward
+    // verbatim so >64 KiB payloads (including E1, SharePoint, and custom-route GraphQL persisted queries) can be inspected without truncating.
     const isJson = /json/i.test(String(req.headers['content-type']));
     // A file's content, PUT …/content, streams on as its bytes, a JSON file's too.
     let raw: Buffer | undefined, lastSeg = '';
     try { lastSeg = decodeURIComponent(url.pathname.split('/').pop() ?? '').toLowerCase(); } catch {}
     const serviceUpstreamBase = c?.type === 'service' ? normalizeServiceUpstreamBase(c.url) : undefined;
     const serviceBasePath = serviceUpstreamBase ? (URL.parse(serviceUpstreamBase)?.pathname ?? '').replace(/\/+$/, '') : '';
-    const rawUpstreamPath = serviceBasePath ? `${serviceBasePath}${url.pathname}` : url.pathname;
-    let upstreamLower = rawUpstreamPath.toLowerCase();
-    try { upstreamLower = decodeURIComponent(rawUpstreamPath).toLowerCase(); } catch {}
-    const isStructuredServiceJson =
+    const isServiceJsonWrite =
       c?.type === 'service' &&
       isJson &&
-      (!SAFE_METHODS.has(method) || !SAFE_METHODS.has(parsedMethods.effectiveMethod)) &&
-      (/(?:^|\/)jderest(?:;[^/]*)?\//i.test(upstreamLower) || upstreamLower.includes('/_api/') || upstreamLower.includes('/_vti_bin/') || /(?:^|\/)graphql(?:\/|$)/i.test(upstreamLower));
+      (!SAFE_METHODS.has(method) || !SAFE_METHODS.has(parsedMethods.effectiveMethod));
     if (
       !link &&
-      (isStructuredServiceJson ||
+      (isServiceJsonWrite ||
         (c?.type !== 'service' && (s || ['POST', 'PATCH'].includes(method) || ['POST', 'PATCH'].includes(parsedMethods.effectiveMethod) || (method === 'PUT' && isJson && lastSeg !== 'content'))))
     ) {
       const chunks: Buffer[] = [];

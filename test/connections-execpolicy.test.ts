@@ -909,3 +909,39 @@ test('R6-2: service URL rejects bare ? and # delimiters and forwards via canonic
     srv.close();
   }
 });
+
+test('R6-6: >64 KiB persisted GraphQL on custom service routes escalates (never bypasses via allow_service_stream) while >64 KiB normal JSON and binary streams still work', async () => {
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  process.env.RF_EXECPOLICY_MODE = 'enforce';
+  setExecPolicyDecider(undefined);
+  try {
+    const { run, entries } = makeRun(['erp:AP/']);
+    const bigPersisted = JSON.stringify({
+      operationName: 'DeleteAll',
+      extensions: { persistedQuery: { version: 1, sha256Hash: 'deadbeef' } },
+      variables: { pad: 'x'.repeat(90 * 1024) },
+    });
+
+    // 1. >64 KiB JSON persisted query on a custom non-/graphql path is buffered whole, classified as graphql:persisted, and blocked in enforce without Stage 2 decider
+    const rPersisted = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/v1/gql', { 'content-type': 'application/json' }, bigPersisted);
+    assert.equal(rPersisted.status, 403, rPersisted.text);
+    assert.match(rPersisted.text, /graphql_persisted_unknown/);
+
+    // 2. >64 KiB JSON-like persisted query disguised as text/plain fails closed with write_incomplete_body (never allow_service_stream)
+    const rDisguised = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/v1/gql', { 'content-type': 'text/plain' }, bigPersisted);
+    assert.equal(rDisguised.status, 403, rDisguised.text);
+    assert.match(rDisguised.text, /write_incomplete_body/);
+
+    // 3. >64 KiB ordinary JSON write to a service route buffers whole and succeeds as allow_write_observed
+    const bigNormalJson = JSON.stringify({ rows: Array.from({ length: 1500 }, (_, i) => ({ id: i, pad: 'y'.repeat(60) })) });
+    const rNormal = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/batch', { 'content-type': 'application/json' }, bigNormalJson);
+    assert.equal(rNormal.status, 200, rNormal.text);
+    const normalCall = entries.findLast(e => e.op === 'call')!;
+    assert.equal((normalCall.policy as any).ruleId, 'allow_write_observed');
+    assert.equal((normalCall.completeness as any).transport, 'complete');
+  } finally {
+    if (prevMode !== undefined) process.env.RF_EXECPOLICY_MODE = prevMode;
+    else delete process.env.RF_EXECPOLICY_MODE;
+    setExecPolicyDecider(undefined);
+  }
+});

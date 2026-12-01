@@ -482,6 +482,7 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(dSvcBin.action, 'allow');
   assert.equal(dSvcBin.ruleId, 'allow_service_stream');
 
+  // R6-6: Truncated JSON and JSON-like streams MUST NOT qualify for allow_service_stream (service JSON writes buffer up to 32 MB instead)
   const svcJsonTrunc = buildApiRequestDescriptor({
     connection: 'dms', connectionType: 'service', seq: 25, method: 'POST',
     url: new URL('https://dms.rf.internal/AP/batch'),
@@ -490,8 +491,18 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
     bodyComplete: false, transport: 'truncated', transportReasons: ['prefix-only'],
   }).descriptor;
   const dSvcJson = evaluateStage1(svcJsonTrunc.safe, 'enforce', { approved: false });
-  assert.equal(dSvcJson.action, 'allow');
-  assert.equal(dSvcJson.ruleId, 'allow_service_stream');
+  assert.equal(dSvcJson.action, 'deny');
+  assert.equal(dSvcJson.ruleId, 'write_incomplete_body');
+
+  const svcTextJsonTrunc = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 251, method: 'POST',
+    url: new URL('https://dms.rf.internal/api/v1/gql'),
+    headers: { 'content-type': 'text/plain', 'content-length': '300000' },
+    rawBody: Buffer.from('{"extensions":{"persistedQuery":{"version":1}},"variables":{"pad":"' + 'x'.repeat(1024)),
+    bodyComplete: false, transport: 'truncated', transportReasons: ['prefix-only'],
+  }).descriptor;
+  assert.equal(evaluateStage1(svcTextJsonTrunc.safe, 'enforce', { approved: false }).action, 'deny');
+  assert.equal(evaluateStage1(svcTextJsonTrunc.safe, 'enforce', { approved: false }).ruleId, 'write_incomplete_body');
 
   const svcDupKeys = buildApiRequestDescriptor({
     connection: 'dms', connectionType: 'service', seq: 26, method: 'POST',

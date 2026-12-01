@@ -1061,9 +1061,13 @@ export function stage1(
 
   // 5. Definite integrity/opaque denies before generic method-override escalation
   const hasOpaquePayload = safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')
+  const isJsonLikeStream =
+    Boolean(safe.reqType && /(?:^|\/|\+)json$/i.test(safe.reqType)) ||
+    Boolean(safe.completeness.reasons?.includes('json-parse-failed'))
   const isAllowableServiceStream =
     !escalatedFromSafe &&
     !hasOpaquePayload &&
+    !isJsonLikeStream &&
     bodyIntegrityFailureRule === 'write_incomplete_body' &&
     safe.completeness.transport === 'truncated' &&
     safe.completeness.decode !== 'error' &&
