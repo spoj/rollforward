@@ -1430,3 +1430,74 @@ test('R8-C: invalid browsers.json aborts startup without erasing live spools, an
   writeJson('browsers.json', {});
   rmSync(liveSpool, { recursive: true, force: true });
 });
+
+test('R8-D: failed live close pins writeback lease for reap recovery (released on delete) and legacy pre-v2 DELETE retries on 503', TEST_OPTS, async () => {
+  // 1. Failed live close (seal 503 + DELETE 503) transfers writeback lease to 'restart' so a second run cannot race and get rolled back
+  setupLogin('initial-r8d');
+  defaultBackState = cookieState('recovered-r8d');
+  const inst1 = makeRunningInstance('r8d-fail');
+  const b1 = new Browsers(inst1, 1);
+  const id1 = await b1.browser('erp');
+  assert.ok(id1);
+  sealFailStatus = 503;
+  deleteFailStatus = 503;
+  await assert.rejects(() => b1.close('erp'), /delete unavailable/);
+
+  const inst2 = makeRunningInstance('r8d-waiter');
+  const b2 = new Browsers(inst2, 1);
+  let b2Opened = false;
+  const b2P = b2.browser('erp').then(id => { b2Opened = true; return id; });
+  await new Promise(ok => setTimeout(ok, 40));
+  assert.equal(b2Opened, false, 'second run must wait while failed close retains writeback hold');
+
+  // Once browser service recovers, reap({ skipLive: true }) salvages inst1 writeback and releases the lease for inst2!
+  sealFailStatus = 0;
+  deleteFailStatus = 0;
+  const rRec = await reap({ skipLive: true });
+  await rRec.closed;
+  assert.equal(rRec.failed(), false);
+  const id2 = await waitWithTimeout(b2P, 1_000, 'second run unblocked after reap recovery');
+  assert.ok(id2 && id2 !== id1);
+  assert.equal(JSON.parse(secret(ALICE, 'web:erp')).cookies[0].value, 'recovered-r8d');
+  await b2.end();
+
+  // 2. Deleting an instance while a failed-close writeback hold is pinned releases the lease immediately via purgeBrowserManifests
+  const inst3 = makeRunningInstance('r8d-del-pin');
+  const b3 = new Browsers(inst3, 1);
+  const id3 = await b3.browser('erp');
+  assert.ok(id3);
+  sealFailStatus = 503;
+  deleteFailStatus = 503;
+  await assert.rejects(() => b3.close('erp'), /delete unavailable/);
+  inst3.markDeleted(ALICE, {});
+  inst3.clear();
+  purgeBrowserManifests(inst3.id);
+
+  sealFailStatus = 0;
+  deleteFailStatus = 0;
+  const inst4 = makeRunningInstance('r8d-after-del');
+  const b4 = new Browsers(inst4, 1);
+  const id4 = await waitWithTimeout(b4.browser('erp'), 1_000, 'deleting pinned instance must immediately release writeback hold');
+  assert.ok(id4 && id4 !== id3);
+  await b4.end();
+  await (await reap()).closed;
+
+  // 3. Legacy pre-v2 journal entry with remote DELETE 503 reports failure and retains journal entry until retry succeeds
+  const legId = 'legacy-r8d';
+  remoteSessions.set(legId, { sealed: false, state: null, http: [], cdp: [], shots: [] });
+  writeJson('browsers.json', {
+    [legId]: { inst: 'gone', run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/run 1 erp.jsonl' },
+  });
+  deleteFailIds.add(legId);
+  const rLeg1 = await reap();
+  await rLeg1.closed;
+  assert.equal(rLeg1.failed(), true, 'legacy remote DELETE 503 must report reap failure');
+  assert.ok(readJson<Record<string, unknown>>('browsers.json', {})[legId], 'legacy journal retained on 503');
+
+  deleteFailIds.delete(legId);
+  const rLeg2 = await reap();
+  await rLeg2.closed;
+  assert.equal(rLeg2.failed(), false);
+  assert.equal(remoteSessions.has(legId), false);
+  assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0);
+});
