@@ -27,6 +27,7 @@ import { migrateFixtureMessages, snapshotFiles } from './owner-fixture.ts';
 
 const execFileP = promisify(execFile);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
+const rfScript = join(app, 'src', 'rf-people.ts');
 const b64 = (s: string | Buffer) => Buffer.from(s).toString('base64');
 
 async function freePort(): Promise<number> {
@@ -236,7 +237,20 @@ test('series-scripts storage: rejects invalid ids, paths, base64, empty push, an
 
 // ---- HTTP API + verifyOnly tests ----
 
-type Actor = { cookie: string; token: string; email: string };
+type Actor = { cookie: string; token: string; email: string; home: string };
+
+async function runRf(home: string, args: string[], cwd?: string) {
+  try {
+    const { stdout, stderr } = await execFileP(process.execPath, [rfScript, ...args], {
+      env: { ...process.env, HOME: home },
+      ...(cwd ? { cwd } : {}),
+      timeout: 8000,
+    });
+    return { code: 0, stdout, stderr };
+  } catch (e: any) {
+    return { code: e.code ?? 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
+  }
+}
 
 const apiTmp = mkdtempSync(join(tmpdir(), 'rf-series-scripts-api-'));
 const apiRoot = join(apiTmp, 'data');
@@ -267,6 +281,7 @@ before(async () => {
   tree.workspaces['1b3031035ff6'].members = ['carol@demo.test', 'bob@demo.test'];
   tree.workspaces['wsother00001'] = { name: 'other-ws', owners: ['outsider@demo.test'], members: [] };
   tree.series['serbank00001'] = { name: 'Bank pack', workspace: '1b3031035ff6' };
+  tree.series['sercli000001'] = { name: 'Cli pack', workspace: '1b3031035ff6' };
   writeFileSync(manifest, JSON.stringify(envelope));
 
   const emails = ['admin@demo.test', 'carol@demo.test', 'mgr@demo.test', 'bob@demo.test', 'outsider@demo.test'];
@@ -320,7 +335,10 @@ before(async () => {
     const cookie = res.headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
     const tokRes = await fetch(`${base}/tokens`, { method: 'POST', headers: { cookie }, body: JSON.stringify({ name: 'test', days: 7 }) });
     const { token } = await tokRes.json() as { token: string };
-    return { cookie, token, email };
+    const home = join(apiTmp, `home-${email.split('@')[0]}`);
+    mkdirSync(join(home, '.config'), { recursive: true });
+    writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({ url: base, token }));
+    return { cookie, token, email, home };
   };
   [admin, owner, wsMgr, collab, outsider] = await Promise.all(emails.map(signIn));
 });
@@ -587,4 +605,144 @@ test('HTTP API: agent run token is refused with 403 on sandbox API and GET uses 
     cwd: app,
     timeout: 15000,
   });
+});
+
+// ---- End-to-end CLI tests (rf series scripts) ----
+
+test('CLI: rf series scripts push, pull, versions, rollback, conflict, non-empty refusal, and help', async t => {
+  const work = mkdtempSync(join(tmpdir(), 'rf-series-scripts-cli-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const seriesPath = 'larkfield/Cli pack';
+
+  // Help mentions all four subcommands
+  const help = await runRf(owner.home, ['help', 'series']);
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /rf series scripts versions SERIES/);
+  assert.match(help.stdout, /rf series scripts pull SERIES/);
+  assert.match(help.stdout, /rf series scripts push SERIES DIR --base N/);
+  assert.match(help.stdout, /rf series scripts rollback SERIES VERSION --base N/);
+
+  // Versions empty initially
+  const vEmpty = await runRf(owner.home, ['series', 'scripts', 'versions', seriesPath]);
+  assert.equal(vEmpty.code, 0, vEmpty.stderr);
+  assert.match(vEmpty.stdout, /no scripts pushed/);
+  const vEmptyJson = await runRf(owner.home, ['series', 'scripts', 'versions', seriesPath, '--json']);
+  assert.equal(vEmptyJson.code, 0, vEmptyJson.stderr);
+  assert.deepEqual(JSON.parse(vEmptyJson.stdout), []);
+
+  // Build local script bundle with nested file + .git (skipped) + .pushed.json (skipped)
+  const srcV1 = join(work, 'src-v1');
+  mkdirSync(join(srcV1, 'lib'), { recursive: true });
+  mkdirSync(join(srcV1, '.git'), { recursive: true });
+  writeFileSync(join(srcV1, 'start.sh'), '#!/bin/sh\necho v1\n');
+  writeFileSync(join(srcV1, 'lib', 'calc.py'), 'print(1)\n');
+  writeFileSync(join(srcV1, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  writeFileSync(join(srcV1, '.pushed.json'), '{"fake":true}');
+
+  // Missing --base rejected locally
+  const noBase = await runRf(owner.home, ['series', 'scripts', 'push', seriesPath, srcV1]);
+  assert.equal(noBase.code, 1);
+  assert.match(noBase.stderr, /--base N is required/);
+
+  // Empty dir (only .git) rejected locally
+  const onlyGit = join(work, 'only-git');
+  mkdirSync(join(onlyGit, '.git'), { recursive: true });
+  writeFileSync(join(onlyGit, '.git', 'HEAD'), 'ref\n');
+  const emptyPush = await runRf(owner.home, ['series', 'scripts', 'push', seriesPath, onlyGit, '--base', '0']);
+  assert.equal(emptyPush.code, 1);
+  assert.match(emptyPush.stderr, /no files to push/);
+
+  // Collaborator and non-owner workspace manager get 403
+  const collabPush = await runRf(collab.home, ['series', 'scripts', 'push', seriesPath, srcV1, '--base', '0']);
+  assert.equal(collabPush.code, 1);
+  assert.match(collabPush.stderr, /403/);
+  const mgrPush = await runRf(wsMgr.home, ['series', 'scripts', 'push', seriesPath, srcV1, '--base', '0']);
+  assert.equal(mgrPush.code, 1);
+  assert.match(mgrPush.stderr, /403/);
+
+  // Series owner pushes v1 with --base 0
+  const push1 = await runRf(owner.home, ['series', 'scripts', 'push', seriesPath, srcV1, '--base', '0']);
+  assert.equal(push1.code, 0, push1.stderr);
+  assert.match(push1.stdout, /pushed larkfield\/Cli pack scripts version 1 \(base 0\)/);
+
+  // Admin pushes v2 with --base 1 --json
+  const srcV2 = join(work, 'src-v2');
+  mkdirSync(srcV2, { recursive: true });
+  writeFileSync(join(srcV2, 'start.sh'), '#!/bin/sh\necho v2\n');
+  writeFileSync(join(srcV2, 'extra.txt'), 'two\n');
+  const push2 = await runRf(admin.home, ['series', 'scripts', 'push', seriesPath, srcV2, '--base', '1', '--json']);
+  assert.equal(push2.code, 0, push2.stderr);
+  const push2Json = JSON.parse(push2.stdout);
+  assert.equal(push2Json.version, 2);
+  assert.equal(push2Json.base, 1);
+  assert.equal(push2Json.by, admin.email);
+
+  // Stale --base 1 fails with 409 conflict
+  const conflict = await runRf(owner.home, ['series', 'scripts', 'push', seriesPath, srcV2, '--base', '1']);
+  assert.equal(conflict.code, 1);
+  assert.match(conflict.stderr, /409/);
+  assert.match(conflict.stderr, /version is 2/);
+
+  // Versions list shows v1 and v2
+  const vList = await runRf(collab.home, ['series', 'scripts', 'versions', seriesPath]);
+  assert.equal(vList.code, 0, vList.stderr);
+  assert.match(vList.stdout, /^1\s+.*carol@demo\.test\s+base=0$/m);
+  assert.match(vList.stdout, /^2\s+.*admin@demo\.test\s+base=1$/m);
+
+  // Collaborator pulls live (default directory <series-name>-scripts in cwd)
+  const pullCwd = join(work, 'pull-default');
+  mkdirSync(pullCwd, { recursive: true });
+  const pullLive = await runRf(collab.home, ['series', 'scripts', 'pull', seriesPath], pullCwd);
+  assert.equal(pullLive.code, 0, pullLive.stderr);
+  assert.match(pullLive.stdout, /pulled larkfield\/Cli pack scripts version 2 into .*Cli-pack-scripts \(push updates with --base 2\)/);
+  const defaultDir = join(pullCwd, 'Cli-pack-scripts');
+  assert.equal(readFileSync(join(defaultDir, 'start.sh'), 'utf8'), '#!/bin/sh\necho v2\n');
+  assert.equal(readFileSync(join(defaultDir, 'extra.txt'), 'utf8'), 'two\n');
+
+  // Pull refuses non-empty target directory
+  const pullNonEmpty = await runRf(collab.home, ['series', 'scripts', 'pull', seriesPath, defaultDir]);
+  assert.equal(pullNonEmpty.code, 1);
+  assert.match(pullNonEmpty.stderr, /isn't empty/);
+
+  // Pull specific --version 1 into explicit directory; .git and .pushed.json were not uploaded
+  const pullV1Dir = join(work, 'pull-v1');
+  const pullV1 = await runRf(collab.home, ['series', 'scripts', 'pull', seriesPath, pullV1Dir, '--version', '1']);
+  assert.equal(pullV1.code, 0, pullV1.stderr);
+  assert.match(pullV1.stdout, /version 1/);
+  assert.match(pullV1.stdout, /--base 1/);
+  assert.equal(readFileSync(join(pullV1Dir, 'start.sh'), 'utf8'), '#!/bin/sh\necho v1\n');
+  assert.equal(readFileSync(join(pullV1Dir, 'lib', 'calc.py'), 'utf8'), 'print(1)\n');
+  assert.equal(existsSync(join(pullV1Dir, '.git')), false);
+  assert.equal(existsSync(join(pullV1Dir, '.pushed.json')), false);
+
+  // Rollback requires --base, rejects stale --base, rejects collaborator, succeeds for owner
+  const rbNoBase = await runRf(owner.home, ['series', 'scripts', 'rollback', seriesPath, '1']);
+  assert.equal(rbNoBase.code, 1);
+  assert.match(rbNoBase.stderr, /--base N is required/);
+
+  const rbStale = await runRf(owner.home, ['series', 'scripts', 'rollback', seriesPath, '1', '--base', '1']);
+  assert.equal(rbStale.code, 1);
+  assert.match(rbStale.stderr, /409/);
+
+  const rbCollab = await runRf(collab.home, ['series', 'scripts', 'rollback', seriesPath, '1', '--base', '2']);
+  assert.equal(rbCollab.code, 1);
+  assert.match(rbCollab.stderr, /403/);
+
+  const rbOk = await runRf(owner.home, ['series', 'scripts', 'rollback', seriesPath, '1', '--base', '2']);
+  assert.equal(rbOk.code, 0, rbOk.stderr);
+  assert.match(rbOk.stdout, /rolled back larkfield\/Cli pack scripts to version 1 as version 3 \(base 2\)/);
+
+  // Versions list shows v3 with from=1 and pull live matches v1
+  const vAfter = await runRf(owner.home, ['series', 'scripts', 'versions', seriesPath]);
+  assert.equal(vAfter.code, 0, vAfter.stderr);
+  assert.match(vAfter.stdout, /^3\s+.*carol@demo\.test\s+base=2\s+from=1$/m);
+
+  const pullV3Dir = join(work, 'pull-v3');
+  const pullV3 = await runRf(owner.home, ['series', 'scripts', 'pull', seriesPath, pullV3Dir, '--json']);
+  assert.equal(pullV3.code, 0, pullV3.stderr);
+  const pullV3Json = JSON.parse(pullV3.stdout);
+  assert.equal(pullV3Json.version, 3);
+  assert.equal(pullV3Json.from, 1);
+  assert.deepEqual(pullV3Json.files.sort(), ['lib/calc.py', 'start.sh']);
+  assert.equal(readFileSync(join(pullV3Dir, 'start.sh'), 'utf8'), '#!/bin/sh\necho v1\n');
 });

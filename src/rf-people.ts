@@ -61,6 +61,14 @@ rf series owner SERIES [EMAIL] [--json]   the whole series' owner; EMAIL transfe
 rf series credentials SERIES [--set OFFER,...|--clear] [--autonomous true|false] [--json]
                                   credentials for every instance; only the owner saves consent, explicitly including [] with
                                   --clear; saving requires --autonomous true|false; no credentials transfer (schedules pause until opted in)
+rf series scripts versions SERIES [--json]
+                                  pushed versions of SERIES's scripts
+rf series scripts pull SERIES [DIR] [--version N] [--json]
+                                  the live version, or N, into DIR (<series>-scripts by default), new or empty, as push reads it
+rf series scripts push SERIES DIR --base N [--json]
+                                  the series owner or an admin pushes DIR as the next version, requiring --base N (0 for the first push)
+rf series scripts rollback SERIES VERSION --base N [--json]
+                                  the series owner or an admin pushes VERSION again as the newest, requiring --base N
 rf rename PATH NAME               an open instance, a series or a workspace, by its path
 rf new task WORKSPACE [LABEL] [--creds OFFER,...|--clear] [--autonomous true|false] [--comment TEXT [--wake]]   a one-off task, Untitled until LABEL or its
                                   first comment names it; --wake starts its run on the comment; without --creds or --clear,
@@ -237,6 +245,8 @@ Usual work
 - Transfer a whole series, as its current owner or workspace manager: rf series owner SERIES EMAIL. The incoming owner
   selects credentials with rf series credentials SERIES --set OFFER,... --autonomous false, or --clear for none.
   Every instance may use that selection: this is not an instance setting. No self-takeover right for collaborators.
+- Manage versioned scripts for a series: rf series scripts versions|pull|push|rollback SERIES (only the series owner or
+  an admin pushes or rolls back, with --base N).
 - Your logins: rf logins lists them, with what each offers, and an expired one's link to sign in again on the page.
 - Give an input or a corrected output: rf upload PATH FILE [--onto ITEM] [--output], with --wake on the last for a run on them
   all.
@@ -416,6 +426,21 @@ async function workspaceNamed(name: string) {
 // An instance's path as rf ls prints it, by its id.
 const pathOf = async (id: string) => (await get('/api')).flatMap(w => w.series.flatMap(s => s.instances.filter(i => i.id === id).map(i => `${w.name}/${s.name}/${i.label}`)))[0];
 const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const dotgit = (n: string) => [n, ...Array.from(n.slice(1).matchAll(/\\/g), m => n.slice(m.index + 2))].some(t => /^(\.git|git~1)[. ]*([:\\]|$)/i.test(t));
+const walkBundle = (at: string): string[] => readdirSync(at, { withFileTypes: true }).filter(d => !dotgit(d.name))
+  .flatMap(d => d.isDirectory() ? walkBundle(join(at, d.name)) : d.isFile() ? [join(at, d.name)] : []);
+const parseNonNegInt = (raw: unknown, name: string): number => {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) throw new Error(`${name} must be a non-negative integer`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n)) throw new Error(`${name} must be a non-negative integer`);
+  return n;
+};
+const parsePosInt = (raw: unknown, name: string): number => {
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) throw new Error(`${name} must be a positive integer`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n)) throw new Error(`${name} must be a positive integer`);
+  return n;
+};
 // Explicit series-wide offer selection.
 const ticks = () => flags.clear ? [] : String(flags.creds ?? flags.set ?? '').split(',').map(o => o.trim()).filter(Boolean);
 const consent = (offers: string[]) => `, series credentials: ${offers.join(', ') || 'no credentials'}; you explicitly consent to agents acting as you`;
@@ -907,6 +932,63 @@ else if (cmd === 'comment' && args.length < 2) {
       ...out.yours.map((o: any) => `  ${o.id}  ${o.name}${o.expired ? '  expired' : ''}`),
     ].join('\n'));
   }
+} else if (cmd === 'series' && args[0] === 'scripts' && args[1] === 'versions' && args.length === 3) {
+  const s = await seriesAt(args[2]);
+  const versions = await get(`/api/series/${s.id}/scripts/versions`);
+  if (flags.json) console.log(JSON.stringify(versions, null, 1));
+  else if (!versions.length) console.log(`no scripts pushed for ${args[2]}`);
+  else for (const v of versions) console.log(`${v.version}  ${v.at}  ${v.by}  base=${v.base}${v.from !== undefined ? `  from=${v.from}` : ''}`);
+} else if (cmd === 'series' && args[0] === 'scripts' && args[1] === 'pull' && [3, 4].includes(args.length)) {
+  const s = await seriesAt(args[2]);
+  const safeName = s.name.replace(/[^\w.-]+/g, '-').replace(/^[.-]+|[.-]+$/g, '') || s.id;
+  const dir = resolve(args[3] ?? `${safeName}-scripts`);
+  if (existsSync(dir)) {
+    if (!lstatSync(dir).isDirectory()) throw new Error(`${dir} is not a directory`);
+    if (readdirSync(dir).length) throw new Error(`${dir} isn't empty: pull into a new folder, so nothing stale goes along when you push it`);
+  }
+  const ver = flags.version !== undefined ? String(parsePosInt(flags.version, '--version')) : 'live';
+  const res = await get(`/api/series/${s.id}/scripts/versions/${ver}`);
+  const targets = Object.entries<string>(res.files).map(([rel, data]) => {
+    const path = under(dir, rel);
+    if (!path) throw new Error(`${rel} can't be a file's name here`);
+    return [path, Buffer.from(data, 'base64')] as const;
+  });
+  mkdirSync(dir, { recursive: true });
+  for (const [path, buf] of targets) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, buf);
+  }
+  if (flags.json) console.log(JSON.stringify({ version: res.version, by: res.by, at: res.at, base: res.base, ...(res.from !== undefined && { from: res.from }), dir, files: Object.keys(res.files) }, null, 1));
+  else console.log(`pulled ${args[2]} scripts version ${res.version} into ${dir} (push updates with --base ${res.version})`);
+} else if (cmd === 'series' && args[0] === 'scripts' && args[1] === 'push' && args.length === 4) {
+  if (flags.base === undefined) throw new Error('--base N is required (use --base 0 for the first push, or the current live version)');
+  const base = parseNonNegInt(flags.base, '--base');
+  const dir = resolve(args[3]);
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new Error(`${args[3]} is not a directory`);
+  const paths = walkBundle(dir).map(p => [relative(dir, p).split(sep).join('/'), p] as const)
+    .filter(([rel]) => rel !== '.pushed.json' && rel !== '.pushed.json.tmp');
+  if (!paths.length) throw new Error(`${args[3]} has no files to push`);
+  if (paths.length > 200) throw new Error(`too many files: ${paths.length} exceeds limit of 200`);
+  let totalBytes = 0;
+  const files: Record<string, string> = {};
+  for (const [rel, p] of paths) {
+    const buf = readFileSync(p);
+    totalBytes += buf.length;
+    if (totalBytes > 5 * 1024 * 1024) throw new Error('scripts exceed 5 MiB limit');
+    files[rel] = buf.toString('base64');
+  }
+  const s = await seriesAt(args[2]);
+  const pushed = await (await post(`/api/series/${s.id}/scripts/versions`, { base, files })).json();
+  if (flags.json) console.log(JSON.stringify(pushed, null, 1));
+  else console.log(`pushed ${args[2]} scripts version ${pushed.version} (base ${pushed.base})`);
+} else if (cmd === 'series' && args[0] === 'scripts' && args[1] === 'rollback' && args.length === 4) {
+  if (flags.base === undefined) throw new Error('--base N is required (the current live version)');
+  const base = parseNonNegInt(flags.base, '--base');
+  const from = parsePosInt(args[3], 'VERSION');
+  const s = await seriesAt(args[2]);
+  const pushed = await (await post(`/api/series/${s.id}/scripts/versions`, { base, from })).json();
+  if (flags.json) console.log(JSON.stringify(pushed, null, 1));
+  else console.log(`rolled back ${args[2]} scripts to version ${from} as version ${pushed.version} (base ${pushed.base})`);
 } else if (cmd === 'rename' && args.length === 2) {
   const [w, s, l] = args[0].replace(/\/+$/, '').split('/');
   if (l !== undefined) await post(`${(await instanceAt(args[0])).at}/rename?as=${encodeURIComponent(args[1])}`, {});
@@ -1059,10 +1141,7 @@ else if (cmd === 'comment' && args.length < 2) {
   await post(`/api/workspaces/${ws.id}/readers/${other.id}`, {}, args[1] === 'add' ? 'PUT' : 'DELETE');
   console.log(args[1] === 'add' ? `${other.name}'s agents read ${ws.name} from their next run` : `${other.name}'s agents no longer read ${ws.name}`);
 } else if (cmd === 'skill' && args[0] === 'push' && args[1]) {
-  const dotgit = (n: string) => [n, ...Array.from(n.slice(1).matchAll(/\\/g), m => n.slice(m.index + 2))].some(t => /^(\.git|git~1)[. ]*([:\\]|$)/i.test(t));
-  const walk = (at: string): string[] => readdirSync(at, { withFileTypes: true }).filter(d => !dotgit(d.name))
-    .flatMap(d => d.isDirectory() ? walk(join(at, d.name)) : d.isFile() ? [join(at, d.name)] : []);
-  const files = Object.fromEntries(walk(args[1]).map(p => [relative(args[1], p).split(sep).join('/'), readFileSync(p).toString('base64')]).filter(([rel]) => rel !== '.pushed.json'));
+  const files = Object.fromEntries(walkBundle(args[1]).map(p => [relative(args[1], p).split(sep).join('/'), readFileSync(p).toString('base64')]).filter(([rel]) => rel !== '.pushed.json'));
   console.log(await (await post(`/skills/${encodeURIComponent(basename(resolve(args[1])))}/versions`, { files })).text());
 } else if (cmd === 'skill' && args[0] === 'pull' && args[1] && args.length <= 3) {
   const id = encodeURIComponent(args[1]), dir = resolve(args[2] ?? args[1]), n = flags.version ?? (await get(`/skills/${id}/versions`)).at(-1)?.version;
