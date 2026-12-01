@@ -1322,7 +1322,7 @@ function gapsOf(f: { base: SealGaps; remoteGone: boolean; failureReason?: 'seal_
   const spoolAnomalies = (f.base.spoolAnomalies ?? 0) + f.spoolAnomalies;
   const remoteGone = f.base.remoteGone || f.remoteGone;
   return {
-    droppedGets: f.base.droppedGets, droppedCdp: f.base.droppedCdp, droppedShots: f.base.droppedShots + f.droppedShots, refusedFull: f.base.refusedFull,
+    droppedGets: f.base.droppedGets, droppedCdp: f.base.droppedCdp, droppedShots: f.droppedShots, refusedFull: f.base.refusedFull,
     ...(spoolAnomalies > 0 && { spoolAnomalies }), ...(remoteGone && { remoteGone: true }), ...(ackGap !== undefined && { ackGap }),
   };
 }
@@ -1419,6 +1419,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
 
   const finalCursors = { log: httpSpool.maxCursor, cdp: cdpSpool.maxCursor, shot: Math.max(shotState.cursor ?? 0, ...allShots.map(s => s.seq)) };
   const incompleteDrain = Boolean(sr.sealCursors && (finalCursors.log < sr.sealCursors.log || (b.cdpFile && finalCursors.cdp < sr.sealCursors.cdp) || finalCursors.shot < sr.sealCursors.shot));
+  const droppedShots = Math.max(0, Math.max(sr.sealCursors?.shot ?? 0, finalCursors.shot) - allShots.length);
   const manifest: BrowserAuditManifest = {
     version: 1, sessionId: id, openId: id, inst: inst.id, run: b.run, site: b.site, openIndex: b.openIndex ?? 1, email: b.email, file: b.file,
     ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
@@ -1428,7 +1429,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
       remoteGone: sr.remote === 'gone',
       failureReason: sr.failureReason,
       spoolAnomalies: Math.max(spool.httpAnomalies, httpSpool.anomalies) + Math.max(spool.cdpAnomalies, cdpSpool.anomalies) + spool.shotAnomalies,
-      droppedShots: shotState.droppedShots,
+      droppedShots,
       incompleteDrain,
     }),
     artifacts, shots: allShots,

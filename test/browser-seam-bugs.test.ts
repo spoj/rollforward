@@ -50,6 +50,7 @@ let sealAbortMidBodyOnce = false;
 const deleteFailIds = new Set<string>();
 const ttlSealedIds = new Set<string>();
 let defaultShotCount = 1;
+let sealDroppedShots = 0;
 let defaultBackState: unknown = cookieState('refreshed');
 const sealGates = new Map<string, PromiseWithResolvers<void>>();
 const sealSeen = new Map<string, PromiseWithResolvers<void>>();
@@ -138,7 +139,7 @@ const mockService = createServer(async (req, res) => {
         logCursor: sess.http.at(-1)?.n ?? 0,
         cdpCursor: sess.cdp.at(-1)?.n ?? 0,
         shotCursor: sess.shots.at(-1)?.seq ?? 0,
-        gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+        gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: sealDroppedShots, refusedFull: 0 },
       }));
     } finally {
       activeSeals--;
@@ -292,6 +293,7 @@ beforeEach(() => {
   ttlSealedIds.clear();
   releaseReapHolds();
   defaultShotCount = 1;
+  sealDroppedShots = 0;
   defaultBackState = cookieState('refreshed');
   sealGates.clear();
   sealSeen.clear();
@@ -596,6 +598,47 @@ test('S1: multi-poll shoot() persists shotState across polls, enforces MAX_SHOTS
   assert.equal(inst.log.filter(e => e.op === 'shot' && e.sessionId === id).length, 120);
   assert.equal(readdirSync(join(inst.dir, 'browser')).filter(f => f.endsWith('.jpg')).length, 120);
   assert.deepEqual(readBrowserAuditShot(inst, id, 1), Buffer.from('jpg-1'), 'early poll shot must remain readable from audit manifest');
+});
+
+test('S2: manifest droppedShots equals captured shotCursor minus published count (no browser ring double-counting)', TEST_OPTS, async () => {
+  // Case 1: 125 captured, browser ring evicted 65, server kept 120 -> exactly 5 dropped (not 65 + 5 = 70)
+  defaultShotCount = 125;
+  sealDroppedShots = 65;
+  const inst1 = makeRunningInstance('s2-cap-ring');
+  const b1 = new Browsers(inst1, 1);
+  const id1 = await b1.browser('erp');
+  assert.ok(id1);
+  await b1.close('erp');
+  const audit1 = readBrowserAudit(inst1, id1);
+  assert.equal(audit1.manifest.shots.length, 120);
+  assert.equal(audit1.manifest.gaps.droppedShots, 5);
+
+  // Case 2: 70 captured, all 70 drained before ring evicted 10 -> 0 dropped
+  defaultShotCount = 70;
+  sealDroppedShots = 10;
+  const inst2 = makeRunningInstance('s2-all-drained');
+  const b2 = new Browsers(inst2, 1);
+  const id2 = await b2.browser('erp');
+  assert.ok(id2);
+  await b2.shoot();
+  await b2.close('erp');
+  const audit2 = readBrowserAudit(inst2, id2);
+  assert.equal(audit2.manifest.shots.length, 70);
+  assert.equal(audit2.manifest.gaps.droppedShots, 0);
+
+  // Case 3: 10 captured, seq 1..3 evicted before first poll (only seq 4..10 delivered) -> 3 dropped
+  defaultShotCount = 10;
+  sealDroppedShots = 3;
+  const inst3 = makeRunningInstance('s2-ring-gap');
+  const b3 = new Browsers(inst3, 1);
+  const id3 = await b3.browser('erp');
+  assert.ok(id3);
+  remoteSessions.get(id3)!.shots.splice(0, 3);
+  await b3.close('erp');
+  const audit3 = readBrowserAudit(inst3, id3);
+  assert.equal(audit3.manifest.shots.length, 7);
+  assert.equal(audit3.manifest.finalCursors.shot, 10);
+  assert.equal(audit3.manifest.gaps.droppedShots, 3);
 });
 
 test('B-46: recover(reap().closed) waits for browser reap before committing restart-cut run artifacts', TEST_OPTS, async () => {
