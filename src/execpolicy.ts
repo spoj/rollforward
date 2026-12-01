@@ -1035,6 +1035,13 @@ export function stage1(
     if (safe.actions.some(a => a.family === 'databricks' && !a.op.startsWith('databricks:sql_'))) {
       return make('escalate', 'databricks_unknown_write')
     }
+    if (safe.actions.some(a => a.family === 'e1-ais' && (
+      a.op.startsWith('orchestrator:') ||
+      a.op.startsWith('file:') ||
+      (a.op.startsWith('ais:') && !a.details?.formName && !a.details?.dataServiceType && !a.details?.action)
+    ))) {
+      return make('escalate', 'e1_ais_unknown_write')
+    }
     return make('allow', 'allow_write_observed')
   }
 

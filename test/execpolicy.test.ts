@@ -1296,6 +1296,25 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
   assert.equal(stage1(dbxDel.safe).action, 'requireApproval');
   assert.equal(stage1(dbxDel.safe).ruleId, 'http_delete');
 
+  // Opaque E1 AIS writes (orchestrator, file, unknown /jderest/ endpoints) escalate to Stage 2 rather than allow_write_observed
+  for (const p of ['/jderest/v2/orchestrator/JDE_ORCH_PostVoucher', '/jderest/v2/file/upload', '/jderest/v2/custom']) {
+    const e1Unknown = buildApiRequestDescriptor({
+      connection: 'erp', connectionType: 'service', method: 'POST',
+      url: new URL(`https://erp.rf.internal${p}`),
+      headers: { 'content-type': 'application/json' },
+      rawBody: Buffer.from(JSON.stringify({ invoiceId: '123' })), bodyComplete: true,
+    }).descriptor;
+    assert.equal(stage1(e1Unknown.safe, () => undefined, { mode: 'enforce' }).action, 'escalate', p);
+    assert.equal(stage1(e1Unknown.safe, () => undefined, { mode: 'enforce' }).ruleId, 'e1_ais_unknown_write', p);
+  }
+  const e1DataRead = buildApiRequestDescriptor({
+    connection: 'erp', connectionType: 'service', method: 'POST',
+    url: new URL('https://erp.rf.internal/jderest/v2/dataservice'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ targetName: 'F0411', dataServiceType: 'BROWSE' })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(e1DataRead.safe, () => undefined, { mode: 'enforce' }).action, 'allow');
+
   // Config strict validation (startup / SIGHUP)
   const tmp = mkdtempSync(join(tmpdir(), 'rf-ep-cfg-'));
   const prevMode = process.env.RF_EXECPOLICY_MODE;
