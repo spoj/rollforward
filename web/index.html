@@ -75,8 +75,16 @@ let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, fullRefre
 // Each instance keeps its conversation's boxes, picked files and place to comment while the page stays open.
 const drafts = new Map();
 let draft = null;
-// An item's threads; a new one shows on its tile as a change.
-const talkOn = id => threads.filter(t => t.item === id);
+// An item's threads; a new one shows on its tile as a change. Grouped once for each threadsOf(), as tiles, rows and their marks ask item by item.
+let talkIx = null;
+const talkOn = id => {
+  if (talkIx?.threads !== threads) {
+    const by = new Map();
+    for (const t of threads) by.has(t.item) ? by.get(t.item).push(t) : by.set(t.item, [t]);
+    talkIx = { threads, by };
+  }
+  return talkIx.by.get(id) ?? [];
+};
 const sig = i => `${i.file}|${data.sums[i.id] ?? ''}|${talkOn(i.id).length}|${i.headline ?? ''}`;
 
 function markSeen(items) {
@@ -497,29 +505,55 @@ function credentials(r) {
 }
 
 function provenance(file) {
+  const ix = logIndex();
   if (file.startsWith('upload/')) {
-    const e = data.log.find(e => e.op === 'upload' && e.file === file);
+    const e = ix.uploads.get(file);
     return { person: true, by: e?.by ?? 'someone', at: e?.at };
   }
-  const e = data.log.find(e => e.op === 'point' && e.file === file);
+  const e = ix.points.get(file);
   return { person: false, by: 'Agent', at: e?.at };
 }
 
+// What the panes read of the log for each item, gathered in one pass and kept while the log is the same: a tile or row each scanning
+// the log, a log thousands long and items in the hundreds, held the page for minutes.
+let logIx = null;
+function logIndex() {
+  const log = data?.log ?? [];
+  if (logIx?.log === log && logIx.n === log.length) return logIx;
+  const from = log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
+  const ix = { log, n: log.length, copied: from, outcomes: [], outcomeItems: new Set(), sent: new Map(), versions: new Map(), uploads: new Map(), points: new Map() };
+  for (const e of log) {
+    const op = e.op;
+    if (op === 'upload' && !ix.uploads.has(e.file)) ix.uploads.set(e.file, e);
+    if (op === 'point') {
+      if (!ix.points.has(e.file)) ix.points.set(e.file, e);
+      if (e.file) ix.versions.set(e.item, (ix.versions.get(e.item) ?? 0) + 1);
+    }
+    if (e.seq <= from) continue;
+    if (op === 'outcome' || op === 'correction' || op === 'abandon') {
+      ix.outcomes.push(e);
+      ix.outcomeItems.add(e.item);
+    }
+    if (op === 'delivered') ix.sent.set(e.item, e);
+  }
+  return logIx = ix;
+}
+
 // A copy, which earlier versions made, starts its own history at its latest duplicate entry: what came before is the copied instance's, settled.
-const copied = () => data.log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
-const outcomesOf = () => (data?.log ?? []).filter(e => e.seq > copied() && (e.op === 'outcome' || e.op === 'correction' || e.op === 'abandon'));
+const copied = () => logIndex().copied;
+const outcomesOf = () => logIndex().outcomes;
 const outcomeText = e => e.op === 'abandon' ? 'abandoned' : e.op === 'correction' && e.kind ? `${e.kind}: ${e.text}` : e.text;
 
 function tile(item) {
-  const on = talkOn(item.id), open = on.filter(t => t.waits).length, fixed = outcomesOf().some(e => e.item === item.id);
+  const ix = logIndex(), on = talkOn(item.id), open = on.filter(t => t.waits).length, fixed = ix.outcomeItems.has(item.id);
   const count = (fixed ? '<span class="corr">Outcome</span> ' : '') + (open ? `${open} to answer` : on.length ? `${on.length} comment${on.length > 1 ? 's' : ''}` : '');
   const corner = on.length ? `<span class="corner ${open ? 'ask' : ''}"></span>` : '';
   const mark = `${seen[item.id] !== sig(item) ? 'fresh' : ''} ${prevSigs[item.id] && prevSigs[item.id] !== sig(item) ? 'flash' : ''}`;
   if (!item.file) {
     return `<div class="tile ghost ${mark}" data-item="${esc(item.id)}">${corner}<div class="ext"><span>${esc(item.kind.toUpperCase())}</span><span class="nc ${open ? 'q' : ''}">${count}</span></div><div class="fn">${esc(item.name)}</div><div class="meta">${item.kind === 'input' ? 'Missing' : 'Not built yet'}</div></div>`;
   }
-  const p = provenance(item.file), sent = data.log.findLast(e => e.op === 'delivered' && e.item === item.id && e.seq > copied());
-  const v = data.log.filter(e => e.op === 'point' && e.item === item.id && e.file).length;
+  const p = provenance(item.file), sent = ix.sent.get(item.id);
+  const v = ix.versions.get(item.id) ?? 0;
   return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' · v' + v : ''}</span><span class="nc ${open ? 'q' : ''}">${count}</span></div><div class="fn">${esc(item.name)}</div><div class="file">${esc(fname(item.file))}</div>${item.headline ? `<div class="hl">${esc(item.headline)}</div>` : ''}${item.source ? `<div class="src">${esc(item.source)}</div>` : ''}${item.destination ? `<div class="dst" title="${esc(item.destination)}">\u2192 ${esc(item.destination)}</div>` : ''}${sent ? `<div class="sent" title="${esc(sent.receipt)}">Sent ${hhmm(sent.at)} to ${esc(sent.to)}</div>` : ''}<div class="meta"><b>${person(p.by)}</b> · ${hhmm(p.at)}</div></div>`;
 }
 

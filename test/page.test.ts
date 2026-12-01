@@ -3020,6 +3020,50 @@ test('conversation view defaults to Threaded and toggles cleanly to chronologica
   assert.equal(await page.evaluate(() => localStorage.convView), 'threaded');
 });
 
+// An instance with a log 8,000 long and 162 items held the page for minutes: each tile scanned the log for its outcomes, and for
+// each entry scanned it again for the latest duplicate. Tiles and list read the log once a render, item by item from an index.
+test('the panes read a long log once a render, not once an item, in tiles and in the list, and still say outcomes, sends and versions', async () => {
+  const result = await page.evaluate(() => {
+    const saved = { data, threads, view: localStorage.view };
+    const N = 400, M = 40, items: any[] = [], log: any[] = [{ seq: 1, op: 'create', by: me.email, at: '2026-11-27T01:00:00Z' }];
+    const add = (e: any) => log.push({ seq: log.length + 1, at: '2026-11-27T02:00:00Z', ...e });
+    for (let i = 0; i < M; i++) {
+      items.push({ id: `i${i}`, kind: 'output', name: `F${i}`, file: `out/f${i}.txt` });
+      add({ op: 'point', by: 'agent', item: `i${i}`, file: `out/f${i}.txt` });
+      if (i % 5 === 0) add({ op: 'point', by: 'agent', item: `i${i}`, file: `out/f${i}.txt` });
+      if (i % 4 === 0) add({ op: 'outcome', by: me.email, item: `i${i}`, text: 'ok' });
+      if (i % 3 === 0) add({ op: 'delivered', by: 'agent', item: `i${i}`, to: 'x@demo.test', receipt: 'r' });
+    }
+    while (log.length < N) add({ op: 'hosts', run: 1 });
+    data = { ...data, doc: { ...data.doc, status: 'open', items }, sums: {}, log };
+    threads = threadsOf();
+    let reads = 0;
+    const counted = log.map(e => { const { op, ...rest } = e; return Object.defineProperty(rest, 'op', { get: () => (reads++, op), enumerable: true }); });
+    data = { ...data, log: counted };
+    const measure = (view: string) => {
+      localStorage.view = view;
+      reads = 0;
+      renderPanes();
+      return reads;
+    };
+    const tiles = measure('tiles');
+    const shown = {
+      outcomes: document.querySelectorAll('#outs .tile .corr').length,
+      sent: document.querySelectorAll('#outs .tile .sent').length,
+      v2: [...document.querySelectorAll('#outs .tile .ext')].filter(el => el.textContent!.includes('· v2')).length,
+    };
+    const list = innerWidth > 800 ? measure('list') : 0;
+    data = saved.data;
+    threads = saved.threads;
+    if (saved.view === undefined) delete localStorage.view; else localStorage.view = saved.view;
+    renderPanes();
+    return { N, tiles, list, shown };
+  });
+  assert.ok(result.tiles <= 10 * result.N, `tiles read op ${result.tiles} times for a log ${result.N} long`);
+  assert.ok(result.list <= 10 * result.N, `the list read op ${result.list} times for a log ${result.N} long`);
+  assert.deepEqual(result.shown, { outcomes: 10, sent: 14, v2: 8 });
+});
+
 test('Waiting on you separates red actionable count from FYI note notices and offers Dismiss all for settled notices', async () => {
   const origin = new URL(page.url()).origin;
   const noteWriter = 'note-batch-writer@demo.test';
