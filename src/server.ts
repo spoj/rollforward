@@ -28,6 +28,7 @@ import { addWarehouse } from './connections/databricks.ts';
 import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
 import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './monitor.ts';
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
+import { openSeriesScripts, pushSeriesScripts, rollbackSeriesScripts, seriesScriptVersion, seriesScriptVersions } from './series-scripts.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, openNotes, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
@@ -127,6 +128,7 @@ function freeName(t: Tree, ws: string, name: string): string {
 }
 
 checkConfig();
+openSeriesScripts(root);
 if (!verifyOnly) {
   const retirementOps = new Set(['call', 'done', 'commit', 'browser', 'browsers', 'shot', 'egress', 'expired']);
   for (const [sid, s] of Object.entries(tree().series)) {
@@ -1281,6 +1283,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         && (n.see as { inst?: string } | undefined)?.inst === run.inst.id && (!n.anchor || paths.has(n.anchor.inst)))
         .map(n => ({ ...n, path: (n.anchor ? paths.get(n.anchor.inst)! : path).slice('/work/'.length) }))));
   }
+  if (run && kind === 'series' && action === 'scripts')
+    throw new HttpError(403, 'runs cannot access series scripts through the API');
   if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
@@ -2280,6 +2284,64 @@ async function skillsRoute(me: Me, req: IncomingMessage, res: ServerResponse, ur
   throw new HttpError(405, 'GET, or POST a version');
 }
 
+// Series scripts: versioned bundles per series, stored outside series/<id>/. Anyone who sees the series' workspace reads them;
+// only the series owner or an admin pushes or rolls back versions (with optimistic concurrency on base).
+async function seriesScriptsRoute(me: Me, req: IncomingMessage, res: ServerResponse, url: URL) {
+  const segs = url.pathname.split('/').slice(2);
+  if (segs.length < 4 || segs.length > 5 || segs[0] !== 'series' || segs[2] !== 'scripts') throw new HttpError(404, 'not found');
+  let sid: string, sub: string, ver: string | undefined;
+  try {
+    sid = decodeURIComponent(segs[1]);
+    sub = decodeURIComponent(segs[3]);
+    ver = segs.length === 5 ? decodeURIComponent(segs[4]) : undefined;
+  } catch {
+    throw new HttpError(400, 'invalid path encoding');
+  }
+  if (sub !== 'versions') throw new HttpError(404, 'not found');
+  const t = treeView(), s = t.series[sid], ws = s && t.workspaces[s.workspace];
+  mustSee(me, ws);
+  if (ver !== undefined) {
+    if (req.method !== 'GET') throw new HttpError(405, 'GET only');
+    if (ver === 'live') return send(res, 200, seriesScriptVersion(sid, 'live'));
+    if (/^[1-9]\d*$/.test(ver)) return send(res, 200, seriesScriptVersion(sid, Number(ver)));
+    throw new HttpError(400, `invalid version ${ver}`);
+  }
+  if (req.method === 'GET') return send(res, 200, seriesScriptVersions(sid));
+  if (req.method !== 'POST') throw new HttpError(405, 'GET or POST');
+  const shutInitial = [ws, s].find(x => x?.archived);
+  if (shutInitial) throw new HttpError(409, `${shutInitial.name} is archived: nothing in it changes until it's restored`);
+  mustKeepNotes(sid, s);
+  const settingsInitial = seriesSettings(seriesDir(sid));
+  if (me.role !== 'admin' && settingsInitial.owner !== me.email) {
+    throw new HttpError(403, `only the series owner${settingsInitial.owner ? `, ${settingsInitial.owner},` : ''} or an admin can push series scripts`);
+  }
+  const payload = await json(req);
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new HttpError(400, 'request body must be a JSON object');
+  }
+  const hasFiles = payload.files !== undefined, hasFrom = payload.from !== undefined;
+  if (hasFiles === hasFrom) throw new HttpError(400, 'provide either files or from, along with base');
+  return inOrder(sid, async () => {
+    recheckRequest(req);
+    const now = treeView(), cur = now.series[sid], curWs = cur && now.workspaces[cur.workspace];
+    const fresh = asPerson(me.email);
+    const who = fresh ? { ...fresh, groups: fresh.groups.filter(g => me.groups.includes(g)) } : null;
+    if (!who) throw new HttpError(401, 'sign in');
+    mustSee(who, curWs);
+    const shut = [curWs, cur].find(x => x?.archived);
+    if (shut) throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
+    mustKeepNotes(sid, cur);
+    const settings = seriesSettings(seriesDir(sid));
+    if (who.role !== 'admin' && settings.owner !== who.email) {
+      throw new HttpError(403, `only the series owner${settings.owner ? `, ${settings.owner},` : ''} or an admin can push series scripts`);
+    }
+    const meta = hasFrom
+      ? rollbackSeriesScripts(sid, payload.from, who.email, payload.base)
+      : pushSeriesScripts(sid, payload.files, who.email, payload.base);
+    return send(res, 200, meta);
+  });
+}
+
 // Connections: anyone signed in may list them, each with its login, to connect or sign in on the Logins page; admins keep them,
 // with rf.
 async function connectionsRoute(me: Me, req: IncomingMessage, res: ServerResponse, url: URL) {
@@ -2327,7 +2389,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       if (req.method !== 'GET' || p === redirectPath && url.searchParams.has('state') ||
         !(['/', '/me', '/logins', '/brand/logo', '/guide', '/api', '/api/events', '/api/status', '/api/files', '/api/runs', '/api/activity', '/api/messages'].includes(p)
           || /^\/(?:css\/|files\/|api\/series\/[\w-]+\/files\/)/.test(p)
-          || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace))?|series\/[\w-]+\/notes)$/.test(p)))
+          || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace))?|series\/[\w-]+\/(?:notes|scripts\/versions(?:\/(?:live|[1-9]\d*))?))$/.test(p)))
         throw new HttpError(503, 'verification only: no work starts and no writes are accepted');
     }
     const site = req.headers['sec-fetch-site'];
@@ -2474,6 +2536,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else if (url.pathname === '/api/indexes') send(res, 200, indexes().filter(x => me.role === 'admin' || x.people.some(p => p.who === me.email)));
     else if (url.pathname.startsWith('/files/')) await file(me, res, url, false);
     else if (url.pathname.startsWith('/preview/')) await file(me, res, url, true);
+    else if (/^\/api\/series\/[^/]+\/scripts(?:\/|$)/.test(url.pathname)) await seriesScriptsRoute(me, req, res, url);
     else if (url.pathname.startsWith('/api/')) await api(me, req, res, url);
     // The system monitor is admins' alone: to anyone else it isn't there.
     else if (url.pathname === '/monitor' || url.pathname.startsWith('/monitor/')) {

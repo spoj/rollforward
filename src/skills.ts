@@ -27,26 +27,48 @@ function checkId(id: string) {
   if (!ID.test(id)) throw new HttpError(400, 'a skill id is lowercase letters, digits and dashes');
 }
 
-export function pushSkill(id: string, files: Record<string, string>, by: string): number {
-  checkId(id);
-  if (!files['SKILL.md']) throw new HttpError(400, 'a skill has a SKILL.md at its top');
-  for (const rel of Object.keys(files)) if (posix.normalize(rel) !== rel || rel.startsWith('../') || posix.isAbsolute(rel) || rel === '.pushed.json' || rel === '.pushed.json.tmp' || rel.split('/').some(n => !n || n === '.' || n === '..' || refused(n, false))) throw new HttpError(400, `bad path ${rel}`);
-  const versions = join(root, '..', 'versions', id), n = Math.max(0, ...(existsSync(versions) ? readdirSync(versions).map(Number) : [])) + 1, dir = join(versions, String(n));
-  for (const [rel, data] of Object.entries(files)) {
-    mkdirSync(dirname(join(dir, rel)), { recursive: true });
-    writeFileSync(join(dir, rel), Buffer.from(data, 'base64'));
+export function checkBundlePath(rel: string) {
+  if (!rel || rel.includes('\\') || rel.includes('\0') || posix.normalize(rel) !== rel || rel.startsWith('../') || posix.isAbsolute(rel)
+    || rel === '.pushed.json' || rel === '.pushed.json.tmp'
+    || rel.split('/').some(n => !n || n === '.' || n === '..' || refused(n, false))) {
+    throw new HttpError(400, `bad path ${rel}`);
   }
+}
+
+export function writePushedMarker(dir: string, meta: object) {
   const marker = join(dir, '.pushed.json');
   try {
-    writeFileSync(`${marker}.tmp`, JSON.stringify({ version: n, by, at: new Date().toISOString() }));
+    writeFileSync(`${marker}.tmp`, JSON.stringify(meta));
     renameSync(`${marker}.tmp`, marker);
   } catch (e) {
     rmSync(`${marker}.tmp`, { force: true });
     throw e;
   }
-  rmSync(`${join(root, id)}.new`, { force: true });
-  symlinkSync(join('..', 'versions', id, String(n)), `${join(root, id)}.new`);
-  renameSync(`${join(root, id)}.new`, join(root, id));
+}
+
+export function swapSymlink(linkPath: string, target: string) {
+  const tmp = `${linkPath}.new`;
+  rmSync(tmp, { force: true });
+  try {
+    symlinkSync(target, tmp);
+    renameSync(tmp, linkPath);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+export function pushSkill(id: string, files: Record<string, string>, by: string): number {
+  checkId(id);
+  if (!files['SKILL.md']) throw new HttpError(400, 'a skill has a SKILL.md at its top');
+  for (const rel of Object.keys(files)) checkBundlePath(rel);
+  const versions = join(root, '..', 'versions', id), n = Math.max(0, ...(existsSync(versions) ? readdirSync(versions).map(Number) : [])) + 1, dir = join(versions, String(n));
+  for (const [rel, data] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), Buffer.from(data, 'base64'));
+  }
+  writePushedMarker(dir, { version: n, by, at: new Date().toISOString() });
+  swapSymlink(join(root, id), join('..', 'versions', id, String(n)));
   return n;
 }
 
