@@ -2006,13 +2006,24 @@ export async function reap(opts?: { skipLive?: boolean }) {
     if (e instanceof BrowserIncompatibleError) releaseReapHolds();
     throw e;
   }
-  const left = journal();
+  const preRemoteJournalIds = new Set(Object.keys(journal()));
   const sessions: { id: string }[] = await browserJson('GET', '/sessions', undefined, 10_000);
   const remoteIds = new Set(sessions.map(o => o.id));
+  const postRemoteJournal = journal();
+  const left: Record<string, Opened> = {};
+  let deferredConcurrent = false;
+  for (const [id, b] of Object.entries(postRemoteJournal)) {
+    if (opts?.skipLive && liveSessions.has(id)) continue;
+    if (opts?.skipLive && !preRemoteJournalIds.has(id) && !remoteIds.has(id)) {
+      deferredConcurrent = true;
+      continue;
+    }
+    left[id] = b;
+  }
   if (opts?.skipLive) {
-    for (const id of liveSessions) {
-      remoteIds.delete(id);
-      delete left[id];
+    for (const id of liveSessions) remoteIds.delete(id);
+    for (const id of [...remoteIds]) {
+      if (!left[id] && postRemoteJournal[id]) remoteIds.delete(id);
     }
   }
   const spoolIds = new Set<string>(existsSync(spoolRoot()) ? readdirSync(spoolRoot()).filter(n => SAFE_OPEN_ID_RE.test(n)) : []);
@@ -2034,7 +2045,8 @@ export async function reap(opts?: { skipLive?: boolean }) {
   }
 
   // Clean up orphaned spool directories that have neither a journal entry nor a remote session.
-  const journalIds = new Set(Object.keys(journal()));
+  const postLegacyJournal = journal();
+  const journalIds = new Set(Object.keys(postLegacyJournal));
   for (const sp of spoolIds) {
     if (opts?.skipLive && liveSessions.has(sp)) continue;
     if (!journalIds.has(sp) && !remoteIds.has(sp)) rmSync(spoolDirOf(sp), { recursive: true, force: true });
@@ -2055,24 +2067,31 @@ export async function reap(opts?: { skipLive?: boolean }) {
     }
   }
 
+  const stillHeldKeys = new Set<string>(byKey.keys());
+  for (const b of Object.values(postLegacyJournal)) {
+    if (needsWritebackHold(b)) stillHeldKeys.add(`${b.email} ${b.site}`);
+  }
   for (const lease of [...leases.values()]) {
-    if (lease.owner === 'restart' && !byKey.has(lease.key)) lease.release();
+    if (lease.owner === 'restart' && !stillHeldKeys.has(lease.key)) lease.release();
   }
 
   const reapOne = async (id: string) => {
     const b = left[id];
     try {
       if (b) {
+        const latest = journal()[id];
+        if (!latest) return;
         let inst: Instance | undefined;
-        try { inst = instance(b.inst); } catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
+        try { inst = instance(latest.inst); } catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
         if (!inst) {
           if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
-          await ackRemoteAndForget(id, remoteIds.has(id) ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
+          await ackRemoteAndForget(id, remoteIds.has(id) ? 'live' : 'gone', latest.phase === 'sealed' || latest.phase === 'published');
         } else {
-          await finalizeV2Session(id, b, inst, undefined, remoteIds.has(id));
+          await finalizeV2Session(id, latest, inst, undefined, remoteIds.has(id));
         }
       } else {
-        await close(id);
+        if (opts?.skipLive && (liveSessions.has(id) || journal()[id])) return;
+        try { await close(id); } catch (e) { if (!sessionGone(e)) throw e; }
       }
     } catch (e) {
       hadFailure = true;
@@ -2098,22 +2117,22 @@ export async function reap(opts?: { skipLive?: boolean }) {
       try {
         for (const id of ids) await reapOne(id);
       } finally {
-        const curJournal = journal();
-        if (!ids.some(id => needsWritebackHold(curJournal[id]))) lease.release();
+        const latestJournal = journal();
+        if (!Object.values(latestJournal).some(b => `${b.email} ${b.site}` === key && needsWritebackHold(b))) lease.release();
       }
     })());
   }
 
   return {
     closed: Promise.all(tasks),
-    failed: () => hadFailure,
+    failed: () => hadFailure || deferredConcurrent,
   };
 }
 
 let scheduleReapRetry: (() => void) | undefined;
 
 export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; stop(): void }> {
-  let timer: NodeJS.Timeout | undefined, stopped = false, activeRetry = false;
+  let timer: NodeJS.Timeout | undefined, stopped = false, active = true, rerun = false;
   const baseMs = Math.max(10, Number(process.env.RF_REAP_RETRY_MS ?? 5_000));
   const maxMs = Math.max(baseMs, Number(process.env.RF_REAP_RETRY_MAX_MS ?? 5 * 60_000));
   const retry = (attempt: number) => {
@@ -2122,7 +2141,8 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
     timer = setTimeout(async () => {
       timer = undefined;
       if (stopped) return;
-      activeRetry = true;
+      active = true;
+      rerun = false;
       let retryNext = false;
       try {
         const r = await reap({ skipLive: true });
@@ -2131,20 +2151,25 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
       } catch (e) {
         if (e instanceof BrowserIncompatibleError) {
           releaseReapHolds();
+          if (scheduleReapRetry === triggerRetry) scheduleReapRetry = undefined;
           console.error('the browser service is incompatible; stopping reap retries:', e.message);
           return;
         }
         console.error('the browser service: startup reap retry failed', e);
         retryNext = true;
       } finally {
-        activeRetry = false;
+        active = false;
       }
-      if (retryNext) retry(attempt + 1);
+      if (stopped) return;
+      if (retryNext) { rerun = false; retry(attempt + 1); }
+      else if (rerun) { rerun = false; retry(1); }
     }, Math.min(maxMs, baseMs * (1 << Math.min(attempt - 1, 10))));
     timer.unref();
   };
   const triggerRetry = () => {
-    if (stopped || activeRetry || timer) return;
+    if (stopped) return;
+    if (active) { rerun = true; return; }
+    if (timer) return;
     retry(1);
   };
   const stop = () => {
@@ -2157,11 +2182,20 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
   scheduleReapRetry = triggerRetry;
   try {
     const r = await reap();
-    void r.closed.then(() => { if (r.failed()) retry(1); });
-    return { closed: r.closed, stop };
+    const done = r.closed.finally(() => {
+      active = false;
+      if (stopped) return;
+      if (r.failed() || rerun) { rerun = false; retry(1); }
+    });
+    return { closed: done, stop };
   } catch (e) {
-    if (e instanceof BrowserIncompatibleError) throw e;
+    active = false;
+    if (e instanceof BrowserIncompatibleError) {
+      if (scheduleReapRetry === triggerRetry) scheduleReapRetry = undefined;
+      throw e;
+    }
     console.error('the browser service: browsers a restart left open are still open', e);
+    rerun = false;
     retry(1);
     return { stop };
   }
@@ -2570,17 +2604,17 @@ export class Browsers {
         await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide);
       } finally {
         liveSessions.delete(id);
+        const cur = journal()[id];
         if (lease) {
-          const cur = journal()[id];
           if (needsWritebackHold(cur)) {
             lease.owner = 'restart';
             lease.closing = true;
             lease.nudge = undefined;
-            scheduleReapRetry?.();
           } else {
             lease.release();
           }
         }
+        if (cur) scheduleReapRetry?.();
       }
     })).then(results => {
       const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');

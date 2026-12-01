@@ -59,6 +59,8 @@ let activeSeals = 0;
 let maxConcurrentSeals = 0;
 let pageGate: PromiseWithResolvers<void> | undefined;
 let pageSeen: PromiseWithResolvers<void> | undefined;
+let sessionsListGate: PromiseWithResolvers<void> | undefined;
+let sessionsListSeen: PromiseWithResolvers<void> | undefined;
 let openCount = 0;
 let pageVisits = 0;
 let shotGetCount = 0;
@@ -71,6 +73,8 @@ const mockService = createServer(async (req, res) => {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.4', auditV2: 2, seal: true, activity: true }));
   }
   if (req.method === 'GET' && u.pathname === '/sessions') {
+    sessionsListSeen?.resolve();
+    await sessionsListGate?.promise;
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...remoteSessions.keys()].map(id => ({ id }))));
   }
   if (req.method === 'POST' && u.pathname === '/sessions') {
@@ -304,6 +308,8 @@ beforeEach(() => {
   maxConcurrentSeals = 0;
   pageGate = undefined;
   pageSeen = undefined;
+  sessionsListGate = undefined;
+  sessionsListSeen = undefined;
   openCount = 0;
   pageVisits = 0;
   shotGetCount = 0;
@@ -1500,4 +1506,89 @@ test('R8-D: failed live close pins writeback lease for reap recovery (released o
   assert.equal(rLeg2.failed(), false);
   assert.equal(remoteSessions.has(legId), false);
   assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0);
+});
+
+test('R9-1: startBrowserReap serializes retries, handles trigger during active retry and post-publish 503, and never overwrites a just-published audit', TEST_OPTS, async () => {
+  const { startBrowserReap } = await import('../src/browsers.ts');
+  const prevRetry = process.env.RF_REAP_RETRY_MS;
+  process.env.RF_REAP_RETRY_MS = '20';
+  let reapHandle: { closed?: Promise<unknown>; stop(): void } | undefined;
+  try {
+    // Part A: Live session closes & publishes cleanly while reap({ skipLive: true }) is awaiting GET /sessions -> manifest & http.jsonl MUST stay intact!
+    const instA = makeRunningInstance('r91-publish-race');
+    const bA = new Browsers(instA, 1);
+    const idA = await bA.browser('erp');
+    assert.ok(idA);
+    sessionsListSeen = Promise.withResolvers<void>();
+    sessionsListGate = Promise.withResolvers<void>();
+    const reapRaceP = reap({ skipLive: true });
+    await waitWithTimeout(sessionsListSeen.promise, 2_000, 'GET /sessions reached');
+
+    // Close & publish bA cleanly while GET /sessions is paused
+    await bA.end();
+    const manifestPathA = join(rfDir(), 'browser-manifests', instA.id, `${idA}.json`);
+    const logPathA = join(instA.dir, 'browser', 'run 1 erp.jsonl');
+    const manifestBefore = readFileSync(manifestPathA, 'utf8');
+    const logBefore = readFileSync(logPathA, 'utf8');
+    assert.ok(logBefore.includes('/app'), 'published log has original request entry');
+
+    sessionsListGate.resolve();
+    sessionsListGate = undefined;
+    sessionsListSeen = undefined;
+    const rRace = await reapRaceP;
+    await rRace.closed;
+    assert.equal(readFileSync(manifestPathA, 'utf8'), manifestBefore, 'reap must not overwrite just-published manifest');
+    assert.equal(readFileSync(logPathA, 'utf8'), logBefore, 'reap must not overwrite just-published log bytes');
+
+    // Part B: Failed live close DURING an active startBrowserReap retry MUST rerun automatically and unblock a waiting run (no permanent deadlock!)
+    const instSeed = makeRunningInstance('r91-seed');
+    remoteSessions.set('seed-r91', { sealed: false, state: null, http: [], cdp: [], shots: [] });
+    writeJson('browsers.json', {
+      'seed-r91': { inst: instSeed.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'open' },
+    });
+    const seedSeen = Promise.withResolvers<void>();
+    const seedGate = Promise.withResolvers<void>();
+    sealSeen.set('seed-r91', seedSeen);
+    sealGates.set('seed-r91', seedGate);
+
+    reapHandle = await startBrowserReap();
+    await waitWithTimeout(seedSeen.promise, 2_000, 'initial reap finalizing seed-r91');
+
+    // While initial reap is active on seed-r91, open live b1, fail its close (503 seal + DELETE), and queue waiting b2!
+    const inst1 = makeRunningInstance('r91-live-fail');
+    const b1 = new Browsers(inst1, 1);
+    const id1 = await b1.browser('erp');
+    assert.ok(id1);
+    sealFailStatus = 503;
+    deleteFailStatus = 503;
+    await assert.rejects(() => b1.close('erp'), /delete unavailable/);
+
+    const inst2 = makeRunningInstance('r91-waiter');
+    const b2 = new Browsers(inst2, 1);
+    const b2P = b2.browser('erp');
+
+    // Let seed-r91 finish cleanly AND restore service; startBrowserReap MUST automatically rerun for id1 and unblock b2!
+    sealFailStatus = 0;
+    deleteFailStatus = 0;
+    seedGate.resolve();
+    const id2 = await waitWithTimeout(b2P, 3_000, 'rerun scheduler must recover id1 and unblock b2 automatically');
+    assert.ok(id2 && id2 !== id1);
+    assert.equal(remoteSessions.has(id1), false, 'id1 reclaimed automatically');
+
+    // Part C: Post-publish 503 on DELETE ?sealed=1 (phase: published, no writeback hold) MUST still schedule automatic recovery!
+    deleteFailIds.add(id2);
+    await assert.rejects(() => b2.end(), /delete unavailable/);
+    assert.equal(readJson<Record<string, any>>('browsers.json', {})[id2]?.phase, 'published');
+    deleteFailIds.delete(id2);
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline && readJson<Record<string, unknown>>('browsers.json', {})[id2]) {
+      await new Promise(ok => setTimeout(ok, 25));
+    }
+    assert.equal(readJson<Record<string, unknown>>('browsers.json', {})[id2], undefined, 'published session reclaimed automatically by scheduler');
+    assert.equal(remoteSessions.has(id2), false);
+  } finally {
+    reapHandle?.stop();
+    if (prevRetry !== undefined) process.env.RF_REAP_RETRY_MS = prevRetry;
+    else delete process.env.RF_REAP_RETRY_MS;
+  }
 });
