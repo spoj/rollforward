@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { BlockList } from 'node:net';
 import { dirname, join } from 'node:path';
 import { AUTHORITY_FORMAT, authorityTree } from './authority-format.ts';
@@ -27,11 +27,16 @@ export const changes = new EventEmitter().setMaxListeners(0);
 
 export function initSystem(root: string, readOnly = false) {
   dir = join(root, '.rf');
+  views.clear();
   if (!readOnly) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
 // Its objects have no prototype, so a key a request names, such as __proto__ or constructor, finds nothing that isn't there.
+let parses = 0;
+// Whole-file parses of .rf/ so far, which rf cache check counts across what it measures.
+export const parseCount = () => parses;
 export function readJson<T>(name: string, fallback: T): T {
+  parses++;
   const p = join(dir, name);
   return JSON.parse(existsSync(p) ? readFileSync(p, 'utf8') : JSON.stringify(fallback), (_, v) => v?.constructor === Object ? Object.setPrototypeOf(v, null) : v);
 }
@@ -49,7 +54,78 @@ export function replaceFile(path: string, data: string | Buffer, durable = false
 
 export function writeJson(name: string, data: unknown, actor?: string) {
   replaceFile(join(dir, name), JSON.stringify(data, null, 1));
+  touchView(join(dir, name));
   changes.emit('change', 'tree', actor);
+}
+
+// ---- Read-only views of .rf/ files, for what only reads them: each file parsed once per write rather than once per call, as
+// the sidebar reads the tree and the people per series and per instance (AGENTS.md). A view is frozen, so no reader changes it for
+// the next; what changes a file reads it afresh with readJson and writes it with writeJson, which moves its generation on. Its
+// stamp, the file's inode, size and change time, catches a write that didn't go through writeJson, as replaceFile's rename makes
+// a new inode and a write in place a new size or time.
+type View = { gen: number; stamp: string; value: unknown; read: () => unknown; label: string };
+type ViewStat = { name: string; files: number; hits: number; misses: number; buildMs: number; builtAt: string; reason: string };
+const generations = new Map<string, number>(), views = new Map<string, View>(), viewStat = new Map<string, ViewStat>();
+const stampOf = (path: string) => {
+  const st = statSync(path, { throwIfNoEntry: false });
+  return st ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : 'none';
+};
+export function deepFreeze<T>(v: T): T {
+  if (v && typeof v === 'object' && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const k of Object.keys(v)) deepFreeze((v as Record<string, unknown>)[k]);
+  }
+  return v;
+}
+// What a file at `path` holds, as `read` makes it, frozen, made again only once the file changes. `label` groups files read alike,
+// such as every series' series.json, in rf cache.
+export function fileView<T>(path: string, read: () => T, label = path): T {
+  if (bypass) return deepFreeze(read());
+  const gen = generations.get(path) ?? 0, stamp = stampOf(path), was = views.get(path);
+  const s = viewStat.get(label) ?? { name: label, files: 0, hits: 0, misses: 0, buildMs: 0, builtAt: '', reason: '' };
+  viewStat.set(label, s);
+  if (was && was.gen === gen && was.stamp === stamp) { s.hits++; return was.value as T; }
+  const start = performance.now(), value = deepFreeze(read());
+  if (!was) s.files++;
+  views.set(path, { gen, stamp, value, read, label });
+  Object.assign(s, { misses: s.misses + 1, buildMs: performance.now() - start, builtAt: new Date().toISOString(),
+    reason: !was ? 'first read' : was.gen !== gen ? 'written' : 'changed on disk' });
+  return value;
+}
+// A file of .rf/ as a view; `build` derives what the view holds from the parsed file, such as indexes of it, once per parse.
+export function readView<T>(name: string, fallback: unknown, build: (parsed: any) => T = (parsed: T) => parsed): T {
+  return fileView(join(dir, name), () => build(readJson(name, fallback)), name);
+}
+// A write to a file a view reads, other than writeJson's, moves its generation on.
+export const touchView = (path: string) => void generations.set(path, (generations.get(path) ?? 0) + 1);
+// rf cache check's fresh answer: within , every view, memo and index is made afresh and kept nowhere, so what the caches answer
+// can be set beside it. Synchronous, so no other request runs meanwhile and sees caches turned off.
+let bypass = false;
+export const bypassing = () => bypass;
+export function withoutCaches<T>(f: () => T): T {
+  const was = bypass;
+  bypass = true;
+  try { return f(); } finally { bypass = was; }
+}
+export const viewStats = (): ViewStat[] => [...viewStat.values()].map(s => ({ ...s }));
+// A memo keyed on what it's made from rather than on a file, such as a series' conversation, counted with the views for rf cache.
+// Not frozen, unlike a view: what it holds may share objects with what it's made from, such as a message book's entries, which their
+// own code goes on changing; its readers only read it.
+export function memo<T>(label: string, entries: Map<string, { key: string; value: T }>, id: string, key: string, make: () => T): T {
+  if (bypass) return make();
+  const s = viewStat.get(label) ?? { name: label, files: 0, hits: 0, misses: 0, buildMs: 0, builtAt: '', reason: '' }, was = entries.get(id);
+  viewStat.set(label, s);
+  if (was?.key === key) { s.hits++; return was.value; }
+  const start = performance.now(), value = make();
+  if (!was) s.files++;
+  entries.set(id, { key, value });
+  Object.assign(s, { misses: s.misses + 1, buildMs: performance.now() - start, builtAt: new Date().toISOString(), reason: was ? 'its sources changed' : 'first read' });
+  return value;
+}
+// Each view against its file as it is now, for rf cache verify: the files whose view differs from a fresh read of them.
+export function verifyViews(): string[] {
+  return [...views].filter(([path, v]) => v.stamp === stampOf(path) && v.gen === (generations.get(path) ?? 0)
+    && JSON.stringify(v.value) !== JSON.stringify(v.read())).map(([path, v]) => `${v.label === path ? path : `${v.label} (${path})`}: the view differs from the file`);
 }
 
 // An append a write error cut short, as on a full disk, is taken back. A last line a kill or a power cut left unended is dropped
@@ -99,14 +175,15 @@ export function seen(email: string): Seen {
   return seenBy.get(email)!;
 }
 
-// Acknowledging work also refreshes Waiting in the person's other browsers.
+// Acknowledging work also refreshes Waiting in the person's other browsers: theirs alone, as 'seen', since no one else's page
+// shows what this person has seen (server.ts events()).
 export function see(email: string, id: string, seq: number) {
   const s = seen(email);
   if (s.at[id] === seq) return;
   s.at[id] = seq;
   mkdirSync(join(dir, 'seen'), { recursive: true });
   replaceFile(join(dir, 'seen', `${email}.json`), JSON.stringify(s));
-  changes.emit('change', id);
+  changes.emit('seen', email, id);
 }
 
 // A 32-byte key. Where systemd runs the server, it's the credential of that name (LoadCredentialEncrypted=, sealed to the machine's
@@ -133,6 +210,8 @@ export const canManage = (who: Who, w: Workspace) => who.role === 'admin' || isI
 export function tree(): Tree {
   return authorityTree(readJson('tree.json', { ...AUTHORITY_FORMAT, tree: { workspaces: {}, series: {} } }));
 }
+// The tree for what only reads it (readView): frozen, parsed once per write. tree() stays for what changes it.
+export const treeView = (): Tree => readView('tree.json', { ...AUTHORITY_FORMAT, tree: { workspaces: {}, series: {} } }, authorityTree);
 
 export function saveTree(t: Tree, actor?: string) {
   writeJson('tree.json', { ...AUTHORITY_FORMAT, tree: t }, actor);

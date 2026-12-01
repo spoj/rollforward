@@ -1551,7 +1551,7 @@ test("a link opened signed out lands where it points once signed in, and a sessi
 test("a page whose event stream fails, as behind a proxy while the server restarts, waits for the server rather than reloading, then listens again and catches up", async () => {
   const tab = await browser.newPage({ storageState: await page.context().storageState() }), down = (r: { fulfill: (o: object) => Promise<void> }) => r.fulfill({ status: 502, body: '' });
   try {
-    await tab.route('**/api/events', down);
+    await tab.route('**/api/events*', down);
     await tab.goto(new URL('/#/a5c0ff5e1f07', page.url()).href);
     await tab.waitForSelector('#bar h1 .t:text-is("January")');
     await tab.route('**/me', down);
@@ -3018,6 +3018,200 @@ test('conversation view defaults to Threaded and toggles cleanly to chronologica
   // Switch back to Threaded
   await page.click('#lh .view-seg button[data-act="conv-view"]');
   assert.equal(await page.evaluate(() => localStorage.convView), 'threaded');
+});
+
+// An instance with a log 8,000 long and 162 items held the page for minutes: each tile scanned the log for its outcomes, and for
+// each entry scanned it again for the latest duplicate. Tiles and list read the log once a render, item by item from an index.
+test('the panes read a long log once a render, not once an item, in tiles and in the list, and still say outcomes, sends and versions', async () => {
+  const result = await page.evaluate(() => {
+    const saved = { data, threads, view: localStorage.view };
+    const N = 400, M = 40, items: any[] = [], log: any[] = [{ seq: 1, op: 'create', by: me.email, at: '2026-11-27T01:00:00Z' }];
+    const add = (e: any) => log.push({ seq: log.length + 1, at: '2026-11-27T02:00:00Z', ...e });
+    for (let i = 0; i < M; i++) {
+      items.push({ id: `i${i}`, kind: 'output', name: `F${i}`, file: `out/f${i}.txt` });
+      add({ op: 'point', by: 'agent', item: `i${i}`, file: `out/f${i}.txt` });
+      if (i % 5 === 0) add({ op: 'point', by: 'agent', item: `i${i}`, file: `out/f${i}.txt` });
+      if (i % 4 === 0) add({ op: 'outcome', by: me.email, item: `i${i}`, text: 'ok' });
+      if (i % 3 === 0) add({ op: 'delivered', by: 'agent', item: `i${i}`, to: 'x@demo.test', receipt: 'r' });
+    }
+    while (log.length < N) add({ op: 'hosts', run: 1 });
+    data = { ...data, doc: { ...data.doc, status: 'open', items }, sums: {}, log };
+    threads = threadsOf();
+    let reads = 0;
+    const counted = log.map(e => { const { op, ...rest } = e; return Object.defineProperty(rest, 'op', { get: () => (reads++, op), enumerable: true }); });
+    data = { ...data, log: counted };
+    const measure = (view: string) => {
+      localStorage.view = view;
+      reads = 0;
+      renderPanes();
+      return reads;
+    };
+    const tiles = measure('tiles');
+    const shown = {
+      outcomes: document.querySelectorAll('#outs .tile .corr').length,
+      sent: document.querySelectorAll('#outs .tile .sent').length,
+      v2: [...document.querySelectorAll('#outs .tile .ext')].filter(el => el.textContent!.includes('· v2')).length,
+    };
+    const list = innerWidth > 800 ? measure('list') : 0;
+    data = saved.data;
+    threads = saved.threads;
+    if (saved.view === undefined) delete localStorage.view; else localStorage.view = saved.view;
+    renderPanes();
+    return { N, tiles, list, shown };
+  });
+  assert.ok(result.tiles <= 10 * result.N, `tiles read op ${result.tiles} times for a log ${result.N} long`);
+  assert.ok(result.list <= 10 * result.N, `the list read op ${result.list} times for a log ${result.N} long`);
+  assert.deepEqual(result.shown, { outcomes: 10, sent: 14, v2: 8 });
+});
+
+// The audit named each line's actor by scanning the log for its run, and each call's verdict by scanning it for its decision; the
+// conversation scanned it for each comment's reactions and each run's end. The same long log, read a few times a render, not once a line.
+test('the audit and the conversation read a long log a few times a render, not once a line, and still say who acted, verdicts, reactions and runs', async () => {
+  const result = await page.evaluate(() => {
+    const saved = { data, threads, lines, ui: { audit: ui.audit, timeline: ui.timeline, open: ui.open } };
+    const R = 20, log: any[] = [{ seq: 1, op: 'create', by: me.email, at: '2026-11-27T01:00:00.000Z' }];
+    const add = (e: any) => { const seq = log.length + 1; log.push({ seq, at: new Date(Date.parse('2026-11-27T01:00:00.000Z') + seq * 1000).toISOString(), ...e }); return seq; };
+    for (let r = 1; r <= R; r++) {
+      const c = add({ op: 'comment', by: me.email, text: `Ask ${r}` });
+      log[c - 1].thread = `c${c}`;
+      add({ op: 'react', by: me.email, on: c, up: true });
+      add({ op: 'run', run: r, by: 'server', runner: me.email });
+      for (let k = 0; k < 25; k++) add({ op: 'call', by: 'agent', run: r, name: 'graph', method: 'GET', path: `/x${k}`, status: 200, policy: { action: 'allow', ruleId: 'r1', decisionId: `d${r}-${k}` } });
+      add({ op: 'verdict', by: 'server', run: r, decisionId: `d${r}-0`, action: 'deny', reason: 'too wide' });
+      add({ op: 'done', run: r, by: 'server', cost: 0.01, rules: 1, thread: `c${c}` });
+    }
+    data = { ...data, doc: { ...data.doc, status: 'open', items: [] }, owner: { by: me.email }, standing: {}, waiting: [], noteStates: {}, run: null, log };
+    threads = threadsOf();
+    lines = [];
+    let reads = 0;
+    data = { ...data, log: log.map(e => { const { op, ...rest } = e; return Object.defineProperty(rest, 'op', { get: () => (reads++, op), enumerable: true }); }) };
+    const measure = (f: () => void) => { reads = 0; f(); return reads; };
+    Object.assign(ui, { open: true, audit: true });
+    const audit = measure(() => renderAudit());
+    const shownAudit = {
+      yourAgent: [...document.querySelectorAll('#audit .e')].filter(el => el.textContent!.includes('Your agent called graph')).length,
+      denied: [...document.querySelectorAll('#audit .e')].filter(el => el.textContent!.includes('called graph') && el.querySelector('.ba-pill.ba-warn')).length,
+    };
+    Object.assign(ui, { audit: false, timeline: false });
+    const threaded = measure(() => renderLog(true));
+    const shownConv = {
+      reacted: [...document.querySelectorAll('#conv .react.on')].length,
+      runs: document.querySelectorAll('#conv .runl').length,
+      notes: document.querySelectorAll('#conv .pnote').length,
+    };
+    ui.timeline = true;
+    const timeline = measure(() => renderLog(true));
+    data = saved.data;
+    threads = saved.threads;
+    lines = saved.lines;
+    Object.assign(ui, saved.ui);
+    renderLog(true);
+    renderAudit();
+    return { N: log.length, audit, threaded, timeline, shownAudit, shownConv };
+  });
+  for (const k of ['audit', 'threaded', 'timeline'] as const) assert.ok(result[k] <= 30 * result.N, `${k} read op ${result[k]} times for a log ${result.N} long`);
+  assert.deepEqual(result.shownAudit, { yourAgent: 500, denied: 20 });
+  assert.deepEqual(result.shownConv, { reacted: 20, runs: 20, notes: 20 });
+});
+
+// Every instance event fetched the whole instance again, several MB on a long one: events that come close together share a fetch.
+test('instance events that come close together share one fetch of the instance', async () => {
+  const id = await page.evaluate(() => cur.i.id);
+  let fetches = 0;
+  const count = (r: any) => { if (new URL(r.request().url()).pathname === `/api/instances/${id}`) fetches++; return r.fallback(); };
+  await page.route(`**/api/instances/${id}*`, count);
+  try {
+    await page.evaluate(async id => {
+      for (let k = 0; k < 10; k++) { pend.add(id); drain(); await new Promise(ok => setTimeout(ok, 200)); }
+      await new Promise(ok => setTimeout(ok, 1500));
+    }, id);
+  } finally {
+    await page.unroute(`**/api/instances/${id}*`, count);
+  }
+  assert.ok(fetches >= 1 && fetches <= 4, `10 events over 2 s fetched the instance ${fetches} times`);
+});
+
+// A page open on a long instance heard of every instance it can see, ~25 events a minute, mostly others': each asked for a summary
+// and drew the whole page again, the open instance's 8,000 entries too. Now another's event carries its row and touches the sidebar,
+// a few seconds' worth at a time; a tree event takes the sidebar again, not the open instance; the open instance's own still draw it.
+test('with 2,000 instances in the sidebar and one 8,000 entries long open, events for others touch only the sidebar, batched, without asking for summaries, and tree events keep the open instance', { timeout: 120_000 }, async t => {
+  const X = 'a5c0ff5e1f00', origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    const realTree = await (await tab.request.get(`${origin}/api`)).json(), detail = await (await tab.request.get(`${origin}/api/instances/${X}`)).json();
+    const w = realTree.find((w: any) => w.series.some((s: any) => s.instances.some((i: any) => i.id === X))), s = w.series.find((s: any) => s.instances.some((i: any) => i.id === X));
+    const row = s.instances.find((i: any) => i.id === X), other = (id: string) => ({ ...row, id, label: id, status: 'closed', running: false, queued: false, asks: [], unread: false });
+    for (let j = 0; j < 100; j++) w.series.push({ ...s, id: `fs${j}`, name: `Bulk ${j}`, instances: Array.from({ length: 20 }, (_, k) => other(`fk${j}-${k}`)) });
+    const items = [...detail.doc.items], log = [...detail.log], at = (n: number) => new Date(Date.parse('2026-11-01T00:00:00Z') + n * 1000).toISOString();
+    const add = (e: any) => { const seq = log.length + 1; log.push({ seq, at: at(seq), ...e }); return seq; };
+    add({ op: 'run', run: 900, by: 'server', runner: 'admin@demo.test' });
+    for (let k = 0; k < 180; k++) {
+      items.push({ id: `b${k}`, kind: k % 3 ? 'output' : 'input', name: `Bulk ${k}`, file: `out/b${k}.txt` });
+      add({ op: 'point', by: 'agent', run: 900, item: `b${k}`, file: `out/b${k}.txt` });
+    }
+    for (let k = 0; k < 200; k++) { const c = add({ op: 'comment', by: k % 2 ? 'agent' : 'admin@demo.test', run: 900, text: `Note ${k}` }); log[c - 1].thread = `c${c}`; }
+    while (log.length < 8000) add({ op: 'call', by: 'agent', run: 900, name: 'graph', method: 'GET', path: `/x${log.length}`, status: 200 });
+    const big = { ...detail, doc: { ...detail.doc, items }, log };
+    const asked = { summaries: 0, instance: 0, sidebar: 0 };
+    await tab.route(u => u.pathname === '/api', r => (asked.sidebar++, r.fulfill({ json: realTree })));
+    await tab.route(u => u.pathname === `/api/instances/${X}`, r => (asked.instance++, r.fulfill({ json: big })));
+    await tab.route(u => u.pathname.endsWith('/summary'), r => (asked.summaries++, r.fulfill({ json: { ...other(r.request().url().split('/').at(-2)!), seriesNotes: { notes: 0, noteNotices: [] } } })));
+    await tab.addInitScript(() => {
+      const w = window as any;
+      w.__streams = [];
+      w.EventSource = class { url: string; readyState = 1; onmessage: any; onopen: any; onerror: any; constructor(url: string) { this.url = url; w.__streams.push(this); setTimeout(() => this.onopen?.(), 0); } close() {} };
+      w.EventSource.CLOSED = 2;
+    });
+    await tab.goto(`${origin}/#/${X}`);
+    await tab.waitForFunction(() => data?.log?.length >= 8000, undefined, { timeout: 30_000 });
+    await tab.waitForTimeout(2500);
+    await tab.evaluate(() => {
+      const g = globalThis as any, c = g.__counts = { panes: 0, log: 0, audit: 0, side: 0, sideMs: [] as number[] };
+      for (const [name, key] of [['renderPanes', 'panes'], ['renderLog', 'log'], ['renderAudit', 'audit']]) { const f = g[name]; g[name] = (...a: unknown[]) => (c[key as 'panes']++, f(...a)); }
+      const side = g.renderSide;
+      g.renderSide = (...a: unknown[]) => { const t = performance.now(); try { return side(...a); } finally { c.side++; c.sideMs.push(performance.now() - t); } };
+    });
+    Object.assign(asked, { summaries: 0, instance: 0, sidebar: 0 });
+    // As a stream does, without waiting on what the page makes of it.
+    const send = (data: unknown) => tab.evaluate(d => { (globalThis as any).__streams.at(-1).onmessage({ data: d }); }, JSON.stringify(data));
+    const counts = () => tab.evaluate(() => (globalThis as any).__counts);
+
+    // 50 events for others, over 5 s.
+    for (let k = 0; k < 50; k++) { await send({ id: `fk${k % 10}-${k % 20}`, summary: { ...other(`fk${k % 10}-${k % 20}`), unread: true } }); await tab.waitForTimeout(100); }
+    await tab.waitForTimeout(4000);
+    let c = await counts();
+    assert.deepEqual([c.panes, c.log, c.audit], [0, 0, 0], "others' events don't draw the open instance");
+    assert.deepEqual([asked.summaries, asked.instance, asked.sidebar], [0, 0, 0], "others' events ask for nothing");
+    t.diagnostic(`50 events for others: sidebar drawn ${c.side} times, slowest ${Math.max(...c.sideMs).toFixed(1)} ms`);
+    assert.ok(c.side >= 1 && c.side <= 3, `50 events over 5 s drew the sidebar ${c.side} times`);
+    assert.ok(Math.max(...c.sideMs) <= 100, `the sidebar of 2,000 instances took ${Math.max(...c.sideMs).toFixed(0)} ms`);
+    assert.equal(await tab.evaluate(() => tree.flatMap((w: any) => w.series.flatMap((s: any) => s.instances)).find((i: any) => i.id === 'fk3-3').unread), true, 'the row the event carried is the row shown');
+
+    // 5 tree events: the sidebar again, the open instance kept.
+    for (let k = 0; k < 5; k++) { await send({ id: 'tree' }); await tab.waitForTimeout(200); }
+    await tab.waitForTimeout(5000);
+    assert.equal(asked.instance, 0, "a tree event doesn't fetch the open instance again");
+    assert.ok(asked.sidebar >= 1 && asked.sidebar <= 3, `5 tree events took the sidebar ${asked.sidebar} times`);
+
+    // 5 of the open instance's own events, over 1 s: drawn, without asking for its summary.
+    await tab.evaluate(() => Object.assign((globalThis as any).__counts, { panes: 0, log: 0, audit: 0 }));
+    for (let k = 0; k < 5; k++) { await send({ id: X, summary: row }); await tab.waitForTimeout(200); }
+    await tab.waitForTimeout(2500);
+    c = await counts();
+    assert.ok(asked.instance >= 1 && asked.instance <= 3, `5 events for the open instance fetched it ${asked.instance} times`);
+    assert.ok(c.panes >= 1, 'its own events draw the open instance');
+    assert.equal(asked.summaries, 0, 'nor do they ask for its summary');
+    assert.match(await tab.evaluate(() => (globalThis as any).__streams.at(-1).url), /\/api\/events\?v=2$/);
+
+    // A row heard before a newer sidebar came is older than it: it isn't put back over it when its batch goes.
+    await send({ id: 'fk1-1', summary: { ...other('fk1-1'), status: 'open' } });
+    w.series.find((s: any) => s.id === 'fs1').instances.find((i: any) => i.id === 'fk1-1').status = 'closed';
+    await tab.evaluate(() => refresh());
+    await tab.waitForTimeout(4500);
+    assert.equal(await tab.evaluate(() => tree.flatMap((w: any) => w.series.flatMap((s: any) => s.instances)).find((i: any) => i.id === 'fk1-1').status), 'closed', 'a row older than the sidebar is dropped');
+  } finally {
+    await tab.close();
+  }
 });
 
 test('Waiting on you separates red actionable count from FYI note notices and offers Dismiss all for settled notices', async () => {

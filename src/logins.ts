@@ -2,8 +2,8 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError, type Entry, type Instance } from './store.ts';
-import { canSee, changes, key, readJson, replaceFile, rfDir, tree, type Tree } from './system.ts';
-import { asPerson, users, type User } from './auth.ts';
+import { canSee, changes, key, readJson, readView, replaceFile, rfDir, tree, treeView, type Tree } from './system.ts';
+import { asPerson, usersView, type User } from './auth.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent, type SeriesSettings } from './series.ts';
 import { seriesDir } from './store.ts';
 import service from './connections/service.ts';
@@ -101,11 +101,11 @@ export const runnerAt = (log: Entry[], seq: number) => ranBy(log.findLast(e => e
 export function ownerOf(inst: Instance | string, t?: Tree, settings?: SeriesSettings): { by: string; logins: string[]; epoch: number; workspace: string; consent?: SeriesConsent } {
   const sid = typeof inst === 'string' ? inst : inst.seriesId;
   const s = settings ?? seriesSettings(typeof inst === 'string' ? seriesDir(inst) : inst.series());
-  return { by: s.owner ?? '', logins: s.consent?.logins ?? [], epoch: s.epoch, workspace: (t ?? tree()).series[sid].workspace, consent: s.consent };
+  return { by: s.owner ?? '', logins: s.consent?.logins ?? [], epoch: s.epoch, workspace: (t ?? treeView()).series[sid].workspace, consent: s.consent };
 }
 
 export function authority(inst: Instance | string): Authority {
-  const r = ownerOf(inst), p = asPerson(r.by), t = tree();
+  const t = treeView(), r = ownerOf(inst, t), p = asPerson(r.by);
   if (!p || !canSee(p, t.workspaces[r.workspace]))
     throw new HttpError(403, 'the series owner must be enabled and able to see its workspace');
   if (!r.consent || r.consent.by !== r.by || r.consent.workspace !== r.workspace)
@@ -114,7 +114,7 @@ export function authority(inst: Instance | string): Authority {
 }
 
 export function sameAuthority(inst: Instance | string, lease: Authority, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): boolean {
-  const tr = t ?? tree(), r = ownerOf(inst, tr, settings), p = us ? (us[r.by] ? asPerson(r.by, us[r.by]) : null) : asPerson(r.by);
+  const tr = t ?? treeView(), r = ownerOf(inst, tr, settings), p = us ? (us[r.by] ? asPerson(r.by, us[r.by]) : null) : asPerson(r.by);
   return !!p && canSee(p, tr.workspaces[r.workspace])
     && lease.version === 1 && lease.owner === r.by && lease.epoch === r.epoch && lease.workspace === r.workspace
     && !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace
@@ -140,7 +140,7 @@ export function lender(inst: Instance, run?: number): { by: string; logins: stri
 }
 
 changes.on('offers-withdrawn', (email: string, offers: string[]) => {
-  for (const sid of Object.keys(tree().series)) {
+  for (const sid of Object.keys(treeView().series)) {
     const s = seriesSettings(seriesDir(sid));
     if (s.owner !== email || !s.consent?.logins.some(o => offers.includes(o))) continue;
     saveSeriesSettings(seriesDir(sid), { ...s, consent: { ...s.consent, logins: s.consent.logins.filter(o => !offers.includes(o)) }, epoch: s.epoch + 1, since: new Date().toISOString() });
@@ -154,7 +154,7 @@ changes.on('change', (id: string) => {
   if (id !== 'tree' || checkingConsent) return;
   checkingConsent = true;
   try {
-    const t = tree(), us = users(), grants = Object.values(readJson<Record<string, { state: string; site: string; person: string; workspace: string }>>('grants.json', {}));
+    const t = treeView(), us = usersView(), grants = Object.values(readView<Readonly<Record<string, { state: string; site: string; person: string; workspace: string }>>>('grants.json', {}));
     const offered = new Map<string, Set<string>>();
     for (const [sid, meta] of Object.entries(t.series)) {
       const s = seriesSettings(seriesDir(sid));

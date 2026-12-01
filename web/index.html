@@ -55,7 +55,7 @@ const ICON = {
   down: icon('<path d="M4.5 6.5 8 10l3.5-3.5"/>'),
 };
 function took(e) {
-  const s = Math.round((Date.parse(e.at) - Date.parse(data.log.find(r => r.op === 'run' && r.run === e.run).at)) / 1000);
+  const s = Math.round((Date.parse(e.at) - Date.parse(logIndex().runFirst.get(e.run).at)) / 1000);
   return `${s >= 60 ? Math.floor(s / 60) + 'm ' : ''}${s % 60}s`;
 }
 const when = iso => new Date(iso).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -75,8 +75,16 @@ let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, fullRefre
 // Each instance keeps its conversation's boxes, picked files and place to comment while the page stays open.
 const drafts = new Map();
 let draft = null;
-// An item's threads; a new one shows on its tile as a change.
-const talkOn = id => threads.filter(t => t.item === id);
+// An item's threads; a new one shows on its tile as a change. Grouped once for each threadsOf(), as tiles, rows and their marks ask item by item.
+let talkIx = null;
+const talkOn = id => {
+  if (talkIx?.threads !== threads) {
+    const by = new Map();
+    for (const t of threads) by.has(t.item) ? by.get(t.item).push(t) : by.set(t.item, [t]);
+    talkIx = { threads, by };
+  }
+  return talkIx.by.get(id) ?? [];
+};
 const sig = i => `${i.file}|${data.sums[i.id] ?? ''}|${talkOn(i.id).length}|${i.headline ?? ''}`;
 
 function markSeen(items) {
@@ -175,8 +183,17 @@ function applyLogins({ n, logins }) {
   return myLogins;
 }
 
-function refresh() {
-  const n = ++refreshes;
+// What the open instance's data depends on besides its own log: its workspace, its series and its row, your logins and your role. A
+// tree event that changes none of them keeps the instance as it was, which may be several MB, rather than fetching it again.
+// How many rows the event stream has brought (hear(), below), so a refresh knows which came before it asked.
+let aroundSeen = '', minesSeen = null, heard = 0;
+const around = (t, mine, role) => {
+  const w = t.find(w => w.id === cur?.w?.id), s = w?.series.find(s => s.id === cur?.s?.id), i = s?.instances.find(i => i.id === cur?.i?.id);
+  return JSON.stringify([w && { ...w, series: undefined }, s && { ...s, instances: undefined }, i, mine, role]);
+};
+// It's passed as a callback too, as .then(refresh), so only { keepOpen: true } keeps the open instance.
+function refresh(how) {
+  const keepOpen = how?.keepOpen === true, n = ++refreshes, asked = heard;
   fullRefreshes++;
   const p = (async () => {
     try {
@@ -190,8 +207,10 @@ function refresh() {
       let [w, s, i] = found ?? [sorted(ws, wAct, w => w.name)[0]];
       s ??= w?.series.filter(s => !s.archived).sort(byAct(sAct))[0];
       i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
-      const path = i ? `/api/instances/${i.id}` : '', [[d, st], statusData] = await Promise.all([
-        path ? fetchInstance(path) : [null, null],
+      const path = i ? `/api/instances/${i.id}` : '', now = around(t, mine.logins, who.role);
+      const kept = keepOpen && data && path === shown && i?.id === cur?.i?.id && now === aroundSeen;
+      const [[d, st], statusData] = await Promise.all([
+        kept ? [data, null] : path ? fetchInstance(path) : [null, null],
         who.role === 'admin' ? (earlyStatus ?? api('/api/status').catch(() => null)) : null,
       ]);
       if (n === refreshes) {
@@ -199,6 +218,9 @@ function refresh() {
         [tree, me, refused] = [t, who, statusData?.refused ?? []];
         applyLogins(mine);
         land(w && { w, s, i }, path, d, st);
+        for (const [id, [at]] of carriedRows) if (at <= asked) carriedRows.delete(id);
+        minesSeen = mine.logins;
+        aroundSeen = around(t, mine.logins, who.role);
         if (at && i) showComment(+at.slice(1));
         if (pv?.settings?.kind === 'logins') {
           const curPv = pv, [sites, grants] = await Promise.all([api('/logins/sites'), api('/grants')]);
@@ -245,21 +267,36 @@ function showComment(seq) {
   setTimeout(() => el.classList.remove('flash'), 2000);
 }
 
-// An instance event updates its sidebar row and its series' note count and FYIs. A new row takes a full refresh.
+// An instance event updates its sidebar row and its series' note count and FYIs, from the row the event carried or else its summary.
+// A new row takes the sidebar again. Only the open instance's own event draws it again; another's touches the sidebar, the title and
+// what reads its series' notes, the bar and Waiting.
 async function patch(ids) {
   if (fullRefreshes > 0) await latestRefresh;
   const periods = new Map(tree.flatMap(w => w.series.flatMap(s => s.instances.map(i => [i.id, { s, i }]))));
-  if (ids.some(id => !periods.has(id))) return refresh();
-  const path = shown, current = ids.includes(cur?.i?.id), n = refreshes;
-  const [sums, detail] = await Promise.all([Promise.all(ids.map(id => api(`/api/instances/${id}/summary`))), current ? fetchInstance(path) : null]);
+  if (ids.some(id => !periods.has(id))) return refresh({ keepOpen: true });
+  const path = shown, current = ids.includes(cur?.i?.id), n = refreshes, carried = ids.filter(id => carriedRows.has(id)).map(id => carriedRows.get(id)[1]);
+  for (const r of carried) carriedRows.delete(r.id);
+  const [sums, detail] = await Promise.all([Promise.all(ids.filter(id => !carried.some(r => r.id === id)).map(id => api(`/api/instances/${id}/summary`))), current ? fetchInstance(path) : null]);
   if (n !== refreshes) return;
-  for (const { seriesNotes, ...summary } of sums) {
+  const touched = new Set();
+  for (const { seriesNotes, ...summary } of [...carried, ...sums]) {
     const { s, i } = periods.get(summary.id);
     Object.assign(i, summary);
     if (seriesNotes) Object.assign(s, seriesNotes);
+    touched.add(s.id);
   }
-  if (detail) land(cur, path, ...detail);
-  else render();
+  if (detail) {
+    land(cur, path, ...detail);
+    if (minesSeen) aroundSeen = around(tree, minesSeen, me.role);
+  } else renderAround(touched);
+}
+
+// What another instance's change shows in, not the open instance: the sidebar and the title, the bar for its series' notes, Waiting.
+function renderAround(series) {
+  renderTitle();
+  renderSide();
+  if (cur?.s && series.has(cur.s.id)) renderBar();
+  if (pv?.settings?.kind === 'waiting') renderPv();
 }
 
 // An instance's data, and its trace while the audit shows and the trace may have moved.
@@ -308,9 +345,13 @@ function land(next, path, d, st) {
   render();
 }
 
-function render() {
+function renderTitle() {
   const qs = tree.filter(w => !w.archived).flatMap(w => w.series.filter(s => !s.archived).flatMap(s => s.instances)).reduce((t, i) => t + i.asks.filter(a => a.who === me.email).length, 0);
   document.title = `${qs ? `(${qs}) ` : ''}${cur?.i ? cur.i.label + ' \u00b7 ' : ''}${me.brand.text ?? 'rollforward'}`;
+}
+
+function render() {
+  renderTitle();
   renderBrand();
   renderTop();
   renderSide();
@@ -497,29 +538,78 @@ function credentials(r) {
 }
 
 function provenance(file) {
+  const ix = logIndex();
   if (file.startsWith('upload/')) {
-    const e = data.log.find(e => e.op === 'upload' && e.file === file);
+    const e = ix.uploads.get(file);
     return { person: true, by: e?.by ?? 'someone', at: e?.at };
   }
-  const e = data.log.find(e => e.op === 'point' && e.file === file);
+  const e = ix.points.get(file);
   return { person: false, by: 'Agent', at: e?.at };
 }
 
+// What the page reads of the log line by line, item by item, comment by comment and run by run, gathered in one pass and kept while
+// the log is the same: each scanning the log, a log thousands long and items in the hundreds, held the page for minutes (AGENTS.md).
+let logIx = null;
+// What makes someone the instance's runner: making it, an earlier version's copy, an assign or a takeover (made(), below).
+const MAKERS = ['create', 'duplicate', 'takeover', 'assign'];
+const group =(m, k, e) => m.has(k) ? m.get(k).push(e) : m.set(k, [e]);
+function logIndex() {
+  const log = data?.log ?? [];
+  if (logIx?.log === log && logIx.n === log.length) return logIx;
+  const from = log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
+  const ix = {
+    log, n: log.length, copied: from, outcomes: [], outcomeItems: new Set(), delivered: new Map(), versions: new Map(), uploads: new Map(), points: new Map(),
+    runs: [], runFirst: new Map(), runLast: new Map(), doneFirst: new Map(), makers: [], verdicts: new Map(), reacts: new Map(), rulesByThread: new Map(), expiredLast: new Map(),
+  };
+  for (const e of log) {
+    const op = e.op;
+    if (op === 'upload' && !ix.uploads.has(e.file)) ix.uploads.set(e.file, e);
+    if (op === 'point') {
+      if (!ix.points.has(e.file)) ix.points.set(e.file, e);
+      if (e.file) ix.versions.set(e.item, (ix.versions.get(e.item) ?? 0) + 1);
+    }
+    if (op === 'run') {
+      ix.runs.push(e);
+      if (!ix.runFirst.has(e.run)) ix.runFirst.set(e.run, e);
+      ix.runLast.set(e.run, e);
+    }
+    if (op === 'done') {
+      if (!ix.doneFirst.has(e.run)) ix.doneFirst.set(e.run, e);
+      if (e.rules) group(ix.rulesByThread, e.thread, e);
+    }
+    if (MAKERS.includes(op)) ix.makers.push(e);
+    if (op === 'verdict' && !ix.verdicts.has(e.decisionId)) ix.verdicts.set(e.decisionId, e);
+    if (op === 'react') group(ix.reacts, e.on, e);
+    if (op === 'expired' && !e.left) ix.expiredLast.set(`${e.login}\n${e.runner}`, e);
+    if (e.seq <= from) continue;
+    if (op === 'outcome' || op === 'correction' || op === 'abandon') {
+      ix.outcomes.push(e);
+      ix.outcomeItems.add(e.item);
+    }
+    if (op === 'delivered') group(ix.delivered, e.item, e);
+  }
+  return logIx = ix;
+}
+// The last a login expired, not yet left, for a runner.
+const lastExpired = (login, runner) => logIndex().expiredLast.get(`${login}\n${runner}`);
+// The entry a cN names: entry N is the log's Nth (data.log[seq - 1], as crefs read it).
+const commentAt = c => { const e = data.log[Number(c?.slice(1)) - 1]; return e && `c${e.seq}` === c ? e : undefined; };
+
 // A copy, which earlier versions made, starts its own history at its latest duplicate entry: what came before is the copied instance's, settled.
-const copied = () => data.log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
-const outcomesOf = () => (data?.log ?? []).filter(e => e.seq > copied() && (e.op === 'outcome' || e.op === 'correction' || e.op === 'abandon'));
+const copied = () => logIndex().copied;
+const outcomesOf = () => logIndex().outcomes;
 const outcomeText = e => e.op === 'abandon' ? 'abandoned' : e.op === 'correction' && e.kind ? `${e.kind}: ${e.text}` : e.text;
 
 function tile(item) {
-  const on = talkOn(item.id), open = on.filter(t => t.waits).length, fixed = outcomesOf().some(e => e.item === item.id);
+  const ix = logIndex(), on = talkOn(item.id), open = on.filter(t => t.waits).length, fixed = ix.outcomeItems.has(item.id);
   const count = (fixed ? '<span class="corr">Outcome</span> ' : '') + (open ? `${open} to answer` : on.length ? `${on.length} comment${on.length > 1 ? 's' : ''}` : '');
   const corner = on.length ? `<span class="corner ${open ? 'ask' : ''}"></span>` : '';
   const mark = `${seen[item.id] !== sig(item) ? 'fresh' : ''} ${prevSigs[item.id] && prevSigs[item.id] !== sig(item) ? 'flash' : ''}`;
   if (!item.file) {
     return `<div class="tile ghost ${mark}" data-item="${esc(item.id)}">${corner}<div class="ext"><span>${esc(item.kind.toUpperCase())}</span><span class="nc ${open ? 'q' : ''}">${count}</span></div><div class="fn">${esc(item.name)}</div><div class="meta">${item.kind === 'input' ? 'Missing' : 'Not built yet'}</div></div>`;
   }
-  const p = provenance(item.file), sent = data.log.findLast(e => e.op === 'delivered' && e.item === item.id && e.seq > copied());
-  const v = data.log.filter(e => e.op === 'point' && e.item === item.id && e.file).length;
+  const p = provenance(item.file), sent = ix.delivered.get(item.id)?.at(-1);
+  const v = ix.versions.get(item.id) ?? 0;
   return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' · v' + v : ''}</span><span class="nc ${open ? 'q' : ''}">${count}</span></div><div class="fn">${esc(item.name)}</div><div class="file">${esc(fname(item.file))}</div>${item.headline ? `<div class="hl">${esc(item.headline)}</div>` : ''}${item.source ? `<div class="src">${esc(item.source)}</div>` : ''}${item.destination ? `<div class="dst" title="${esc(item.destination)}">\u2192 ${esc(item.destination)}</div>` : ''}${sent ? `<div class="sent" title="${esc(sent.receipt)}">Sent ${hhmm(sent.at)} to ${esc(sent.to)}</div>` : ''}<div class="meta"><b>${person(p.by)}</b> · ${hhmm(p.at)}</div></div>`;
 }
 
@@ -594,9 +684,9 @@ const who = id => id === 'agent' ? 'Agent' : id === me.email ? 'you' : person(id
 const nameOf = id => id === 'agent' ? 'Agent' : id === me.email ? 'you' : me.names[id] ? called(id) : id;
 // What made someone the instance's runner as of a time: making it, an earlier version's copy, or an assign, a takeover being one to
 // oneself; and whom it made the runner.
-const made = (at = '\uffff') => data.log.findLast(x => x.at <= at && ['create', 'duplicate', 'takeover', 'assign'].includes(x.op)), ranBy = e => e.op === 'assign' ? e.to : e.by;
+const made = (at = '\uffff') => logIndex().makers.findLast(x => x.at <= at), ranBy = e => e.op === 'assign' ? e.to : e.by;
 const actor = (by, at, run) => {
-  const r = by === 'agent' && (data.log.findLast(e => e.op === 'run' && (run !== undefined ? e.run === run : e.at <= at))?.runner ?? ranBy(made(at)));
+  const ix = logIndex(), r = by === 'agent' && ((run !== undefined ? ix.runLast.get(run) : ix.runs.findLast(e => e.at <= at))?.runner ?? ranBy(made(at)));
   return by === 'server' ? '<span class="w">Server</span>' : `<span class="w p" title="${esc(r ? `Acting for ${r}` : by)}">${esc(r ? (r === me.email ? 'Your agent' : `${nameOf(r)}'s agent`) : by === me.email ? 'You' : nameOf(by))}</span>`;
 };
 // An instance by its label now, with its series' name where it's a series', else as an entry named it then.
@@ -625,9 +715,7 @@ function stage2BadgeHtml(v) {
 function callVerdictHtml(e) {
   const p = e.policy;
   if (!p) return '';
-  const linked = !p.stage2 && p.decisionId
-    ? data?.log?.find(x => x.op === 'verdict' && x.decisionId === p.decisionId)
-    : null;
+  const linked = !p.stage2 && p.decisionId ? logIndex().verdicts.get(p.decisionId) : null;
   const s2 = p.stage2 ? stage2BadgeHtml(p.stage2) : linked ? stage2BadgeHtml(linked) : '';
   const s1 = p.action !== 'allow' || s2
     ? ` <span class="ba-pill${p.action !== 'allow' ? ' ba-warn' : ''}">${esc(p.action)} \u00b7 ${esc(p.ruleId)}</span>`
@@ -664,7 +752,7 @@ function logText(e) {
     resolve: () => `${w} resolved a thread${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
     react: () => `${w} ${e.up === null ? 'took back a reaction' : e.up ? 'gave a thumbs up' : 'gave a thumbs down'} on ${e.on ? `comment c${e.on}` : 'the instance'}`,
     wake: () => `${data.standing[e.seq] === 'note' ? `${person(e.from)} would wake it: a note${data.doc.status === 'open' ? ` for ${who(data.owner.by)}` : ''}` : `Woken${e.from ? ` by ${who(e.from)}` : ''}`}${[e.reason, e.text].filter(Boolean).map(t => `<div class="d">${esc(t)}</div>`).join('')}`,
-    expired: () => e.left ? `${who(e.runner)} has left: Microsoft no longer signs them in, so a manager must explicitly transfer the whole series` : `Waiting for ${who(e.runner)} ${e.login === 'openrouter' ? 'to save another OpenRouter key, or stop using their own, out of credits' : `to sign in to ${esc(e.name ?? (e.login === 'm365' ? 'Microsoft 365' : e.login))} again`}${data.owner.by === me.email && (data.held ?? []).includes(e.login) && e === data.log.findLast(x => x.op === 'expired' && !x.left && x.login === e.login && x.runner === me.email) ? `<div>${signInHtml(e.login, e.name ?? e.login)}</div>` : ''}`,
+    expired: () => e.left ? `${who(e.runner)} has left: Microsoft no longer signs them in, so a manager must explicitly transfer the whole series` : `Waiting for ${who(e.runner)} ${e.login === 'openrouter' ? 'to save another OpenRouter key, or stop using their own, out of credits' : `to sign in to ${esc(e.name ?? (e.login === 'm365' ? 'Microsoft 365' : e.login))} again`}${data.owner.by === me.email && (data.held ?? []).includes(e.login) && e === lastExpired(e.login, me.email) ? `<div>${signInHtml(e.login, e.name ?? e.login)}</div>` : ''}`,
     takeover: () => `${w} took over from ${who(e.from)}${e.logins?.length ? `<div class="d">Logins: ${esc(e.logins.join(', '))}</div>` : ''}`,
     assign: () => `${w} ${e.to === e.by ? 'took over' : `assigned it to ${who(e.to)}`} from ${who(e.from)}${e.logins?.length ? `<div class="d">Logins: ${esc(e.logins.join(', '))}</div>` : ''}`,
     promote: () => `${w} made it a series, ${esc(e.series)}`,
@@ -697,7 +785,7 @@ const canDecideProposal = e => !!data.decidableProposals?.includes(e.seq);
 function renderNeeds() {
   $('#draining').hidden = me.draining == null;
   put($('#draining'), me.draining == null ? '' : `An update is waiting for ${plural(me.draining, 'run')} to finish; new runs start after it.`);
-  const held = data?.owner.by === me.email ? (data.held ?? []).map(l => data.log.findLast(e => e.op === 'expired' && !e.left && e.login === l && e.runner === me.email)).filter(Boolean) : [];
+  const held = data?.owner.by === me.email ? (data.held ?? []).map(l => lastExpired(l, me.email)).filter(Boolean) : [];
   const act = (e, mode, name) => `<button class="btn ${mode === 'reply' ? 'reply-to' : ''}" data-act="reply" data-mode="${mode}" data-seq="${e.seq}">${name}</button>`;
   const h = (data ? data.waiting.filter(w => w.who === me.email).map(w => data.log[w.seq - 1]).filter(Boolean) : []).map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(firstLine(e.text))}</span>`
     + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
@@ -902,7 +990,7 @@ const place = t => t.item ? `On <a data-act="opencard" data-item="${esc(t.item)}
 function threadHtml(t) {
   const state = t.waits ? ` \u00b7 waits on ${who(t.waits)}` : t.pending ? ' \u00b7 <span class="spin"></span> the agent picks it up next' : '';
   return `<div class="thread ${t.waits ? 'waits' : ''}" data-thread="${esc(t.id)}"><div class="on">${place(t)}${state}</div>`
-    + data.log.filter(e => e.op === 'done' && e.rules && e.thread === t.id).map(processNote).join('') + postHtml(t, t.posts[0], 0) + '</div>';
+    + (logIndex().rulesByThread.get(t.id) ?? []).map(processNote).join('') + postHtml(t, t.posts[0], 0) + '</div>';
 }
 
 function noteChip(state) {
@@ -942,7 +1030,7 @@ function postHtml(t, p, depth, flat = false) {
   const kids = flat ? [] : t.posts.filter(k => k.under === p.seq), open = editable(), off = data.run ? ' disabled title="Available when the run ends"' : '';
   // An ask from before questions and proposals, ask true, may have been either.
   const proposal = p.ask === 'proposal' || p.ask === true, kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
-  const decides = open && proposal && canDecideProposal(p) && p.seq > copied() && !p.withdrawn, since = decides && data.log.filter(e => e.op === 'run' && e.seq > p.seq).length;
+  const decides = open && proposal && canDecideProposal(p) && p.seq > copied() && !p.withdrawn, since = decides && logIndex().runs.filter(e => e.seq > p.seq).length;
   const chip = `<span class="note-state">${noteChip(data.noteStates?.[`c${p.seq}`])}</span>`;
   const long = !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12), all = n => t.posts.filter(k => k.under === n).reduce((c, k) => c + 1 + all(k.seq), 0);
   const end = q => flat ? q.seq : Math.max(q.seq, ...t.posts.filter(k => k.under === q.seq).map(end)), head = `<b class="${p.by === 'agent' ? '' : 'p'}">${p.see ? agentOf(p) : who(p.by)}</b> <span class="tm">`;
@@ -969,7 +1057,7 @@ function postHtml(t, p, depth, flat = false) {
 // Thumbs up and down on a comment, or, with no seq, on the instance: each person's last say, the names on hover, yours marked.
 function reactHtml(seq) {
   const last = new Map();
-  for (const e of data.log) if (e.op === 'react' && e.on === seq) last.set(e.by, e.up);
+  for (const e of logIndex().reacts.get(seq) ?? []) last.set(e.by, e.up);
   const names = up => [...last].filter(([, u]) => u === up).map(([by]) => nameOf(by)), ro = archived() || !ownsInst(), tag = ro ? 'span' : 'button';
   return [[true, '\u{1F44D}'], [false, '\u{1F44E}']].map(([up, icon]) => `<${tag} class="react ${last.get(me.email) === up ? 'on' : ''}"${ro ? '' : ` data-act="react" data-up="${up}"${seq === undefined ? '' : ` data-seq="${seq}"`}`} title="${esc(names(up).join(', '))}">${icon}${names(up).length ? ` ${names(up).length}` : ''}</${tag}>`).join('');
 }
@@ -979,7 +1067,7 @@ const processNote = d => `<div class="pnote"><a data-act="preview" data-file="wo
 
 // A run, as one line among the threads: how it ended, how long it took and what it cost, opening to why it failed.
 function runHtml(r, latest) {
-  const d = data.log.find(e => e.op === 'done' && e.run === r.run);
+  const d = logIndex().doneFirst.get(r.run);
   const line = `Run ${r.run} \u00b7 ${!d ? `<span class="spin"></span> going \u00b7 ${usd(data.run?.cost ?? 0, data.run?.estimated)}` : `${d.error ? '<span class="bad">failed</span>' : d.aborted ? 'stopped' : 'done'} \u00b7 ${took(d)} \u00b7 ${usd(d.cost, d.estimated)}`}`;
   const body = (d?.error ? `<div class="post bad">${esc(d.error)}</div>` : '') + (d?.rules && !d.thread ? processNote(d) : '');
   return body ? `<details class="runl" data-key="run${r.run}" ${ui.sect[`run${r.run}`] ?? latest ? 'open' : ''}><summary>${line}</summary>${body}</details>` : `<div class="runl">${line}</div>`;
@@ -989,7 +1077,7 @@ function runHtml(r, latest) {
 // where it ended; and at the panel's foot, kept there as it scrolls, the box to comment on the instance.
 function conversationHtml() {
   const open = editable(), name = id => esc(data.doc.items.find(i => i.id === id)?.name ?? id), mine = data.owner.by === me.email;
-  const moved = data.log.findLast(e => e.op === 'move'), runs = data.log.filter(e => e.op === 'run');
+  const moved = data.log.findLast(e => e.op === 'move'), ix = logIndex(), runs = ix.runs;
   let h = moved ? `<div class="sub">Moved ${when(moved.at)} from ${esc(moved.from)} to ${esc(moved.to)}, ${who(moved.accepted_by ?? moved.by)} accepting.</div>` : '';
   const alone = ui.alone && threads.find(t => t.posts.some(p => p.seq === ui.alone));
   if (alone) {
@@ -999,9 +1087,9 @@ function conversationHtml() {
     return `<a class="more" data-act="alone">\u2190 Back to the conversation</a><div class="thread"><div class="on">${place(alone)}</div>`
       + up.map(a => `<a class="up" data-act="alone" data-seq="${a.seq}">${who(a.by)}: ${esc(firstLine(a.text))}</a>`).join('') + postHtml(alone, p, 0) + '</div>';
   }
-  const ended = r => data.log.find(e => e.op === 'done' && e.run === r.run)?.seq ?? Infinity;
+  const ended = r => ix.doneFirst.get(r.run)?.seq ?? Infinity;
   const entries = ui.timeline
-    ? threads.flatMap(t => t.posts.map((p, i) => [p.seq, `<div class="thread tl ${p.waits ? 'waits' : ''}" data-thread="${esc(t.id)}">${t.item ? `<div class="on">${place(t)}</div>` : ''}${i === 0 ? data.log.filter(e => e.op === 'done' && e.rules && e.thread === t.id).map(processNote).join('') : ''}${postHtml(t, p, 0, true)}</div>`]))
+    ? threads.flatMap(t => t.posts.map((p, i) => [p.seq, `<div class="thread tl ${p.waits ? 'waits' : ''}" data-thread="${esc(t.id)}">${t.item ? `<div class="on">${place(t)}</div>` : ''}${i === 0 ? (ix.rulesByThread.get(t.id) ?? []).map(processNote).join('') : ''}${postHtml(t, p, 0, true)}</div>`]))
     : threads.map(t => [t.posts[0].seq, threadHtml(t)]);
   h += [...entries, ...runs.map(r => [ended(r), runHtml(r, r === runs.at(-1))])].sort((a, b) => a[0] - b[0]).map(([, x]) => x).join('');
   const first = mine && !runs.length;
@@ -1033,7 +1121,7 @@ function renderCard() {
     const p = provenance(item.file);
     h += `<div class="cp"><b class="${p.person ? 'p' : ''}">${person(p.by)}</b> ${p.person ? 'uploaded' : 'made'} it at ${hhmm(p.at)} · ${esc(item.name)}${item.source ? `<br>${esc(item.source)}` : ''}`
       + (item.kind === 'output' ? `<br>Destination: ${item.destination ? esc(item.destination) : 'stays here'}` : '')
-      + data.log.filter(e => e.op === 'delivered' && e.item === item.id && e.seq > copied()).map(e => `<br><span class="sent">Sent to ${esc(e.to)} ${when(e.at)} · ${esc(e.receipt)}</span>`).join('') + '</div>';
+      + (logIndex().delivered.get(item.id) ?? []).map(e => `<br><span class="sent">Sent to ${esc(e.to)} ${when(e.at)} · ${esc(e.receipt)}</span>`).join('') + '</div>';
   } else h += `<div class="cp">${item.kind === 'input' ? 'Expected input, not there yet' : `${item.kind === 'step' ? 'Step' : 'Output'} not built yet`}</div>`;
   const from = (item.from ?? []).map(f => data.doc.items.find(i => i.id === f)).filter(Boolean);
   if (from.length) h += `<div class="cp">Made from ${from.map(f => `<a data-act="opencard" data-item="${esc(f.id)}">${esc(f.name)}</a>`).join(', ')}</div>`;
@@ -2164,7 +2252,7 @@ async function onAct(act, el) {
   if (act === 'cell' && el.closest('#card')) await preview(cardPv.path, data.doc.items.find(i => i.id === cardPv.item));
   else if (act === 'cell') {
     // A cell's threads and what changed there; on an item's file in an open instance, a reply there, or a new comment for the owner.
-    const on = canExec() && pv.item, t = el.dataset.thread, post = data.log.find(e => `c${e.seq}` === t);
+    const on = canExec() && pv.item, t = el.dataset.thread, post = commentAt(t);
     const go = t ? `<button class="btn" data-act="thread" data-thread="${esc(t)}">${editable() && post && post.ask !== 'proposal' && post.ask !== true && canAnswerAsk(post) ? 'Reply' : 'Open the thread'}</button>` : on ? `<button class="btn" data-act="comment-cell" data-ref="${esc(el.dataset.ref)}">Comment on ${esc(el.dataset.ref)}</button>` : '';
     put($('#pvn'), `${esc(el.dataset.note ?? '')}${go && `<div>${go}</div>`}`);
   }
@@ -2653,26 +2741,47 @@ $('#find').addEventListener('input', renderSide);
 const backFromMicrosoft = location.hash === '#logins';
 if (backFromMicrosoft) history.replaceState(null, '', '#/');
 refresh().then(() => backFromMicrosoft && openLogins());
-// The server names what changed: "tree" for names, settings, wakes and logins, else an instance by its id. The page catches up one
-// refresh at a time, and when it comes back into view.
-const pend = new Set();
-let busy = false;
+// The server names what changed: "tree" for names, settings, wakes and logins, else an instance by its id, with its row as you see it.
+// The page catches up one refresh at a time, and when it comes back into view; each fetches the open instance whole, several MB for a
+// long one, so a catch-up waits until a second after the one before, and what comes meanwhile shares it. Another instance's change
+// only touches the sidebar, so those gather for a few seconds and go together; on reconnecting, what was missed takes everything again.
+// A row waits with the order it came in: one that came before a sidebar was asked for is older than it, and goes once it lands.
+const pend = new Set(), later = new Set(), carriedRows = new Map(), DRAIN_GAP_MS = 1000, OTHERS_EVERY_MS = 3000;
+let busy = false, drainedAt = 0, othersDue = null;
 async function drain() {
   if (busy || document.hidden || !pend.size) return;
   busy = true;
+  const wait = drainedAt + DRAIN_GAP_MS - Date.now();
+  if (wait > 0) await new Promise(ok => setTimeout(ok, wait));
+  drainedAt = Date.now();
   const ids = [...pend];
   pend.clear();
-  await (ids.includes('tree') ? refresh() : patch(ids)).catch(console.error);
+  await (ids.includes('reopen') ? refresh() : ids.includes('tree') ? refresh({ keepOpen: true }) : patch(ids)).catch(console.error);
   busy = false;
   drain();
+}
+function hear(raw) {
+  const { id, summary } = raw.startsWith('{') ? JSON.parse(raw) : { id: raw };
+  if (summary) carriedRows.set(id, [++heard, summary]);
+  if (id === 'tree' || id === cur?.i?.id) {
+    pend.add(id);
+    return drain();
+  }
+  later.add(id);
+  othersDue ??= setTimeout(() => {
+    othersDue = null;
+    for (const x of later) pend.add(x);
+    later.clear();
+    drain();
+  }, OTHERS_EVERY_MS);
 }
 // The browser gives up on a stream that comes back with an error, as during a deploy behind a proxy or once the session has ended: the
 // page asks who it is every 5 s until the server answers, reloading only to sign in again, and else listens again, catching up as it
 // opens, so a restart keeps what is being written.
 function listen() {
-  const events = new EventSource('/api/events');
-  events.onmessage = e => { pend.add(e.data); drain(); };
-  events.onopen = () => { pend.add('tree'); drain(); };
+  const events = new EventSource('/api/events?v=2');
+  events.onmessage = e => hear(e.data);
+  events.onopen = () => { pend.add('reopen'); drain(); };
   events.onerror = async () => {
     if (events.readyState !== EventSource.CLOSED) return;
     for (;;) {

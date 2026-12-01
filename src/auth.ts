@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError } from './store.ts';
-import { everyone, forgetPerson, isIn, key, readJson, rfDir, tree, writeJson } from './system.ts';
+import { everyone, forgetPerson, isIn, key, readJson, readView, rfDir, tree, writeJson } from './system.ts';
 import { forgetLogins, logins, saveLogin, type Offer } from './logins.ts';
 import { keepSignIn } from './entra.ts';
 import { themeLogo } from './theme.ts';
@@ -21,8 +21,10 @@ export type Me = { email: string; name: string; role: Role; groups: string[] };
 // run loads; create, making workspaces; and keepalive, keeping one's website logins alive (browsers.ts), which loads the website
 // every few minutes. VPN and wake checks require explicit grants, even for admins.
 export const CAPS = ['publish', 'create', 'keepalive', 'vpn', 'wake-check'], capabilities = () => readJson<Record<string, string[]>>('capabilities.json', {});
+// For what only reads them, such as can() on every request: frozen, parsed once per write (system.ts readView).
+export const capabilitiesView = (): Readonly<Record<string, readonly string[]>> => readView('capabilities.json', {});
 export const can = (me: Me, cap: string) => (cap !== 'vpn' || !!process.env.RF_TUNNEL_URL)
-  && ((cap !== 'vpn' && cap !== 'wake-check' && me.role === 'admin') || isIn(me, capabilities()[cap] ?? []));
+  && ((cap !== 'vpn' && cap !== 'wake-check' && me.role === 'admin') || isIn(me, capabilitiesView()[cap] ?? []));
 
 const env = process.env;
 const oidc = {
@@ -61,6 +63,8 @@ const secure = oidc.publicUrl.startsWith('https:');
 export function users(): Record<string, User> {
   return readJson<Record<string, User>>('users.json', {});
 }
+// The people for what only reads them (readView); users() stays for what changes them.
+export const usersView = (): Readonly<Record<string, Readonly<User>>> => readView('users.json', {});
 
 const revokedPrincipals = () => readJson<Record<string, number>>('revoked-principals.json', {});
 function recordRevocation(email: string, oid?: string, at = Date.now()) {
@@ -124,8 +128,8 @@ export function revokeToken(email: string, id: string) {
 }
 
 // A person as the server knows them now, an admin where RF_ADMINS says so; no one once removed or disabled.
-export function asPerson(email: string, u = users()[email]): Me | null {
-  return u && !u.disabled ? { email, name: u.name ?? email, role: admins.has(email) ? 'admin' : u.role, groups: u.groups ?? [] } : null;
+export function asPerson(email: string, u: Readonly<User> | undefined = usersView()[email]): Me | null {
+  return u && !u.disabled ? { email, name: u.name ?? email, role: admins.has(email) ? 'admin' : u.role, groups: [...(u.groups ?? [])] } : null;
 }
 
 function bearer(req: IncomingMessage, url: URL, record = true): Me | null {
