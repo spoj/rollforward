@@ -48,7 +48,7 @@ RollForward owns `src/shared/redact.ts` and `src/shared/classify.ts` (zero serve
 - **`redact.ts`:** single-pass NFKC key tokenizer (`tokenizeKey`), derived `SINGLE_SECRET_PATTERNS`, `scrubText`, `scanJsonDuplicateKeys`, `buildBodyShape`, `pairs()` form/query walker, and `sanitizeUrl`.
 - **`classify.ts`:** method-override parser, RFC 9110 strong `If-Match` parser, Spark SQL lexer/classifier, SharePoint / Graph / Databricks / E1 AIS classifiers, and plain canonical SHA-256 digests (`computeTargetDigest`, `computeSqlContextDigest`).
 
-For streamed body-bearing writes (Graph `PUT .../content` and ordinary `service` writes), `connections.ts` runs a single bounded `readStreamPrefix` (≤64 KiB, 10 s timeout) in all modes before Stage 1 and replays the prefix with backpressure on allow; buffered Graph and Databricks JSON writes, as well as JSON writes to structured E1 (`/jderest/`) and SharePoint (`/_api/`, `/_vti_bin/`) `service` routes (up to 32 MB, forwarded verbatim), are extracted whole even above 64 KiB.
+For streamed body-bearing writes (Graph `PUT .../content` and ordinary `service` writes), `connections.ts` runs a single bounded `readStreamPrefix` (≤64 KiB, 10 s timeout) in all modes before Stage 1 and replays the prefix with backpressure on allow; buffered Graph and Databricks JSON writes, as well as JSON writes to structured E1 (`/jderest/`), SharePoint (`/_api/`, `/_vti_bin/`), and `/graphql` `service` routes (up to 32 MB, forwarded verbatim), are extracted whole even above 64 KiB.
 
 ## Stage 1 (sync, pure)
 

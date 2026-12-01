@@ -605,14 +605,68 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(dSpPutTrunc.action, 'deny');
   assert.equal(dSpPutTrunc.ruleId, 'write_incomplete_body');
 
-  const gqlDup = {
-    ...svcDupKeys.safe,
-    actions: [{ family: 'graphql' as const, op: 'graphql:persisted', resource: '/graphql', coverage: 'persisted-query-unknown' as const }],
-    graphqlOp: 'persisted' as const,
-  };
-  const dGqlDup = stage1(gqlDup, () => undefined, { mode: 'shadow' });
+  // API service GraphQL classification via buildApiRequestDescriptor (persisted, mixed, dupKeys, truncated, clean query; ordinary search stays service:POST)
+  const gqlPersisted = buildApiRequestDescriptor({
+    connection: 'svc', connectionType: 'service', seq: 33, method: 'POST',
+    url: new URL('https://svc.rf.internal/graphql'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ operationName: 'GetSecret', extensions: { persistedQuery: { version: 1, sha256Hash: 'abc' } } })),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(gqlPersisted.safe.actions[0].family, 'graphql');
+  assert.equal(gqlPersisted.safe.graphqlOp, 'persisted');
+  assert.equal(stage1(gqlPersisted.safe, () => undefined, { mode: 'enforce' }).action, 'escalate');
+  assert.equal(stage1(gqlPersisted.safe, () => undefined, { mode: 'enforce' }).ruleId, 'graphql_persisted_unknown');
+
+  const gqlDup = buildApiRequestDescriptor({
+    connection: 'svc', connectionType: 'service', seq: 34, method: 'POST',
+    url: new URL('https://svc.rf.internal/graphql'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from('{"extensions":{"persistedQuery":{"version":1}},"a":1,"a":2}'),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  const dGqlDup = stage1(gqlDup.safe, () => undefined, { mode: 'shadow' });
   assert.equal(dGqlDup.action, 'deny');
   assert.equal(dGqlDup.ruleId, 'write_duplicate_json_keys');
+
+  const gqlMixed = buildApiRequestDescriptor({
+    connection: 'svc', connectionType: 'service', seq: 35, method: 'POST',
+    url: new URL('https://svc.rf.internal/graphql'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ query: 'query A { a } mutation B { b }' })),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(gqlMixed.safe.graphqlOp, 'mixed');
+  assert.equal(stage1(gqlMixed.safe, () => undefined, { mode: 'enforce' }).ruleId, 'graphql_mixed_operation');
+
+  const gqlRead = buildApiRequestDescriptor({
+    connection: 'svc', connectionType: 'service', seq: 36, method: 'POST',
+    url: new URL('https://svc.rf.internal/graphql'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ query: 'query GetInvoices { invoices { id } }' })),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(gqlRead.safe.graphqlOp, 'query');
+  assert.equal(stage1(gqlRead.safe, () => undefined, { mode: 'enforce' }).ruleId, 'allow_graphql_query');
+
+  const gqlTrunc = buildApiRequestDescriptor({
+    connection: 'svc', connectionType: 'service', seq: 37, method: 'POST',
+    url: new URL('https://svc.rf.internal/graphql'),
+    headers: { 'content-type': 'application/octet-stream', 'content-length': '200000' },
+    rawBody: Buffer.from('x'.repeat(1024)),
+    bodyComplete: false, transport: 'truncated',
+  }).descriptor;
+  assert.equal(stage1(gqlTrunc.safe, () => undefined, { mode: 'enforce' }).action, 'deny');
+
+  const svcSearch = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 38, method: 'POST',
+    url: new URL('https://dms.rf.internal/api/search'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ query: 'invoice 123' })),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(svcSearch.safe.actions[0].family, 'service');
+  assert.equal(stage1(svcSearch.safe, () => undefined, { mode: 'enforce' }).ruleId, 'allow_write_observed');
 
   // Current-epoch approval check: structured scope, workspace binding, owner authority, and single-use consumption
   const mailObj1 = { message: { toRecipients: [{ emailAddress: { address: 'cfo@acme.test' } }] } };

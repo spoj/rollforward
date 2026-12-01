@@ -719,7 +719,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       c?.type === 'service' &&
       isJson &&
       (!SAFE_METHODS.has(method) || !SAFE_METHODS.has(parsedMethods.effectiveMethod)) &&
-      (/(?:^|\/)jderest(?:;[^/]*)?\//i.test(upstreamLower) || upstreamLower.includes('/_api/') || upstreamLower.includes('/_vti_bin/'));
+      (/(?:^|\/)jderest(?:;[^/]*)?\//i.test(upstreamLower) || upstreamLower.includes('/_api/') || upstreamLower.includes('/_vti_bin/') || /(?:^|\/)graphql(?:\/|$)/i.test(upstreamLower));
     if (
       !link &&
       (isStructuredServiceJson ||
