@@ -2416,6 +2416,7 @@ export class Browsers {
       b.logCursor = Math.max(b.logCursor, state.logCursor);
       b.cdpCursor = Math.max(b.cdpCursor, state.cdpCursor);
       b.shotSeq = Math.max(b.shotSeq, state.shotCursor);
+      b.shotState = state.shotState;
     }
   }
 

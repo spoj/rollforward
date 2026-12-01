@@ -4,7 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage } from 'node:http';
 import { connect as tcpConnect, createServer as createTcpServer } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -222,7 +222,7 @@ Object.assign(process.env, {
   RF_MAX_RUNS: '0',
 });
 
-const { BrowserIncompatibleError, Browsers, keepAlive, passUpgrade, readBrowserAudit, reap, releaseReapHolds, upgradeBrowser } = await import('../src/browsers.ts');
+const { BrowserIncompatibleError, Browsers, keepAlive, passUpgrade, readBrowserAudit, readBrowserAuditShot, reap, releaseReapHolds, upgradeBrowser } = await import('../src/browsers.ts');
 const { recover } = await import('../src/waker.ts');
 
 let root = '';
@@ -551,6 +551,51 @@ test('B-40: sessions exceeding MAX_SHOTS (120) advance recoveredShot via shotSpo
   assert.equal(audit.manifest.gaps.droppedShots, 5);
   assert.equal(audit.manifest.finalCursors.shot, 125);
   assert.equal(audit.manifest.gaps.ackGap, undefined, 'must not stamp drain_incomplete when shots were capped at MAX_SHOTS');
+});
+
+test('S1: multi-poll shoot() persists shotState across polls, enforces MAX_SHOTS (120), and keeps early shots in manifest', TEST_OPTS, async () => {
+  defaultShotCount = 70;
+  const inst = makeRunningInstance('s1-multi-poll-shots');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+
+  // Poll 1: drains seq 1..70
+  await b.shoot();
+  const spoolPath = join(rfDir(), 'browser-spool', id, 'shots.json');
+  const spool1 = JSON.parse(readFileSync(spoolPath, 'utf8'));
+  assert.equal(spool1.published.length, 70);
+
+  // Poll 2: 55 more shots (seq 71..125) arrive; total must cap at 120 and keep 1..70 in spool
+  const sess = remoteSessions.get(id)!;
+  for (let s = 71; s <= 125; s++) {
+    sess.shots.push({
+      seq: s,
+      at: '2026-11-30T10:00:02Z',
+      url: 'https://erp.example.com/app',
+      trigger: 'nav',
+      httpCursor: 1,
+      cdpCursor: 0,
+      jpeg: Buffer.from(`jpg-${s}`).toString('base64'),
+    });
+  }
+  await b.shoot();
+  const spool2 = JSON.parse(readFileSync(spoolPath, 'utf8'));
+  assert.equal(spool2.published.length, 120, 'shots.json must accumulate across polls up to MAX_SHOTS');
+  assert.equal(spool2.droppedShots, 5);
+
+  await b.close('erp');
+
+  const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.integrity.ok, true);
+  assert.equal(audit.manifest.shots.length, 120);
+  assert.equal(audit.manifest.gaps.droppedShots, 5);
+  assert.equal(audit.manifest.finalCursors.shot, 125);
+  const browserEntry = inst.log.find(e => e.op === 'browser' && !e.action && e.sessionId === id);
+  assert.equal(browserEntry?.shots, 120, 'log.jsonl op:browser shots must match manifest and disk');
+  assert.equal(inst.log.filter(e => e.op === 'shot' && e.sessionId === id).length, 120);
+  assert.equal(readdirSync(join(inst.dir, 'browser')).filter(f => f.endsWith('.jpg')).length, 120);
+  assert.deepEqual(readBrowserAuditShot(inst, id, 1), Buffer.from('jpg-1'), 'early poll shot must remain readable from audit manifest');
 });
 
 test('B-46: recover(reap().closed) waits for browser reap before committing restart-cut run artifacts', TEST_OPTS, async () => {
