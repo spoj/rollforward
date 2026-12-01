@@ -1056,6 +1056,12 @@ export function stage1(
     }
   }
 
+  // Defense in depth: never drop persisted or mixed GraphQL writes even if actions[] is empty
+  if (safe.isWrite && (safe.graphqlOp === 'persisted' || safe.graphqlOp === 'mixed')) {
+    if (bodyIntegrityFailureRule) return make('deny', bodyIntegrityFailureRule)
+    return make('escalate', safe.graphqlOp === 'persisted' ? 'graphql_persisted_unknown' : 'graphql_mixed_operation')
+  }
+
   // 4. Generic DELETE across any surface
   if (hasDeleteVerb) return gateApproval('http_delete_approved', 'http_delete')
 
@@ -1063,7 +1069,8 @@ export function stage1(
   const hasOpaquePayload = safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')
   const isJsonLikeStream =
     Boolean(safe.reqType && /(?:^|\/|\+)json$/i.test(safe.reqType)) ||
-    Boolean(safe.completeness.reasons?.includes('json-parse-failed'))
+    Boolean(safe.completeness.reasons?.includes('json-parse-failed')) ||
+    Boolean(safe.completeness.reasons?.includes('json-like-prefix'))
   const isAllowableServiceStream =
     !escalatedFromSafe &&
     !hasOpaquePayload &&

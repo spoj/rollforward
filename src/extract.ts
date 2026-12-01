@@ -91,6 +91,9 @@ export function buildApiRequestDescriptor(opts: {
         decodeError = true
         decodedBuf = Buffer.alloc(0)
       }
+    } else {
+      decodeError = true
+      decodedBuf = Buffer.alloc(0)
     }
   }
 

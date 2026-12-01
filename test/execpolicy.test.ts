@@ -504,6 +504,37 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(evaluateStage1(svcTextJsonTrunc.safe, 'enforce', { approved: false }).action, 'deny');
   assert.equal(evaluateStage1(svcTextJsonTrunc.safe, 'enforce', { approved: false }).ruleId, 'write_incomplete_body');
 
+  // R7-1 & Neon-1: application/octet-stream with JSON bytes, whitespace-only prefix, and truncated gzip MUST all fail closed (never allow_service_stream)
+  for (const [label, ct, enc, raw] of [
+    ['octet-stream JSON bytes', 'application/octet-stream', undefined, Buffer.from('{"extensions":{"persistedQuery":{"version":1}},"pad":"' + 'x'.repeat(1024))],
+    ['octet-stream whitespace-only prefix', 'application/octet-stream', undefined, Buffer.from(' '.repeat(1024))],
+    ['text/plain BOM + whitespace prefix', 'text/plain', undefined, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(' \t\r\n'.repeat(256))])],
+    ['truncated gzip non-JSON', 'text/plain', 'gzip', gzipSync(Buffer.from('{"extensions":{"persistedQuery":{"version":1}}}')).subarray(0, 20)],
+  ] as const) {
+    const d = buildApiRequestDescriptor({
+      connection: 'dms', connectionType: 'service', seq: 252, method: 'POST',
+      url: new URL('https://dms.rf.internal/api/v1/gql'),
+      headers: { 'content-type': ct, ...(enc && { 'content-encoding': enc }), 'content-length': '300000' },
+      rawBody: raw, bodyComplete: false, transport: 'truncated', transportReasons: ['prefix-only'],
+    }).descriptor;
+    const dec = evaluateStage1(d.safe, 'enforce', { approved: false });
+    assert.equal(dec.action, 'deny', label);
+    assert.equal(dec.ruleId, 'write_incomplete_body', label);
+  }
+
+  // Defense in depth: graphqlOp mixed/persisted with empty actions[] still escalates (never allow_write_observed)
+  const emptyActionMixed = {
+    ...svcBinTrunc.safe,
+    reqType: 'application/graphql',
+    bodyComplete: true,
+    decodeComplete: true,
+    completeness: { transport: 'complete' as const, decode: 'complete' as const, extract: 'opaque' as const },
+    actions: [],
+    graphqlOp: 'mixed' as const,
+  };
+  assert.equal(evaluateStage1(emptyActionMixed, 'enforce', { approved: false }).action, 'escalate');
+  assert.equal(evaluateStage1(emptyActionMixed, 'enforce', { approved: false }).ruleId, 'graphql_mixed_operation');
+
   const svcDupKeys = buildApiRequestDescriptor({
     connection: 'dms', connectionType: 'service', seq: 26, method: 'POST',
     url: new URL('https://dms.rf.internal/AP/batch'),

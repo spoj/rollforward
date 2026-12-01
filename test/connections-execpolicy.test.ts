@@ -927,18 +927,63 @@ test('R6-6: >64 KiB persisted GraphQL on custom service routes escalates (never 
     assert.equal(rPersisted.status, 403, rPersisted.text);
     assert.match(rPersisted.text, /graphql_persisted_unknown/);
 
-    // 2. >64 KiB JSON-like persisted query disguised as text/plain fails closed with write_incomplete_body (never allow_service_stream)
+    // 2. >64 KiB JSON-like persisted query disguised as text/plain, application/octet-stream, whitespace prefix, or truncated gzip fails closed with write_incomplete_body (never allow_service_stream)
+    const { gzipSync } = await import('node:zlib');
+    const { randomBytes } = await import('node:crypto');
     const rDisguised = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/v1/gql', { 'content-type': 'text/plain' }, bigPersisted);
     assert.equal(rDisguised.status, 403, rDisguised.text);
     assert.match(rDisguised.text, /write_incomplete_body/);
 
-    // 3. >64 KiB ordinary JSON write to a service route buffers whole and succeeds as allow_write_observed
+    const rOctetJson = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/v1/gql', { 'content-type': 'application/octet-stream' }, bigPersisted);
+    assert.equal(rOctetJson.status, 403, rOctetJson.text);
+    assert.match(rOctetJson.text, /write_incomplete_body/);
+
+    const rWhitespace = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/v1/gql', { 'content-type': 'text/plain' }, ' '.repeat(66 * 1024) + bigPersisted);
+    assert.equal(rWhitespace.status, 403, rWhitespace.text);
+    assert.match(rWhitespace.text, /write_incomplete_body/);
+
+    const bigCompressed = gzipSync(Buffer.from(JSON.stringify({
+      extensions: { persistedQuery: { version: 1, sha256Hash: 'deadbeef' } },
+      pad: randomBytes(70 * 1024).toString('base64'),
+    })));
+    assert.ok(bigCompressed.length > 64 * 1024, 'compressed fixture must exceed 64 KiB prefix');
+    const rGzipPlain = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/v1/gql', { 'content-type': 'text/plain', 'content-encoding': 'gzip' }, bigCompressed);
+    assert.equal(rGzipPlain.status, 403, rGzipPlain.text);
+    assert.match(rGzipPlain.text, /write_incomplete_body/);
+
+    const rGzipJson = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/v1/gql', { 'content-type': 'application/json', 'content-encoding': 'gzip' }, bigCompressed);
+    assert.equal(rGzipJson.status, 403, rGzipJson.text);
+    assert.match(rGzipJson.text, /graphql_persisted_unknown/);
+
+    // 3. >64 KiB ordinary JSON write (including framed-body GET search) buffers whole and succeeds as allow_write_observed
     const bigNormalJson = JSON.stringify({ rows: Array.from({ length: 1500 }, (_, i) => ({ id: i, pad: 'y'.repeat(60) })) });
     const rNormal = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/batch', { 'content-type': 'application/json' }, bigNormalJson);
     assert.equal(rNormal.status, 200, rNormal.text);
     const normalCall = entries.findLast(e => e.op === 'call')!;
     assert.equal((normalCall.policy as any).ruleId, 'allow_write_observed');
     assert.equal((normalCall.completeness as any).transport, 'complete');
+
+    // Framed-body GET with >64 KiB JSON body (Elasticsearch-style search) also buffers whole up to 32 MB
+    const proxy = createServer((req, res) => void call(run, 'erp.rf.internal', req, res));
+    await new Promise<void>(ok => proxy.listen(0, '127.0.0.1', ok));
+    const pPort = (proxy.address() as { port: number }).port;
+    try {
+      const { request: httpReq } = await import('node:http');
+      const getRes = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const req = httpReq({ host: '127.0.0.1', port: pPort, method: 'GET', path: '/AP/search', headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(bigNormalJson)) } }, res => {
+          const chunks: Buffer[] = [];
+          res.on('data', c => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+        });
+        req.on('error', reject);
+        req.end(bigNormalJson);
+      });
+      assert.equal(getRes.status, 200, getRes.text);
+      const getCall = entries.findLast(e => e.op === 'call')!;
+      assert.equal((getCall.completeness as any).transport, 'complete');
+    } finally {
+      proxy.close();
+    }
   } finally {
     if (prevMode !== undefined) process.env.RF_EXECPOLICY_MODE = prevMode;
     else delete process.env.RF_EXECPOLICY_MODE;

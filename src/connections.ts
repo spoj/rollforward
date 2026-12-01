@@ -8,7 +8,7 @@ import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, tree, writeJson } from './system.ts';
 import { recordCost } from './costs.ts';
-import { buildApiRequestDescriptor, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
+import { buildApiRequestDescriptor, hasJsonOrIndeterminatePrefix, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { scanJsonDuplicateKeys } from './shared/redact.ts';
 import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
@@ -708,23 +708,19 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     // A POST's or PATCH's body, a JSON one, or any to the server's own services, is read whole, for the policy, up to 32 MB, the
     // most any of their hosts takes; a JSON body goes on as the JSON it read, as it rewrote
-    // it, never as bytes another parser might read otherwise, such as a key twice. A deployment's service takes ordinary binary/text
-    // bodies streamed as bytes (as a file's content is), while JSON writes on service routes buffer whole up to 32 MB and forward
-    // verbatim so >64 KiB payloads (including E1, SharePoint, and custom-route GraphQL persisted queries) can be inspected without truncating.
+    // it, never as bytes another parser might read otherwise, such as a key twice. A deployment's service streams through a bounded
+    // 64 KiB prefix read first (keeping large binary and non-JSON streams flowing with backpressure), and continues buffering up to
+    // 32 MB (forwarded verbatim) for JSON writes on structured routes or carrying a JSON/whitespace prefix or Content-Encoding.
     const isJson = /json/i.test(String(req.headers['content-type']));
     // A file's content, PUT …/content, streams on as its bytes, a JSON file's too.
     let raw: Buffer | undefined, lastSeg = '';
     try { lastSeg = decodeURIComponent(url.pathname.split('/').pop() ?? '').toLowerCase(); } catch {}
     const serviceUpstreamBase = c?.type === 'service' ? normalizeServiceUpstreamBase(c.url) : undefined;
     const serviceBasePath = serviceUpstreamBase ? (URL.parse(serviceUpstreamBase)?.pathname ?? '').replace(/\/+$/, '') : '';
-    const isServiceJsonWrite =
-      c?.type === 'service' &&
-      isJson &&
-      (!SAFE_METHODS.has(method) || !SAFE_METHODS.has(parsedMethods.effectiveMethod));
     if (
       !link &&
-      (isServiceJsonWrite ||
-        (c?.type !== 'service' && (s || ['POST', 'PATCH'].includes(method) || ['POST', 'PATCH'].includes(parsedMethods.effectiveMethod) || (method === 'PUT' && isJson && lastSeg !== 'content'))))
+      c?.type !== 'service' &&
+      (s || ['POST', 'PATCH'].includes(method) || ['POST', 'PATCH'].includes(parsedMethods.effectiveMethod) || (method === 'PUT' && isJson && lastSeg !== 'content'))
     ) {
       const chunks: Buffer[] = [];
       let size = 0;
@@ -805,7 +801,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       apiKey = mine ? secret(runner, 'openrouter') : s === openrouter ? serverKey() : process.env[s.key]!;
       auth = { authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey };
     }
-    const body = out === undefined ? raw : Buffer.from(JSON.stringify(out));
+    let body = out === undefined ? raw : Buffer.from(JSON.stringify(out));
     const rewroteEncodedBody = decodedRequestEncoding && out !== undefined;
     if (a.stopped) throw new HttpError(409, 'run stopped');
     lender(a.inst, a.n);
@@ -845,10 +841,44 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           transport = 'not-read';
           transportReasons = ['prefix-timeout'];
         } else {
-          effectiveRaw = pr.prefix;
-          bodyComplete = pr.eof;
-          transport = pr.eof ? 'complete' : 'truncated';
-          if (!pr.eof) transportReasons = ['prefix-only'];
+          const rawUpstreamPath = serviceBasePath ? `${serviceBasePath}${targetPath}` : targetPath;
+          let upstreamLower = rawUpstreamPath.toLowerCase();
+          try { upstreamLower = decodeURIComponent(rawUpstreamPath).toLowerCase(); } catch {}
+          const isStructuredServiceRoute =
+            c?.type === 'service' &&
+            (/(?:^|\/)jderest(?:;[^/]*)?\//i.test(upstreamLower) || upstreamLower.includes('/_api/') || upstreamLower.includes('/_vti_bin/') || /(?:^|\/)graphql(?:\/|$)/i.test(upstreamLower));
+          const reqEncHeader = Array.isArray(req.headers['content-encoding'])
+            ? req.headers['content-encoding'].join(',')
+            : typeof req.headers['content-encoding'] === 'string'
+              ? req.headers['content-encoding']
+              : '';
+          const hasNonIdentityEnc = Boolean(reqEncHeader.trim() && reqEncHeader.trim().toLowerCase() !== 'identity');
+          const shouldBufferServiceJson =
+            !pr.eof &&
+            c?.type === 'service' &&
+            isJson &&
+            (isStructuredServiceRoute || hasJsonOrIndeterminatePrefix(pr.prefix) || hasNonIdentityEnc);
+          if (shouldBufferServiceJson) {
+            const chunks: Buffer[] = [...pr.replayChunks];
+            let size = chunks.reduce((n, b) => n + b.length, 0);
+            if (size > 32 * 2 ** 20) throw new HttpError(413, `a request's body to ${host} holds 32 MB at most, but for a file's content, which streams`);
+            for await (const b of req as AsyncIterable<Buffer>) {
+              if ((size += b.length) > 32 * 2 ** 20) throw new HttpError(413, `a request's body to ${host} holds 32 MB at most, but for a file's content, which streams`);
+              chunks.push(b);
+            }
+            body = Buffer.concat(chunks);
+            prefixChunks = undefined;
+            prefixEof = false;
+            effectiveRaw = body;
+            bodyComplete = true;
+            transport = 'complete';
+            transportReasons = undefined;
+          } else {
+            effectiveRaw = pr.prefix;
+            bodyComplete = pr.eof;
+            transport = pr.eof ? 'complete' : 'truncated';
+            if (!pr.eof) transportReasons = ['prefix-only'];
+          }
         }
         // Recheck run/authority/offer after awaiting streamed prefix bytes.
         checkpoint();
