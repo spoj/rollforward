@@ -1205,3 +1205,39 @@ test('R5-2: deleting an instance purges local browser audit spools even when rem
   assert.equal(remoteSessions.has(id), false, 'remote browser session reclaimed on reap');
   assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0, 'journal forgotten after reap');
 });
+
+test('R6-3: writable openStore crash recovery purges local browser audit spools for tombstones before any browser probe', TEST_OPTS, async () => {
+  const inst = makeRunningInstance('r63-crash-spool');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+
+  await b.shoot();
+  const spoolDir = join(rfDir(), 'browser-spool', id);
+  assert.equal(existsSync(spoolDir), true, 'spool populated before crash');
+
+  // Simulate process crash right after inst.markDeleted() wrote the tombstone (before inst.clear() / purgeBrowserManifests()).
+  inst.markDeleted(ALICE, {});
+
+  // Read-only openStore must NOT mutate disk.
+  assert.throws(() => openStore(root, undefined, true), /needs repair/);
+  assert.equal(existsSync(spoolDir), true, 'readOnly openStore must not remove spools');
+
+  // Writable startup openStore (even with RF_BROWSER_URL unset / no probe) must purge tombstoned spools while keeping browsers.json for reap().
+  const prevUrl = process.env.RF_BROWSER_URL;
+  delete process.env.RF_BROWSER_URL;
+  try {
+    openStore(root);
+  } finally {
+    if (prevUrl !== undefined) process.env.RF_BROWSER_URL = prevUrl;
+  }
+
+  assert.equal(existsSync(spoolDir), false, 'writable openStore must purge tombstoned instance local spool on crash recovery');
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', inst.id)), false, 'manifest dir purged on crash recovery');
+  assert.ok(readJson<Record<string, unknown>>('browsers.json', {})[id], 'journal entry retained for remote DELETE retry');
+
+  // Cleanup remote session & journal via reap() so later tests start clean.
+  await (await reap()).closed;
+  assert.equal(remoteSessions.has(id), false);
+  assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0);
+});

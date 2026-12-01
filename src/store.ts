@@ -479,6 +479,24 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
       if (readScreen(inst.dir).status !== inst.doc.status) inst.save();
     }
   }
+  // Reconcile tombstoned instances against the local browser journal once per writable startup:
+  // purge local audit spools before any remote browser probe (even when RF_BROWSER_URL is unset),
+  // while leaving .rf/browsers.json entries intact so reap() can still retry remote DELETE.
+  const browsersJournalPath = join(root, '.rf', 'browsers.json');
+  if (existsSync(browsersJournalPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(browsersJournalPath, 'utf8')) as Record<string, { inst?: unknown } | undefined>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [openId, entry] of Object.entries(parsed)) {
+          if (!/^[a-zA-Z0-9_-]{1,80}$/.test(openId)) continue;
+          const instId = typeof entry?.inst === 'string' ? entry.inst : '';
+          if (instId && cache.get(instId)?.hole) {
+            rmSync(join(root, '.rf', 'browser-spool', openId), { recursive: true, force: true });
+          }
+        }
+      }
+    } catch {}
+  }
   for (const b of loaded.values()) b.notes.sync();
 }
 
