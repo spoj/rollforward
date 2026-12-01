@@ -9,7 +9,7 @@ import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, tree, writeJson } from './system.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
-import { scanJsonDuplicateKeys } from './shared/redact.ts';
+import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
 import { scrubText } from './redact.ts';
@@ -638,7 +638,7 @@ async function readStreamPrefix(
 
 export async function call(a: CallRun, host: string, req: IncomingMessage, res: ServerResponse) {
   const method = req.method!;
-  let name = host, path = req.url!, offer = '';
+  let name = host, path = redactAuditTarget(req.url ?? '/'), offer = '';
   const checkpoint = () => {
     if (a.stopped) throw new HttpError(409, 'run stopped');
     const lent = lender(a.inst, a.n);
@@ -677,9 +677,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   let jsonApi = false;
   try {
     const url = URL.parse(req.url!, `https://${host}`);
-    if (!url) throw new HttpError(403, `invalid request target: ${req.url}`);
+    if (!url) throw new HttpError(403, `invalid request target: ${redactAuditTarget(req.url ?? '')}`);
     const link = a.links.get(url.href), s = link ? undefined : own(host);
-    if (link) { name = link.name; path = url.origin + url.pathname; }
+    if (link) { name = link.name; path = url.origin + sanitizePath(url.pathname); }
     // Of the connections that take the host, the one a tick names it under, as a Databricks workspace's warehouse does, or the first.
     const serving = link || s ? [] : connections().filter(c => types[c.type].hosts?.(c).some(h => covers(h, host)));
     jsonApi = !!s || serving.some(c => c.type === 'graph' || c.type === 'databricks');
@@ -688,14 +688,14 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     const c = serving.find(c => ticked.some(t => t.startsWith(`${loginOf(c).id}:${host}/`))) ?? serving[0];
     jsonApi = !!s || c?.type === 'graph' || c?.type === 'databricks';
     name = link?.name ?? c?.name ?? s?.name ?? host;
-    path = link ? url.origin + url.pathname : url.pathname + url.search;
+    path = link ? url.origin + sanitizePath(url.pathname) : redactAuditTarget(url.pathname + url.search);
     // A target such as //elsewhere/… or https://elsewhere/… would take the request, and the credential put in, to another host, and
     // one such as http://HOST/… to it in the clear.
     if (url.origin !== `https://${host}`) throw new HttpError(403, `${host} takes requests for https://${host}, not ${url.origin}`);
     if (method === 'TRACE') throw new HttpError(403, 'a TRACE would echo the credential put in');
     if (link) use(a.inst, a.n, link.offer);
     if (mine?.expired) throw Object.assign(new HttpError(409, `${runner}'s own OpenRouter key is out of credits: they save another, or stop using it, on the Logins page, and the instance carries on`), { login: 'openrouter', since: loginGeneration(mine) ?? '' });
-    if (!link && !c && !s) throw new HttpError(403, `${url.origin + url.pathname} is no link a connection's answer gave this run`);
+    if (!link && !c && !s) throw new HttpError(403, `${url.origin + sanitizePath(url.pathname)} is no link a connection's answer gave this run`);
     const parsedMethods = parseSemanticMethods(method, req.headers);
     // Gate granted links before policy: allow GET/HEAD on any link, and PUT/DELETE only on upload_session links.
     if (link) {

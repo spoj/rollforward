@@ -1040,3 +1040,33 @@ test('R8-B: changing a service connection URL mid-request rejects with 409 inste
     setExecPolicyDecider(undefined);
   }
 });
+
+test('R10-2: sensitive query parameters are redacted in persisted call and send paths (both success and refusal) while forwarded verbatim', async () => {
+  const { run, entries } = makeRun(['erp:AP/']);
+  const marker = 'synth-access-token-marker-998877';
+
+  // 1. Successful service write forwards raw query to upstream, but redacts access_token in persisted send & call records
+  const rOk = await sendViaProxy(run, 'erp.rf.internal', 'POST', `/AP/items?access_token=${marker}&page=2`, { 'content-type': 'application/json' }, JSON.stringify({ ok: 1 }));
+  assert.equal(rOk.status, 200, rOk.text);
+  assert.equal(JSON.parse(rOk.text).path, `/AP/items?access_token=${marker}&page=2`, 'upstream receives unredacted query');
+  const lastSend = entries.findLast(e => e.op === 'send')!;
+  const lastCall = entries.findLast(e => e.op === 'call')!;
+  assert.equal(lastSend.path, '/AP/items?access_token=[REDACTED]&page=2');
+  assert.equal(lastCall.path, '/AP/items?access_token=[REDACTED]&page=2');
+
+  // 2. Refused request (unticked prefix) also redacts sensitive query params before logging call
+  const rRefused = await sendViaProxy(run, 'erp.rf.internal', 'GET', `/GL/items?client_secret=${marker}&page=3`, {});
+  assert.equal(rRefused.status, 403);
+  const refusedCall = entries.findLast(e => e.op === 'call')!;
+  assert.equal(refusedCall.path, '/GL/items?client_secret=[REDACTED]&page=3');
+
+  // 3. Nested URL carrying credentials or sensitive query params inside a query param is also redacted
+  const nestedUrl = encodeURIComponent(`https://user:${marker}@example.test/cb?access_token=${marker}`);
+  const rNested = await sendViaProxy(run, 'erp.rf.internal', 'GET', `/AP/items?next=${nestedUrl}&page=4`, {});
+  assert.equal(rNested.status, 200, rNested.text);
+  const nestedCall = entries.findLast(e => e.op === 'call')!;
+  assert.equal(nestedCall.path, '/AP/items?next=[REDACTED]&page=4');
+
+  // Marker must never appear anywhere in persisted instance log
+  assert.equal(JSON.stringify(entries).includes(marker), false, 'secret query value must never be persisted in log.jsonl');
+});
