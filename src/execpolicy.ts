@@ -249,7 +249,6 @@ function isE1AmbiguousOrMalformed(act: SemanticAction): boolean {
   return (
     act.details?.conflictingActions === true ||
     act.details?.malformedE1Action === true ||
-    act.details?.formActionsTruncated === true ||
     act.details?.unattributedMutation === true
   )
 }

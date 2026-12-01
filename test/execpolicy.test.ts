@@ -1296,6 +1296,42 @@ test('B-05: E1 AIS blocks whitespace-padded commands, non-identifier commands, n
   const deepDec = stage1(deep.safe, () => undefined, { mode: 'enforce' });
   assert.equal(deepDec.action, 'deny');
   assert.equal(deepDec.ruleId, 'e1_ais_ambiguous_or_malformed');
+
+  // 5. >32 valid formActions (audit display cap) and AIS gridAction items remain approvable e1_ais_write (not malformed deny)
+  const many33 = mkE1('/jderest/v2/formservice', {
+    formName: 'P0411_W0411A',
+    formServiceAction: 'R',
+    formActions: Array.from({ length: 33 }, (_, i) => ({ command: 'SetControlValue', controlID: String(i + 1), value: 'v' })),
+  });
+  assert.equal(many33.safe.actions[0].details?.formActionsTruncated, true);
+  assert.equal(many33.safe.actions[0].details?.malformedE1Action, undefined);
+  assert.equal(stage1(many33.safe, () => undefined, { mode: 'shadow' }).action, 'requireApproval');
+  assert.equal(stage1(many33.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_write');
+  assert.equal(stage1(many33.safe, () => ({ approvalRef: 'c2' }), { mode: 'shadow' }).ruleId, 'e1_ais_write_approved');
+
+  const gridAct = mkE1('/jderest/v2/formservice', {
+    formName: 'P0411_W0411A',
+    formServiceAction: 'R',
+    formActions: [{ '.type': 'com.oracle.e1.jdemf.GridAction', gridAction: { gridID: '1', gridRowInsertEvents: [{ gridColumnEvents: [] }] } }],
+  });
+  assert.equal(gridAct.safe.actions[0].details?.hasMutatingFormAction, true);
+  assert.equal(gridAct.safe.actions[0].details?.malformedE1Action, undefined);
+  assert.deepEqual(gridAct.safe.actions[0].details?.mutatingForms, ['P0411_W0411A']);
+  assert.equal(stage1(gridAct.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_write');
+  assert.equal(stage1(gridAct.safe, () => ({ approvalRef: 'c2' }), { mode: 'shadow' }).ruleId, 'e1_ais_write_approved');
+
+  // 6. Binary or empty body on /jderest/v2/appstack fails closed as e1_ais_ambiguous_or_malformed (deny), while action:"close" stays allowed
+  const binAppstack = buildApiRequestDescriptor({
+    connection: 'erp', connectionType: 'service', method: 'POST',
+    url: new URL('https://erp.rf.internal/jderest/v2/appstack'),
+    headers: { 'content-type': 'application/octet-stream' },
+    rawBody: Buffer.from([0x00, 0x01, 0x02, 0x03]), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(binAppstack.safe, () => undefined, { mode: 'shadow' }).action, 'deny');
+  assert.equal(stage1(binAppstack.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_ambiguous_or_malformed');
+
+  const closeAppstack = mkE1('/jderest/v2/appstack', { action: 'close', stackId: 1, stateId: 2 });
+  assert.equal(stage1(closeAppstack.safe, () => undefined, { mode: 'shadow' }).action, 'allow');
 });
 
 test('B-14, B-15, B-16, B-17, B-38: path redaction bypass, unparseable URL fallback, pre-truncation header scrub, valueless form keys, and prototype-safe body shapes', () => {

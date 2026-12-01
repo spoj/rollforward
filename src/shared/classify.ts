@@ -919,25 +919,37 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
             }
             const item: Record<string, string> = {}
             const rawCmd = a.command
-            if (typeof rawCmd !== 'string' || !rawCmd.trim()) {
-              malformedE1Action = true
-            } else {
-              const trimmedCmd = rawCmd.trim()
-              const safeCmd = validateStructuralIdent(trimmedCmd, STRUCT_IDENT_RE)
-              if (rawCmd !== trimmedCmd || !safeCmd) {
-                malformedE1Action = true
-              }
-              if (safeCmd) item.command = safeCmd
+            if (!hasOwnDefined(a, 'command') && isPlainRecord(a.gridAction)) {
+              unitMutates = true
+              hasMutatingFormAction = true
               hasUsableField = true
-              if (E1_MUTATING_FORM_COMMANDS.has(trimmedCmd.toLowerCase())) {
-                unitMutates = true
-                hasMutatingFormAction = true
+              if (idx < 32) {
+                item.command = 'GridAction'
+                const gid = validateStructuralIdent(a.gridAction.gridID, E1_CONTROL_ID_RE, true)
+                if (gid) item.controlID = gid
+                emittedFormActions.push(item)
               }
-            }
-            if (idx < 32) {
-              const cid = validateStructuralIdent(a.controlID, E1_CONTROL_ID_RE, true)
-              if (cid) item.controlID = cid
-              emittedFormActions.push(item)
+            } else {
+              if (typeof rawCmd !== 'string' || !rawCmd.trim()) {
+                malformedE1Action = true
+              } else {
+                const trimmedCmd = rawCmd.trim()
+                const safeCmd = validateStructuralIdent(trimmedCmd, STRUCT_IDENT_RE)
+                if (rawCmd !== trimmedCmd || !safeCmd) {
+                  malformedE1Action = true
+                }
+                if (safeCmd) item.command = safeCmd
+                hasUsableField = true
+                if (E1_MUTATING_FORM_COMMANDS.has(trimmedCmd.toLowerCase())) {
+                  unitMutates = true
+                  hasMutatingFormAction = true
+                }
+              }
+              if (idx < 32) {
+                const cid = validateStructuralIdent(a.controlID, E1_CONTROL_ID_RE, true)
+                if (cid) item.controlID = cid
+                emittedFormActions.push(item)
+              }
             }
           }
         } else {
@@ -963,7 +975,7 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
 
   if (obj) {
     const rootUsable = inspectE1Unit(obj)
-    if (input.isWrite && (endpoint === 'formservice' || endpoint === 'dataservice') && !rootUsable) {
+    if (input.isWrite && (endpoint === 'formservice' || endpoint === 'dataservice' || endpoint === 'appstack') && !rootUsable) {
       malformedE1Action = true
     }
     if (hasOwnDefined(obj, 'formRequests')) {
@@ -980,7 +992,7 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
   } else if (
     input.parsedJson !== undefined ||
     input.structuredJsonParseFailed ||
-    (input.isWrite && (endpoint === 'formservice' || endpoint === 'batchformservice' || endpoint === 'dataservice'))
+    (input.isWrite && (endpoint === 'formservice' || endpoint === 'batchformservice' || endpoint === 'dataservice' || endpoint === 'appstack'))
   ) {
     malformedE1Action = true
   }
