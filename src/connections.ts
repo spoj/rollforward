@@ -805,6 +805,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       auth = { authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey };
     }
     const body = out === undefined ? raw : Buffer.from(JSON.stringify(out));
+    const rewroteEncodedBody = decodedRequestEncoding && out !== undefined;
     if (a.stopped) throw new HttpError(409, 'run stopped');
     lender(a.inst, a.n);
     if (offer) use(a.inst, a.n, offer);
@@ -854,7 +855,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       }
 
       const upstreamPathname = serviceBasePath ? `${serviceBasePath}${targetPath}` : undefined;
-      const descHeaders = decodedRequestEncoding
+      const descHeaders = rewroteEncodedBody
         ? Object.fromEntries(Object.entries(req.headers).filter(([k]) => k !== 'content-encoding'))
         : req.headers;
       const { descriptor, methods } = buildApiRequestDescriptor({
@@ -998,7 +999,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     try {
       // A Location where the check lets one go, as a redirect's, is a link for this run before the run can follow it.
       const answer = await forward(`${c?.type === 'service' ? c.url : upstreams[host] ?? url.origin}${targetPath}${url.search}`, req, res, {
-        auth, body, stripContentEncoding: decodedRequestEncoding, digest, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
+        auth, body, stripContentEncoding: rewroteEncodedBody, digest, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
         beforeRetry: s === openrouter ? verifyModelKey : undefined,
         location: to => { const l = URL.parse(to); if (l && (redirect === true || l.origin === redirect)) a.links.set(l.href, { name, offer, kind: 'redirect' }); },
       });

@@ -658,6 +658,28 @@ test('R2 enforce-mode availability: buffered JSON writes > 64 KiB, Graph mail re
     Buffer.from('not-gzip'),
   );
   assert.equal(rGzCorrupt.status, 400);
+
+  // Exa returns undefined from check() so raw compressed bytes are forwarded verbatim; Content-Encoding MUST NOT be stripped!
+  const prevExaKey = process.env.EXA_API_KEY;
+  const prevExaUp = upstreams['api.exa.ai'];
+  process.env.EXA_API_KEY = 'exa-test-key';
+  upstreams['api.exa.ai'] = upstreamBase;
+  try {
+    const gzExa = gzipSync(Buffer.from(JSON.stringify({ query: 'hello' })));
+    const rGzExa = await sendViaProxy(
+      run, 'api.exa.ai', 'POST', '/search',
+      { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      gzExa,
+    );
+    assert.equal(rGzExa.status, 200);
+    assert.equal(lastWriteEncoding, 'gzip', 'Content-Encoding must stay intact when raw compressed bytes are forwarded');
+    assert.equal(lastWriteLength, gzExa.length);
+  } finally {
+    if (prevExaKey === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = prevExaKey;
+    if (prevExaUp === undefined) delete upstreams['api.exa.ai'];
+    else upstreams['api.exa.ai'] = prevExaUp;
+  }
 });
 
 test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow / run-ended-during-await) and observe/shadow mode matrix + maxInFlight cap', async () => {
