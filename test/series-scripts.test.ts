@@ -845,8 +845,8 @@ test('Waker: pins live series scripts RO at /scripts ($RF_SCRIPTS) for own serie
     const i1 = createInstance('s1', '2026-01', alice);
     const i2 = createInstance('s2', '2026-01', alice);
 
-    // Push v1 on s1 only
-    pushSeriesScripts('s1', { 'start.sh': Buffer.from('#!/bin/sh\\necho v1\\n').toString('base64') }, alice, 0);
+    // Push v1 on s1 only (no start.sh so this test exercises RO /scripts mount pinning directly)
+    pushSeriesScripts('s1', { 'helper.sh': Buffer.from('#!/bin/sh\\necho v1\\n').toString('base64') }, alice, 0);
     const v1Dir = realpathSync(join(root, 'series-scripts', 's1', 'versions', '1'));
 
     i1.append(alice, 'comment', { text: 'go s1' });
@@ -873,7 +873,7 @@ test('Waker: pins live series scripts RO at /scripts ($RF_SCRIPTS) for own serie
     assert.equal(run2Log?.scripts, undefined);
 
     // Pushing v2 mid-run does not mutate run1's pinned dir
-    pushSeriesScripts('s1', { 'start.sh': Buffer.from('#!/bin/sh\\necho v2\\n').toString('base64') }, alice, 1);
+    pushSeriesScripts('s1', { 'helper.sh': Buffer.from('#!/bin/sh\\necho v2\\n').toString('base64') }, alice, 1);
     assert.deepEqual(run1.view.ro.find(([, dst]) => dst === '/scripts'), [v1Dir, '/scripts']);
 
     // Finish run1 and run2 cleanly, then trigger run 2 on i1 -> pins v2

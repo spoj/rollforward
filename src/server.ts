@@ -1240,11 +1240,14 @@ async function interrupt(inst: Instance, a: Active | undefined, me: Me) {
 // for all who ask at the same time; and a process of a run killed, logged in its instance first, which its agent hears of once it
 // has ended. A run is stopped as Interrupt stops it.
 const sandboxes = (): Sandbox[] => {
-  const t = tree();
-  return [...active.values()].flatMap(a => (a.run?.pid ? [{
-    pid: a.run.pid, instance: a.inst.id, path: `${named(t, a.inst.seriesId)}/${a.inst.label}`, run: a.n, runner: a.runner,
-    since: a.inst.log.findLast(e => e.op === 'run' && e.run === a.n)?.at ?? '', token: a.token,
-  }] : []));
+  const t = treeView();
+  return [...active.values()].flatMap(a => {
+    const pid = a.run?.pid ?? a.pre?.pid;
+    return pid ? [{
+      pid, instance: a.inst.id, path: `${named(t, a.inst.seriesId)}/${a.inst.label}`, run: a.n, runner: a.runner,
+      since: a.inst.log.findLast(e => e.op === 'run' && e.run === a.n)?.at ?? '', token: a.token,
+    }] : [];
+  });
 };
 let sampling: Promise<Monitor> | undefined;
 async function monitor(me: Me, req: IncomingMessage, res: ServerResponse, url: URL) {

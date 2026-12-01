@@ -1,14 +1,15 @@
 import { RpcClient, type JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listenRun, PORT, sandboxArgs, unlistenRun } from './sandbox.ts';
 import { bundle } from './ca.ts';
 import { model, provider } from './connections/openrouter.ts';
+import { scrubText } from './redact.ts';
 import { wipe } from './store.ts';
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -38,6 +39,38 @@ export type Run = {
   pid?: number;
 };
 
+export type PreScriptOutcome = {
+  done: boolean;
+  summary?: string;
+  exitCode: number | null;
+  signal?: string;
+  output: string;
+  truncated: boolean;
+  seconds: number;
+  oom?: boolean;
+  error?: string;
+};
+
+export type PreScriptRun = {
+  pid?: number;
+  settled: Promise<PreScriptOutcome>;
+  stop(): Promise<void>;
+};
+
+const PRE_OUTPUT_BYTES = 16 * 1024;
+const PRE_PROMPT_CHARS = 8000;
+const PRE_DONE_BYTES = 4096;
+const PRE_SUMMARY_CHARS = 500;
+const PRE_BRIDGE = `
+  socat TCP-LISTEN:${PORT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/rf/rf.sock 2>/dev/null &
+  bridge=$!
+  until (: </dev/tcp/127.0.0.1/${PORT}) 2>/dev/null; do
+    kill -0 "$bridge" || exit 1
+    sleep .01
+  done
+  exec "$@"
+`;
+
 const liveScopes = new Set<string>();
 
 function isSystemdScope(launcher: string): boolean {
@@ -59,6 +92,66 @@ function readOomKill(file: string): { count: number } | { enoent: boolean } {
     return { count: m ? Number(m[1]) : 0 };
   } catch (e) {
     return { enoent: (e as NodeJS.ErrnoException).code === 'ENOENT' };
+  }
+}
+
+function createOomMonitor() {
+  let watchedScope: string | undefined, eventsFile: string | undefined, watcher: FSWatcher | undefined, sawOom = false;
+  const sample = (): boolean => {
+    if (!eventsFile) return false;
+    const r = readOomKill(eventsFile);
+    if ('count' in r) {
+      if (r.count > 0) sawOom = true;
+      return false;
+    }
+    return r.enoent;
+  };
+  const close = () => {
+    if (watcher) { watcher.close(); watcher = undefined; }
+    if (watchedScope) { liveScopes.delete(watchedScope); watchedScope = undefined; }
+  };
+  const attach = (pid: number | undefined, scopeCmd: string) => {
+    if (!pid || !isSystemdScope(scopeCmd)) return;
+    const selfScope = cgroupPath('self'), scope = cgroupPath(pid);
+    if (scope && selfScope && scope !== selfScope && scope.endsWith('.scope') && !scope.split('/').includes('..') && !liveScopes.has(scope)) {
+      const file = join('/sys/fs/cgroup', scope, 'memory.events');
+      try {
+        watcher = watch(file, { persistent: false }, () => { sample(); });
+        watcher.on('error', () => {});
+        watchedScope = scope;
+        eventsFile = file;
+        liveScopes.add(scope);
+        sample();
+      } catch {
+        close();
+      }
+    }
+  };
+  return { attach, sample, close, get armed() { return !!eventsFile; }, get sawOom() { return sawOom; } };
+}
+
+function sanitizePreText(raw: string, token: string, maxChars: number): string {
+  const withoutToken = token ? raw.split(token).join('[redacted]') : raw;
+  return scrubText(withoutToken).text.trim().slice(0, maxChars);
+}
+
+function readDoneSignal(donePath: string, token: string): { done: boolean; summary?: string } {
+  let fd: number;
+  try {
+    fd = openSync(donePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    return { done: false };
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return { done: false };
+    const buf = Buffer.allocUnsafe(PRE_DONE_BYTES);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    const summary = n > 0 ? sanitizePreText(buf.subarray(0, n).toString('utf8'), token, PRE_SUMMARY_CHARS) : '';
+    return { done: true, ...(summary && { summary }) };
+  } catch {
+    return { done: false };
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -193,29 +286,184 @@ async function ready(client: RpcClient, tries = 4): Promise<void> {
   }
 }
 
+export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: string }): Promise<PreScriptRun> {
+  const startedAt = Date.now();
+  const run = join(scratch, 'runs', o.token), pre = join(run, 'pre');
+  const home = join(pre, 'home'), tmp = join(pre, 'tmp'), doneDir = join(pre, 'done'), promptFile = join(pre, 'prompt.txt');
+  const { instance, dir, pylib: pylibDir } = o.view, working = join(dir, 'working'), session = join(dir, 'session');
+  const socketDir = join(run, 'socket');
+  const scopeCmd = process.env.RF_SANDBOX_SCOPE ?? SCOPE;
+  const oom = createOomMonitor();
+  let child: ChildProcess | undefined;
+  let listening = false, stopped = false, finished = false;
+  let scopeTimer: NodeJS.Timeout | undefined;
+  let cleaned: Promise<void> | undefined;
+
+  const cleanup = () => cleaned ??= (async () => {
+    clearTimeout(scopeTimer);
+    oom.close();
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGTERM'); } catch {}
+      const killer = setTimeout(() => {
+        if (child && child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, 1500);
+      killer.unref();
+      await once(child, 'exit').catch(() => {});
+      clearTimeout(killer);
+    }
+    if (listening) {
+      unlistenRun(o.token);
+      listening = false;
+    }
+    wipe(Buffer.from(run));
+  })();
+
+  const stop = async () => {
+    stopped = true;
+    await cleanup();
+  };
+
+  try {
+    for (const d of [home, tmp, doneDir, pylibDir, working, session, socketDir]) mkdirSync(d, { recursive: true });
+    rmSync(join(dir, 'skills'), { recursive: true, force: true });
+    writeFileSync(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
+    mkdirSync(join(home, '.officecli'), { recursive: true });
+    writeFileSync(join(home, '.officecli', 'config.json'), JSON.stringify({ autoUpdate: false }));
+    writeFileSync(join(home, 'ca.pem'), bundle());
+    writeFileSync(promptFile, o.prompt);
+
+    const server = listenRun(join(socketDir, 'rf.sock'), o.token);
+    listening = true;
+    await once(server, 'listening');
+
+    const local = `http://127.0.0.1:${PORT}`, proxy = `http://rf:${o.token}@127.0.0.1:${PORT}`;
+    const mounts = sandboxArgs({
+      cwd: instance, home, tmp, socketDir,
+      ro: [
+        ...['bin', 'src', 'node_modules', 'package.json', 'prompt.md'].map(f => [join(app, f), `/app/${f}`] as [string, string]),
+        ...o.skills.map(s => [s.dir, `/skills/${s.id}`] as [string, string]),
+        [promptFile, '/run/rf-prompt.txt'],
+        ...(process.env.RF_SANDBOX_RO ?? '').split(delimiter).map(p => [p, p] as [string, string]),
+      ].filter(([p]) => p && existsSync(p)),
+      rw: [[pylibDir, '/pylib'], [doneDir, '/run/rf-done']],
+      work: { ro: o.view.ro.filter(([src]) => existsSync(src)), rw: [[working, `${instance}/working`], [session, `${instance}/session`]] },
+      env: {
+        PATH: ['/app/bin', '/opt/venv/bin', '/usr/local/bin', '/usr/bin'].join(delimiter), LANG: 'C.UTF-8', TZ: Intl.DateTimeFormat().resolvedOptions().timeZone, PYTHONPATH: '/pylib',
+        PIP_TARGET: '/pylib', PI_OFFLINE: '1', PI_TELEMETRY: '0', OFFICECLI_NO_AUTO_RESIDENT: '1',
+        PLAYWRIGHT_MCP_OUTPUT_DIR: '/tmp/playwright-cli',
+        GIT_DISCOVERY_ACROSS_FILESYSTEM: '1',
+        RF_URL: local, RF_TOKEN: o.token, RF_BROWSERS: `${local}/browsers/${o.token}`, RF_INSTANCE: o.id, RF_WORKING: `${instance}/working`, RF_SKILLS: '/skills',
+        ...(process.env.RF_TODAY && { RF_TODAY: process.env.RF_TODAY }),
+        HTTPS_PROXY: proxy, HTTP_PROXY: proxy, https_proxy: proxy, http_proxy: proxy, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost', NODE_USE_ENV_PROXY: '1',
+        OPENROUTER_API_KEY: 'rf', ...(process.env.EXA_API_KEY && { EXA_API_KEY: 'rf' }),
+        ...Object.fromEntries(['SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS', 'CURL_CA_BUNDLE'].map(k => [k, '/home/agent/ca.pem'])),
+        ...o.view.env,
+        RF_RUN: String(o.n),
+        RF_PROMPT: '/run/rf-prompt.txt',
+        RF_DONE_FILE: '/run/rf-done/done',
+      },
+    });
+    const input = Buffer.from(`${mounts.join('\0')}\0`);
+    const scope = scopeCmd.match(/\S+/g) ?? [];
+    const [cmd, ...args] = [
+      ...scope, 'env', '-i', `PATH=${process.env.PATH ?? '/usr/bin:/bin'}`, 'bwrap', '--args', '3', '--',
+      '/usr/bin/prlimit', `--nproc=${TASKS}`, `--fsize=${FILE_GB * 2 ** 30}`,
+      '/bin/bash', '-c', PRE_BRIDGE, 'start-script', '/bin/bash', '/scripts/start.sh',
+    ];
+    child = spawn(cmd, args, {
+      env: { PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS },
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    });
+    oom.attach(child.pid, scopeCmd);
+    if (!oom.armed && child.pid) {
+      scopeTimer = setTimeout(() => { if (!finished && !stopped) oom.attach(child?.pid, scopeCmd); }, 50);
+      scopeTimer.unref();
+    }
+
+    let tail = Buffer.alloc(0), truncated = false, spawnErr: string | undefined;
+    const appendTail = (d: Buffer) => {
+      if (!d.length) return;
+      if (d.length >= PRE_OUTPUT_BYTES) {
+        tail = Buffer.from(d.subarray(d.length - PRE_OUTPUT_BYTES));
+        truncated = true;
+        return;
+      }
+      const combined = tail.length ? Buffer.concat([tail, d]) : Buffer.from(d);
+      if (combined.length > PRE_OUTPUT_BYTES) {
+        tail = Buffer.from(combined.subarray(combined.length - PRE_OUTPUT_BYTES));
+        truncated = true;
+      } else {
+        tail = combined;
+      }
+    };
+    child.stdout!.on('data', appendTail);
+    child.stderr!.on('data', appendTail);
+    child.stdout!.on('error', () => {});
+    child.stderr!.on('error', () => {});
+    child.stdio[3]!.on('error', err => { spawnErr ??= err.message; }).end(input);
+
+    const settled = new Promise<PreScriptOutcome>(resolve => {
+      const finishPre = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(scopeTimer);
+        const armed = oom.armed, enoent = oom.sample();
+        oom.close();
+        if (!stopped && armed && enoent && !oom.sawOom) {
+          console.warn(`run ${o.n} of ${o.id} pre-run script exited (${signal ?? code}) after its cgroup scope vanished`);
+        }
+        const hitOom = !stopped && oom.sawOom;
+        const doneSig = (!stopped && !hitOom && !spawnErr && code === 0 && !signal)
+          ? readDoneSignal(join(doneDir, 'done'), o.token)
+          : { done: false };
+        let slice = tail;
+        if (truncated) {
+          let i = 0;
+          while (i < slice.length && (slice[i] & 0xc0) === 0x80) i++;
+          slice = slice.subarray(i);
+        }
+        const output = slice.length ? sanitizePreText(slice.toString('utf8'), o.token, PRE_PROMPT_CHARS) : '';
+        const seconds = +((Date.now() - startedAt) / 1000).toFixed(1);
+        void cleanup().finally(() => {
+          resolve({
+            done: doneSig.done,
+            ...(doneSig.summary && { summary: doneSig.summary }),
+            exitCode: code,
+            ...(signal && { signal }),
+            output,
+            truncated,
+            seconds,
+            ...(hitOom && { oom: true }),
+            ...(spawnErr && { error: sanitizePreText(spawnErr, o.token, 240) }),
+          });
+        });
+      };
+      child!.once('error', err => {
+        spawnErr ??= err.message;
+        finishPre(null, null);
+      });
+      child!.once('close', (code, signal) => finishPre(code, signal));
+    });
+
+    return { pid: child.pid, settled, stop };
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+}
+
 export async function startRun(o: Parameters<typeof pi>[0] & { onEvent: (e: JsonAgentSessionEvent) => void }): Promise<Run> {
   if (!process.env.OPENROUTER_API_KEY) throw new Error('no model key: the server has no OPENROUTER_API_KEY');
   const run = join(scratch, 'runs', o.token), scopeCmd = process.env.RF_SANDBOX_SCOPE ?? SCOPE;
   let client: RpcClient | undefined;
   let stoppingRun = false, stdoutOverflow = false, stdinFailed = false, exitEnd: TurnEnd | undefined;
-  let watchedScope: string | undefined, eventsFile: string | undefined, watcher: FSWatcher | undefined, sawOom = false;
-  const sampleOom = (): boolean => {
-    if (!eventsFile) return false;
-    const r = readOomKill(eventsFile);
-    if ('count' in r) {
-      if (r.count > 0) sawOom = true;
-      return false;
-    }
-    return r.enoent;
-  };
-  const closeWatcher = () => {
-    if (watcher) { watcher.close(); watcher = undefined; }
-    if (watchedScope) { liveScopes.delete(watchedScope); watchedScope = undefined; }
-  };
+  const oom = createOomMonitor();
   // A run may leave folders it can't write in its home, or named in bytes that aren't UTF-8: wipe() removes them all.
   const stop = async () => {
     stoppingRun = true;
-    closeWatcher();
+    oom.close();
     const child = (client as unknown as { process: ChildProcess | null } | undefined)?.process;
     const exited = !child?.pid || child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : once(child, 'exit');
     await client?.stop();
@@ -241,7 +489,7 @@ export async function startRun(o: Parameters<typeof pi>[0] & { onEvent: (e: Json
       lineBytes = nl < 0 ? lineBytes + d.length : d.length - nl - 1;
       if (lineBytes > 64 * 2 ** 20) {
         stdoutOverflow = true;
-        closeWatcher();
+        oom.close();
         rpc.stopReadingStdout?.();
         rpc.stopReadingStdout = undefined;
         child.stdout!.destroy();
@@ -254,10 +502,10 @@ export async function startRun(o: Parameters<typeof pi>[0] & { onEvent: (e: Json
     child.stdin?.prependListener('error', () => { stdinFailed = true; });
     const dead = () => Boolean(exitEnd || stdinFailed || child.stdin?.destroyed || !child.stdin?.writable);
     child.prependOnceListener('exit', (code, signal) => {
-      const armed = !!eventsFile, enoent = sampleOom();
-      closeWatcher();
+      const armed = oom.armed, enoent = oom.sample();
+      oom.close();
       if (stdoutOverflow) return;
-      if (!stoppingRun && sawOom) {
+      if (!stoppingRun && oom.sawOom) {
         exitEnd = { aborted: true, error: OOM_ERROR, oom: true };
       } else {
         if (!stoppingRun && armed && enoent) console.warn(`run ${o.n} of ${o.id} exited (${signal ?? code}) after its cgroup scope vanished`);
@@ -266,22 +514,7 @@ export async function startRun(o: Parameters<typeof pi>[0] & { onEvent: (e: Json
       settle(exitEnd);
     });
     await ready(rpcClient);
-    if (!exitEnd && !stoppingRun && isSystemdScope(scopeCmd) && child.pid) {
-      const selfScope = cgroupPath('self'), scope = cgroupPath(child.pid);
-      if (scope && selfScope && scope !== selfScope && scope.endsWith('.scope') && !scope.split('/').includes('..') && !liveScopes.has(scope)) {
-        const file = join('/sys/fs/cgroup', scope, 'memory.events');
-        try {
-          watcher = watch(file, { persistent: false }, () => { sampleOom(); });
-          watcher.on('error', () => {});
-          watchedScope = scope;
-          eventsFile = file;
-          liveScopes.add(scope);
-          sampleOom();
-        } catch {
-          closeWatcher();
-        }
-      }
-    }
+    if (!exitEnd && !stoppingRun) oom.attach(child.pid, scopeCmd);
     return {
       turn: async text => {
         if (exitEnd) return { settled: Promise.resolve(exitEnd) };

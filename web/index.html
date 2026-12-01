@@ -734,6 +734,11 @@ function logText(e) {
     item: () => `${w} set up ${esc(e.name)}${e.from?.length ? `<div class="d">From ${e.from.map(item).join(', ')}</div>` : ''}${e.headline ? `<div class="d">${esc(e.headline)}</div>` : ''}${e.source ? `<div class="d">Source: ${esc(e.source)}</div>` : ''}${e.destination ? `<div class="d">Destination: ${esc(e.destination)}</div>` : ''}`,
     remove: () => `${w} removed ${esc(e.item)} from the screen`,
     run: () => `Run ${e.run} started${e.runner ? ` for ${person(e.runner)}` : ''}${data.run?.n === e.run ? ` \u00b7 ${usd(data.run.cost, data.run.estimated)} so far` : ''}`,
+    start: () => {
+      const label = { done: 'finished without Pi', handoff: 'handed off to Pi', failed: `failed${e.exitCode != null ? ` (exit ${e.exitCode})` : e.signal ? ` (${esc(e.signal)})` : ''}, handed off to Pi`, oom: 'out of memory' }[e.outcome] ?? esc(e.outcome ?? '');
+      const detail = e.summary || e.error ? `<div class="d">${esc(e.summary ?? e.error)}</div>` : '';
+      return `Run ${e.run} pre-run script v${esc(String(e.scripts ?? ''))}: ${label}${typeof e.seconds === 'number' ? ` \u00b7 ${e.seconds}s` : ''}${detail}`;
+    },
     authority: () => `Whole-series authority changed<div class="d">Owner: ${e.owner ? person(e.owner) : 'not selected'} · epoch ${e.epoch}. Earlier unread instructions are notes.</div>`,
     done: () => `Run ${e.run} finished${e.aborted ? ' (stopped)' : ''} · ${took(e)} · ${usd(e.cost, e.estimated)}${e.error ? `<div class="d">${esc(e.error)}</div>` : ''}`,
     interrupt: () => `${w} interrupted the run${e.why ? `<div class="d">${esc(e.why)}</div>` : ''}`,
