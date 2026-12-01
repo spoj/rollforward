@@ -789,10 +789,16 @@ test('Spark SQL lexer fail-closed, Graph/SharePoint/E1 rule coverage, and RFC 91
   }).descriptor;
   assert.equal(realBatch.safe.actions[0].op, 'sharepoint:batch');
 
-  // SharePoint CSOM ProcessQuery (direct & mounted) MUST deny as opaque batch; SharePoint PATCH (wire & X-HTTP-Method) MUST requireApproval like MERGE!
+  // SharePoint CSOM ProcessQuery (client.svc & /_api alias, direct & mounted) and SOAP /_vti_bin/*.asmx writes MUST deny as opaque batch;
+  // SharePoint PATCH (wire & X-HTTP-Method) MUST requireApproval like MERGE!
   for (const [u, up] of [
     ['https://sp-svc.rf.internal/sites/fin/_vti_bin/client.svc/ProcessQuery', undefined],
     ['https://sp-vti.rf.internal/client.svc/ProcessQuery', '/sites/fin/_vti_bin/client.svc/ProcessQuery'],
+    ['https://sp-svc.rf.internal/sites/fin/_api/ProcessQuery', undefined],
+    ['https://sp-api.rf.internal/ProcessQuery', '/sites/fin/_api/ProcessQuery'],
+    ['https://sp-svc.rf.internal/sites/fin/_vti_bin/Lists.asmx', undefined],
+    ['https://sp-svc.rf.internal/sites/fin/_vti_bin/Sites.asmx', undefined],
+    ['https://sp-svc.rf.internal/sites/fin/_vti_bin/owssvr.dll', undefined],
   ] as const) {
     const csom = buildApiRequestDescriptor({
       connection: 'sp-svc', connectionType: 'service', seq: 41, method: 'POST',
@@ -805,6 +811,12 @@ test('Spark SQL lexer fail-closed, Graph/SharePoint/E1 rule coverage, and RFC 91
     assert.equal(stage1(csom.safe, () => undefined, { mode: 'shadow' }).action, 'deny', u);
     assert.equal(stage1(csom.safe, () => undefined, { mode: 'shadow' }).ruleId, 'sharepoint_opaque_batch', u);
   }
+  const wsdlGet = buildApiRequestDescriptor({
+    connection: 'sp-svc', connectionType: 'service', seq: 411, method: 'GET',
+    url: new URL('https://sp-svc.rf.internal/sites/fin/_vti_bin/Lists.asmx?WSDL'),
+    headers: {}, bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(wsdlGet.safe, () => undefined, { mode: 'enforce' }).action, 'allow');
 
   for (const [method, headers] of [
     ['PATCH', { 'content-type': 'application/json' }],
