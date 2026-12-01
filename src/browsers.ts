@@ -1130,54 +1130,70 @@ async function drainV2Streams(
 
   // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
   if (opts.targetCursors || b.hasShots !== false) {
-    await drainPagedStream(state, 'shotCursor', {
-      path: c => `/sessions/${id}/shots?after=${c}`, target: opts.targetCursors?.shot, tolerate404: true, shouldStop,
-      consume: (resp, cursor) => {
-        const items: any[] = Array.isArray(resp?.items) ? resp.items : [];
-        let changed = false;
-        const nextPublished = [...state.shotState.published];
-        let nextDropped = state.shotState.droppedShots;
-        let nextCursor = state.shotState.cursor ?? 0;
-        const addedSeqs: number[] = [];
-        for (const item of items) {
-          if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
-          if (seenShotSeqs.has(item.seq) || item.seq <= cursor) { if (item.seq > cursor) cursor = item.seq; continue; }
-          const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
-          if (nextPublished.length < MAX_SHOTS && !closedAlready) {
-            const buf = Buffer.from(item.jpeg, 'base64'), rel = v2ShotRelPath(b, item.seq);
-            const meta: ShotManifestItem = {
-              seq: item.seq, at: typeof item.at === 'string' ? item.at : new Date().toISOString(), url: typeof item.url === 'string' ? item.url : '',
-              ...(trigger && { trigger }), ...(typeof item.httpCursor === 'number' && { httpCursor: item.httpCursor }), ...(typeof item.cdpCursor === 'number' && { cdpCursor: item.cdpCursor }),
-              file: rel, sha256: sha256Hex(buf),
-            };
-            writeBrowserArtifact(inst.dir, rel, buf);
-            if (!loggedShots.has(item.seq)) {
-              inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
-              loggedShots.add(item.seq);
+    const shotsDone = () => state.shotState.published.length >= MAX_SHOTS || closedAlready;
+    if (!shotsDone()) {
+      await drainPagedStream(state, 'shotCursor', {
+        path: c => `/sessions/${id}/shots?after=${c}`, target: opts.targetCursors?.shot, tolerate404: true, shouldStop: () => shouldStop() || shotsDone(),
+        consume: (resp, cursor) => {
+          const items: any[] = Array.isArray(resp?.items) ? resp.items : [];
+          let changed = false;
+          const nextPublished = [...state.shotState.published];
+          let nextDropped = state.shotState.droppedShots;
+          let nextCursor = state.shotState.cursor ?? 0;
+          const addedSeqs: number[] = [];
+          for (const item of items) {
+            if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
+            if (seenShotSeqs.has(item.seq) || item.seq <= cursor) { if (item.seq > cursor) cursor = item.seq; continue; }
+            const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
+            if (nextPublished.length < MAX_SHOTS && !closedAlready) {
+              const buf = Buffer.from(item.jpeg, 'base64'), rel = v2ShotRelPath(b, item.seq);
+              const meta: ShotManifestItem = {
+                seq: item.seq, at: typeof item.at === 'string' ? item.at : new Date().toISOString(), url: typeof item.url === 'string' ? item.url : '',
+                ...(trigger && { trigger }), ...(typeof item.httpCursor === 'number' && { httpCursor: item.httpCursor }), ...(typeof item.cdpCursor === 'number' && { cdpCursor: item.cdpCursor }),
+                file: rel, sha256: sha256Hex(buf),
+              };
+              writeBrowserArtifact(inst.dir, rel, buf);
+              if (!loggedShots.has(item.seq)) {
+                inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
+                loggedShots.add(item.seq);
+              }
+              nextPublished.push(meta);
+              addedSeqs.push(item.seq);
+            } else {
+              nextDropped++;
             }
-            nextPublished.push(meta);
-            addedSeqs.push(item.seq);
-          } else {
-            nextDropped++;
+            cursor = item.seq;
+            nextCursor = Math.max(nextCursor, item.seq);
+            changed = true;
           }
-          cursor = item.seq;
-          nextCursor = Math.max(nextCursor, item.seq);
-          changed = true;
-        }
-        if (typeof resp?.nextSeq === 'number' && resp.nextSeq > cursor) {
-          cursor = resp.nextSeq;
-          nextCursor = Math.max(nextCursor, resp.nextSeq);
-          changed = true;
-        }
-        if (changed) {
-          const nextShotState: ShotSpoolState = { published: nextPublished, droppedShots: nextDropped, cursor: nextCursor };
-          writeShotSpool(id, nextShotState);
-          state.shotState = nextShotState;
-          for (const seq of addedSeqs) seenShotSeqs.add(seq);
-        }
-        return { cursor, count: items.length };
-      },
-    });
+          if (typeof resp?.nextSeq === 'number' && resp.nextSeq > cursor) {
+            cursor = resp.nextSeq;
+            nextCursor = Math.max(nextCursor, resp.nextSeq);
+            changed = true;
+          }
+          if (changed) {
+            const nextShotState: ShotSpoolState = { published: nextPublished, droppedShots: nextDropped, cursor: nextCursor };
+            writeShotSpool(id, nextShotState);
+            state.shotState = nextShotState;
+            for (const seq of addedSeqs) seenShotSeqs.add(seq);
+          }
+          return { cursor, count: items.length };
+        },
+      });
+    }
+    if (!shouldStop() && shotsDone() && opts.targetCursors) {
+      const nextCursor = Math.max(state.shotCursor, state.shotState.cursor ?? 0, opts.targetCursors.shot);
+      if (nextCursor > (state.shotState.cursor ?? 0) || nextCursor > state.shotCursor) {
+        const nextShotState: ShotSpoolState = {
+          published: state.shotState.published,
+          droppedShots: state.shotState.droppedShots,
+          cursor: nextCursor,
+        };
+        writeShotSpool(id, nextShotState);
+        state.shotState = nextShotState;
+        state.shotCursor = nextCursor;
+      }
+    }
   }
 
   if (opts.targetCursors) {

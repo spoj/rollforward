@@ -61,6 +61,7 @@ let pageGate: PromiseWithResolvers<void> | undefined;
 let pageSeen: PromiseWithResolvers<void> | undefined;
 let openCount = 0;
 let pageVisits = 0;
+let shotGetCount = 0;
 let upgradeMode: '101-close' | '404-split' = '101-close';
 
 const mockService = createServer(async (req, res) => {
@@ -168,6 +169,7 @@ const mockService = createServer(async (req, res) => {
     }));
   }
   if (rest === '/shots' && req.method === 'GET') {
+    shotGetCount++;
     const afterCursor = Number(u.searchParams.get('after') ?? '0');
     const allAfter = sess.shots.filter(s => s.seq > afterCursor);
     const page = allAfter.slice(0, 50);
@@ -304,6 +306,7 @@ beforeEach(() => {
   pageSeen = undefined;
   openCount = 0;
   pageVisits = 0;
+  shotGetCount = 0;
   upgradeMode = '101-close';
   setupSite();
   setupLogin('initial');
@@ -584,7 +587,6 @@ test('S1: multi-poll shoot() persists shotState across polls, enforces MAX_SHOTS
   await b.shoot();
   const spool2 = JSON.parse(readFileSync(spoolPath, 'utf8'));
   assert.equal(spool2.published.length, 120, 'shots.json must accumulate across polls up to MAX_SHOTS');
-  assert.equal(spool2.droppedShots, 5);
 
   await b.close('erp');
 
@@ -639,6 +641,56 @@ test('S2: manifest droppedShots equals captured shotCursor minus published count
   assert.equal(audit3.manifest.shots.length, 7);
   assert.equal(audit3.manifest.finalCursors.shot, 10);
   assert.equal(audit3.manifest.gaps.droppedShots, 3);
+});
+
+test('S3: stops fetching /shots once capped at MAX_SHOTS (120) or closed and fast-forwards cursor at seal', TEST_OPTS, async () => {
+  defaultShotCount = 120;
+  const inst = makeRunningInstance('s3-stop-after-cap');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+
+  // Drain the first 120 shots (50 + 50 + 20 = 3 pages)
+  await b.shoot();
+  const getsAtCap = shotGetCount;
+  assert.equal(getsAtCap, 3);
+
+  // Add 100 more shots (seq 121..220); further polls and close() must make 0 /shots GETs
+  const sess = remoteSessions.get(id)!;
+  for (let s = 121; s <= 220; s++) {
+    sess.shots.push({
+      seq: s,
+      at: '2026-11-30T10:00:05Z',
+      url: 'https://erp.example.com/app',
+      trigger: 'nav',
+      httpCursor: 1,
+      cdpCursor: 0,
+      jpeg: Buffer.from(`jpg-${s}`).toString('base64'),
+    });
+  }
+  await b.shoot();
+  await b.shoot();
+  await b.close('erp');
+
+  assert.equal(shotGetCount, getsAtCap, 'must not fetch /shots after reaching MAX_SHOTS');
+  const audit = readBrowserAudit(inst, id);
+  assert.equal(audit.integrity.ok, true);
+  assert.equal(audit.manifest.shots.length, 120);
+  assert.equal(audit.manifest.finalCursors.shot, 220);
+  assert.equal(audit.manifest.gaps.droppedShots, 100);
+  assert.equal(audit.manifest.gaps.ackGap, undefined, 'fast-forwarded seal cursor must not trigger drain_incomplete');
+
+  // Also verify closed instance skips /shots GETs completely
+  shotGetCount = 0;
+  defaultShotCount = 5;
+  const closedInst = makeRunningInstance('s3-closed-skip');
+  const bClosed = new Browsers(closedInst, 1);
+  const idClosed = await bClosed.browser('erp');
+  assert.ok(idClosed);
+  closedInst.append(ALICE, 'close', { accepted: [], commit: 'deadbeef' });
+  await bClosed.shoot();
+  await bClosed.close('erp');
+  assert.equal(shotGetCount, 0, 'closed instance must not fetch /shots');
 });
 
 test('B-46: recover(reap().closed) waits for browser reap before committing restart-cut run artifacts', TEST_OPTS, async () => {
