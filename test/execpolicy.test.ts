@@ -978,6 +978,48 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   }).descriptor;
   assert.equal(engine.evaluate(spIdsDesc, { mode: 'enforce', log: makeApprovedLog(spIdsScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_approved');
 
+  // 6c. sharepoint_destructive_write via a mounted service connection (c.url ends with /_api)
+  const spMountedConns = [...conns, { name: 'sp-api', type: 'service', url: 'http://sp.internal/sites/fin/_api' }];
+  const spMountedScope = validateAndNormalizeApprovalScope({
+    action: 'sharepoint_destructive_write', connection: 'sp-api', host: 'sp-api.rf.internal',
+    target: "/web/lists/getbytitle('My Docs')/items(7)/recycle()", maxUses: 1,
+  }, { workspace: 'w', connections: spMountedConns });
+  const spMountedDesc = buildApiRequestDescriptor({
+    connection: 'sp-api', connectionType: 'service', method: 'POST',
+    upstreamPathname: "/sites/fin/_api/web/lists/getbytitle('My Docs')/items(7)/recycle()",
+    url: new URL("https://sp-api.rf.internal/web/lists/getbytitle('My Docs')/items(7)/recycle()"),
+    headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(spMountedDesc, { mode: 'enforce', log: makeApprovedLog(spMountedScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_approved');
+
+  const spMountedIdsScope = validateAndNormalizeApprovalScope({
+    action: 'sharepoint_destructive_write', connection: 'sp-api',
+    target: '/web/RecycleBin/DeleteByIds', ids: [9], maxUses: 1,
+  }, { workspace: 'w', connections: spMountedConns });
+  assert.equal(spMountedIdsScope.host, 'sp-api.rf.internal');
+  const spMountedIdsDesc = buildApiRequestDescriptor({
+    connection: 'sp-api', connectionType: 'service', method: 'POST',
+    upstreamPathname: '/sites/fin/_api/web/RecycleBin/DeleteByIds',
+    url: new URL('https://sp-api.rf.internal/web/RecycleBin/DeleteByIds'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ ids: [9] })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(spMountedIdsDesc, { mode: 'enforce', log: makeApprovedLog(spMountedIdsScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_approved');
+
+  assert.throws(
+    () => validateAndNormalizeApprovalScope({
+      action: 'http_delete', connection: 'sp-api', target: '/web/items(7)', maxUses: 1,
+    }, { workspace: 'w', connections: spMountedConns }),
+    /sharepoint_destructive_write/,
+  );
+  assert.throws(
+    () => validateAndNormalizeApprovalScope({
+      action: 'sharepoint_destructive_write', connection: 'sp-api', host: 'other.example.com',
+      target: "/web/lists/getbytitle('My Docs')/items(7)/recycle()", maxUses: 1,
+    }, { workspace: 'w', connections: spMountedConns }),
+    /conflicts with service connection/,
+  );
+
   // 7. http_delete (service connection with query string)
   const delScope = validateAndNormalizeApprovalScope({
     action: 'http_delete', connection: 'erp', target: '/AP/vouchers/42?force=1', maxUses: 1,

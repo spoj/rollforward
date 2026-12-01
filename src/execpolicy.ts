@@ -504,6 +504,14 @@ export function validateAndNormalizeApprovalScope(
     explicitHost = obj.host.trim().toLowerCase()
   }
 
+  const foundConn = connection ? ctx.connections?.find(c => c.name === connection) : undefined
+  const serviceBaseRaw = foundConn?.type === 'service' && typeof foundConn.url === 'string'
+    ? (URL.parse(foundConn.url)?.pathname ?? '').replace(/\/$/, '')
+    : ''
+  const resolvedDecodedLower = serviceBaseRaw
+    ? `${decodePathSegmentsStrict(serviceBaseRaw).decodedPath}${decodedTargetPath.decodedPath}`.toLowerCase()
+    : decodedTargetLower
+
   let surface: 'api' | 'browser' = 'api'
   let connType: string | undefined
   let host = ''
@@ -521,14 +529,25 @@ export function validateAndNormalizeApprovalScope(
     connType = 'graph'
     host = 'graph.microsoft.com'
   } else if (action === 'sharepoint_destructive_write') {
-    const spRestTarget = extractSharePointRestSubpath(decodedTargetLower)
+    const spRestTarget = extractSharePointRestSubpath(resolvedDecodedLower)
     if (!spRestTarget) {
       throw new HttpError(400, 'sharepoint_destructive_write target must be a /_api/ or /_vti_bin/ path')
     }
-    if (!explicitHost) {
-      throw new HttpError(400, 'sharepoint_destructive_write requires a valid host')
+    if (!site && foundConn?.type === 'service') {
+      const expectedSvcHost = `${connection!.toLowerCase()}.rf.internal`
+      if (explicitHost && explicitHost !== expectedSvcHost) {
+        throw new HttpError(400, 'sharepoint_destructive_write host conflicts with service connection')
+      }
+      if (port !== undefined && port !== 443) {
+        throw new HttpError(400, 'sharepoint_destructive_write port conflicts with service connection')
+      }
+      host = expectedSvcHost
+    } else {
+      if (!explicitHost) {
+        throw new HttpError(400, 'sharepoint_destructive_write requires a valid host')
+      }
+      host = explicitHost
     }
-    host = explicitHost
     surface = site ? 'browser' : 'api'
     connType = 'sharepoint'
     const isDeleteByIds = /\/deletebyids(?:\(|$|\/)/i.test(spRestTarget)
@@ -552,9 +571,8 @@ export function validateAndNormalizeApprovalScope(
       host = explicitHost
     } else if (connection) {
       surface = 'api'
-      const found = ctx.connections?.find(c => c.name === connection)
-      connType = found?.type
-      if (found?.type === 'service') {
+      connType = foundConn?.type
+      if (foundConn?.type === 'service') {
         const expectedSvcHost = `${connection.toLowerCase()}.rf.internal`
         if (explicitHost && explicitHost !== expectedSvcHost) {
           throw new HttpError(400, 'http_delete host conflicts with service connection')
@@ -563,7 +581,7 @@ export function validateAndNormalizeApprovalScope(
           throw new HttpError(400, 'http_delete port conflicts with service connection')
         }
         host = expectedSvcHost
-      } else if (found?.type === 'graph') {
+      } else if (foundConn?.type === 'graph') {
         if (explicitHost && explicitHost !== 'graph.microsoft.com') {
           throw new HttpError(400, 'http_delete host conflicts with graph connection')
         }
@@ -579,7 +597,7 @@ export function validateAndNormalizeApprovalScope(
     // Restrict /v1.0/ and /beta/ exemption strictly to established Graph destinations!
     const isGraphDest = connType === 'graph' || host === 'graph.microsoft.com'
     const isGraphApiPath = isGraphDest && (decodedTargetLower.startsWith('/v1.0/') || decodedTargetLower.startsWith('/beta/'))
-    if (!isGraphApiPath && (decodedTargetLower.includes('/_api/') || decodedTargetLower.includes('/_vti_bin/'))) {
+    if (!isGraphApiPath && (resolvedDecodedLower.includes('/_api/') || resolvedDecodedLower.includes('/_vti_bin/'))) {
       throw new HttpError(400, 'SharePoint /_api/ and /_vti_bin/ deletes must use action sharepoint_destructive_write')
     }
   }
