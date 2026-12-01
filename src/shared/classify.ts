@@ -1159,18 +1159,34 @@ export type ExtractSemanticDetailed = {
   genericFallback: boolean
 }
 
-function isMailMessageChild(cols: string[]): boolean {
-  // Matches: (me | users/<id>) (/mailfolders/<id> (/childfolders/<id>)*)? /messages/<id> / <tail>
-  if (cols.length < 4) return false
+function isMailMessageChild(segDecoded: string[], segCollections: string[]): boolean {
+  // Matches: (me | users/<id>) (/mailfolders(/<id>|('<id>')) (/childfolders(/<id>|('<id>')))*)? /messages(/<id>|('<id>')) / <tail>
+  const n = segCollections.length
+  if (n < 3) return false
   let i = 0
-  if (cols[0] === 'me') i = 1
-  else if (cols[0] === 'users' && cols.length >= 5) i = 2
+  if (segCollections[0] === 'me') i = 1
+  else if (segCollections[0] === 'users' && n >= 4) i = 2
   else return false
-  if (cols[i] === 'mailfolders') {
+  const consumeCollection = (name: string): boolean => {
+    if (i >= n - 1 || segCollections[i] !== name) return false
+    const raw = segDecoded[i] ?? ''
+    const lp = raw.indexOf('(')
+    if (lp > 0 && raw.endsWith(')') && lp < raw.length - 2) {
+      i += 1
+      return true
+    }
+    if (lp >= 0 || i + 1 >= n - 1) return false
     i += 2
-    while (i < cols.length - 3 && cols[i] === 'childfolders') i += 2
+    return true
   }
-  return i === cols.length - 3 && cols[i] === 'messages'
+  if (segCollections[i] === 'mailfolders') {
+    if (!consumeCollection('mailfolders')) return false
+    while (i < n - 1 && segCollections[i] === 'childfolders') {
+      if (!consumeCollection('childfolders')) return false
+    }
+  }
+  if (!consumeCollection('messages')) return false
+  return i === n - 1
 }
 
 function hasCaseInsensitiveDupKeys(rec: Record<string, unknown>): boolean {
@@ -1183,12 +1199,13 @@ function hasCaseInsensitiveDupKeys(rec: Record<string, unknown>): boolean {
   return false
 }
 
-function containsReferenceAttachment(val: unknown, depth = 0): boolean {
-  if (depth > 8 || !val || typeof val !== 'object') return false
-  if (Array.isArray(val)) return val.some(item => containsReferenceAttachment(item, depth + 1))
+function containsReferenceAttachment(val: unknown, depth = 0, state = { nodes: 0 }): boolean {
+  if (!val || typeof val !== 'object') return false
+  if (depth > 8 || ++state.nodes > 512) return true
+  if (Array.isArray(val)) return val.some(item => containsReferenceAttachment(item, depth + 1, state))
   for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
     if (k.toLowerCase() === '@odata.type' && typeof v === 'string' && v.toLowerCase().includes('referenceattachment')) return true
-    if (v && typeof v === 'object' && containsReferenceAttachment(v, depth + 1)) return true
+    if (v && typeof v === 'object' && containsReferenceAttachment(v, depth + 1, state)) return true
   }
   return false
 }
@@ -1228,7 +1245,9 @@ function isDriveChildrenPath(segDecoded: string[], segCollections: string[]): bo
   if (!drivePrefix) return false
   const prev = segCollections.at(-2) ?? ''
   const prev2 = segCollections.at(-3) ?? ''
-  return prev === 'root' || prev === 'driveitem' || prev2 === 'items' || prev.endsWith(':')
+  const prevRaw = segDecoded.at(-2) ?? ''
+  const isColonFolder = prevRaw.endsWith(':') && (prevRaw.startsWith('root:') || segDecoded.slice(0, -2).some(s => s === 'root:' || s.startsWith('root:') || s.endsWith(':')))
+  return prev === 'root' || prev === 'driveitem' || prev2 === 'items' || isColonFolder
 }
 
 function isSafeCreateFolderRequest(url: URL, rec: Record<string, unknown>): boolean {
@@ -1467,7 +1486,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         input.isWrite &&
         eff === 'POST' &&
         rawLastSeg === 'attachments' &&
-        isMailMessageChild(segCollections) &&
+        isMailMessageChild(segDecoded, segCollections) &&
         fullyIntact &&
         !structuredJsonParseFailed &&
         !dupKeys &&
@@ -1503,7 +1522,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
       } else if (
         input.isWrite &&
         eff === 'POST' &&
-        (lastSeg === 'messages' || (['createreply', 'createreplyall', 'createforward'].includes(lastSeg) && isMailMessageChild(segCollections)))
+        (lastSeg === 'messages' || (['createreply', 'createreplyall', 'createforward'].includes(lastSeg) && isMailMessageChild(segDecoded, segCollections)))
       ) {
         actions.push({
           family: 'graph',

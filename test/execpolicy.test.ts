@@ -998,6 +998,8 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
   // S6a: createReply / createReplyAll / createForward under mailbox messages -> graph:draft (allow); non-mailbox or send routes remain gated
   for (const p of [
     '/v1.0/me/messages/m1/createReply',
+    "/v1.0/me/messages('m1')/createReply",
+    "/v1.0/users/alice@demo.test/mailFolders('inbox')/messages('m1')/createForward",
     '/v1.0/users/alice@demo.test/messages/m1/createForward',
     '/v1.0/users/alice@demo.test/mailFolders/inbox/messages/m1/microsoft.graph.createReplyAll',
     '/v1.0/users/alice@demo.test/mailFolders/f1/childFolders/f2/messages/m1/createReplyAll',
@@ -1046,6 +1048,8 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
   for (const [label, p, body] of [
     ['referenceAttachment', '/v1.0/users/alice@demo.test/messages/m1/attachments', { '@odata.type': '#microsoft.graph.referenceAttachment', name: 'shared.xlsx', sourceUrl: 'https://contoso.sharepoint.com/x' }],
     ['nested referenceAttachment', '/v1.0/me/messages/m1/attachments', { '@odata.type': '#microsoft.graph.itemAttachment', item: { attachments: [{ '@odata.type': '#microsoft.graph.referenceAttachment' }] } }],
+    ['deeply nested (>8) referenceAttachment fails closed', '/v1.0/me/messages/m1/attachments', { '@odata.type': '#microsoft.graph.itemAttachment', item: { attachments: [{ item: { attachments: [{ item: { attachments: [{ item: { attachments: [{ '@odata.type': '#microsoft.graph.referenceAttachment' }] } }] } }] } }] } }],
+    ['empty OData key messages()', '/v1.0/me/messages()/attachments', { '@odata.type': '#microsoft.graph.fileAttachment', name: 'x.pdf' }],
     ['missing @odata.type', '/v1.0/me/messages/m1/attachments', { name: 'x.pdf', contentBytes: 'AA==' }],
     ['case-variant dup @odata.type', '/v1.0/me/messages/m1/attachments', { '@odata.type': '#microsoft.graph.fileAttachment', '@ODATA.TYPE': '#microsoft.graph.referenceAttachment' }],
     ['dot-prefixed attachments', '/v1.0/me/messages/m1/microsoft.graph.attachments', { '@odata.type': '#microsoft.graph.fileAttachment', name: 'x.pdf' }],
@@ -1075,6 +1079,7 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
     ['/v1.0/drives/d1/items/i1/children', { name: '2026-12', folder: {} }],
     ['/v1.0/drives/d1/root/children', { name: 'Archive', folder: {}, '@microsoft.graph.conflictBehavior': 'rename' }],
     ['/v1.0/me/drive/root:/Invoices:/children?@microsoft.graph.conflictBehavior=fail', { name: 'Dec', folder: {} }],
+    ['/v1.0/me/drive/root:/Budget(2026):/children', { name: 'Q4', folder: {} }],
     ['/v1.0/sites/s1/drives/d1/items/i1/children', { name: 'Sub', folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }],
     ['/v1.0/shares/u!abc/driveItem/children', { name: 'SharedSub', folder: {} }],
   ] as const) {
