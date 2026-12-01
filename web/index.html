@@ -183,8 +183,17 @@ function applyLogins({ n, logins }) {
   return myLogins;
 }
 
-function refresh() {
-  const n = ++refreshes;
+// What the open instance's data depends on besides its own log: its workspace, its series and its row, your logins and your role. A
+// tree event that changes none of them keeps the instance as it was, which may be several MB, rather than fetching it again.
+// How many rows the event stream has brought (hear(), below), so a refresh knows which came before it asked.
+let aroundSeen = '', minesSeen = null, heard = 0;
+const around = (t, mine, role) => {
+  const w = t.find(w => w.id === cur?.w?.id), s = w?.series.find(s => s.id === cur?.s?.id), i = s?.instances.find(i => i.id === cur?.i?.id);
+  return JSON.stringify([w && { ...w, series: undefined }, s && { ...s, instances: undefined }, i, mine, role]);
+};
+// It's passed as a callback too, as .then(refresh), so only { keepOpen: true } keeps the open instance.
+function refresh(how) {
+  const keepOpen = how?.keepOpen === true, n = ++refreshes, asked = heard;
   fullRefreshes++;
   const p = (async () => {
     try {
@@ -198,8 +207,10 @@ function refresh() {
       let [w, s, i] = found ?? [sorted(ws, wAct, w => w.name)[0]];
       s ??= w?.series.filter(s => !s.archived).sort(byAct(sAct))[0];
       i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
-      const path = i ? `/api/instances/${i.id}` : '', [[d, st], statusData] = await Promise.all([
-        path ? fetchInstance(path) : [null, null],
+      const path = i ? `/api/instances/${i.id}` : '', now = around(t, mine.logins, who.role);
+      const kept = keepOpen && data && path === shown && i?.id === cur?.i?.id && now === aroundSeen;
+      const [[d, st], statusData] = await Promise.all([
+        kept ? [data, null] : path ? fetchInstance(path) : [null, null],
         who.role === 'admin' ? (earlyStatus ?? api('/api/status').catch(() => null)) : null,
       ]);
       if (n === refreshes) {
@@ -207,6 +218,9 @@ function refresh() {
         [tree, me, refused] = [t, who, statusData?.refused ?? []];
         applyLogins(mine);
         land(w && { w, s, i }, path, d, st);
+        for (const [id, [at]] of carriedRows) if (at <= asked) carriedRows.delete(id);
+        minesSeen = mine.logins;
+        aroundSeen = around(t, mine.logins, who.role);
         if (at && i) showComment(+at.slice(1));
         if (pv?.settings?.kind === 'logins') {
           const curPv = pv, [sites, grants] = await Promise.all([api('/logins/sites'), api('/grants')]);
@@ -253,21 +267,36 @@ function showComment(seq) {
   setTimeout(() => el.classList.remove('flash'), 2000);
 }
 
-// An instance event updates its sidebar row and its series' note count and FYIs. A new row takes a full refresh.
+// An instance event updates its sidebar row and its series' note count and FYIs, from the row the event carried or else its summary.
+// A new row takes the sidebar again. Only the open instance's own event draws it again; another's touches the sidebar, the title and
+// what reads its series' notes, the bar and Waiting.
 async function patch(ids) {
   if (fullRefreshes > 0) await latestRefresh;
   const periods = new Map(tree.flatMap(w => w.series.flatMap(s => s.instances.map(i => [i.id, { s, i }]))));
-  if (ids.some(id => !periods.has(id))) return refresh();
-  const path = shown, current = ids.includes(cur?.i?.id), n = refreshes;
-  const [sums, detail] = await Promise.all([Promise.all(ids.map(id => api(`/api/instances/${id}/summary`))), current ? fetchInstance(path) : null]);
+  if (ids.some(id => !periods.has(id))) return refresh({ keepOpen: true });
+  const path = shown, current = ids.includes(cur?.i?.id), n = refreshes, carried = ids.filter(id => carriedRows.has(id)).map(id => carriedRows.get(id)[1]);
+  for (const r of carried) carriedRows.delete(r.id);
+  const [sums, detail] = await Promise.all([Promise.all(ids.filter(id => !carried.some(r => r.id === id)).map(id => api(`/api/instances/${id}/summary`))), current ? fetchInstance(path) : null]);
   if (n !== refreshes) return;
-  for (const { seriesNotes, ...summary } of sums) {
+  const touched = new Set();
+  for (const { seriesNotes, ...summary } of [...carried, ...sums]) {
     const { s, i } = periods.get(summary.id);
     Object.assign(i, summary);
     if (seriesNotes) Object.assign(s, seriesNotes);
+    touched.add(s.id);
   }
-  if (detail) land(cur, path, ...detail);
-  else render();
+  if (detail) {
+    land(cur, path, ...detail);
+    if (minesSeen) aroundSeen = around(tree, minesSeen, me.role);
+  } else renderAround(touched);
+}
+
+// What another instance's change shows in, not the open instance: the sidebar and the title, the bar for its series' notes, Waiting.
+function renderAround(series) {
+  renderTitle();
+  renderSide();
+  if (cur?.s && series.has(cur.s.id)) renderBar();
+  if (pv?.settings?.kind === 'waiting') renderPv();
 }
 
 // An instance's data, and its trace while the audit shows and the trace may have moved.
@@ -316,9 +345,13 @@ function land(next, path, d, st) {
   render();
 }
 
-function render() {
+function renderTitle() {
   const qs = tree.filter(w => !w.archived).flatMap(w => w.series.filter(s => !s.archived).flatMap(s => s.instances)).reduce((t, i) => t + i.asks.filter(a => a.who === me.email).length, 0);
   document.title = `${qs ? `(${qs}) ` : ''}${cur?.i ? cur.i.label + ' \u00b7 ' : ''}${me.brand.text ?? 'rollforward'}`;
+}
+
+function render() {
+  renderTitle();
   renderBrand();
   renderTop();
   renderSide();
@@ -2708,11 +2741,13 @@ $('#find').addEventListener('input', renderSide);
 const backFromMicrosoft = location.hash === '#logins';
 if (backFromMicrosoft) history.replaceState(null, '', '#/');
 refresh().then(() => backFromMicrosoft && openLogins());
-// The server names what changed: "tree" for names, settings, wakes and logins, else an instance by its id. The page catches up one
-// refresh at a time, and when it comes back into view; each fetches the instance whole, several MB for a long one, so a catch-up waits
-// until a second after the one before, and what comes meanwhile shares it.
-const pend = new Set(), DRAIN_GAP_MS = 1000;
-let busy = false, drainedAt = 0;
+// The server names what changed: "tree" for names, settings, wakes and logins, else an instance by its id, with its row as you see it.
+// The page catches up one refresh at a time, and when it comes back into view; each fetches the open instance whole, several MB for a
+// long one, so a catch-up waits until a second after the one before, and what comes meanwhile shares it. Another instance's change
+// only touches the sidebar, so those gather for a few seconds and go together; on reconnecting, what was missed takes everything again.
+// A row waits with the order it came in: one that came before a sidebar was asked for is older than it, and goes once it lands.
+const pend = new Set(), later = new Set(), carriedRows = new Map(), DRAIN_GAP_MS = 1000, OTHERS_EVERY_MS = 3000;
+let busy = false, drainedAt = 0, othersDue = null;
 async function drain() {
   if (busy || document.hidden || !pend.size) return;
   busy = true;
@@ -2721,17 +2756,32 @@ async function drain() {
   drainedAt = Date.now();
   const ids = [...pend];
   pend.clear();
-  await (ids.includes('tree') ? refresh() : patch(ids)).catch(console.error);
+  await (ids.includes('reopen') ? refresh() : ids.includes('tree') ? refresh({ keepOpen: true }) : patch(ids)).catch(console.error);
   busy = false;
   drain();
+}
+function hear(raw) {
+  const { id, summary } = raw.startsWith('{') ? JSON.parse(raw) : { id: raw };
+  if (summary) carriedRows.set(id, [++heard, summary]);
+  if (id === 'tree' || id === cur?.i?.id) {
+    pend.add(id);
+    return drain();
+  }
+  later.add(id);
+  othersDue ??= setTimeout(() => {
+    othersDue = null;
+    for (const x of later) pend.add(x);
+    later.clear();
+    drain();
+  }, OTHERS_EVERY_MS);
 }
 // The browser gives up on a stream that comes back with an error, as during a deploy behind a proxy or once the session has ended: the
 // page asks who it is every 5 s until the server answers, reloading only to sign in again, and else listens again, catching up as it
 // opens, so a restart keeps what is being written.
 function listen() {
-  const events = new EventSource('/api/events');
-  events.onmessage = e => { pend.add(e.data); drain(); };
-  events.onopen = () => { pend.add('tree'); drain(); };
+  const events = new EventSource('/api/events?v=2');
+  events.onmessage = e => hear(e.data);
+  events.onopen = () => { pend.add('reopen'); drain(); };
   events.onerror = async () => {
     if (events.readyState !== EventSource.CLOSED) return;
     for (;;) {

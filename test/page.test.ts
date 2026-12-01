@@ -1551,7 +1551,7 @@ test("a link opened signed out lands where it points once signed in, and a sessi
 test("a page whose event stream fails, as behind a proxy while the server restarts, waits for the server rather than reloading, then listens again and catches up", async () => {
   const tab = await browser.newPage({ storageState: await page.context().storageState() }), down = (r: { fulfill: (o: object) => Promise<void> }) => r.fulfill({ status: 502, body: '' });
   try {
-    await tab.route('**/api/events', down);
+    await tab.route('**/api/events*', down);
     await tab.goto(new URL('/#/a5c0ff5e1f07', page.url()).href);
     await tab.waitForSelector('#bar h1 .t:text-is("January")');
     await tab.route('**/me', down);
@@ -3129,6 +3129,89 @@ test('instance events that come close together share one fetch of the instance',
     await page.unroute(`**/api/instances/${id}*`, count);
   }
   assert.ok(fetches >= 1 && fetches <= 4, `10 events over 2 s fetched the instance ${fetches} times`);
+});
+
+// A page open on a long instance heard of every instance it can see, ~25 events a minute, mostly others': each asked for a summary
+// and drew the whole page again, the open instance's 8,000 entries too. Now another's event carries its row and touches the sidebar,
+// a few seconds' worth at a time; a tree event takes the sidebar again, not the open instance; the open instance's own still draw it.
+test('with 2,000 instances in the sidebar and one 8,000 entries long open, events for others touch only the sidebar, batched, without asking for summaries, and tree events keep the open instance', { timeout: 120_000 }, async t => {
+  const X = 'a5c0ff5e1f00', origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    const realTree = await (await tab.request.get(`${origin}/api`)).json(), detail = await (await tab.request.get(`${origin}/api/instances/${X}`)).json();
+    const w = realTree.find((w: any) => w.series.some((s: any) => s.instances.some((i: any) => i.id === X))), s = w.series.find((s: any) => s.instances.some((i: any) => i.id === X));
+    const row = s.instances.find((i: any) => i.id === X), other = (id: string) => ({ ...row, id, label: id, status: 'closed', running: false, queued: false, asks: [], unread: false });
+    for (let j = 0; j < 100; j++) w.series.push({ ...s, id: `fs${j}`, name: `Bulk ${j}`, instances: Array.from({ length: 20 }, (_, k) => other(`fk${j}-${k}`)) });
+    const items = [...detail.doc.items], log = [...detail.log], at = (n: number) => new Date(Date.parse('2026-11-01T00:00:00Z') + n * 1000).toISOString();
+    const add = (e: any) => { const seq = log.length + 1; log.push({ seq, at: at(seq), ...e }); return seq; };
+    add({ op: 'run', run: 900, by: 'server', runner: 'admin@demo.test' });
+    for (let k = 0; k < 180; k++) {
+      items.push({ id: `b${k}`, kind: k % 3 ? 'output' : 'input', name: `Bulk ${k}`, file: `out/b${k}.txt` });
+      add({ op: 'point', by: 'agent', run: 900, item: `b${k}`, file: `out/b${k}.txt` });
+    }
+    for (let k = 0; k < 200; k++) { const c = add({ op: 'comment', by: k % 2 ? 'agent' : 'admin@demo.test', run: 900, text: `Note ${k}` }); log[c - 1].thread = `c${c}`; }
+    while (log.length < 8000) add({ op: 'call', by: 'agent', run: 900, name: 'graph', method: 'GET', path: `/x${log.length}`, status: 200 });
+    const big = { ...detail, doc: { ...detail.doc, items }, log };
+    const asked = { summaries: 0, instance: 0, sidebar: 0 };
+    await tab.route(u => u.pathname === '/api', r => (asked.sidebar++, r.fulfill({ json: realTree })));
+    await tab.route(u => u.pathname === `/api/instances/${X}`, r => (asked.instance++, r.fulfill({ json: big })));
+    await tab.route(u => u.pathname.endsWith('/summary'), r => (asked.summaries++, r.fulfill({ json: { ...other(r.request().url().split('/').at(-2)!), seriesNotes: { notes: 0, noteNotices: [] } } })));
+    await tab.addInitScript(() => {
+      const w = window as any;
+      w.__streams = [];
+      w.EventSource = class { url: string; readyState = 1; onmessage: any; onopen: any; onerror: any; constructor(url: string) { this.url = url; w.__streams.push(this); setTimeout(() => this.onopen?.(), 0); } close() {} };
+      w.EventSource.CLOSED = 2;
+    });
+    await tab.goto(`${origin}/#/${X}`);
+    await tab.waitForFunction(() => data?.log?.length >= 8000, undefined, { timeout: 30_000 });
+    await tab.waitForTimeout(2500);
+    await tab.evaluate(() => {
+      const g = globalThis as any, c = g.__counts = { panes: 0, log: 0, audit: 0, side: 0, sideMs: [] as number[] };
+      for (const [name, key] of [['renderPanes', 'panes'], ['renderLog', 'log'], ['renderAudit', 'audit']]) { const f = g[name]; g[name] = (...a: unknown[]) => (c[key as 'panes']++, f(...a)); }
+      const side = g.renderSide;
+      g.renderSide = (...a: unknown[]) => { const t = performance.now(); try { return side(...a); } finally { c.side++; c.sideMs.push(performance.now() - t); } };
+    });
+    Object.assign(asked, { summaries: 0, instance: 0, sidebar: 0 });
+    // As a stream does, without waiting on what the page makes of it.
+    const send = (data: unknown) => tab.evaluate(d => { (globalThis as any).__streams.at(-1).onmessage({ data: d }); }, JSON.stringify(data));
+    const counts = () => tab.evaluate(() => (globalThis as any).__counts);
+
+    // 50 events for others, over 5 s.
+    for (let k = 0; k < 50; k++) { await send({ id: `fk${k % 10}-${k % 20}`, summary: { ...other(`fk${k % 10}-${k % 20}`), unread: true } }); await tab.waitForTimeout(100); }
+    await tab.waitForTimeout(4000);
+    let c = await counts();
+    assert.deepEqual([c.panes, c.log, c.audit], [0, 0, 0], "others' events don't draw the open instance");
+    assert.deepEqual([asked.summaries, asked.instance, asked.sidebar], [0, 0, 0], "others' events ask for nothing");
+    t.diagnostic(`50 events for others: sidebar drawn ${c.side} times, slowest ${Math.max(...c.sideMs).toFixed(1)} ms`);
+    assert.ok(c.side >= 1 && c.side <= 3, `50 events over 5 s drew the sidebar ${c.side} times`);
+    assert.ok(Math.max(...c.sideMs) <= 100, `the sidebar of 2,000 instances took ${Math.max(...c.sideMs).toFixed(0)} ms`);
+    assert.equal(await tab.evaluate(() => tree.flatMap((w: any) => w.series.flatMap((s: any) => s.instances)).find((i: any) => i.id === 'fk3-3').unread), true, 'the row the event carried is the row shown');
+
+    // 5 tree events: the sidebar again, the open instance kept.
+    for (let k = 0; k < 5; k++) { await send({ id: 'tree' }); await tab.waitForTimeout(200); }
+    await tab.waitForTimeout(5000);
+    assert.equal(asked.instance, 0, "a tree event doesn't fetch the open instance again");
+    assert.ok(asked.sidebar >= 1 && asked.sidebar <= 3, `5 tree events took the sidebar ${asked.sidebar} times`);
+
+    // 5 of the open instance's own events, over 1 s: drawn, without asking for its summary.
+    await tab.evaluate(() => Object.assign((globalThis as any).__counts, { panes: 0, log: 0, audit: 0 }));
+    for (let k = 0; k < 5; k++) { await send({ id: X, summary: row }); await tab.waitForTimeout(200); }
+    await tab.waitForTimeout(2500);
+    c = await counts();
+    assert.ok(asked.instance >= 1 && asked.instance <= 3, `5 events for the open instance fetched it ${asked.instance} times`);
+    assert.ok(c.panes >= 1, 'its own events draw the open instance');
+    assert.equal(asked.summaries, 0, 'nor do they ask for its summary');
+    assert.match(await tab.evaluate(() => (globalThis as any).__streams.at(-1).url), /\/api\/events\?v=2$/);
+
+    // A row heard before a newer sidebar came is older than it: it isn't put back over it when its batch goes.
+    await send({ id: 'fk1-1', summary: { ...other('fk1-1'), status: 'open' } });
+    w.series.find((s: any) => s.id === 'fs1').instances.find((i: any) => i.id === 'fk1-1').status = 'closed';
+    await tab.evaluate(() => refresh());
+    await tab.waitForTimeout(4500);
+    assert.equal(await tab.evaluate(() => tree.flatMap((w: any) => w.series.flatMap((s: any) => s.instances)).find((i: any) => i.id === 'fk1-1').status), 'closed', 'a row older than the sidebar is dropped');
+  } finally {
+    await tab.close();
+  }
 });
 
 test('Waiting on you separates red actionable count from FYI note notices and offers Dismiss all for settled notices', async () => {
