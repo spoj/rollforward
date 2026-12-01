@@ -49,6 +49,7 @@ export const byToken = new Map<string, Active>();
 const debounce = new Map<string, NodeJS.Timeout>();
 const waiting = new Set<Instance>();
 const retiring = new Set<Active>();
+export const isRetiring = (instId: string): boolean => [...retiring].some(a => a.inst.id === instId);
 
 type Check = { id: string; wake: Wake; seriesId: string; label?: string; inst?: Instance; authority: Authority; token: string; cancel: AbortController; signal?: AbortSignal; view?: View; indexes?: Snapshot; indexCut?: AbortController; ended?: Promise<void> };
 const checking = new Map<string, Check>();

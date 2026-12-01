@@ -31,7 +31,7 @@ import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './serie
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, openNotes, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
-import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
+import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isRetiring, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -2009,6 +2009,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (action === 'signoff' || action === 'close') {
         if (action === 'close') mustOwnSeries(before.who, inst.seriesId, 'close it, making it the record');
         if (before.mine) throw new HttpError(409, 'wait for the run to end');
+        if (action === 'close' && !isRetiring(inst.id) && hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
       }
       const { thread, text, approved } = payload;
       const target = action === 'signoff' || action === 'reject' ? commentAt(inst.log, thread) : undefined;

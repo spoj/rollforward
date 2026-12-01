@@ -1798,3 +1798,104 @@ test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /ses
     else delete process.env.RF_REAP_RETRY_MS;
   }
 });
+
+test('R13: POST /close returns 409 immediately without setting inst.closing when startup /seal is stalled on that recovered instance', TEST_OPTS, async t => {
+  const { newToken } = await import('../src/auth.ts');
+  const srvRoot = mkdtempSync(join(tmpdir(), 'rf-r13-'));
+  t.after(() => rmSync(srvRoot, { recursive: true, force: true }));
+  initSystem(srvRoot);
+  openStore(srvRoot);
+  saveTree({ workspaces: { w: { name: 'W', owners: [ALICE], members: [] } }, series: { s1: { name: 'S1', workspace: 'w' } } });
+  writeJson('users.json', { [ALICE]: { role: 'admin', name: 'Alice' } });
+  const tok = newToken(ALICE, 'r13', 1);
+  const sdir = join(srvRoot, 'series', 's1');
+  startMessageStore(sdir);
+  const inst = createInstance('s1', 'r13-inst', ALICE);
+  writeFileSync(join(sdir, 'series.json'), JSON.stringify({
+    version: 1, owner: ALICE, epoch: 1, since: '2026-11-30T00:00:00Z',
+    consent: { by: ALICE, at: '2026-11-30T00:00:00Z', workspace: 'w', logins: [], autonomous: false },
+  }));
+  inst.append('server', 'run', { run: 1, runner: ALICE, initiator: ALICE, authority: authority(inst) });
+  writeJson('browsers.json', {
+    'stalled-r13': {
+      inst: inst.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z',
+      writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open',
+    },
+  });
+  initSystem(root);
+  openStore(root);
+
+  const sealSeenP = Promise.withResolvers<void>();
+  const sealGateP = Promise.withResolvers<void>();
+  let deleted = false;
+  const stalledService = createServer(async (req, res) => {
+    const u = new URL(req.url!, 'http://127.0.0.1');
+    if (u.pathname === '/capabilities') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.5', auditV2: 2, seal: true, activity: true }));
+    if (u.pathname === '/sessions' && req.method === 'GET') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(deleted ? [] : [{ id: 'stalled-r13' }]));
+    if (u.pathname === '/sessions/stalled-r13/seal' && req.method === 'POST') {
+      sealSeenP.resolve();
+      await sealGateP.promise;
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        sealed: true, state: null, logCursor: 0, cdpCursor: 0, shotCursor: 0,
+        gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+      }));
+    }
+    if (u.pathname === '/sessions/stalled-r13' && req.method === 'DELETE') {
+      deleted = true;
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ deleted: true }));
+    }
+    res.writeHead(404).end('{}');
+  });
+  await new Promise<void>(ok => stalledService.listen(0, '127.0.0.1', ok));
+  const probe = createServer();
+  await new Promise<void>(ok => probe.listen(0, '127.0.0.1', ok));
+  const srvPort = (probe.address() as { port: number }).port;
+  await new Promise<void>(ok => probe.close(() => ok()));
+
+  const proc = spawn(process.execPath, [join(import.meta.dirname, '../src/server.ts'), srvRoot, String(srvPort)], {
+    env: {
+      ...process.env,
+      RF_BROWSER_URL: `http://127.0.0.1:${(stalledService.address() as { port: number }).port}`,
+      RF_BROWSER_KEY: 'r13-key',
+      RF_PUBLIC_URL: `http://127.0.0.1:${srvPort}`,
+      RF_OIDC_ISSUER: 'https://login.test',
+      RF_OIDC_CLIENT_ID: 'client',
+      RF_MAX_RUNS: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(async () => {
+    sealGateP.resolve();
+    if (proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await once(proc, 'exit');
+    }
+    stalledService.closeAllConnections();
+    stalledService.close();
+  });
+
+  const ready = new Promise<void>((ok, fail) => {
+    proc.stdout!.on('data', d => String(d).includes('rollforward on') && ok());
+    proc.on('exit', code => fail(new Error(`server exited early with ${code}`)));
+  });
+  await waitWithTimeout(Promise.all([ready, sealSeenP.promise]), 5_000, 'server listening with stalled /seal');
+
+  const baseUrl = `http://127.0.0.1:${srvPort}`;
+  const headers = { authorization: `Bearer ${tok}`, 'content-type': 'application/json' };
+
+  // While /seal is stalled on this recovered instance, POST /close MUST return 409 immediately (never hang or lock inst.closing)
+  const rClose = await waitWithTimeout(fetch(`${baseUrl}/api/instances/${inst.id}/close`, { method: 'POST', headers, body: '{}' }), 2_000, 'POST /close returns 409 immediately');
+  assert.equal(rClose.status, 409);
+  assert.match(await rClose.text(), /browser audit is still finishing/);
+
+  // And edits/comments on the instance stay unblocked (proving inst.closing was NOT set or held)!
+  const rComment = await waitWithTimeout(fetch(`${baseUrl}/api/instances/${inst.id}/comment`, { method: 'POST', headers, body: JSON.stringify({ text: 'still editable', quiet: true }) }), 2_000, 'POST /comment succeeds while /seal stalled');
+  assert.equal(rComment.status, 200, await rComment.text());
+
+  // Release /seal -> audit publishes -> POST /close now succeeds with 200!
+  sealGateP.resolve();
+  for (let i = 0; i < 60 && !deleted; i++) await sleep(25);
+  assert.equal(deleted, true, 'stalled session finalized once /seal released');
+  const rCloseOk = await waitWithTimeout(fetch(`${baseUrl}/api/instances/${inst.id}/close`, { method: 'POST', headers, body: '{}' }), 3_000, 'POST /close succeeds after audit published');
+  assert.equal(rCloseOk.status, 200, await rCloseOk.text());
+});
