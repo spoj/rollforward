@@ -402,7 +402,7 @@ test('E2E bwrap: start.sh runs inside sandbox, uses rf + working/, honors regula
   assert.match(modelPrompts[1], /exited with code 1 without signaling done/);
   assert.match(modelPrompts[1], /FINAL_TRACEBACK_MARKER_XYZ/, 'tail truncation must preserve final traceback, not head');
 
-  // Version 4 (R3 P0 #1): FIFO at $RF_DONE_FILE MUST NOT deadlock the event loop; rejected as non-file and hands off cleanly!
+  // Version 4 (R3 P0 #1 + R4 P0 #1): FIFO at $RF_DONE_FILE + chmod 000 on doneDir MUST NOT deadlock or crash the server; hands off cleanly!
   const scriptV4 = [
     '#!/bin/bash',
     'set -euo pipefail',
@@ -420,26 +420,44 @@ test('E2E bwrap: start.sh runs inside sandbox, uses rf + working/, honors regula
   assert.equal(modelPrompts.length, 3);
   assert.match(modelPrompts[2], /fifo test ok/);
 
-  // Version 5 (R3 P1 #2): POST /api/instances/:id/interrupt stops an in-flight start.sh with HTTP 200 and 0 model calls!
+  // Version 5 (R4 P0 #1): chmod 000 on /run/rf-done MUST NOT crash the server with uncaught EACCES!
   const scriptV5 = [
+    '#!/bin/bash',
+    'set -euo pipefail',
+    'chmod 000 "$(dirname "$RF_DONE_FILE")"',
+    'echo "chmod000 survived"',
+  ].join('\n') + '\n';
+  await json(`/api/series/${sid}/scripts/versions`, 'POST', { base: 4, files: { 'start.sh': b64(scriptV5) } });
+
+  assert.equal((await call('POST', `/api/instances/${iid}/comment`, { text: 'Kick run 5 chmod000 test' })).status, 200);
+  const inst5 = await until('run 5 done (no EACCES crash)', async () => {
+    const d = await json(`/api/instances/${iid}`);
+    return d.log.some((e: any) => e.op === 'done' && e.run === 5) ? d : null;
+  });
+  assert.equal(inst5.log.find((e: any) => e.op === 'start' && e.run === 5)?.outcome, 'handoff');
+  assert.equal(modelPrompts.length, 4);
+  assert.match(modelPrompts[3], /chmod000 survived/);
+
+  // Version 6 (R3 P1 #2): POST /api/instances/:id/interrupt stops an in-flight start.sh with HTTP 200 and 0 model calls!
+  const scriptV6 = [
     '#!/bin/bash',
     'rf comment . "start.sh sleeping"',
     'sleep 60',
   ].join('\n') + '\n';
-  await json(`/api/series/${sid}/scripts/versions`, 'POST', { base: 4, files: { 'start.sh': b64(scriptV5) } });
+  await json(`/api/series/${sid}/scripts/versions`, 'POST', { base: 5, files: { 'start.sh': b64(scriptV6) } });
 
-  assert.equal((await call('POST', `/api/instances/${iid}/comment`, { text: 'Kick run 5 interrupt test' })).status, 200);
-  await until('run 5 start.sh active', async () => {
+  assert.equal((await call('POST', `/api/instances/${iid}/comment`, { text: 'Kick run 6 interrupt test' })).status, 200);
+  await until('run 6 start.sh active', async () => {
     const d = await json(`/api/instances/${iid}`);
     return d.log.some((e: any) => e.op === 'comment' && e.by === 'agent' && e.text === 'start.sh sleeping') ? d : null;
   });
   const intRes = await call('POST', `/api/instances/${iid}/interrupt`, {});
   assert.equal(intRes.status, 200, `interrupt during start.sh must succeed (200), got ${intRes.status}: ${await intRes.clone().text()}`);
-  const inst5 = await until('run 5 aborted', async () => {
+  const inst6 = await until('run 6 aborted', async () => {
     const d = await json(`/api/instances/${iid}`);
-    return d.log.some((e: any) => e.op === 'done' && e.run === 5) ? d : null;
+    return d.log.some((e: any) => e.op === 'done' && e.run === 6) ? d : null;
   });
-  assert.equal(inst5.log.find((e: any) => e.op === 'done' && e.run === 5)?.aborted, true);
-  assert.equal(modelPrompts.length, 3, 'interrupted start.sh must NOT start Pi');
+  assert.equal(inst6.log.find((e: any) => e.op === 'done' && e.run === 6)?.aborted, true);
+  assert.equal(modelPrompts.length, 4, 'interrupted start.sh must NOT start Pi');
 });
 });

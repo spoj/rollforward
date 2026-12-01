@@ -158,9 +158,9 @@ function sanitizePreText(raw: string, token: string, maxChars: number, mode: 'he
 }
 
 function readDoneSignal(donePath: string, token: string): { done: boolean; summary?: string } {
-  if (!lstatSync(donePath, { throwIfNoEntry: false })?.isFile()) return { done: false };
   let fd: number;
   try {
+    if (!lstatSync(donePath, { throwIfNoEntry: false })?.isFile()) return { done: false };
     fd = openSync(donePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
     return { done: false };
