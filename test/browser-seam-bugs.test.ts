@@ -225,7 +225,7 @@ Object.assign(process.env, {
   RF_MAX_RUNS: '0',
 });
 
-const { BrowserIncompatibleError, Browsers, keepAlive, passUpgrade, readBrowserAudit, readBrowserAuditShot, reap, releaseReapHolds, upgradeBrowser } = await import('../src/browsers.ts');
+const { BrowserIncompatibleError, Browsers, keepAlive, passUpgrade, purgeBrowserManifests, readBrowserAudit, readBrowserAuditShot, reap, releaseReapHolds, upgradeBrowser } = await import('../src/browsers.ts');
 const { recover } = await import('../src/waker.ts');
 
 let root = '';
@@ -1144,4 +1144,34 @@ test('T2-2: Browsers.lent() catches site replacement under the same name (added 
     await assert.rejects(run.lent('erp'), (e: any) => e.status === 409 && /superseded/.test(e.message));
     await run.end();
   }
+});
+
+test('R2-12: deleting an instance while finalizeV2Session is awaiting /seal never writes audit files into the tombstone or breaks readOnly openStore', TEST_OPTS, async () => {
+  const inst = makeRunningInstance('r212-del-race');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+
+  const gate = Promise.withResolvers<void>();
+  const seen = Promise.withResolvers<void>();
+  sealGates.set(id, gate);
+  sealSeen.set(id, seen);
+
+  const endP = b.end();
+  await waitWithTimeout(seen.promise, 3_000, 'seal reached');
+
+  // Delete the instance while /seal is in flight (mirroring waker.ts:remove()).
+  inst.markDeleted(ALICE, {});
+  inst.clear();
+  purgeBrowserManifests(inst.id);
+  assert.equal(inst.hole, true);
+
+  gate.resolve();
+  await waitWithTimeout(endP, 3_000, 'end completed after deletion');
+
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', inst.id)), false, 'no browser manifest recreated for deleted instance');
+  assert.equal(existsSync(join(inst.dir, 'browser')), false, 'no browser/ artifacts written into deleted tombstone');
+  assert.equal(remoteSessions.has(id), false, 'remote browser session still reclaimed');
+  assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0, 'journal entry forgotten');
+  assert.doesNotThrow(() => openStore(root, undefined, true), 'readOnly openStore must succeed on clean tombstone');
 });

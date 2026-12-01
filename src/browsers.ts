@@ -1080,6 +1080,7 @@ function v2ShotRelPath(b: Pick<Opened, 'run' | 'site' | 'openIndex'>, seq: numbe
 type DrainState = { logCursor: number; cdpCursor: number; shotCursor: number; shotState: ShotSpoolState };
 
 function isInstanceClosed(inst: Instance): boolean {
+  if (inst.hole || inst.doc?.status === 'deleted') return true;
   const copied = inst.copied ?? 0;
   return inst.doc?.status === 'closed' || inst.log.some(e => e.seq > copied && (e.op === 'close' || e.op === 'abandon'));
 }
@@ -1202,7 +1203,7 @@ async function drainV2Streams(
     }
   }
 
-  if (opts.targetCursors) {
+  if (opts.targetCursors && !shouldStop()) {
     if (state.logCursor < opts.targetCursors.log || (Boolean(b.cdpFile) && state.cdpCursor < opts.targetCursors.cdp) || state.shotCursor < opts.targetCursors.shot) {
       throw new HttpError(502, `incomplete browser audit drain for ${id}: log ${state.logCursor}/${opts.targetCursors.log}, cdp ${state.cdpCursor}/${opts.targetCursors.cdp}, shot ${state.shotCursor}/${opts.targetCursors.shot}`);
     }
@@ -1429,6 +1430,7 @@ async function salvageUnsealedDelete(id: string, drainState: DrainState, state: 
 }
 
 function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResult, spool: SpoolInit, source?: () => boolean): BrowserAuditManifest | undefined {
+  if (inst.hole) return undefined;
   const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl')), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
   const shotState = spool.drainState.shotState, httpEntries = httpSpool.entries as Entry[], cdpRaw = cdpSpool.entries;
 
@@ -1519,6 +1521,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
     // Unsealed DELETE fallback when /seal failed all attempts; rethrows on transient error keeping phase 'open'.
     if (!sealed && sr.remote === 'live') ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
     remote = sr.remote;
+    if (inst.hole) return ackRemoteAndForget(id, remote, sealed);
     publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source);
   }
 
@@ -1904,7 +1907,7 @@ async function checkRefused(inst: Instance, run: number, email: string, site: st
   if (!source()) return;
   const w = website(email, site), allowed = w.hosts.filter(h => !before.includes(h)), why = Object.fromEntries(allowed.map(h => [h, w.checks![h].why]));
   if (!allowed.length) return;
-  if (!inst.hole && !inst.log?.some(e => e.op === 'close' || e.op === 'abandon')) inst.append('server', 'browser', { run, site, login: email, action: 'allowed', allowed, why });
+  if (!isInstanceClosed(inst)) inst.append('server', 'browser', { run, site, login: email, action: 'allowed', allowed, why });
   act('server', { op: 'hosts', person: email, site, inst: inst.id, run, allowed: why });
 }
 
