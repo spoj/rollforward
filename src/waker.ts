@@ -7,8 +7,8 @@ import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpErro
 import { pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, type Snapshot } from './indexes.ts';
-import { act, canSee, changes, readJson, rfDir, tree, type Tree, writeJson } from './system.ts';
-import { asPerson, can, users, type User } from './auth.ts';
+import { act, canSee, changes, memo, readJson, rfDir, tree, treeView, type Tree, writeJson } from './system.ts';
+import { asPerson, can, users, usersView, type User } from './auth.ts';
 import { purgeBrowserManifests, websitesOf, type Browsers } from './browsers.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
@@ -105,7 +105,7 @@ export function standingOf(inst: Instance): (e: Entry, upto?: number) => Standin
   let read: { t: Tree; settings: SeriesSettings; us: Record<string, User> } | undefined;
   return (e, upto = inst.log.length) => {
     if (!stands(e)) return undefined;
-    read ??= { t: tree(), settings: seriesSettings(inst.series()), us: users() };
+    read ??= { t: treeView(), settings: seriesSettings(inst.series()), us: usersView() };
     return standing(inst, e, upto, read.t, read.settings, read.us);
   };
 }
@@ -138,8 +138,13 @@ const due = (inst: Instance) => inst.doc.status === 'open' && !inst.closing && p
 // renames and a run cut or failed; not the server's bookkeeping, such as a run's start, its hosts and screenshots, which the log keeps.
 const told = (e: Entry) => isPerson(e) || !!e.note || ['wake', 'wake-check', 'expired', 'point', 'rename'].includes(e.op) || (e.op === 'done' && (!!e.aborted || !!e.error));
 
+// A series' conversation is its whole message book run through, which the sidebar and each summary ask for: made again only once a
+// message comes, or what it reads of an instance changes, its label, status, copy point or log, or the series' epoch moves on.
+const conversations = new Map<string, { key: string; value: ReturnType<typeof conversation> }>();
 export function seriesConversation(id: string, periods = instances(id), epoch = seriesSettings(seriesDir(id)).epoch) {
-  return conversation(messagesAt(seriesDir(id)), periods, epoch);
+  const rows = messagesAt(seriesDir(id));
+  const key = `${rows.length}:${rows.at(-1)?.id ?? 0}:${epoch}:${periods.map(i => `${i.id},${i.label},${i.doc.status},${i.copied},${i.log.length},${i.hole ? 1 : 0}`).join(';')}`;
+  return memo('series conversations', conversations, id, key, () => conversation(rows, periods, epoch));
 }
 
 // Messages describe the captured lease, never a later-expanded series selection.

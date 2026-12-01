@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, extname, join, posix, sep } from 'node:path';
-import { appendLine, changes, replaceFile, tree } from './system.ts';
+import { appendLine, bypassing, changes, replaceFile, tree } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
 import { appendMessage, deletedEntry, eventsFile, eventsMetaFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, notesDir, projectInstance, Projection, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, setMessageStoreReadOnly, startMessageStore, type Book, type TornTails } from './message-store.ts';
 import { commit, committed, pack, type Who } from './git.ts';
@@ -419,6 +419,8 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
     setMessageStoreReadOnly(true);
     root = dataRoot;
     index = metas;
+    bySeries = undefined;
+    seriesIndex();
     cache.clear();
     installMessageBooks(loaded);
     for (const [id, state] of replayed) {
@@ -468,6 +470,8 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
   }
   root = dataRoot;
   index = metas;
+    bySeries = undefined;
+    seriesIndex();
   cache.clear();
   installMessageBooks(loaded);
   for (const sid of ids) if (existsSync(join(seriesRoot, sid))) ensureSeriesContent(sid);
@@ -500,29 +504,56 @@ export function syncInstanceLog(id: string) {
 
 const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCompare(b.label, 'en', { numeric: true });
 
+// Each series' instances by label, frozen, kept with the index as instances are made and renamed (setMeta), so what lists a
+// series reads its own, never every instance on the server: the sidebar lists hundreds of series per request. Rebuilt from the
+// index only when the index is replaced, as the store opens; `scanned` counts the instances such rebuilds read.
+type Label = Readonly<{ id: string; label: string }>;
+let bySeries: Map<string, Label[]> | undefined;
+const indexStats = { builds: 0, scanned: 0, updates: 0, builtAt: '', buildMs: 0 };
+function seriesIndex(): Map<string, Label[]> {
+  if (bySeries) return bySeries;
+  const start = performance.now(), by = new Map<string, Label[]>();
+  for (const [id, m] of index) {
+    const l = Object.freeze({ id, label: m.label }), ls = by.get(m.series);
+    if (ls) ls.push(l); else by.set(m.series, [l]);
+  }
+  for (const ls of by.values()) ls.sort(byLabel);
+  Object.assign(indexStats, { builds: indexStats.builds + 1, scanned: indexStats.scanned + index.size, builtAt: new Date().toISOString(), buildMs: performance.now() - start });
+  return bySeries = by;
+}
+function setMeta(id: string, meta: Meta) {
+  const was = index.get(id);
+  index.set(id, meta);
+  if (!bySeries) return;
+  if (was) bySeries.set(was.series, (bySeries.get(was.series) ?? []).filter(l => l.id !== id));
+  bySeries.set(meta.series, [...(bySeries.get(meta.series) ?? []), Object.freeze({ id, label: meta.label })].sort(byLabel));
+  indexStats.updates++;
+}
+export const seriesIndexStats = () => ({ ...indexStats, series: bySeries?.size ?? 0, instances: index.size });
+// The index against a fresh scan of it, for rf cache verify: each series whose listing differs.
+export function verifyIndexes(): string[] {
+  const live = seriesIndex(), fresh = new Map<string, string[]>();
+  for (const [id, m] of index) fresh.set(m.series, [...(fresh.get(m.series) ?? []), `${id}:${m.label}`]);
+  const ids = new Set([...live.keys(), ...fresh.keys()]), key = (ls: Label[]) => ls.map(l => `${l.id}:${l.label}`).sort().join(',');
+  return [...ids].filter(sid => key(live.get(sid) ?? []) !== (fresh.get(sid) ?? []).sort().join(',')
+    || (live.get(sid) ?? []).some((l, i, all) => i > 0 && byLabel(all[i - 1], l) > 0)).map(sid => `series ${sid}: its instances differ from the index`);
+}
+
 // A series' instances, by label, from the index.
-export function labels(seriesId: string): { id: string; label: string }[] {
-  return [...index].filter(([, m]) => m.series === seriesId).map(([id, m]) => ({ id, label: m.label })).sort(byLabel);
+export function labels(seriesId: string): Label[] {
+  if (bypassing()) return [...index].filter(([, m]) => m.series === seriesId).map(([id, m]) => ({ id, label: m.label })).sort(byLabel);
+  return [...(seriesIndex().get(seriesId) ?? [])];
 }
 
 export function instances(seriesId: string): Instance[] {
   return labels(seriesId).map(l => instance(l.id));
 }
 
-// Each series' instances as `instances` gives them, from one pass over the index, for what lists many series at once; a series'
-// are sorted only once it's asked for.
+// Each series' instances as `instances` gives them, for what lists many series at once.
 export function instancesBySeries(): (seriesId: string) => Instance[] {
-  const by = new Map<string, { id: string; label: string }[]>(), sorted = new Set<string>();
-  for (const [id, m] of index) {
-    const ls = by.get(m.series);
-    if (ls) ls.push({ id, label: m.label });
-    else by.set(m.series, [{ id, label: m.label }]);
-  }
-  return seriesId => {
-    const ls = by.get(seriesId) ?? [];
-    if (!sorted.has(seriesId)) { ls.sort(byLabel); sorted.add(seriesId); }
-    return ls.map(l => instance(l.id));
-  };
+  if (bypassing()) return seriesId => labels(seriesId).map(l => instance(l.id));
+  const by = seriesIndex();
+  return seriesId => (by.get(seriesId) ?? []).map(l => instance(l.id));
 }
 
 // The closed instances of its series before it, by label: the examples it rolls forward from.
@@ -603,7 +634,7 @@ export function createInstance(seriesId: string, label: string, by: string): Ins
   renameSync(stage, dir);
   syncDirectory(contentDir);
   syncDirectory(scratch);
-  index.set(id, meta);
+  setMeta(id, meta);
   const inst = new Instance(id, dir);
   inst.syncLog();
   cache.set(id, inst);
@@ -642,7 +673,7 @@ export async function renameInstance(inst: Instance, label: string, opts?: { int
   syncDirectory(contentDir);
   replaceFile(metaPath, JSON.stringify({ label: next }), true);
   inst.dir = newDir;
-  index.set(inst.id, { series: inst.seriesId, label: next });
+  setMeta(inst.id, { series: inst.seriesId, label: next });
   if (!opts?.internal) replaceReadOnly(join(newDir, 'instance.json'), JSON.stringify({ id: inst.id, label: next, series: inst.seriesId }));
   opts?.onRenamed?.(next);
   changes.emit('change', 'tree');

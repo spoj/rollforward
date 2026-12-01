@@ -175,6 +175,15 @@ function applyLogins({ n, logins }) {
   return myLogins;
 }
 
+// What admins see of refused hosts (Waiting) changes seldom, and /api/status lists the whole sidebar again to say it: so a refresh
+// asks for it once a minute at most, and keeps what it said meanwhile.
+const STATUS_EVERY_MS = 60_000;
+let statusAt = 0;
+const adminStatus = () => {
+  if (Date.now() - statusAt < STATUS_EVERY_MS) return null;
+  statusAt = Date.now();
+  return api('/api/status').catch(() => { statusAt = 0; return null; });
+};
 function refresh() {
   const n = ++refreshes;
   fullRefreshes++;
@@ -182,7 +191,7 @@ function refresh() {
     try {
       const [t, mine, who, earlyStatus] = await Promise.all([
         api('/api'), readLogins(), api('/me'),
-        me?.role === 'admin' ? api('/api/status').catch(() => null) : null,
+        me?.role === 'admin' ? adminStatus() : null,
       ]);
       const [id, at] = location.hash.slice(2).split('/'), all = t.flatMap(w => [[w], ...w.series.flatMap(s => [[w, s], ...s.instances.map(i => [w, s, i])])]), found = all.find(e => e.at(-1).id === id);
       // An address that names nothing here opens the sidebar's first workspace, and then names what it shows.
@@ -192,11 +201,11 @@ function refresh() {
       i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
       const path = i ? `/api/instances/${i.id}` : '', [[d, st], statusData] = await Promise.all([
         path ? fetchInstance(path) : [null, null],
-        who.role === 'admin' ? (earlyStatus ?? api('/api/status').catch(() => null)) : null,
+        who.role === 'admin' ? (earlyStatus ?? adminStatus()) : null,
       ]);
       if (n === refreshes) {
         if ((!found || at) && w) history.replaceState(null, '', `#/${(i ?? s ?? w).id}`);
-        [tree, me, refused] = [t, who, statusData?.refused ?? []];
+        [tree, me, refused] = [t, who, who.role !== 'admin' ? [] : statusData ? statusData.refused ?? [] : refused];
         applyLogins(mine);
         land(w && { w, s, i }, path, d, st);
         if (at && i) showComment(+at.slice(1));

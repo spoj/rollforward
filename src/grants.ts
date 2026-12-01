@@ -1,6 +1,6 @@
 import { HttpError, instancesBySeries, newId, type Entry, type Instance } from './store.ts';
-import { act, canManage, canSee, isIn, readJson, tree, writeJson } from './system.ts';
-import { asPerson, users, type Me } from './auth.ts';
+import { act, canManage, canSee, isIn, readJson, readView, tree, treeView, writeJson } from './system.ts';
+import { asPerson, users, usersView, type Me } from './auth.ts';
 import { logins, signOut } from './logins.ts';
 import { checkWebsite, isCheckingWebsite, profiles, websitesOf, type Profile, type Website } from './browsers.ts';
 
@@ -14,6 +14,8 @@ import { checkWebsite, isCheckingWebsite, profiles, websitesOf, type Profile, ty
 export type Check = { risk: 'low' | 'medium' | 'high'; flags: string[]; summary: string; hosts: string[] } | { error: string };
 export type Grant = { workspace: string; person: string; site: string; reason: string; at: string; state: 'pending' | 'approved' | 'denied' | 'revoked' | 'lapsed'; by?: string; decided?: string; text?: string; check?: Check };
 export const grants = () => readJson<Record<string, Grant>>('grants.json', {});
+// For what only reads them, as each sidebar does (system.ts readView); grants() stays for what changes them.
+export const grantsView = (): Readonly<Record<string, Readonly<Grant>>> => readView('grants.json', {});
 const save = (all: Record<string, Grant>) => writeJson('grants.json', all);
 const WEEK = 7 * 86_400_000;
 const live = (g: Grant) => g.state === 'pending' || g.state === 'approved';
@@ -26,8 +28,8 @@ export const approved = (site: string, person?: string, workspace?: string) => O
 const closes = new WeakMap<Instance, { n: number; rows: Entry[] }>();
 
 export function visible(me: Me) {
-  const t = tree(), people = users();
-  const shown = Object.entries(grants()).filter(([, g]) => {
+  const t = treeView(), people = usersView();
+  const shown = Object.entries(grantsView()).filter(([, g]) => {
     const w = t.workspaces[g.workspace];
     return Boolean(w) && ((g.person === me.email && canSee(me, w)) || canManage(me, w));
   });

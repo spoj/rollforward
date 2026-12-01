@@ -170,7 +170,13 @@ rf brand [--text TEXT] [--logo FILE] [--clear]   the deployment's text and logo,
                                   no option it prints them
 rf guide [FILE.pdf | --clear]     the deployment's user guide, a PDF, which everyone opens from the version at the foot of the
                                   sidebar; FILE replaces it, --clear takes it away, and either way it says whether there is one
-rf can [CAP [EMAIL|GROUP,... | --add EMAIL|GROUP,... | --remove EMAIL|GROUP,... | --clear]]
+${admin ? `rf cache [--json]                 admins: what the server keeps in memory to answer the page: its series index, its views of
+                                  .rf/ files and series settings, and its memos, each with hits, misses and its last build and why
+rf cache check EMAIL [--threshold MS] [--json]   admins: EMAIL's sidebar computed as they'd see it, from the caches and afresh:
+                                  how long each took, how many files it parsed, its size, whether it passes MS (100), and whether
+                                  the two agree, by where they first differ; never what it shows. One check runs at a time
+rf cache verify [--json]          admins: each index and view against a fresh read of what it's made from, listing any that differ
+` : ''}rf can [CAP [EMAIL|GROUP,... | --add EMAIL|GROUP,... | --remove EMAIL|GROUP,... | --clear]]
                                   grants to emails and Entra group ids. A bare list replaces the grants; --add and --remove
                                   change only the named grantees; --clear grants to no one. With no change it lists them.
                                   publish, create and keepalive are implicit for admins; wake-check needs an explicit grant${vpn ? '\n                                  vpn, using client VPNs, needs an explicit grant even for admins' : ''}${vpn && admin ? '\nrf vpn add NAME fortinet HOST:PORT [--servercert pin-sha256:HASH]   admins with vpn add a client VPN definition, which each\n                                  person signs in to on the page; --servercert pins the gateway key, as a refusal names it\nrf vpn remove NAME               admins with vpn remove a client VPN definition' : ''}`;
@@ -1314,6 +1320,20 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
   if (flags.clear) await api('/guide', { method: 'DELETE' });
   const { guide } = await get('/me');
   console.log(flags.json ? JSON.stringify({ guide }) : guide ? 'a user guide, which the version at the foot of the sidebar opens' : 'no user guide');
+} else if (cmd === 'cache' && (!args.length || (args.length === 1 && args[0] === 'verify') || (args.length === 2 && args[0] === 'check'))) {
+  const [sub, email] = args;
+  const r = !sub ? await get('/cache') : await (await post(`/cache/${sub}`, sub === 'check' ? { email, ...(flags.threshold !== undefined && { threshold: Number(flags.threshold) }) } : {})).json();
+  if (flags.json) console.log(JSON.stringify(r, null, 1));
+  else if (!sub) {
+    const i = r.indexes;
+    console.log(`series index  ${i.series} series, ${i.instances} instances; built ${i.builds} time(s), last in ${i.buildMs.toFixed(1)} ms at ${i.builtAt || '-'}; ${i.updates} updates since`);
+    for (const v of r.views) console.log(`${v.name.padEnd(28)}  ${v.files} file(s), ${v.hits} hits, ${v.misses} misses; last built in ${v.buildMs.toFixed(1)} ms at ${v.builtAt} (${v.reason})`);
+    console.log(`memory        rss ${r.memory.rss} MB, heap ${r.memory.heapUsed}/${r.memory.heapTotal} MB; up ${r.uptime} s`);
+  } else if (sub === 'verify') console.log(r.agrees ? 'every index and view agrees with what it is made from' : r.differs.join('\n'));
+  else {
+    console.log(`${r.as} (${r.role}) sees ${r.sees.workspaces} workspaces, ${r.sees.series} series, ${r.sees.instances} instances`);
+    for (const e of r.endpoints) console.log(`${e.path.padEnd(12)} ${String(e.ms).padStart(5)} ms${e.freshMs !== undefined ? `, afresh ${e.freshMs} ms` : ''}, ${Math.round(e.bytes / 1024)} KB, ${e.parses} parses${e.freshParses !== undefined ? ` (afresh ${e.freshParses})` : ''}  ${e.slow ? `SLOW (> ${r.threshold} ms)` : 'ok'}${e.agrees === undefined ? '' : e.agrees ? ', cached = fresh' : `, cached != fresh at ${e.differsAt}`}`);
+  }
 } else if (cmd === 'can' && args.length <= 2) {
   const [cap, list] = args, edits = [list, flags.add, flags.remove, flags.clear].filter(x => x !== undefined);
   if (edits.length > 1 || (edits.length && !cap)) {

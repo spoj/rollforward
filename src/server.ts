@@ -6,14 +6,14 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentsFile, closedBefore, createInstance, ensureSeriesContent, keep, renameInstance, replaceReadOnly, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, readFile, folderName, seriesDir, type Entry, type Instance } from './store.ts';
+import { agentsFile, closedBefore, createInstance, ensureSeriesContent, keep, renameInstance, replaceReadOnly, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, readFile, folderName, seriesDir, seriesIndexStats, verifyIndexes, type Entry, type Instance } from './store.ts';
 import { AGENT, commit, committed, refused } from './git.ts';
 import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
-import { asPerson, authenticate, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, writeJson, type Tree, type Workspace } from './system.ts';
+import { asPerson, usersView, authenticate, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
+import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, treeView, fileView, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -315,9 +315,13 @@ const estimatedOf = (i: Instance) => i.log.slice(i.log.findLastIndex(e => e.op =
 
 // The page lists every instance after each step of a run, so this reads the owner from the series' settings, which a listing reads
 // once for all of a series' instances, not ownerOf's whole tree.json.
+// A series' settings as its instances' summaries key on them: once per settings object, which seriesSettings() keeps until its file
+// changes, not once per instance per request.
+const settingsKeys = new WeakMap<object, string>();
+const settingsKey = (s: Readonly<SeriesSettings>) => { let k = settingsKeys.get(s); if (k === undefined) settingsKeys.set(s, k = JSON.stringify(s)); return k; };
 function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
   const email = me.email, by = settings.owner ?? '';
-  const key = `${i.log.length}:${i.doc.rev}:${JSON.stringify(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
+  const key = `${i.log.length}:${i.doc.rev}:${settingsKey(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
   const news = i.log.findLast(e => e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)), s = seen(email);
   let k = kept.get(i);
   if (k?.key !== key) {
@@ -394,11 +398,23 @@ const proposals = (t: Tree) => Object.entries(t.workspaces).filter(([, w]) => {
   return { id, into: p.to, kind: p.kind, from: w.name, to: t.workspaces[p.to].name, series: p.series ? t.series[p.series].name : null, by: p.by, at: p.at };
 });
 
+// A wakes() result's pending wakes by target and its requests by series, grouped once per result, not scanned whole per series.
+type Wakes8 = ReturnType<typeof wakes>;
+const wakeGroups = new WeakMap<Wakes8, { byTarget: Map<string, [string, Wakes8['pending'][string]][]>; requestsBySeries: Map<string, [string, Request][]> }>();
+function grouped(w8: Wakes8) {
+  let g = wakeGroups.get(w8);
+  if (g) return g;
+  g = { byTarget: new Map(), requestsBySeries: new Map() };
+  for (const e of Object.entries(w8.pending)) g.byTarget.set(e[1].target, [...(g.byTarget.get(e[1].target) ?? []), e]);
+  for (const e of Object.entries(w8.requests)) g.requestsBySeries.set(e[1].series, [...(g.requestsBySeries.get(e[1].series) ?? []), e]);
+  wakeGroups.set(w8, g);
+  return g;
+}
+
 function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakes()) {
-  const instById = new Map(labels(sid).map(l => [l.id, l.label]));
-  const targets = new Set([sid, ...instById.keys()]);
-  const schedules = Object.entries(w8.pending)
-    .filter(([, k]) => targets.has(k.target) && k.request === false)
+  const instById = new Map(labels(sid).map(l => [l.id, l.label])), byTarget = grouped(w8).byTarget;
+  const schedules = [sid, ...instById.keys()].flatMap(target => byTarget.get(target) ?? [])
+    .filter(([, k]) => k.request === false)
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([wid, k]) => ({
       id: wid, target: k.target, targetLabel: instById.get(k.target) ?? seriesName,
@@ -409,10 +425,22 @@ function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakes()) {
   return { schedules, scheduleRevision };
 }
 
+// Each workspace's series by name, once per tree view rather than a pass over every series per workspace per request.
+const seriesBySpace = new WeakMap<Tree, Map<string, [string, Tree['series'][string]][]>>();
+function seriesOf(t: Tree) {
+  let by = seriesBySpace.get(t);
+  if (by) return by;
+  by = new Map();
+  for (const e of Object.entries(t.series)) by.set(e[1].workspace, [...(by.get(e[1].workspace) ?? []), e]);
+  for (const list of by.values()) list.sort((a, b) => a[1].name.localeCompare(b[1].name));
+  seriesBySpace.set(t, by);
+  return by;
+}
+
 function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: Record<string, User>; instancesOf: ReturnType<typeof instancesBySeries>; settingsOf: (sid: string) => SeriesSettings }) {
-  const t = shared?.t ?? tree(), w8 = shared?.w8 ?? wakes(), wakesFor = wakesByTarget(w8), us = shared?.us ?? users(), instancesOf = shared?.instancesOf ?? instancesBySeries(), settingsOf = shared?.settingsOf ?? ((sid: string) => seriesSettings(seriesDir(sid))), open = proposals(t), granted = visible(me).filter(g => ['pending', 'approved'].includes(g.state)), byName = (a: [string, { name: string }], b: [string, { name: string }]) => a[1].name.localeCompare(b[1].name);
+  const t = shared?.t ?? treeView(), w8 = shared?.w8 ?? wakes(), wakesFor = wakesByTarget(w8), us = shared?.us ?? usersView(), instancesOf = shared?.instancesOf ?? instancesBySeries(), settingsOf = shared?.settingsOf ?? ((sid: string) => seriesSettings(seriesDir(sid))), open = proposals(t), granted = visible(me).filter(g => ['pending', 'approved'].includes(g.state)), byName = (a: [string, { name: string }], b: [string, { name: string }]) => a[1].name.localeCompare(b[1].name);
   return Object.entries(t.workspaces).filter(([, w]) => canSee(me, w)).sort(byName).map(([id, w]) => {
-    const series = Object.entries(t.series).filter(([, s]) => s.workspace === id).sort(byName).map(([sid, s]) => {
+    const series = (seriesOf(t).get(id) ?? []).map(([sid, s]) => {
       const settings = settingsOf(sid), { owner, consent, epoch, since } = settings, person = owner && asPerson(owner, us[owner]);
       const periods = instancesOf(sid), discussion = seriesConversation(sid, periods, epoch);
       const { scheduleRevision } = seriesOwnerSchedules(sid, s.name, w8);
@@ -421,7 +449,7 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
         scheduleRevision,
         wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: openNotes(discussion.notes).length,
         noteNotices: s.archived || w.archived ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
-        requests: Object.entries(w8.requests).filter(([, r]) => r.series === sid).map(([id, r]) => ({
+        requests: (grouped(w8).requestsBySeries.get(sid) ?? []).map(([id, r]) => ({
           id, ...r, label: requestLabel(r), who: asked(r),
         })),
         instances: periods.map(i => summary(i, me, id, w8, settings, wakesFor)),
@@ -430,7 +458,7 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
 
     const mine = w.owners.includes(me.email) || series.some(s => s.owner === me.email || instancesOf(s.id).some(i => kept.get(i)!.acted.includes(me.email)));
     return {
-      id, name: w.name, archived: !!w.archived, owners: w.owners, members: w.members, manage: canManage(me, w), agents: text(agentsFile(id)), mine,
+      id, name: w.name, archived: !!w.archived, owners: w.owners, members: w.members, manage: canManage(me, w), agents: fileView(agentsFile(id), () => text(agentsFile(id)), 'agents/*.md'), mine,
       proposal: open.find(p => p.id === id || p.into === id) ?? null, moved: (w.moved ?? []).filter(m => fresh(m.at)),
       // The workspaces its agents read, and those whose agents read it, as each one's managers let them.
       reads: reads(t, id).map(o => ({ id: o, name: t.workspaces[o].name })), readers: (w.readers ?? []).map(o => ({ id: o, name: t.workspaces[o].name })),
@@ -441,6 +469,53 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
   });
 }
 
+// ---- rf cache, admins': what the server keeps in memory to answer the page, and what a person's sidebar costs to compute. A check
+// computes it as that person twice, from the caches and afresh, and says how long each took, how much it parsed, how big it is and
+// whether the two agree, by the path where they first differ, never what either holds: an admin learns the cost of someone's view,
+// not its content. One check runs at a time, as each holds the event loop for a sidebar's computation.
+const CHECK_SLOW_MS = 100;
+let cacheChecking = false;
+const mb = (n: number) => Math.round(n / 2 ** 20);
+function cacheReport() {
+  const m = process.memoryUsage();
+  return { indexes: seriesIndexStats(), views: viewStats(), memory: { rss: mb(m.rss), heapUsed: mb(m.heapUsed), heapTotal: mb(m.heapTotal) }, uptime: Math.round(process.uptime()) };
+}
+// Where two answers first differ, by keys and indexes alone.
+function firstDiff(a: unknown, b: unknown, at = ''): string | null {
+  if (JSON.stringify(a) === JSON.stringify(b)) return null;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return at || '(root)';
+  if (Array.isArray(a) && Array.isArray(b) && a.length !== b.length) return `${at || '(root)'} (length)`;
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const d = firstDiff((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], Array.isArray(a) ? `${at}[${k}]` : `${at}.${k}`);
+    if (d) return d;
+  }
+  return at || '(root)';
+}
+async function cacheCheck(by: Me, body: Record<string, unknown>) {
+  const email = String(body.email ?? '').trim().toLowerCase(), threshold = body.threshold === undefined ? CHECK_SLOW_MS : Number(body.threshold);
+  if (!Number.isFinite(threshold) || threshold <= 0) throw new HttpError(400, 'threshold: milliseconds above 0');
+  const who = asPerson(email);
+  if (!who) throw new HttpError(404, `no enabled person ${email}`);
+  if (cacheChecking) throw new HttpError(429, 'a cache check is running: try again once it ends');
+  cacheChecking = true;
+  try {
+    act(by.email, { op: 'cache check', as: email });
+    const timed = <T>(f: () => T) => { const p = parseCount(), t0 = performance.now(), v = f(); return { v, ms: Math.round(performance.now() - t0), parses: parseCount() - p }; };
+    const warm = timed(() => listing(who)), cold = timed(() => withoutCaches(() => listing(who)));
+    const shown = JSON.stringify(warm.v), fresh = JSON.stringify(cold.v);
+    const p = parseCount(), t0 = performance.now(), st = JSON.stringify(await status(who)), stMs = Math.round(performance.now() - t0), stParses = parseCount() - p;
+    const series = warm.v.flatMap(w => w.series);
+    return {
+      as: email, role: who.role, threshold,
+      sees: { workspaces: warm.v.length, series: series.length, instances: series.reduce((n, s) => n + s.instances.length, 0) },
+      endpoints: [
+        { path: '/api', ms: warm.ms, freshMs: cold.ms, bytes: Buffer.byteLength(shown), parses: warm.parses, freshParses: cold.parses, slow: warm.ms > threshold,
+          agrees: shown === fresh, ...(shown !== fresh && { differsAt: firstDiff(warm.v, cold.v) }) },
+        { path: '/api/status', ms: stMs, bytes: Buffer.byteLength(st), parses: stParses, slow: stMs > threshold },
+      ],
+    };
+  } finally { cacheChecking = false; }
+}
 // An instance's runs started since `since`, and since its latest duplication: when, how each ended, its cost, whose it was and what started it. A deleted instance's are
 // as its deletion kept them, for the totals: when, how each ended, its cost and whose it was.
 type RunRow = { run: number; at: string; outcome: string; failure: string | null; seconds: number; cost: number; estimated?: true; runner: string; initiator?: string; provenance?: unknown; started: { op: string; by: string } | null; error: string | null };
@@ -661,7 +736,7 @@ async function costs(me: Me, since: string, tz: string) {
 
 async function status(me: Me) {
   const k = !verifyOnly && me.role === 'admin' ? await keyStatus() : null;
-  const t = tree(), w8 = wakes(), us = users(), instancesOf = instancesBySeries(), path = (i: Instance) => `${named(t, i.seriesId)}/${i.label}`;
+  const t = treeView(), w8 = wakes(), us = usersView(), instancesOf = instancesBySeries(), path = (i: Instance) => `${named(t, i.seriesId)}/${i.label}`;
   const settingsCache = new Map<string, SeriesSettings>();
   const settingsOf = (sid: string) => { let s = settingsCache.get(sid); if (!s) settingsCache.set(sid, s = seriesSettings(seriesDir(sid))); return s; };
   const listed = listing(me, { t, w8, us, instancesOf, settingsOf });
@@ -1034,14 +1109,11 @@ async function file(me: Me, res: ServerResponse, url: URL, preview: boolean) {
 // second each, so the page refreshes on change instead of polling. A change reads its instance's workspace once, as the first stream
 // that needs it asks, for all the streams open.
 const streams = new Set<(id: string, workspace: () => Workspace) => void>();
-// The tree as the streams last read it, until a tree change: an instance's change comes with each entry appended, many a second,
-// and reading tree.json whole for each, only to know its workspace, held the event loop.
-let streamTree: Tree | undefined;
+// An instance's change comes with each entry appended, many a second: its workspace comes from the tree's view, parsed once per write.
 changes.on('change', (id: string) => {
-  if (id === 'tree') streamTree = undefined;
   let w: Workspace | undefined;
   const workspace = () => {
-    if (!w) { const t = streamTree ??= tree(); w = t.workspaces[t.series[instance(id).seriesId].workspace]; }
+    if (!w) { const t = treeView(); w = t.workspaces[t.series[instance(id).seriesId].workspace]; }
     return w;
   };
   for (const on of streams) {
@@ -1049,15 +1121,25 @@ changes.on('change', (id: string) => {
   }
 });
 
+// A 'tree' change reaches every open page at once; each page then asks for its whole sidebar, so its streams wait 1 to 2 s, not
+// all 1 s, spreading what would land together.
+const TREE_SPREAD_MS = 1000;
 function events(me: Me, req: IncomingMessage, res: ServerResponse) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).flushHeaders(); // the page hears it's open at once
   const due = new Map<string, NodeJS.Timeout>(), beat = setInterval(() => res.write(': beat\n\n'), 30_000);
+  const send = (id: string) => {
+    if (due.has(id)) return;
+    due.set(id, setTimeout(() => { due.delete(id); res.write(`data: ${id}\n\n`); }, 1000 + (id === 'tree' ? Math.random() * TREE_SPREAD_MS : 0)));
+  };
   const on = (id: string, workspace: () => Workspace) => {
     if (due.has(id) || (id !== 'tree' && !canSee(me, workspace()))) return;
-    due.set(id, setTimeout(() => { due.delete(id); res.write(`data: ${id}\n\n`); }, 1000));
+    send(id);
   };
+  // What this person has seen refreshes their own pages alone (system.ts see()).
+  const seen = (email: string, id: string) => { if (email === me.email) send(id); };
   streams.add(on);
-  req.on('close', () => { streams.delete(on); clearInterval(beat); for (const t of due.values()) clearTimeout(t); });
+  changes.on('seen', seen);
+  req.on('close', () => { streams.delete(on); changes.off('seen', seen); clearInterval(beat); for (const t of due.values()) clearTimeout(t); });
 }
 
 const text = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : '');
@@ -2272,6 +2354,15 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         ...(k?.low_credit && { low_credit: { remaining: k.remaining!, limit: k.limit, usage: k.usage, reset: k.reset, key: k.key } }),
         ...(creditErr && { credit_error: creditErr }),
       });
+    } else if (url.pathname === '/cache' || url.pathname.startsWith('/cache/')) {
+      if (me.role !== 'admin') throw new HttpError(403, 'admins inspect the caches');
+      if (url.pathname === '/cache' && req.method === 'GET') send(res, 200, cacheReport());
+      else if (url.pathname === '/cache/check' && req.method === 'POST') send(res, 200, await cacheCheck(me, await json(req)));
+      else if (url.pathname === '/cache/verify' && req.method === 'POST') {
+        const differs = [...verifyIndexes(), ...verifyViews()];
+        act(me.email, { op: 'cache verify', differs: differs.length });
+        send(res, 200, { agrees: !differs.length, differs });
+      } else throw new HttpError(404, 'GET /cache, POST /cache/check {email, threshold} or POST /cache/verify');
     } else if (url.pathname === '/capabilities') {
       if (me.role !== 'admin') throw new HttpError(403, 'admins grant capabilities');
       if (req.method === 'PUT') {
