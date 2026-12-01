@@ -2094,16 +2094,16 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         return 'ok';
       }
       if (action === 'close') {
+        mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         if (mine) throw new HttpError(409, 'wait for the run to end');
         if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
-        mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         const allowClose = () => {
           recheckRequest(req);
           mustUnarchived(by, inst.seriesId, who);
+          mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
           const aNow = active.get(inst.seriesId);
           if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
           if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
-          mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         };
         await inst.close(who, { quiet, allow: allowClose });
         cancelWakes([inst.id]);

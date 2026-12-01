@@ -61,6 +61,8 @@ let pageGate: PromiseWithResolvers<void> | undefined;
 let pageSeen: PromiseWithResolvers<void> | undefined;
 let sessionsListGate: PromiseWithResolvers<void> | undefined;
 let sessionsListSeen: PromiseWithResolvers<void> | undefined;
+let createGate: PromiseWithResolvers<void> | undefined;
+let createSeen: PromiseWithResolvers<string> | undefined;
 let openCount = 0;
 let pageVisits = 0;
 let shotGetCount = 0;
@@ -105,6 +107,8 @@ const mockService = createServer(async (req, res) => {
       cdp: [],
       shots,
     });
+    createSeen?.resolve(id);
+    await createGate?.promise;
     return void res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({
       id,
       cdp: `/sessions/${id}/cdp`,
@@ -310,6 +314,8 @@ beforeEach(() => {
   pageSeen = undefined;
   sessionsListGate = undefined;
   sessionsListSeen = undefined;
+  createGate = undefined;
+  createSeen = undefined;
   openCount = 0;
   pageVisits = 0;
   shotGetCount = 0;
@@ -1616,6 +1622,96 @@ test('R9-1: startBrowserReap serializes retries, handles trigger during active r
     assert.equal(readJson<Record<string, unknown>>('browsers.json', {})[id2], undefined, 'published session reclaimed automatically by scheduler');
     assert.equal(remoteSessions.has(id2), false);
   } finally {
+    reapHandle?.stop();
+    if (prevRetry !== undefined) process.env.RF_REAP_RETRY_MS = prevRetry;
+    else delete process.env.RF_REAP_RETRY_MS;
+  }
+});
+
+test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /sessions and recover() waits across reap retries without deadlocking delete', TEST_OPTS, async () => {
+  const { startBrowserReap } = await import('../src/browsers.ts');
+  const { recover, remove } = await import('../src/waker.ts');
+  const prevRetry = process.env.RF_REAP_RETRY_MS;
+  process.env.RF_REAP_RETRY_MS = '25';
+  let reapHandle: { closed?: Promise<unknown>; stop(): void } | undefined;
+  try {
+    // Part A (R10-3): POST /sessions creates a remote session before its HTTP response arrives while reap({ skipLive: true }) runs
+    remoteSessions.set('orphan-r103', { sealed: false, state: null, http: [], cdp: [], shots: [] });
+    createSeen = Promise.withResolvers<string>();
+    createGate = Promise.withResolvers<void>();
+    const instA = makeRunningInstance('r103-create');
+    const bA = new Browsers(instA, 1);
+    const openP = bA.browser('erp');
+    const openingId = await waitWithTimeout(createSeen.promise, 2_000, 'POST /sessions created remote session');
+
+    const rOverlap = await reap({ skipLive: true });
+    await waitWithTimeout(rOverlap.closed, 2_000, 'overlapping reap');
+    assert.equal(rOverlap.failed(), true, 'reap reports deferredConcurrent when overlapping POST /sessions');
+    assert.equal(remoteSessions.has(openingId), true, 'opening session must NOT be deleted as an orphan');
+    assert.equal(remoteSessions.has('orphan-r103'), true, 'unknown remote orphan deferred safely until creates settle');
+
+    createGate.resolve();
+    createGate = undefined;
+    createSeen = undefined;
+    const liveId = await waitWithTimeout(openP, 2_000, 'bA.browser resolved');
+    assert.equal(liveId, openingId);
+    assert.equal(remoteSessions.has(liveId), true, 'live session intact after create completes');
+
+    const rAfter = await reap({ skipLive: true });
+    await waitWithTimeout(rAfter.closed, 2_000, 'post-create reap');
+    assert.equal(rAfter.failed(), false);
+    assert.equal(remoteSessions.has(liveId), true, 'live session still untouched');
+    assert.equal(remoteSessions.has('orphan-r103'), false, 'true orphan reaped once in-flight create settled');
+    await bA.end();
+
+    // Part B (R10-4): restart-cut instance with unpublished browser audit waits across startBrowserReap 503 retries before committing,
+    // while unrelated restart-cut instances commit immediately and deleting a waiting instance never deadlocks.
+    const instWait = makeRunningInstance('r104-wait');
+    const instPlain = makeRunningInstance('r104-plain');
+    const instDel = makeRunningInstance('r104-del');
+    remoteSessions.set('r104-sess-wait', {
+      sealed: false,
+      state: cookieState('r104-salvaged'),
+      http: [{
+        n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+        t: '2026-11-30T10:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+        path: '/r104', url: 'https://erp.example.com/r104', method: 'GET', effectiveMethod: 'GET',
+        methodSource: 'wire', isWrite: false, prefixBytes: 0, bodyComplete: true, decodeComplete: true,
+        completeness: { transport: 'not-read', decode: 'none', extract: 'none' }, actions: [],
+        status: 200, dispatch: 'dispatched',
+      }],
+      cdp: [],
+      shots: [],
+    });
+    remoteSessions.set('r104-sess-del', { sealed: false, state: null, http: [], cdp: [], shots: [] });
+    writeJson('browsers.json', {
+      'r104-sess-wait': { inst: instWait.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
+      'r104-sess-del': { inst: instDel.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
+    });
+
+    capFailStatus = 503;
+    reapHandle = await startBrowserReap();
+    assert.equal(reapHandle.closed, undefined, 'initial probe failed 503 so reap retries in background');
+    recover(reapHandle.closed);
+
+    // Unrelated instance commits promptly without waiting on browser recovery
+    await waitWithTimeout(committed(instPlain.id) ?? Promise.resolve(), 3_000, 'unrelated instance committed immediately');
+    // Deleting an instance whose recovery commit is waiting on browser audits must NOT deadlock
+    await waitWithTimeout(remove(instDel, ALICE, () => ({})), 3_000, 'deleting waiting instance must not deadlock');
+    // instWait has NOT published yet while service is 503
+    assert.equal(existsSync(join(instWait.dir, 'browser', 'run 1 erp.jsonl')), false);
+
+    // Service recovers -> retry publishes browser audit -> instWait recovery commit runs and captures browser/run 1 erp.jsonl!
+    capFailStatus = 0;
+    await waitWithTimeout(committed(instWait.id) ?? Promise.resolve(), 4_000, 'instWait recovery commit after retry');
+    assert.equal(existsSync(join(instWait.dir, 'browser', 'run 1 erp.jsonl')), true);
+    const treeFiles = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: instWait.dir, encoding: 'utf8' });
+    assert.ok(treeFiles.split('\n').includes('browser/run 1 erp.jsonl'), `recovery commit must include browser audit file, got: ${treeFiles}`);
+  } finally {
+    createGate?.resolve();
+    createGate = undefined;
+    createSeen = undefined;
+    capFailStatus = 0;
     reapHandle?.stop();
     if (prevRetry !== undefined) process.env.RF_REAP_RETRY_MS = prevRetry;
     else delete process.env.RF_REAP_RETRY_MS;

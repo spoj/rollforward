@@ -9,7 +9,7 @@ import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, type Snapshot } from './indexes.ts';
 import { act, canSee, changes, readJson, rfDir, tree, type Tree, writeJson } from './system.ts';
 import { asPerson, can, users, type User } from './auth.ts';
-import { hasPendingBrowserAudit, pendingBrowserAuditInsts, purgeBrowserManifests, websitesOf, type Browsers } from './browsers.ts';
+import { hasPendingBrowserAudit, pendingBrowserAuditInsts, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, websitesOf, type Browsers } from './browsers.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
@@ -598,6 +598,7 @@ export async function remove(inst: Instance, by: string, fields: () => Record<st
   delete w.fired[inst.id];
   saveWakes(w);
   const commits = forget(inst.id), deleted = inst.markDeleted(by, fields());
+  releasePendingBrowserAuditWaiters(inst.id);
   act(by, { method: 'POST', path: `/api/instances/${inst.id}/delete`, deleted: `${named(t, inst.seriesId)}/${inst.label}` });
   await Promise.all([...[...retiring].filter(a => a.inst === inst).map(a => a.ended), ...checks.map(c => c.ended), commits]);
   inst.clear();
@@ -1391,7 +1392,9 @@ export function recover(after?: Promise<unknown>) {
       const held = Math.max(inst.log.findLast(e => e.op === 'authority')?.seq ?? 0, inst.log.findLast(e => e.op === 'interrupt')?.seq ?? 0);
       const lease = run.authority as Authority | undefined;
       if (lease?.autonomous && ownerOf(inst).consent?.autonomous && sameAuthority(inst, lease) && (held < run.seq || pending(inst, held).length)) inst.append('server', 'wake', { reason: `A restart cut run ${run.run}; carry on`, from: 'server', cause: done.seq, initiator: run.initiator, authority: lease, recovery: { run: run.run, reason: CUT.restart } });
-      commit(inst.id, AGENT, `Run ${run.run}: ${CUT.restart}`, wait).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
+      const auditWait = waitForPendingBrowserAudits(inst.id);
+      const commitWait = wait && auditWait ? Promise.all([wait, auditWait]) : (auditWait ?? wait);
+      commit(inst.id, AGENT, `Run ${run.run}: ${CUT.restart}`, commitWait).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
     }
     kick(inst);
   }

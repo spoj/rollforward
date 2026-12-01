@@ -71,24 +71,38 @@ async function call(method: string, path: string, body?: unknown, ms?: number) {
   return Buffer.concat(chunks);
 }
 const liveSessions = new Set<string>();
+let inFlightSessionCreates = 0;
+let sessionCreateEpoch = 0;
 export async function browserJson(method: string, path: string, body?: unknown, ms?: number) {
-  let raw: string;
+  const isCreate = method === 'POST' && path === '/sessions';
+  if (isCreate) {
+    inFlightSessionCreates++;
+    sessionCreateEpoch++;
+  }
   try {
-    raw = (await call(method, path, body, ms)).toString();
-  } catch (e) {
-    if (method === 'DELETE' && path.startsWith('/sessions/') && sessionGone(e)) {
+    let raw: string;
+    try {
+      raw = (await call(method, path, body, ms)).toString();
+    } catch (e) {
+      if (method === 'DELETE' && path.startsWith('/sessions/') && sessionGone(e)) {
+        liveSessions.delete(path.slice('/sessions/'.length).split(/[/?]/)[0]);
+      }
+      throw e;
+    }
+    let parsed: any;
+    try { parsed = JSON.parse(raw); } catch { throw new HttpError(502, 'browser service: invalid JSON'); }
+    if (isCreate && parsed && typeof parsed === 'object' && typeof parsed.id === 'string') {
+      liveSessions.add(parsed.id);
+    } else if (method === 'DELETE' && path.startsWith('/sessions/')) {
       liveSessions.delete(path.slice('/sessions/'.length).split(/[/?]/)[0]);
     }
-    throw e;
+    return parsed;
+  } finally {
+    if (isCreate) {
+      inFlightSessionCreates--;
+      sessionCreateEpoch++;
+    }
   }
-  let parsed: any;
-  try { parsed = JSON.parse(raw); } catch { throw new HttpError(502, 'browser service: invalid JSON'); }
-  if (method === 'POST' && path === '/sessions' && parsed && typeof parsed === 'object' && typeof parsed.id === 'string') {
-    liveSessions.add(parsed.id);
-  } else if (method === 'DELETE' && path.startsWith('/sessions/')) {
-    liveSessions.delete(path.slice('/sessions/'.length).split(/[/?]/)[0]);
-  }
-  return parsed;
 }
 // A file in a session's browser, its parts encoded and none . or .., which would lead out of the session to the service's other calls.
 export function files(id: string, path: string) {
@@ -1000,6 +1014,7 @@ export function purgeBrowserManifests(instId: string) {
       lease.release();
     }
   }
+  releasePendingBrowserAuditWaiters(instId);
 }
 
 export function pendingBrowserAuditInsts(): Set<string> {
@@ -1011,6 +1026,49 @@ export function pendingBrowserAuditInsts(): Set<string> {
 }
 
 export const hasPendingBrowserAudit = (instId: string): boolean => pendingBrowserAuditInsts().has(instId);
+
+type AuditWaiter = { sessionIds: Set<string>; resolve: () => void };
+const pendingAuditWaiters = new Map<string, Set<AuditWaiter>>();
+let reapLoopActive = false;
+
+function notifyAuditWaiters(forceAll = false) {
+  if (!pendingAuditWaiters.size) return;
+  const j = forceAll ? undefined : journal();
+  for (const [instId, set] of [...pendingAuditWaiters]) {
+    for (const w of [...set]) {
+      const stillPending = !forceAll && [...w.sessionIds].some(id => {
+        const b = j![id];
+        return Boolean(b?.auditV2 && b.phase !== 'published');
+      });
+      if (!stillPending) {
+        set.delete(w);
+        w.resolve();
+      }
+    }
+    if (!set.size) pendingAuditWaiters.delete(instId);
+  }
+}
+
+export function releasePendingBrowserAuditWaiters(instId: string) {
+  const set = pendingAuditWaiters.get(instId);
+  if (!set) return;
+  pendingAuditWaiters.delete(instId);
+  for (const w of set) w.resolve();
+}
+
+export function waitForPendingBrowserAudits(instId: string): Promise<void> | undefined {
+  if (!process.env.RF_BROWSER_URL || !reapLoopActive) return undefined;
+  const sessionIds = new Set<string>();
+  for (const [id, b] of Object.entries(journal())) {
+    if (b?.auditV2 && b.phase !== 'published' && b.inst === instId) sessionIds.add(id);
+  }
+  if (!sessionIds.size) return undefined;
+  return new Promise<void>(resolve => {
+    let set = pendingAuditWaiters.get(instId);
+    if (!set) pendingAuditWaiters.set(instId, set = new Set());
+    set.add({ sessionIds, resolve });
+  });
+}
 
 const MAX_SHOTS = 120;
 const SAFE_OPEN_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
@@ -1422,6 +1480,7 @@ function forgetSession(id: string) {
   const all = journal();
   delete all[id];
   setJournal(all);
+  notifyAuditWaiters();
 }
 
 function ensurePolicySidecar(inst: Instance, id: string, manifest?: BrowserAuditManifest, decide?: BrowserDecide) {
@@ -1563,6 +1622,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
 
   b.phase = 'published';
   updateJournal(id, { phase: 'published' });
+  notifyAuditWaiters();
   return publishedManifest;
 }
 
@@ -2019,8 +2079,11 @@ export async function reap(opts?: { skipLive?: boolean }) {
     if (e instanceof BrowserIncompatibleError) releaseReapHolds();
     throw e;
   }
+  const createsBefore = inFlightSessionCreates;
+  const createEpochBefore = sessionCreateEpoch;
   const preRemoteJournalIds = new Set(Object.keys(journal()));
   const sessions: { id: string }[] = await browserJson('GET', '/sessions', undefined, 10_000);
+  const createRaced = Boolean(opts?.skipLive && (createsBefore > 0 || inFlightSessionCreates > 0 || sessionCreateEpoch !== createEpochBefore));
   const remoteIds = new Set(sessions.map(o => o.id));
   const postRemoteJournal = journal();
   const left: Record<string, Opened> = {};
@@ -2036,7 +2099,10 @@ export async function reap(opts?: { skipLive?: boolean }) {
   if (opts?.skipLive) {
     for (const id of liveSessions) remoteIds.delete(id);
     for (const id of [...remoteIds]) {
-      if (!left[id] && postRemoteJournal[id]) remoteIds.delete(id);
+      if (!left[id] && (postRemoteJournal[id] || createRaced)) {
+        remoteIds.delete(id);
+        if (!postRemoteJournal[id]) deferredConcurrent = true;
+      }
     }
   }
   const spoolIds = new Set<string>(existsSync(spoolRoot()) ? readdirSync(spoolRoot()).filter(n => SAFE_OPEN_ID_RE.test(n)) : []);
@@ -2148,8 +2214,18 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
   let timer: NodeJS.Timeout | undefined, stopped = false, active = true, rerun = false;
   const baseMs = Math.max(10, Number(process.env.RF_REAP_RETRY_MS ?? 5_000));
   const maxMs = Math.max(baseMs, Number(process.env.RF_REAP_RETRY_MAX_MS ?? 5 * 60_000));
+  const stopLoop = (releaseWaiters: boolean) => {
+    if (scheduleReapRetry === triggerRetry) {
+      scheduleReapRetry = undefined;
+      reapLoopActive = false;
+      if (releaseWaiters) notifyAuditWaiters(true);
+    }
+  };
   const retry = (attempt: number) => {
-    if (stopped || !process.env.RF_BROWSER_URL) return;
+    if (stopped || !process.env.RF_BROWSER_URL) {
+      stopLoop(true);
+      return;
+    }
     clearTimeout(timer);
     timer = setTimeout(async () => {
       timer = undefined;
@@ -2164,7 +2240,7 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
       } catch (e) {
         if (e instanceof BrowserIncompatibleError) {
           releaseReapHolds();
-          if (scheduleReapRetry === triggerRetry) scheduleReapRetry = undefined;
+          stopLoop(true);
           console.error('the browser service is incompatible; stopping reap retries:', e.message);
           return;
         }
@@ -2172,6 +2248,7 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
         retryNext = true;
       } finally {
         active = false;
+        notifyAuditWaiters();
       }
       if (stopped) return;
       if (retryNext) { rerun = false; retry(attempt + 1); }
@@ -2189,14 +2266,16 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
     stopped = true;
     clearTimeout(timer);
     timer = undefined;
-    if (scheduleReapRetry === triggerRetry) scheduleReapRetry = undefined;
+    stopLoop(true);
     releaseReapHolds();
   };
   scheduleReapRetry = triggerRetry;
+  reapLoopActive = true;
   try {
     const r = await reap();
     const done = r.closed.finally(() => {
       active = false;
+      notifyAuditWaiters();
       if (stopped) return;
       if (r.failed() || rerun) { rerun = false; retry(1); }
     });
@@ -2204,7 +2283,7 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
   } catch (e) {
     active = false;
     if (e instanceof BrowserIncompatibleError) {
-      if (scheduleReapRetry === triggerRetry) scheduleReapRetry = undefined;
+      stopLoop(true);
       throw e;
     }
     console.error('the browser service: browsers a restart left open are still open', e);
