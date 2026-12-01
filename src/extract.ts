@@ -20,6 +20,7 @@ export * from './shared/classify.ts'
 export function buildApiRequestDescriptor(opts: {
   connection: string
   connectionType?: 'graph' | 'databricks' | 'service'
+  upstreamBase?: string
   upstreamPathname?: string
   rawDupKeys?: boolean
   mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
@@ -92,6 +93,7 @@ export function buildApiRequestDescriptor(opts: {
     kind: 'http',
     surface: 'api',
     connectionType: opts.connectionType,
+    upstreamBase: opts.upstreamBase,
     upstreamPathname: opts.upstreamPathname,
     rawDupKeys: opts.rawDupKeys,
     mailRecipients: opts.mailRecipients,

@@ -13,6 +13,7 @@ import {
   effectiveAuthority,
   extractSharePointRestSubpath,
   isValidEmailDomain,
+  normalizeServiceUpstreamBase,
   validateSharePointDeleteIds,
   type RequestDescriptor,
   type SafeRequestProjection,
@@ -644,6 +645,7 @@ export function validateAndNormalizeApprovalScope(
   if (secretCheckCandidates.some(containsRawSecret)) {
     throw new HttpError(400, 'execpolicy target must not contain raw secrets or credentials')
   }
+  const serviceUpstreamBase = foundConn?.type === 'service' ? normalizeServiceUpstreamBase(foundConn.url) : undefined
   const targetDigest = computeTargetDigest({
     surface,
     connectionType: connType,
@@ -651,6 +653,7 @@ export function validateAndNormalizeApprovalScope(
     ...(port !== undefined && { port }),
     rawPathname,
     rawSearch,
+    ...(serviceUpstreamBase && { resourceId: serviceUpstreamBase }),
     ...(bodySelector && { bodySelector }),
   })
 

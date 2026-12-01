@@ -835,6 +835,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const { descriptor, methods } = buildApiRequestDescriptor({
         connection: name,
         connectionType,
+        upstreamBase: c?.type === 'service' ? c.url : undefined,
         upstreamPathname,
         rawDupKeys: rawDupKeys || undefined,
         mailRecipients,

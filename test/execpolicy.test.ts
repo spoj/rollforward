@@ -1078,11 +1078,23 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   }, { workspace: 'w', connections: spMountedConns });
   const spMountedDesc = buildApiRequestDescriptor({
     connection: 'sp-api', connectionType: 'service', method: 'POST',
+    upstreamBase: 'http://sp.internal/sites/fin/_api',
     upstreamPathname: "/sites/fin/_api/web/lists/getbytitle('My Docs')/items(7)/recycle()",
     url: new URL("https://sp-api.rf.internal/web/lists/getbytitle('My Docs')/items(7)/recycle()"),
     headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
   }).descriptor;
   assert.equal(engine.evaluate(spMountedDesc, { mode: 'enforce', log: makeApprovedLog(spMountedScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_approved');
+
+  // Remounting the same connection to a different upstream site MUST invalidate the old approval!
+  const spRemountedDesc = buildApiRequestDescriptor({
+    connection: 'sp-api', connectionType: 'service', method: 'POST',
+    upstreamBase: 'http://sp.internal/sites/other/_api',
+    upstreamPathname: "/sites/other/_api/web/lists/getbytitle('My Docs')/items(7)/recycle()",
+    url: new URL("https://sp-api.rf.internal/web/lists/getbytitle('My Docs')/items(7)/recycle()"),
+    headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(spRemountedDesc, { mode: 'enforce', log: makeApprovedLog(spMountedScope), owner: 'alice@demo.test', workspace: 'w' }).action, 'requireApproval');
+  assert.equal(engine.evaluate(spRemountedDesc, { mode: 'enforce', log: makeApprovedLog(spMountedScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_write');
 
   const spMountedIdsScope = validateAndNormalizeApprovalScope({
     action: 'sharepoint_destructive_write', connection: 'sp-api',
@@ -1091,6 +1103,7 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   assert.equal(spMountedIdsScope.host, 'sp-api.rf.internal');
   const spMountedIdsDesc = buildApiRequestDescriptor({
     connection: 'sp-api', connectionType: 'service', method: 'POST',
+    upstreamBase: 'http://sp.internal/sites/fin/_api',
     upstreamPathname: '/sites/fin/_api/web/RecycleBin/DeleteByIds',
     url: new URL('https://sp-api.rf.internal/web/RecycleBin/DeleteByIds'),
     headers: { 'content-type': 'application/json' },

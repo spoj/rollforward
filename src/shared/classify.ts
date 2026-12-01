@@ -296,6 +296,13 @@ export function validateSharePointDeleteIds(
   return { ok: true, ids, bodySelector: JSON.stringify({ op: 'deletebyids', ids }) }
 }
 
+export function normalizeServiceUpstreamBase(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined
+  const u = URL.parse(rawUrl)
+  if (!u) return undefined
+  return `${u.origin}${u.pathname.replace(/\/$/, '')}`
+}
+
 export function extractSharePointRestSubpath(decodedPath: string): string {
   const lower = decodedPath.toLowerCase()
   const apiIdx = lower.indexOf('/_api/')
@@ -1181,6 +1188,7 @@ export type ExtractInput = {
   kind: 'http' | 'upgrade'
   surface?: 'browser' | 'api'
   connectionType?: 'graph' | 'databricks' | 'service'
+  upstreamBase?: string
   upstreamPathname?: string
   rawDupKeys?: boolean
   mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
@@ -1432,6 +1440,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
     const isGraph = input.connectionType === 'graph' || (input.surface === 'api' && isGraphHost)
     const isDatabricks = input.connectionType === 'databricks' || (input.surface === 'api' && input.url.hostname.toLowerCase().endsWith('.azuredatabricks.net'))
     const isService = input.connectionType === 'service'
+    const serviceUpstreamBase = isService ? normalizeServiceUpstreamBase(input.upstreamBase) : undefined
     const upstreamDecodedPath = input.upstreamPathname ? decodePathSegmentsStrict(input.upstreamPathname).decodedPath : decodedPathInfo.decodedPath
     const upstreamDecodedLower = upstreamDecodedPath.toLowerCase()
     const isGraphApiPath = isGraphHost && (decodedLowerPath.startsWith('/v1.0/') || decodedLowerPath.startsWith('/beta/'))
@@ -1455,7 +1464,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           details: {
             hasRequestDigest: Boolean(input.rawHeaders['x-requestdigest']),
             hasIfMatch,
-            targetDigest: input.isWrite ? makeTargetDigest(undefined, undefined, 'sharepoint') : undefined,
+            targetDigest: input.isWrite ? makeTargetDigest(serviceUpstreamBase, undefined, 'sharepoint') : undefined,
           },
           coverage: 'opaque-batch',
         })
@@ -1489,7 +1498,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           destructiveAction: spDestructiveOp || undefined,
           bodySelectionIncomplete: bodySelectionIncomplete || undefined,
           selectedIdCount,
-          targetDigest: input.isWrite && !bodySelectionIncomplete ? makeTargetDigest(undefined, bodySelector, 'sharepoint') : undefined,
+          targetDigest: input.isWrite && !bodySelectionIncomplete ? makeTargetDigest(serviceUpstreamBase, bodySelector, 'sharepoint') : undefined,
           override: input.hdr?.['x-http-method'],
         }
         if (!isDeleteByIdsPath) {
@@ -1773,7 +1782,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
             family: 'e1-ais',
             op: `${rawEndpoint}:${input.effectiveMethod}`,
             resource: input.sanitizedPath,
-            details: input.isWrite ? { targetDigest: makeTargetDigest() } : undefined,
+            details: input.isWrite ? { targetDigest: makeTargetDigest(serviceUpstreamBase) } : undefined,
             coverage: structuredJsonParseFailed ? 'unknown' : defaultCov,
           })
           extractStatus = structuredJsonParseFailed ? 'opaque' : fullyIntact ? 'complete' : 'partial'
@@ -1783,7 +1792,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
             family: 'e1-ais',
             op: `${opaqueEndpoint}:${input.effectiveMethod}`,
             resource: input.sanitizedPath,
-            details: input.isWrite ? { targetDigest: makeTargetDigest() } : undefined,
+            details: input.isWrite ? { targetDigest: makeTargetDigest(serviceUpstreamBase) } : undefined,
             coverage: structuredJsonParseFailed ? 'unknown' : defaultCov,
           })
           extractStatus = structuredJsonParseFailed ? 'opaque' : fullyIntact ? 'complete' : 'partial'
@@ -1810,7 +1819,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         resource: input.sanitizedPath,
         details: {
           hasIfMatch: hasStrongIfMatch(input.rawHeaders) || undefined,
-          targetDigest: input.isWrite ? makeTargetDigest() : undefined,
+          targetDigest: input.isWrite ? makeTargetDigest(serviceUpstreamBase) : undefined,
         },
         coverage: isBinary || structuredJsonParseFailed ? 'partial' : defaultCov,
       })
