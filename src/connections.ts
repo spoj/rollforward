@@ -8,7 +8,7 @@ import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, tree, writeJson } from './system.ts';
 import { recordCost } from './costs.ts';
-import { buildApiRequestDescriptor, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
+import { buildApiRequestDescriptor, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { scanJsonDuplicateKeys } from './shared/redact.ts';
 import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
@@ -715,7 +715,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     // A file's content, PUT …/content, streams on as its bytes, a JSON file's too.
     let raw: Buffer | undefined, lastSeg = '';
     try { lastSeg = decodeURIComponent(url.pathname.split('/').pop() ?? '').toLowerCase(); } catch {}
-    const serviceBasePath = c?.type === 'service' ? (URL.parse(c.url)?.pathname ?? '').replace(/\/$/, '') : '';
+    const serviceUpstreamBase = c?.type === 'service' ? normalizeServiceUpstreamBase(c.url) : undefined;
+    const serviceBasePath = serviceUpstreamBase ? (URL.parse(serviceUpstreamBase)?.pathname ?? '').replace(/\/+$/, '') : '';
     const rawUpstreamPath = serviceBasePath ? `${serviceBasePath}${url.pathname}` : url.pathname;
     let upstreamLower = rawUpstreamPath.toLowerCase();
     try { upstreamLower = decodeURIComponent(rawUpstreamPath).toLowerCase(); } catch {}
@@ -865,7 +866,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const { descriptor, methods } = buildApiRequestDescriptor({
         connection: name,
         connectionType,
-        upstreamBase: c?.type === 'service' ? c.url : undefined,
+        upstreamBase: serviceUpstreamBase,
         upstreamPathname,
         rawDupKeys: rawDupKeys || undefined,
         mailRecipients,
@@ -1002,7 +1003,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     };
     try {
       // A Location where the check lets one go, as a redirect's, is a link for this run before the run can follow it.
-      const answer = await forward(`${c?.type === 'service' ? c.url : upstreams[host] ?? url.origin}${targetPath}${url.search}`, req, res, {
+      const answer = await forward(`${c?.type === 'service' ? (serviceUpstreamBase ?? c.url) : upstreams[host] ?? url.origin}${targetPath}${url.search}`, req, res, {
         auth, body, stripContentEncoding: rewroteEncodedBody, digest, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
         beforeRetry: s === openrouter ? verifyModelKey : undefined,
         location: to => { const l = URL.parse(to); if (l && (redirect === true || l.origin === redirect)) a.links.set(l.href, { name, offer, kind: 'redirect' }); },

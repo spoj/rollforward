@@ -1,14 +1,17 @@
 import { HttpError } from '../store.ts';
+import { normalizeServiceUpstreamBase } from '../shared/classify.ts';
 import type { Type } from '../connections.ts';
 
 export default {
   settings: input => {
-    const url = URL.parse(String(input.url)), paths = String(input.paths ?? '').split(',').map(p => p.trim());
-    if (!url || url.protocol !== 'http:' || url.username || url.password || url.search || url.hash) throw new HttpError(400, 'url: an http address, with no credentials, query or fragment');
+    const rawUrl = String(input.url ?? '').trim();
+    const url = URL.parse(rawUrl), paths = String(input.paths ?? '').split(',').map(p => p.trim());
+    if (!url || url.protocol !== 'http:' || url.username || url.password || url.search || url.hash || /[?#]/.test(rawUrl))
+      throw new HttpError(400, 'url: an http address, with no credentials, query or fragment');
     if (paths.some(p => !p.endsWith('/') || p.startsWith('/') || /[%\\?#\x00-\x1f\x7f]/.test(p) || p.slice(0, -1).split('/').some(s => !s || s === '.' || s === '..')))
       throw new HttpError(400, 'paths: comma-separated relative prefixes ending in /, such as AP/,GL/2026/, with no empty, . or .. part or encoding');
     if (input.key !== undefined && (typeof input.key !== 'string' || !input.key || /[^\x21-\x7e]/.test(input.key))) throw new HttpError(400, 'key: a nonempty bearer key with no whitespace');
-    return { url: url.href.replace(/\/$/, ''), paths: [...new Set(paths)] };
+    return { url: normalizeServiceUpstreamBase(url.href)!, paths: [...new Set(paths)] };
   },
   login: c => ({ id: c.name, kind: 'service', name: `Service ${c.name}`, offers: c.paths.map((p: string) => ({ id: `${c.name}:${p}`, name: `${p} at https://${c.name}.rf.internal/` })) }),
   hosts: c => [`${c.name}.rf.internal`],

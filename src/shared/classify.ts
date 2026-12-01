@@ -300,7 +300,7 @@ export function normalizeServiceUpstreamBase(rawUrl: unknown): string | undefine
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined
   const u = URL.parse(rawUrl)
   if (!u) return undefined
-  return `${u.origin}${u.pathname.replace(/\/$/, '')}`
+  return `${u.origin}${u.pathname.replace(/\/+$/, '')}`
 }
 
 export function extractSharePointRestSubpath(decodedPath: string): string {

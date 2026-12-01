@@ -874,3 +874,38 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     reloadExecPolicyConfig();
   }
 });
+
+test('R6-2: service URL rejects bare ? and # delimiters and forwards via canonical normalized base', async () => {
+  const { readJson } = await import('../src/system.ts');
+  for (const badUrl of ['http://127.0.0.1:9999/base?', 'http://127.0.0.1:9999/base#', 'http://127.0.0.1:9999/base?#']) {
+    await assert.rejects(
+      () => setConnection('bad-svc', { type: 'service', url: badUrl, paths: 'v2/' }, ALICE),
+      /query or fragment/,
+      badUrl,
+    );
+  }
+  // Even if a legacy connections.json entry contains a bare trailing `?`, forwarding must use the canonical base URL (never turning targetPath into a query string).
+  const seenUrls: string[] = [];
+  const srv = createServer((req, res) => {
+    seenUrls.push(req.url ?? '');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  const port = (srv.address() as any).port;
+  const prevConns = readJson<Record<string, any>>('connections.json', {});
+  process.env.RF_SERVICE_KEY_LEGACY_Q = 'legacy-secret-key';
+  try {
+    const legacyConn = { name: 'legacy-q', type: 'service', url: `http://127.0.0.1:${port}/base?`, paths: ['v2/'] };
+    writeJson('connections.json', { ...prevConns, 'legacy-q': { type: 'service', url: legacyConn.url, paths: legacyConn.paths } });
+    logins.saveLogin(ALICE, { ...loginOf(legacyConn), since: '2026-11-01T00:00:00Z' } as never);
+    const { run } = makeRun(['legacy-q:v2/']);
+    const r = await sendViaProxy(run, 'legacy-q.rf.internal', 'GET', '/v2/ping?x=1', {});
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(seenUrls, ['/base/v2/ping?x=1']);
+  } finally {
+    delete process.env.RF_SERVICE_KEY_LEGACY_Q;
+    writeJson('connections.json', prevConns);
+    srv.close();
+  }
+});
