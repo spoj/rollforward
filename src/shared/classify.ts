@@ -744,6 +744,7 @@ const STRUCT_IDENT_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/
 const E1_CONTROL_ID_RE = /^[A-Za-z0-9_.-]{1,32}$/
 const E1_ACTION_RE = /^[A-Za-z][A-Za-z0-9_-]{0,23}$/
 const E1_MUTATING_SCALAR_ACTIONS = new Set(['W', 'C', 'U', 'D'])
+const E1_APPSTACK_LIFECYCLE_ACTIONS = new Set(['OPEN', 'EXECUTE', 'CLOSE'])
 const MAX_E1_NEST_DEPTH = 4
 const DBX_IDENT_RE = /^[A-Za-z0-9_.-]{1,64}$/
 
@@ -797,7 +798,7 @@ function hasE1UnitShape(unit: Record<string, unknown>): boolean {
   let hasDataServiceType = false
   let hasE1Marker = false
   for (const c of containers) {
-    if (hasOwnDefined(c, 'formName') && c.formName !== null) hasFormName = true
+    if ((hasOwnDefined(c, 'formName') && c.formName !== null) || (hasOwnDefined(c, 'formOID') && c.formOID !== null)) hasFormName = true
     if (typeof c.targetName === 'string') hasTargetName = true
     if (typeof c.dataServiceType === 'string') hasDataServiceType = true
     if (
@@ -855,6 +856,7 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
   const mutatingForms = new Set<string>()
   const allFormNames: string[] = []
   const scalarActionValues: string[] = []
+  const lifecycleActionValues: string[] = []
   const emittedFormActions: Array<Record<string, string>> = []
   let formActionsTotal = 0
   let sawFormActionsField = false
@@ -866,6 +868,7 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
     const containers = collectE1Containers(unit, () => { malformedE1Action = true })
     let hasUsableField = false
     const unitFormNames: string[] = []
+    const unitFormOids: string[] = []
     for (const c of containers) {
       for (const fk of ['formName', 'targetName'] as const) {
         if (hasOwnDefined(c, fk) && c[fk] !== null) {
@@ -878,24 +881,45 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
           }
         }
       }
+      if (hasOwnDefined(c, 'formOID') && c.formOID !== null) {
+        if (typeof c.formOID === 'string' && c.formOID.trim()) {
+          const ident = validateStructuralIdent(c.formOID, STRUCT_IDENT_RE)
+          if (ident) { unitFormOids.push(ident); hasUsableField = true }
+          else malformedE1Action = true
+        } else {
+          malformedE1Action = true
+        }
+      }
       if (!verIdent) verIdent = validateStructuralIdent(c.version, STRUCT_IDENT_RE)
       if (!targetTypeIdent) targetTypeIdent = validateStructuralIdent(c.targetType, STRUCT_IDENT_RE)
       if (!dsTypeIdent) dsTypeIdent = validateStructuralIdent(c.dataServiceType, STRUCT_IDENT_RE)
     }
     const uniqueUnitForms = [...new Set(unitFormNames)]
-    if (uniqueUnitForms.length > 1) malformedE1Action = true
-    const unitForm = uniqueUnitForms.length === 1 ? uniqueUnitForms[0] : undefined
+    const uniqueUnitOids = [...new Set(unitFormOids)]
+    if (uniqueUnitForms.length > 1 || uniqueUnitOids.length > 1) malformedE1Action = true
+    const unitForm =
+      uniqueUnitForms.length === 1
+        ? uniqueUnitForms[0]
+        : uniqueUnitForms.length === 0 && uniqueUnitOids.length === 1
+          ? uniqueUnitOids[0]
+          : undefined
     if (unitForm) allFormNames.push(unitForm)
 
     const unitScalars: string[] = []
+    const unitLifecycleActions: string[] = []
     for (const c of containers) {
       for (const k of ['action', 'formServiceAction'] as const) {
         if (hasOwnDefined(c, k) && c[k] !== null) {
           if (typeof c[k] === 'string' && (c[k] as string).trim()) {
             const v = (c[k] as string).trim()
             if (!validateStructuralIdent(v, E1_ACTION_RE)) malformedE1Action = true
-            unitScalars.push(v)
-            scalarActionValues.push(v)
+            if (endpoint === 'appstack' && c === unit && k === 'action' && E1_APPSTACK_LIFECYCLE_ACTIONS.has(v.toUpperCase())) {
+              unitLifecycleActions.push(v)
+              lifecycleActionValues.push(v)
+            } else {
+              unitScalars.push(v)
+              scalarActionValues.push(v)
+            }
             hasUsableField = true
           } else {
             malformedE1Action = true
@@ -919,17 +943,29 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
             }
             const item: Record<string, string> = {}
             const rawCmd = a.command
-            if (!hasOwnDefined(a, 'command') && isPlainRecord(a.gridAction)) {
-              unitMutates = true
-              hasMutatingFormAction = true
-              hasUsableField = true
-              if (idx < 32) {
-                item.command = 'GridAction'
-                const gid = validateStructuralIdent(a.gridAction.gridID, E1_CONTROL_ID_RE, true)
-                if (gid) item.controlID = gid
-                emittedFormActions.push(item)
+            const hasCmd = hasOwnDefined(a, 'command') && rawCmd !== null
+            const hasGrid = hasOwnDefined(a, 'gridAction') && a.gridAction !== null
+            if (hasGrid && !hasCmd) {
+              if (!isPlainRecord(a.gridAction)) {
+                malformedE1Action = true
+                if (idx < 32) emittedFormActions.push({ command: 'unknown' })
+              } else {
+                unitMutates = true
+                hasMutatingFormAction = true
+                hasUsableField = true
+                if (idx < 32) {
+                  item.command = 'GridAction'
+                  const gid = validateStructuralIdent(a.gridAction.gridID, E1_CONTROL_ID_RE, true)
+                  if (gid) item.controlID = gid
+                  emittedFormActions.push(item)
+                }
               }
             } else {
+              if (hasGrid) {
+                malformedE1Action = true
+                unitMutates = true
+                hasMutatingFormAction = true
+              }
               if (typeof rawCmd !== 'string' || !rawCmd.trim()) {
                 malformedE1Action = true
               } else {
@@ -965,6 +1001,9 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
       ) {
         hasUsableField = true
       }
+    }
+    if (unitLifecycleActions.some(s => s.toUpperCase() === 'CLOSE') && unitMutates) {
+      conflictingActions = true
     }
     if (unitMutates) {
       if (unitForm) mutatingForms.add(unitForm)
@@ -1013,7 +1052,7 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
     mutatingFormsBytes += added
   }
   const mutatingScalar = scalarActionValues.find(s => E1_MUTATING_SCALAR_ACTIONS.has(s.toUpperCase()))
-  const actIdent = validateStructuralIdent(mutatingScalar ?? scalarActionValues[0], E1_ACTION_RE)
+  const actIdent = validateStructuralIdent(mutatingScalar ?? scalarActionValues[0] ?? lifecycleActionValues[0], E1_ACTION_RE)
   const details: Record<string, unknown> = {
     ...(primaryForm && { formName: primaryForm }),
     ...(emittedMutatingForms.length > 0 && { mutatingForms: emittedMutatingForms }),

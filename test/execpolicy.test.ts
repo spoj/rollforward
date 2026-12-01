@@ -1337,6 +1337,75 @@ test('B-05: E1 AIS blocks whitespace-padded commands, non-identifier commands, n
 
   const closeAppstack = mkE1('/jderest/v2/appstack', { action: 'close', stackId: 1, stateId: 2 });
   assert.equal(stage1(closeAppstack.safe, () => undefined, { mode: 'shadow' }).action, 'allow');
+
+  // 7. Mixed command + gridAction on the same formActions item MUST fail closed (never bypassed as non-mutating!), while command: null + gridAction stays approvable
+  const mixedGrid = mkE1('/jderest/v2/formservice', {
+    formName: 'P0411_W0411A',
+    formServiceAction: 'R',
+    formActions: [{ command: 'SetQBEValue', controlID: '1[19]', value: '1', gridAction: { gridID: '1', gridRowInsertEvents: [{ gridColumnEvents: [] }] } }],
+  });
+  assert.equal(mixedGrid.safe.actions[0].details?.hasMutatingFormAction, true);
+  assert.equal(mixedGrid.safe.actions[0].details?.malformedE1Action, true);
+  assert.equal(stage1(mixedGrid.safe, () => undefined, { mode: 'enforce' }).action, 'deny');
+  assert.equal(stage1(mixedGrid.safe, () => undefined, { mode: 'enforce' }).ruleId, 'e1_ais_ambiguous_or_malformed');
+
+  const nullCmdGrid = mkE1('/jderest/v2/formservice', {
+    formName: 'P0411_W0411A',
+    formServiceAction: 'R',
+    formActions: [{ command: null, gridAction: { gridID: '1', gridRowInsertEvents: [{ gridColumnEvents: [] }] } }],
+  });
+  assert.equal(nullCmdGrid.safe.actions[0].details?.hasMutatingFormAction, true);
+  assert.equal(nullCmdGrid.safe.actions[0].details?.malformedE1Action, undefined);
+  assert.equal(stage1(nullCmdGrid.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_write');
+
+  // 8. Standard JDE AppStack open (lifecycle action + formServiceAction) and execute (actionRequest.formOID) work cleanly; close + mutation stays denied
+  const openRead = mkE1('/jderest/v2/appstack', {
+    action: 'open',
+    formRequest: { formName: 'P0411_W0411A', version: 'ZJDE0001', formServiceAction: 'R', returnControlIDs: '1[19,20]' },
+  });
+  assert.equal(openRead.safe.actions[0].details?.conflictingActions, undefined);
+  assert.equal(stage1(openRead.safe, () => undefined, { mode: 'shadow' }).action, 'allow');
+
+  const openWrite = mkE1('/jderest/v2/appstack', {
+    action: 'open',
+    formRequest: { formName: 'P0411_W0411A', version: 'ZJDE0001', formServiceAction: 'W' },
+  });
+  assert.equal(openWrite.safe.actions[0].details?.conflictingActions, undefined);
+  assert.deepEqual(openWrite.safe.actions[0].details?.mutatingForms, ['P0411_W0411A']);
+  assert.equal(stage1(openWrite.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_write');
+  assert.equal(stage1(openWrite.safe, () => ({ approvalRef: 'c2' }), { mode: 'shadow' }).ruleId, 'e1_ais_write_approved');
+
+  const execOid = mkE1('/jderest/v2/appstack', {
+    action: 'execute',
+    stackId: 1,
+    stateId: 2,
+    actionRequest: { formOID: 'W0411A', formActions: [{ command: 'DoAction', controlID: '12' }] },
+  });
+  assert.equal(execOid.safe.actions[0].details?.unattributedMutation, undefined);
+  assert.equal(execOid.safe.actions[0].details?.malformedE1Action, undefined);
+  assert.deepEqual(execOid.safe.actions[0].details?.mutatingForms, ['W0411A']);
+  assert.equal(stage1(execOid.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_write');
+  const oidScope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'W0411A', connection: 'erp', host: 'erp.example.com' }, { workspace: 'w' });
+  const oidLog: Entry[] = [
+    { seq: 1, at: '2026-12-01T00:00:00Z', by: 'alice@demo.test', op: 'create' },
+    { seq: 2, at: '2026-12-01T00:00:01Z', by: 'agent', op: 'comment', ask: 'proposal', execpolicy: oidScope },
+    { seq: 3, at: '2026-12-01T00:00:02Z', by: 'alice@demo.test', op: 'signoff', on: 2 },
+  ];
+  assert.equal(findCurrentEpochApproval(oidLog, { owner: 'alice@demo.test', workspace: 'w', safe: execOid.safe }).approved, true);
+
+  const closeMutate = mkE1('/jderest/v2/appstack', {
+    action: 'close',
+    formRequest: { formName: 'P0411_W0411A', formServiceAction: 'W' },
+  });
+  assert.equal(stage1(closeMutate.safe, () => undefined, { mode: 'shadow' }).action, 'deny');
+  assert.equal(stage1(closeMutate.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_ambiguous_or_malformed');
+
+  const spoofAppstack = mkE1('/jderest/v2/appstack', {
+    action: 'R',
+    formRequest: { formName: 'P0411_W0411A', formServiceAction: 'W' },
+  });
+  assert.equal(stage1(spoofAppstack.safe, () => undefined, { mode: 'shadow' }).action, 'deny');
+  assert.equal(stage1(spoofAppstack.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_ambiguous_or_malformed');
 });
 
 test('B-14, B-15, B-16, B-17, B-38: path redaction bypass, unparseable URL fallback, pre-truncation header scrub, valueless form keys, and prototype-safe body shapes', () => {
