@@ -434,6 +434,25 @@ test('HTTP API: auth matrix (owner, admin, non-owner workspace manager, collabor
   const scriptPosts = logLines.filter(e => e.path === versionsPath && e.method === 'POST');
   assert.equal(scriptPosts.length, 3);
   for (const e of scriptPosts) assert.equal('files' in (e.body ?? {}), false);
+
+  // Granting `publish` lets a visible collaborator push & roll back, while an outsider with `publish` still gets 404
+  assert.equal((await req(admin, '/capabilities', 'PUT', { cap: 'publish', add: [collab.email, outsider.email] })).status, 200);
+  try {
+    const pubPush = await req(collab, versionsPath, 'POST', { base: 3, files: { 'start.sh': b64('#!/bin/sh\necho pub\n') } });
+    assert.equal(pubPush.status, 200, pubPush.text);
+    assert.equal(pubPush.json.version, 4);
+    assert.equal(pubPush.json.by, collab.email);
+    assert.equal((await req(outsider, versionsPath, 'POST', { base: 4, files: { 'start.sh': b64('nope') } })).status, 404);
+    // Roll back to v1 as publisher -> v5, then restore state cleanly
+    const pubRb = await req(collab, versionsPath, 'POST', { base: 4, from: 1 });
+    assert.equal(pubRb.status, 200, pubRb.text);
+    assert.equal(pubRb.json.version, 5);
+    assert.equal(pubRb.json.from, 1);
+  } finally {
+    assert.equal((await req(admin, '/capabilities', 'PUT', { cap: 'publish', remove: [collab.email, outsider.email] })).status, 200);
+  }
+  // Once `publish` is revoked, collaborator is refused again (403)
+  assert.equal((await req(collab, versionsPath, 'POST', { base: 5, files: { 'start.sh': b64('revoked') } })).status, 403);
 });
 
 test('HTTP API: archived series and archived workspace reject writes (409) while allowing reads (200)', async () => {
@@ -444,8 +463,8 @@ test('HTTP API: archived series and archived workspace reject writes (409) while
   assert.equal((await req(owner, `/api/series/${sid}`, 'PUT', { archived: true })).status, 200);
   assert.equal((await req(collab, versionsPath)).status, 200);
   assert.equal((await req(collab, `${versionsPath}/live`)).status, 200);
-  assert.equal((await req(owner, versionsPath, 'POST', { base: 3, files: { 'x.sh': b64('x') } })).status, 409);
-  assert.equal((await req(admin, versionsPath, 'POST', { base: 3, files: { 'x.sh': b64('x') } })).status, 409);
+  assert.equal((await req(owner, versionsPath, 'POST', { base: 5, files: { 'x.sh': b64('x') } })).status, 409);
+  assert.equal((await req(admin, versionsPath, 'POST', { base: 5, files: { 'x.sh': b64('x') } })).status, 409);
 
   // Restore series
   assert.equal((await req(owner, `/api/series/${sid}`, 'PUT', { archived: false })).status, 200);
@@ -453,8 +472,8 @@ test('HTTP API: archived series and archived workspace reject writes (409) while
   // Archive workspace
   assert.equal((await req(wsMgr, '/api/workspaces/1b3031035ff6', 'PUT', { archived: true })).status, 200);
   assert.equal((await req(collab, versionsPath)).status, 200);
-  assert.equal((await req(owner, versionsPath, 'POST', { base: 3, files: { 'x.sh': b64('x') } })).status, 409);
-  assert.equal((await req(admin, versionsPath, 'POST', { base: 3, files: { 'x.sh': b64('x') } })).status, 409);
+  assert.equal((await req(owner, versionsPath, 'POST', { base: 5, files: { 'x.sh': b64('x') } })).status, 409);
+  assert.equal((await req(admin, versionsPath, 'POST', { base: 5, files: { 'x.sh': b64('x') } })).status, 409);
 
   // Restore workspace
   assert.equal((await req(wsMgr, '/api/workspaces/1b3031035ff6', 'PUT', { archived: false })).status, 200);
@@ -499,17 +518,17 @@ test('HTTP API: --verify-only allows GET reads and blocks POST writes without mu
   const sid = 'serbank00001';
   const rVersions = await vreq(`/api/series/${sid}/scripts/versions`);
   assert.equal(rVersions.status, 200);
-  assert.equal((await rVersions.json()).length, 3);
+  assert.equal((await rVersions.json()).length, 5);
 
   const rLive = await vreq(`/api/series/${sid}/scripts/versions/live`);
   assert.equal(rLive.status, 200);
-  assert.equal((await rLive.json()).version, 3);
+  assert.equal((await rLive.json()).version, 5);
 
   const rOne = await vreq(`/api/series/${sid}/scripts/versions/1`);
   assert.equal(rOne.status, 200);
   assert.equal((await rOne.json()).version, 1);
 
-  const rPost = await vreq(`/api/series/${sid}/scripts/versions`, 'POST', { base: 3, files: { 'x.sh': b64('x') } });
+  const rPost = await vreq(`/api/series/${sid}/scripts/versions`, 'POST', { base: 5, files: { 'x.sh': b64('x') } });
   assert.equal(rPost.status, 503);
 
   assert.deepEqual(snapshotFiles(verifyRoot), before, '--verify-only must not mutate disk');

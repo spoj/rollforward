@@ -2285,7 +2285,7 @@ async function skillsRoute(me: Me, req: IncomingMessage, res: ServerResponse, ur
 }
 
 // Series scripts: versioned bundles per series, stored outside series/<id>/. Anyone who sees the series' workspace reads them;
-// only the series owner or an admin pushes or rolls back versions (with optimistic concurrency on base).
+// only the series owner, an admin, or a publisher (`publish` capability) who sees the workspace pushes or rolls back versions (with optimistic concurrency on base).
 async function seriesScriptsRoute(me: Me, req: IncomingMessage, res: ServerResponse, url: URL) {
   const segs = url.pathname.split('/').slice(2);
   if (segs.length < 4 || segs.length > 5 || segs[0] !== 'series' || segs[2] !== 'scripts') throw new HttpError(404, 'not found');
@@ -2312,8 +2312,8 @@ async function seriesScriptsRoute(me: Me, req: IncomingMessage, res: ServerRespo
   if (shutInitial) throw new HttpError(409, `${shutInitial.name} is archived: nothing in it changes until it's restored`);
   mustKeepNotes(sid, s);
   const settingsInitial = seriesSettings(seriesDir(sid));
-  if (me.role !== 'admin' && settingsInitial.owner !== me.email) {
-    throw new HttpError(403, `only the series owner${settingsInitial.owner ? `, ${settingsInitial.owner},` : ''} or an admin can push series scripts`);
+  if (!can(me, 'publish') && settingsInitial.owner !== me.email) {
+    throw new HttpError(403, `only the series owner${settingsInitial.owner ? `, ${settingsInitial.owner},` : ''} or a publisher can push series scripts`);
   }
   const payload = await json(req);
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -2332,8 +2332,8 @@ async function seriesScriptsRoute(me: Me, req: IncomingMessage, res: ServerRespo
     if (shut) throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
     mustKeepNotes(sid, cur);
     const settings = seriesSettings(seriesDir(sid));
-    if (who.role !== 'admin' && settings.owner !== who.email) {
-      throw new HttpError(403, `only the series owner${settings.owner ? `, ${settings.owner},` : ''} or an admin can push series scripts`);
+    if (!can(who, 'publish') && settings.owner !== who.email) {
+      throw new HttpError(403, `only the series owner${settings.owner ? `, ${settings.owner},` : ''} or a publisher can push series scripts`);
     }
     const meta = hasFrom
       ? rollbackSeriesScripts(sid, payload.from, who.email, payload.base)
