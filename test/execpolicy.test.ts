@@ -389,6 +389,76 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(dUnguarded.action, 'escalate');
   assert.equal(dUnguarded.ruleId, 'unguarded_overwrite_no_if_match');
 
+  // S5: Truncated >64 KiB service:* streams are allowed while duplicate keys, not-read, DELETE, ambiguous paths, and /jderest/ remain protected
+  const svcBinTrunc = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 24, method: 'PUT',
+    url: new URL('https://dms.rf.internal/ftp/LFS/report.pdf'),
+    headers: { 'content-type': 'application/pdf', 'content-length': '300000' },
+    rawBody: Buffer.from('%PDF-1.4\n' + 'x'.repeat(1024)),
+    bodyComplete: false, transport: 'truncated', transportReasons: ['prefix-only'],
+  }).descriptor;
+  const dSvcBin = evaluateStage1(svcBinTrunc.safe, 'enforce', { approved: false });
+  assert.equal(dSvcBin.action, 'allow');
+  assert.equal(dSvcBin.ruleId, 'allow_service_stream');
+
+  const svcJsonTrunc = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 25, method: 'POST',
+    url: new URL('https://dms.rf.internal/AP/batch'),
+    headers: { 'content-type': 'application/json', 'content-length': '300000' },
+    rawBody: Buffer.from('{"rows":[' + '{"a":1},'.repeat(200)),
+    bodyComplete: false, transport: 'truncated', transportReasons: ['prefix-only'],
+  }).descriptor;
+  const dSvcJson = evaluateStage1(svcJsonTrunc.safe, 'enforce', { approved: false });
+  assert.equal(dSvcJson.action, 'allow');
+  assert.equal(dSvcJson.ruleId, 'allow_service_stream');
+
+  const svcDupKeys = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 26, method: 'POST',
+    url: new URL('https://dms.rf.internal/AP/batch'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from('{"a":1,"a":2}'),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(evaluateStage1(svcDupKeys.safe, 'enforce', { approved: false }).ruleId, 'write_duplicate_json_keys');
+  assert.equal(evaluateStage1(svcDupKeys.safe, 'enforce', { approved: false }).action, 'deny');
+
+  const svcNotRead = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 27, method: 'PUT',
+    url: new URL('https://dms.rf.internal/ftp/LFS/slow.pdf'),
+    headers: { 'content-type': 'application/pdf', 'content-length': '300000' },
+    rawBody: undefined, bodyComplete: false, transport: 'not-read', transportReasons: ['prefix-timeout'],
+  }).descriptor;
+  assert.equal(evaluateStage1(svcNotRead.safe, 'enforce', { approved: false }).ruleId, 'write_body_not_inspected');
+  assert.equal(evaluateStage1(svcNotRead.safe, 'enforce', { approved: false }).action, 'deny');
+
+  const svcDelTrunc = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 28, method: 'DELETE',
+    url: new URL('https://dms.rf.internal/ftp/LFS/old.pdf'),
+    headers: { 'content-length': '100000' },
+    rawBody: Buffer.from('x'.repeat(1024)),
+    bodyComplete: false, transport: 'truncated',
+  }).descriptor;
+  assert.equal(evaluateStage1(svcDelTrunc.safe, 'enforce', { approved: false }).ruleId, 'http_delete');
+  assert.equal(evaluateStage1(svcDelTrunc.safe, 'enforce', { approved: false }).action, 'requireApproval');
+
+  const svcAmbigPath = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 29, method: 'PUT',
+    url: new URL('https://dms.rf.internal/ftp/%252e%252e/x.pdf'),
+    headers: { 'content-type': 'application/pdf', 'content-length': '300000' },
+    rawBody: Buffer.from('%PDF-1.4\n' + 'x'.repeat(1024)),
+    bodyComplete: false, transport: 'truncated',
+  }).descriptor;
+  assert.equal(evaluateStage1(svcAmbigPath.safe, 'enforce', { approved: false }).action, 'deny');
+
+  const svcJderestTrunc = buildApiRequestDescriptor({
+    connection: 'erp', connectionType: 'service', seq: 30, method: 'POST',
+    url: new URL('https://erp.rf.internal/jderest/v2/formservice'),
+    headers: { 'content-type': 'application/json', 'content-length': '300000' },
+    rawBody: Buffer.from('{"formName":"P0411_W0411A","formServiceAction":"W","pad":"' + 'x'.repeat(1024)),
+    bodyComplete: false, transport: 'truncated',
+  }).descriptor;
+  assert.notEqual(evaluateStage1(svcJderestTrunc.safe, 'enforce', { approved: false }).action, 'allow');
+
   // Current-epoch approval check: structured scope, workspace binding, owner authority, and single-use consumption
   const mailObj1 = { message: { toRecipients: [{ emailAddress: { address: 'cfo@acme.test' } }] } };
   const mailDesc = buildApiRequestDescriptor({

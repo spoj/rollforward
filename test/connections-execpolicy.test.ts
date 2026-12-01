@@ -1,5 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -298,18 +299,32 @@ test('enforce mode blocks unapproved sendMail / DROP / method-override downgrade
   assert.match(r3c.text.trim(), /^blocked by policy: write_duplicate_json_keys \(decisionId=[0-9a-f-]+\)$/);
   assert.equal(writeUpstreamHits, hits0 + 1, 'duplicate-key JSON blocked before upstream dial');
 
+  // 3c-2. S5: >64 KiB binary PUT to service connection streams cleanly in enforce mode with exact bytes and sha256!
+  const bigPdf = '%PDF-1.4\n' + 'B'.repeat(300 * 1024);
+  const expectedSha = createHash('sha256').update(bigPdf, 'latin1').digest('hex');
+  const r3c2 = await sendViaProxy(run, 'erp.rf.internal', 'PUT', '/AP/report.pdf', { 'content-type': 'application/pdf' }, bigPdf);
+  assert.equal(r3c2.status, 200);
+  assert.equal(writeUpstreamHits, hits0 + 2);
+  assert.equal(lastWriteLength, bigPdf.length, 'upstream received exact 300 KiB PDF length');
+  assert.equal(lastWriteBody, bigPdf, 'upstream received exact 300 KiB PDF bytes');
+  const pdfCall = entries.findLast(e => e.op === 'call' && e.name === 'erp')!;
+  assert.equal((pdfCall.policy as any).action, 'allow');
+  assert.equal((pdfCall.policy as any).ruleId, 'allow_service_stream');
+  assert.equal(pdfCall.sha256, expectedSha);
+  assert.equal(pdfCall.size, bigPdf.length);
+
   // 3d. PrefixReader: Graph PUT .../content WITHOUT If-Match -> blocked (unguarded_overwrite_no_if_match), 0 write upstream hits!
   const r3d = await sendViaProxy(run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'binary-file-payload');
   assert.equal(r3d.status, 403);
   assert.equal(r3d.headers.get('connection'), 'close');
   assert.equal(JSON.parse(r3d.text).error.ruleId, 'unguarded_overwrite_no_if_match');
-  assert.equal(writeUpstreamHits, hits0 + 1);
+  assert.equal(writeUpstreamHits, hits0 + 2);
 
   // 3e. PrefixReader: Graph PUT .../content WITH If-Match -> allowed and full body received upstream!
   const filePayload = 'PK\x03\x04excel-content-bytes-12345';
   const r3e = await sendViaProxy(run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream', 'if-match': '"etag-1"' }, filePayload);
   assert.equal(r3e.status, 200);
-  assert.equal(writeUpstreamHits, hits0 + 2);
+  assert.equal(writeUpstreamHits, hits0 + 3);
   assert.equal(lastWriteBody, filePayload, 'full binary payload streamed upstream after PrefixReader allow');
 
   // 4. Unrelated prose proposal signed by viewer does NOT unlock sendMail!
@@ -319,7 +334,7 @@ test('enforce mode blocks unapproved sendMail / DROP / method-override downgrade
     message: { subject: 'Sneaky', toRecipients: [{ emailAddress: { address: 'a@b.test' } }] },
   }));
   assert.equal(r4Unrel.status, 403);
-  assert.equal(writeUpstreamHits, hits0 + 2);
+  assert.equal(writeUpstreamHits, hits0 + 3);
 
   // 5. Scoped single-use owner signoff unlocks matching sendMail ONCE and denies different domain or 2nd sendMail!
   const prop = inst.append('agent', 'comment', {
@@ -339,7 +354,7 @@ test('enforce mode blocks unapproved sendMail / DROP / method-override downgrade
     message: { subject: 'Approved', toRecipients: [{ emailAddress: { address: 'a@b.test' } }] },
   }));
   assert.equal(r5Ok.status, 200);
-  assert.equal(writeUpstreamHits, hits0 + 3);
+  assert.equal(writeUpstreamHits, hits0 + 4);
   const okCall = entries.findLast(e => e.op === 'call')!;
   assert.equal((okCall.policy as any).action, 'allow');
   assert.equal((okCall.policy as any).approvalRef, `c${prop.seq}`);
@@ -349,7 +364,7 @@ test('enforce mode blocks unapproved sendMail / DROP / method-override downgrade
     message: { subject: 'Second send', toRecipients: [{ emailAddress: { address: 'a@b.test' } }] },
   }));
   assert.equal(r5Replay.status, 403);
-  assert.equal(writeUpstreamHits, hits0 + 3, 'consumed approval cannot unlock a 2nd send');
+  assert.equal(writeUpstreamHits, hits0 + 4, 'consumed approval cannot unlock a 2nd send');
 });
 
 test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), If-Match:*, SharePoint uploadSession chunk, and atomic 5-parallel single-use approval', async () => {

@@ -965,8 +965,19 @@ export function stage1(
 
   // 6. Integrity/completeness and unknown Graph/Databricks writes
   if (safe.isWrite) {
+    const hasOpaquePayload = safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')
+    if (
+      !hasOpaquePayload &&
+      bodyIntegrityFailureRule === 'write_incomplete_body' &&
+      safe.completeness.transport === 'truncated' &&
+      safe.completeness.decode !== 'error' &&
+      safe.actions.length > 0 &&
+      safe.actions.every(a => a.family === 'service' && a.op.startsWith('service:'))
+    ) {
+      return make('allow', 'allow_service_stream')
+    }
     if (bodyIntegrityFailureRule) return make('deny', bodyIntegrityFailureRule)
-    if (safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')) {
+    if (hasOpaquePayload) {
       return make('deny', 'write_opaque_payload')
     }
     if (safe.actions.some(a => a.family === 'graph' && !KNOWN_ALLOWED_GRAPH_OPS.has(a.op))) {
