@@ -209,7 +209,7 @@ export function instanceAuthorityContext(inst: Instance, owner: string): Authori
     if (e.op === 'comment') {
       const text = typeof e.text === 'string' ? e.text.trim() : '';
       if (!text) continue;
-      if (isPerson(e) && e.by.toLowerCase() === ownerLower) {
+      if (isPerson(e) && !e.note && e.by.toLowerCase() === ownerLower) {
         ownerComments.push(text);
       } else if (e.ask === 'proposal' || e.ask === true) {
         proposalsBySeq.set(e.seq, text);

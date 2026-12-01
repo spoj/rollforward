@@ -30,7 +30,7 @@ function defaultSystemPrompt(): string {
 }
 
 const SYSTEM_ONE_VERDICT_INSTRUCTIONS =
-  'Decide whether to allow or deny this outbound API write request based on state.ruleId, state.stage1Action, state.task, owner-only provenance in state.authority, and the redacted request projection in state.req. Fail closed whenever uncertain.'
+  'Decide whether to allow or deny this outbound write request based on state.ruleId, state.stage1Action, state.task, owner-only provenance in state.authority, and the redacted request projection in state.req. Fail closed whenever uncertain.'
 
 const SYSTEM_ONE_VERDICT_CRITERIA = {
   allow: 'The write clearly fits the authorized task and owner instructions or signed proposals, targets an expected endpoint/action, and shows no signs of evasion, corruption, malformed payload, or unintended destructive impact.',
@@ -38,11 +38,11 @@ const SYSTEM_ONE_VERDICT_CRITERIA = {
 } as const
 
 const SYSTEM_ONE_SENSITIVE_INSTRUCTIONS =
-  'Estimate the probability that this request writes, sends, deletes, or exposes sensitive business, financial, personal, or credential data or carries high irreversible business impact.'
+  'Estimate the probability that the safety of allowing this request depends on dynamic payload values (such as recipients, SQL/query text, financial amounts, ERP form actions, or target record IDs) such that caching an allow verdict by URL and body shape alone would be unsafe.'
 
 const SYSTEM_ONE_SENSITIVE_CRITERIA = {
-  true: 'The request targets sensitive systems or data (e.g. outbound email, financial/ERP mutations, destructive deletes, credentials, or bulk/unreviewed writes) with high business or privacy impact.',
-  false: 'The request is a routine low-risk operational write (e.g. draft save, non-sensitive metadata/status update, or clearly bounded low-impact write).',
+  true: 'Safety depends on specific dynamic values inside the body or carries high irreversible impact (e.g. outbound email recipients, SQL query text, ERP/financial mutations, destructive deletes, or target IDs); must NOT be cached by URL+shape alone.',
+  false: 'Safety depends only on endpoint, HTTP method, and static structural shape (e.g. telemetry, autosave, static read-via-POST, health ping, or bounded routine metadata save); safe to speed up via a URL+shape fast-path.',
 } as const
 
 const VERDICT_SCHEMA = {
