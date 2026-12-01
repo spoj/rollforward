@@ -155,7 +155,8 @@ test('website selection retains setup-only grant gating and no implicit grant re
 });
 
 test('historical agent identity follows immutable run.runner, never current owner or creator', () => {
-  const source = code.slice(code.indexOf('const called ='), code.indexOf('// An instance by its label now'));
+  const index = code.slice(code.indexOf('let logIx = null;'), code.indexOf('// A copy, which earlier versions made'));
+  const source = index + code.slice(code.indexOf('const called ='), code.indexOf('// An instance by its label now'));
   const html = runInNewContext(`${source}\nactor('agent', '2026-11-03', 1)`, {
     me: { email: owner, names: {} }, esc: (x: string) => x,
     data: { owner: { by: owner }, log: [

@@ -3064,6 +3064,73 @@ test('the panes read a long log once a render, not once an item, in tiles and in
   assert.deepEqual(result.shown, { outcomes: 10, sent: 14, v2: 8 });
 });
 
+// The audit named each line's actor by scanning the log for its run, and each call's verdict by scanning it for its decision; the
+// conversation scanned it for each comment's reactions and each run's end. The same long log, read a few times a render, not once a line.
+test('the audit and the conversation read a long log a few times a render, not once a line, and still say who acted, verdicts, reactions and runs', async () => {
+  const result = await page.evaluate(() => {
+    const saved = { data, threads, lines, ui: { audit: ui.audit, timeline: ui.timeline, open: ui.open } };
+    const R = 20, log: any[] = [{ seq: 1, op: 'create', by: me.email, at: '2026-11-27T01:00:00.000Z' }];
+    const add = (e: any) => { const seq = log.length + 1; log.push({ seq, at: new Date(Date.parse('2026-11-27T01:00:00.000Z') + seq * 1000).toISOString(), ...e }); return seq; };
+    for (let r = 1; r <= R; r++) {
+      const c = add({ op: 'comment', by: me.email, text: `Ask ${r}` });
+      log[c - 1].thread = `c${c}`;
+      add({ op: 'react', by: me.email, on: c, up: true });
+      add({ op: 'run', run: r, by: 'server', runner: me.email });
+      for (let k = 0; k < 25; k++) add({ op: 'call', by: 'agent', run: r, name: 'graph', method: 'GET', path: `/x${k}`, status: 200, policy: { action: 'allow', ruleId: 'r1', decisionId: `d${r}-${k}` } });
+      add({ op: 'verdict', by: 'server', run: r, decisionId: `d${r}-0`, action: 'deny', reason: 'too wide' });
+      add({ op: 'done', run: r, by: 'server', cost: 0.01, rules: 1, thread: `c${c}` });
+    }
+    data = { ...data, doc: { ...data.doc, status: 'open', items: [] }, owner: { by: me.email }, standing: {}, waiting: [], noteStates: {}, run: null, log };
+    threads = threadsOf();
+    lines = [];
+    let reads = 0;
+    data = { ...data, log: log.map(e => { const { op, ...rest } = e; return Object.defineProperty(rest, 'op', { get: () => (reads++, op), enumerable: true }); }) };
+    const measure = (f: () => void) => { reads = 0; f(); return reads; };
+    Object.assign(ui, { open: true, audit: true });
+    const audit = measure(() => renderAudit());
+    const shownAudit = {
+      yourAgent: [...document.querySelectorAll('#audit .e')].filter(el => el.textContent!.includes('Your agent called graph')).length,
+      denied: [...document.querySelectorAll('#audit .e')].filter(el => el.textContent!.includes('called graph') && el.querySelector('.ba-pill.ba-warn')).length,
+    };
+    Object.assign(ui, { audit: false, timeline: false });
+    const threaded = measure(() => renderLog(true));
+    const shownConv = {
+      reacted: [...document.querySelectorAll('#conv .react.on')].length,
+      runs: document.querySelectorAll('#conv .runl').length,
+      notes: document.querySelectorAll('#conv .pnote').length,
+    };
+    ui.timeline = true;
+    const timeline = measure(() => renderLog(true));
+    data = saved.data;
+    threads = saved.threads;
+    lines = saved.lines;
+    Object.assign(ui, saved.ui);
+    renderLog(true);
+    renderAudit();
+    return { N: log.length, audit, threaded, timeline, shownAudit, shownConv };
+  });
+  for (const k of ['audit', 'threaded', 'timeline'] as const) assert.ok(result[k] <= 30 * result.N, `${k} read op ${result[k]} times for a log ${result.N} long`);
+  assert.deepEqual(result.shownAudit, { yourAgent: 500, denied: 20 });
+  assert.deepEqual(result.shownConv, { reacted: 20, runs: 20, notes: 20 });
+});
+
+// Every instance event fetched the whole instance again, several MB on a long one: events that come close together share a fetch.
+test('instance events that come close together share one fetch of the instance', async () => {
+  const id = await page.evaluate(() => cur.i.id);
+  let fetches = 0;
+  const count = (r: any) => { if (new URL(r.request().url()).pathname === `/api/instances/${id}`) fetches++; return r.fallback(); };
+  await page.route(`**/api/instances/${id}*`, count);
+  try {
+    await page.evaluate(async id => {
+      for (let k = 0; k < 10; k++) { pend.add(id); drain(); await new Promise(ok => setTimeout(ok, 200)); }
+      await new Promise(ok => setTimeout(ok, 1500));
+    }, id);
+  } finally {
+    await page.unroute(`**/api/instances/${id}*`, count);
+  }
+  assert.ok(fetches >= 1 && fetches <= 4, `10 events over 2 s fetched the instance ${fetches} times`);
+});
+
 test('Waiting on you separates red actionable count from FYI note notices and offers Dismiss all for settled notices', async () => {
   const origin = new URL(page.url()).origin;
   const noteWriter = 'note-batch-writer@demo.test';
