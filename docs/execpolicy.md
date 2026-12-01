@@ -72,7 +72,7 @@ For streamed body-bearing writes (Graph `PUT .../content` and all `service` writ
   - Safe wire verb escalated via method-override header (`method_override_escalation`).
   - Malformed, conflicting, or unattributed E1 AIS payloads (`e1_ais_ambiguous_or_malformed`), unknown/ambiguous Databricks SQL (`databricks_sql_unknown`), and persisted/mixed GraphQL operations (`graphql_persisted_unknown`, `graphql_mixed_operation`).
   - Unknown Graph writes (anything outside `draft`, `mail_patch`, `upload_session`, governed `file_write`, and approval-gated ops → `graph_unknown_write`) and unknown Databricks writes (anything outside `sql_*` → `databricks_unknown_write`).
-- **`allow`:** reads, Databricks SQL reads/cancels, guarded Graph file writes, drafts, mail patches, upload-session creation, and ordinary `service` writes (including >64 KiB streamed `service:*` bodies via `allow_service_stream`, while still denying duplicate JSON keys, prefix timeouts, ambiguous path encodings, and `DELETE`).
+- **`allow`:** reads, Databricks SQL reads/cancels, guarded Graph file writes, drafts (including `createReply`, `createReplyAll`, and `createForward`), mail patches, upload-session creation, and ordinary `service` writes (including >64 KiB streamed `service:*` bodies via `allow_service_stream`, while still denying duplicate JSON keys, prefix timeouts, ambiguous path encodings, and `DELETE`).
 
 Blocked calls return HTTP 403 with `Connection: close` and only `{ code: 'rf_policy', ruleId, decisionId }` (no reasoning oracle).
 

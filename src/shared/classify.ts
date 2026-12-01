@@ -1134,6 +1134,20 @@ export type ExtractSemanticDetailed = {
   genericFallback: boolean
 }
 
+function isMailMessageChild(cols: string[]): boolean {
+  // Matches: (me | users/<id>) (/mailfolders/<id> (/childfolders/<id>)*)? /messages/<id> / <tail>
+  if (cols.length < 4) return false
+  let i = 0
+  if (cols[0] === 'me') i = 1
+  else if (cols[0] === 'users' && cols.length >= 5) i = 2
+  else return false
+  if (cols[i] === 'mailfolders') {
+    i += 2
+    while (i < cols.length - 3 && cols[i] === 'childfolders') i += 2
+  }
+  return i === cols.length - 3 && cols[i] === 'messages'
+}
+
 export function extractSemantic(input: ExtractInput): ExtractOutput {
   return extractSemanticWithBody(input).output
 }
@@ -1341,7 +1355,11 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           coverage: defaultCov,
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
-      } else if (input.isWrite && eff === 'POST' && lastSeg === 'messages') {
+      } else if (
+        input.isWrite &&
+        eff === 'POST' &&
+        (lastSeg === 'messages' || (['createreply', 'createreplyall', 'createforward'].includes(lastSeg) && isMailMessageChild(segCollections)))
+      ) {
         actions.push({
           family: 'graph',
           op: 'graph:draft',

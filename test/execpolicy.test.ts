@@ -948,6 +948,40 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
   assert.equal(stage1(unknownGraph.safe).action, 'escalate');
   assert.equal(stage1(unknownGraph.safe).ruleId, 'graph_unknown_write');
 
+  // S6a: createReply / createReplyAll / createForward under mailbox messages -> graph:draft (allow); non-mailbox or send routes remain gated
+  for (const p of [
+    '/v1.0/me/messages/m1/createReply',
+    '/v1.0/users/alice@demo.test/messages/m1/createForward',
+    '/v1.0/users/alice@demo.test/mailFolders/inbox/messages/m1/microsoft.graph.createReplyAll',
+    '/v1.0/users/alice@demo.test/mailFolders/f1/childFolders/f2/messages/m1/createReplyAll',
+  ]) {
+    const d = buildApiRequestDescriptor({
+      connection: 'graph', connectionType: 'graph', method: 'POST',
+      url: new URL(`https://graph.microsoft.com${p}`),
+      headers: { 'content-type': 'application/json' },
+      rawBody: Buffer.from(JSON.stringify({ comment: 'Draft note' })), bodyComplete: true,
+    }).descriptor;
+    assert.equal(d.safe.actions[0]?.op, 'graph:draft', p);
+    assert.equal(stage1(d.safe).action, 'allow', p);
+  }
+  const chatCreateReply = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/chats/c1/messages/m1/createReply'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({})), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(chatCreateReply.safe).action, 'escalate');
+  assert.equal(stage1(chatCreateReply.safe).ruleId, 'graph_unknown_write');
+
+  const sendForward = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/users/alice@demo.test/messages/m1/forward'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ toRecipients: [{ emailAddress: { address: 'b@c.test' } }] })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(sendForward.safe).action, 'requireApproval');
+  assert.equal(stage1(sendForward.safe).ruleId, 'graph_send_mail');
+
   const uploadSess = buildApiRequestDescriptor({
     connection: 'graph', connectionType: 'graph', method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/createUploadSession'),
