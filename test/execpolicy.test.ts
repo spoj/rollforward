@@ -29,7 +29,9 @@ import {
   ExecPolicyEngine,
   evaluateStage1,
   findCurrentEpochApproval,
+  getExecPolicyScopes,
   reloadExecPolicyConfig,
+  resolveExecPolicyMode,
   stage1,
   validateAndNormalizeApprovalScope,
 } from '../src/execpolicy.ts';
@@ -2369,5 +2371,150 @@ test('R5-3: in-place GraphQL scanner handles large docs, fragments, directives, 
     const d = mkGql({ query: q });
     assert.equal(d.graphqlOp, 'mixed', label);
     assert.equal(stage1(d, () => undefined, { mode: 'enforce' }).ruleId, 'graphql_mixed_operation', label);
+  }
+});
+
+test('execpolicy-scopes.json: strict schema validation, precedence (env > series > workspace > global), atomic SIGHUP retention, and zero-disk-read cache', async () => {
+  const fs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-ep-scopes-'));
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  delete process.env.RF_EXECPOLICY_MODE;
+  try {
+    initSystem(tmp);
+    const cfgFile = join(tmp, '.rf', 'execpolicy.json');
+    const scopesFile = join(tmp, '.rf', 'execpolicy-scopes.json');
+
+    // 1. Absent execpolicy-scopes.json -> falls back to global mode; execpolicy.json remains strictly rollback-safe (rejects workspaces/series keys)
+    writeFileSync(cfgFile, JSON.stringify({ mode: 'observe' }));
+    const baseCfg = reloadExecPolicyConfig({ strict: true });
+    assert.deepEqual(baseCfg, { mode: 'observe' });
+    assert.equal(getExecPolicyScopes().workspaces.size, 0);
+    assert.equal(getExecPolicyScopes().series.size, 0);
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's1' }), 'observe');
+
+    writeFileSync(cfgFile, JSON.stringify({ mode: 'observe', workspaces: { w1: { mode: 'shadow' } } }));
+    assert.throws(() => reloadExecPolicyConfig({ strict: true }), /unknown execpolicy\.json field: workspaces/);
+    writeFileSync(cfgFile, JSON.stringify({ mode: 'observe' }));
+
+    // 2. Valid empty / partial / full execpolicy-scopes.json and strict precedence
+    writeFileSync(scopesFile, JSON.stringify({}));
+    reloadExecPolicyConfig({ strict: true });
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's1' }), 'observe');
+
+    writeFileSync(scopesFile, JSON.stringify({
+      workspaces: { w1: { mode: 'shadow' }, w2: { mode: 'enforce' } },
+      series: { s1: { mode: 'enforce' }, s2: { mode: 'observe' } },
+    }));
+    reloadExecPolicyConfig({ strict: true });
+    assert.equal(getExecPolicyScopes().workspaces.size, 2);
+    assert.equal(getExecPolicyScopes().series.size, 2);
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's1' }), 'enforce', 'series overrides workspace and global');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w2', seriesId: 's2' }), 'observe', 'series can relax stricter workspace');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's-other' }), 'shadow', 'workspace overrides global');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w2' }), 'enforce', 'workspace without seriesId');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w-other', seriesId: 's-other' }), 'observe', 'falls back to global');
+    assert.equal(resolveExecPolicyMode(), 'observe', 'no scope falls back to global');
+
+    // ExecPolicyEngine.evaluate honors workspace/seriesId when opts.mode is omitted
+    const unguarded = buildApiRequestDescriptor({
+      connection: 'graph', connectionType: 'graph', seq: 1, method: 'PUT',
+      url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1:/pack.xlsx:/content'),
+      headers: { 'content-type': 'application/octet-stream' },
+      rawBody: Buffer.from([1, 2, 3]), bodyComplete: true,
+    }).descriptor;
+    const engine = new ExecPolicyEngine();
+    assert.equal(engine.evaluate(unguarded, { workspace: 'w1', seriesId: 's1' }).action, 'deny');
+    assert.equal(engine.evaluate(unguarded, { workspace: 'w1', seriesId: 's1' }).mode, 'enforce');
+    assert.equal(engine.evaluate(unguarded, { workspace: 'w1', seriesId: 's-other' }).action, 'escalate');
+    assert.equal(engine.evaluate(unguarded, { workspace: 'w1', seriesId: 's-other' }).mode, 'shadow');
+    assert.equal(engine.evaluate(unguarded, { workspace: 'w2', seriesId: 's2' }).mode, 'observe');
+    assert.equal(engine.evaluate(unguarded, { workspace: 'w1', seriesId: 's1', mode: 'observe' }).mode, 'observe');
+
+    // 3. RF_EXECPOLICY_MODE emergency global override disarms enforcement across all scopes; empty/whitespace env is treated as unset
+    process.env.RF_EXECPOLICY_MODE = 'observe';
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's1' }), 'observe');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w2' }), 'observe');
+    process.env.RF_EXECPOLICY_MODE = '   ';
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's1' }), 'enforce');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's-other' }), 'shadow');
+    process.env.RF_EXECPOLICY_MODE = 'bogus-mode';
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w2', seriesId: 's2' }), 'enforce', 'invalid env mode fails closed');
+    delete process.env.RF_EXECPOLICY_MODE;
+    reloadExecPolicyConfig({ strict: true });
+
+    // 4. Atomic SIGHUP reload: invalid execpolicy-scopes.json throws in strict mode and preserves BOTH previous config and scopes
+    writeFileSync(cfgFile, JSON.stringify({ mode: 'enforce' }));
+    for (const bad of [
+      '{not-json',
+      'null',
+      '[]',
+      '"observe"',
+      JSON.stringify({ extra: {} }),
+      '{"__proto__":{"w1":{"mode":"shadow"}}}',
+      JSON.stringify({ workspaces: null }),
+      JSON.stringify({ workspaces: [] }),
+      JSON.stringify({ series: 'shadow' }),
+      JSON.stringify({ workspaces: { '': { mode: 'shadow' } } }),
+      JSON.stringify({ workspaces: { '   ': { mode: 'shadow' } } }),
+      JSON.stringify({ workspaces: { ' w1': { mode: 'shadow' } } }),
+      JSON.stringify({ series: { 's 1': { mode: 'shadow' } } }),
+      JSON.stringify({ workspaces: { w1: 'shadow' } }),
+      JSON.stringify({ workspaces: { w1: null } }),
+      JSON.stringify({ workspaces: { w1: {} } }),
+      JSON.stringify({ workspaces: { w1: { mode: 'shadow', extra: true } } }),
+      JSON.stringify({ workspaces: { w1: { mode: 'invalid' } } }),
+      JSON.stringify({ series: { s1: { mode: 42 } } }),
+    ]) {
+      writeFileSync(scopesFile, bad);
+      assert.throws(() => reloadExecPolicyConfig({ strict: true }), /./, `strict reload must reject: ${bad}`);
+      // Previous valid global mode ('observe') and scopes (w1->shadow, s1->enforce) MUST remain intact!
+      assert.equal(resolveExecPolicyMode({ workspaceId: 'w-other', seriesId: 's-other' }), 'observe', `kept previous global mode after bad: ${bad}`);
+      assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's-other' }), 'shadow', `kept previous workspace scope after bad: ${bad}`);
+      assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's1' }), 'enforce', `kept previous series scope after bad: ${bad}`);
+    }
+
+    // Valid reload after fixing scopes picks up both updated execpolicy.json and execpolicy-scopes.json
+    writeFileSync(scopesFile, JSON.stringify({ workspaces: { w1: { mode: 'observe' } } }));
+    const reloaded = reloadExecPolicyConfig({ strict: true });
+    assert.equal(reloaded.mode, 'enforce');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's1' }), 'observe');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w-other', seriesId: 's-other' }), 'enforce');
+
+    // 5. O(1) zero-disk-read per request: resolveExecPolicyMode performs 0 fs reads/exists/stats once loaded
+    const origRead = fs.readFileSync;
+    const origExists = fs.existsSync;
+    const origStat = fs.statSync;
+    let reads = 0;
+    let checks = 0;
+    try {
+      fs.readFileSync = ((...a: Parameters<typeof fs.readFileSync>) => { reads++; return origRead(...a); }) as typeof fs.readFileSync;
+      fs.existsSync = ((...a: Parameters<typeof fs.existsSync>) => { checks++; return origExists(...a); }) as typeof fs.existsSync;
+      fs.statSync = ((...a: Parameters<typeof fs.statSync>) => { checks++; return origStat(...a); }) as typeof fs.statSync;
+      syncBuiltinESMExports();
+
+      // Explicit reload reads both config files from disk
+      reloadExecPolicyConfig({ strict: true });
+      assert.equal(reads, 2, 'reloadExecPolicyConfig reads execpolicy.json and execpolicy-scopes.json once');
+
+      // 1,000 hot-path mode resolutions perform zero disk I/O
+      reads = 0;
+      checks = 0;
+      for (let i = 0; i < 1000; i++) {
+        assert.equal(resolveExecPolicyMode({ workspaceId: 'w1', seriesId: 's1' }), 'observe');
+        assert.equal(resolveExecPolicyMode({ workspaceId: 'w-other', seriesId: 's-other' }), 'enforce');
+      }
+      assert.equal(reads, 0, 'resolveExecPolicyMode must perform zero readFileSync calls');
+      assert.equal(checks, 0, 'resolveExecPolicyMode must perform zero existsSync/statSync calls');
+    } finally {
+      fs.readFileSync = origRead;
+      fs.existsSync = origExists;
+      fs.statSync = origStat;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
+    else process.env.RF_EXECPOLICY_MODE = prevMode;
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -94,6 +94,11 @@ export type ExecPolicyConfig = {
   configError?: string
 }
 
+export type ExecPolicyScopes = {
+  workspaces: ReadonlyMap<string, Mode>
+  series: ReadonlyMap<string, Mode>
+}
+
 export type EvaluateOptions = {
   mode?: Mode
   log?: readonly Entry[]
@@ -101,15 +106,21 @@ export type EvaluateOptions = {
   epoch?: number
   owner?: string
   workspace?: string
+  seriesId?: string
 }
 
 const VALID_MODES = new Set<Mode>(['observe', 'shadow', 'enforce'])
 const DEFAULT_DEADLINE_MS = 8_000
 const DEFAULT_MAX_IN_FLIGHT = 4
+const EMPTY_SCOPES: ExecPolicyScopes = {
+  workspaces: new Map(),
+  series: new Map(),
+}
 
 let cachedConfigDir: string | undefined
 let cachedConfigEnv: string | undefined
 let cachedConfig: ExecPolicyConfig | undefined
+let cachedScopes: ExecPolicyScopes = EMPTY_SCOPES
 
 function parseExecPolicyConfig(baseDir: string, envRaw: string | undefined): ExecPolicyConfig {
   let fileCfg: Record<string, unknown> = {}
@@ -176,14 +187,66 @@ function parseExecPolicyConfig(baseDir: string, envRaw: string | undefined): Exe
   return { mode: rawMode as Mode, ...(decide && { decide }) }
 }
 
+function parseScopeMap(raw: unknown, section: 'workspaces' | 'series'): Map<string, Mode> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`execpolicy-scopes.json ${section} must be a JSON object`)
+  }
+  const out = new Map<string, Mode>()
+  for (const [id, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!id || /\s/.test(id)) {
+      throw new Error(`execpolicy-scopes.json ${section} id must be a non-empty string without whitespace`)
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`execpolicy-scopes.json ${section}[${id}] must be a JSON object`)
+    }
+    const rec = entry as Record<string, unknown>
+    for (const k of Object.keys(rec)) {
+      if (k !== 'mode') {
+        throw new Error(`unknown execpolicy-scopes.json ${section}[${id}] field: ${k}`)
+      }
+    }
+    const rawMode = typeof rec.mode === 'string' ? rec.mode.trim().toLowerCase() : ''
+    if (!VALID_MODES.has(rawMode as Mode)) {
+      throw new Error(`invalid execpolicy-scopes.json ${section}[${id}].mode: ${String(rec.mode)}`)
+    }
+    out.set(id, rawMode as Mode)
+  }
+  return out
+}
+
+function parseExecPolicyScopes(baseDir: string): ExecPolicyScopes {
+  const scopesPath = baseDir ? join(baseDir, 'execpolicy-scopes.json') : ''
+  if (!scopesPath || !existsSync(scopesPath)) return EMPTY_SCOPES
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(scopesPath, 'utf8'))
+  } catch {
+    throw new Error('execpolicy-scopes.json could not be parsed')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('execpolicy-scopes.json must be a JSON object')
+  }
+  const obj = parsed as Record<string, unknown>
+  for (const k of Object.keys(obj)) {
+    if (k !== 'workspaces' && k !== 'series') {
+      throw new Error(`unknown execpolicy-scopes.json field: ${k}`)
+    }
+  }
+  const workspaces = obj.workspaces !== undefined ? parseScopeMap(obj.workspaces, 'workspaces') : new Map<string, Mode>()
+  const series = obj.series !== undefined ? parseScopeMap(obj.series, 'series') : new Map<string, Mode>()
+  return { workspaces, series }
+}
+
 export function reloadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyConfig {
   const baseDir = rfDir()
   const envRaw = process.env.RF_EXECPOLICY_MODE
   try {
     const cfg = parseExecPolicyConfig(baseDir, envRaw)
+    const scopes = parseExecPolicyScopes(baseDir)
     cachedConfigDir = baseDir
     cachedConfigEnv = envRaw
     cachedConfig = cfg
+    cachedScopes = scopes
     return cfg
   } catch (e) {
     if (opts?.strict) throw e
@@ -191,6 +254,7 @@ export function reloadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyC
     cachedConfigDir = baseDir
     cachedConfigEnv = envRaw
     cachedConfig = cfg
+    cachedScopes = EMPTY_SCOPES
     return cfg
   }
 }
@@ -202,6 +266,28 @@ export function loadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyCon
     return cachedConfig
   }
   return reloadExecPolicyConfig(opts)
+}
+
+export function getExecPolicyScopes(): ExecPolicyScopes {
+  loadExecPolicyConfig()
+  return cachedScopes
+}
+
+// Resolve effective mode: RF_EXECPOLICY_MODE (when non-empty) acts as an emergency global override;
+// otherwise series override > workspace override > global execpolicy.json mode.
+export function resolveExecPolicyMode(scope?: { workspaceId?: string; seriesId?: string }): Mode {
+  const cfg = loadExecPolicyConfig()
+  if (cfg.configError) return 'enforce'
+  if (cachedConfigEnv !== undefined && cachedConfigEnv.trim() !== '') return cfg.mode
+  if (scope?.seriesId) {
+    const seriesMode = cachedScopes.series.get(scope.seriesId)
+    if (seriesMode) return seriesMode
+  }
+  if (scope?.workspaceId) {
+    const workspaceMode = cachedScopes.workspaces.get(scope.workspaceId)
+    if (workspaceMode) return workspaceMode
+  }
+  return cfg.mode
 }
 
 const HEX_64_RE = /^[a-f0-9]{64}$/i
@@ -1143,7 +1229,7 @@ export class ExecPolicyEngine {
     if (cfg.configError && opts.mode === undefined) {
       return { decisionId, mode: 'enforce', action: 'deny', ruleId: 'policy_config_error' }
     }
-    const mode = opts.mode ?? cfg.mode
+    const mode = opts.mode ?? resolveExecPolicyMode({ workspaceId: opts.workspace, seriesId: opts.seriesId })
     let dec: Decision
     try {
       dec = stage1(

@@ -6,11 +6,11 @@ import { brotliDecompressSync, createBrotliDecompress, createGunzip, createInfla
 import { HttpError, type Instance } from './store.ts';
 import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
-import { act, changes, isPrivate, key, readJson, tree, writeJson } from './system.ts';
+import { act, changes, isPrivate, key, readJson, treeView, writeJson } from './system.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
-import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
+import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, resolveExecPolicyMode, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
 import { scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -168,7 +168,7 @@ function resolveDecider(cfg: ExecPolicyConfig): Decide | undefined {
 }
 
 function instanceTaskSummary(inst: Instance): string {
-  const seriesName = inst.seriesId ? tree().series[inst.seriesId]?.name : undefined;
+  const seriesName = inst.seriesId ? treeView().series[inst.seriesId]?.name : undefined;
   const header = seriesName ? `${seriesName} / ${inst.label}` : inst.label;
   const userNotes = inst.log
     .filter(e => e.op === 'comment' && e.by !== 'agent' && typeof e.text === 'string' && e.text.trim())
@@ -800,7 +800,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           k = Buffer.concat([decipher.update(b.subarray(28)), decipher.final()]).toString('utf8');
         }
         if (!k) throw new HttpError(502, `${c.name}: set --key or RF_SERVICE_KEY_${c.name.toUpperCase().replaceAll('-', '_')}`);
-        auth = { authorization: `Bearer ${k}`, 'x-rf-runner': as, 'x-rf-instance': a.inst.id, 'x-rf-run': String(a.n), 'x-rf-series': a.inst.seriesId, 'x-rf-workspace': a.inst.seriesId ? tree().series[a.inst.seriesId].workspace : '' };
+        auth = { authorization: `Bearer ${k}`, 'x-rf-runner': as, 'x-rf-instance': a.inst.id, 'x-rf-run': String(a.n), 'x-rf-series': a.inst.seriesId, 'x-rf-workspace': a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace ?? '' : '' };
       } else auth = { authorization: `Bearer ${await token(as, login.id, login.scope, checkpoint)}` };
     }
     let apiKey = '';
@@ -925,8 +925,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const cfg = loadExecPolicyConfig();
       const runEntry = a.inst.log.findLast(e => e.op === 'run' && e.run === a.n);
       const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string } | undefined;
-      const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? tree().series[a.inst.seriesId]?.workspace : undefined);
+      const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
+      const effectiveMode = cfg.configError
+        ? 'enforce'
+        : resolveExecPolicyMode({ workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined });
       const admissionAtSeq = a.inst.log.at(-1)?.seq ?? 0;
 
       const decision: Decision = cfg.configError
@@ -943,7 +946,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
               });
               return ap.approved && ap.approvalRef ? { approvalRef: ap.approvalRef } : undefined;
             },
-            { mode: cfg.mode },
+            { mode: effectiveMode },
           );
 
       const setAudit = () => {
@@ -970,7 +973,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`blocked by policy: ${decision.ruleId} (decisionId=${decision.decisionId})\n`);
       };
 
-      if (cfg.configError || (cfg.mode !== 'observe' && (decision.action === 'deny' || decision.action === 'requireApproval'))) {
+      if (cfg.configError || (effectiveMode !== 'observe' && (decision.action === 'deny' || decision.action === 'requireApproval'))) {
         refusePolicy();
         return;
       }
@@ -985,7 +988,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         };
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
         const maxInFlight = cfg.decide?.maxInFlight ?? 4;
-        if (cfg.mode === 'enforce') {
+        if (effectiveMode === 'enforce') {
           decision.stage2 = decide
             ? await decide(decideInput, AbortSignal.timeout(deadlineMs)).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }))
             : { action: 'deny', reason: 'no_decider' };

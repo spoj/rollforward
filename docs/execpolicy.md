@@ -34,13 +34,33 @@ Place `.rf/execpolicy.json` in the data root:
 }
 ```
 
-- `mode`: `'observe'` (default), `'shadow'`, or `'enforce'`. `RF_EXECPOLICY_MODE` overrides `mode` when set.
+- `mode`: `'observe'` (default), `'shadow'`, or `'enforce'`. When `RF_EXECPOLICY_MODE` is set (non-empty), it acts as an emergency global override across all workspaces and series.
 - `decide` (optional): enables Stage-2 semantic judgment via OpenRouter (`OPENROUTER_API_KEY` / fallback key).
   - `model`: non-empty OpenRouter model slug.
   - `deadlineMs`: per-call timeout in milliseconds (integer `100..120000`, default `8000`).
   - `maxInFlight`: concurrent async `judgeLater` cap in `observe`/`shadow` (integer `1..64`, default `4`).
 
-The server validates `.rf/execpolicy.json` once at startup and refuses to start if the file exists and is invalid (malformed JSON, unknown fields, invalid mode or bounds). Send `SIGHUP` to reload config and rewire the decider live; invalid reloads are logged and keep the previous valid config.
+For per-workspace or per-series rollouts without altering `.rf/execpolicy.json` (which stays strictly `{ mode, decide? }` so rollbacks to v0.13.12 remain safe), place an optional `.rf/execpolicy-scopes.json` in the data root:
+
+```json
+{
+  "workspaces": {
+    "<workspaceId>": { "mode": "shadow" }
+  },
+  "series": {
+    "<seriesId>": { "mode": "enforce" }
+  }
+}
+```
+
+- Both `workspaces` and `series` are optional JSON objects mapping non-empty, whitespace-free IDs to `{ "mode": "observe" | "shadow" | "enforce" }`. Unknown keys, non-object maps, empty/whitespace IDs, or invalid modes fail validation.
+- **Mode precedence:**
+  1. `RF_EXECPOLICY_MODE` (when non-empty) — emergency global override (e.g. `RF_EXECPOLICY_MODE=observe` immediately disarms enforcement everywhere).
+  2. `series[seriesId].mode`
+  3. `workspaces[workspaceId].mode`
+  4. Global `mode` from `.rf/execpolicy.json` (default `'observe'`).
+
+The server validates `.rf/execpolicy.json` and `.rf/execpolicy-scopes.json` once at startup and refuses to start if either file exists and is invalid (malformed JSON, unknown fields, invalid IDs, mode, or bounds). Both files are cached in memory for O(1) per-request lookup with zero disk reads per call. Send `SIGHUP` to atomically reload both files and rewire the decider live; invalid reloads are logged and keep the previous valid config and scopes.
 
 ## Shared projection core (`src/shared/`)
 

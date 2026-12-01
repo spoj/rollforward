@@ -5,8 +5,8 @@ import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { initSystem, saveTree, tree, writeJson } from '../src/system.ts';
-import { validateAndNormalizeApprovalScope } from '../src/execpolicy.ts';
+import { initSystem, saveTree, tree, viewStats, writeJson } from '../src/system.ts';
+import { reloadExecPolicyConfig, validateAndNormalizeApprovalScope } from '../src/execpolicy.ts';
 import { createInstance, openStore, type Instance } from '../src/store.ts';
 import type { CallRun } from '../src/connections.ts';
 import { idp } from './idp.ts';
@@ -1121,4 +1121,124 @@ test('R10-2: sensitive query parameters are redacted in persisted call and send 
   assert.equal(JSON.stringify(graphRun.entries).includes(marker), false, 'Graph secret query value must never be persisted in log.jsonl');
   assert.equal(JSON.stringify(graphRun.entries).includes(shareTok), false, 'Graph share token must never be persisted in log.jsonl');
   assert.equal(JSON.stringify(graphRun.entries).includes(highEntropySeg), false, 'Graph high-entropy rawPart must never be persisted in log.jsonl');
+});
+
+test('execpolicy-scopes.json proxy integration: per-workspace and per-series overrides, env kill-switch, SIGHUP retention, and treeView read cost', async () => {
+  const { writeFileSync, rmSync: rmFile } = await import('node:fs');
+  const cfgPath = join(tmp, '.rf', 'execpolicy.json');
+  const scopesPath = join(tmp, '.rf', 'execpolicy-scopes.json');
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+
+  const makeScopedRun = (wsId: string, sid: string, ticks: string[]) => {
+    const t = tree();
+    saveTree({
+      ...t,
+      workspaces: { ...t.workspaces, [wsId]: { name: wsId, owners: [ALICE], members: [] } },
+      series: { ...t.series, [sid]: { name: `Series ${sid}`, workspace: wsId } },
+    });
+    mkdirSync(join(tmp, 'series', sid), { recursive: true });
+    ownSeries(sid, ALICE, ticks, false);
+    const inst = createInstance(sid, `inst-${sid}`, ALICE);
+    inst.append('server', 'run', {
+      run: 1, runner: ALICE, initiator: ALICE,
+      authority: logins.authority(inst),
+    });
+    const run: CallRun = { inst, n: 1, runner: ALICE, links: new Map(), cost: 0 };
+    return { inst, entries: inst.log, run };
+  };
+
+  try {
+    delete process.env.RF_EXECPOLICY_MODE;
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'test-model', deadlineMs: 1000, maxInFlight: 2 } }));
+    writeFileSync(scopesPath, JSON.stringify({
+      workspaces: {
+        'w-shadow': { mode: 'shadow' },
+        'w-enforce': { mode: 'enforce' },
+      },
+      series: {
+        's-enf-in-shadow': { mode: 'enforce' },
+        's-obs-in-enforce': { mode: 'observe' },
+      },
+    }));
+    reloadExecPolicyConfig({ strict: true });
+
+    let stage2Verdict: 'allow' | 'deny' = 'deny';
+    setExecPolicyDecider(async () => ({ action: stage2Verdict, reason: `verdict:${stage2Verdict}` }));
+
+    const ticks = ['m365:item:d1/i1', 'dbx:adb-1.azuredatabricks.net/wh1', 'erp:AP/'];
+    const rGlobal = makeScopedRun('w-global', 's-global', ticks);
+    const rShadow = makeScopedRun('w-shadow', 's-in-shadow', ticks);
+    const rSeriesEnforce = makeScopedRun('w-shadow', 's-enf-in-shadow', ticks);
+    const rSeriesRelax = makeScopedRun('w-enforce', 's-obs-in-enforce', ticks);
+
+    const dropBody = JSON.stringify({ warehouse_id: 'wh1', statement: 'DROP TABLE fin.tmp' });
+
+    // 1. Global fallback (observe): DROP passes (200), unguarded PUT passes (200) + async verdict
+    const gDrop = await sendViaProxy(rGlobal.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, dropBody);
+    assert.equal(gDrop.status, 200);
+    assert.equal((rGlobal.entries.findLast(e => e.op === 'call')!.policy as any).mode, 'observe');
+
+    // 2. Workspace override (shadow): DROP blocked (403), unguarded PUT passes (200) + async verdict
+    const shDrop = await sendViaProxy(rShadow.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, dropBody);
+    assert.equal(shDrop.status, 403);
+    assert.equal((rShadow.entries.findLast(e => e.op === 'call')!.policy as any).mode, 'shadow');
+    const shEsc = await sendViaProxy(rShadow.run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'shadow-put');
+    assert.equal(shEsc.status, 200);
+    await drainVerdicts();
+    assert.equal((rShadow.entries.findLast(e => e.op === 'call')!.policy as any).mode, 'shadow');
+    assert.equal((rShadow.entries.findLast(e => e.op === 'verdict')!.verdict as any).action, 'deny');
+
+    // 3. Series override (enforce) beats workspace (shadow): unguarded PUT awaits Stage-2 pre-dispatch
+    stage2Verdict = 'deny';
+    const enfDeny = await sendViaProxy(rSeriesEnforce.run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'blocked-put');
+    assert.equal(enfDeny.status, 403);
+    assert.equal((rSeriesEnforce.entries.findLast(e => e.op === 'call')!.policy as any).mode, 'enforce');
+    assert.deepEqual((rSeriesEnforce.entries.findLast(e => e.op === 'call')!.policy as any).stage2, { action: 'deny', reason: 'verdict:deny' });
+
+    stage2Verdict = 'allow';
+    const enfAllow = await sendViaProxy(rSeriesEnforce.run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'allowed-put');
+    assert.equal(enfAllow.status, 200);
+    assert.equal((rSeriesEnforce.entries.findLast(e => e.op === 'call')!.policy as any).mode, 'enforce');
+
+    // 4. Series override (observe) relaxes workspace (enforce)
+    const relaxDrop = await sendViaProxy(rSeriesRelax.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, dropBody);
+    assert.equal(relaxDrop.status, 200);
+    assert.equal((rSeriesRelax.entries.findLast(e => e.op === 'call')!.policy as any).mode, 'observe');
+
+    // 5. Emergency RF_EXECPOLICY_MODE=observe overrides even enforce series immediately
+    process.env.RF_EXECPOLICY_MODE = 'observe';
+    const killDrop = await sendViaProxy(rSeriesEnforce.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, dropBody);
+    assert.equal(killDrop.status, 200);
+    assert.equal((rSeriesEnforce.entries.findLast(e => e.op === 'call')!.policy as any).mode, 'observe');
+    delete process.env.RF_EXECPOLICY_MODE;
+    reloadExecPolicyConfig({ strict: true });
+
+    // 6. Invalid SIGHUP reload keeps previous valid scopes active on proxy calls
+    writeFileSync(scopesPath, '{broken');
+    assert.throws(() => reloadExecPolicyConfig({ strict: true }));
+    const keptDrop = await sendViaProxy(rShadow.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, dropBody);
+    assert.equal(keptDrop.status, 403);
+    assert.equal((rShadow.entries.findLast(e => e.op === 'call')!.policy as any).mode, 'shadow');
+
+    // 7. Proxy calls + Stage-2 task summary use treeView() (zero tree.json re-parses across repeated requests)
+    await sendViaProxy(rSeriesEnforce.run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'warm');
+    const beforeTree = viewStats().find(v => v.name === 'tree.json');
+    assert.ok(beforeTree, 'tree.json view must be populated');
+    for (let i = 0; i < 3; i++) {
+      const svc = await sendViaProxy(rSeriesEnforce.run, 'erp.rf.internal', 'POST', '/AP/ping', { 'content-type': 'application/json' }, JSON.stringify({ i }));
+      assert.equal(svc.status, 200);
+      const esc = await sendViaProxy(rSeriesEnforce.run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, `p${i}`);
+      assert.equal(esc.status, 200);
+    }
+    const afterTree = viewStats().find(v => v.name === 'tree.json')!;
+    assert.equal(afterTree.misses, beforeTree!.misses, 'repeated proxy calls must not re-parse tree.json');
+    assert.ok(afterTree.hits >= beforeTree!.hits + 6, 'proxy calls and Stage-2 instanceTaskSummary must hit treeView()');
+  } finally {
+    setExecPolicyDecider(undefined);
+    rmFile(cfgPath, { force: true });
+    rmFile(scopesPath, { force: true });
+    if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
+    else process.env.RF_EXECPOLICY_MODE = prevMode;
+    reloadExecPolicyConfig();
+  }
 });

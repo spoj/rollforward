@@ -18,7 +18,7 @@ import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } fr
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
 import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
-import { reloadExecPolicyConfig, validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
+import { getExecPolicyScopes, reloadExecPolicyConfig, validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
 import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, hasPendingBrowserAudit, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
@@ -2692,7 +2692,11 @@ process.on('SIGHUP', () => {
     const cfg = reloadExecPolicyConfig({ strict: true });
     configureExecPolicy(cfg);
     setBrowserDecide(getExecPolicyDecider(), cfg.decide?.deadlineMs);
-    console.log(`reloaded execpolicy config (mode=${cfg.mode}${cfg.decide ? `, model=${cfg.decide.model}` : ''})`);
+    const scopes = getExecPolicyScopes();
+    const scopeInfo = scopes.workspaces.size || scopes.series.size
+      ? `, scopes=${scopes.workspaces.size}w/${scopes.series.size}s`
+      : '';
+    console.log(`reloaded execpolicy config (mode=${cfg.mode}${cfg.decide ? `, model=${cfg.decide.model}` : ''}${scopeInfo})`);
   } catch (e) {
     console.error('execpolicy config reload failed; keeping previous config:', (e as Error).message);
   }
