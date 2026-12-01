@@ -879,7 +879,7 @@ export function stage1(
     const ap = approval()
     if (!ap) return make('requireApproval', unapprovedRuleId)
     return bodyIntegrityFailureRule
-      ? make('escalate', bodyIntegrityFailureRule)
+      ? make('deny', bodyIntegrityFailureRule)
       : make('allow', approvedRuleId, ap.approvalRef)
   }
 
@@ -923,9 +923,12 @@ export function stage1(
     }
 
     if (act.family === 'graph' && act.op === 'graph:file_write') {
+      if (writeDupKeys || writeBodyNotInspected || safe.completeness.decode === 'error') {
+        return make('deny', bodyIntegrityFailureRule ?? 'write_incomplete_body')
+      }
       const guarded = act.details?.hasIfMatch === true || act.details?.hasIfNoneMatchStar === true || act.details?.newFile === true
       if (!guarded) return make('escalate', 'unguarded_overwrite_no_if_match')
-      if (!hasDeleteVerb && !escalatedFromSafe && !writeDupKeys && safe.completeness.transport !== 'not-read' && safe.completeness.decode !== 'error') {
+      if (!hasDeleteVerb && !escalatedFromSafe) {
         return make('allow', 'allow_governed_file_write')
       }
     }
@@ -960,26 +963,27 @@ export function stage1(
   // 4. Generic DELETE across any surface
   if (hasDeleteVerb) return gateApproval('http_delete_approved', 'http_delete')
 
-  // 5. Method-override escalation from safe wire verb
+  // 5. Definite integrity/opaque denies before generic method-override escalation
+  const hasOpaquePayload = safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')
+  const isAllowableServiceStream =
+    !escalatedFromSafe &&
+    !hasOpaquePayload &&
+    bodyIntegrityFailureRule === 'write_incomplete_body' &&
+    safe.completeness.transport === 'truncated' &&
+    safe.completeness.decode !== 'error' &&
+    safe.actions.length > 0 &&
+    safe.actions.every(a => a.family === 'service' && a.op.startsWith('service:'))
+  if (safe.isWrite) {
+    if (bodyIntegrityFailureRule && !isAllowableServiceStream) return make('deny', bodyIntegrityFailureRule)
+    if (hasOpaquePayload) return make('deny', 'write_opaque_payload')
+  }
+
+  // 6. Method-override escalation from safe wire verb
   if (escalatedFromSafe) return make('escalate', 'method_override_escalation')
 
-  // 6. Integrity/completeness and unknown Graph/Databricks writes
+  // 7. Streamed service writes and unknown Graph/Databricks writes
   if (safe.isWrite) {
-    const hasOpaquePayload = safe.actions.some(a => a.coverage === 'opaque-batch' || a.coverage === 'persisted-query-unknown' || a.coverage === 'unknown')
-    if (
-      !hasOpaquePayload &&
-      bodyIntegrityFailureRule === 'write_incomplete_body' &&
-      safe.completeness.transport === 'truncated' &&
-      safe.completeness.decode !== 'error' &&
-      safe.actions.length > 0 &&
-      safe.actions.every(a => a.family === 'service' && a.op.startsWith('service:'))
-    ) {
-      return make('allow', 'allow_service_stream')
-    }
-    if (bodyIntegrityFailureRule) return make('deny', bodyIntegrityFailureRule)
-    if (hasOpaquePayload) {
-      return make('deny', 'write_opaque_payload')
-    }
+    if (isAllowableServiceStream) return make('allow', 'allow_service_stream')
     if (safe.actions.some(a => a.family === 'graph' && !KNOWN_ALLOWED_GRAPH_OPS.has(a.op))) {
       return make('escalate', 'graph_unknown_write')
     }
@@ -989,7 +993,7 @@ export function stage1(
     return make('allow', 'allow_write_observed')
   }
 
-  // 7. Pure read
+  // 8. Pure read
   return make('allow', 'allow_read')
 }
 

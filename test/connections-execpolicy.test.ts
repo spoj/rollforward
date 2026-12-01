@@ -719,6 +719,15 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     const shE1Conflict = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', action: 'R', formServiceAction: 'W' }));
     assert.equal(shE1Conflict.status, 403);
     assert.match(shE1Conflict.text, /e1_ais_ambiguous_or_malformed/);
+    // Approved E1 write with duplicate JSON keys must be DENIED in shadow (never bypass maxUses via escalate)
+    const shE1Prop = sh.inst.append('agent', 'comment', {
+      ask: 'proposal', text: 'Approve E1 P0411_W0411A', run: 1,
+      execpolicy: { action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'erp', workspace: 'w', maxUses: 1 },
+    });
+    sh.inst.append(ALICE, 'signoff', { on: shE1Prop.seq, text: 'Ok' });
+    const shE1Dup = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, '{"formName":"P0411_W0411A","formServiceAction":"U","z":1,"z":2}');
+    assert.equal(shE1Dup.status, 403);
+    assert.match(shE1Dup.text, /write_duplicate_json_keys/);
     assert.equal(writeUpstreamHits, hitsSh0, 'shadow blocks Stage-1 deny and requireApproval before dialing upstream');
     // Stage-1 escalate PASSES in shadow AND runs async Stage-2 verdict
     setExecPolicyDecider(async () => ({ action: 'allow', reason: 'Shadow trial allow' }));

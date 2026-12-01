@@ -58,8 +58,8 @@ For streamed body-bearing writes (Graph `PUT .../content` and all `service` writ
   - Method-override conflicts, invalid verbs, or write→read downgrades (`method_override_conflict`, `method_override_downgrade`).
   - Databricks SQL `DROP`, `TRUNCATE`, `INSERT OVERWRITE` (including `FROM`-first), `REPLACE WHERE`, `MERGE ... THEN DELETE` (`databricks_destructive_ddl`), or uninspectable/ambiguous/unknown SQL (`databricks_sql_uninspectable`).
   - Opaque SharePoint `$batch` (`sharepoint_opaque_batch`), incomplete `DeleteByIds` selectors (`sharepoint_incomplete_selector`), and malformed, conflicting, or unattributed E1 AIS payloads (`e1_ais_ambiguous_or_malformed`).
-  - Body-integrity failures on non-approval-gated writes: duplicate JSON keys (`write_duplicate_json_keys`), unread body / prefix timeout (`write_body_not_inspected`), or truncated prefix (`write_incomplete_body`), plus ambiguous/double-encoded write paths or opaque/unknown write payloads (`write_opaque_payload`).
-- **`requireApproval`** (satisfied only by a matching owner-signed proposal; if approved while a body-integrity failure is present, `gateApproval` escalates to Stage 2):
+  - Body-integrity failures on writes (including approved writes): duplicate JSON keys (`write_duplicate_json_keys`, detected on complete JSON bodies), unread body / prefix timeout (`write_body_not_inspected`), or truncated prefix (`write_incomplete_body`, except guarded `graph:file_write` and `allow_service_stream`), plus ambiguous/double-encoded write paths or opaque/unknown write payloads (`write_opaque_payload`).
+- **`requireApproval`** (satisfied only by a matching owner-signed proposal; an approved write with a body-integrity failure is denied without consuming the approval):
   - Graph mail send / reply / replyAll / forward (`graph_send_mail`). Note: draft `POST .../messages/:id/send` keeps `recipientsComplete: false` so concurrent draft edits cannot bypass domain approval.
   - Graph file or mailbox delete, including `permanentDelete` (`graph_file_delete`).
   - Graph Excel `/workbook/` writes (`graph_excel_write`).

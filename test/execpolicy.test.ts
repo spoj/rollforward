@@ -375,8 +375,28 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
     rawBody: undefined, bodyComplete: false, transport: 'not-read',
   }).descriptor;
   const dUnread = evaluateStage1(unreadApprovedMail.safe, 'enforce', { approved: true, approvalRef: 'c9' });
-  assert.equal(dUnread.action, 'escalate');
+  assert.equal(dUnread.action, 'deny');
   assert.equal(dUnread.ruleId, 'write_body_not_inspected');
+
+  // Safe verb + method override combined with integrity failure must deny (not downgrade to method_override_escalation)
+  const overrideDup = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 23, method: 'GET',
+    url: new URL('https://dms.rf.internal/AP/batch'),
+    headers: { 'content-type': 'application/json', 'x-http-method-override': 'POST' },
+    rawBody: Buffer.from('{"a":1,"a":2}'), bodyComplete: true,
+  }).descriptor;
+  assert.equal(evaluateStage1(overrideDup.safe, 'shadow', { approved: false }).action, 'deny');
+  assert.equal(evaluateStage1(overrideDup.safe, 'shadow', { approved: false }).ruleId, 'write_duplicate_json_keys');
+
+  // Unguarded Graph PUT .../content with prefix timeout (not-read) must deny (not downgrade to escalate)
+  const unguardedTimeout = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', seq: 23, method: 'PUT',
+    url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/content'),
+    headers: { 'content-type': 'application/octet-stream', 'content-length': '200' },
+    rawBody: undefined, bodyComplete: false, transport: 'not-read', transportReasons: ['prefix-timeout'],
+  }).descriptor;
+  assert.equal(evaluateStage1(unguardedTimeout.safe, 'shadow', { approved: false }).action, 'deny');
+  assert.equal(evaluateStage1(unguardedTimeout.safe, 'shadow', { approved: false }).ruleId, 'write_body_not_inspected');
 
   // Unguarded file overwrite -> escalate
   const unguarded = buildApiRequestDescriptor({
