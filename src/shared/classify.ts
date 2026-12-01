@@ -739,7 +739,8 @@ function keyedCI(obj: Record<string, unknown>, lowerKey: string): unknown[] {
   return out
 }
 
-const E1_ENDPOINTS = new Set(['formservice', 'batchformservice', 'appstack', 'dataservice', 'orchestrator', 'file', 'tokenrequest', 'discover', 'defaultconfig'])
+const E1_STRUCTURED_ENDPOINTS = new Set(['formservice', 'batchformservice', 'appstack', 'dataservice'])
+const E1_META_ENDPOINTS = new Set(['tokenrequest', 'discover', 'defaultconfig'])
 const STRUCT_IDENT_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/
 const E1_CONTROL_ID_RE = /^[A-Za-z0-9_.-]{1,32}$/
 const E1_ACTION_RE = /^[A-Za-z][A-Za-z0-9_-]{0,23}$/
@@ -896,13 +897,22 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
     }
     const uniqueUnitForms = [...new Set(unitFormNames)]
     const uniqueUnitOids = [...new Set(unitFormOids)]
-    if (uniqueUnitForms.length > 1 || uniqueUnitOids.length > 1) malformedE1Action = true
-    const unitForm =
-      uniqueUnitForms.length === 1
-        ? uniqueUnitForms[0]
-        : uniqueUnitForms.length === 0 && uniqueUnitOids.length === 1
-          ? uniqueUnitOids[0]
-          : undefined
+    let unitForm: string | undefined
+    if (uniqueUnitForms.length > 1 || uniqueUnitOids.length > 1) {
+      malformedE1Action = true
+    } else if (uniqueUnitForms.length === 1 && uniqueUnitOids.length === 1) {
+      const f = uniqueUnitForms[0]
+      const oid = uniqueUnitOids[0]
+      if (f === oid || f.endsWith(`_${oid}`)) {
+        unitForm = f
+      } else {
+        malformedE1Action = true
+      }
+    } else if (uniqueUnitForms.length === 1) {
+      unitForm = uniqueUnitForms[0]
+    } else if (uniqueUnitOids.length === 1) {
+      unitForm = uniqueUnitOids[0]
+    }
     if (unitForm) allFormNames.push(unitForm)
 
     const unitScalars: string[] = []
@@ -1729,7 +1739,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         extractStatus = fullyIntact ? 'complete' : 'partial'
       }
     } else if (
-      upstreamDecodedLower.includes('/jderest/') ||
+      /(?:^|\/)jderest(?:;[^/]*)?\//i.test(upstreamDecodedLower) ||
       (surface === 'browser' &&
         !input.isLive &&
         obj &&
@@ -1737,24 +1747,60 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         !(isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions) &&
         isE1BodyShape(obj))
     ) {
-      const isJderestPath = upstreamDecodedLower.includes('/jderest/')
-      const m = isJderestPath ? /\/jderest\/(?:v\d+\/)?([^/;?]+)/i.exec(upstreamDecodedPath) : null
-      const rawEndpoint = m ? m[1].toLowerCase() : 'ais'
-      const endpoint = isJderestPath && E1_ENDPOINTS.has(rawEndpoint) ? rawEndpoint : 'ais'
-
-      const e1Act = inspectE1Payload({
-        endpoint,
-        effectiveMethod: input.effectiveMethod,
-        sanitizedPath: input.sanitizedPath,
-        isWrite: input.isWrite,
-        defaultCov,
-        obj,
-        parsedJson,
-        structuredJsonParseFailed,
-        makeTargetDigest: resourceId => makeTargetDigest(resourceId),
-      })
-      actions.push(e1Act)
-      extractStatus = fullyIntact && e1Act.details?.mutatingFormsTruncated !== true ? 'complete' : 'partial'
+      const jderestMatch = /(?:^|\/)jderest(?:;[^/]*)?\/(.*)$/i.exec(upstreamDecodedPath)
+      if (jderestMatch) {
+        const jParts = jderestMatch[1].split('/').filter(Boolean).map(s => s.split(';')[0].toLowerCase())
+        if (jParts.length > 0 && /^v\d+(?:\.\d+)*$/.test(jParts[0])) jParts.shift()
+        const rawEndpoint = jParts[0] ?? ''
+        if (E1_STRUCTURED_ENDPOINTS.has(rawEndpoint)) {
+          const e1Act = inspectE1Payload({
+            endpoint: rawEndpoint,
+            effectiveMethod: input.effectiveMethod,
+            sanitizedPath: input.sanitizedPath,
+            isWrite: input.isWrite,
+            defaultCov,
+            obj,
+            parsedJson,
+            structuredJsonParseFailed,
+            makeTargetDigest: resourceId => makeTargetDigest(resourceId),
+          })
+          actions.push(e1Act)
+          extractStatus = fullyIntact && e1Act.details?.mutatingFormsTruncated !== true ? 'complete' : 'partial'
+        } else if (E1_META_ENDPOINTS.has(rawEndpoint)) {
+          actions.push({
+            family: 'e1-ais',
+            op: `${rawEndpoint}:${input.effectiveMethod}`,
+            resource: input.sanitizedPath,
+            details: input.isWrite ? { targetDigest: makeTargetDigest() } : undefined,
+            coverage: structuredJsonParseFailed ? 'unknown' : defaultCov,
+          })
+          extractStatus = structuredJsonParseFailed ? 'opaque' : fullyIntact ? 'complete' : 'partial'
+        } else {
+          const opaqueEndpoint = rawEndpoint === 'orchestrator' || rawEndpoint === 'file' ? rawEndpoint : 'unknown'
+          actions.push({
+            family: 'e1-ais',
+            op: `${opaqueEndpoint}:${input.effectiveMethod}`,
+            resource: input.sanitizedPath,
+            details: input.isWrite ? { targetDigest: makeTargetDigest() } : undefined,
+            coverage: structuredJsonParseFailed ? 'unknown' : defaultCov,
+          })
+          extractStatus = structuredJsonParseFailed ? 'opaque' : fullyIntact ? 'complete' : 'partial'
+        }
+      } else {
+        const e1Act = inspectE1Payload({
+          endpoint: 'ais',
+          effectiveMethod: input.effectiveMethod,
+          sanitizedPath: input.sanitizedPath,
+          isWrite: input.isWrite,
+          defaultCov,
+          obj,
+          parsedJson,
+          structuredJsonParseFailed,
+          makeTargetDigest: resourceId => makeTargetDigest(resourceId),
+        })
+        actions.push(e1Act)
+        extractStatus = fullyIntact && e1Act.details?.mutatingFormsTruncated !== true ? 'complete' : 'partial'
+      }
     } else if (isService) {
       actions.push({
         family: 'service',

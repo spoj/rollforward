@@ -1340,15 +1340,41 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
   assert.equal(stage1(dbxDel.safe).ruleId, 'http_delete');
 
   // Opaque E1 AIS writes (orchestrator, file, unknown /jderest/ endpoints) escalate to Stage 2 rather than allow_write_observed
-  for (const p of ['/jderest/v2/orchestrator/JDE_ORCH_PostVoucher', '/jderest/v2/file/upload', '/jderest/v2/custom']) {
+  // and MUST NOT be bypassed by decoy formName/action fields, version matrix params, or unrelated e1_ais_write approvals!
+  const decoyFormScope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P01012_W01012B', connection: 'erp', host: 'erp.rf.internal' }, { workspace: 'w' });
+  const decoyFormLog: Entry[] = [
+    { seq: 1, at: '2026-12-01T00:00:00Z', by: 'alice@demo.test', op: 'create' },
+    { seq: 2, at: '2026-12-01T00:00:01Z', by: 'agent', op: 'comment', ask: 'proposal', execpolicy: decoyFormScope },
+    { seq: 3, at: '2026-12-01T00:00:02Z', by: 'alice@demo.test', op: 'signoff', on: 2 },
+  ];
+  for (const [p, body] of [
+    ['/jderest/v2/orchestrator/JDE_ORCH_PostVoucher', { invoiceId: '123' }],
+    ['/jderest/v2/orchestrator/JDE_ORCH_WireTransfer', { formName: 'P01012_W01012B', action: 'W', amount: 1000000 }],
+    ['/jderest/v2/orchestrator/JDE_ORCH_ReadReport', { action: 'C' }],
+    ['/jderest/v2.0/orchestrator/JDE_ORCH_WireTransfer', { formName: 'P01012_W01012B', action: 'W' }],
+    ['/jderest/v3;x/orchestrator/ORCH_X', { formName: 'P01012_W01012B' }],
+    ['/jderest/v2/file/upload', { formName: 'P01012_W01012B', action: 'W' }],
+    ['/jderest/v2/custom', { formName: 'P01012_W01012B', secretOp: 'deleteAll' }],
+    ['/jderest/v2/workflow/approve', { action: 'approve', taskId: 42 }],
+    ['/jderest/v3/report/execute', { reportName: 'R09801', formName: 'P01012_W01012B' }],
+  ] as const) {
     const e1Unknown = buildApiRequestDescriptor({
       connection: 'erp', connectionType: 'service', method: 'POST',
       url: new URL(`https://erp.rf.internal${p}`),
       headers: { 'content-type': 'application/json' },
-      rawBody: Buffer.from(JSON.stringify({ invoiceId: '123' })), bodyComplete: true,
+      rawBody: Buffer.from(JSON.stringify(body)), bodyComplete: true,
     }).descriptor;
-    assert.equal(stage1(e1Unknown.safe, () => undefined, { mode: 'enforce' }).action, 'escalate', p);
-    assert.equal(stage1(e1Unknown.safe, () => undefined, { mode: 'enforce' }).ruleId, 'e1_ais_unknown_write', p);
+    const dec = stage1(
+      e1Unknown.safe,
+      () => {
+        const ap = findCurrentEpochApproval(decoyFormLog, { owner: 'alice@demo.test', workspace: 'w', safe: e1Unknown.safe });
+        return ap.approved && ap.approvalRef ? { approvalRef: ap.approvalRef } : undefined;
+      },
+      { mode: 'enforce' },
+    );
+    assert.equal(dec.action, 'escalate', p);
+    assert.equal(dec.ruleId, 'e1_ais_unknown_write', p);
+    assert.equal(findCurrentEpochApproval(decoyFormLog, { owner: 'alice@demo.test', workspace: 'w', safe: e1Unknown.safe }).approved, false, p);
   }
   const e1DataRead = buildApiRequestDescriptor({
     connection: 'erp', connectionType: 'service', method: 'POST',
@@ -1617,6 +1643,29 @@ test('B-05: E1 AIS blocks whitespace-padded commands, non-identifier commands, n
   });
   assert.equal(stage1(spoofAppstack.safe, () => undefined, { mode: 'shadow' }).action, 'deny');
   assert.equal(stage1(spoofAppstack.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_ambiguous_or_malformed');
+
+  // 9. Conflicting formName vs actionRequest.formOID MUST fail closed (preventing approval target spoofing), while matching P0411_W0411A + W0411A stays valid
+  const spoofOid = mkE1('/jderest/v2/appstack', {
+    action: 'execute',
+    stackId: 1,
+    stateId: 2,
+    formName: 'P01012_W01012B',
+    actionRequest: { formOID: 'W0411A', formActions: [{ command: 'DoAction', controlID: '12' }] },
+  });
+  assert.equal(spoofOid.safe.actions[0].details?.malformedE1Action, true);
+  assert.equal(stage1(spoofOid.safe, () => ({ approvalRef: 'c2' }), { mode: 'enforce' }).action, 'deny');
+  assert.equal(stage1(spoofOid.safe, () => ({ approvalRef: 'c2' }), { mode: 'enforce' }).ruleId, 'e1_ais_ambiguous_or_malformed');
+
+  const matchingOid = mkE1('/jderest/v2/appstack', {
+    action: 'execute',
+    stackId: 1,
+    stateId: 2,
+    formName: 'P0411_W0411A',
+    actionRequest: { formOID: 'W0411A', formActions: [{ command: 'DoAction', controlID: '12' }] },
+  });
+  assert.equal(matchingOid.safe.actions[0].details?.malformedE1Action, undefined);
+  assert.deepEqual(matchingOid.safe.actions[0].details?.mutatingForms, ['P0411_W0411A']);
+  assert.equal(stage1(matchingOid.safe, () => undefined, { mode: 'enforce' }).ruleId, 'e1_ais_write');
 });
 
 test('B-14, B-15, B-16, B-17, B-38: path redaction bypass, unparseable URL fallback, pre-truncation header scrub, valueless form keys, and prototype-safe body shapes', () => {

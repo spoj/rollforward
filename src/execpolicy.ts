@@ -734,6 +734,7 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     if (isDelete) return false
     const e1Act = safe.actions.find(a => isE1WriteAction(a))
     if (!e1Act || isE1AmbiguousOrMalformed(e1Act) || e1Act.details?.mutatingFormsTruncated === true) return false
+    if (!/^(?:formservice|batchformservice|appstack|ais):/i.test(e1Act.op)) return false
     const hasTarget = typeof scope.target === 'string' && scope.target.trim().length > 0
     const hasDigest = scope.targetDigest !== undefined
     if (!hasTarget && !hasDigest) return false
@@ -1038,7 +1039,7 @@ export function stage1(
     if (safe.actions.some(a => a.family === 'e1-ais' && (
       a.op.startsWith('orchestrator:') ||
       a.op.startsWith('file:') ||
-      (a.op.startsWith('ais:') && !a.details?.formName && !a.details?.dataServiceType && !a.details?.action)
+      a.op.startsWith('unknown:')
     ))) {
       return make('escalate', 'e1_ais_unknown_write')
     }
