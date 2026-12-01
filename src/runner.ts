@@ -61,8 +61,9 @@ const PRE_OUTPUT_BYTES = 16 * 1024;
 const PRE_PROMPT_CHARS = 8000;
 const PRE_DONE_BYTES = 4096;
 const PRE_SUMMARY_CHARS = 500;
+const OOM_ATTACH_DELAYS_MS = [25, 50, 100, 250, 500, 1000];
 const PRE_BRIDGE = `
-  socat TCP-LISTEN:${PORT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/rf/rf.sock 2>/dev/null &
+  socat TCP-LISTEN:${PORT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/rf/rf.sock >/dev/null 2>&1 &
   bridge=$!
   until (: </dev/tcp/127.0.0.1/${PORT}) 2>/dev/null; do
     kill -0 "$bridge" || exit 1
@@ -130,15 +131,37 @@ function createOomMonitor() {
   return { attach, sample, close, get armed() { return !!eventsFile; }, get sawOom() { return sawOom; } };
 }
 
-function sanitizePreText(raw: string, token: string, maxChars: number): string {
+function sliceHeadSafe(s: string, maxChars: number): { text: string; truncated: boolean } {
+  if (s.length <= maxChars) return { text: s, truncated: false };
+  let end = maxChars;
+  if (end > 0) {
+    const code = s.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end--;
+  }
+  return { text: s.slice(0, end), truncated: true };
+}
+
+function sliceTailSafe(s: string, maxChars: number): { text: string; truncated: boolean } {
+  if (s.length <= maxChars) return { text: s, truncated: false };
+  let start = s.length - maxChars;
+  if (start < s.length) {
+    const code = s.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start++;
+  }
+  return { text: s.slice(start), truncated: true };
+}
+
+function sanitizePreText(raw: string, token: string, maxChars: number, mode: 'head' | 'tail' = 'head'): { text: string; truncated: boolean } {
   const withoutToken = token ? raw.split(token).join('[redacted]') : raw;
-  return scrubText(withoutToken).text.trim().slice(0, maxChars);
+  const scrubbed = scrubText(withoutToken).text.trim();
+  return mode === 'tail' ? sliceTailSafe(scrubbed, maxChars) : sliceHeadSafe(scrubbed, maxChars);
 }
 
 function readDoneSignal(donePath: string, token: string): { done: boolean; summary?: string } {
+  if (!lstatSync(donePath, { throwIfNoEntry: false })?.isFile()) return { done: false };
   let fd: number;
   try {
-    fd = openSync(donePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(donePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
     return { done: false };
   }
@@ -146,7 +169,7 @@ function readDoneSignal(donePath: string, token: string): { done: boolean; summa
     if (!fstatSync(fd).isFile()) return { done: false };
     const buf = Buffer.allocUnsafe(PRE_DONE_BYTES);
     const n = readSync(fd, buf, 0, buf.length, 0);
-    const summary = n > 0 ? sanitizePreText(buf.subarray(0, n).toString('utf8'), token, PRE_SUMMARY_CHARS) : '';
+    const summary = n > 0 ? sanitizePreText(buf.subarray(0, n).toString('utf8'), token, PRE_SUMMARY_CHARS, 'head').text : '';
     return { done: true, ...(summary && { summary }) };
   } catch {
     return { done: false };
@@ -290,7 +313,7 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
   const startedAt = Date.now();
   const run = join(scratch, 'runs', o.token), pre = join(run, 'pre');
   const home = join(pre, 'home'), tmp = join(pre, 'tmp'), doneDir = join(pre, 'done'), promptFile = join(pre, 'prompt.txt');
-  const { instance, dir, pylib: pylibDir } = o.view, working = join(dir, 'working'), session = join(dir, 'session');
+  const { instance, dir, pylib: pylibDir } = o.view, working = join(dir, 'working');
   const socketDir = join(run, 'socket');
   const scopeCmd = process.env.RF_SANDBOX_SCOPE ?? SCOPE;
   const oom = createOomMonitor();
@@ -326,7 +349,7 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
   };
 
   try {
-    for (const d of [home, tmp, doneDir, pylibDir, working, session, socketDir]) mkdirSync(d, { recursive: true });
+    for (const d of [home, tmp, doneDir, pylibDir, working, socketDir]) mkdirSync(d, { recursive: true });
     rmSync(join(dir, 'skills'), { recursive: true, force: true });
     writeFileSync(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
     mkdirSync(join(home, '.officecli'), { recursive: true });
@@ -348,7 +371,7 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
         ...(process.env.RF_SANDBOX_RO ?? '').split(delimiter).map(p => [p, p] as [string, string]),
       ].filter(([p]) => p && existsSync(p)),
       rw: [[pylibDir, '/pylib'], [doneDir, '/run/rf-done']],
-      work: { ro: o.view.ro.filter(([src]) => existsSync(src)), rw: [[working, `${instance}/working`], [session, `${instance}/session`]] },
+      work: { ro: o.view.ro.filter(([src]) => existsSync(src)), rw: [[working, `${instance}/working`]] },
       env: {
         PATH: ['/app/bin', '/opt/venv/bin', '/usr/local/bin', '/usr/bin'].join(delimiter), LANG: 'C.UTF-8', TZ: Intl.DateTimeFormat().resolvedOptions().timeZone, PYTHONPATH: '/pylib',
         PIP_TARGET: '/pylib', PI_OFFLINE: '1', PI_TELEMETRY: '0', OFFICECLI_NO_AUTO_RESIDENT: '1',
@@ -376,11 +399,15 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
       env: { PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS },
       stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     });
-    oom.attach(child.pid, scopeCmd);
-    if (!oom.armed && child.pid) {
-      scopeTimer = setTimeout(() => { if (!finished && !stopped) oom.attach(child?.pid, scopeCmd); }, 50);
-      scopeTimer.unref();
-    }
+    const scheduleOomAttach = (attempt: number) => {
+      if (finished || stopped || oom.armed || !child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+      oom.attach(child.pid, scopeCmd);
+      if (!oom.armed && attempt < OOM_ATTACH_DELAYS_MS.length) {
+        scopeTimer = setTimeout(() => scheduleOomAttach(attempt + 1), OOM_ATTACH_DELAYS_MS[attempt]);
+        scopeTimer.unref();
+      }
+    };
+    scheduleOomAttach(0);
 
     let tail = Buffer.alloc(0), truncated = false, spawnErr: string | undefined;
     const appendTail = (d: Buffer) => {
@@ -404,14 +431,28 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
     child.stderr!.on('error', () => {});
     child.stdio[3]!.on('error', err => { spawnErr ??= err.message; }).end(input);
 
+    let exitSampled = false, exitArmed = false, exitEnoent = false;
+    child.once('exit', () => {
+      clearTimeout(scopeTimer);
+      if (exitSampled) return;
+      exitSampled = true;
+      exitArmed = oom.armed;
+      exitEnoent = oom.sample();
+      oom.close();
+    });
+
     const settled = new Promise<PreScriptOutcome>(resolve => {
       const finishPre = (code: number | null, signal: NodeJS.Signals | null) => {
         if (finished) return;
         finished = true;
         clearTimeout(scopeTimer);
-        const armed = oom.armed, enoent = oom.sample();
-        oom.close();
-        if (!stopped && armed && enoent && !oom.sawOom) {
+        if (!exitSampled) {
+          exitSampled = true;
+          exitArmed = oom.armed;
+          exitEnoent = oom.sample();
+          oom.close();
+        }
+        if (!stopped && exitArmed && exitEnoent && !oom.sawOom) {
           console.warn(`run ${o.n} of ${o.id} pre-run script exited (${signal ?? code}) after its cgroup scope vanished`);
         }
         const hitOom = !stopped && oom.sawOom;
@@ -424,21 +465,25 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
           while (i < slice.length && (slice[i] & 0xc0) === 0x80) i++;
           slice = slice.subarray(i);
         }
-        const output = slice.length ? sanitizePreText(slice.toString('utf8'), o.token, PRE_PROMPT_CHARS) : '';
+        const out = slice.length ? sanitizePreText(slice.toString('utf8'), o.token, PRE_PROMPT_CHARS, 'tail') : { text: '', truncated: false };
+        const output = out.text;
+        const outputTruncated = truncated || out.truncated;
         const seconds = +((Date.now() - startedAt) / 1000).toFixed(1);
-        void cleanup().finally(() => {
-          resolve({
-            done: doneSig.done,
-            ...(doneSig.summary && { summary: doneSig.summary }),
-            exitCode: code,
-            ...(signal && { signal }),
-            output,
-            truncated,
-            seconds,
-            ...(hitOom && { oom: true }),
-            ...(spawnErr && { error: sanitizePreText(spawnErr, o.token, 240) }),
+        void cleanup()
+          .catch(e => console.error('a pre-run script left its scratch folder', e))
+          .finally(() => {
+            resolve({
+              done: doneSig.done,
+              ...(doneSig.summary && { summary: doneSig.summary }),
+              exitCode: code,
+              ...(signal && { signal }),
+              output,
+              truncated: outputTruncated,
+              seconds,
+              ...(hitOom && { oom: true }),
+              ...(spawnErr && { error: sanitizePreText(spawnErr, o.token, 240, 'head').text }),
+            });
           });
-        });
       };
       child!.once('error', err => {
         spawnErr ??= err.message;

@@ -1230,7 +1230,7 @@ async function interrupt(inst: Instance, a: Active | undefined, me: Me) {
   const t = tree(), owner = ownerOf(inst).by;
   if (owner !== me.email && !canManage(me, t.workspaces[t.series[inst.seriesId].workspace]))
     throw new HttpError(403, `only ${owner ? `its series owner, ${owner}, ` : ''}the workspace's owners and admins stop its run`);
-  if (!a?.run) throw new HttpError(409, a ? 'its run is starting: try again in a moment' : 'no run going');
+  if (!a?.run && !a?.pre) throw new HttpError(409, a ? 'its run is starting: try again in a moment' : 'no run going');
   a.stopped = true;
   inst.append(me.email, 'interrupt');
   await interruptRun(a);
