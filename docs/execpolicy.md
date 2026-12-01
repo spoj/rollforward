@@ -88,14 +88,14 @@ Stage 2 (`src/decide.ts`, `prompts/decide.md`) runs only on Stage-1 `escalate`:
 
 ## Scoped owner approvals
 
-Agents propose scoped approvals with `rf comment . --propose --scope JSON` (or `POST /api/messages` with `execpolicy`). The server rejects agent-supplied digests, free-text displays, wildcards, broad prefixes, and raw secrets, and computes verbatim display fields plus plain canonical SHA-256 digests (`targetDigest`, `sqlContextDigest`) server-side.
+Agents propose scoped approvals with `rf comment . --propose --scope JSON` (or `POST /api/messages` with `execpolicy`). The server rejects agent-supplied digests, free-text displays, wildcards, broad prefixes, and raw secrets, and computes verbatim display fields plus plain canonical SHA-256 digests (`targetDigest`, `sqlContextDigest`, `upstreamBaseDigest`) server-side.
 
 Canonical actions (7):
 - `graph:sendMail` — explicit `domains` (1..16). **Mail approval binds recipient domains and use count only** (not subject, body, or attachments), as stated on the approval card.
 - `graph:file_delete` — exact concrete Graph path (`target`).
 - `graph:excel_write` — exact concrete `/workbook/...` path (`target`); never unlocks `DELETE`.
 - `databricks:sql` — exact `sql` (non-destructive), optional canonical `parameters`, `warehouseId`, `catalog`, `schema`.
-- `e1_ais_write` — concrete E1 form name (`target`), optional `host`/`port`/`site`/`connection`; batch requests must mutate only the approved form.
+- `e1_ais_write` — concrete E1 form name (`target`), optional `host`/`port`/`site`/`connection`; service-qualified scopes (`connection` or `*.rf.internal` host) must resolve to a configured `service` connection and bind its canonical upstream base URL via `upstreamBaseDigest`; batch requests must mutate only the approved form.
 - `sharepoint_destructive_write` — concrete `/_api/` or `/_vti_bin/` path + `host`, plus exact `ids` (1..64) for `DeleteByIds`.
 - `http_delete` — exact concrete path + `connection` or `site`+`host`.
 

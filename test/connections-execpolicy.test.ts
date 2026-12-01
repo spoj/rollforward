@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, saveTree, tree, writeJson } from '../src/system.ts';
+import { validateAndNormalizeApprovalScope } from '../src/execpolicy.ts';
 import { createInstance, openStore, type Instance } from '../src/store.ts';
 import type { CallRun } from '../src/connections.ts';
 import { idp } from './idp.ts';
@@ -28,7 +29,7 @@ saveTree({
 writeJson('users.json', { [ALICE]: { role: 'admin' } });
 
 const logins = await import('../src/logins.ts');
-const { call, drainVerdicts, judgeLater, setConnection, setExecPolicyDecider, removeConnection, upstreams, loginOf } = await import('../src/connections.ts');
+const { call, connections, drainVerdicts, judgeLater, setConnection, setExecPolicyDecider, removeConnection, upstreams, loginOf } = await import('../src/connections.ts');
 const { endpoints: graphEndpoints } = await import('../src/connections/graph.ts');
 const { keepSignIn } = await import('../src/entra.ts');
 
@@ -803,10 +804,19 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     const shGraphDup = await sendViaProxy(sh.run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m1/attachments', { 'content-type': 'application/json' }, '{"@odata.type":"#microsoft.graph.fileAttachment","@odata.type":"#microsoft.graph.referenceAttachment","name":"a.pdf"}');
     assert.equal(shGraphDup.status, 403);
     assert.equal(JSON.parse(shGraphDup.text).error.ruleId, 'write_duplicate_json_keys');
+    // Legacy digestless service-qualified approval MUST be rejected (must bind upstreamBaseDigest via validateAndNormalizeApprovalScope)
+    const shE1LegacyProp = sh.inst.append('agent', 'comment', {
+      ask: 'proposal', text: 'Legacy digestless E1 P0411_W0411A', run: 1,
+      execpolicy: { action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'erp', workspace: 'w', maxUses: 1 },
+    });
+    sh.inst.append(ALICE, 'signoff', { on: shE1LegacyProp.seq, text: 'Ok' });
+    const shE1LegacyBlocked = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'U' }));
+    assert.equal(shE1LegacyBlocked.status, 403);
+    assert.match(shE1LegacyBlocked.text, /e1_ais_write/);
     // Approved E1 write with duplicate JSON keys must be DENIED in shadow (never bypass maxUses via escalate)
     const shE1Prop = sh.inst.append('agent', 'comment', {
       ask: 'proposal', text: 'Approve E1 P0411_W0411A', run: 1,
-      execpolicy: { action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'erp', workspace: 'w', maxUses: 1 },
+      execpolicy: validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'erp', maxUses: 1 }, { workspace: 'w', connections: connections() }),
     });
     sh.inst.append(ALICE, 'signoff', { on: shE1Prop.seq, text: 'Ok' });
     const shE1Dup = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, '{"formName":"P0411_W0411A","formServiceAction":"U","z":1,"z":2}');

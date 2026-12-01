@@ -476,7 +476,10 @@ export function validateAndNormalizeApprovalScope(
         ? ctx.connections?.find(c => c.type === 'service' && `${c.name.toLowerCase()}.rf.internal` === host)
         : undefined
     let upstreamBaseDigest: string | undefined
-    if (!site && e1Conn?.type === 'service') {
+    if (!site && (connection || host?.endsWith('.rf.internal'))) {
+      if (!e1Conn || e1Conn.type !== 'service') {
+        throw new HttpError(400, 'e1_ais_write service connection or .rf.internal host must match a configured service connection')
+      }
       const expectedSvcHost = `${e1Conn.name.toLowerCase()}.rf.internal`
       if (host && host !== expectedSvcHost) {
         throw new HttpError(400, 'e1_ais_write host conflicts with service connection')
@@ -485,8 +488,9 @@ export function validateAndNormalizeApprovalScope(
         throw new HttpError(400, 'e1_ais_write port conflicts with service connection')
       }
       upstreamBaseDigest = computeUpstreamBaseDigest(e1Conn.url)
-    } else if (!site && !e1Conn && host?.endsWith('.rf.internal') && ctx.connections) {
-      throw new HttpError(400, 'e1_ais_write .rf.internal host must match a configured service connection')
+      if (!upstreamBaseDigest) {
+        throw new HttpError(400, 'e1_ais_write service connection has no valid upstream base URL')
+      }
     }
     return {
       action,
@@ -795,7 +799,8 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     if (hasDigest) {
       if (!digestEqual(e1Act.details?.targetDigest, scope.targetDigest)) return false
     }
-    if (scope.upstreamBaseDigest !== undefined) {
+    const isServiceQualified = !scope.site && Boolean(scope.connection || scope.host?.toLowerCase().endsWith('.rf.internal'))
+    if (scope.upstreamBaseDigest !== undefined || isServiceQualified) {
       if (!digestEqual(e1Act.details?.upstreamBaseDigest, scope.upstreamBaseDigest)) return false
     }
     return true

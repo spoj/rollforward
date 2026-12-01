@@ -1035,8 +1035,8 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   const conns = [
     { name: 'graph', type: 'graph' },
     { name: 'dbx', type: 'databricks' },
-    { name: 'sp-svc', type: 'service' },
-    { name: 'erp', type: 'service' },
+    { name: 'sp-svc', type: 'service', url: 'http://sp.internal' },
+    { name: 'erp', type: 'service', url: 'http://erp.internal' },
   ];
   const makeApprovedLog = (scope: unknown): Entry[] => [
     { seq: 1, at: '2026-11-28T00:00:00Z', by: 'alice@demo.test', op: 'create' },
@@ -1133,6 +1133,7 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   const e1Scope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp.rf.internal', connection: 'erp', maxUses: 1 }, { workspace: 'w', connections: conns });
   const e1Desc = buildApiRequestDescriptor({
     connection: 'erp', connectionType: 'service', method: 'POST',
+    upstreamBase: 'http://erp.internal',
     url: new URL('https://erp.rf.internal/jderest/v2/formservice'),
     headers: { 'content-type': 'application/json' },
     rawBody: Buffer.from(JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' })), bodyComplete: true,
@@ -1165,6 +1166,26 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   assert.equal(engine.evaluate(e1ProdRemountDesc, { mode: 'enforce', log: makeApprovedLog(e1StgScope), owner: 'alice@demo.test', workspace: 'w' }).action, 'requireApproval');
   assert.equal(engine.evaluate(e1ProdRemountDesc, { mode: 'enforce', log: makeApprovedLog(e1StgHostOnlyScope), owner: 'alice@demo.test', workspace: 'w' }).action, 'requireApproval');
 
+  // R6-1: Unresolved/non-service E1 proposals fail validation, legacy digestless service-qualified approvals fail admission, while intentionally form-only scopes still match
+  assert.throws(
+    () => validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'missing-erp' }, { workspace: 'w', connections: e1StgConns }),
+    /configured service connection/,
+  );
+  assert.throws(
+    () => validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'graph' }, { workspace: 'w', connections: e1StgConns }),
+    /configured service connection/,
+  );
+  assert.throws(
+    () => validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'erp-stg' }, { workspace: 'w' }),
+    /configured service connection/,
+  );
+  const legacyConnScope = { action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'erp-stg', workspace: 'w', maxUses: 1 };
+  const legacyHostScope = { action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp-stg.rf.internal', workspace: 'w', maxUses: 1 };
+  assert.equal(engine.evaluate(e1ProdRemountDesc, { mode: 'enforce', log: makeApprovedLog(legacyConnScope), owner: 'alice@demo.test', workspace: 'w' }).action, 'requireApproval');
+  assert.equal(engine.evaluate(e1ProdRemountDesc, { mode: 'enforce', log: makeApprovedLog(legacyHostScope), owner: 'alice@demo.test', workspace: 'w' }).action, 'requireApproval');
+  const formOnlyScope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', maxUses: 1 }, { workspace: 'w', connections: e1StgConns });
+  assert.equal(engine.evaluate(e1ProdRemountDesc, { mode: 'enforce', log: makeApprovedLog(formOnlyScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'e1_ais_write_approved');
+
   // 6a. sharepoint_destructive_write (recycle with space in title)
   const spRecycleScope = validateAndNormalizeApprovalScope({
     action: 'sharepoint_destructive_write', connection: 'sp-svc', host: 'sp-svc.rf.internal',
@@ -1172,6 +1193,7 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   }, { workspace: 'w', connections: conns });
   const spRecycleDesc = buildApiRequestDescriptor({
     connection: 'sp-svc', connectionType: 'service', method: 'POST',
+    upstreamBase: 'http://sp.internal',
     url: new URL("https://sp-svc.rf.internal/sites/fin/_api/web/lists/getbytitle('My Docs')/items(7)/recycle()"),
     headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
   }).descriptor;
@@ -1184,6 +1206,7 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   }, { workspace: 'w', connections: conns });
   const spIdsDesc = buildApiRequestDescriptor({
     connection: 'sp-svc', connectionType: 'service', method: 'POST',
+    upstreamBase: 'http://sp.internal',
     url: new URL('https://sp-svc.rf.internal/sites/fin/_api/web/RecycleBin/DeleteByIds'),
     headers: { 'content-type': 'application/json' },
     rawBody: Buffer.from(JSON.stringify({ ids: ['id-1', 42] })), bodyComplete: true,
@@ -1265,6 +1288,7 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   }, { workspace: 'w', connections: conns });
   const delDesc = buildApiRequestDescriptor({
     connection: 'erp', connectionType: 'service', method: 'DELETE',
+    upstreamBase: 'http://erp.internal',
     url: new URL('https://erp.rf.internal/AP/vouchers/42?force=1'), headers: {}, rawBody: Buffer.alloc(0), bodyComplete: true,
   }).descriptor;
   assert.equal(engine.evaluate(delDesc, { mode: 'enforce', log: makeApprovedLog(delScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'http_delete_approved');
@@ -1522,7 +1546,10 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
 
   // Opaque E1 AIS writes (orchestrator, file, unknown /jderest/ endpoints) escalate to Stage 2 rather than allow_write_observed
   // and MUST NOT be bypassed by decoy formName/action fields, version matrix params, or unrelated e1_ais_write approvals!
-  const decoyFormScope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P01012_W01012B', connection: 'erp', host: 'erp.rf.internal' }, { workspace: 'w' });
+  const decoyFormScope = validateAndNormalizeApprovalScope(
+    { action: 'e1_ais_write', target: 'P01012_W01012B', connection: 'erp', host: 'erp.rf.internal' },
+    { workspace: 'w', connections: [{ name: 'erp', type: 'service', url: 'http://erp.internal' }] },
+  );
   const decoyFormLog: Entry[] = [
     { seq: 1, at: '2026-12-01T00:00:00Z', by: 'alice@demo.test', op: 'create' },
     { seq: 2, at: '2026-12-01T00:00:01Z', by: 'agent', op: 'comment', ask: 'proposal', execpolicy: decoyFormScope },
@@ -1803,7 +1830,7 @@ test('B-05: E1 AIS blocks whitespace-padded commands, non-identifier commands, n
   assert.equal(execOid.safe.actions[0].details?.malformedE1Action, undefined);
   assert.deepEqual(execOid.safe.actions[0].details?.mutatingForms, ['W0411A']);
   assert.equal(stage1(execOid.safe, () => undefined, { mode: 'shadow' }).ruleId, 'e1_ais_write');
-  const oidScope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'W0411A', connection: 'erp', host: 'erp.example.com' }, { workspace: 'w' });
+  const oidScope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'W0411A', host: 'erp.example.com' }, { workspace: 'w' });
   const oidLog: Entry[] = [
     { seq: 1, at: '2026-12-01T00:00:00Z', by: 'alice@demo.test', op: 'create' },
     { seq: 2, at: '2026-12-01T00:00:01Z', by: 'agent', op: 'comment', ask: 'proposal', execpolicy: oidScope },
