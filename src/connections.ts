@@ -8,7 +8,7 @@ import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, tree, writeJson } from './system.ts';
 import { recordCost } from './costs.ts';
-import { buildApiRequestDescriptor, hasJsonOrIndeterminatePrefix, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
+import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { scanJsonDuplicateKeys } from './shared/redact.ts';
 import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
@@ -857,7 +857,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             !pr.eof &&
             c?.type === 'service' &&
             isJson &&
-            (isStructuredServiceRoute || hasJsonOrIndeterminatePrefix(pr.prefix) || hasNonIdentityEnc);
+            (isStructuredServiceRoute || hasDeclaredJsonValuePrefix(pr.prefix) || hasNonIdentityEnc);
           if (shouldBufferServiceJson) {
             const chunks: Buffer[] = [...pr.replayChunks];
             let size = chunks.reduce((n, b) => n + b.length, 0);

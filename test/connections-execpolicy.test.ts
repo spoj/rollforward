@@ -955,13 +955,20 @@ test('R6-6: >64 KiB persisted GraphQL on custom service routes escalates (never 
     assert.equal(rGzipJson.status, 403, rGzipJson.text);
     assert.match(rGzipJson.text, /graphql_persisted_unknown/);
 
-    // 3. >64 KiB ordinary JSON write (including framed-body GET search) buffers whole and succeeds as allow_write_observed
+    // 3. >64 KiB ordinary JSON write (including top-level JSON string scalar and framed-body GET search) buffers whole and succeeds as allow_write_observed
     const bigNormalJson = JSON.stringify({ rows: Array.from({ length: 1500 }, (_, i) => ({ id: i, pad: 'y'.repeat(60) })) });
     const rNormal = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/batch', { 'content-type': 'application/json' }, bigNormalJson);
     assert.equal(rNormal.status, 200, rNormal.text);
     const normalCall = entries.findLast(e => e.op === 'call')!;
     assert.equal((normalCall.policy as any).ruleId, 'allow_write_observed');
     assert.equal((normalCall.completeness as any).transport, 'complete');
+
+    const bigScalarJson = JSON.stringify('s'.repeat(70 * 1024));
+    const rScalar = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/scalar', { 'content-type': 'application/json' }, bigScalarJson);
+    assert.equal(rScalar.status, 200, rScalar.text);
+    const scalarCall = entries.findLast(e => e.op === 'call')!;
+    assert.equal((scalarCall.policy as any).ruleId, 'allow_write_observed');
+    assert.equal((scalarCall.completeness as any).transport, 'complete');
 
     // Framed-body GET with >64 KiB JSON body (Elasticsearch-style search) also buffers whole up to 32 MB
     const proxy = createServer((req, res) => void call(run, 'erp.rf.internal', req, res));

@@ -1048,18 +1048,20 @@ export function stage1(
 
     if (act.family === 'graphql') {
       if (safe.isWrite && bodyIntegrityFailureRule) return make('deny', bodyIntegrityFailureRule)
-      if (act.coverage === 'persisted-query-unknown' || safe.graphqlOp === 'persisted') return make('escalate', 'graphql_persisted_unknown')
-      if (safe.graphqlOp === 'mixed') return make('escalate', 'graphql_mixed_operation')
+      if (!hasDeleteVerb) {
+        if (act.coverage === 'persisted-query-unknown' || safe.graphqlOp === 'persisted') return make('escalate', 'graphql_persisted_unknown')
+        if (safe.graphqlOp === 'mixed') return make('escalate', 'graphql_mixed_operation')
+      }
       if (safe.graphqlOp === 'query' && !hasDeleteVerb && !escalatedFromSafe && !bodyIntegrityFailureRule && safe.bodyComplete && safe.decodeComplete) {
         return make('allow', 'allow_graphql_query')
       }
     }
   }
 
-  // Defense in depth: never drop persisted or mixed GraphQL writes even if actions[] is empty
+  // Defense in depth: never drop persisted or mixed GraphQL writes even if actions[] is empty (while letting DELETE reach the approval gate)
   if (safe.isWrite && (safe.graphqlOp === 'persisted' || safe.graphqlOp === 'mixed')) {
     if (bodyIntegrityFailureRule) return make('deny', bodyIntegrityFailureRule)
-    return make('escalate', safe.graphqlOp === 'persisted' ? 'graphql_persisted_unknown' : 'graphql_mixed_operation')
+    if (!hasDeleteVerb) return make('escalate', safe.graphqlOp === 'persisted' ? 'graphql_persisted_unknown' : 'graphql_mixed_operation')
   }
 
   // 4. Generic DELETE across any surface

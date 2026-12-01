@@ -535,6 +535,46 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(evaluateStage1(emptyActionMixed, 'enforce', { approved: false }).action, 'escalate');
   assert.equal(evaluateStage1(emptyActionMixed, 'enforce', { approved: false }).ruleId, 'graphql_mixed_operation');
 
+  // R8-1: Complete JSON objects/arrays labeled application/octet-stream MUST still parse for persistedQuery & dupKeys
+  for (const ct of ['application/json', 'application/octet-stream'] as const) {
+    const pq = buildApiRequestDescriptor({
+      connection: 'dms', connectionType: 'service', seq: 253, method: 'POST',
+      url: new URL('https://dms.rf.internal/api/v1/gql'),
+      headers: { 'content-type': ct },
+      rawBody: Buffer.from(JSON.stringify({ extensions: { persistedQuery: { version: 1, sha256Hash: 'deadbeef' } } })),
+      bodyComplete: true, transport: 'complete',
+    }).descriptor;
+    assert.equal(evaluateStage1(pq.safe, 'enforce', { approved: false }).action, 'escalate', `persistedQuery under ${ct}`);
+    assert.equal(evaluateStage1(pq.safe, 'enforce', { approved: false }).ruleId, 'graphql_persisted_unknown', `persistedQuery under ${ct}`);
+
+    const dk = buildApiRequestDescriptor({
+      connection: 'dms', connectionType: 'service', seq: 254, method: 'POST',
+      url: new URL('https://dms.rf.internal/AP/batch'),
+      headers: { 'content-type': ct },
+      rawBody: Buffer.from('{"a":1,"a":2}'),
+      bodyComplete: true, transport: 'complete',
+    }).descriptor;
+    assert.equal(evaluateStage1(dk.safe, 'enforce', { approved: false }).action, 'deny', `dupKeys under ${ct}`);
+    assert.equal(evaluateStage1(dk.safe, 'enforce', { approved: false }).ruleId, 'write_duplicate_json_keys', `dupKeys under ${ct}`);
+  }
+
+  // R8-8: Wire or effective DELETE on /graphql MUST reach http_delete requireApproval (never downgrade to GraphQL escalate)
+  const delGraphql = {
+    ...svcBinTrunc.safe,
+    surface: 'browser' as const,
+    method: 'DELETE',
+    effectiveMethod: 'DELETE',
+    path: '/graphql',
+    url: 'https://app.example/graphql',
+    bodyComplete: true,
+    decodeComplete: true,
+    completeness: { transport: 'complete' as const, decode: 'none' as const, extract: 'opaque' as const },
+    actions: [{ family: 'graphql', op: 'graphql:mixed', resource: '/graphql', coverage: 'unknown' as const }],
+    graphqlOp: 'mixed' as const,
+  };
+  assert.equal(evaluateStage1(delGraphql, 'enforce', { approved: false }).action, 'requireApproval');
+  assert.equal(evaluateStage1(delGraphql, 'enforce', { approved: false }).ruleId, 'http_delete');
+
   const svcDupKeys = buildApiRequestDescriptor({
     connection: 'dms', connectionType: 'service', seq: 26, method: 'POST',
     url: new URL('https://dms.rf.internal/AP/batch'),
