@@ -1396,13 +1396,25 @@ test('R8-C: invalid browsers.json aborts startup without erasing live spools, an
   const liveInst = makeRunningInstance('r8c-live');
   const delInst = makeRunningInstance('r8c-del');
 
-  // 1. Live spool must survive when browsers.json contains invalid JSON shape ([] or null)
+  // 1. Live spool must survive when browsers.json contains invalid JSON shape, partial/malformed entries, or whitespace inst;
+  //    AND validation runs BEFORE both readOnly return and beforeRepair() backup callback!
   const liveSpool = join(rfDir(), 'browser-spool', 'live_sess_r8c');
   mkdirSync(liveSpool, { recursive: true });
   writeFileSync(join(liveSpool, 'http.jsonl'), '{"n":1}\n');
-  for (const badJournal of ['[]', 'null', '{not-json', '{"bad":123}']) {
+  for (const badJournal of [
+    '[]',
+    'null',
+    '{not-json',
+    '{"bad":123}',
+    JSON.stringify({ live_sess_r8c: { inst: liveInst.id } }),
+    JSON.stringify({ live_sess_r8c: { inst: '   ', run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/a.jsonl', auditV2: true } }),
+    JSON.stringify({ live_sess_r8c: { inst: liveInst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/a.jsonl', phase: 'open' } }),
+  ]) {
     writeFileSync(join(rfDir(), 'browsers.json'), badJournal);
-    assert.throws(() => openStore(root), /invalid browser journal/, `invalid journal ${badJournal} must abort startup`);
+    let backupRan = false;
+    assert.throws(() => openStore(root, undefined, true), /invalid browser journal/, `readOnly verify must catch invalid journal ${badJournal}`);
+    assert.throws(() => openStore(root, () => { backupRan = true; }), /invalid browser journal/, `invalid journal ${badJournal} must abort startup`);
+    assert.equal(backupRan, false, `beforeRepair backup must not rotate on invalid journal ${badJournal}`);
     assert.equal(existsSync(join(liveSpool, 'http.jsonl')), true, `live spool must stay intact for ${badJournal}`);
   }
   writeJson('browsers.json', { live_sess_r8c: { inst: liveInst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'open' } });
@@ -1432,6 +1444,23 @@ test('R8-C: invalid browsers.json aborts startup without erasing live spools, an
   assert.equal(existsSync(join(liveManifests, delInst.id)), false, 'migrateBrowserManifests must not recreate tombstoned manifest dir');
   assert.equal(existsSync(join(liveManifests, 'flat-missing.json')), false);
   assert.equal(existsSync(join(liveManifests, liveInst.id, 'flat-live.json')), true, 'live flat manifest still migrated cleanly');
+
+  // R9-3: Unremovable matching flat manifest in a non-writable snapshot dir must propagate error (never silently succeed)
+  if (process.getuid?.() !== 0) {
+    const { chmodSync } = await import('node:fs');
+    const stuckSnap = join(root, '.rf-backups', '2026-11-29T00-00-00-000Z', 'browser-manifests');
+    mkdirSync(stuckSnap, { recursive: true });
+    const stuckFile = join(stuckSnap, 'stuck-flat.json');
+    writeFileSync(stuckFile, JSON.stringify({ inst: delInst.id, sessionId: 'stuck-flat' }));
+    chmodSync(stuckSnap, 0o500);
+    try {
+      assert.throws(() => purgeBrowserManifests(delInst.id), /stuck-flat\.json/, 'purgeBrowserManifests must propagate unlink failure');
+      assert.throws(() => openStore(root), /stuck-flat\.json/, 'openStore recovery must propagate unlink failure');
+    } finally {
+      chmodSync(stuckSnap, 0o700);
+      rmSync(stuckFile, { force: true });
+    }
+  }
 
   writeJson('browsers.json', {});
   rmSync(liveSpool, { recursive: true, force: true });

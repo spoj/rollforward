@@ -1020,10 +1020,12 @@ export function stage1(
       if (writeDupKeys || writeBodyNotInspected || safe.completeness.decode === 'error') {
         return make('deny', bodyIntegrityFailureRule ?? 'write_incomplete_body')
       }
-      const guarded = act.details?.hasIfMatch === true || act.details?.hasIfNoneMatchStar === true || act.details?.newFile === true
-      if (!guarded) return make('escalate', 'unguarded_overwrite_no_if_match')
-      if (!hasDeleteVerb && !escalatedFromSafe) {
-        return make('allow', 'allow_governed_file_write')
+      if (!hasDeleteVerb) {
+        const guarded = act.details?.hasIfMatch === true || act.details?.hasIfNoneMatchStar === true || act.details?.newFile === true
+        if (!guarded) return make('escalate', 'unguarded_overwrite_no_if_match')
+        if (!escalatedFromSafe) {
+          return make('allow', 'allow_governed_file_write')
+        }
       }
     }
 

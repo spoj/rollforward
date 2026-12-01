@@ -575,6 +575,21 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(evaluateStage1(delGraphql, 'enforce', { approved: false }).action, 'requireApproval');
   assert.equal(evaluateStage1(delGraphql, 'enforce', { approved: false }).ruleId, 'http_delete');
 
+  // R9-3: Wire DELETE + effective PUT on unguarded graph:file_write MUST reach http_delete requireApproval (never downgrade to unguarded_overwrite_no_if_match escalate)
+  const delGraphWrite = {
+    ...svcBinTrunc.safe,
+    method: 'DELETE',
+    effectiveMethod: 'PUT',
+    path: '/v1.0/drives/d1/items/i1/content',
+    url: 'https://graph.microsoft.com/v1.0/drives/d1/items/i1/content',
+    bodyComplete: true,
+    decodeComplete: true,
+    completeness: { transport: 'complete' as const, decode: 'none' as const, extract: 'complete' as const },
+    actions: [{ family: 'graph', op: 'graph:file_write', resource: '/v1.0/drives/d1/items/i1/content', details: { hasIfMatch: false, hasIfNoneMatchStar: false }, coverage: 'complete' as const }],
+  };
+  assert.equal(evaluateStage1(delGraphWrite, 'enforce', { approved: false }).action, 'requireApproval');
+  assert.equal(evaluateStage1(delGraphWrite, 'enforce', { approved: false }).ruleId, 'http_delete');
+
   const svcDupKeys = buildApiRequestDescriptor({
     connection: 'dms', connectionType: 'service', seq: 26, method: 'POST',
     url: new URL('https://dms.rf.internal/AP/batch'),

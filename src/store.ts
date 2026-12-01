@@ -370,6 +370,8 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
     replayed.set(id, { doc: existsSync(instDir) ? readScreen(instDir) : { rev: 0, status: 'open', items: [] }, log, dir: instDir });
   }
 
+  const validatedJournal = validateBrowserJournal(dataRoot);
+
   if (readOnly) {
     const repairs: string[] = [];
     for (const [path, { dropped }] of tails) repairs.push(`${path}: torn last line (${dropped} bytes)`);
@@ -486,37 +488,16 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
   }
   purgeFlatManifestsForInsts(join(root, '.rf', 'browser-manifests'), deletedIds);
   for (const snap of backupDirs) purgeFlatManifestsForInsts(join(snap, 'browser-manifests'), deletedIds);
-  // Reconcile tombstoned/missing instances and unowned orphan spools against the local browser journal once per writable startup:
-  // validate journal shape before sweeping anything (never erase live spools on an invalid journal), purge local audit spools
-  // before any remote browser probe (even when RF_BROWSER_URL is unset), propagate cleanup errors loudly, and leave
-  // .rf/browsers.json entries intact so reap() can still retry remote DELETE.
-  const SAFE_SPOOL_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
-  const browsersJournalPath = join(root, '.rf', 'browsers.json');
+  // Reconcile tombstoned/missing instances and unowned orphan spools against the pre-validated browser journal once per writable startup:
+  // purge local audit spools before any remote browser probe (even when RF_BROWSER_URL is unset), propagate cleanup errors loudly,
+  // and leave .rf/browsers.json entries intact so reap() can still retry remote DELETE.
   const spoolRootDir = join(root, '.rf', 'browser-spool');
   const liveJournalIds = new Set<string>();
   const purgeSpoolIds = new Set<string>();
-  if (existsSync(browsersJournalPath)) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(readFileSync(browsersJournalPath, 'utf8'));
-    } catch (e) {
-      throw new Error(`${browsersJournalPath}: invalid browser journal; refusing to sweep browser spools: ${(e as Error).message}`, { cause: e });
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error(`${browsersJournalPath}: invalid browser journal (expected JSON object); refusing to sweep browser spools`);
-    }
-    for (const [openId, entry] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!SAFE_SPOOL_ID_RE.test(openId)) {
-        throw new Error(`${browsersJournalPath}: invalid browser journal session id ${JSON.stringify(openId)}; refusing to sweep browser spools`);
-      }
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof (entry as { inst?: unknown }).inst !== 'string' || !(entry as { inst: string }).inst) {
-        throw new Error(`${browsersJournalPath}: invalid browser journal entry ${openId}; refusing to sweep browser spools`);
-      }
-      const instId = (entry as { inst: string }).inst;
-      const inst = cache.get(instId);
-      if (inst && !inst.hole) liveJournalIds.add(openId);
-      else purgeSpoolIds.add(openId);
-    }
+  for (const [openId, instId] of validatedJournal) {
+    const inst = cache.get(instId);
+    if (inst && !inst.hole) liveJournalIds.add(openId);
+    else purgeSpoolIds.add(openId);
   }
   if (existsSync(spoolRootDir)) {
     for (const name of readdirSync(spoolRootDir)) {
@@ -533,15 +514,61 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
   for (const b of loaded.values()) b.notes.sync();
 }
 
+const SAFE_SPOOL_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+
+function validateBrowserJournal(dataRoot: string): Map<string, string> {
+  const browsersJournalPath = join(dataRoot, '.rf', 'browsers.json');
+  const out = new Map<string, string>();
+  if (!existsSync(browsersJournalPath)) return out;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(browsersJournalPath, 'utf8'));
+  } catch (e) {
+    throw new Error(`${browsersJournalPath}: invalid browser journal; refusing to sweep browser spools: ${(e as Error).message}`, { cause: e });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${browsersJournalPath}: invalid browser journal (expected JSON object); refusing to sweep browser spools`);
+  }
+  for (const [openId, rawEntry] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!SAFE_SPOOL_ID_RE.test(openId)) {
+      throw new Error(`${browsersJournalPath}: invalid browser journal session id ${JSON.stringify(openId)}; refusing to sweep browser spools`);
+    }
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      throw new Error(`${browsersJournalPath}: invalid browser journal entry ${openId}; refusing to sweep browser spools`);
+    }
+    const e = rawEntry as Record<string, unknown>;
+    const validInst = typeof e.inst === 'string' && SAFE_SPOOL_ID_RE.test(e.inst);
+    const validRun = typeof e.run === 'number' && Number.isInteger(e.run) && e.run >= 0;
+    const validSite = typeof e.site === 'string' && e.site.length > 0;
+    const validEmail = typeof e.email === 'string';
+    const validSince = typeof e.since === 'string';
+    const validWriteback = typeof e.writeback === 'boolean';
+    const validFile = typeof e.file === 'string' && e.file.length > 0;
+    const validGen = e.generation === undefined || (typeof e.generation === 'number' && Number.isInteger(e.generation) && e.generation >= 0);
+    const validAuditV2 = e.auditV2 === undefined || typeof e.auditV2 === 'boolean';
+    const validPhase = e.auditV2 === true
+      ? (e.phase === undefined || e.phase === 'open' || e.phase === 'sealed' || e.phase === 'published')
+      : (e.phase === undefined && e.cdpFile === undefined && e.sealCursors === undefined);
+    if (!validInst || !validRun || !validSite || !validEmail || !validSince || !validWriteback || !validFile || !validGen || !validAuditV2 || !validPhase) {
+      throw new Error(`${browsersJournalPath}: invalid browser journal entry ${openId}; refusing to sweep browser spools`);
+    }
+    out.set(openId, e.inst as string);
+  }
+  return out;
+}
+
 function purgeFlatManifestsForInsts(manifestsDir: string, deletedIds: ReadonlySet<string>) {
   if (!deletedIds.size || !existsSync(manifestsDir)) return;
   for (const entry of readdirSync(manifestsDir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const p = join(manifestsDir, entry.name);
-    try {
-      const m = JSON.parse(readFileSync(p, 'utf8')) as { inst?: unknown };
-      if (typeof m?.inst === 'string' && deletedIds.has(m.inst)) rmSync(p, { force: true });
-    } catch {}
+    const raw = readFileSync(p, 'utf8');
+    let m: { inst?: unknown } | undefined;
+    try { m = JSON.parse(raw) as { inst?: unknown }; } catch { continue; }
+    if (typeof m?.inst === 'string' && deletedIds.has(m.inst)) {
+      try { rmSync(p, { force: true }); }
+      catch (e) { throw new Error(`failed to purge browser manifest ${p}: ${(e as Error).message}`, { cause: e }); }
+    }
   }
 }
 

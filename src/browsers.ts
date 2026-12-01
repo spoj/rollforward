@@ -937,10 +937,13 @@ function purgeFlatManifestsInDir(manifestsDir: string, instId: string) {
   for (const entry of readdirSync(manifestsDir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const p = join(manifestsDir, entry.name);
-    try {
-      const m = JSON.parse(readFileSync(p, 'utf8')) as { inst?: unknown };
-      if (m?.inst === instId) rmSync(p, { force: true });
-    } catch {}
+    const raw = readFileSync(p, 'utf8');
+    let m: { inst?: unknown } | undefined;
+    try { m = JSON.parse(raw) as { inst?: unknown }; } catch { continue; }
+    if (m?.inst === instId) {
+      try { rmSync(p, { force: true }); }
+      catch (e) { throw new Error(`failed to purge browser manifest ${p}: ${(e as Error).message}`, { cause: e }); }
+    }
   }
 }
 
