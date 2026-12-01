@@ -1286,6 +1286,7 @@ export async function judgeBrowserSession(
   let stage2Calls = 0;
 
   for (const line of res.buf.toString('utf8').split('\n')) {
+    if (inst.hole) return undefined;
     if (!line.trim()) continue;
     let entry: Entry;
     try { entry = JSON.parse(line); } catch { continue; }
@@ -1299,11 +1300,13 @@ export async function judgeBrowserSession(
     const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision(decision);
 
     if (decision.action === 'escalate' && decide && stage2Calls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
+      if (inst.hole) return undefined;
       stage2Calls++;
       compact.stage2 = await decide(
         { decisionId: decision.decisionId, ruleId: decision.ruleId, task, req: safe },
         AbortSignal.timeout(deadlineMs),
       ).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }));
+      if (inst.hole) return undefined;
     }
 
     anyEvaluated = true;

@@ -794,6 +794,18 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   assert.equal(audit.manifest.policySummary?.escalate, 2);
   assert.deepEqual(audit.http.find((e: any) => e.n === 3)?.policy?.stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
   assert.deepEqual(audit.http.find((e: any) => e.n === 4)?.policy?.stage2, { action: 'deny', reason: 'stage2_error' });
+
+  // Deleting the instance mid-judgment MUST stop before sending subsequent escalating entries to the outbound decider!
+  let delDecideCalls = 0;
+  const resAfterDel = await judgeBrowserSession(inst, manifest, {
+    decide: async () => {
+      delDecideCalls++;
+      inst.markDeleted(ALICE, {});
+      return { action: 'allow', reason: 'first call before delete' };
+    },
+  });
+  assert.equal(delDecideCalls, 1, 'must stop loop on inst.hole without dispatching second deleted-instance entry');
+  assert.equal(resAfterDel, undefined);
 });
 
 test('remote 404 evicts dead bySite entry from doDrain()/shoot(), print shoot(), and download() without evicting on missing-file 404', async () => {
