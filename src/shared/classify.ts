@@ -213,11 +213,24 @@ export function decodeUtf8Prefix(buf: Buffer, truncated: boolean): string | null
   return null
 }
 
+export function encodeGraphPathPart(s: string): string {
+  return encodeURIComponent(s).replace(/%(?:24|26|2B|2C|3A|3B|3D|40)/gi, m => decodeURIComponent(m))
+}
+
 export function canonicalizeTargetPath(rawPathname: string, foldGraphVersion = false): string {
   let p = rawPathname.trim()
   if (!p.startsWith('/')) p = '/' + p
   if (foldGraphVersion) {
     p = p.replace(/^\/(v1\.0|beta)(?=\/|$)/i, (_, v: string) => `/${v.toLowerCase()}`)
+    const m = /^\/(v1\.0|beta)\/(.*)$/.exec(p)
+    if (m) {
+      const [, ver, rest] = m
+      try {
+        p = `/${ver}/${rest.split('/').map(seg => encodeGraphPathPart(decodeURIComponent(seg))).join('/')}`
+      } catch {
+        // leave uncanonicalized on malformed percent-encoding (caught by decodePathSegmentsStrict)
+      }
+    }
   }
   return p
 }

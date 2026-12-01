@@ -790,6 +790,21 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   }).descriptor;
   assert.equal(engine.evaluate(xlDesc, { mode: 'enforce', log: makeApprovedLog(xlScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_excel_write_approved');
 
+  // 3b. S7: Graph target percent-encoding canonicalization matches graph.ts encodePart()
+  const xlEncScope = validateAndNormalizeApprovalScope({
+    action: 'graph:excel_write',
+    target: '/v1.0/drives/d1/items/i1/workbook/worksheets(%27Nov%202026%20%c3%a9[1]%27)/range(address%3d%27A1%3aB2%27)',
+    connection: 'graph',
+    maxUses: 1,
+  }, { workspace: 'w', connections: conns });
+  const xlEncDesc = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', method: 'PATCH',
+    url: new URL("https://graph.microsoft.com/v1.0/drives/d1/items/i1/workbook/worksheets('Nov%202026%20%C3%A9%5B1%5D')/range(address='A1:B2')"),
+    headers: { 'content-type': 'application/json' }, rawBody: Buffer.from(JSON.stringify({ values: [[1, 2]] })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(xlEncScope.target, "/v1.0/drives/d1/items/i1/workbook/worksheets('Nov%202026%20%C3%A9%5B1%5D')/range(address='A1:B2')");
+  assert.equal(engine.evaluate(xlEncDesc, { mode: 'enforce', log: makeApprovedLog(xlEncScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_excel_write_approved');
+
   // 4. databricks:sql
   const sqlScope = validateAndNormalizeApprovalScope({
     action: 'databricks:sql', sql: 'DELETE FROM prod.gl WHERE id = :id', parameters: [{ name: 'id', value: '42', type: 'INT' }],

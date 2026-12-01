@@ -3,6 +3,7 @@ import { graphScopes, needs } from '../auth.ts';
 import { token } from '../entra.ts';
 import { logins, saveLogin, type Offer } from '../logins.ts';
 import { isValidEmailDomain } from '../extract.ts';
+import { encodeGraphPathPart as encodePart } from '../shared/classify.ts';
 import type { MailRecipients, Request, Type } from '../connections.ts';
 
 // Microsoft Graph, as the runner, as far as the instance's ticks reach: /me/… or /users/ADDRESS/… for a mailbox's messages and
@@ -191,8 +192,6 @@ function mime(body: Buffer | undefined, box: string, bare: string): MailRecipien
   if (address.toLowerCase() !== box) throw refuse("its From must match the runner's mailbox");
   return extractMimeRecipients(headers, blankIdx >= 0);
 }
-
-const encodePart = (s: string) => encodeURIComponent(s).replace(/%(?:24|26|2B|2C|3A|3B|3D|40)/gi, m => decodeURIComponent(m));
 
 // The offer that lets a request through, or why not; and, for files, the origin allowed for Location, or any Graph-issued
 // Location for a validated file's content without a SharePoint site. Each redirect grants only the exact URL.
