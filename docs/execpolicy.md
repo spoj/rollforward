@@ -57,15 +57,15 @@ For streamed body-bearing writes (Graph `PUT .../content` and ordinary `service`
 - **Unconditional `deny`:**
   - Method-override conflicts, invalid verbs, or write→read downgrades (`method_override_conflict`, `method_override_downgrade`).
   - Databricks SQL `DROP`, `TRUNCATE`, `INSERT OVERWRITE` (including `FROM`-first), `REPLACE WHERE`, `MERGE ... THEN DELETE` (`databricks_destructive_ddl`), or uninspectable/ambiguous/unknown SQL (`databricks_sql_uninspectable`).
-  - Opaque SharePoint `$batch` (`sharepoint_opaque_batch`), incomplete `DeleteByIds` selectors (`sharepoint_incomplete_selector`), and malformed, conflicting, or unattributed E1 AIS payloads (`e1_ais_ambiguous_or_malformed`).
-  - Body-integrity failures on writes (including approved writes): duplicate JSON keys (`write_duplicate_json_keys`, detected on complete JSON bodies), unread body / prefix timeout (`write_body_not_inspected`), or truncated prefix (`write_incomplete_body`, except `graph:file_write` and `allow_service_stream`), plus ambiguous/double-encoded write paths or opaque/unknown write payloads (`write_opaque_payload`).
+  - Opaque SharePoint `$batch` and CSOM `/_vti_bin/client.svc/ProcessQuery` (`sharepoint_opaque_batch`), incomplete `DeleteByIds` selectors (`sharepoint_incomplete_selector`), and malformed, conflicting, or unattributed E1 AIS payloads (`e1_ais_ambiguous_or_malformed`).
+  - Body-integrity failures on writes (including approved writes): duplicate JSON keys (`write_duplicate_json_keys`, detected on complete JSON bodies), unread body / prefix timeout (`write_body_not_inspected`), or truncated prefix (`write_incomplete_body`, except `graph:file_write` and `allow_service_stream`; non-JSON writes over 64 KiB on SharePoint or E1 routes do not qualify for `allow_service_stream` and fail closed), plus ambiguous/double-encoded write paths or opaque/unknown write payloads (`write_opaque_payload`).
 - **`requireApproval`** (satisfied only by a matching owner-signed proposal; an approved write with a body-integrity failure is denied without consuming the approval):
   - Graph mail send / reply / replyAll / forward (`graph_send_mail`). Note: draft `POST .../messages/:id/send` keeps `recipientsComplete: false` so concurrent draft edits cannot bypass domain approval.
   - Graph file or mailbox delete, including `permanentDelete` (`graph_file_delete`).
   - Graph Excel `/workbook/` writes (`graph_excel_write`).
   - Databricks SQL DDL or `DELETE` (`databricks_ddl_or_delete`).
   - E1 AIS mutating writes (`e1_ais_write`).
-  - SharePoint `DELETE`, `MERGE`, `recycle()`, `DeleteByIds`, and destructive REST ops (`sharepoint_destructive_write`).
+  - SharePoint `DELETE`, `MERGE`, `PATCH`, `recycle()`, `DeleteByIds`, and destructive REST ops (`sharepoint_destructive_write`).
   - Generic HTTP `DELETE` across any surface (`http_delete`).
 - **`escalate`** (routed to Stage 2):
   - Unguarded Graph `PUT .../content` (without a strong RFC 9110 `If-Match`, `If-None-Match: *`, or brand-new file) and unguarded SharePoint `PUT` (without a strong RFC 9110 `If-Match`) (`unguarded_overwrite_no_if_match`).

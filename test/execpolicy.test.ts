@@ -735,6 +735,37 @@ test('Spark SQL lexer fail-closed, Graph/SharePoint/E1 rule coverage, and RFC 91
   }).descriptor;
   assert.equal(realBatch.safe.actions[0].op, 'sharepoint:batch');
 
+  // SharePoint CSOM ProcessQuery (direct & mounted) MUST deny as opaque batch; SharePoint PATCH (wire & X-HTTP-Method) MUST requireApproval like MERGE!
+  for (const [u, up] of [
+    ['https://sp-svc.rf.internal/sites/fin/_vti_bin/client.svc/ProcessQuery', undefined],
+    ['https://sp-vti.rf.internal/client.svc/ProcessQuery', '/sites/fin/_vti_bin/client.svc/ProcessQuery'],
+  ] as const) {
+    const csom = buildApiRequestDescriptor({
+      connection: 'sp-svc', connectionType: 'service', seq: 41, method: 'POST',
+      upstreamPathname: up,
+      url: new URL(u),
+      headers: { 'content-type': 'text/xml' },
+      rawBody: Buffer.from('<Request><Actions><Method Name="DeleteObject"/></Actions></Request>'), bodyComplete: true,
+    }).descriptor;
+    assert.equal(csom.safe.actions[0].op, 'sharepoint:batch', u);
+    assert.equal(stage1(csom.safe, () => undefined, { mode: 'shadow' }).action, 'deny', u);
+    assert.equal(stage1(csom.safe, () => undefined, { mode: 'shadow' }).ruleId, 'sharepoint_opaque_batch', u);
+  }
+
+  for (const [method, headers] of [
+    ['PATCH', { 'content-type': 'application/json' }],
+    ['POST', { 'content-type': 'application/json', 'x-http-method': 'PATCH' }],
+  ] as const) {
+    const spPatch = buildApiRequestDescriptor({
+      connection: 'sp-svc', connectionType: 'service', seq: 42, method,
+      url: new URL("https://sp-svc.rf.internal/sites/fin/_api/web/lists/getbytitle('Invoices')/items(5)"),
+      headers,
+      rawBody: Buffer.from(JSON.stringify({ Title: 'Modified' })), bodyComplete: true,
+    }).descriptor;
+    assert.equal(stage1(spPatch.safe, () => undefined, { mode: 'shadow' }).action, 'requireApproval', method);
+    assert.equal(stage1(spPatch.safe, () => undefined, { mode: 'shadow' }).ruleId, 'sharepoint_destructive_write', method);
+  }
+
   // Double-encoded write escalates; GET with %2F remains allowed
   const doubleEnc = buildApiRequestDescriptor({
     connection: 'sp-svc', connectionType: 'service', seq: 5, method: 'POST',

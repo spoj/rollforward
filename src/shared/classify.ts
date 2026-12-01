@@ -1439,7 +1439,9 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
     const spRestPath = extractSharePointRestSubpath(upstreamDecodedLower)
     const spDestructiveOp = spRestPath !== '' && /\/(?:recycle|recyclewithparameters|deleteobject|deletebyids?|deleteall|deleteallsecondstageitems|deletewithparameters)(?:\(|$|\/)/i.test(spRestPath)
     const isDeleteByIdsPath = spRestPath !== '' && /\/deletebyids(?:\(|$|\/)/i.test(spRestPath)
-    const isSpBatchPath = /(?:^|\/)(?:_api|_vti_bin)(?:\/[^/]*)?\/\$batch\/?$/i.test(upstreamDecodedLower)
+    const isSpBatchPath =
+      /(?:^|\/)(?:_api|_vti_bin)(?:\/[^/]*)?\/\$batch\/?$/i.test(upstreamDecodedLower) ||
+      /(?:^|\/)_vti_bin\/client\.svc\/processquery(?:\/|$)/i.test(upstreamDecodedLower)
 
     if (isSharePointRoute) {
       const spResource = extractSharePointRestSubpath(input.sanitizedPath) || input.sanitizedPath

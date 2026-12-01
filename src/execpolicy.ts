@@ -270,6 +270,8 @@ function isSharePointDestructive(safe: SafeRequestProjection, act: SemanticActio
     safe.effectiveMethod === 'DELETE' ||
     safe.method === 'MERGE' ||
     safe.effectiveMethod === 'MERGE' ||
+    safe.method === 'PATCH' ||
+    safe.effectiveMethod === 'PATCH' ||
     act.op === 'sharepoint:delete' ||
     act.details?.destructiveAction === true
   )
