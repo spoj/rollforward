@@ -1175,3 +1175,33 @@ test('R2-12: deleting an instance while finalizeV2Session is awaiting /seal neve
   assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0, 'journal entry forgotten');
   assert.doesNotThrow(() => openStore(root, undefined, true), 'readOnly openStore must succeed on clean tombstone');
 });
+
+test('R5-2: deleting an instance purges local browser audit spools even when remote DELETE fails, while retaining journal for reap()', TEST_OPTS, async () => {
+  const inst = makeRunningInstance('r52-spool-purge');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+
+  // Trigger a drain so .rf/browser-spool/<id>/ holds drained audit entries on disk.
+  await b.shoot();
+  const spoolDir = join(rfDir(), 'browser-spool', id);
+  assert.equal(existsSync(spoolDir), true, 'spool directory populated before deletion');
+
+  // Simulate remote DELETE returning 500 during instance deletion.
+  deleteFailIds.add(id);
+  inst.doc.status = 'deleted';
+  await b.end().catch(() => {});
+  inst.markDeleted(ALICE, {});
+  inst.clear();
+  purgeBrowserManifests(inst.id);
+
+  assert.equal(existsSync(spoolDir), false, 'deleted instance local spool must be purged even when remote DELETE failed');
+  assert.equal(existsSync(join(rfDir(), 'browser-manifests', inst.id)), false, 'deleted instance manifest dir purged');
+  assert.ok(readJson<Record<string, unknown>>('browsers.json', {})[id], 'journal entry retained to retry remote DELETE');
+
+  // Once remote browser recovers, reap() reclaims remote slot and forgets journal cleanly.
+  deleteFailIds.delete(id);
+  await (await reap()).closed;
+  assert.equal(remoteSessions.has(id), false, 'remote browser session reclaimed on reap');
+  assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0, 'journal forgotten after reap');
+});

@@ -948,6 +948,11 @@ export function migrateBrowserManifests(): number {
 export function purgeBrowserManifests(instId: string) {
   if (!SAFE_OPEN_ID_RE.test(instId)) return;
   rmSync(instManifestDir(instId), { recursive: true, force: true });
+  for (const [id, entry] of Object.entries(journal())) {
+    if (entry?.inst === instId && SAFE_OPEN_ID_RE.test(id)) {
+      rmSync(spoolDirOf(id), { recursive: true, force: true });
+    }
+  }
 }
 
 const MAX_SHOTS = 120;
@@ -1513,7 +1518,10 @@ async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed:
 }
 
 async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide) {
-  if (isInstanceDeleted(inst)) return ackRemoteAndForget(id, remoteAvailable ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
+  if (isInstanceDeleted(inst)) {
+    if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
+    return ackRemoteAndForget(id, remoteAvailable ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
+  }
 
   let publishedManifest: BrowserAuditManifest | undefined;
   let remote: RemoteDisposition = remoteAvailable ? 'live' : 'gone';
@@ -1523,10 +1531,17 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
     const spool = loadSpool(id);
     const sr = await sealAndDrain(id, b, inst, spool.drainState, remoteAvailable);
     sealed = Boolean(sr.sealCursors);
+    if (isInstanceDeleted(inst)) {
+      if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
+      return ackRemoteAndForget(id, sr.remote, sealed);
+    }
     // Unsealed DELETE fallback when /seal failed all attempts; rethrows on transient error keeping phase 'open'.
     if (!sealed && sr.remote === 'live') ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
     remote = sr.remote;
-    if (isInstanceDeleted(inst)) return ackRemoteAndForget(id, remote, sealed);
+    if (isInstanceDeleted(inst)) {
+      if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
+      return ackRemoteAndForget(id, remote, sealed);
+    }
     publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source);
   }
 
