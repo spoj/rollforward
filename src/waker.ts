@@ -1380,10 +1380,13 @@ export function recover(after?: Promise<unknown>) {
   const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && i.doc.status === 'closed').map(i => i.id));
   if (terminal.length) cancelWakes(terminal);
   const wait = after?.catch(() => {});
+  const pendingAudits = pendingBrowserAuditInsts();
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => !i.hole)) {
     for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock', 'refs/rf/staged']) rmSync(join(inst.dir, '.git', f), { force: true });
     if (inst.doc.status !== 'open') continue;
     const run = inst.log.findLast(e => e.op === 'run' || e.op === 'done');
+    const hadPendingAudit = pendingAudits.has(inst.id);
+    const instWait = hadPendingAudit ? wait : undefined;
     if (run?.op === 'run') {
       const calls = inst.log.filter(e => e.op === 'call' && e.run === run.run);
       const cost = calls.reduce((t, e) => t + ((e.cost as number | undefined) ?? 0), 0);
@@ -1392,9 +1395,24 @@ export function recover(after?: Promise<unknown>) {
       const held = Math.max(inst.log.findLast(e => e.op === 'authority')?.seq ?? 0, inst.log.findLast(e => e.op === 'interrupt')?.seq ?? 0);
       const lease = run.authority as Authority | undefined;
       if (lease?.autonomous && ownerOf(inst).consent?.autonomous && sameAuthority(inst, lease) && (held < run.seq || pending(inst, held).length)) inst.append('server', 'wake', { reason: `A restart cut run ${run.run}; carry on`, from: 'server', cause: done.seq, initiator: run.initiator, authority: lease, recovery: { run: run.run, reason: CUT.restart } });
-      const auditWait = waitForPendingBrowserAudits(inst.id);
-      const commitWait = wait && auditWait ? Promise.all([wait, auditWait]) : (auditWait ?? wait);
-      commit(inst.id, AGENT, `Run ${run.run}: ${CUT.restart}`, commitWait).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
+      commit(inst.id, AGENT, `Run ${run.run}: ${CUT.restart}`, instWait).catch(e => inst.append('server', 'commit', { run: run.run, error: e.message }));
+    }
+    if (hadPendingAudit) {
+      const auditLabel = run ? `Run ${run.run}: browser audit` : 'Browser audit';
+      const watchAudit = (commitIfCleared: boolean) => {
+        if (commitIfCleared && !inst.hole && inst.doc.status === 'open' && !hasPendingBrowserAudit(inst.id)) {
+          void commit(inst.id, AGENT, auditLabel).catch(e => inst.append('server', 'commit', { ...(run && { run: run.run }), error: e.message }));
+          return;
+        }
+        const auditWait = waitForPendingBrowserAudits(inst.id);
+        if (!auditWait) return;
+        void auditWait.then(published => {
+          if (!published || inst.hole || inst.doc.status !== 'open') return;
+          return commit(inst.id, AGENT, auditLabel).catch(e => inst.append('server', 'commit', { ...(run && { run: run.run }), error: e.message }));
+        });
+      };
+      if (instWait) void instWait.then(() => watchAudit(run?.op !== 'run'));
+      else watchAudit(false);
     }
     kick(inst);
   }

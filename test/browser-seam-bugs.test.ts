@@ -1668,9 +1668,12 @@ test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /ses
     assert.equal(remoteSessions.has('orphan-r103'), false, 'true orphan reaped once in-flight create settled');
     await bA.end();
 
-    // Part B (R10-4): restart-cut instance with unpublished browser audit waits across startBrowserReap 503 retries before committing,
-    // while unrelated restart-cut instances commit immediately and deleting a waiting instance never deadlocks.
+    // Part B (R10-4 / R11): during a 503 browser outage, recover() commits the interrupted run snapshot IMMEDIATELY
+    // (never blocking committed(inst.id) / retireSeries / closeUnlent or losing the snapshot on a second restart),
+    // and commits the browser audit asynchronously once startBrowserReap retries publish it; unrelated instances
+    // also never wait on another instance's stalled pass-1 reap!
     const instWait = makeRunningInstance('r104-wait');
+    writeFileSync(join(instWait.dir, 'working-file.txt'), 'run1-work');
     const instPlain = makeRunningInstance('r104-plain');
     const instDel = makeRunningInstance('r104-del');
     remoteSessions.set('r104-sess-wait', {
@@ -1698,19 +1701,58 @@ test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /ses
     assert.equal(reapHandle.closed, undefined, 'initial probe failed 503 so reap retries in background');
     recover(reapHandle.closed);
 
-    // Unrelated instance commits promptly without waiting on browser recovery
+    // BOTH instPlain AND instWait commit immediately during 503 outage (committed() NEVER hangs on browser outage!)
     await waitWithTimeout(committed(instPlain.id) ?? Promise.resolve(), 3_000, 'unrelated instance committed immediately');
-    // Deleting an instance whose recovery commit is waiting on browser audits must NOT deadlock
-    await waitWithTimeout(remove(instDel, ALICE, () => ({})), 3_000, 'deleting waiting instance must not deadlock');
-    // instWait has NOT published yet while service is 503
+    await waitWithTimeout(committed(instWait.id) ?? Promise.resolve(), 3_000, 'instWait run snapshot committed immediately during 503');
+    const preTree = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: instWait.dir, encoding: 'utf8' });
+    assert.ok(preTree.split('\n').includes('working-file.txt'), 'interrupted run snapshot persisted immediately before browser recovery');
+    // Deleting an instance with a pending browser audit must NOT deadlock
+    await waitWithTimeout(remove(instDel, ALICE, () => ({})), 3_000, 'deleting pending-audit instance must not deadlock');
     assert.equal(existsSync(join(instWait.dir, 'browser', 'run 1 erp.jsonl')), false);
 
-    // Service recovers -> retry publishes browser audit -> instWait recovery commit runs and captures browser/run 1 erp.jsonl!
+    // Simulate a SECOND restart while browser service is still 503 (done already written, audit still pending)
+    reapHandle.stop();
+    reapHandle = await startBrowserReap();
+    recover(reapHandle.closed);
+
+    // Service recovers -> retry publishes browser audit -> non-blocking follow-up commit captures browser/run 1 erp.jsonl!
     capFailStatus = 0;
-    await waitWithTimeout(committed(instWait.id) ?? Promise.resolve(), 4_000, 'instWait recovery commit after retry');
-    assert.equal(existsSync(join(instWait.dir, 'browser', 'run 1 erp.jsonl')), true);
-    const treeFiles = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: instWait.dir, encoding: 'utf8' });
-    assert.ok(treeFiles.split('\n').includes('browser/run 1 erp.jsonl'), `recovery commit must include browser audit file, got: ${treeFiles}`);
+    const deadline = Date.now() + 4_000;
+    let treeFiles = '';
+    while (Date.now() < deadline) {
+      if (existsSync(join(instWait.dir, 'browser', 'run 1 erp.jsonl'))) {
+        await committed(instWait.id);
+        treeFiles = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: instWait.dir, encoding: 'utf8' });
+        if (treeFiles.split('\n').includes('browser/run 1 erp.jsonl')) break;
+      }
+      await sleep(25);
+    }
+    assert.ok(treeFiles.split('\n').includes('browser/run 1 erp.jsonl'), `follow-up commit must include browser audit file even after second restart, got: ${treeFiles}`);
+    reapHandle.stop();
+    reapHandle = undefined;
+
+    // Part C (R11): When pass-1 reap() is running and stalled on instSlow's /seal, unrelated instFast commits IMMEDIATELY!
+    const instSlow = makeRunningInstance('r11-slow');
+    const instFast = makeRunningInstance('r11-fast');
+    writeFileSync(join(instFast.dir, 'fast.txt'), 'done');
+    remoteSessions.set('r11-sess-slow', { sealed: false, state: null, http: [], cdp: [], shots: [] });
+    writeJson('browsers.json', {
+      'r11-sess-slow': { inst: instSlow.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
+    });
+    const slowSeen = Promise.withResolvers<void>();
+    const slowGate = Promise.withResolvers<void>();
+    sealSeen.set('r11-sess-slow', slowSeen);
+    sealGates.set('r11-sess-slow', slowGate);
+    reapHandle = await startBrowserReap();
+    await waitWithTimeout(slowSeen.promise, 2_000, 'pass-1 reap stalled on instSlow /seal');
+    recover(reapHandle.closed);
+    // instFast has no pending browser audit -> MUST commit while instSlow's seal is still blocked!
+    await waitWithTimeout(committed(instFast.id) ?? Promise.resolve(), 2_000, 'unrelated instFast commits without waiting on instSlow pass-1 reap');
+    const fastTree = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: instFast.dir, encoding: 'utf8' });
+    assert.ok(fastTree.split('\n').includes('fast.txt'));
+    slowGate.resolve();
+    await waitWithTimeout(reapHandle.closed ?? Promise.resolve(), 2_000, 'instSlow pass-1 reap finished');
+    await waitWithTimeout(committed(instSlow.id) ?? Promise.resolve(), 2_000, 'instSlow committed with audit');
   } finally {
     createGate?.resolve();
     createGate = undefined;

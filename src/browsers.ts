@@ -1027,7 +1027,7 @@ export function pendingBrowserAuditInsts(): Set<string> {
 
 export const hasPendingBrowserAudit = (instId: string): boolean => pendingBrowserAuditInsts().has(instId);
 
-type AuditWaiter = { sessionIds: Set<string>; resolve: () => void };
+type AuditWaiter = { sessionIds: Set<string>; resolve: (published: boolean) => void };
 const pendingAuditWaiters = new Map<string, Set<AuditWaiter>>();
 let reapLoopActive = false;
 
@@ -1042,7 +1042,7 @@ function notifyAuditWaiters(forceAll = false) {
       });
       if (!stillPending) {
         set.delete(w);
-        w.resolve();
+        w.resolve(!forceAll);
       }
     }
     if (!set.size) pendingAuditWaiters.delete(instId);
@@ -1053,17 +1053,17 @@ export function releasePendingBrowserAuditWaiters(instId: string) {
   const set = pendingAuditWaiters.get(instId);
   if (!set) return;
   pendingAuditWaiters.delete(instId);
-  for (const w of set) w.resolve();
+  for (const w of set) w.resolve(false);
 }
 
-export function waitForPendingBrowserAudits(instId: string): Promise<void> | undefined {
+export function waitForPendingBrowserAudits(instId: string): Promise<boolean> | undefined {
   if (!process.env.RF_BROWSER_URL || !reapLoopActive) return undefined;
   const sessionIds = new Set<string>();
   for (const [id, b] of Object.entries(journal())) {
     if (b?.auditV2 && b.phase !== 'published' && b.inst === instId) sessionIds.add(id);
   }
   if (!sessionIds.size) return undefined;
-  return new Promise<void>(resolve => {
+  return new Promise<boolean>(resolve => {
     let set = pendingAuditWaiters.get(instId);
     if (!set) pendingAuditWaiters.set(instId, set = new Set());
     set.add({ sessionIds, resolve });

@@ -575,9 +575,15 @@ test('R9-2: closing an instance returns 409 while an unpublished audited browser
     writeFileSync(browsersPath, JSON.stringify({
       'sess-open': { inst: created.id, run: 1, site: 'erp', email: alice, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'open' },
     }));
+    // Non-owner must receive 403 even while an audited browser session is pending (no 409 state oracle)
+    const rNonOwner = await request('POST', `/api/instances/${created.id}/close`, {}, bob);
+    assert.equal(rNonOwner.status, 403);
     const rOpen = await request('POST', `/api/instances/${created.id}/close`, {}, alice);
     assert.equal(rOpen.status, 409);
     assert.match(await rOpen.text(), /browser audit is still finishing/);
+    // Instance must NOT be stuck with closing=true after 409 rejection (subsequent rename/edits stay allowed)
+    const rRename = await request('POST', `/api/instances/${created.id}/rename?as=pending-audit-renamed`, {}, alice);
+    assert.equal(rRename.status, 200, await rRename.text());
 
     writeFileSync(browsersPath, JSON.stringify({
       'sess-open': { inst: created.id, run: 1, site: 'erp', email: alice, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'sealed' },

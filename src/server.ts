@@ -2007,8 +2007,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       };
       const before = recheck();
       if (action === 'signoff' || action === 'close') {
-        if (before.mine) throw new HttpError(409, 'wait for the run to end');
         if (action === 'close') mustOwnSeries(before.who, inst.seriesId, 'close it, making it the record');
+        if (before.mine) throw new HttpError(409, 'wait for the run to end');
+        if (action === 'close' && hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
       }
       const { thread, text, approved } = payload;
       const target = action === 'signoff' || action === 'reject' ? commentAt(inst.log, thread) : undefined;
