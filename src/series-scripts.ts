@@ -184,17 +184,22 @@ function writeVersion(sid: string, decoded: [string, Buffer][], by: string, base
   }
 }
 
-export function liveSeriesScriptsDir(sid: string): string | undefined {
+export function liveSeriesScripts(sid: string): { version: number; dir: string } | undefined {
   checkSeriesId(sid);
   if (!root) return undefined;
-  const link = join(root, sid, 'live');
-  if (!lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) return undefined;
+  const meta = liveMeta(sid);
+  if (!meta) return undefined;
+  const target = join(root, sid, 'versions', String(meta.version));
   try {
-    return realpathSync(link);
+    return { version: meta.version, dir: realpathSync(target) };
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw e;
   }
+}
+
+export function liveSeriesScriptsDir(sid: string): string | undefined {
+  return liveSeriesScripts(sid)?.dir;
 }
 
 export function seriesScriptVersions(sid: string): SeriesScriptMeta[] {

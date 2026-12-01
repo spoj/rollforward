@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createNetServer } from 'node:net';
@@ -764,4 +764,126 @@ test('CLI: rf series scripts push, pull, versions, rollback, conflict, non-empty
   assert.equal(pullV3Json.from, 1);
   assert.deepEqual(pullV3Json.files.sort(), ['lib/calc.py', 'start.sh']);
   assert.equal(readFileSync(join(pullV3Dir, 'start.sh'), 'utf8'), '#!/bin/sh\necho v1\n');
+});
+
+test('Waker: pins live series scripts RO at /scripts ($RF_SCRIPTS) for own series only, logs scripts version, and ignores mid-run pushes', async t => {
+  const runTmp = mkdtempSync(join(tmpdir(), 'rf-series-scripts-mount-'));
+  t.after(() => rmSync(runTmp, { recursive: true, force: true }));
+  const script = `
+    import assert from 'node:assert/strict';
+    import { mkdirSync, realpathSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import * as runner from './src/runner.ts';
+    import * as entra from './src/entra.ts';
+    import { initSystem, saveTree, writeJson } from './src/system.ts';
+    import { openStore, createInstance } from './src/store.ts';
+    import { openSkills } from './src/skills.ts';
+    import { openSeriesScripts, pushSeriesScripts } from './src/series-scripts.ts';
+    import { ownSeries } from './test/owner-fixture.ts';
+
+    const root = ${JSON.stringify(join(runTmp, 'data'))};
+    const alice = 'alice@demo.test';
+
+    initSystem(root);
+    openStore(root);
+    openSkills(root);
+    openSeriesScripts(root);
+    writeJson('users.json', { [alice]: { role: 'user', name: 'Alice' } });
+    saveTree({
+      workspaces: { w: { name: 'W', owners: [alice], members: [] } },
+      series: {
+        s1: { name: 'S1', workspace: 'w' },
+        s2: { name: 'S2', workspace: 'w' },
+      },
+    });
+    mkdirSync(join(root, 'series', 's1'), { recursive: true });
+    mkdirSync(join(root, 'series', 's2'), { recursive: true });
+    ownSeries('s1', alice);
+    ownSeries('s2', alice);
+
+    const captured = [];
+    const gates = new Map();
+    mock.module('./src/entra.ts', { namedExports: { ...entra, confirm: async () => {} } });
+    mock.module('./src/runner.ts', {
+      namedExports: {
+        ...runner,
+        startRun: async o => {
+          captured.push(o);
+          const gate = Promise.withResolvers();
+          gates.set(o.id + ':' + o.n, gate);
+          return {
+            turn: async () => ({ settled: gate.promise }),
+            steer: async () => {},
+            interrupt: async () => {},
+            stop: async () => {},
+          };
+        },
+      },
+    });
+
+    const { kick } = await import('./src/waker.ts');
+    const i1 = createInstance('s1', '2026-01', alice);
+    const i2 = createInstance('s2', '2026-01', alice);
+
+    // Push v1 on s1 only
+    pushSeriesScripts('s1', { 'start.sh': Buffer.from('#!/bin/sh\\necho v1\\n').toString('base64') }, alice, 0);
+    const v1Dir = realpathSync(join(root, 'series-scripts', 's1', 'versions', '1'));
+
+    i1.append(alice, 'comment', { text: 'go s1' });
+    i2.append(alice, 'comment', { text: 'go s2' });
+    kick(i1);
+    kick(i2);
+    for (let k = 0; k < 120 && captured.length < 2; k++) await new Promise(r => setTimeout(r, 25));
+    assert.equal(captured.length, 2, 'logs: ' + JSON.stringify({ i1: i1.log, i2: i2.log }));
+
+    const run1 = captured.find(c => c.id === i1.id);
+    const run2 = captured.find(c => c.id === i2.id);
+    assert.ok(run1 && run2);
+
+    // s1 pins v1 RO at /scripts + RF_SCRIPTS and logs scripts: 1
+    assert.equal(run1.view.env.RF_SCRIPTS, '/scripts');
+    assert.deepEqual(run1.view.ro.find(([, dst]) => dst === '/scripts'), [v1Dir, '/scripts']);
+    const run1Log = i1.log.find(e => e.op === 'run' && e.run === 1);
+    assert.equal(run1Log?.scripts, 1);
+
+    // s2 (same workspace, no scripts pushed) sees neither /scripts nor RF_SCRIPTS nor scripts log field
+    assert.equal(run2.view.env.RF_SCRIPTS, undefined);
+    assert.equal(run2.view.ro.find(([, dst]) => dst === '/scripts'), undefined);
+    const run2Log = i2.log.find(e => e.op === 'run' && e.run === 1);
+    assert.equal(run2Log?.scripts, undefined);
+
+    // Pushing v2 mid-run does not mutate run1's pinned dir
+    pushSeriesScripts('s1', { 'start.sh': Buffer.from('#!/bin/sh\\necho v2\\n').toString('base64') }, alice, 1);
+    assert.deepEqual(run1.view.ro.find(([, dst]) => dst === '/scripts'), [v1Dir, '/scripts']);
+
+    // Finish run1 and run2 cleanly, then trigger run 2 on i1 -> pins v2
+    gates.get(i1.id + ':1').resolve({ aborted: false });
+    gates.get(i2.id + ':1').resolve({ aborted: false });
+    for (let k = 0; k < 120 && !i1.log.some(e => e.op === 'done' && e.run === 1); k++) await new Promise(r => setTimeout(r, 25));
+    i1.append(alice, 'comment', { text: 'go s1 again' });
+    kick(i1);
+    for (let k = 0; k < 120 && !captured.some(c => c.id === i1.id && c.n === 2); k++) await new Promise(r => setTimeout(r, 25));
+    const run1b = captured.find(c => c.id === i1.id && c.n === 2);
+    assert.ok(run1b, 'run 2 should start on i1');
+    const v2Dir = realpathSync(join(root, 'series-scripts', 's1', 'versions', '2'));
+    assert.deepEqual(run1b.view.ro.find(([, dst]) => dst === '/scripts'), [v2Dir, '/scripts']);
+    assert.equal(i1.log.find(e => e.op === 'run' && e.run === 2)?.scripts, 2);
+    gates.get(i1.id + ':2').resolve({ aborted: false });
+    for (let k = 0; k < 120 && !i1.log.some(e => e.op === 'done' && e.run === 2); k++) await new Promise(r => setTimeout(r, 25));
+    process.exit(0);
+  `;
+  const r = spawnSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', script], {
+    cwd: app,
+    env: {
+      ...process.env,
+      RF_MIN_FREE_GB: '0',
+      RF_MAX_RUNS: '5',
+      RF_SCRATCH: join(runTmp, 'scratch'),
+      OPENROUTER_API_KEY: 'sk-or-test-key',
+    },
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(r.status, 0, `mount test failed:\nstdout: ${r.stdout}\nstderr: ${r.stderr}`);
 });
