@@ -146,8 +146,8 @@ graphEndpoints.graph = upstreamBase;
 upstreams['adb-1.azuredatabricks.net'] = upstreamBase;
 upstreams['openrouter.ai'] = upstreamBase;
 
-await setConnection('erp', { type: 'service', url: upstreamBase, paths: 'AP/', key: 'svc-secret-key' }, ALICE);
-const erpLogin = loginOf({ name: 'erp', type: 'service', url: upstreamBase, paths: ['AP/'] });
+await setConnection('erp', { type: 'service', url: upstreamBase, paths: 'AP/,jderest/', key: 'svc-secret-key' }, ALICE);
+const erpLogin = loginOf({ name: 'erp', type: 'service', url: upstreamBase, paths: ['AP/', 'jderest/'] });
 logins.saveLogin(ALICE, { ...erpLogin, since: '2026-11-01T00:00:00Z' } as never);
 
 let runSeq = 0;
@@ -705,13 +705,20 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     process.env.RF_EXECPOLICY_MODE = 'shadow';
     writeFileSync(cfgPath, JSON.stringify({ mode: 'shadow', decide: { model: 'test-model', deadlineMs: 1000, maxInFlight: 1 } }));
     reloadExecPolicyConfig({ strict: true });
-    const sh = makeRun([`m365:mail:${ALICE}`, 'm365:item:d1/i1', 'dbx:adb-1.azuredatabricks.net/wh1']);
+    const sh = makeRun([`m365:mail:${ALICE}`, 'm365:item:d1/i1', 'dbx:adb-1.azuredatabricks.net/wh1', 'erp:jderest/']);
     const hitsSh0 = writeUpstreamHits;
     // Stage-1 deny & requireApproval BLOCKED in shadow
     const shDrop = await sendViaProxy(sh.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, JSON.stringify({ warehouse_id: 'wh1', statement: 'DROP TABLE t' }));
     assert.equal(shDrop.status, 403);
     const shMail = await sendViaProxy(sh.run, 'graph.microsoft.com', 'POST', '/v1.0/me/sendMail', { 'content-type': 'application/json' }, JSON.stringify({ message: { toRecipients: [{ emailAddress: { address: 'a@b.test' } }] } }));
     assert.equal(shMail.status, 403);
+    // S8: Truncated (>64 KiB) and conflicting-action E1 AIS writes are denied (403) in shadow, never bypassed as escalations!
+    const shE1Trunc = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W', pad: 'x'.repeat(80 * 1024) }));
+    assert.equal(shE1Trunc.status, 403);
+    assert.match(shE1Trunc.text, /e1_ais_ambiguous_or_malformed/);
+    const shE1Conflict = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', action: 'R', formServiceAction: 'W' }));
+    assert.equal(shE1Conflict.status, 403);
+    assert.match(shE1Conflict.text, /e1_ais_ambiguous_or_malformed/);
     assert.equal(writeUpstreamHits, hitsSh0, 'shadow blocks Stage-1 deny and requireApproval before dialing upstream');
     // Stage-1 escalate PASSES in shadow AND runs async Stage-2 verdict
     setExecPolicyDecider(async () => ({ action: 'allow', reason: 'Shadow trial allow' }));

@@ -745,7 +745,9 @@ test('Approval scope validation, digest binding, E1 per-form batch binding, and 
     ['/jderest/v2/formservice', { formRequest: {}, formRequests: [{ formName: 'P0411_W0411A', formServiceAction: 'R' }] }],
   ] as const) {
     const mal = mkE1Safe('erp-a.example.com', payload, ep);
-    assert.equal(evaluateStage1(mal, 'enforce', { approved: true, approvalRef: 'c2' }).ruleId, 'e1_ais_ambiguous_or_malformed');
+    const dMal = evaluateStage1(mal, 'shadow', { approved: true, approvalRef: 'c2' });
+    assert.equal(dMal.action, 'deny');
+    assert.equal(dMal.ruleId, 'e1_ais_ambiguous_or_malformed');
   }
 });
 
@@ -1215,7 +1217,7 @@ test('B-05: E1 AIS blocks whitespace-padded commands, non-identifier commands, n
   assert.equal(padded.safe.actions[0].details?.malformedE1Action, true);
   assert.deepEqual(padded.safe.actions[0].details?.mutatingForms, ['P0411_W0411A']);
   const paddedDec = stage1(padded.safe, () => undefined, { mode: 'enforce' });
-  assert.equal(paddedDec.action, 'escalate');
+  assert.equal(paddedDec.action, 'deny');
   assert.equal(paddedDec.ruleId, 'e1_ais_ambiguous_or_malformed');
 
   // 2. Non-STRUCT_IDENT_RE command must set malformedE1Action and fail closed
@@ -1226,7 +1228,7 @@ test('B-05: E1 AIS blocks whitespace-padded commands, non-identifier commands, n
   });
   assert.equal(badIdent.safe.actions[0].details?.malformedE1Action, true);
   const badIdentDec = stage1(badIdent.safe, () => undefined, { mode: 'enforce' });
-  assert.equal(badIdentDec.action, 'escalate');
+  assert.equal(badIdentDec.action, 'deny');
   assert.equal(badIdentDec.ruleId, 'e1_ais_ambiguous_or_malformed');
 
   // 3. Nested formRequest.actionRequest.formActions must be caught and classified as e1_ais_write
@@ -1262,7 +1264,7 @@ test('B-05: E1 AIS blocks whitespace-padded commands, non-identifier commands, n
   });
   assert.equal(deep.safe.actions[0].details?.malformedE1Action, true);
   const deepDec = stage1(deep.safe, () => undefined, { mode: 'enforce' });
-  assert.equal(deepDec.action, 'escalate');
+  assert.equal(deepDec.action, 'deny');
   assert.equal(deepDec.ruleId, 'e1_ais_ambiguous_or_malformed');
 });
 

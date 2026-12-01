@@ -931,7 +931,7 @@ export function stage1(
     }
 
     if (act.family === 'e1-ais' && isE1AmbiguousOrMalformed(act)) {
-      return make('escalate', 'e1_ais_ambiguous_or_malformed')
+      return make('deny', 'e1_ais_ambiguous_or_malformed')
     }
     if (isE1WriteAction(act)) {
       return gateApproval('e1_ais_write_approved', 'e1_ais_write')

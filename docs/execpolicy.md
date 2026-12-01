@@ -57,7 +57,7 @@ For streamed body-bearing writes (Graph `PUT .../content` and all `service` writ
 - **Unconditional `deny`:**
   - Method-override conflicts, invalid verbs, or write→read downgrades (`method_override_conflict`, `method_override_downgrade`).
   - Databricks SQL `DROP`, `TRUNCATE`, `INSERT OVERWRITE` (including `FROM`-first), `REPLACE WHERE`, `MERGE ... THEN DELETE` (`databricks_destructive_ddl`), or uninspectable/ambiguous/unknown SQL (`databricks_sql_uninspectable`).
-  - Opaque SharePoint `$batch` (`sharepoint_opaque_batch`) and incomplete `DeleteByIds` selectors (`sharepoint_incomplete_selector`).
+  - Opaque SharePoint `$batch` (`sharepoint_opaque_batch`), incomplete `DeleteByIds` selectors (`sharepoint_incomplete_selector`), and malformed, conflicting, or unattributed E1 AIS payloads (`e1_ais_ambiguous_or_malformed`).
   - Body-integrity failures on non-approval-gated writes: duplicate JSON keys (`write_duplicate_json_keys`), unread body / prefix timeout (`write_body_not_inspected`), or truncated prefix (`write_incomplete_body`), plus ambiguous/double-encoded write paths or opaque/unknown write payloads (`write_opaque_payload`).
 - **`requireApproval`** (satisfied only by a matching owner-signed proposal; if approved while a body-integrity failure is present, `gateApproval` escalates to Stage 2):
   - Graph mail send / reply / replyAll / forward (`graph_send_mail`). Note: draft `POST .../messages/:id/send` keeps `recipientsComplete: false` so concurrent draft edits cannot bypass domain approval.
@@ -70,7 +70,7 @@ For streamed body-bearing writes (Graph `PUT .../content` and all `service` writ
 - **`escalate`** (routed to Stage 2):
   - Unguarded `PUT .../content` (Graph) or `PUT` (SharePoint) without a strong RFC 9110 `If-Match`, `If-None-Match: *`, or brand-new file (`unguarded_overwrite_no_if_match`).
   - Safe wire verb escalated via method-override header (`method_override_escalation`).
-  - Malformed, conflicting, or unattributed E1 AIS payloads (`e1_ais_ambiguous_or_malformed`), unknown/ambiguous Databricks SQL (`databricks_sql_unknown`), and persisted/mixed GraphQL operations (`graphql_persisted_unknown`, `graphql_mixed_operation`).
+  - Unknown/ambiguous Databricks SQL (`databricks_sql_unknown`) and persisted/mixed GraphQL operations (`graphql_persisted_unknown`, `graphql_mixed_operation`).
   - Unknown Graph writes (anything outside `draft`, `mail_patch`, `mail_attachment`, `create_folder`, `upload_session`, governed `file_write`, and approval-gated ops → `graph_unknown_write`) and unknown Databricks writes (anything outside `sql_*` → `databricks_unknown_write`).
 - **`allow`:** reads, Databricks SQL reads/cancels, guarded Graph file writes, drafts (including `createReply`, `createReplyAll`, and `createForward`), mail patches, inline `fileAttachment`/`itemAttachment` additions (never `referenceAttachment`), drive folder creation under `.../children` (strict `{name, folder}` whitelist with no `conflictBehavior=replace` in body or query), upload-session creation, and ordinary `service` writes (including >64 KiB streamed `service:*` bodies via `allow_service_stream`, while still denying duplicate JSON keys, prefix timeouts, ambiguous path encodings, and `DELETE`).
 
