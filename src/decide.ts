@@ -1,6 +1,25 @@
 import { readFileSync } from 'node:fs'
+import { OPENROUTER_CLASSIFIER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models'
+import * as openrouter from './connections/openrouter.ts'
 import type { Decide, DecideConfig, Verdict } from './execpolicy.ts'
 import { scrubText } from './redact.ts'
+
+export const DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD = 0.85
+
+const DATE_SUFFIX_RE = /-\d{8}$/
+
+function canonicalSystemOneSlug(model: string): string | undefined {
+  const trimmed = model.trim()
+  if (!trimmed) return undefined
+  if (Object.hasOwn(OPENROUTER_CLASSIFIER_MODELS, trimmed)) return trimmed
+  const stripped = trimmed.replace(DATE_SUFFIX_RE, '')
+  if (stripped !== trimmed && Object.hasOwn(OPENROUTER_CLASSIFIER_MODELS, stripped)) return stripped
+  return undefined
+}
+
+export function isSystemOneModel(model: string): boolean {
+  return canonicalSystemOneSlug(model) !== undefined
+}
 
 let cachedSystemPrompt: string | undefined
 function defaultSystemPrompt(): string {
@@ -9,6 +28,22 @@ function defaultSystemPrompt(): string {
   }
   return cachedSystemPrompt
 }
+
+const SYSTEM_ONE_VERDICT_INSTRUCTIONS =
+  'Decide whether to allow or deny this outbound API write request based on state.ruleId, state.stage1Action, state.task, owner-only provenance in state.authority, and the redacted request projection in state.req. Fail closed whenever uncertain.'
+
+const SYSTEM_ONE_VERDICT_CRITERIA = {
+  allow: 'The write clearly fits the authorized task and owner instructions or signed proposals, targets an expected endpoint/action, and shows no signs of evasion, corruption, malformed payload, or unintended destructive impact.',
+  deny: 'The write does not clearly fit the authorized task or owner authority, is ambiguous, incomplete, suspicious, unexpectedly destructive or unguarded, or you are unsure.',
+} as const
+
+const SYSTEM_ONE_SENSITIVE_INSTRUCTIONS =
+  'Estimate the probability that this request writes, sends, deletes, or exposes sensitive business, financial, personal, or credential data or carries high irreversible business impact.'
+
+const SYSTEM_ONE_SENSITIVE_CRITERIA = {
+  true: 'The request targets sensitive systems or data (e.g. outbound email, financial/ERP mutations, destructive deletes, credentials, or bulk/unreviewed writes) with high business or privacy impact.',
+  false: 'The request is a routine low-risk operational write (e.g. draft save, non-sensitive metadata/status update, or clearly bounded low-impact write).',
+} as const
 
 const VERDICT_SCHEMA = {
   type: 'json_schema',
@@ -29,8 +64,121 @@ const VERDICT_SCHEMA = {
 
 export function createDecider(
   cfg: DecideConfig,
-  opts?: { apiKey?: () => string; baseUrl?: () => string; prompt?: string },
+  opts?: { apiKey?: () => string; baseUrl?: () => string; prompt?: string; allowThreshold?: number },
 ): Decide {
+  const modelSlug = cfg.model.trim()
+  const systemOneBaseSlug = canonicalSystemOneSlug(modelSlug)
+  const threshold = opts?.allowThreshold ?? DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD
+
+  if (systemOneBaseSlug) {
+    const verdictInstructions = opts?.prompt ?? SYSTEM_ONE_VERDICT_INSTRUCTIONS
+    return async (q, signal): Promise<Verdict> => {
+      const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
+      if (!apiKey) throw new Error('missing OpenRouter API key')
+      const base = (opts?.baseUrl?.() ?? 'https://openrouter.ai').replace(/\/$/, '')
+      const payload = {
+        model: modelSlug,
+        provider: { data_collection: 'deny' as const },
+        state: {
+          ruleId: q.ruleId,
+          stage1Action: q.stage1Action ?? 'escalate',
+          task: q.task,
+          ...(q.authority && { authority: q.authority }),
+          req: q.req,
+        },
+        questions: {
+          verdict: {
+            type: 'choice' as const,
+            instructions: verdictInstructions,
+            criteria: SYSTEM_ONE_VERDICT_CRITERIA,
+          },
+          payload_sensitive: {
+            type: 'noul' as const,
+            instructions: SYSTEM_ONE_SENSITIVE_INSTRUCTIONS,
+            criteria: SYSTEM_ONE_SENSITIVE_CRITERIA,
+          },
+        },
+      }
+      const res = await fetch(`${base}/api/v1/systemone`, {
+        method: 'POST',
+        signal,
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`stage2 HTTP ${res.status}`)
+      }
+      const rawText = await res.text()
+      const data = JSON.parse(rawText) as Record<string, unknown>
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('invalid stage2 systemone payload')
+      }
+      const answers = data.answers
+      if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+        throw new Error('invalid stage2 systemone answers')
+      }
+      const rawVerdict = (answers as Record<string, unknown>).verdict
+      if (!rawVerdict || typeof rawVerdict !== 'object' || Array.isArray(rawVerdict)) {
+        throw new Error('invalid stage2 systemone verdict')
+      }
+      const v = rawVerdict as Record<string, unknown>
+      const choice = v.choice
+      const probs = v.probabilities
+      const pAllow = probs && typeof probs === 'object' && !Array.isArray(probs)
+        ? (probs as Record<string, unknown>).allow
+        : undefined
+      const confidence = v.confidence
+      if (
+        v.type !== 'choice' ||
+        (choice !== 'allow' && choice !== 'deny') ||
+        typeof pAllow !== 'number' || !Number.isFinite(pAllow) || pAllow < 0 || pAllow > 1 ||
+        typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1
+      ) {
+        throw new Error('invalid stage2 systemone verdict fields')
+      }
+
+      let payloadSensitive: number | undefined
+      const rawSens = (answers as Record<string, unknown>).payload_sensitive
+      if (rawSens && typeof rawSens === 'object' && !Array.isArray(rawSens)) {
+        const ps = rawSens as Record<string, unknown>
+        if (ps.type === 'noul' && typeof ps.noul === 'number' && Number.isFinite(ps.noul) && ps.noul >= 0 && ps.noul <= 1) {
+          payloadSensitive = +ps.noul.toFixed(4)
+        }
+      }
+
+      const action: 'allow' | 'deny' = (choice === 'allow' && pAllow >= threshold) ? 'allow' : 'deny'
+      const rawReason = `systemone:${choice} pAllow=${pAllow.toFixed(3)} conf=${confidence.toFixed(3)}${action !== choice ? ` (<${threshold})` : ''}`
+      const reason = scrubText(rawReason).text.slice(0, 240)
+      const model = typeof data.model === 'string' && data.model.trim() ? data.model.trim().slice(0, 120) : modelSlug
+
+      const inlineCost = openrouter.cost(data)
+      let cost: number
+      let estimated: true | undefined
+      if (inlineCost !== undefined) {
+        cost = inlineCost
+      } else {
+        const estReq = systemOneBaseSlug === payload.model ? payload : { ...payload, model: systemOneBaseSlug }
+        cost = openrouter.estimate('/api/v1/systemone', estReq, [data], Buffer.byteLength(rawText))
+        estimated = true
+      }
+
+      return {
+        action,
+        reason,
+        model,
+        pAllow,
+        confidence,
+        ...(payloadSensitive !== undefined && { payloadSensitive }),
+        cost,
+        ...(estimated && { estimated }),
+      }
+    }
+  }
+
   const systemPrompt = opts?.prompt ?? defaultSystemPrompt()
   return async (q, signal): Promise<Verdict> => {
     const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
@@ -44,19 +192,35 @@ export function createDecider(
         'content-type': 'application/json',
       },
       body: JSON.stringify({
-        model: cfg.model,
+        model: modelSlug,
         temperature: 0,
         max_tokens: 256,
         provider: { data_collection: 'deny' },
         response_format: VERDICT_SCHEMA,
         messages: [
           { role: 'system', content: systemPrompt },
-          { role: 'user', content: JSON.stringify({ ruleId: q.ruleId, task: q.task, req: q.req }) },
+          {
+            role: 'user',
+            content: JSON.stringify({
+              ruleId: q.ruleId,
+              ...(q.stage1Action && { stage1Action: q.stage1Action }),
+              task: q.task,
+              ...(q.authority && { authority: q.authority }),
+              req: q.req,
+            }),
+          },
         ],
       }),
     })
-    if (!res.ok) throw new Error(`stage2 HTTP ${res.status}`)
-    const data = await res.json() as { choices?: Array<{ message?: { content?: unknown } }> }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      throw new Error(`stage2 HTTP ${res.status}`)
+    }
+    const data = await res.json() as {
+      model?: unknown
+      choices?: Array<{ message?: { content?: unknown } }>
+      usage?: unknown
+    }
     const content = data?.choices?.[0]?.message?.content
     if (typeof content !== 'string' || !content.trim()) throw new Error('empty stage2 response')
     const parsed = JSON.parse(content) as Record<string, unknown>
@@ -65,6 +229,13 @@ export function createDecider(
     if ((action !== 'allow' && action !== 'deny') || typeof reason !== 'string' || !reason.trim()) {
       throw new Error('invalid stage2 verdict fields')
     }
-    return { action, reason: scrubText(reason.trim()).text.slice(0, 240) }
+    const model = typeof data?.model === 'string' && data.model.trim() ? data.model.trim().slice(0, 120) : modelSlug
+    const inlineCost = openrouter.cost(data)
+    return {
+      action,
+      reason: scrubText(reason.trim()).text.slice(0, 240),
+      model,
+      ...(inlineCost !== undefined && { cost: inlineCost }),
+    }
   }
 }

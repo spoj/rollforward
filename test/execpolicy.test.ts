@@ -27,15 +27,19 @@ import {
 } from '../src/extract.ts';
 import {
   ExecPolicyEngine,
+  compactDecision,
+  computeProjectionHash,
   evaluateStage1,
   findCurrentEpochApproval,
   getExecPolicyScopes,
+  normalizePathForHash,
   reloadExecPolicyConfig,
   resolveExecPolicyMode,
+  shouldObserveAllWrites,
   stage1,
   validateAndNormalizeApprovalScope,
 } from '../src/execpolicy.ts';
-import { createDecider } from '../src/decide.ts';
+import { DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD, createDecider, isSystemOneModel } from '../src/decide.ts';
 import { initSystem } from '../src/system.ts';
 import { types as connectionTypes } from '../src/connections.ts';
 import { extractJsonMailRecipients } from '../src/connections/graph.ts';
@@ -2510,6 +2514,385 @@ test('execpolicy-scopes.json: strict schema validation, precedence (env > series
       fs.readFileSync = origRead;
       fs.existsSync = origExists;
       fs.statSync = origStat;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
+    else process.env.RF_EXECPOLICY_MODE = prevMode;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol, threshold gating, cost/estimate fallback, and chat completions compat', async () => {
+  assert.equal(DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD, 0.85);
+
+  // 1. Model auto-detection (exact catalog slugs + dated -YYYYMMDD suffix vs chat models & prototype keys)
+  for (const m of [
+    'typesafe/jev-1.14',
+    'microsoft/microsoft-decision-1.1',
+    'google/gemini-decision-1',
+    'cloudflare/clef-omni',
+    'typesafe/jev-1.14-20261117',
+    'microsoft/microsoft-decision-1.1-20261117',
+    'google/gemini-decision-1-20261101',
+    ' typesafe/jev-1.14 ',
+  ]) {
+    assert.equal(isSystemOneModel(m), true, `${m} must be detected as System One`);
+  }
+  for (const m of [
+    'google/gemini-2.5-flash',
+    'anthropic/claude-opus-5.5',
+    'typesafe/jev-1.14-202611170',
+    'typesafe/jev-1.14-latest',
+    '',
+    '   ',
+    'toString',
+    '__proto__',
+    'constructor',
+  ]) {
+    assert.equal(isSystemOneModel(m), false, `${m} must NOT be detected as System One`);
+  }
+
+  const reqSafe = buildApiRequestDescriptor({
+    connection: 'graph',
+    connectionType: 'graph',
+    seq: 1,
+    method: 'PUT',
+    url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/content'),
+    headers: { 'content-type': 'application/octet-stream' },
+    rawBody: Buffer.from([1, 2, 3]),
+    bodyComplete: true,
+  }).descriptor.safe;
+
+  // 2. Mock OpenRouter server handling both /api/v1/systemone and /api/v1/chat/completions
+  type Scenario =
+    | 'allow_high'
+    | 'allow_low'
+    | 'deny_choice'
+    | 'deny_inconsistent'
+    | 'no_inline_cost'
+    | 'no_usage'
+    | 'no_sensitive'
+    | 'http_404'
+    | 'http_500'
+    | 'bad_json'
+    | 'bad_verdict_type'
+    | 'bad_choice'
+    | 'bad_prob'
+    | 'bad_conf'
+    | 'slow'
+    | 'chat_with_cost';
+  let scenario: Scenario = 'allow_high';
+  let sawPath = '';
+  let sawAuth = '';
+  let sawBody: any;
+
+  const mockOr = createServer(async (req, res) => {
+    sawPath = req.url ?? '';
+    sawAuth = String(req.headers.authorization ?? '');
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    sawBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+
+    if (scenario === 'slow') {
+      await new Promise(ok => setTimeout(ok, 300));
+    }
+    if (scenario === 'http_404') return void res.writeHead(404).end(JSON.stringify({ error: { message: 'No ZDR endpoints found' } }));
+    if (scenario === 'http_500') return void res.writeHead(500).end('internal error');
+    if (scenario === 'bad_json') return void res.writeHead(200, { 'content-type': 'application/json' }).end('{broken');
+
+    if (sawPath === '/api/v1/chat/completions') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return void res.end(JSON.stringify({
+        model: 'google/gemini-2.5-flash-20261001',
+        choices: [{ message: { content: JSON.stringify({ action: 'allow', reason: 'Routine workbook save' }) } }],
+        usage: { prompt_tokens: 120, completion_tokens: 18, cost: 0.000042 },
+      }));
+    }
+
+    if (scenario === 'bad_verdict_type') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return void res.end(JSON.stringify({ answers: { verdict: { type: 'noul', noul: 0.9 } } }));
+    }
+    if (scenario === 'bad_choice') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return void res.end(JSON.stringify({ answers: { verdict: { type: 'choice', choice: 'maybe', probabilities: { allow: 0.9 }, confidence: 0.8 } } }));
+    }
+    if (scenario === 'bad_prob') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return void res.end(JSON.stringify({ answers: { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 1.5 }, confidence: 0.8 } } }));
+    }
+    if (scenario === 'bad_conf') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return void res.end(JSON.stringify({ answers: { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.9 }, confidence: -0.1 } } }));
+    }
+
+    const baseAnswers =
+      scenario === 'allow_high' || scenario === 'no_inline_cost' || scenario === 'no_usage'
+        ? {
+            verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.912, deny: 0.088 }, confidence: 0.824 },
+            payload_sensitive: { type: 'noul', noul: 0.00254 },
+          }
+        : scenario === 'no_sensitive'
+          ? {
+              verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.85, deny: 0.15 }, confidence: 0.7 },
+            }
+          : scenario === 'allow_low'
+            ? {
+                verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.781, deny: 0.219 }, confidence: 0.563 },
+                payload_sensitive: { type: 'noul', noul: 0.642 },
+              }
+            : scenario === 'deny_choice'
+              ? {
+                  verdict: { type: 'choice', choice: 'deny', probabilities: { allow: 0.12, deny: 0.88 }, confidence: 0.76 },
+                  payload_sensitive: { type: 'noul', noul: 0.91 },
+                }
+              : {
+                  verdict: { type: 'choice', choice: 'deny', probabilities: { allow: 0.92, deny: 0.08 }, confidence: 0.84 },
+                };
+
+    const usage =
+      scenario === 'no_usage'
+        ? undefined
+        : scenario === 'no_inline_cost'
+          ? { input_tokens: 184, output_tokens: 2 }
+          : { input_tokens: 184, output_tokens: 2, cost: 0.000007728 };
+
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      model: `${sawBody.model}-20261117`,
+      answers: baseAnswers,
+      ...(usage && { usage }),
+      id: 'gen-dec-test123',
+      provider: 'Azure',
+    }));
+  });
+  await new Promise<void>(ok => mockOr.listen(0, '127.0.0.1', ok));
+  const baseUrl = `http://127.0.0.1:${(mockOr.address() as { port: number }).port}`;
+
+  try {
+    const authority = {
+      autonomous: false,
+      ownerInstructions: ['Upload Q4 pack to Finance drive'],
+      signedProposals: ['Overwrite pack.xlsx'],
+    };
+    const input = {
+      decisionId: 'd-s1',
+      ruleId: 'unguarded_overwrite_no_if_match',
+      stage1Action: 'escalate' as const,
+      projHash: computeProjectionHash(reqSafe),
+      task: 'Q4 Close / pack.xlsx',
+      authority,
+      req: reqSafe,
+    };
+
+    // Test recommended typesafe/jev-1.14, microsoft/microsoft-decision-1.1, and google/gemini-decision-1
+    for (const model of ['typesafe/jev-1.14', 'microsoft/microsoft-decision-1.1', 'google/gemini-decision-1']) {
+      scenario = 'allow_high';
+      const decider = createDecider(
+        { model, deadlineMs: 2000, maxInFlight: 2 },
+        { apiKey: () => 'sk-test-s1', baseUrl: () => baseUrl },
+      );
+      const v = await decider(input, AbortSignal.timeout(2000));
+      assert.equal(sawPath, '/api/v1/systemone', `${model} must hit /api/v1/systemone`);
+      assert.equal(sawAuth, 'Bearer sk-test-s1');
+      assert.equal(sawBody.model, model);
+      assert.deepEqual(sawBody.provider, { data_collection: 'deny' });
+      assert.equal(sawBody.state.ruleId, 'unguarded_overwrite_no_if_match');
+      assert.equal(sawBody.state.stage1Action, 'escalate');
+      assert.equal(sawBody.state.task, 'Q4 Close / pack.xlsx');
+      assert.deepEqual(sawBody.state.authority, authority);
+      assert.equal(sawBody.questions.verdict.type, 'choice');
+      assert.ok(sawBody.questions.verdict.criteria.allow && sawBody.questions.verdict.criteria.deny);
+      assert.equal(sawBody.questions.payload_sensitive.type, 'noul');
+      assert.ok(sawBody.questions.payload_sensitive.criteria.true && sawBody.questions.payload_sensitive.criteria.false);
+
+      assert.equal(v.action, 'allow');
+      assert.equal(v.model, `${model}-20261117`);
+      assert.equal(v.pAllow, 0.912);
+      assert.equal(v.confidence, 0.824);
+      assert.equal(v.payloadSensitive, 0.0025);
+      assert.equal(v.cost, 0.000007728);
+      assert.equal(v.estimated, undefined);
+      assert.match(v.reason, /^systemone:allow pAllow=0\.912 conf=0\.824$/);
+    }
+
+    const jevDecider = createDecider(
+      { model: 'typesafe/jev-1.14', deadlineMs: 2000, maxInFlight: 2 },
+      { apiKey: () => 'sk-test-s1', baseUrl: () => baseUrl },
+    );
+
+    // Exact boundary pAllow = 0.85 -> allow, without optional payload_sensitive
+    scenario = 'no_sensitive';
+    const vBoundary = await jevDecider(input, AbortSignal.timeout(2000));
+    assert.equal(vBoundary.action, 'allow');
+    assert.equal(vBoundary.payloadSensitive, undefined);
+
+    // Below threshold: choice='allow' but pAllow=0.781 < 0.85 -> gated to 'deny'
+    scenario = 'allow_low';
+    const vLow = await jevDecider(input, AbortSignal.timeout(2000));
+    assert.equal(vLow.action, 'deny');
+    assert.equal(vLow.pAllow, 0.781);
+    assert.equal(vLow.confidence, 0.563);
+    assert.equal(vLow.payloadSensitive, 0.642);
+    assert.equal(vLow.reason, 'systemone:allow pAllow=0.781 conf=0.563 (<0.85)');
+
+    // Choice='deny' -> deny (both low and inconsistent high pAllow)
+    scenario = 'deny_choice';
+    const vDeny = await jevDecider(input, AbortSignal.timeout(2000));
+    assert.equal(vDeny.action, 'deny');
+    assert.equal(vDeny.reason, 'systemone:deny pAllow=0.120 conf=0.760');
+
+    scenario = 'deny_inconsistent';
+    const vInconsistent = await jevDecider(input, AbortSignal.timeout(2000));
+    assert.equal(vInconsistent.action, 'deny');
+
+    // Missing inline usage.cost -> falls back to openrouter.estimate with estimated: true (also with dated model slug)
+    const datedDecider = createDecider(
+      { model: 'microsoft/microsoft-decision-1.1-20261117', deadlineMs: 2000, maxInFlight: 2 },
+      { apiKey: () => 'sk-test-s1', baseUrl: () => baseUrl },
+    );
+    scenario = 'no_inline_cost';
+    const vEst = await datedDecider(input, AbortSignal.timeout(2000));
+    assert.equal(vEst.action, 'allow');
+    assert.equal(vEst.estimated, true);
+    assert.equal(vEst.cost, 0.000008, 'dated slug resolves catalog input pricing ($0.042/M * 184)');
+
+    scenario = 'no_usage';
+    const vEstNoUsage = await jevDecider(input, AbortSignal.timeout(2000));
+    assert.equal(vEstNoUsage.estimated, true);
+    assert.ok(typeof vEstNoUsage.cost === 'number' && vEstNoUsage.cost > 0);
+
+    // HTTP 404/500, timeout, and malformed shapes MUST throw
+    for (const bad of ['http_404', 'http_500', 'bad_json', 'bad_verdict_type', 'bad_choice', 'bad_prob', 'bad_conf'] as const) {
+      scenario = bad;
+      await assert.rejects(() => jevDecider(input, AbortSignal.timeout(2000)), /./, `must reject on ${bad}`);
+    }
+    scenario = 'slow';
+    await assert.rejects(() => jevDecider(input, AbortSignal.timeout(50)), /./, 'must reject on timeout');
+
+    // Chat completions model keeps /api/v1/chat/completions + VERDICT_SCHEMA + ZDR and attaches model + inline cost
+    scenario = 'chat_with_cost';
+    const chatDecider = createDecider(
+      { model: 'google/gemini-2.5-flash', deadlineMs: 2000, maxInFlight: 2 },
+      { apiKey: () => 'sk-test-chat', baseUrl: () => baseUrl },
+    );
+    const vChat = await chatDecider(input, AbortSignal.timeout(2000));
+    assert.equal(sawPath, '/api/v1/chat/completions');
+    assert.equal(sawBody.provider?.data_collection, 'deny');
+    assert.equal(sawBody.response_format?.type, 'json_schema');
+    assert.equal(vChat.action, 'allow');
+    assert.equal(vChat.model, 'google/gemini-2.5-flash-20261001');
+    assert.equal(vChat.cost, 0.000042);
+    assert.equal(vChat.estimated, undefined);
+  } finally {
+    mockOr.close();
+  }
+});
+
+test('computeProjectionHash & normalizePathForHash: deterministic clustering across IDs while preserving endpoints and shapes', () => {
+  assert.equal(
+    normalizePathForHash('/v1.0/users/alice@demo.test/messages/550e8400-e29b-41d4-a716-446655440000/reply?expand=1'),
+    '/v1.0/users/alice@demo.test/messages/*/reply',
+  );
+  assert.equal(normalizePathForHash('/AP/invoices/123456/lines/99?page=2'), '/AP/invoices/*/lines/*');
+  assert.equal(normalizePathForHash('/v1.0/drives/b!1234567890abcdef/items/01BYE5RZ6QN3ZWBTUFOFD3GSPGOHDJD36K/content'), '/v1.0/drives/*/items/*/content');
+  assert.equal(normalizePathForHash('/v1.0/me/messages/AAMkAGI2TG93AAA=/reply'), '/v1.0/me/messages/*/reply');
+  assert.equal(normalizePathForHash('/GL/[REDACTED:seg]/post/deadbeefcafebabe'), '/GL/*/post/*');
+  // Real English endpoint names (>=16 chars) must NOT collapse to '*'
+  assert.equal(normalizePathForHash('/v1.0/drives/d1/items/i1/createUploadSession'), '/v1.0/drives/d1/items/i1/createUploadSession');
+  assert.equal(normalizePathForHash('/jderest/v2/batchformservice'), '/jderest/v2/batchformservice');
+
+  const mk = (path: string, method: string, body: Record<string, unknown>, conn = 'erp') =>
+    buildApiRequestDescriptor({
+      connection: conn,
+      connectionType: 'service',
+      method,
+      url: new URL(`https://${conn}.rf.internal${path}`),
+      headers: { 'content-type': 'application/json' },
+      rawBody: Buffer.from(JSON.stringify(body)),
+      bodyComplete: true,
+    }).descriptor.safe;
+
+  const h1 = computeProjectionHash(mk('/AP/invoices/1001?page=1', 'POST', { amount: 10, currency: 'USD' }));
+  const h2 = computeProjectionHash(mk('/AP/invoices/9999?page=2', 'POST', { currency: 'EUR', amount: 25 }));
+  const h3 = computeProjectionHash(mk('/AP/invoices/550e8400-e29b-41d4-a716-446655440000', 'POST', { amount: 1, currency: 'GBP' }));
+  const hDiffMethod = computeProjectionHash(mk('/AP/invoices/1001', 'DELETE', { amount: 10, currency: 'USD' }));
+  const hDiffShape = computeProjectionHash(mk('/AP/invoices/1001', 'POST', { amount: 10, currency: 'USD', extra: true }));
+  const hDiffPath = computeProjectionHash(mk('/AP/vendors/1001', 'POST', { amount: 10, currency: 'USD' }));
+  const hDiffTarget = computeProjectionHash(mk('/AP/invoices/1001', 'POST', { amount: 10, currency: 'USD' }, 'erp2'));
+
+  assert.match(h1, /^[0-9a-f]{16}$/);
+  assert.equal(h1, h2, 'same endpoint with different numeric IDs, query strings, and key order must cluster');
+  assert.equal(h1, h3, 'UUID and numeric IDs on same endpoint must cluster');
+  assert.notEqual(h1, hDiffMethod, 'different HTTP methods must separate');
+  assert.notEqual(h1, hDiffShape, 'different body keys must separate');
+  assert.notEqual(h1, hDiffPath, 'different endpoints must separate');
+  assert.notEqual(h1, hDiffTarget, 'different targets must separate');
+
+  const compact = compactDecision({ decisionId: 'd1', mode: 'observe', action: 'allow', ruleId: 'allow_write_observed', projHash: h1 });
+  assert.equal(compact.projHash, h1);
+});
+
+test('execpolicy-scopes.json observeAllWrites: strict boolean validation, env override gating, rollback-safe execpolicy.json, and zero disk reads', async () => {
+  const fs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-ep-obsall-'));
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  delete process.env.RF_EXECPOLICY_MODE;
+  try {
+    initSystem(tmp);
+    const cfgFile = join(tmp, '.rf', 'execpolicy.json');
+    const scopesFile = join(tmp, '.rf', 'execpolicy-scopes.json');
+
+    // Rollback safety: execpolicy.json MUST reject observeAllWrites
+    writeFileSync(cfgFile, JSON.stringify({ mode: 'observe', observeAllWrites: true }));
+    assert.throws(() => reloadExecPolicyConfig({ strict: true }), /unknown execpolicy\.json field: observeAllWrites/);
+
+    writeFileSync(cfgFile, JSON.stringify({ mode: 'observe' }));
+    reloadExecPolicyConfig({ strict: true });
+    assert.equal(getExecPolicyScopes().observeAllWrites, false);
+    assert.equal(shouldObserveAllWrites(), false);
+
+    // Valid observeAllWrites: true in execpolicy-scopes.json
+    writeFileSync(scopesFile, JSON.stringify({ observeAllWrites: true, workspaces: { w1: { mode: 'shadow' } } }));
+    reloadExecPolicyConfig({ strict: true });
+    assert.equal(getExecPolicyScopes().observeAllWrites, true);
+    assert.equal(shouldObserveAllWrites(), true);
+
+    // Env overrides: non-observe disables observeAllWrites; observe keeps it; invalid fails closed to false
+    process.env.RF_EXECPOLICY_MODE = 'shadow';
+    assert.equal(shouldObserveAllWrites(), false);
+    process.env.RF_EXECPOLICY_MODE = 'enforce';
+    assert.equal(shouldObserveAllWrites(), false);
+    process.env.RF_EXECPOLICY_MODE = 'observe';
+    assert.equal(shouldObserveAllWrites(), true);
+    process.env.RF_EXECPOLICY_MODE = 'bogus';
+    assert.equal(shouldObserveAllWrites(), false);
+    delete process.env.RF_EXECPOLICY_MODE;
+    reloadExecPolicyConfig({ strict: true });
+    assert.equal(shouldObserveAllWrites(), true);
+
+    // Non-boolean observeAllWrites fails validation and retains previous valid flag atomically
+    for (const bad of ['true', 1, 0, null, {}, []]) {
+      writeFileSync(scopesFile, JSON.stringify({ observeAllWrites: bad }));
+      assert.throws(() => reloadExecPolicyConfig({ strict: true }), /observeAllWrites must be a boolean/);
+      assert.equal(shouldObserveAllWrites(), true, `kept previous observeAllWrites after bad ${JSON.stringify(bad)}`);
+    }
+
+    // Zero disk reads on hot path
+    const origRead = fs.readFileSync;
+    const origExists = fs.existsSync;
+    let reads = 0;
+    try {
+      fs.readFileSync = ((...a: Parameters<typeof fs.readFileSync>) => { reads++; return origRead(...a); }) as typeof fs.readFileSync;
+      fs.existsSync = ((...a: Parameters<typeof fs.existsSync>) => { reads++; return origExists(...a); }) as typeof fs.existsSync;
+      syncBuiltinESMExports();
+      for (let i = 0; i < 500; i++) assert.equal(shouldObserveAllWrites(), true);
+      assert.equal(reads, 0, 'shouldObserveAllWrites must perform zero disk I/O');
+    } finally {
+      fs.readFileSync = origRead;
+      fs.existsSync = origExists;
       syncBuiltinESMExports();
     }
   } finally {

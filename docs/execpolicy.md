@@ -27,7 +27,7 @@ Place `.rf/execpolicy.json` in the data root:
 {
   "mode": "shadow",
   "decide": {
-    "model": "google/gemini-2.5-flash",
+    "model": "typesafe/jev-1.14",
     "deadlineMs": 8000,
     "maxInFlight": 4
   }
@@ -35,15 +35,16 @@ Place `.rf/execpolicy.json` in the data root:
 ```
 
 - `mode`: `'observe'` (default), `'shadow'`, or `'enforce'`. When `RF_EXECPOLICY_MODE` is set (non-empty), it acts as an emergency global override across all workspaces and series.
-- `decide` (optional): enables Stage-2 semantic judgment via OpenRouter (`OPENROUTER_API_KEY` / fallback key).
-  - `model`: non-empty OpenRouter model slug.
+- `decide` (optional): enables Stage-2 semantic judgment via OpenRouter (`OPENROUTER_API_KEY` / `OPENROUTER_FALLBACK_KEY` via `serverKey()`). All Stage-2 requests send `provider: { data_collection: 'deny' }` (ZDR required — models without a zero-data-retention endpoint fail closed).
+  - `model`: non-empty OpenRouter model slug. Recommended System One decision model: `typesafe/jev-1.14` (any model in `OPENROUTER_CLASSIFIER_MODELS`, exact or with trailing `-YYYYMMDD` date suffix such as `microsoft/microsoft-decision-1.1` or `google/gemini-decision-1`, automatically routes to `/api/v1/systemone`; standard chat models such as `google/gemini-2.5-flash` use `/api/v1/chat/completions`).
   - `deadlineMs`: per-call timeout in milliseconds (integer `100..120000`, default `8000`).
   - `maxInFlight`: concurrent async `judgeLater` cap in `observe`/`shadow` (integer `1..64`, default `4`).
 
-For per-workspace or per-series rollouts without altering `.rf/execpolicy.json` (which stays strictly `{ mode, decide? }` so rollbacks to v0.13.12 remain safe), place an optional `.rf/execpolicy-scopes.json` in the data root:
+For per-workspace or per-series rollouts and observe-mode write telemetry without altering `.rf/execpolicy.json` (which stays strictly `{ mode, decide? }` so rollbacks to v0.13.12 remain safe), place an optional `.rf/execpolicy-scopes.json` in the data root:
 
 ```json
 {
+  "observeAllWrites": false,
   "workspaces": {
     "<workspaceId>": { "mode": "shadow" }
   },
@@ -53,6 +54,7 @@ For per-workspace or per-series rollouts without altering `.rf/execpolicy.json` 
 }
 ```
 
+- `observeAllWrites` (optional boolean, default `false`): when `true` and a call's effective mode is `observe`, also runs async post-dispatch Stage-2 telemetry (`op: 'verdict'`) on Stage-1 `allow` and `requireApproval` writes (never on reads, never on Stage-1 `deny`, never blocking, and never altering `shadow` or `enforce`). Non-boolean values fail validation; returns `false` on config error or when `RF_EXECPOLICY_MODE` forces a non-`observe` mode.
 - Both `workspaces` and `series` are optional JSON objects mapping non-empty, whitespace-free IDs to `{ "mode": "observe" | "shadow" | "enforce" }`. Unknown keys, non-object maps, empty/whitespace IDs, or invalid modes fail validation.
 - **Mode precedence:**
   1. `RF_EXECPOLICY_MODE` (when non-empty) — emergency global override (e.g. `RF_EXECPOLICY_MODE=observe` immediately disarms enforcement everywhere).
@@ -60,7 +62,7 @@ For per-workspace or per-series rollouts without altering `.rf/execpolicy.json` 
   3. `workspaces[workspaceId].mode`
   4. Global `mode` from `.rf/execpolicy.json` (default `'observe'`).
 
-The server validates `.rf/execpolicy.json` and `.rf/execpolicy-scopes.json` once at startup and refuses to start if either file exists and is invalid (malformed JSON, unknown fields, invalid IDs, mode, or bounds). Both files are cached in memory for O(1) per-request lookup with zero disk reads per call. Send `SIGHUP` to atomically reload both files and rewire the decider live; invalid reloads are logged and keep the previous valid config and scopes.
+The server validates `.rf/execpolicy.json` and `.rf/execpolicy-scopes.json` once at startup and refuses to start if either file exists and is invalid (malformed JSON, unknown fields, invalid IDs, mode, boolean flag, or bounds). Both files are cached in memory for O(1) per-request lookup with zero disk reads per call. Send `SIGHUP` to atomically reload both files and rewire the decider live; invalid reloads are logged and keep the previous valid config and scopes.
 
 ## Shared projection core (`src/shared/`)
 
@@ -98,12 +100,17 @@ Blocked calls return HTTP 403 with `Connection: close` and only `{ code: 'rf_pol
 
 ## Stage 2 (semantic decider)
 
-Stage 2 (`src/decide.ts`, `prompts/decide.md`) runs only on Stage-1 `escalate`:
+Stage 2 (`src/decide.ts`, `prompts/decide.md`) runs on Stage-1 `escalate`, and also asynchronously after dispatch on Stage-1 `allow` / `requireApproval` writes in `observe` mode when `.rf/execpolicy-scopes.json` sets `"observeAllWrites": true` (never on reads or Stage-1 `deny`):
 
-- **Input (`DecideInput`):** `{ decisionId, ruleId, task, req }` where `req` is the redacted `SafeRequestProjection` and `task` is a scrubbed summary of the instance and recent user comments.
-- **Output (`Verdict`):** strict JSON-schema response `{ action: 'allow' | 'deny', reason: string }` via OpenRouter (`provider.data_collection: 'deny'`). Malformed responses or HTTP errors throw.
-- **In `enforce`:** Stage 2 is awaited before dialing upstream with `AbortSignal.timeout(deadlineMs)`. Timeout, error, or missing decider produces `{ action: 'deny', reason: 'stage2_error' | 'no_decider' }` and blocks. On `allow`, run liveness and authority are rechecked before dialing upstream once; if the run ended during the await, the proxy returns 409 without dialing.
-- **In `observe` and `shadow`:** Stage 2 runs asynchronously after dispatch via `judgeLater()`, appending `op: 'verdict'` (`{ decisionId, ruleId, verdict, elapsedMs }`, or `status: 'skipped'` with `reason: 'max_in_flight'` when the `maxInFlight` cap is reached, or `status: 'error'`).
+- **Input (`DecideInput`):** `{ decisionId, ruleId, stage1Action?, projHash?, task, authority?, req }` where `req` is the redacted `SafeRequestProjection`, `projHash` is a deterministic 16-hex-char SHA-256 fingerprint (`computeProjectionHash`) of `{ surface, target, effectiveMethod, normalizedPath, reqType, graphqlOp, bodyKeys, actions }` (stripping query strings and replacing UUID, pure-digit, `>=16`-char hex/base64 ID, and `[REDACTED...]` path segments with `*`), `task` is a scrubbed instance/owner summary, and `authority` is strict **owner-only provenance** (`{ autonomous, ownerInstructions, signedProposals }`).
+- **Owner-only provenance (`instanceAuthorityContext`):** Reads `seriesSettings()` (`consent.autonomous`, cached via `fileView`) and scans `inst.log` in one pass after the latest `duplicate`/`authority` boundary, collecting only the last 5 owner-authored comments and last 5 owner-authored sign-offs paired with their approved proposal text (scrubbed via `scrubText` and capped at 1500 chars each). Agent comments, non-owner comments, unapproved proposals, pre-boundary entries, and unreviewed `working/process.md` are never included.
+- **System One vs chat completions auto-detection (`isSystemOneModel`):**
+  - **System One decision models** (any slug in `OPENROUTER_CLASSIFIER_MODELS`, exact or with a trailing `-YYYYMMDD` date suffix stripped — e.g. `typesafe/jev-1.14`, `microsoft/microsoft-decision-1.1`, `google/gemini-decision-1`): POST `/api/v1/systemone` with `provider: { data_collection: 'deny' }`, `state` (`ruleId`, `stage1Action`, `task`, `authority`, `req`), and two structured questions: `verdict` (`type: 'choice'`, `allow`/`deny`) and `payload_sensitive` (`type: 'noul'`, `true`/`false`). The decider gates `allow` strictly on `choice === 'allow' && probabilities.allow >= 0.85` (`DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD`); otherwise it returns `action: 'deny'`. Returns `{ action, reason, model, pAllow, confidence, payloadSensitive?, cost, estimated? }` (using inline `usage.cost`, or falling back to `openrouter.estimate` with `estimated: true`).
+  - **Chat completion models** (e.g. `google/gemini-2.5-flash`): POST `/api/v1/chat/completions` with `provider: { data_collection: 'deny' }` and strict JSON-schema response (`VERDICT_SCHEMA`), returning `{ action, reason, model, cost? }`.
+  - Malformed responses or HTTP errors (including HTTP 404 when no ZDR provider is available) throw.
+- **Per-run cost accounting:** Both inline `enforce` awaits and async `judgeLater` calls record billable Stage-2 costs (`cost > 0 || estimated`) to the live run (`a.cost` / `a.estimated`) and `.rf/costs.jsonl` using the existing rollback-safe per-run `CostRecord` schema (`service: 'openrouter'`, `inst`, `run`, `person`, `cost`, optional `estimated: true`).
+- **In `enforce`:** Stage 2 is awaited before dialing upstream with `AbortSignal.timeout(deadlineMs)` (only on `escalate`). Timeout, error, or missing decider produces `{ action: 'deny', reason: 'stage2_error' | 'no_decider' }` and blocks. On `allow`, run liveness and authority are rechecked before dialing upstream once; if the run ended during the await, the proxy returns 409 without dialing.
+- **In `observe` and `shadow`:** Stage 2 runs asynchronously after dispatch via `judgeLater()`, appending `op: 'verdict'` (`{ decisionId, ruleId, stage1Action?, projHash?, verdict, elapsedMs }`, or `status: 'skipped'` with `reason: 'max_in_flight'` when the `maxInFlight` cap is reached, or `status: 'error'`). Every evaluated `call` entry also persists `policy.projHash`.
 - **UI:** Call rows in the instance audit view display both inline `stage2` verdicts (`enforce`) and linked async `op: 'verdict'` entries (`observe`/`shadow`) matched by `decisionId`.
 
 ## Scoped owner approvals

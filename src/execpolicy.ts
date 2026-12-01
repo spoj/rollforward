@@ -31,8 +31,30 @@ export type Mode = 'observe' | 'shadow' | 'enforce'
 export type ExecPolicyMode = Mode
 export type ExecPolicyAction = 'allow' | 'deny' | 'escalate' | 'requireApproval'
 
-export type Verdict = { action: 'allow' | 'deny'; reason: string }
-export type DecideInput = { decisionId: string; ruleId: string; task: string; req: SafeRequestProjection }
+export type Verdict = {
+  action: 'allow' | 'deny'
+  reason: string
+  model?: string
+  pAllow?: number
+  confidence?: number
+  payloadSensitive?: number
+  cost?: number
+  estimated?: true
+}
+export type AuthorityContext = {
+  autonomous: boolean
+  ownerInstructions: string[]
+  signedProposals: string[]
+}
+export type DecideInput = {
+  decisionId: string
+  ruleId: string
+  stage1Action?: ExecPolicyAction
+  projHash?: string
+  task: string
+  authority?: AuthorityContext
+  req: SafeRequestProjection
+}
 export type Decide = (q: DecideInput, signal: AbortSignal) => Promise<Verdict>
 export type Approval = { approvalRef: string }
 
@@ -49,6 +71,7 @@ export type Decision = {
   ruleId: string
   approvalRef?: string
   stage2?: Verdict
+  projHash?: string
 }
 export type ExecPolicyDecision = Decision
 
@@ -59,6 +82,7 @@ export type CompactPolicyDecision = {
   ruleId: string
   approvalRef?: string
   stage2?: Verdict
+  projHash?: string
   atSeq?: number
 }
 
@@ -97,6 +121,7 @@ export type ExecPolicyConfig = {
 export type ExecPolicyScopes = {
   workspaces: ReadonlyMap<string, Mode>
   series: ReadonlyMap<string, Mode>
+  observeAllWrites: boolean
 }
 
 export type EvaluateOptions = {
@@ -115,6 +140,7 @@ const DEFAULT_MAX_IN_FLIGHT = 4
 const EMPTY_SCOPES: ExecPolicyScopes = {
   workspaces: new Map(),
   series: new Map(),
+  observeAllWrites: false,
 }
 
 let cachedConfigDir: string | undefined
@@ -228,13 +254,20 @@ function parseExecPolicyScopes(baseDir: string): ExecPolicyScopes {
   }
   const obj = parsed as Record<string, unknown>
   for (const k of Object.keys(obj)) {
-    if (k !== 'workspaces' && k !== 'series') {
+    if (k !== 'workspaces' && k !== 'series' && k !== 'observeAllWrites') {
       throw new Error(`unknown execpolicy-scopes.json field: ${k}`)
     }
   }
+  let observeAllWrites = false
+  if (obj.observeAllWrites !== undefined) {
+    if (typeof obj.observeAllWrites !== 'boolean') {
+      throw new Error('execpolicy-scopes.json observeAllWrites must be a boolean')
+    }
+    observeAllWrites = obj.observeAllWrites
+  }
   const workspaces = obj.workspaces !== undefined ? parseScopeMap(obj.workspaces, 'workspaces') : new Map<string, Mode>()
   const series = obj.series !== undefined ? parseScopeMap(obj.series, 'series') : new Map<string, Mode>()
-  return { workspaces, series }
+  return { workspaces, series, observeAllWrites }
 }
 
 export function reloadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyConfig {
@@ -271,6 +304,15 @@ export function loadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyCon
 export function getExecPolicyScopes(): ExecPolicyScopes {
   loadExecPolicyConfig()
   return cachedScopes
+}
+
+// Whether observe-mode writes should also run async Stage-2 telemetry (zero disk I/O per request).
+// Returns false on configError or when RF_EXECPOLICY_MODE forces a non-observe mode.
+export function shouldObserveAllWrites(): boolean {
+  const cfg = loadExecPolicyConfig()
+  if (cfg.configError) return false
+  if (cachedConfigEnv !== undefined && cachedConfigEnv.trim() !== '' && cfg.mode !== 'observe') return false
+  return cachedScopes.observeAllWrites
 }
 
 // Resolve effective mode: RF_EXECPOLICY_MODE (when non-empty) acts as an emergency global override;
@@ -1211,6 +1253,53 @@ export function evaluateStage1(
   return stage1(safe, () => (approval.approved ? { approvalRef: approval.approvalRef ?? '' } : undefined), { mode, decisionId })
 }
 
+const HASH_UUID_SEG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const HASH_DIGITS_SEG_RE = /^\d+$/
+const HASH_HEX_ID_SEG_RE = /^[0-9a-f]{16,}$/i
+const HASH_B64_ID_SEG_RE = /^[A-Za-z0-9+_=!-]{16,}$/
+const HASH_SNAKE_LOWER_RE = /^[a-z]+(?:_[a-z]+)+$/
+const HASH_REDACTED_SEG_RE = /^\[REDACTED[^\]]*\]$/i
+
+export function normalizePathForHash(p: string): string {
+  const q = p.indexOf('?')
+  const h = p.indexOf('#')
+  const cut = q >= 0 && h >= 0 ? Math.min(q, h) : q >= 0 ? q : h
+  const pathOnly = cut >= 0 ? p.slice(0, cut) : p
+  return pathOnly
+    .split('/')
+    .map(seg => {
+      if (!seg) return seg
+      if (
+        HASH_REDACTED_SEG_RE.test(seg) ||
+        HASH_UUID_SEG_RE.test(seg) ||
+        HASH_DIGITS_SEG_RE.test(seg) ||
+        HASH_HEX_ID_SEG_RE.test(seg) ||
+        (HASH_B64_ID_SEG_RE.test(seg) && (/\d/.test(seg) || (/[+_=!]/.test(seg) && !HASH_SNAKE_LOWER_RE.test(seg))))
+      ) {
+        return '*'
+      }
+      return seg
+    })
+    .join('/')
+}
+
+export function computeProjectionHash(safe: SafeRequestProjection): string {
+  const target = 'connection' in safe.target
+    ? { connection: safe.target.connection }
+    : { site: safe.target.site }
+  const canonical = {
+    surface: safe.surface,
+    target,
+    method: safe.effectiveMethod,
+    path: normalizePathForHash(safe.path),
+    reqType: safe.reqType ?? '',
+    graphqlOp: safe.graphqlOp ?? '',
+    bodyKeys: Object.keys(safe.bodyShape ?? {}).sort(),
+    actions: safe.actions.map(a => `${a.family}:${a.op}`).sort(),
+  }
+  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex').slice(0, 16)
+}
+
 export function compactDecision(d: Decision): CompactPolicyDecision {
   return {
     decisionId: d.decisionId,
@@ -1219,6 +1308,7 @@ export function compactDecision(d: Decision): CompactPolicyDecision {
     ruleId: d.ruleId,
     ...(d.approvalRef && { approvalRef: d.approvalRef }),
     ...(d.stage2 && { stage2: d.stage2 }),
+    ...(d.projHash && { projHash: d.projHash }),
   }
 }
 

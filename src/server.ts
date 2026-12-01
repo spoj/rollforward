@@ -2759,7 +2759,8 @@ process.on('SIGHUP', () => {
     const scopeInfo = scopes.workspaces.size || scopes.series.size
       ? `, scopes=${scopes.workspaces.size}w/${scopes.series.size}s`
       : '';
-    console.log(`reloaded execpolicy config (mode=${cfg.mode}${cfg.decide ? `, model=${cfg.decide.model}` : ''}${scopeInfo})`);
+    const obsInfo = scopes.observeAllWrites ? ', observeAllWrites=true' : '';
+    console.log(`reloaded execpolicy config (mode=${cfg.mode}${cfg.decide ? `, model=${cfg.decide.model}` : ''}${scopeInfo}${obsInfo})`);
   } catch (e) {
     console.error('execpolicy config reload failed; keeping previous config:', (e as Error).message);
   }

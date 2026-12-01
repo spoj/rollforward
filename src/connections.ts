@@ -3,14 +3,16 @@ import { request as httpsRequest } from 'node:https';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { brotliDecompressSync, createBrotliDecompress, createGunzip, createInflate, createZstdDecompress, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
-import { HttpError, type Instance } from './store.ts';
+import { HttpError, seriesDir, type Instance } from './store.ts';
 import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, treeView, writeJson } from './system.ts';
+import { seriesSettings } from './series.ts';
+import { isPerson } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
-import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, resolveExecPolicyMode, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
+import { compactDecision, computeProjectionHash, findCurrentEpochApproval, loadExecPolicyConfig, resolveExecPolicyMode, shouldObserveAllWrites, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
 import { scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -151,7 +153,7 @@ export function configureExecPolicy(cfg: ExecPolicyConfig) {
   if (cfg.decide) {
     configDeciderModel = cfg.decide.model;
     configDecider = createDecider(cfg.decide, {
-      apiKey: serverKey,
+      apiKey: () => serverKey() || process.env.OPENROUTER_FALLBACK_KEY || '',
       baseUrl: () => upstreams['openrouter.ai'] ?? 'https://openrouter.ai',
     });
   } else {
@@ -167,14 +169,109 @@ function resolveDecider(cfg: ExecPolicyConfig): Decide | undefined {
   return configDecider;
 }
 
-function instanceTaskSummary(inst: Instance): string {
+function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): string[] {
+  const recent = items.slice(-maxItems);
+  const keptRev: string[] = [];
+  let remaining = maxTotalChars;
+  for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
+    const cleaned = scrubText(recent[i]).text.trim();
+    if (!cleaned) continue;
+    const clipped = cleaned.length > remaining ? cleaned.slice(0, remaining) : cleaned;
+    keptRev.push(clipped);
+    remaining -= clipped.length;
+  }
+  return keptRev.reverse();
+}
+
+// Strict owner-only provenance for Stage-2 judgment: reads seriesSettings() view and scans inst.log once,
+// resetting at duplicate/authority boundaries. Never includes agent comments, non-owner comments,
+// unapproved proposals, or unreviewed working/process.md.
+export function instanceAuthorityContext(inst: Instance, owner: string): AuthorityContext {
+  const autonomous = inst.seriesId
+    ? Boolean(seriesSettings(seriesDir(inst.seriesId)).consent?.autonomous)
+    : false;
+  const ownerLower = owner.trim().toLowerCase();
+  if (!ownerLower) {
+    return { autonomous, ownerInstructions: [], signedProposals: [] };
+  }
+
+  const proposalsBySeq = new Map<number, string>();
+  let ownerComments: string[] = [];
+  let signed: string[] = [];
+
+  for (const e of inst.log) {
+    if (e.op === 'duplicate' || e.op === 'authority') {
+      proposalsBySeq.clear();
+      ownerComments = [];
+      signed = [];
+      continue;
+    }
+    if (e.op === 'comment') {
+      const text = typeof e.text === 'string' ? e.text.trim() : '';
+      if (!text) continue;
+      if (isPerson(e) && e.by.toLowerCase() === ownerLower) {
+        ownerComments.push(text);
+      } else if (e.ask === 'proposal' || e.ask === true) {
+        proposalsBySeq.set(e.seq, text);
+      }
+    } else if (e.op === 'signoff' && isPerson(e) && e.by.toLowerCase() === ownerLower && e.approved !== false) {
+      if (typeof e.on === 'number') {
+        const propText = proposalsBySeq.get(e.on);
+        if (propText) {
+          const note = typeof e.text === 'string' ? e.text.trim() : '';
+          signed.push(note ? `${propText} [owner signoff: ${note}]` : propText);
+        }
+      }
+    }
+  }
+
+  return {
+    autonomous,
+    ownerInstructions: capScrubbedItems(ownerComments, 5, 1500),
+    signedProposals: capScrubbedItems(signed, 5, 1500),
+  };
+}
+
+function recordStage2Cost(
+  inst: Instance,
+  verdict: Verdict,
+  opts?: { run?: number; person?: string; onCost?: (cost: number, estimated?: boolean) => void },
+) {
+  const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
+  const estimated = verdict.estimated === true;
+  if (!(cost > 0 || estimated)) return;
+  opts?.onCost?.(cost, estimated || undefined);
+  try {
+    if (opts?.person && opts?.run !== undefined && opts.run > 0) {
+      recordCost({
+        at: new Date().toISOString(),
+        service: 'openrouter',
+        inst: inst.id,
+        run: opts.run,
+        person: opts.person,
+        cost,
+        ...(estimated && { estimated: true }),
+      });
+    } else if (opts?.person && inst.id === 'try' && opts?.run === 0) {
+      recordCost({
+        at: new Date().toISOString(),
+        by: 'server',
+        service: 'openrouter',
+        kind: 'try',
+        person: opts.person,
+        cost,
+        ...(estimated && { estimated: true }),
+      });
+    }
+  } catch (e) {
+    console.error('stage2 cost:', e);
+  }
+}
+
+function instanceTaskSummary(inst: Instance, authority: AuthorityContext): string {
   const seriesName = inst.seriesId ? treeView().series[inst.seriesId]?.name : undefined;
   const header = seriesName ? `${seriesName} / ${inst.label}` : inst.label;
-  const userNotes = inst.log
-    .filter(e => e.op === 'comment' && e.by !== 'agent' && typeof e.text === 'string' && e.text.trim())
-    .slice(-3)
-    .map(e => String(e.text).trim())
-    .join('\n');
+  const userNotes = authority.ownerInstructions.slice(-3).join('\n');
   const combined = userNotes ? `${header}\n${userNotes}` : header;
   return scrubText(combined).text.slice(0, 1500);
 }
@@ -182,7 +279,14 @@ function instanceTaskSummary(inst: Instance): string {
 export function judgeLater(
   inst: Instance,
   input: DecideInput,
-  opts?: { decide?: Decide; deadlineMs?: number; maxInFlight?: number; run?: number },
+  opts?: {
+    decide?: Decide;
+    deadlineMs?: number;
+    maxInFlight?: number;
+    run?: number;
+    person?: string;
+    onCost?: (cost: number, estimated?: boolean) => void;
+  },
 ): Promise<void> {
   const isDeleted = () => Boolean(inst.hole || inst.doc?.status === 'deleted');
   if (isDeleted()) return Promise.resolve();
@@ -191,12 +295,17 @@ export function judgeLater(
   if (!fn) return Promise.resolve();
   const maxInFlight = opts?.maxInFlight ?? cfg.decide?.maxInFlight ?? 4;
   const deadlineMs = opts?.deadlineMs ?? cfg.decide?.deadlineMs ?? 8000;
+  const common = {
+    ...(opts?.run !== undefined && { run: opts.run }),
+    decisionId: input.decisionId,
+    ruleId: input.ruleId,
+    ...(input.stage1Action && { stage1Action: input.stage1Action }),
+    ...(input.projHash && { projHash: input.projHash }),
+  };
   if (stage2InFlight >= maxInFlight) {
     try {
       inst.append('server', 'verdict', {
-        ...(opts?.run !== undefined && { run: opts.run }),
-        decisionId: input.decisionId,
-        ruleId: input.ruleId,
+        ...common,
         status: 'skipped',
         reason: 'max_in_flight',
       });
@@ -211,10 +320,9 @@ export function judgeLater(
     .then(
       verdict => {
         if (isDeleted()) return;
+        recordStage2Cost(inst, verdict, { run: opts?.run, person: opts?.person, onCost: opts?.onCost });
         inst.append('server', 'verdict', {
-          ...(opts?.run !== undefined && { run: opts.run }),
-          decisionId: input.decisionId,
-          ruleId: input.ruleId,
+          ...common,
           verdict,
           elapsedMs: Math.round(performance.now() - t0),
         });
@@ -222,9 +330,7 @@ export function judgeLater(
       () => {
         if (isDeleted()) return;
         inst.append('server', 'verdict', {
-          ...(opts?.run !== undefined && { run: opts.run }),
-          decisionId: input.decisionId,
-          ruleId: input.ruleId,
+          ...common,
           status: 'error',
           reason: 'stage2_error',
           elapsedMs: Math.round(performance.now() - t0),
@@ -931,23 +1037,27 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         ? 'enforce'
         : resolveExecPolicyMode({ workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined });
       const admissionAtSeq = a.inst.log.at(-1)?.seq ?? 0;
+      const projHash = computeProjectionHash(descriptor.safe);
 
       const decision: Decision = cfg.configError
-        ? { decisionId: randomUUID(), mode: 'enforce', action: 'deny', ruleId: 'policy_config_error' }
-        : stage1(
-            descriptor.safe,
-            () => {
-              const ap = findCurrentEpochApproval(a.inst.log, {
-                uptoSeq: admissionAtSeq,
-                epoch: runAuth?.epoch,
-                owner: instOwner,
-                workspace: instWorkspace,
-                safe: descriptor.safe,
-              });
-              return ap.approved && ap.approvalRef ? { approvalRef: ap.approvalRef } : undefined;
-            },
-            { mode: effectiveMode },
-          );
+        ? { decisionId: randomUUID(), mode: 'enforce', action: 'deny', ruleId: 'policy_config_error', projHash }
+        : {
+            ...stage1(
+              descriptor.safe,
+              () => {
+                const ap = findCurrentEpochApproval(a.inst.log, {
+                  uptoSeq: admissionAtSeq,
+                  epoch: runAuth?.epoch,
+                  owner: instOwner,
+                  workspace: instWorkspace,
+                  safe: descriptor.safe,
+                });
+                return ap.approved && ap.approvalRef ? { approvalRef: ap.approvalRef } : undefined;
+              },
+              { mode: effectiveMode },
+            ),
+            projHash,
+          };
 
       const setAudit = () => {
         auditMeta = Object.fromEntries(Object.entries({
@@ -978,20 +1088,39 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         return;
       }
 
-      if (decision.action === 'escalate') {
+      const shouldJudgeObserveWrite =
+        effectiveMode === 'observe' &&
+        shouldObserveAllWrites() &&
+        descriptor.safe.isWrite &&
+        decision.action !== 'deny' &&
+        decision.action !== 'escalate';
+
+      if (decision.action === 'escalate' || shouldJudgeObserveWrite) {
         const decide = resolveDecider(cfg);
-        const decideInput: DecideInput = {
-          decisionId: decision.decisionId,
-          ruleId: decision.ruleId,
-          task: instanceTaskSummary(a.inst),
-          req: descriptor.safe,
-        };
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
         const maxInFlight = cfg.decide?.maxInFlight ?? 4;
-        if (effectiveMode === 'enforce') {
+        if (decision.action === 'escalate' && effectiveMode === 'enforce') {
+          const authority = instanceAuthorityContext(a.inst, instOwner);
+          const decideInput: DecideInput = {
+            decisionId: decision.decisionId,
+            ruleId: decision.ruleId,
+            stage1Action: decision.action,
+            projHash,
+            task: instanceTaskSummary(a.inst, authority),
+            authority,
+            req: descriptor.safe,
+          };
           decision.stage2 = decide
             ? await decide(decideInput, AbortSignal.timeout(deadlineMs)).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }))
             : { action: 'deny', reason: 'no_decider' };
+          recordStage2Cost(a.inst, decision.stage2, {
+            run: a.n,
+            person: a.runner,
+            onCost: (c, est) => {
+              a.cost += c;
+              if (est) a.estimated = true;
+            },
+          });
           if (decision.stage2.action === 'deny') {
             refusePolicy();
             return;
@@ -1003,6 +1132,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           if (offer) use(a.inst, a.n, offer);
           verifyServiceConnection();
         } else if (decide) {
+          const authority = instanceAuthorityContext(a.inst, instOwner);
+          const decideInput: DecideInput = {
+            decisionId: decision.decisionId,
+            ruleId: decision.ruleId,
+            stage1Action: decision.action,
+            projHash,
+            task: instanceTaskSummary(a.inst, authority),
+            authority,
+            req: descriptor.safe,
+          };
           deferredJudge = { input: decideInput, decide, deadlineMs, maxInFlight };
         }
       }
@@ -1090,6 +1229,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           deadlineMs: deferredJudge.deadlineMs,
           maxInFlight: deferredJudge.maxInFlight,
           run: a.n,
+          person: a.runner,
+          onCost: (c, est) => {
+            a.cost += c;
+            if (est) a.estimated = true;
+          },
         });
       }
       if (s === openrouter && !mine && !answer.failed) keyOut(apiKey, answer.status, answer.events.at(-1), method);
