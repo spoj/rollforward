@@ -48,7 +48,7 @@ RollForward owns `src/shared/redact.ts` and `src/shared/classify.ts` (zero serve
 - **`redact.ts`:** single-pass NFKC key tokenizer (`tokenizeKey`), derived `SINGLE_SECRET_PATTERNS`, `scrubText`, `scanJsonDuplicateKeys`, `buildBodyShape`, `pairs()` form/query walker, and `sanitizeUrl`.
 - **`classify.ts`:** method-override parser, RFC 9110 strong `If-Match` parser, Spark SQL lexer/classifier, SharePoint / Graph / Databricks / E1 AIS classifiers, and plain canonical SHA-256 digests (`computeTargetDigest`, `computeSqlContextDigest`).
 
-For streamed body-bearing writes, `connections.ts` runs a single bounded `readStreamPrefix` (≤64 KiB, 10 s timeout) in all modes before Stage 1 and replays the prefix with backpressure on allow; buffered JSON writes are extracted whole even above 64 KiB.
+For streamed body-bearing writes (Graph `PUT .../content` and all `service` writes, including JSON), `connections.ts` runs a single bounded `readStreamPrefix` (≤64 KiB, 10 s timeout) in all modes before Stage 1 and replays the prefix with backpressure on allow; buffered Graph and Databricks JSON writes are extracted whole even above 64 KiB.
 
 ## Stage 1 (sync, pure)
 
@@ -57,7 +57,9 @@ For streamed body-bearing writes, `connections.ts` runs a single bounded `readSt
 - **Unconditional `deny`:**
   - Method-override conflicts, invalid verbs, or write→read downgrades (`method_override_conflict`, `method_override_downgrade`).
   - Databricks SQL `DROP`, `TRUNCATE`, `INSERT OVERWRITE` (including `FROM`-first), `REPLACE WHERE`, `MERGE ... THEN DELETE` (`databricks_destructive_ddl`), or uninspectable/ambiguous/unknown SQL (`databricks_sql_uninspectable`).
-- **`requireApproval`** (satisfied only by a matching owner-signed proposal):
+  - Opaque SharePoint `$batch` (`sharepoint_opaque_batch`) and incomplete `DeleteByIds` selectors (`sharepoint_incomplete_selector`).
+  - Body-integrity failures on non-approval-gated writes: duplicate JSON keys (`write_duplicate_json_keys`), unread body / prefix timeout (`write_body_not_inspected`), or truncated prefix (`write_incomplete_body`), plus ambiguous/double-encoded write paths or opaque/unknown write payloads (`write_opaque_payload`).
+- **`requireApproval`** (satisfied only by a matching owner-signed proposal; if approved while a body-integrity failure is present, `gateApproval` escalates to Stage 2):
   - Graph mail send / reply / replyAll / forward (`graph_send_mail`). Note: draft `POST .../messages/:id/send` keeps `recipientsComplete: false` so concurrent draft edits cannot bypass domain approval.
   - Graph file or mailbox delete, including `permanentDelete` (`graph_file_delete`).
   - Graph Excel `/workbook/` writes (`graph_excel_write`).
@@ -67,9 +69,8 @@ For streamed body-bearing writes, `connections.ts` runs a single bounded `readSt
   - Generic HTTP `DELETE` across any surface (`http_delete`).
 - **`escalate`** (routed to Stage 2):
   - Unguarded `PUT .../content` (Graph) or `PUT` (SharePoint) without a strong RFC 9110 `If-Match`, `If-None-Match: *`, or brand-new file (`unguarded_overwrite_no_if_match`).
-  - Body-integrity issues on writes: duplicate JSON keys, unread body, truncated prefix (`write_duplicate_json_keys`, `write_body_not_inspected`, `write_incomplete_body`).
-  - Ambiguous/double-encoded write paths or opaque SharePoint `$batch` / incomplete `DeleteByIds` selectors.
-  - Malformed, conflicting, or unattributed E1 AIS payloads (`e1_ais_ambiguous_or_malformed`).
+  - Safe wire verb escalated via method-override header (`method_override_escalation`).
+  - Malformed, conflicting, or unattributed E1 AIS payloads (`e1_ais_ambiguous_or_malformed`), unknown/ambiguous Databricks SQL (`databricks_sql_unknown`), and persisted/mixed GraphQL operations (`graphql_persisted_unknown`, `graphql_mixed_operation`).
   - Unknown Graph writes (anything outside `draft`, `mail_patch`, `upload_session`, governed `file_write`, and approval-gated ops → `graph_unknown_write`) and unknown Databricks writes (anything outside `sql_*` → `databricks_unknown_write`).
 - **`allow`:** reads, Databricks SQL reads/cancels, guarded Graph file writes, drafts, mail patches, upload-session creation, and ordinary service writes.
 
