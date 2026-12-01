@@ -590,6 +590,9 @@ export function validateAndNormalizeApprovalScope(
   }
   const foldGraph = connType === 'graph' || host === 'graph.microsoft.com'
   const canonicalTarget = canonicalizeTargetPath(rawPathname, foldGraph) + rawSearch
+  if (containsRawSecret(canonicalTarget) || containsRawSecret(decodedTargetPath.decodedPath + rawSearch)) {
+    throw new HttpError(400, 'execpolicy target must not contain raw secrets or credentials')
+  }
   const targetDigest = computeTargetDigest({
     surface,
     connectionType: connType,

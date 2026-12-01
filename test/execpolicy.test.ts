@@ -827,6 +827,16 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   assert.equal(xlEncScope.target, "/v1.0/drives/d1/items/i1/workbook/worksheets('Nov%202026%20%C3%A9%5B1%5D')/range(address='A1:B2')");
   assert.equal(engine.evaluate(xlEncDesc, { mode: 'enforce', log: makeApprovedLog(xlEncScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'graph_excel_write_approved');
 
+  // Percent-encoded secret in Graph target must be rejected after canonicalization (never stored in proposal/signoff commit)
+  assert.throws(
+    () => validateAndNormalizeApprovalScope({
+      action: 'graph:file_delete',
+      target: '/v1.0/drives/d1/items/ghp%5F1234567890abcdefghijklmnopqrstuvwxyz1234',
+      connection: 'graph',
+    }, { workspace: 'w', connections: conns }),
+    /must not contain raw secrets/,
+  );
+
   // 4. databricks:sql
   const sqlScope = validateAndNormalizeApprovalScope({
     action: 'databricks:sql', sql: 'DELETE FROM prod.gl WHERE id = :id', parameters: [{ name: 'id', value: '42', type: 'INT' }],
