@@ -208,6 +208,7 @@ export function instanceAuthorityContext(
 
   const matchesActiveEpoch = (e: { authorityOwner?: unknown; authorityEpoch?: unknown }) => {
     if (e.authorityOwner !== undefined) {
+      if (typeof e.authorityOwner !== 'string' || e.authorityOwner.toLowerCase() !== ownerLower) return false;
       if (typeof e.authorityEpoch !== 'number') return false;
       if (activeEpoch !== undefined && e.authorityEpoch !== activeEpoch) return false;
     } else if (typeof e.authorityEpoch === 'number' && activeEpoch !== undefined && e.authorityEpoch !== activeEpoch) {
@@ -222,7 +223,7 @@ export function instanceAuthorityContext(
       proposalsBySeq.clear();
       ownerComments = [];
       signed = [];
-      if (e.op === 'authority' && typeof e.epoch === 'number') activeEpoch = e.epoch;
+      if (opts?.epoch === undefined && e.op === 'authority' && typeof e.epoch === 'number') activeEpoch = e.epoch;
       continue;
     }
     if (e.op === 'comment') {
@@ -230,8 +231,7 @@ export function instanceAuthorityContext(
       if (!text) continue;
       if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
         ownerComments.push(text);
-      } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs) {
-        if (typeof e.authorityEpoch === 'number' && activeEpoch !== undefined && e.authorityEpoch !== activeEpoch) continue;
+      } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && matchesActiveEpoch(e)) {
         proposalsBySeq.set(e.seq, text);
       }
     } else if (

@@ -1566,6 +1566,15 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.equal(boundedAuth.autonomous, false, 'explicit run-captured autonomous overrides seriesSettings');
     assert.deepEqual(boundedAuth.ownerInstructions, ['valid current-epoch owner rule']);
     assert.deepEqual(boundedAuth.signedProposals, ['valid agent proposal [owner signoff: approved]']);
+
+    // R2 P2-1 regression: caller-pinned opts.epoch is not clobbered by earlier authority entries, and non-matching authorityOwner is rejected
+    provInst.log.push({ seq: 200, at: new Date().toISOString(), by: 'server', op: 'authority', owner: ALICE, epoch: epochNow } as any);
+    provInst.log.push({ seq: 201, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'stale epoch after earlier authority', authorityOwner: ALICE, authorityEpoch: epochNow } as any);
+    provInst.log.push({ seq: 202, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'named reply while bob owned', authorityOwner: 'bob@demo.test', authorityEpoch: epochNow + 1 } as any);
+    provInst.log.push({ seq: 203, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'valid pinned epoch rule', authorityOwner: ALICE, authorityEpoch: epochNow + 1 } as any);
+    const pinnedAuth = instanceAuthorityContext(provInst, ALICE, { uptoSeq: 203, epoch: epochNow + 1, autonomous: false });
+    assert.deepEqual(pinnedAuth.ownerInstructions, ['valid pinned epoch rule']);
+    assert.deepEqual(pinnedAuth.signedProposals, []);
   } finally {
     upstreams['openrouter.ai'] = prevOrUpstream;
     if (prevPrimary === undefined) delete process.env.OPENROUTER_API_KEY;
