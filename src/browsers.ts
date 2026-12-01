@@ -1079,6 +1079,11 @@ function v2ShotRelPath(b: Pick<Opened, 'run' | 'site' | 'openIndex'>, seq: numbe
 
 type DrainState = { logCursor: number; cdpCursor: number; shotCursor: number; shotState: ShotSpoolState };
 
+function isInstanceClosed(inst: Instance): boolean {
+  const copied = inst.copied ?? 0;
+  return inst.doc?.status === 'closed' || inst.log.some(e => e.seq > copied && (e.op === 'close' || e.op === 'abandon'));
+}
+
 async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCursor'>(
   state: DrainState, key: K,
   opts: { path: (c: number) => string; target?: number; tolerate404: boolean; shouldStop: () => boolean; consume: (page: any, c: number) => { cursor: number; count: number } },
@@ -1092,6 +1097,7 @@ async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCurso
       if (opts.tolerate404 && e instanceof HttpError && e.upstreamStatus === 404 && !(opts.target !== undefined && opts.target > state[key])) break;
       throw e;
     }
+    if (opts.shouldStop()) return;
     const prev = state[key], { cursor, count } = opts.consume(page, prev);
     state[key] = cursor;
     if (!page?.hasMore || (count === 0 && cursor <= prev)) break;
@@ -1116,7 +1122,6 @@ async function drainV2Streams(
   if (shouldStop()) return;
   const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const closedAlready = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
   const loggedShots = new Set<number>(inst.log.filter(e => e.op === 'shot' && e.sessionId === id && typeof e.shotSeq === 'number').map(e => e.shotSeq as number));
   const seenShotSeqs = new Set<number>(state.shotState.published.map(s => s.seq));
 
@@ -1130,7 +1135,7 @@ async function drainV2Streams(
 
   // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
   if (opts.targetCursors || b.hasShots !== false) {
-    const shotsDone = () => state.shotState.published.length >= MAX_SHOTS || closedAlready;
+    const shotsDone = () => state.shotState.published.length >= MAX_SHOTS || isInstanceClosed(inst);
     if (!shotsDone()) {
       await drainPagedStream(state, 'shotCursor', {
         path: c => `/sessions/${id}/shots?after=${c}`, target: opts.targetCursors?.shot, tolerate404: true, shouldStop: () => shouldStop() || shotsDone(),
@@ -1141,11 +1146,12 @@ async function drainV2Streams(
           let nextDropped = state.shotState.droppedShots;
           let nextCursor = state.shotState.cursor ?? 0;
           const addedSeqs: number[] = [];
+          const closedNow = isInstanceClosed(inst);
           for (const item of items) {
             if (typeof item?.seq !== 'number' || typeof item?.jpeg !== 'string') continue;
             if (seenShotSeqs.has(item.seq) || item.seq <= cursor) { if (item.seq > cursor) cursor = item.seq; continue; }
             const trigger = typeof item.trigger === 'string' ? item.trigger : undefined;
-            if (nextPublished.length < MAX_SHOTS && !closedAlready) {
+            if (nextPublished.length < MAX_SHOTS && !closedNow) {
               const buf = Buffer.from(item.jpeg, 'base64'), rel = v2ShotRelPath(b, item.seq);
               const meta: ShotManifestItem = {
                 seq: item.seq, at: typeof item.at === 'string' ? item.at : new Date().toISOString(), url: typeof item.url === 'string' ? item.url : '',
@@ -1451,7 +1457,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     artifacts, shots: allShots,
   };
 
-  const instanceClosed = inst.log.some(e => e.op === 'close' || e.op === 'abandon');
+  const instanceClosed = isInstanceClosed(inst);
   if (!instanceClosed) {
     mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
     replaceFile(manifestPathOf(inst.id, id), JSON.stringify(manifest, null, 1));

@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { createInstance, openStore } from '../src/store.ts';
+import { createInstance, instance, openStore } from '../src/store.ts';
 import { startMessageStore } from '../src/message-store.ts';
 import { initSystem, readJson, rfDir, saveTree, tree, writeJson } from '../src/system.ts';
 import { authority, logins, personDir, saveLogin, secret } from '../src/logins.ts';
@@ -691,6 +691,23 @@ test('S3: stops fetching /shots once capped at MAX_SHOTS (120) or closed and fas
   await bClosed.shoot();
   await bClosed.close('erp');
   assert.equal(shotGetCount, 0, 'closed instance must not fetch /shots');
+
+  // Open legacy copy (pre-duplicate close entry in log) must still drain shots and publish its audit manifest
+  shotGetCount = 0;
+  defaultShotCount = 3;
+  const copiedInst = makeRunningInstance('s3-copied-open');
+  copiedInst.append(ALICE, 'close', { accepted: [], commit: 'oldclose' });
+  copiedInst.append(ALICE, 'duplicate', { from: 'prior-closed-inst' });
+  // Re-open through store so copiedSeq picks up the duplicate boundary
+  openStore(root);
+  const reopened = instance(copiedInst.id);
+  const bCopied = new Browsers(reopened, 1);
+  const idCopied = await bCopied.browser('erp');
+  assert.ok(idCopied);
+  await bCopied.shoot();
+  await bCopied.close('erp');
+  const auditCopied = readBrowserAudit(reopened, idCopied);
+  assert.equal(auditCopied.manifest.shots.length, 3, 'open copy after duplicate boundary must publish shots');
 });
 
 test('B-46: recover(reap().closed) waits for browser reap before committing restart-cut run artifacts', TEST_OPTS, async () => {
