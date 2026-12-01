@@ -24,14 +24,73 @@ export * from './shared/classify.ts'
 
 type GraphqlOp = NonNullable<SafeRequestProjection['graphqlOp']>
 const GQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/
-const GQL_STRIP_RE = /"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\])*"|#[^\r\n]*/g
 const GQL_TOP_HEADER_RE = /\b(?:(fragment)\b|(query|mutation|subscription)(?:\s+([A-Za-z_]\w*))?)/g
+
+function stripGraphqlStringsAndComments(query: string): { stripped: string; unterminated: boolean } {
+  const out: string[] = []
+  const len = query.length
+  let i = 0
+  while (i < len) {
+    const ch = query[i]
+    if (ch === '#') {
+      out.push(' ')
+      i++
+      while (i < len && query[i] !== '\n' && query[i] !== '\r') i++
+      continue
+    }
+    if (ch === '"') {
+      if (query[i + 1] === '"' && query[i + 2] === '"') {
+        i += 3
+        let closed = false
+        while (i < len) {
+          if (query[i] === '\\' && query[i + 1] === '"' && query[i + 2] === '"' && query[i + 3] === '"') {
+            i += 4
+            continue
+          }
+          if (query[i] === '"' && query[i + 1] === '"' && query[i + 2] === '"') {
+            i += 3
+            closed = true
+            break
+          }
+          i++
+        }
+        if (!closed) return { stripped: '', unterminated: true }
+        out.push(' ')
+        continue
+      }
+      i++
+      let closed = false
+      while (i < len) {
+        const c = query[i]
+        if (c === '\n' || c === '\r') return { stripped: '', unterminated: true }
+        if (c === '\\') {
+          if (i + 1 >= len) return { stripped: '', unterminated: true }
+          i += 2
+          continue
+        }
+        if (c === '"') {
+          i++
+          closed = true
+          break
+        }
+        i++
+      }
+      if (!closed) return { stripped: '', unterminated: true }
+      out.push(' ')
+      continue
+    }
+    out.push(ch)
+    i++
+  }
+  return { stripped: out.join(''), unterminated: false }
+}
 
 function classifyGraphqlQuery(
   query: string,
   operationName?: string,
 ): { op: GraphqlOp; opNames: string[]; opKinds: string[] } {
-  const stripped = query.replace(GQL_STRIP_RE, ' ')
+  const { stripped, unterminated } = stripGraphqlStringsAndComments(query)
+  if (unterminated) return { op: 'mixed', opNames: [], opKinds: [] }
   const ops: Array<{ kind: 'query' | 'mutation' | 'subscription'; name?: string }> = []
   let depth = 0
   let pDepth = 0
@@ -187,7 +246,7 @@ export function buildApiRequestDescriptor(opts: {
     const { isJson, parsedJson, obj } = detailed.body
     const hasPersistedBody =
       (obj !== undefined && isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions) ||
-      (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && parsedJson.every(item => isPlainRecord(item) && isPlainRecord(item.extensions) && 'persistedQuery' in item.extensions))
+      (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && parsedJson.some(item => isPlainRecord(item) && isPlainRecord(item.extensions) && 'persistedQuery' in item.extensions))
 
     if (isGraphqlPath || hasPersistedBody) {
       const dupKeys = Boolean(extracted.dupKeys)

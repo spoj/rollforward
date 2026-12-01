@@ -668,6 +668,34 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(svcSearch.safe.actions[0].family, 'service');
   assert.equal(stage1(svcSearch.safe, () => undefined, { mode: 'enforce' }).ruleId, 'allow_write_observed');
 
+  // Mixed Apollo batch [inlineQuery, persistedQuery] on a non-/graphql path MUST still classify as graphql:mixed (escalate)!
+  const gqlMixedBatch = buildApiRequestDescriptor({
+    connection: 'svc', connectionType: 'service', seq: 39, method: 'POST',
+    url: new URL('https://svc.rf.internal/api/v1/gql'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify([
+      { query: 'query Ping { __typename }' },
+      { operationName: 'DeleteAll', extensions: { persistedQuery: { version: 1, sha256Hash: 'deadbeef' } } },
+    ])),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(gqlMixedBatch.safe.actions[0].family, 'graphql');
+  assert.equal(gqlMixedBatch.safe.graphqlOp, 'mixed');
+  assert.equal(stage1(gqlMixedBatch.safe, () => undefined, { mode: 'enforce' }).ruleId, 'graphql_mixed_operation');
+
+  // Malformed unterminated GraphQL string with escaped quotes must run in linear time and classify as mixed (no ReDoS!)
+  const t0Gql = performance.now();
+  const gqlUnterm = buildApiRequestDescriptor({
+    connection: 'svc', connectionType: 'service', seq: 40, method: 'POST',
+    url: new URL('https://svc.rf.internal/graphql'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ query: 'query Q { a(x: "' + '\\"'.repeat(20_000) })),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.ok(performance.now() - t0Gql < 200, 'GraphQL scanner must stay linear on unterminated escaped quotes');
+  assert.equal(gqlUnterm.safe.graphqlOp, 'mixed');
+  assert.equal(stage1(gqlUnterm.safe, () => undefined, { mode: 'enforce' }).ruleId, 'graphql_mixed_operation');
+
   // Current-epoch approval check: structured scope, workspace binding, owner authority, and single-use consumption
   const mailObj1 = { message: { toRecipients: [{ emailAddress: { address: 'cfo@acme.test' } }] } };
   const mailDesc = buildApiRequestDescriptor({
