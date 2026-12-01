@@ -1415,6 +1415,10 @@ test('R8-C: invalid browsers.json aborts startup without erasing live spools, an
     JSON.stringify({ live_sess_r8c: { inst: liveInst.id } }),
     JSON.stringify({ live_sess_r8c: { inst: '   ', run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/a.jsonl', auditV2: true } }),
     JSON.stringify({ live_sess_r8c: { inst: liveInst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/a.jsonl', phase: 'open' } }),
+    JSON.stringify({ live_sess_r8c: { inst: liveInst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'audit.jsonl', auditV2: true, phase: 'open' } }),
+    JSON.stringify({ live_sess_r8c: { inst: liveInst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/../escape.jsonl', auditV2: true, phase: 'open' } }),
+    JSON.stringify({ live_sess_r8c: { inst: liveInst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/sub/a.jsonl', auditV2: true, phase: 'open' } }),
+    JSON.stringify({ live_sess_r8c: { inst: liveInst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/a.jsonl', cdpFile: 'bad.jsonl', auditV2: true, phase: 'open' } }),
   ]) {
     writeFileSync(join(rfDir(), 'browsers.json'), badJournal);
     let backupRan = false;

@@ -516,6 +516,12 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
 
 const SAFE_SPOOL_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 
+function isValidBrowserArtifactRel(rel: unknown): boolean {
+  if (typeof rel !== 'string' || !rel.startsWith('browser/')) return false;
+  const name = rel.slice('browser/'.length);
+  return Boolean(name && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\\') && !/[\x00-\x1f\x7f]/.test(name));
+}
+
 function validateBrowserJournal(dataRoot: string): Map<string, string> {
   const browsersJournalPath = join(dataRoot, '.rf', 'browsers.json');
   const out = new Map<string, string>();
@@ -543,13 +549,14 @@ function validateBrowserJournal(dataRoot: string): Map<string, string> {
     const validEmail = typeof e.email === 'string';
     const validSince = typeof e.since === 'string';
     const validWriteback = typeof e.writeback === 'boolean';
-    const validFile = typeof e.file === 'string' && e.file.length > 0;
+    const validFile = isValidBrowserArtifactRel(e.file);
+    const validCdpFile = e.cdpFile === undefined || isValidBrowserArtifactRel(e.cdpFile);
     const validGen = e.generation === undefined || (typeof e.generation === 'number' && Number.isInteger(e.generation) && e.generation >= 0);
     const validAuditV2 = e.auditV2 === undefined || typeof e.auditV2 === 'boolean';
     const validPhase = e.auditV2 === true
       ? (e.phase === undefined || e.phase === 'open' || e.phase === 'sealed' || e.phase === 'published')
       : (e.phase === undefined && e.cdpFile === undefined && e.sealCursors === undefined);
-    if (!validInst || !validRun || !validSite || !validEmail || !validSince || !validWriteback || !validFile || !validGen || !validAuditV2 || !validPhase) {
+    if (!validInst || !validRun || !validSite || !validEmail || !validSince || !validWriteback || !validFile || !validCdpFile || !validGen || !validAuditV2 || !validPhase) {
       throw new Error(`${browsersJournalPath}: invalid browser journal entry ${openId}; refusing to sweep browser spools`);
     }
     out.set(openId, e.inst as string);
