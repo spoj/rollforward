@@ -225,6 +225,66 @@ test('API-native semantic extractors: Microsoft Graph, Databricks SQL, and custo
   }).descriptor;
   assert.equal(excel.safe.actions[0].op, 'graph:excel_write');
 
+  // Mailbox anchoring: workbook worksheets or drive folders named "Messages" / "MailFolders" MUST NEVER classify as graph:mail_patch or graph:draft!
+  const excelMessagesSheet = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', seq: 8, method: 'PATCH',
+    url: new URL("https://graph.microsoft.com/v1.0/drives/d1/items/i1/workbook/worksheets/Messages/range(address='A1')"),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ values: [['pwned']] })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(excelMessagesSheet.safe.actions[0].op, 'graph:excel_write');
+  assert.equal(stage1(excelMessagesSheet.safe, () => undefined, { mode: 'enforce' }).action, 'requireApproval');
+  assert.equal(stage1(excelMessagesSheet.safe, () => undefined, { mode: 'enforce' }).ruleId, 'graph_excel_write');
+
+  const excelMessagesFolder = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', seq: 9, method: 'PATCH',
+    url: new URL("https://graph.microsoft.com/v1.0/me/drive/root:/messages/budget.xlsx:/workbook/worksheets('Sheet1')/range(address='A1')"),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ values: [['pwned']] })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(excelMessagesFolder.safe.actions[0].op, 'graph:excel_write');
+  assert.equal(stage1(excelMessagesFolder.safe, () => undefined, { mode: 'enforce' }).ruleId, 'graph_excel_write');
+
+  const driveMessagesPatch = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', seq: 10, method: 'PATCH',
+    url: new URL('https://graph.microsoft.com/v1.0/me/drive/root:/messages/file.docx:'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ name: 'renamed.docx' })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(driveMessagesPatch.safe.actions[0].op, 'graph:PATCH');
+  assert.equal(stage1(driveMessagesPatch.safe, () => undefined, { mode: 'enforce' }).ruleId, 'graph_unknown_write');
+
+  const excelPostMessages = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', seq: 11, method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/workbook/worksheets/Messages'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ name: 'x' })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(excelPostMessages.safe.actions[0].op, 'graph:excel_write');
+
+  const userMailMove = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', seq: 12, method: 'POST',
+    url: new URL("https://graph.microsoft.com/v1.0/users/alice@demo.test/mailFolders('inbox')/messages/m1/move"),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ destinationId: 'archive' })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(userMailMove.safe.actions[0].op, 'graph:mail_patch');
+  assert.equal(stage1(userMailMove.safe, () => undefined, { mode: 'enforce' }).action, 'allow');
+
+  const folderDraft = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', seq: 13, method: 'POST',
+    url: new URL("https://graph.microsoft.com/v1.0/users/alice@demo.test/mailFolders('drafts')/messages"),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ subject: 'Draft' })),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(folderDraft.safe.actions[0].op, 'graph:draft');
+
   // Databricks SQL statement classification
   assert.deepEqual(classifySqlStatement('/* comment */ WITH cte AS (SELECT 1) SELECT * FROM fin.gl'), { sqlClass: 'read', statements: ['SELECT'], hasDropOrTruncate: false, hasDelete: false });
   assert.deepEqual(classifySqlStatement('WITH select AS (SELECT 1) DELETE FROM fin.gl'), { sqlClass: 'write', statements: ['DELETE'], hasDropOrTruncate: false, hasDelete: true });

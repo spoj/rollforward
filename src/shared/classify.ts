@@ -1200,6 +1200,12 @@ export type ExtractSemanticDetailed = {
   genericFallback: boolean
 }
 
+function isMailboxCollectionRoute(segCollections: string[]): boolean {
+  if (segCollections[0] === 'me') return segCollections[1] === 'messages' || segCollections[1] === 'mailfolders'
+  if (segCollections[0] === 'users' && segCollections.length >= 3) return segCollections[2] === 'messages' || segCollections[2] === 'mailfolders'
+  return false
+}
+
 function isMailMessageChild(segDecoded: string[], segCollections: string[]): boolean {
   // Matches: (me | users/<id>) (/mailfolders(/<id>|('<id>')) (/childfolders(/<id>|('<id>')))*)? /messages(/<id>|('<id>')) / <tail>
   const n = segCollections.length
@@ -1567,7 +1573,8 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
       } else if (
         input.isWrite &&
         eff === 'POST' &&
-        (lastSeg === 'messages' || (['createreply', 'createreplyall', 'createforward'].includes(lastSeg) && isMailMessageChild(segDecoded, segCollections)))
+        ((lastSeg === 'messages' && isMailboxCollectionRoute(segCollections)) ||
+          (['createreply', 'createreplyall', 'createforward'].includes(lastSeg) && isMailMessageChild(segDecoded, segCollections)))
       ) {
         actions.push({
           family: 'graph',
@@ -1577,7 +1584,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           coverage: defaultCov,
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
-      } else if (input.isWrite && (segCollections.includes('messages') || segCollections.includes('mailfolders')) && (eff === 'PATCH' || lastSeg === 'move')) {
+      } else if (input.isWrite && isMailboxCollectionRoute(segCollections) && (eff === 'PATCH' || (eff === 'POST' && lastSeg === 'move'))) {
         const fields = obj ? Object.keys(obj).slice(0, 32).map(scrubStructuralKey) : []
         actions.push({
           family: 'graph',
