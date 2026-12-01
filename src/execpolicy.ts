@@ -949,11 +949,13 @@ export function stage1(
         return gateApproval('sharepoint_destructive_approved', 'sharepoint_destructive_write')
       }
       if ((safe.method === 'PUT' || safe.effectiveMethod === 'PUT') && act.details?.hasIfMatch === false) {
+        if (safe.isWrite && bodyIntegrityFailureRule) return make('deny', bodyIntegrityFailureRule)
         return make('escalate', 'unguarded_overwrite_no_if_match')
       }
     }
 
     if (act.family === 'graphql') {
+      if (safe.isWrite && bodyIntegrityFailureRule) return make('deny', bodyIntegrityFailureRule)
       if (act.coverage === 'persisted-query-unknown' || safe.graphqlOp === 'persisted') return make('escalate', 'graphql_persisted_unknown')
       if (safe.graphqlOp === 'mixed') return make('escalate', 'graphql_mixed_operation')
       if (safe.graphqlOp === 'query' && !hasDeleteVerb && !escalatedFromSafe && !bodyIntegrityFailureRule && safe.bodyComplete && safe.decodeComplete) {

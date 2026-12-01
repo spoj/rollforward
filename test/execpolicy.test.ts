@@ -539,6 +539,38 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   }).descriptor;
   assert.notEqual(evaluateStage1(svcJderestTrunc.safe, 'enforce', { approved: false }).action, 'allow');
 
+  // SharePoint PUT without If-Match and persisted/mixed GraphQL MUST deny on body-integrity failures before escalating!
+  const spPutDup = buildApiRequestDescriptor({
+    connection: 'sp', connectionType: 'service', seq: 31, method: 'PUT',
+    url: new URL("https://sp.rf.internal/_api/web/lists/getbytitle('Docs')/items(1)"),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from('{"Title":"a","Title":"b"}'),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  const dSpPutDup = stage1(spPutDup.safe, () => undefined, { mode: 'shadow' });
+  assert.equal(dSpPutDup.action, 'deny');
+  assert.equal(dSpPutDup.ruleId, 'write_duplicate_json_keys');
+
+  const spPutTrunc = buildApiRequestDescriptor({
+    connection: 'sp', connectionType: 'service', seq: 32, method: 'PUT',
+    url: new URL("https://sp.rf.internal/_api/web/lists/getbytitle('Docs')/items(1)"),
+    headers: { 'content-type': 'application/octet-stream', 'content-length': '200000' },
+    rawBody: Buffer.from('x'.repeat(1024)),
+    bodyComplete: false, transport: 'truncated',
+  }).descriptor;
+  const dSpPutTrunc = stage1(spPutTrunc.safe, () => undefined, { mode: 'shadow' });
+  assert.equal(dSpPutTrunc.action, 'deny');
+  assert.equal(dSpPutTrunc.ruleId, 'write_incomplete_body');
+
+  const gqlDup = {
+    ...svcDupKeys.safe,
+    actions: [{ family: 'graphql' as const, op: 'graphql:persisted', resource: '/graphql', coverage: 'persisted-query-unknown' as const }],
+    graphqlOp: 'persisted' as const,
+  };
+  const dGqlDup = stage1(gqlDup, () => undefined, { mode: 'shadow' });
+  assert.equal(dGqlDup.action, 'deny');
+  assert.equal(dGqlDup.ruleId, 'write_duplicate_json_keys');
+
   // Current-epoch approval check: structured scope, workspace binding, owner authority, and single-use consumption
   const mailObj1 = { message: { toRecipients: [{ emailAddress: { address: 'cfo@acme.test' } }] } };
   const mailDesc = buildApiRequestDescriptor({
