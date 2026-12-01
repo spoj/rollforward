@@ -999,6 +999,9 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
     '/v1.0/drives/d1/items/i1?k=ghp%5F1234567890abcdefghijklmnopqrstuvwxyz1234',
     '/v1.0/drives/d1/items/i1?auth=Bearer+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
     '/v1.0/drives/d1/items/i1?k=ghp%255F1234567890abcdefghijklmnopqrstuvwxyz1234',
+    '/v1.0/drives/d1/items/i1?client_secret=demo-fixture-value',
+    '/v1.0/drives/d1/items/i1?%63lient_secret=demo-fixture-value',
+    '/v1.0/drives/d1/items/i1?access_token=abc123',
   ]) {
     assert.throws(
       () => validateAndNormalizeApprovalScope({

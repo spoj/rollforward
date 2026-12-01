@@ -18,7 +18,7 @@ import {
   type SafeRequestProjection,
   type SemanticAction,
 } from './extract.ts'
-import { scrubText } from './redact.ts'
+import { isSensitiveKey, scrubText } from './redact.ts'
 import { isPerson, messageAuthority } from './messages.ts'
 import { HttpError, type Entry } from './store.ts'
 import { rfDir } from './system.ts'
@@ -625,7 +625,16 @@ export function validateAndNormalizeApprovalScope(
       const twice = decodeURIComponent(decodedSearch)
       if (twice !== decodedSearch) secretCheckCandidates.push(decodedTargetPath.decodedPath + twice)
     } catch {}
-    const queryPairs = '?' + [...parsedTargetUrl.searchParams.entries()].map(([k, v]) => `${k}=${v}`).join('&')
+    const entries = [...parsedTargetUrl.searchParams.entries()]
+    for (const [k, v] of entries) {
+      if (!v.trim()) continue
+      let kTwice = k
+      try { kTwice = decodeURIComponent(k) } catch {}
+      if (isSensitiveKey(k) || isSensitiveKey(kTwice)) {
+        throw new HttpError(400, 'execpolicy target must not contain raw secrets or credentials')
+      }
+    }
+    const queryPairs = '?' + entries.map(([k, v]) => `${k}=${v}`).join('&')
     secretCheckCandidates.push(queryPairs)
     try {
       const queryPairsTwice = decodeURIComponent(queryPairs)
