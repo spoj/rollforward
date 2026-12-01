@@ -236,7 +236,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     let mimeRecips: MailRecipients | undefined;
     if (write && body && !object) mimeRecips = mime(String(headers['content-type']).toLowerCase().startsWith('text/plain') ? raw : undefined, id.toLowerCase(), safeBare);
     const said = [json, ...keyed(json, 'message')].flatMap(m => [...keyed(m, 'from'), ...keyed(m, 'sender')]), at = (x: unknown) => keyed(x, 'emailaddress').flatMap(e => keyed(e, 'address'));
-    if (said.some(x => !at(x).length || at(x).some(a => String(a).toLowerCase() !== id.toLowerCase()))) throw new HttpError(403, `${safeBare}: mail from ${id} goes out as ${id}`);
+    if (said.some(x => !at(x).length || at(x).some(a => String(a).toLowerCase() !== id.toLowerCase()))) throw new HttpError(403, `${safeBare}: mail from ${sanitizePath(id)} goes out as ${sanitizePath(id)}`);
     if (write && (action === 'sendmail' || action === 'forward')) {
       mailRecipients = mimeRecips ?? (object ? extractJsonMailRecipients(json, { allowTopLevelWithMessage: action === 'forward' }) : { domains: [], count: 0, complete: false });
     } else if (write && action === 'send') {
@@ -293,7 +293,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     // An item by its own id, not as a child of a ticked one.
     if (actions.some((a, k) => a === 'children' && k < actions.length - 1) || segs.some(s => /(^|\.)children\(./i.test(s))) throw new HttpError(403, `${safeBare}: name an item by its own id, as /drives/ID/items/ITEM, not under another's children`);
     if (actions[idx] === 'items' && !segs[idx + 1]) throw new HttpError(403, `${safeBare}: name an item by its own id, as /drives/ID/items/ITEM`);
-    if (top === 'shares' && !['', 'driveitem', 'root', 'items', 'listitem'].includes(part)) throw new HttpError(403, `${safeBare}: a share is read through its driveItem, root or items, not its ${rawPart}, which reaches past what is ticked`);
+    if (top === 'shares' && !['', 'driveitem', 'root', 'items', 'listitem'].includes(part)) throw new HttpError(403, `${safeBare}: a share is read through its driveItem, root or items, not its ${sanitizePath(rawPart)}, which reaches past what is ticked`);
     const { item, exists } = await located(runner, addressed(`/${segs.map(encodePart).join('/')}`), checkpoint);
     if (write && method === 'PUT' && action === 'content') fileExists = exists;
     offer = await covering(runner, ticks, item.parentReference.driveId, item.id, item.parentReference.id, checkpoint);

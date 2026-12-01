@@ -1096,10 +1096,29 @@ test('R10-2: sensitive query parameters are redacted in persisted call and send 
   assert.equal(shareCall.path, '/v1.0/shares/[REDACTED:seg]/site/drive');
   assert.equal(String(shareCall.refused).includes(shareTok), false, 'Graph u! share token must not leak into call.refused');
 
+  // 5. R12: OData shares('u!...') refusal, Graph rawPart refusal token, OneDrive authkey=!..., and depth>=2 nested redirect chains all fail closed!
+  const rOdataShare = await sendViaProxy(graphRun.run, 'graph.microsoft.com', 'GET', `/v1.0/shares('${shareTok}')/driveItem`, {});
+  assert.equal(rOdataShare.status, 403);
+  const odataShareCall = graphRun.entries.findLast(e => e.op === 'call')!;
+  assert.equal(odataShareCall.path, '/v1.0/shares/[REDACTED:seg]/driveItem'.replace('/shares/[REDACTED:seg]', '/[REDACTED:seg]'));
+  assert.equal(String(odataShareCall.refused).includes(shareTok), false, 'OData shares(u!...) must not leak into call.refused');
+
+  const rShareRawPart = await sendViaProxy(graphRun.run, 'graph.microsoft.com', 'GET', `/v1.0/shares/s1/${highEntropySeg}`, {});
+  assert.equal(rShareRawPart.status, 403);
+  const rawPartCall = graphRun.entries.findLast(e => e.op === 'call')!;
+  assert.equal(String(rawPartCall.refused).includes(highEntropySeg), false, 'Graph rawPart token must not leak into call.refused');
+
+  const deepChain = encodeURIComponent(`https://a.test/?next=${encodeURIComponent(`https://b.test/?next=${encodeURIComponent(`https://c.test/?client_secret=${marker}`)}`)}`);
+  const rAuthKey = await sendViaProxy(run, 'erp.rf.internal', 'GET', `/AP/items?authkey=!${marker}&next=${deepChain}`, {});
+  assert.equal(rAuthKey.status, 200, rAuthKey.text);
+  const authKeyCall = entries.findLast(e => e.op === 'call')!;
+  assert.equal(authKeyCall.path, '/AP/items?authkey=[REDACTED]&next=[REDACTED]');
+
   // Markers must never appear anywhere in persisted instance logs
   assert.equal(JSON.stringify(entries).includes(marker), false, 'secret query value must never be persisted in log.jsonl');
   assert.equal(JSON.stringify(entries).includes(apiKeyUuid), false, 'UUID apikey value must never be persisted in log.jsonl');
   assert.equal(JSON.stringify(entries).includes(highEntropySeg), false, 'high-entropy path token must never be persisted in log.jsonl');
   assert.equal(JSON.stringify(graphRun.entries).includes(marker), false, 'Graph secret query value must never be persisted in log.jsonl');
   assert.equal(JSON.stringify(graphRun.entries).includes(shareTok), false, 'Graph share token must never be persisted in log.jsonl');
+  assert.equal(JSON.stringify(graphRun.entries).includes(highEntropySeg), false, 'Graph high-entropy rawPart must never be persisted in log.jsonl');
 });
