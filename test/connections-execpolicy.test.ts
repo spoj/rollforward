@@ -51,6 +51,7 @@ let upstreamHits = 0;
 let writeUpstreamHits = 0;
 let lastWriteBody = '';
 let lastWriteLength = 0;
+let lastWriteEncoding: string | string[] | undefined;
 let writeDelayMs = 0;
 const upstream = createServer(async (req, res) => {
   upstreamHits++;
@@ -130,6 +131,7 @@ const upstream = createServer(async (req, res) => {
     writeUpstreamHits++;
     lastWriteBody = rawBody;
     lastWriteLength = rawBuf.length;
+    lastWriteEncoding = req.headers['content-encoding'];
   }
   if (req.url?.startsWith('/api/v1/chat/completions')) {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -168,7 +170,7 @@ function makeRun(ticks: string[]) {
   return { inst, entries: inst.log, run };
 }
 
-async function sendViaProxy(run: CallRun, host: string, method: string, path: string, headers: Record<string, string>, body?: string) {
+async function sendViaProxy(run: CallRun, host: string, method: string, path: string, headers: Record<string, string>, body?: string | Buffer) {
   const proxy = createServer((req, res) => void call(run, host, req, res));
   await new Promise<void>(ok => proxy.listen(0, '127.0.0.1', ok));
   const port = (proxy.address() as { port: number }).port;
@@ -628,6 +630,34 @@ test('R2 enforce-mode availability: buffered JSON writes > 64 KiB, Graph mail re
   assert.equal(rOverwriteNoEtag.status, 403);
   assert.equal(JSON.parse(rOverwriteNoEtag.text).error.ruleId, 'unguarded_overwrite_no_if_match');
   assert.equal(writeUpstreamHits, hitsBeforeNew + 2);
+
+  // 4. Compressed (Content-Encoding: gzip) Graph/Databricks JSON is bounded-decoded before JSON.parse, strips Content-Encoding on rewrite, and preserves dupKeys!
+  const { gzipSync } = await import('node:zlib');
+  const gzDraft = gzipSync(Buffer.from(JSON.stringify({ subject: 'Gzipped draft' })));
+  const rGzDraft = await sendViaProxy(
+    run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages',
+    { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+    gzDraft,
+  );
+  assert.equal(rGzDraft.status, 200, `valid gzip Graph JSON draft must succeed, got ${rGzDraft.text}`);
+  assert.equal(lastWriteBody, JSON.stringify({ subject: 'Gzipped draft' }));
+  assert.equal(lastWriteEncoding, undefined, 'Content-Encoding must be stripped when forwarding rewritten uncompressed JSON');
+
+  const gzDup = gzipSync(Buffer.from('{"subject":"a","subject":"b"}'));
+  const rGzDup = await sendViaProxy(
+    run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages',
+    { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+    gzDup,
+  );
+  assert.equal(rGzDup.status, 403);
+  assert.equal(JSON.parse(rGzDup.text).error.ruleId, 'write_duplicate_json_keys');
+
+  const rGzCorrupt = await sendViaProxy(
+    run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages',
+    { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+    Buffer.from('not-gzip'),
+  );
+  assert.equal(rGzCorrupt.status, 400);
 });
 
 test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow / run-ended-during-await) and observe/shadow mode matrix + maxInFlight cap', async () => {

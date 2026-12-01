@@ -735,8 +735,30 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     let json: any;
     let rawDupKeys = false;
+    let decodedRequestEncoding = false;
     if (c?.type !== 'service' && isJson && raw?.length) {
-      const rawText = raw.toString('utf8');
+      const rawEncHeader = Array.isArray(req.headers['content-encoding'])
+        ? req.headers['content-encoding'].join(',')
+        : typeof req.headers['content-encoding'] === 'string'
+          ? req.headers['content-encoding']
+          : '';
+      const reqEnc = rawEncHeader.trim().toLowerCase();
+      let jsonBuf = raw;
+      if (reqEnc && reqEnc !== 'identity') {
+        const maxOut = 32 * 2 ** 20;
+        try {
+          if (reqEnc === 'gzip' || reqEnc === 'x-gzip') jsonBuf = gunzipSync(raw, { maxOutputLength: maxOut });
+          else if (reqEnc === 'deflate') jsonBuf = inflateSync(raw, { maxOutputLength: maxOut });
+          else if (reqEnc === 'br') jsonBuf = brotliDecompressSync(raw, { maxOutputLength: maxOut });
+          else if (reqEnc === 'zstd') jsonBuf = zstdDecompressSync(raw, { maxOutputLength: maxOut });
+          else throw new HttpError(400, 'unsupported Content-Encoding on JSON request body');
+          decodedRequestEncoding = true;
+        } catch (e) {
+          if (e instanceof HttpError) throw e;
+          throw new HttpError(400, 'invalid compressed JSON request body');
+        }
+      }
+      const rawText = jsonBuf.toString('utf8');
       try {
         json = JSON.parse(rawText);
       } catch {
@@ -832,6 +854,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       }
 
       const upstreamPathname = serviceBasePath ? `${serviceBasePath}${targetPath}` : undefined;
+      const descHeaders = decodedRequestEncoding
+        ? Object.fromEntries(Object.entries(req.headers).filter(([k]) => k !== 'content-encoding'))
+        : req.headers;
       const { descriptor, methods } = buildApiRequestDescriptor({
         connection: name,
         connectionType,
@@ -843,7 +868,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         method,
         methods: parsedMethods,
         url: descUrl,
-        headers: req.headers,
+        headers: descHeaders,
         rawBody: effectiveRaw,
         bodyComplete,
         transport,
@@ -973,7 +998,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     try {
       // A Location where the check lets one go, as a redirect's, is a link for this run before the run can follow it.
       const answer = await forward(`${c?.type === 'service' ? c.url : upstreams[host] ?? url.origin}${targetPath}${url.search}`, req, res, {
-        auth, body, digest, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
+        auth, body, stripContentEncoding: decodedRequestEncoding, digest, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
         beforeRetry: s === openrouter ? verifyModelKey : undefined,
         location: to => { const l = URL.parse(to); if (l && (redirect === true || l.origin === redirect)) a.links.set(l.href, { name, offer, kind: 'redirect' }); },
       });
@@ -1054,7 +1079,7 @@ function maxKeepBytes(): number {
 }
 
 function forward(target: string, req: IncomingMessage, res: ServerResponse, o: {
-  auth: Record<string, string>; body?: Buffer; digest?: { hash: Hash; size: number };
+  auth: Record<string, string>; body?: Buffer; stripContentEncoding?: boolean; digest?: { hash: Hash; size: number };
   prefixChunks?: Buffer[];
   prefixEof?: boolean;
   keep: boolean;
@@ -1062,7 +1087,7 @@ function forward(target: string, req: IncomingMessage, res: ServerResponse, o: {
 }) {
   return new Promise<{ status: number; bytes: number; type: string; text: string; parsed?: unknown; invalidJson?: boolean; events: any[]; headers: IncomingHttpHeaders; cut?: boolean; incomplete?: boolean; failed?: string }>((ok, fail) => {
     // X-RF- headers are the server's, X_RF_ too, which some servers read as the same.
-    const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => k !== 'authorization' && k !== 'host' && !HOP.includes(k) && !/^x[-_]rf[-_]/.test(k)));
+    const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => k !== 'authorization' && k !== 'host' && !HOP.includes(k) && !/^x[-_]rf[-_]/.test(k) && !(o.stripContentEncoding && k === 'content-encoding')));
     let settled = false, unregister: (() => void) | undefined, retryTimer: NodeJS.Timeout | undefined;
     const clearRetry = () => { if (retryTimer) { clearTimeout(retryTimer); retryTimer = undefined; } };
     const done = (v: { status: number; bytes: number; type: string; text: string; parsed?: unknown; invalidJson?: boolean; events: any[]; headers: IncomingHttpHeaders; cut?: boolean; incomplete?: boolean; failed?: string }) => {
