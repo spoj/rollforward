@@ -847,6 +847,16 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     await p1;
     const completed = sh.entries.find(e => e.op === 'verdict' && e.decisionId === 'cap-1');
     assert.deepEqual(completed?.verdict, { action: 'allow', reason: 'done' });
+
+    // Deleting an instance (doc.status === 'deleted' or inst.hole) MUST suppress outbound judgeLater calls!
+    let deletedJudgeCalls = 0;
+    sh.inst.doc.status = 'deleted';
+    await judgeLater(sh.inst, { decisionId: 'del-1', ruleId: 'r1', task: 't', req: dummyReq }, {
+      decide: async () => { deletedJudgeCalls++; return { action: 'allow', reason: 'should not run' }; },
+      maxInFlight: 4, deadlineMs: 2000,
+    });
+    assert.equal(deletedJudgeCalls, 0, 'judgeLater must not call decider when doc.status is deleted');
+    assert.equal(sh.entries.find(e => e.op === 'verdict' && e.decisionId === 'del-1'), undefined);
   } finally {
     setExecPolicyDecider(undefined);
     rmFile(cfgPath, { force: true });

@@ -795,7 +795,19 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   assert.deepEqual(audit.http.find((e: any) => e.n === 3)?.policy?.stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
   assert.deepEqual(audit.http.find((e: any) => e.n === 4)?.policy?.stage2, { action: 'deny', reason: 'stage2_error' });
 
-  // Deleting the instance mid-judgment MUST stop before sending subsequent escalating entries to the outbound decider!
+  // Deleting the instance mid-judgment (first doc.status='deleted' before markDeleted(), then inst.hole) MUST stop before sending subsequent escalating entries!
+  let statusDelCalls = 0;
+  const resAfterStatusDel = await judgeBrowserSession(inst, manifest, {
+    decide: async () => {
+      statusDelCalls++;
+      inst.doc.status = 'deleted';
+      return { action: 'allow', reason: 'first call before doc.status=deleted' };
+    },
+  });
+  assert.equal(statusDelCalls, 1, 'must stop loop on doc.status=deleted without dispatching second entry');
+  assert.equal(resAfterStatusDel, undefined);
+  inst.doc.status = 'open';
+
   let delDecideCalls = 0;
   const resAfterDel = await judgeBrowserSession(inst, manifest, {
     decide: async () => {

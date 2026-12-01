@@ -184,6 +184,8 @@ export function judgeLater(
   input: DecideInput,
   opts?: { decide?: Decide; deadlineMs?: number; maxInFlight?: number; run?: number },
 ): Promise<void> {
+  const isDeleted = () => Boolean(inst.hole || inst.doc?.status === 'deleted');
+  if (isDeleted()) return Promise.resolve();
   const cfg = loadExecPolicyConfig();
   const fn = opts?.decide ?? resolveDecider(cfg);
   if (!fn) return Promise.resolve();
@@ -208,6 +210,7 @@ export function judgeLater(
   const p = fn(input, AbortSignal.timeout(deadlineMs))
     .then(
       verdict => {
+        if (isDeleted()) return;
         inst.append('server', 'verdict', {
           ...(opts?.run !== undefined && { run: opts.run }),
           decisionId: input.decisionId,
@@ -217,6 +220,7 @@ export function judgeLater(
         });
       },
       () => {
+        if (isDeleted()) return;
         inst.append('server', 'verdict', {
           ...(opts?.run !== undefined && { run: opts.run }),
           decisionId: input.decisionId,

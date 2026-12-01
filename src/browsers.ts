@@ -1079,8 +1079,10 @@ function v2ShotRelPath(b: Pick<Opened, 'run' | 'site' | 'openIndex'>, seq: numbe
 
 type DrainState = { logCursor: number; cdpCursor: number; shotCursor: number; shotState: ShotSpoolState };
 
+const isInstanceDeleted = (inst: Instance): boolean => Boolean(inst.hole || inst.doc?.status === 'deleted');
+
 function isInstanceClosed(inst: Instance): boolean {
-  if (inst.hole || inst.doc?.status === 'deleted') return true;
+  if (isInstanceDeleted(inst)) return true;
   const copied = inst.copied ?? 0;
   return inst.doc?.status === 'closed' || inst.log.some(e => e.seq > copied && (e.op === 'close' || e.op === 'abandon'));
 }
@@ -1119,7 +1121,7 @@ async function drainV2Streams(
   state: DrainState,
   opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean } = {},
 ) {
-  const shouldStop = () => inst.hole || Boolean(opts.abortIf?.());
+  const shouldStop = () => isInstanceDeleted(inst) || Boolean(opts.abortIf?.());
   if (shouldStop()) return;
   const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1257,7 +1259,7 @@ export async function judgeBrowserSession(
   manifest: BrowserAuditManifest,
   opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string } = {},
 ): Promise<BrowserPolicySidecar | undefined> {
-  if (inst.hole || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
+  if (isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
   const res = readVerifiedWorkspaceFile(inst.dir, manifest.file, manifest.artifacts[manifest.file], MAX_AUDIT_LOG_BYTES);
   if (res.status !== 'ok' || !res.buf) return undefined;
@@ -1286,7 +1288,7 @@ export async function judgeBrowserSession(
   let stage2Calls = 0;
 
   for (const line of res.buf.toString('utf8').split('\n')) {
-    if (inst.hole) return undefined;
+    if (isInstanceDeleted(inst)) return undefined;
     if (!line.trim()) continue;
     let entry: Entry;
     try { entry = JSON.parse(line); } catch { continue; }
@@ -1300,13 +1302,13 @@ export async function judgeBrowserSession(
     const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision(decision);
 
     if (decision.action === 'escalate' && decide && stage2Calls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
-      if (inst.hole) return undefined;
+      if (isInstanceDeleted(inst)) return undefined;
       stage2Calls++;
       compact.stage2 = await decide(
         { decisionId: decision.decisionId, ruleId: decision.ruleId, task, req: safe },
         AbortSignal.timeout(deadlineMs),
       ).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }));
-      if (inst.hole) return undefined;
+      if (isInstanceDeleted(inst)) return undefined;
     }
 
     anyEvaluated = true;
@@ -1333,7 +1335,7 @@ export async function judgeBrowserSession(
     }
   }
 
-  if (!anyEvaluated || inst.hole) return undefined;
+  if (!anyEvaluated || isInstanceDeleted(inst)) return undefined;
   mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
   replaceFile(policySidecarPathOf(inst.id, manifest.sessionId), JSON.stringify(sidecar, null, 1));
   return sidecar;
@@ -1361,7 +1363,7 @@ function forgetSession(id: string) {
 }
 
 function ensurePolicySidecar(inst: Instance, id: string, manifest?: BrowserAuditManifest, decide?: BrowserDecide) {
-  if (inst.hole) return;
+  if (isInstanceDeleted(inst)) return;
   if (!manifest && !readPolicySidecar(inst.id, id)) try { manifest = loadAuditManifest(inst, id); } catch {}
   if (!manifest) return;
   const jp = judgeBrowserSession(inst, manifest, { decide })
@@ -1433,7 +1435,7 @@ async function salvageUnsealedDelete(id: string, drainState: DrainState, state: 
 }
 
 function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResult, spool: SpoolInit, source?: () => boolean): BrowserAuditManifest | undefined {
-  if (inst.hole) return undefined;
+  if (isInstanceDeleted(inst)) return undefined;
   const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl')), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
   const shotState = spool.drainState.shotState, httpEntries = httpSpool.entries as Entry[], cdpRaw = cdpSpool.entries;
 
@@ -1511,7 +1513,7 @@ async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed:
 }
 
 async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide) {
-  if (inst.hole) return ackRemoteAndForget(id, remoteAvailable ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
+  if (isInstanceDeleted(inst)) return ackRemoteAndForget(id, remoteAvailable ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
 
   let publishedManifest: BrowserAuditManifest | undefined;
   let remote: RemoteDisposition = remoteAvailable ? 'live' : 'gone';
@@ -1524,7 +1526,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
     // Unsealed DELETE fallback when /seal failed all attempts; rethrows on transient error keeping phase 'open'.
     if (!sealed && sr.remote === 'live') ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
     remote = sr.remote;
-    if (inst.hole) return ackRemoteAndForget(id, remote, sealed);
+    if (isInstanceDeleted(inst)) return ackRemoteAndForget(id, remote, sealed);
     publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source);
   }
 
