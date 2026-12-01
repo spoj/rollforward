@@ -365,11 +365,6 @@ async function begin(inst: Instance, tried: Set<Instance>) {
   // Authority and carried code are captured before the process starts.
   // The versions live as its Pi starts, which it uses to its end.
   const live = skills().map(s => ({ ...s, dir: realpathSync(s.dir) }));
-  const scripts = liveSeriesScripts(series);
-  if (scripts) {
-    work.ro.push([scripts.dir, '/scripts']);
-    work.env.RF_SCRIPTS = '/scripts';
-  }
   const a: Active = {
     inst, n, runner: lease.owner, authority: lease, token: randomUUID(), view: work, workspace: lease.workspace,
     sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map([[text, entries.at(-1)!.seq]]), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
@@ -380,6 +375,11 @@ async function begin(inst: Instance, tried: Set<Instance>) {
   byToken.set(a.token, a);
   let settled: Promise<TurnEnd>, loggedRun = false;
   try {
+    const scripts = liveSeriesScripts(series);
+    if (scripts) {
+      a.view.ro.push([scripts.dir, '/scripts']);
+      a.view.env.RF_SCRIPTS = '/scripts';
+    }
     // Whose OpenRouter key it starts with, its runner's own or the server's (connections.ts), never the key.
     const key = logins(lease.owner).some(l => l.id === 'openrouter' && l.enabled) ? 'own' : 'shared';
     const agents = Object.fromEntries(a.view.ro.filter(([p, at]) => at.endsWith('/AGENTS.md') && existsSync(p)).map(([p, at]) => [at, createHash('sha256').update(readFileSync(p)).digest('hex')]));

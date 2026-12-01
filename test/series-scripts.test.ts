@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -146,6 +146,18 @@ test('series-scripts storage: push, base concurrency, rollback, realpath, and v0
     // Rollback safety: series/<sid>/ is completely untouched and openStore() succeeds cleanly.
     assert.deepEqual(snapshotFiles(seriesFolder), beforeSeriesDir, 'no files written inside series/<sid>/');
     assert.doesNotThrow(() => openStore(dataRoot));
+
+    // Symlink containment: replacing versions/<n> with a symlink or deleting target throws (never silently returns undefined or follows)
+    const outsideDir = join(tmp, 'outside-evil');
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, 'evil.sh'), 'echo evil\n');
+    writeFileSync(join(outsideDir, '.pushed.json'), JSON.stringify({ version: 5, by: 'x', at: '2026-01-01T00:00:00.000Z', base: 3 }));
+    rmSync(join(versionsDir, '5'), { recursive: true, force: true });
+    assert.throws(() => liveSeriesScriptsDir('ser1'), /missing series scripts version 5/);
+    symlinkSync(outsideDir, join(versionsDir, '5'));
+    assert.throws(() => liveSeriesScriptsDir('ser1'), /corrupt series scripts version 5/);
+    assert.throws(() => seriesScriptVersionFiles('ser1', 5), /corrupt series scripts version 5/);
+    assert.throws(() => seriesScriptVersions('ser1'), /corrupt series scripts version 5/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -418,11 +430,13 @@ test('HTTP API: auth matrix (owner, admin, non-owner workspace manager, collabor
   assert.equal(rb.json.base, 2);
   assert.deepEqual((await req(owner, `${versionsPath}/live`)).json.files, payload1.files);
 
-  // Bad requests
+  // Bad requests (including unknown top-level fields and unsafe integer version)
   assert.equal((await req(owner, versionsPath, 'POST', { base: 3 })).status, 400);
   assert.equal((await req(owner, versionsPath, 'POST', { base: 3, files: payload1.files, from: 1 })).status, 400);
+  assert.equal((await req(owner, versionsPath, 'POST', { base: 3, files: payload1.files, extra: true })).status, 400);
   assert.equal((await req(owner, `${versionsPath}/0`)).status, 400);
   assert.equal((await req(owner, `${versionsPath}/abc`)).status, 400);
+  assert.equal((await req(owner, `${versionsPath}/99999999999999999999`)).status, 400);
 
   // /api/files (pullable) does NOT include series scripts
   const pullable = await req(admin, '/api/files');
@@ -633,13 +647,14 @@ test('CLI: rf series scripts push, pull, versions, rollback, conflict, non-empty
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const seriesPath = 'larkfield/Cli pack';
 
-  // Help mentions all four subcommands
+  // Help mentions all four subcommands and publisher permission
   const help = await runRf(owner.home, ['help', 'series']);
   assert.equal(help.code, 0, help.stderr);
   assert.match(help.stdout, /rf series scripts versions SERIES/);
   assert.match(help.stdout, /rf series scripts pull SERIES/);
   assert.match(help.stdout, /rf series scripts push SERIES DIR --base N/);
   assert.match(help.stdout, /rf series scripts rollback SERIES VERSION --base N/);
+  assert.match(help.stdout, /series owner, an admin, or a publisher/);
 
   // Versions empty initially
   const vEmpty = await runRf(owner.home, ['series', 'scripts', 'versions', seriesPath]);
@@ -813,7 +828,11 @@ test('Waker: pins live series scripts RO at /scripts ($RF_SCRIPTS) for own serie
           const gate = Promise.withResolvers();
           gates.set(o.id + ':' + o.n, gate);
           return {
-            turn: async () => ({ settled: gate.promise }),
+            turn: async text => {
+              o.onEvent({ type: 'message_start', message: { role: 'user', content: text } });
+              o.onEvent({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [] } });
+              return { settled: gate.promise };
+            },
             steer: async () => {},
             interrupt: async () => {},
             stop: async () => {},
@@ -871,6 +890,30 @@ test('Waker: pins live series scripts RO at /scripts ($RF_SCRIPTS) for own serie
     assert.equal(i1.log.find(e => e.op === 'run' && e.run === 2)?.scripts, 2);
     gates.get(i1.id + ':2').resolve({ aborted: false });
     for (let k = 0; k < 120 && !i1.log.some(e => e.op === 'done' && e.run === 2); k++) await new Promise(r => setTimeout(r, 25));
+
+    // Corrupt live pointer on s1 triggers bail() cleanly inside try/catch (emits change, clears active/queued, logs no run)
+    const { active, byToken, queued } = await import('./src/waker.ts');
+    const { changes } = await import('./src/system.ts');
+    const { rmSync } = await import('node:fs');
+    rmSync(join(root, 'series-scripts', 's1', 'versions', '2'), { recursive: true, force: true });
+    const errs = [];
+    const origErr = console.error;
+    console.error = (...args) => { errs.push(args.map(String).join(' ')); };
+    try {
+      i1.append(alice, 'comment', { text: 'try with corrupt live' });
+      let bailedChange = 0;
+      changes.on('change', id => { if (id === i1.id) bailedChange++; });
+      kick(i1);
+      for (let k = 0; k < 120 && (bailedChange === 0 || errs.length === 0); k++) await new Promise(r => setTimeout(r, 25));
+      assert.ok(bailedChange >= 1, 'corrupt live pointer should emit change via bail()');
+      assert.ok(errs.some(m => m.includes('missing series scripts version 2')), 'expected corrupt live error log, got: ' + JSON.stringify(errs));
+      assert.equal(active.has('s1'), false, 'active map must not stay wedged after corrupt live pointer');
+      assert.equal(byToken.size, 0, 'byToken map must not stay wedged after corrupt live pointer');
+      assert.equal(queued(i1), undefined, 'queued() must clear after bail()');
+      assert.equal(i1.log.some(e => e.op === 'run' && e.run === 3), false, 'failed pre-start must not append run entry');
+    } finally {
+      console.error = origErr;
+    }
     process.exit(0);
   `;
   const r = spawnSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', script], {

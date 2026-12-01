@@ -43,15 +43,45 @@ function parseMeta(raw: string): SeriesScriptMeta | undefined {
   const p = JSON.parse(raw);
   if (
     p && typeof p === 'object' && !Array.isArray(p)
-    && typeof p.version === 'number' && Number.isInteger(p.version) && p.version >= 1
+    && typeof p.version === 'number' && Number.isSafeInteger(p.version) && p.version >= 1
     && typeof p.by === 'string'
     && typeof p.at === 'string'
-    && typeof p.base === 'number' && Number.isInteger(p.base) && p.base >= 0
-    && (p.from === undefined || (typeof p.from === 'number' && Number.isInteger(p.from) && p.from >= 1))
+    && typeof p.base === 'number' && Number.isSafeInteger(p.base) && p.base >= 0
+    && (p.from === undefined || (typeof p.from === 'number' && Number.isSafeInteger(p.from) && p.from >= 1))
   ) {
     return { version: p.version, by: p.by, at: p.at, base: p.base, ...(p.from !== undefined && { from: p.from }) };
   }
   return undefined;
+}
+
+function checkedVersionDir(sid: string, ver: string, missingAsNotFound = false): string {
+  const seriesRoot = join(root, sid);
+  const sSt = lstatSync(seriesRoot, { throwIfNoEntry: false });
+  if (!sSt) {
+    if (missingAsNotFound) throw new HttpError(404, `series ${sid} has no scripts version ${ver}`);
+    throw new Error(`missing series scripts dir for ${sid}`);
+  }
+  if (!sSt.isDirectory()) throw new Error(`corrupt series scripts dir for ${sid}`);
+  const versionsDir = join(seriesRoot, 'versions');
+  const vSt = lstatSync(versionsDir, { throwIfNoEntry: false });
+  if (!vSt) {
+    if (missingAsNotFound) throw new HttpError(404, `series ${sid} has no scripts version ${ver}`);
+    throw new Error(`missing series scripts versions dir for ${sid}`);
+  }
+  if (!vSt.isDirectory()) throw new Error(`corrupt series scripts versions dir for ${sid}`);
+  const target = join(versionsDir, ver);
+  const tSt = lstatSync(target, { throwIfNoEntry: false });
+  if (!tSt) {
+    if (missingAsNotFound) throw new HttpError(404, `series ${sid} has no scripts version ${ver}`);
+    throw new Error(`missing series scripts version ${ver} for ${sid}`);
+  }
+  if (!tSt.isDirectory()) throw new Error(`corrupt series scripts version ${ver} for ${sid}`);
+  const realVersions = realpathSync(versionsDir);
+  const realTarget = realpathSync(target);
+  if (realTarget !== join(realVersions, ver)) {
+    throw new Error(`series scripts version ${ver} escapes versions dir for ${sid}`);
+  }
+  return realTarget;
 }
 
 function liveTargetVersion(sid: string): string | undefined {
@@ -66,8 +96,16 @@ function liveTargetVersion(sid: string): string | undefined {
 }
 
 function readVersionMeta(sid: string, ver: string): SeriesScriptMeta | undefined {
-  const f = join(root, sid, 'versions', ver, '.pushed.json');
-  if (!existsSync(f)) return undefined;
+  const dir = join(root, sid, 'versions', ver);
+  const dSt = lstatSync(dir, { throwIfNoEntry: false });
+  if (!dSt) return undefined;
+  if (!dSt.isDirectory()) {
+    if (liveTargetVersion(sid) === ver) throw new Error(`corrupt series scripts version ${ver} for ${sid}`);
+    return undefined;
+  }
+  const f = join(dir, '.pushed.json');
+  const fSt = lstatSync(f, { throwIfNoEntry: false });
+  if (!fSt || !fSt.isFile()) return undefined;
   try {
     const parsed = parseMeta(readFileSync(f, 'utf8'));
     return parsed?.version === Number(ver) ? parsed : undefined;
@@ -80,18 +118,24 @@ function readVersionMeta(sid: string, ver: string): SeriesScriptMeta | undefined
   }
 }
 
-function liveMeta(sid: string): SeriesScriptMeta | undefined {
+function liveResolved(sid: string): { meta: SeriesScriptMeta; dir: string } | undefined {
   const ver = liveTargetVersion(sid);
   if (!ver) return undefined;
-  const f = join(root, sid, 'versions', ver, '.pushed.json');
-  if (!existsSync(f)) throw new Error(`missing .pushed.json for live series scripts ${sid} version ${ver}`);
+  const dir = checkedVersionDir(sid, ver, false);
+  const f = join(dir, '.pushed.json');
+  const fSt = lstatSync(f, { throwIfNoEntry: false });
+  if (!fSt || !fSt.isFile()) throw new Error(`missing .pushed.json for live series scripts ${sid} version ${ver}`);
   const meta = parseMeta(readFileSync(f, 'utf8'));
   if (!meta || meta.version !== Number(ver)) throw new SyntaxError(`corrupt ${f}`);
-  return meta;
+  return { meta, dir };
+}
+
+function liveMeta(sid: string): SeriesScriptMeta | undefined {
+  return liveResolved(sid)?.meta;
 }
 
 function checkBase(base: unknown): number {
-  if (typeof base !== 'number' || !Number.isInteger(base) || base < 0) {
+  if (typeof base !== 'number' || !Number.isSafeInteger(base) || base < 0) {
     throw new HttpError(400, 'base must be a non-negative integer (0 for the first push, or the current live version)');
   }
   return base;
@@ -160,13 +204,14 @@ function writeVersion(sid: string, decoded: [string, Buffer][], by: string, base
   const seriesRoot = join(root, sid);
   const versionsDir = join(seriesRoot, 'versions');
   const existing = existsSync(versionsDir)
-    ? readdirSync(versionsDir).filter(name => VERSION_DIR.test(name)).map(Number)
+    ? readdirSync(versionsDir).filter(name => VERSION_DIR.test(name)).map(Number).filter(Number.isSafeInteger)
     : [];
   const next = Math.max(current?.version ?? 0, ...existing) + 1;
   mkdirSync(versionsDir, { recursive: true });
   const stage = join(versionsDir, `${next}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`);
   const finalDir = join(versionsDir, String(next));
   const meta: SeriesScriptMeta = { version: next, by, at: new Date().toISOString(), base, ...(from !== undefined && { from }) };
+  let promoted = false;
   try {
     mkdirSync(stage, { recursive: true });
     for (const [rel, buf] of decoded) {
@@ -176,10 +221,11 @@ function writeVersion(sid: string, decoded: [string, Buffer][], by: string, base
     }
     writePushedMarker(stage, meta);
     renameSync(stage, finalDir);
+    promoted = true;
     swapSymlink(join(seriesRoot, 'live'), posix.join('versions', String(next)));
     return meta;
   } catch (e) {
-    rmSync(stage, { recursive: true, force: true });
+    rmSync(promoted ? finalDir : stage, { recursive: true, force: true });
     throw e;
   }
 }
@@ -187,15 +233,8 @@ function writeVersion(sid: string, decoded: [string, Buffer][], by: string, base
 export function liveSeriesScripts(sid: string): { version: number; dir: string } | undefined {
   checkSeriesId(sid);
   if (!root) return undefined;
-  const meta = liveMeta(sid);
-  if (!meta) return undefined;
-  const target = join(root, sid, 'versions', String(meta.version));
-  try {
-    return { version: meta.version, dir: realpathSync(target) };
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw e;
-  }
+  const live = liveResolved(sid);
+  return live ? { version: live.meta.version, dir: live.dir } : undefined;
 }
 
 export function liveSeriesScriptsDir(sid: string): string | undefined {
@@ -205,14 +244,25 @@ export function liveSeriesScriptsDir(sid: string): string | undefined {
 export function seriesScriptVersions(sid: string): SeriesScriptMeta[] {
   checkSeriesId(sid);
   if (!root) return [];
-  const versionsDir = join(root, sid, 'versions');
-  if (!existsSync(versionsDir)) return [];
   const live = liveTargetVersion(sid);
+  const versionsDir = join(root, sid, 'versions');
+  const vSt = lstatSync(versionsDir, { throwIfNoEntry: false });
+  if (!vSt) {
+    if (live) throw new Error(`missing series scripts versions dir for ${sid}`);
+    return [];
+  }
+  if (!vSt.isDirectory()) throw new Error(`corrupt series scripts versions dir for ${sid}`);
   const out: SeriesScriptMeta[] = [];
-  for (const name of readdirSync(versionsDir)) {
+  for (const entry of readdirSync(versionsDir, { withFileTypes: true })) {
+    const name = entry.name;
     if (!VERSION_DIR.test(name)) continue;
+    if (!entry.isDirectory()) {
+      if (name === live) throw new Error(`corrupt series scripts version ${name} for ${sid}`);
+      continue;
+    }
     const f = join(versionsDir, name, '.pushed.json');
-    if (!existsSync(f)) {
+    const fSt = lstatSync(f, { throwIfNoEntry: false });
+    if (!fSt || !fSt.isFile()) {
       if (name === live) throw new Error(`missing .pushed.json for live series scripts ${sid} version ${name}`);
       continue;
     }
@@ -230,13 +280,13 @@ export function seriesScriptVersions(sid: string): SeriesScriptMeta[] {
 
 export function seriesScriptVersionFiles(sid: string, n: number): Record<string, string> {
   checkSeriesId(sid);
-  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1) {
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1) {
     throw new HttpError(400, `invalid version ${n}`);
   }
   if (!root) throw new HttpError(404, `series ${sid} has no scripts version ${n}`);
   const ver = String(n);
-  const dir = join(root, sid, 'versions', ver);
-  if (!existsSync(dir) || !readVersionMeta(sid, ver)) {
+  const dir = checkedVersionDir(sid, ver, true);
+  if (!readVersionMeta(sid, ver)) {
     throw new HttpError(404, `series ${sid} has no scripts version ${n}`);
   }
   const entries = readdirSync(dir, { recursive: true, withFileTypes: true })
@@ -255,7 +305,7 @@ export function seriesScriptVersion(sid: string, version: number | 'live'): Seri
     if (!meta) throw new HttpError(404, `series ${sid} has no live scripts version`);
     return { ...meta, files: seriesScriptVersionFiles(sid, meta.version) };
   }
-  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
     throw new HttpError(400, `invalid version ${version}`);
   }
   const meta = readVersionMeta(sid, String(version));
@@ -273,7 +323,7 @@ export function pushSeriesScripts(sid: string, files: Record<string, string>, by
 export function rollbackSeriesScripts(sid: string, from: number, by: string, base: number): SeriesScriptMeta {
   checkSeriesId(sid);
   const b = checkBase(base);
-  if (typeof from !== 'number' || !Number.isInteger(from) || from < 1) {
+  if (typeof from !== 'number' || !Number.isSafeInteger(from) || from < 1) {
     throw new HttpError(400, 'from must be a positive integer version');
   }
   assertBaseMatches(sid, b);

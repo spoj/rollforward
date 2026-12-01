@@ -66,9 +66,9 @@ rf series scripts versions SERIES [--json]
 rf series scripts pull SERIES [DIR] [--version N] [--json]
                                   the live version, or N, into DIR (<series>-scripts by default), new or empty, as push reads it
 rf series scripts push SERIES DIR --base N [--json]
-                                  the series owner or an admin pushes DIR as the next version, requiring --base N (0 for the first push)
+                                  the series owner, an admin, or a publisher pushes DIR as the next version, requiring --base N (0 for the first push)
 rf series scripts rollback SERIES VERSION --base N [--json]
-                                  the series owner or an admin pushes VERSION again as the newest, requiring --base N
+                                  the series owner, an admin, or a publisher pushes VERSION again as the newest, requiring --base N
 rf rename PATH NAME               an open instance, a series or a workspace, by its path
 rf new task WORKSPACE [LABEL] [--creds OFFER,...|--clear] [--autonomous true|false] [--comment TEXT [--wake]]   a one-off task, Untitled until LABEL or its
                                   first comment names it; --wake starts its run on the comment; without --creds or --clear,
@@ -245,8 +245,8 @@ Usual work
 - Transfer a whole series, as its current owner or workspace manager: rf series owner SERIES EMAIL. The incoming owner
   selects credentials with rf series credentials SERIES --set OFFER,... --autonomous false, or --clear for none.
   Every instance may use that selection: this is not an instance setting. No self-takeover right for collaborators.
-- Manage versioned scripts for a series: rf series scripts versions|pull|push|rollback SERIES (only the series owner or
-  an admin pushes or rolls back, with --base N).
+- Manage versioned scripts for a series: rf series scripts versions|pull|push|rollback SERIES (the series owner,
+  an admin, or a publisher who sees the workspace pushes or rolls back, with --base N).
 - Your logins: rf logins lists them, with what each offers, and an expired one's link to sign in again on the page.
 - Give an input or a corrected output: rf upload PATH FILE [--onto ITEM] [--output], with --wake on the last for a run on them
   all.

@@ -2303,7 +2303,11 @@ async function seriesScriptsRoute(me: Me, req: IncomingMessage, res: ServerRespo
   if (ver !== undefined) {
     if (req.method !== 'GET') throw new HttpError(405, 'GET only');
     if (ver === 'live') return send(res, 200, seriesScriptVersion(sid, 'live'));
-    if (/^[1-9]\d*$/.test(ver)) return send(res, 200, seriesScriptVersion(sid, Number(ver)));
+    if (/^[1-9]\d*$/.test(ver)) {
+      const n = Number(ver);
+      if (!Number.isSafeInteger(n)) throw new HttpError(400, `invalid version ${ver}`);
+      return send(res, 200, seriesScriptVersion(sid, n));
+    }
     throw new HttpError(400, `invalid version ${ver}`);
   }
   if (req.method === 'GET') return send(res, 200, seriesScriptVersions(sid));
@@ -2319,6 +2323,8 @@ async function seriesScriptsRoute(me: Me, req: IncomingMessage, res: ServerRespo
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new HttpError(400, 'request body must be a JSON object');
   }
+  const badKeys = Object.keys(payload).filter(k => k !== 'base' && k !== 'files' && k !== 'from');
+  if (badKeys.length > 0) throw new HttpError(400, `unknown field(s): ${badKeys.join(', ')}`);
   const hasFiles = payload.files !== undefined, hasFrom = payload.from !== undefined;
   if (hasFiles === hasFrom) throw new HttpError(400, 'provide either files or from, along with base');
   return inOrder(sid, async () => {
