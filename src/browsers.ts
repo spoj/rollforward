@@ -796,7 +796,17 @@ async function waitForLease(lease: WritebackLease, signal?: AbortSignal, conn?: 
 export function releaseReapHolds() {
   for (const lease of [...leases.values()]) if (lease.owner === 'restart') lease.release();
 }
-const needsWritebackHold = (b: Opened | undefined) => Boolean(b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone);
+function isEntryInstanceDeletedOrMissing(b: Opened | undefined): boolean {
+  if (!b?.inst) return true;
+  try {
+    return isInstanceDeleted(instance(b.inst));
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) return true;
+    throw e;
+  }
+}
+const needsWritebackHold = (b: Opened | undefined) =>
+  Boolean(b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone && !isEntryInstanceDeletedOrMissing(b));
 const IDLE_MS = Number(process.env.RF_BROWSER_IDLE_MS ?? 5 * 60_000);
 
 // The runs' browsers open on the service, by id, in .rf/browsers.json, so those a restart cut from their runs still leave what
@@ -1942,6 +1952,10 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const pendingKeys = new Set<string>();
   for (const [id, b] of Object.entries(preLeft)) {
     if (opts?.skipLive && liveSessions.has(id)) continue;
+    if (isEntryInstanceDeletedOrMissing(b)) {
+      if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
+      continue;
+    }
     if (needsWritebackHold(b)) {
       const key = `${b.email} ${b.site}`;
       pendingKeys.add(key);

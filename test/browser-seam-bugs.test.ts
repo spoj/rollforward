@@ -1236,8 +1236,46 @@ test('R6-3: writable openStore crash recovery purges local browser audit spools 
   assert.equal(existsSync(join(rfDir(), 'browser-manifests', inst.id)), false, 'manifest dir purged on crash recovery');
   assert.ok(readJson<Record<string, unknown>>('browsers.json', {})[id], 'journal entry retained for remote DELETE retry');
 
-  // Cleanup remote session & journal via reap() so later tests start clean.
+  // Cleanup remote session, journal, and in-memory test Browsers lease so later tests start clean.
   await (await reap()).closed;
+  await b.end();
   assert.equal(remoteSessions.has(id), false);
+  assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0);
+});
+
+test('R6-4: tombstoned instance with failing remote DELETE never acquires or holds shared writeback lease in reap()', TEST_OPTS, async () => {
+  const inst1 = makeRunningInstance('r64-deleted-wb');
+  const b1 = new Browsers(inst1, 1);
+  const id1 = await b1.browser('erp');
+  assert.ok(id1);
+
+  // Delete inst1 while remote DELETE fails (500): journal entry stays open-phase for retry, writeback lease from b1 is released when b1 ends.
+  deleteFailIds.add(id1);
+  inst1.doc.status = 'deleted';
+  await b1.end().catch(() => {});
+  inst1.markDeleted(ALICE, {});
+  inst1.clear();
+  purgeBrowserManifests(inst1.id);
+
+  // reap() retries remote DELETE (which still fails with 500) and retains the journal entry,
+  // but MUST NOT acquire or hold the shared writeback lease for the deleted instance!
+  const r1 = await reap();
+  await r1.closed;
+  assert.equal(r1.failed(), true, 'reap reports remote DELETE failure');
+  assert.ok(readJson<Record<string, unknown>>('browsers.json', {})[id1], 'journal retained for future remote DELETE retry');
+
+  // Another live instance opening the same writeback website must proceed immediately (not block on a dead lease!).
+  const inst2 = makeRunningInstance('r64-live-wb');
+  const b2 = new Browsers(inst2, 1);
+  const id2 = await waitWithTimeout(b2.browser('erp'), 1_000, 'live run must not wait on tombstoned writeback lease');
+  assert.ok(id2 && id2 !== id1);
+  await b2.end();
+
+  // Once remote DELETE recovers, reap() reclaims id1 and forgets its journal entry.
+  deleteFailIds.delete(id1);
+  const r2 = await reap();
+  await r2.closed;
+  assert.equal(r2.failed(), false);
+  assert.equal(remoteSessions.has(id1), false);
   assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0);
 });
