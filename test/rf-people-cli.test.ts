@@ -500,7 +500,8 @@ test('removed rf message verbs give one replacement line without signing in', as
   }
   const help = await runRf(offline, ['help', 'settle']);
   assert.equal(help.code, 0);
-  assert.match(help.stdout, /WORKSPACE\/SERIES\/INSTANCE#cN or WORKSPACE\/SERIES#nN/);
+  assert.match(help.stdout, /WORKSPACE\/SERIES\/INSTANCE#cN/);
+  assert.match(help.stdout, /series notes nN are a chronological log/i);
 });
 
 test('rf comment and settle use the message API, with local IDs qualified by target', async t => {
@@ -563,7 +564,7 @@ test('rf comment and settle use the message API, with local IDs qualified by tar
   };
   const instance = 'ws/ser/p', series = 'ws/ser';
   assert.match(await ok('comment', series, '--request', 'Put this in a proposal'), /noted n8 on ws\/ser/);
-  assert.match(await ok('comment', instance, '--on', 'balance@Sheet!C22', '--propose', '--for', 'n3', '--to', by, 'File it'), /commented, seq 7/);
+  assert.match(await ok('comment', instance, '--on', 'balance@Sheet!C22', '--propose', '--for', 'c3', '--to', by, 'File it'), /commented, seq 7/);
   await ok('comment', instance, '--in', 'c2', '--ask', 'Which balance?');
   starts = false;
   standing = 'answer';
@@ -571,16 +572,14 @@ test('rf comment and settle use the message API, with local IDs qualified by tar
   standing = undefined;
   assert.match(await ok('comment', instance, '--wait', 'A note, even on the old read shape'), /no run starts/);
 
-  assert.match(await ok('settle', `${series}#n3`, 'taken', 'Added a copy'), /ws\/ser#n3 taken/);
   assert.match(await ok('settle', `${instance}#c7`, 'aside', 'No change'), /ws\/ser\/p#c7 set aside/);
   await ok('settle', `${instance}#c2`, 'withdrawn', 'Already answered');
   assert.deepEqual(posted, [
     { series: 's', text: 'Put this in a proposal', request: true },
-    { instance: 'i', quiet: true, item: 'balance', ref: 'Sheet!C22', ask: 'proposal', to: by, for: 'n3', text: 'File it' },
+    { instance: 'i', quiet: true, item: 'balance', ref: 'Sheet!C22', ask: 'proposal', to: by, for: 'c3', text: 'File it' },
     { instance: 'i', quiet: true, thread: 'c2', ask: 'question', text: 'Which balance?' },
     { instance: 'i', quiet: false, thread: 'c2', text: 'Use the net balance' },
     { instance: 'i', quiet: false, text: 'A note, even on the old read shape' },
-    { series: 's', id: 'n3', how: 'taken', text: 'Added a copy' },
     { instance: 'i', id: 'c7', how: 'aside', text: 'No change' },
     { instance: 'i', id: 'c2', how: 'withdrawn', text: 'Already answered' },
   ]);
@@ -588,17 +587,21 @@ test('rf comment and settle use the message API, with local IDs qualified by tar
   const calls = requests.length;
   for (const args of [
     ['settle', 'c7', 'taken', 'No target'],
+    ['settle', `${series}#n3`, 'taken', 'Cannot settle series notes'],
     ['settle', `${series}#n3`, 'done', 'Unknown settlement'],
-    ['comment', instance, '--for', 'n3', 'No proposal'],
+    ['comment', instance, '--propose', '--for', 'n3', 'Cannot link series note'],
+    ['comment', instance, '--for', 'c3', 'No proposal'],
     ['comment', instance, '--on', 'balance', '--in', 'c2', 'Two anchors'],
     ['comment', instance, '--ask', '--propose', 'Two kinds'],
     ['comment', instance, '--in', '--ask', 'Missing thread'],
   ]) assert.equal((await cli(...args)).code, 1);
   assert.equal(requests.length, calls);
 
-  assert.match(await ok('comment', series), /n3 .*set aside by agent: Not needed/);
+  const seriesNotesOut = await ok('comment', series);
+  assert.match(seriesNotesOut, /^n3  \S+ \S+  carol@demo\.test\n  Keep an audit copy/m);
+  assert.doesNotMatch(seriesNotesOut, /set aside/);
   assert.deepEqual(JSON.parse(await ok('comment', series, '--json'))[0], legacy);
-  assert.match(await ok('comment', '--mine'), /ws\/ser\/p#c7 .*open \(request to propose\)/);
+  assert.match(await ok('comment', '--mine'), /ws\/ser\/p#c7 .*open \[request\]/);
   assert.deepEqual(JSON.parse(await ok('comment', '--mine', '--json')), [own]);
   mineStatus = 404;
   assert.deepEqual(JSON.parse(await ok('comment', '--mine', '--json')), [{ ...legacy, id: 'n3', path: 'ws/ser' }]);
@@ -621,7 +624,7 @@ test('rf comment and settle use the message API, with local IDs qualified by tar
   assert.match(await ok('status'), /Waiting on 1 person[\s\S]+Legacy note/);
 });
 
-test('people can settle series notes and legacy instance notes, and non-owners cannot post new instance comments', async () => {
+test('series notes are chronological, emit no Waiting notices, cannot be settled, and non-owners cannot post new instance comments', async () => {
   const series = 'larkfield/Bank pack', instance = `${series}/January`;
   const ok = async (actor: Actor, ...args: string[]) => {
     const r = await runRf(actor.home, args);
@@ -636,12 +639,14 @@ test('people can settle series notes and legacy instance notes, and non-owners c
   assert.match(denied.stderr, /403 only the series owner/);
   assert.ok(JSON.parse(await ok(bob, 'comment', series, '--json')).some(r => r.id === n));
   const waiting = JSON.parse(await ok(carol, 'waiting', '--json'));
-  assert.ok(waiting.some(r => r.id === n && r.path === series && r.kind === 'open'));
-  await ok(carol, 'settle', `${series}#${n}`, 'aside', 'Already filed');
+  assert.equal(waiting.some(r => r.id === n && r.path === series), false, 'series notes emit no Waiting on you notices');
+  const refusedSettle = await runRf(carol.home, ['settle', `${series}#${n}`, 'aside', 'Already filed']);
+  assert.equal(refusedSettle.code, 1);
+  assert.match(refusedSettle.stderr, /series notes.*chronological log/i);
   const own = JSON.parse(await ok(bob, 'comment', '--mine', '--json'));
-  assert.equal(own.find(r => r.id === n && r.path === series)?.settled.op, 'aside');
+  assert.equal(own.find(r => r.id === n && r.path === series)?.settled, undefined);
   const notices = JSON.parse(await ok(bob, 'status', '--json')).noteNotices;
-  assert.ok(notices.some(r => r.id === n && r.path === series && r.kind === 'settled'));
+  assert.equal(notices.some(r => r.id === n && r.path === series), false);
 });
 
 test('A-R4-PEOPLE-07: rf new task rejects deterministic invalid or colliding labels before creating Untitled tasks', async () => {

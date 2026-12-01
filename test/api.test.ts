@@ -104,7 +104,26 @@ before(async () => {
   t.workspaces['01d7a4e00001'] = { name: 'Old takeover', owners: [], members: [CAROL, DANA, ERIN] };
   t.series['01d7a4e00002'] = { name: 'Rec', workspace: '01d7a4e00001' };
   t.series.fed001 = { name: 'Fed', workspace: '1b3031035ff6' };
+  t.workspaces.dismisslegacy = { name: 'DismissAllWS', owners: [adminEmail], members: [], archived: true };
+  t.series.dl_s1 = { name: 'S1', workspace: 'dismisslegacy' };
+  t.series.dl_s2 = { name: 'S2', workspace: 'dismisslegacy' };
+  t.series.dl_s3 = { name: 'S3', workspace: 'dismisslegacy' };
   writeLegacyFixtureTree(root, t);
+  for (const [id, sid, writerEmail, texts] of [
+    ['dl_i1', 'dl_s1', bob, ['Legacy advice 1', 'Legacy advice 2']],
+    ['dl_i2', 'dl_s2', bob, ['Archived legacy advice']],
+    ['dl_i3', 'dl_s3', adminEmail, ['Open legacy note for Bob']],
+  ] as const) {
+    mkdirSync(join(root, 'series', sid), { recursive: true });
+    const d = join(root, 'instances', id);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'instance.json'), JSON.stringify({ label: 'Jan', series: sid }));
+    writeFileSync(join(d, 'screen.json'), JSON.stringify({ rev: 1, status: 'open', items: [] }));
+    writeFileSync(join(d, 'log.jsonl'), [
+      { seq: 1, at: '2026-09-01T00:00:00.000Z', by: adminEmail, op: 'create', logins: [] },
+      ...texts.map((text, idx) => ({ seq: idx + 2, at: `2026-09-01T00:0${idx + 1}:00.000Z`, by: writerEmail, op: 'comment', thread: `c${idx + 2}`, item: null, ref: null, text, informs: true })),
+    ].map(e => JSON.stringify(e) + '\n').join(''));
+  }
   mkdirSync(join(root, 'series', '01d7a4e00002'), { recursive: true });
   mkdirSync(taken);
   writeFileSync(join(taken, 'instance.json'), JSON.stringify({ label: '2026-10', series: '01d7a4e00002' }));
@@ -148,6 +167,8 @@ before(async () => {
   writeFileSync(join(root, 'series', '01d7a4e00002', 'series.json'), JSON.stringify({ version: 1, owner: CAROL, epoch: 1, since }));
   mkdirSync(join(root, 'series', 'fed001'));
   writeFileSync(join(root, 'series', 'fed001', 'series.json'), JSON.stringify({ version: 1, owner: adminEmail, epoch: 1, since }));
+  for (const sid of ['dl_s1', 'dl_s2', 'dl_s3'])
+    writeFileSync(join(root, 'series', sid, 'series.json'), JSON.stringify({ version: 1, owner: adminEmail, epoch: 1, since }));
   writeFileSync(join(root, '.rf/wakes.json'), JSON.stringify({ pending: {}, fired: {}, requests: {
     old: { series: 'fed001', label: '2026-10', from: 'larkfield/Feeder/2026-09', at: since, text: 'inputs are in' },
   } }));
@@ -418,7 +439,8 @@ test("after a series transfer unread instructions become notes, while the incomi
   assert.equal((await postMessage({ series: sid, text: 'The rate moved.' }, b)).status, 200);
   const before = await json(`/api/instances/${id}`);
   assert.deepEqual([before.waiting, before.starts], [[], true], 'advice does not block or start a run');
-  assert.deepEqual(before.noteNotices.map(n => [n.by, n.text]), [[bob, 'The rate moved.']], 'opening does not settle collaborator series notes');
+  assert.deepEqual(before.noteNotices, [], 'series notes emit no Waiting on you notices');
+  assert.deepEqual((await json(`/api/series/${sid}/notes`)).map((n: any) => [n.by, n.text]), [[bob, 'The rate moved.']]);
   assert.equal((await call('PUT', `/api/series/${sid}/owner`, JSON.stringify({ owner: bob }))).status, 200);
   const { log: after, waiting, standing, starts, owner } = await json(`/api/instances/${id}`, b);
   assert.deepEqual([waiting.map((w: { who: string; seq: number }) => [w.who, w.seq]), after.filter((e: { op: string; by: string }) => e.op === 'comment' && e.by !== 'agent').map((e: { seq: number; note?: boolean }) => [standing[e.seq], !!e.note])],
@@ -925,25 +947,23 @@ test('refused hosts deduplicate per (login, site, host) with counts and admins c
   assert.equal((await call('DELETE', `/logins/sites/${site}`, undefined, b)).status, 200);
 });
 
-test('POST /api/messages dismissAll settles only the caller’s visible unarchived settled note notices', async () => {
+test('POST /api/messages dismissAll settles only the caller’s visible unarchived settled legacy note notices; series notes emit none', async () => {
   const b = sessionOf(await login(bob))!;
-  const ws = (await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'DismissAllWS' }))).json()).id;
+  const ws = 'dismisslegacy', s1 = 'dl_s1', s2 = 'dl_s2', s3 = 'dl_s3', i1 = 'dl_i1', i2 = 'dl_i2';
+  assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ archived: false }))).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ owners: [adminEmail], members: [bob] }))).status, 200);
-  const s1 = (await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'S1', logins: [], autonomous: false }))).json()).id;
-  const s2 = (await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'S2', logins: [], autonomous: false }))).json()).id;
-  const i1 = (await (await call('POST', `/api/series/${s1}/instances`, JSON.stringify({ label: 'Jan', quiet: true }))).json()).id;
-  // Bob leaves two series notes on S1, gets 403 on an instance note on Jan, and leaves a series note on S2 (which we will archive after settling)
-  const n1 = (await (await postMessage({ series: s1, text: 'Series advice' }, b)).json()).id;
-  const n1b = (await (await postMessage({ series: s1, text: 'Second series advice' }, b)).json()).id;
+  assert.equal((await call('PUT', `/api/series/${s3}/owner`, JSON.stringify({ owner: bob }))).status, 200);
+
+  // Series notes emit zero notices and cannot be settled (400)
+  const sn = (await (await postMessage({ series: s1, text: 'Chrono series note' }, b)).json()).id;
   assert.equal((await postMessage({ instance: i1, text: 'Instance advice' }, b)).status, 403);
-  const n2 = (await (await postMessage({ series: s2, text: 'Archived series advice' }, b)).json()).id;
-  // Admin leaves an open note on a Bob-owned series S3
-  const s3 = (await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'S3', logins: [], autonomous: false }), b)).json()).id;
-  await postMessage({ series: s3, text: 'Open note for Bob' });
-  // Admin settles n1, n1b, n2
-  assert.equal((await postMessage({ series: s1, id: n1, how: 'taken', text: 'Done 1' })).status, 200);
-  assert.equal((await postMessage({ series: s1, id: n1b, how: 'aside', text: 'Done 2' })).status, 200);
-  assert.equal((await postMessage({ series: s2, id: n2, how: 'taken', text: 'Done 3' })).status, 200);
+  assert.equal((await postMessage({ series: s1, id: sn, how: 'taken', text: 'Nope' })).status, 400);
+  await postMessage({ series: s3, text: 'Chrono series note for Bob' });
+
+  // Admin settles legacy instance-anchored cN notes on dl_i1 (c2, c3) and dl_i2 (c2)
+  assert.equal((await postMessage({ instance: i1, id: 'c2', how: 'taken', text: 'Done 1' })).status, 200);
+  assert.equal((await postMessage({ instance: i1, id: 'c3', how: 'aside', text: 'Done 2' })).status, 200);
+  assert.equal((await postMessage({ instance: i2, id: 'c2', how: 'taken', text: 'Done 3' })).status, 200);
   // Archive S2 so its settled notice is hidden and read-only
   assert.equal((await call('PUT', `/api/series/${s2}`, JSON.stringify({ archived: true }))).status, 200);
 
@@ -952,17 +972,17 @@ test('POST /api/messages dismissAll settles only the caller’s visible unarchiv
   assert.equal((await postMessage({ dismissAll: 'settled', series: s1 }, b)).status, 400);
 
   const bNotices = async () => (await workspaces(b)).find((w: any) => w.id === ws).series.flatMap((s: any) => s.noteNotices);
-  assert.deepEqual((await bNotices()).map((n: any) => [n.id, n.kind]).sort(), [[n1b, 'settled'], [n1, 'settled'], ['n1', 'open']].sort());
+  assert.deepEqual((await bNotices()).map((n: any) => [n.id, n.kind]).sort(), [['c2', 'settled'], ['c3', 'settled'], ['c2', 'open']].sort());
 
   const res = await postMessage({ dismissAll: 'settled' }, b);
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { dismissed: 2 });
-  assert.deepEqual((await bNotices()).map((n: any) => [n.id, n.kind]), [['n1', 'open']], 'open notices remain intact');
+  assert.deepEqual((await bNotices()).map((n: any) => [n.id, n.kind]), [['c2', 'open']], 'open legacy notices remain intact');
   assert.deepEqual(await (await postMessage({ dismissAll: 'settled' }, b)).json(), { dismissed: 0 }, 'dismissAll is idempotent');
 
   // Unarchiving S2 proves archived series was not modified by dismissAll
   assert.equal((await call('PUT', `/api/series/${s2}`, JSON.stringify({ archived: false }))).status, 200);
-  assert.deepEqual((await bNotices()).filter((n: any) => n.kind === 'settled').map((n: any) => n.id), [n2]);
+  assert.deepEqual((await bNotices()).filter((n: any) => n.kind === 'settled').map((n: any) => n.id), ['c2']);
   assert.deepEqual(await (await postMessage({ dismissAll: 'settled' }, b)).json(), { dismissed: 1 });
   assert.equal((await call('PUT', `/api/series/${s3}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ owners: [adminEmail], members: [] }))).status, 200);
@@ -1015,19 +1035,14 @@ test("people see, set, move and cancel wakes, one-off or weekly, while only the 
   assert.equal(advice.status, 200);
   const { id } = await advice.json();
   assert.equal(JSON.parse(readFileSync(wakes, 'utf8')).pending.k2?.at, due, "bob's series note starts nothing, so the wake stays");
-  const notice = async () => (await shown(series)).noteNotices.find(n => !n.anchor && n.id === id);
-  const open = await notice();
-  assert.deepEqual([open.kind, open.by, open.text], ['open', bob, 'fyi']);
-  assert.deepEqual((await shown(series)).instances.find(i => i.id === sep).asks, [], 'the note is FYI, not an ask');
+  assert.equal((await shown(series)).noteNotices.find((n: any) => !n.anchor && n.id === id), undefined, 'series notes emit no Waiting on you notices');
+  assert.deepEqual((await shown(series)).instances.find(i => i.id === sep).asks, [], 'the note is not an ask');
   assert.equal((await call('PUT', await at(series), JSON.stringify({ share: true }))).status, 410);
-  assert.deepEqual(await notice(), open, 'obsolete sharing cannot make collaborator notes executable');
   assert.equal((await call('PUT', await at(series), JSON.stringify({ share: false }))).status, 410);
   await json(`/api/instances/${sep}`);
   assert.equal((await postMessage({ instance: sep, text: 'go' })).status, 200);
   assert.equal(JSON.parse(readFileSync(wakes, 'utf8')).pending.k2?.at, due, "the series owner's act starts a run now, and the wake still comes when it's due");
-  assert.deepEqual(await notice(), open, 'opening the instance and an unrelated owner act do not settle the note');
-  assert.equal((await postMessage({ series: s.id, id, how: 'taken', text: 'Noted for the next period.' })).status, 200);
-  assert.equal(await notice(), undefined, 'explicit settlement clears the open notice');
+  assert.equal((await postMessage({ series: s.id, id, how: 'taken', text: 'Noted for the next period.' })).status, 400, 'series notes cannot be settled');
 
   assert.deepEqual((await json('/api/status')).requests.map((r: { who: string; label: string }) => [r.who, r.label]), [[adminEmail, '2026-09-27']], 'requests always wait on the series owner');
   const settings = JSON.parse(readFileSync(join(root, 'series', s.id, 'series.json'), 'utf8'));
@@ -1059,32 +1074,31 @@ test("people see, set, move and cancel wakes, one-off or weekly, while only the 
   assert.equal((await call('PUT', await at(series), JSON.stringify({ archived: false }))).status, 200);
 });
 
-test("a series' notes: whoever sees it leaves one, with files, which starts no run; its series owner, its workspace's owners and admins settle one, acted on or set aside, and nothing is deleted", async () => {
+test("a series' notes: whoever sees it leaves one, with files, as a chronological log that starts no run and is never settled or deleted", async () => {
   const sid = (await shown(series)).id, s = `/api/series/${sid}`, ws = `/api/workspaces/${(await named('larkfield')).id}`, b = sessionOf(await login(bob))!;
   assert.equal((await call('PUT', ws, JSON.stringify({ owners: [adminEmail], members: [bob] }))).status, 200);
-  const before = (await json('/api/runs')).length, open = (await shown(series)).notes;
+  const before = (await json('/api/runs')).length, count = (await shown(series)).notes;
   const { file } = await (await call('POST', `${s}/attach?name=rates.csv`, 'month,rate\n10,5%', b)).json();
   assert.equal(file, 'files/rates.csv');
   assert.equal((await postMessage({ series: sid, text: ' ' }, b)).status, 400, 'a note has text');
   for (const f of ['../log.jsonl', 'files/..', 'files/.']) assert.equal((await postMessage({ series: sid, text: 'x', files: [f] }, b)).status, 400, f);
   const told = await (await postMessage({ series: sid, text: 'From October the rate is 5%', files: [file] }, b)).json();
   assert.match(told.id, /^n\d+$/);
-  assert.equal((await shown(series)).notes, open + 1, 'the listing counts its open notes');
+  assert.equal((await shown(series)).notes, count + 1, 'the listing counts its notes');
   const got = await call('GET', `${s}/files/rates.csv`, undefined, b);
   assert.deepEqual([got.status, got.headers.get('content-disposition'), await got.text()], [200, "attachment; filename*=UTF-8''rates.csv", 'month,rate\n10,5%']);
   for (const rel of ['../log.jsonl', `../../../../instances/${await iid(series, '2026-08-30')}/log.jsonl`, '../../../../.rf/users.json', '../../../../.rf/seal.key'])
     assert.equal((await call('GET', `${s}/files/${encodeURIComponent(rel)}`, undefined, b)).status, 404, `${rel}: nothing out of its files`);
   const settle = (how: string, text: string, cookie = admin) => postMessage({ series: sid, id: told.id, how, text }, cookie);
-  assert.equal((await settle('taken', 'mine now', b)).status, 403, 'a member who neither owns the series nor manages the workspace settles nothing');
+  assert.equal((await settle('taken', 'mine now', b)).status, 400, 'series notes cannot be settled');
   assert.equal((await settle('done', 'x')).status, 400);
-  assert.equal((await settle('aside', 'October is not ours')).status, 200);
-  assert.equal((await settle('taken', 'again')).status, 409, 'settled once');
+  assert.equal((await settle('aside', 'October is not ours')).status, 400);
   const n = (await json(`${s}/notes`, b)).find((x: { id: string }) => x.id === told.id);
-  assert.deepEqual([n.text, n.files, n.settled.op, n.settled.by, n.settled.text], ['From October the rate is 5%', ['files/rates.csv'], 'aside', adminEmail, 'October is not ours']);
-  assert.equal((await shown(series)).notes, open);
+  assert.deepEqual([n.text, n.files, n.settled], ['From October the rate is 5%', ['files/rates.csv'], undefined]);
+  assert.equal((await shown(series)).notes, count + 1);
   const seriesDir = join(root, 'series', sid);
   const recorded = readMessages(seriesDir).filter(m => !m.anchor.instance && ['note', 'taken', 'aside'].includes(m.entry.op)).map(m => m.entry);
-  assert.deepEqual(recorded.slice(-2).map(e => [e.op, e.text]), [['note', 'From October the rate is 5%'], ['aside', 'October is not ours']], 'the canonical log keeps both entries');
+  assert.deepEqual(recorded.slice(-1).map(e => [e.op, e.text]), [['note', 'From October the rate is 5%']], 'the canonical log keeps the note entry');
   assert.deepEqual(readFileSync(join(seriesDir, 'content', '.notes', 'log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse), recorded, 'the projection preserves all entries');
   assert.equal((await json('/api/runs')).length, before, 'a note starts no run');
   assert.equal((await call('PUT', ws, JSON.stringify({ owners: [], members: [] }))).status, 200);
@@ -1510,13 +1524,11 @@ test('rf reads without a pull: waiting, what waits on you; show, an instance, th
   assert.equal((await postMessage({ instance: id, text: 'Owner check-in.\nMore below.', quiet: true })).status, 200);
   await quiet();
   const { log } = await json(`/api/instances/${id}`, b), note = log.findLast((e: { op: string }) => e.op === 'comment');
-  const waiting = async () => JSON.parse(await rf('waiting', '--json')).find(r => r.path === 'Reads/Notes');
-  assert.match(await rf('waiting'), new RegExp(`^note open  Reads/Notes#${nid} by bob@demo\\.test at [\\d-]+ [\\d:]+: Bob notes the rate moved\\.$`, 'm'));
-  const notice = await waiting();
-  assert.deepEqual([notice.id, notice.kind, notice.by, notice.text, notice.path], [nid, 'open', bob, 'Bob notes the rate moved.\nMore below.', 'Reads/Notes']);
+  const waiting = async () => JSON.parse(await rf('waiting', '--json')).find((r: any) => r.path === 'Reads/Notes');
+  assert.equal(await waiting(), undefined, 'series notes emit no Waiting on you notices');
+  assert.match(await rf('comment', 'Reads/Notes'), new RegExp(`^${nid}  [\\d-]+ [\\d:]+  bob@demo\\.test\\n  Bob notes the rate moved\\.$`, 'm'));
   const shown = JSON.parse(await rf('show', path, '--json'));
-  assert.deepEqual([shown.id, shown.status, shown.owner, shown.waiting], [id, 'open', adminEmail, []], 'show lists asks, not FYI notes');
-  assert.deepEqual(await waiting(), notice, 'show opens the instance without settling the note');
+  assert.deepEqual([shown.id, shown.status, shown.owner, shown.waiting], [id, 'open', adminEmail, []], 'show lists asks, not series notes');
   assert.match(await rf('show', path), new RegExp(`^${path}  open, series owner ${adminEmail}\\nlast run \\d+  \\$0\\.00(  .+)?\\n$`));
   const lines = (await rf('log', path)).trim().split('\n');
   assert.equal(lines.length, log.length);

@@ -11,7 +11,7 @@ const HELP: Record<string, string> = {
   uploaded): run rf show and merge. It fails, with the reasons, unless every item has a unique id, a name and a kind (input,
   step or output); from names items, never in a circle; file is null or an existing file under upload/ or working/; and status
   is left out or as it is.`,
-  comment: `rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose [--scope JSON]] [--to EMAIL] [--request] [--for cN|nN] TEXT|-
+  comment: `rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose [--scope JSON]] [--to EMAIL] [--request] TEXT|-
 rf comment SERIES [--json]
 rf comment --mine [--json]
   TARGET is . for your own instance, or a series path such as .. for your series or ../../<series> for another series in your workspace (runs cannot comment inside another instance).
@@ -31,11 +31,11 @@ rf comment --mine [--json]
   All scopes accept optional "maxUses" (1..20, default 1) and never both "site" and "connection"; the server sets workspace.
   Before acting on an approval, use git diff
   against the signoff commit to check that what you use is unchanged. Comments are not proposal decisions.
-  --request marks a series-level request to propose, not authority to act. --for links a proposal to the note it addresses.
-  Without TEXT, list a series' notes; --mine lists your own notes.`,
-  settle: `rf settle ID taken|aside|withdrawn [--see cN] TEXT|-
-  ID is cN in your instance or nN in its series. Say where you acted (taken), why you set it aside (aside), or why you
-  withdraw a pending question or proposal (withdrawn). --see links a comment in your instance. - reads TEXT from stdin.`,
+  --request marks a series-level note as a request for the series owner to consider, not authority to act.
+  Without TEXT, list a series' chronological notes; --mine lists your own notes.`,
+  settle: `rf settle cN withdrawn|taken|aside [--see cM] TEXT|-
+  Withdraw a pending question or proposal (withdrawn) in your instance, or settle a legacy instance note cN (taken|aside).
+  Series notes (nN) are a chronological log and are not settled. --see links a comment in your instance. - reads TEXT from stdin.`,
   commit: `rf commit [-m] MESSAGE|-
   Commits your instance's whole folder as it is now, in your name, to its history: the folder is a repository, which only the
   server commits; read it with git log, show or diff, such as git diff HEAD -- working. Each run's end commits it too, in your
@@ -71,9 +71,7 @@ const USAGE = `${Object.values(HELP).map(h => h.split('\n  ')[0]).join('\n')}\nr
 const [cmd, ...args] = process.argv.slice(2);
 const anchorOptions = '[--in cN | --on ITEM[@REF]]';
 const REPLACEMENTS = new Map([
-  ['note', cmd === 'note' && args.includes('--taken') ? 'Use rf settle nN taken [--see cN] TEXT'
-    : cmd === 'note' && args.includes('--aside') ? 'Use rf settle nN aside TEXT'
-    : 'Use rf comment SERIES TEXT; to settle a note, use rf settle nN taken|aside TEXT'],
+  ['note', 'Use rf comment SERIES TEXT (series notes are a chronological log and are not settled)'],
   ['say', `Use rf comment ${cmd === 'say' && args.includes('--at') ? 'PATH' : '.'} ${anchorOptions} TEXT`],
   ['ask', `Use rf comment . --ask ${anchorOptions} [--to EMAIL] TEXT`],
   ['propose', `Use rf comment . --propose ${anchorOptions} [--to EMAIL] TEXT`],
@@ -120,7 +118,10 @@ async function comment() {
     if (on !== undefined && (!item?.trim() || (ref !== undefined && !ref.trim()))) return { ok: false, text: 'Use --on ITEM[@REF]' };
     if ((ask && propose) || (to !== undefined && (!(ask || propose) || !/^[^\s@]+@[^\s@]+$/.test(to))))
       return { ok: false, text: 'Use --ask or --propose, with optional --to EMAIL' };
-    if (source !== undefined && (!propose || !/^[cn][1-9]\d*$/.test(source))) return { ok: false, text: '--for cN|nN requires --propose' };
+    if (source !== undefined) {
+      if (/^n[1-9]\d*$/.test(source)) return { ok: false, text: 'Series notes (nN) are a chronological log and cannot be linked to proposals; use ordinary rf comment . --propose TEXT' };
+      if (!propose || !/^c[1-9]\d*$/.test(source)) return { ok: false, text: '--for cN requires --propose' };
+    }
     let execpolicy: unknown;
     if (scope !== undefined) {
       if (!propose) return { ok: false, text: '--scope JSON requires --propose' };
@@ -149,12 +150,14 @@ async function comment() {
   if (!listed.ok || json) return listed;
   const messages: {
     id?: string; path?: string; request?: true; seq: number; at: string; by: string; text: string;
+    anchor?: unknown;
     settled?: { how?: string; op?: string; by: string; text: string };
   }[] = JSON.parse(listed.text);
   return { ok: true, text: messages.map(n => {
     const how = n.settled?.how ?? n.settled?.op;
-    const state = n.settled ? `${how === 'aside' ? 'set aside' : how} by ${n.settled.by}: ${n.settled.text}` : 'open';
-    return `${n.path ? `${n.path}#` : ''}${n.id ?? `n${n.seq}`}  ${n.at}  ${n.by}  ${state}${n.request ? ' (request to propose)' : ''}\n  ${n.text}`;
+    const isSeries = !n.anchor && !(n.id?.startsWith('c'));
+    const state = isSeries ? '' : `  ${n.settled ? `${how === 'aside' ? 'set aside' : how} by ${n.settled.by}: ${n.settled.text}` : 'open'}`;
+    return `${n.path ? `${n.path}#` : ''}${n.id ?? `n${n.seq}`}  ${n.at}  ${n.by}${state}${n.request ? ' [request]' : ''}\n  ${n.text}`;
   }).join('\n') || 'No messages.' };
 }
 
@@ -208,8 +211,9 @@ async function settle() {
   try { parsed = parseArgs({ args: tail, allowPositionals: true, options: { see: { type: 'string' } } }); }
   catch (e) { return { ok: false, text: (e as Error).message }; }
   const { values: { see }, positionals } = parsed;
-  if (!/^[cn][1-9]\d*$/.test(id ?? '') || !['taken', 'aside', 'withdrawn'].includes(how) ||
-      (how === 'withdrawn' && !id.startsWith('c')) || (see !== undefined && !/^c[1-9]\d*$/.test(see))) return usage('settle');
+  if (/^n[1-9]\d*$/.test(id ?? '')) return { ok: false, text: 'Series notes (nN) are a chronological log and are not settled' };
+  if (!/^c[1-9]\d*$/.test(id ?? '') || !['taken', 'aside', 'withdrawn'].includes(how) ||
+      (see !== undefined && !/^c[1-9]\d*$/.test(see))) return usage('settle');
   const words = positionals.join(' '), text = words === '-' ? readFileSync(0, 'utf8') : words;
   if (!text.trim()) return usage('settle');
   if (!instance) return { ok: false, text: 'rf settle needs RF_INSTANCE' };

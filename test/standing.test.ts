@@ -115,7 +115,7 @@ for (const autonomous of [false, true]) describe(`standing with autonomous conse
   test('a series note starts nothing and reaches the first message with its author', async () => {
     const i = make(autonomous);
     addNote(i.series(), bob, 'note', { text: 'From October the rate is 5%' });
-    assert.match(message(i, 1, i.log, true, notes(i.series())), new RegExp(`Open notes on the series: n1, from ${bob} <${bob}> at [^,]+, "From October the rate is 5%"`));
+    assert.match(message(i, 1, i.log, true, notes(i.series())), new RegExp(`Series notes: n1, from ${bob} <${bob}> at [^,]+, "From October the rate is 5%"`));
     assert.equal(await started(i), false);
   });
 
@@ -258,30 +258,25 @@ test('c845 to c846 and c857 to c861 and c870 preserve reply links and wait cutof
   assert.deepEqual(waits(), []);
 });
 
-test('n5 and n6 are listed until taken by n7 and n8, after earlier settled rows', () => {
+test('series notes stay a neutral chronological log in run prompts even when historical settlement rows exist on disk', async () => {
+  const { seriesNotesTail } = await import('../src/messages.ts');
   const i = make(false), book = i.series();
   const n1 = addNote(book, bob, 'note', { text: 'First sample.' }), n2 = addNote(book, bob, 'note', { text: 'Second sample.' });
-  const n3 = addNote(book, alice, 'aside', { on: n1.seq, text: 'Not this one.' });
-  const n4 = addNote(book, alice, 'taken', { on: n2.seq, text: 'Used it.' });
+  addNote(book, alice, 'aside', { on: n1.seq, text: 'Historical aside.' });
+  addNote(book, alice, 'taken', { on: n2.seq, text: 'Historical taken.' });
   post({ op: 'comment', inst: i, by: alice, text: 'Review the notes.', files: [], quiet: true });
   const run = { inst: i, n: 2, runner: alice, thread: 'c2' };
-  const open = () => openNotes(notes(book));
-  const first = () => message(i, 2, [], true, open());
   const n5 = post({ op: 'note', book, by: bob, text: '  A new sample. ', files: ['files/sample.txt'] });
   const n6 = post({ op: 'note', book, by: 'agent', text: 'Use the amber label.', files: [], run });
-  assert.deepEqual(open().map(n => n.seq), [5, 6]);
-  assert.equal(first().split(' Open notes on the series: ')[1],
-    `n5, from ${bob} <${bob}> at ${n5.at}, "A new sample.", ../.notes/files/sample.txt; `
+  const tail = seriesNotesTail(notes(book));
+  assert.deepEqual(tail.shown.map(n => n.seq), [1, 2, 5, 6]);
+  assert.equal(tail.omitted, 0);
+  const prompt = message(i, 2, [], true, tail.shown);
+  assert.equal(prompt.split(' Series notes: ')[1],
+    `n1, from ${bob} <${bob}> at ${n1.at}, "First sample."; `
+    + `n2, from ${bob} <${bob}> at ${n2.at}, "Second sample."; `
+    + `n5, from ${bob} <${bob}> at ${n5.at}, "A new sample.", ../.notes/files/sample.txt; `
     + `n6, from the agent of Acme/${tree().series[i.seriesId].name}/${i.label}, run 2, for ${alice} <${alice}> at ${n6.at}, "Use the amber label.". New log entries:\n`);
-  const n7 = post({ op: 'taken', book, by: 'agent', on: n5, text: '  Read it. ', run, thread: 'c2' });
-  assert.deepEqual(open().map(n => n.seq), [6]);
-  const n8 = post({ op: 'taken', book, by: 'agent', on: n6, text: 'Used the label.', run });
-  assert.deepEqual([n7, n8].map(e => [e.seq, e.op, e.on, e.text]), [[7, 'taken', 5, 'Read it.'], [8, 'taken', 6, 'Used the label.']]);
-  assert.deepEqual([n6.see, n7.see, n8.see], [
-    { inst: i.id, label: i.label, thread: 'c2' },
-    { inst: i.id, label: i.label, thread: 'c2' },
-    { inst: i.id, label: i.label },
-  ]);
-  assert.deepEqual(notes(book).map(n => [n.seq, n.settled]), [[1, n3], [2, n4], [5, n7], [6, n8]]);
-  assert.doesNotMatch(first(), /Open notes on the series:/);
+  assert.deepEqual(n6.see, { inst: i.id, label: i.label, thread: 'c2' });
+  assert.deepEqual(notes(book).map(n => [n.seq, n.settled]), [[1, undefined], [2, undefined], [5, undefined], [6, undefined]]);
 });

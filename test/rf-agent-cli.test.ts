@@ -39,8 +39,11 @@ test('comment writes plain messages, questions and proposals (with optional --sc
   const question = 'Use the revised inputs?\n[Inputs](working/inputs.csv)\n';
   assert.deepEqual(await run(['comment', '.', '--in', 'c7', '--ask', '--to', 'owner@example.test', '-'], question),
     { code: 0, stdout: 'asked c8, under c7\n', stderr: '' });
-  assert.deepEqual(await run(['comment', '.', '--on', 'pack@Sheet1!C22@name', '--propose', '--for', 'n3', 'Use this value.']),
+  assert.deepEqual(await run(['comment', '.', '--on', 'pack@Sheet1!C22@name', '--propose', '--for', 'c3', 'Use this value.']),
     { code: 0, stdout: 'proposed c9\n', stderr: '' });
+  const noSeriesFor = await run(['comment', '.', '--propose', '--for', 'n3', 'Use this value.']);
+  assert.equal(noSeriesFor.code, 1);
+  assert.match(noSeriesFor.stderr, /series notes.*chronological log/i);
   const scopeJson = JSON.stringify({ action: 'graph:sendMail', domains: ['partner.test'], maxUses: 1 });
   assert.deepEqual(await run(['comment', '.', '--propose', '--scope', scopeJson, 'Send Q4 pack.']),
     { code: 0, stdout: 'proposed c10\n', stderr: '' });
@@ -54,7 +57,7 @@ test('comment writes plain messages, questions and proposals (with optional --sc
   assert.deepEqual(calls, [
     ['POST', '/api/messages', { instance, text: 'Updated the inputs.' }],
     ['POST', '/api/messages', { instance, text: question, thread: 'c7', ask: 'question', to: 'owner@example.test' }],
-    ['POST', '/api/messages', { instance, text: 'Use this value.', item: 'pack', ref: 'Sheet1!C22@name', ask: 'proposal', for: 'n3' }],
+    ['POST', '/api/messages', { instance, text: 'Use this value.', item: 'pack', ref: 'Sheet1!C22@name', ask: 'proposal', for: 'c3' }],
     ['POST', '/api/messages', { instance, text: 'Send Q4 pack.', ask: 'proposal', execpolicy: { action: 'graph:sendMail', domains: ['partner.test'], maxUses: 1 } }],
   ]);
 });
@@ -82,35 +85,39 @@ test('comment resolves paths to either anchor and leaves request authority to th
   ]);
 });
 
-test('settle sends both ID kinds with the run’s instance, not a resolved series', async t => {
-  const { calls, run } = await fake(t, [[200, 'n4 taken'], [200, 'c7 set aside'], [200, 'withdrew c8']]);
-  assert.deepEqual(await run(['settle', 'n4', 'taken', '--see', 'c10', '-'], 'In process.md.\n'),
-    { code: 0, stdout: 'n4 taken\n', stderr: '' });
+test('settle handles legacy cN instance notes and withdrawals and refuses nN series notes locally', async t => {
+  const { calls, run } = await fake(t, [[200, 'c6 taken'], [200, 'c7 set aside'], [200, 'withdrew c8']]);
+  const refused = await run(['settle', 'n4', 'taken', '--see', 'c10', '-'], 'In process.md.\n');
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /series notes.*chronological log/i);
+  assert.deepEqual(await run(['settle', 'c6', 'taken', '--see', 'c10', '-'], 'In process.md.\n'),
+    { code: 0, stdout: 'c6 taken\n', stderr: '' });
   assert.deepEqual(await run(['settle', 'c7', 'aside', 'That source changed.']), { code: 0, stdout: 'c7 set aside\n', stderr: '' });
   assert.deepEqual(await run(['settle', 'c8', 'withdrawn', '--see', 'c10', 'No longer needed.']),
     { code: 0, stdout: 'withdrew c8\n', stderr: '' });
   assert.deepEqual(calls, [
-    ['POST', '/api/messages', { instance, id: 'n4', how: 'taken', see: 'c10', text: 'In process.md.\n' }],
+    ['POST', '/api/messages', { instance, id: 'c6', how: 'taken', see: 'c10', text: 'In process.md.\n' }],
     ['POST', '/api/messages', { instance, id: 'c7', how: 'aside', text: 'That source changed.' }],
     ['POST', '/api/messages', { instance, id: 'c8', how: 'withdrawn', see: 'c10', text: 'No longer needed.' }],
   ]);
 });
 
-test('comment lists series notes or mine as text or JSON', async t => {
+test('comment lists series notes chronologically or mine as text or JSON', async t => {
   const at = '2026-11-18T09:00:00Z';
   const notes = [
     { seq: 2, at, by: 'owner@example.test', text: 'Use this template.' },
-    { seq: 4, at, by: 'owner@example.test', text: 'Use these dates.', settled: { op: 'aside', by: 'agent', text: 'Dates changed.' } },
+    { seq: 4, at, by: 'owner@example.test', text: 'Use these dates.', request: true },
   ];
   const mine = [{ id: 'c12', path: 'ws/series/Feb', seq: 12, at, by: 'agent', text: 'Found the template.', request: true }];
   const series = { id: 'own-series', kind: 'series' };
   const { calls, run } = await fake(t, [[200, series], [200, notes], [200, series], [200, notes], [200, mine], [200, mine]]);
   const listing = await run(['comment', '..']);
   assert.equal(listing.code, 0);
-  assert.match(listing.stdout, /n2.*owner@example\.test.*open\n  Use this template\./);
-  assert.match(listing.stdout, /n4.*set aside by agent: Dates changed\.\n  Use these dates\./);
+  assert.match(listing.stdout, /^n2  2026-11-18T09:00:00Z  owner@example\.test\n  Use this template\./m);
+  assert.match(listing.stdout, /^n4  2026-11-18T09:00:00Z  owner@example\.test \[request\]\n  Use these dates\./m);
+  assert.doesNotMatch(listing.stdout, /\bopen\b|set aside/);
   assert.deepEqual(JSON.parse((await run(['comment', '..', '--json'])).stdout), notes);
-  assert.match((await run(['comment', '--mine'])).stdout, /ws\/series\/Feb#c12.*open \(request to propose\)\n  Found the template\./);
+  assert.match((await run(['comment', '--mine'])).stdout, /ws\/series\/Feb#c12.*open \[request\]\n  Found the template\./);
   assert.deepEqual(JSON.parse((await run(['comment', '--mine', '--json'])).stdout), mine);
   assert.deepEqual(calls, [
     ['GET', '/api/resolve?path=..'], ['GET', '/api/series/own-series/notes'],
@@ -165,8 +172,8 @@ test('removed run options identify the exact replacement form without replaying 
   const { calls, run } = await fake(t);
   for (const [args, hint] of [
     [['say', '--at', '../Other', '--on', 'balance', 'private text'], 'Use rf comment PATH [--in cN | --on ITEM[@REF]] TEXT'],
-    [['note', '--taken', 'n3', '--see', 'c7', 'private text'], 'Use rf settle nN taken [--see cN] TEXT'],
-    [['note', '--aside', 'n3', 'private text'], 'Use rf settle nN aside TEXT'],
+    [['note', '--taken', 'n3', '--see', 'c7', 'private text'], 'Use rf comment SERIES TEXT (series notes are a chronological log and are not settled)'],
+    [['note', '--aside', 'n3', 'private text'], 'Use rf comment SERIES TEXT (series notes are a chronological log and are not settled)'],
     [['withdraw', 'c5', '--see', 'c7', 'private text'], 'Use rf settle cN withdrawn [--see cM] TEXT'],
   ] as const) {
     assert.deepEqual(await run([...args]), { code: 1, stdout: '', stderr: `${hint}\n` });
@@ -177,7 +184,7 @@ test('removed run options identify the exact replacement form without replaying 
 test('old verbs only point to their replacement and help advertises the new commands', async t => {
   const { calls, run } = await fake(t);
   for (const [verb, replacement] of [
-    ['note', /rf comment.*rf settle/], ['say', /rf comment \. \[/], ['ask', /rf comment .*--ask/],
+    ['note', /rf comment SERIES TEXT/], ['say', /rf comment \. \[/], ['ask', /rf comment .*--ask/],
     ['propose', /rf comment .*--propose/], ['withdraw', /rf settle .*withdrawn/],
   ] as const) {
     const result = await run([verb, 'text']);
@@ -188,10 +195,10 @@ test('old verbs only point to their replacement and help advertises the new comm
     assert.equal((await run(['help', verb])).stdout, result.stderr);
   }
   const { stdout } = await run(['help']);
-  assert.match(stdout, /^rf comment TARGET .*\[--request\] \[--for cN\|nN\]/m);
+  assert.match(stdout, /^rf comment TARGET .*\[--request\] TEXT\|-/m);
   assert.match(stdout, /^rf comment SERIES \[--json\]$/m);
   assert.match(stdout, /^rf comment --mine \[--json\]$/m);
-  assert.match(stdout, /^rf settle ID taken\|aside\|withdrawn /m);
+  assert.match(stdout, /^rf settle cN withdrawn\|taken\|aside /m);
   assert.doesNotMatch(stdout, /^rf (note|say|ask|propose|withdraw)\b/m);
   assert.deepEqual(calls, []);
 });

@@ -141,12 +141,31 @@ before(async () => {
   doc.items.push({ id: 'eligible', name: 'Eligible AR', kind: 'step', file: 'working/eligible.csv', from: ['ar-aging'] });
   writeFileSync(join(stepped, 'screen.json'), JSON.stringify(doc));
 
+  // Archived legacy workspace with instance-anchored cN notes for Waiting on you badge + Dismiss all test.
+  const noteOwner = 'note-batch-owner@demo.test', noteWriter = 'note-batch-writer@demo.test';
+  tree.workspaces.wlegacynotices = { name: 'WaitingLegacyWS', owners: ['admin@demo.test'], members: [noteOwner, noteWriter], archived: true };
+  tree.series.slegacya = { name: 'AlphaLegacy', workspace: 'wlegacynotices' };
+  tree.series.slegacyb = { name: 'BetaLegacy', workspace: 'wlegacynotices' };
+  for (const [id, sid, ownerEmail, writerEmail, notes] of [
+    ['ilegacya', 'slegacya', noteOwner, noteWriter, ['Settled note one', 'Settled note two']],
+    ['ilegacyb', 'slegacyb', noteWriter, noteOwner, ['Open FYI for writer']],
+  ] as const) {
+    const dir = join(root, 'instances', id);
+    mkdirSync(join(dir, 'working'), { recursive: true });
+    writeFileSync(join(dir, 'instance.json'), JSON.stringify({ label: 'Jan', series: sid }));
+    writeFileSync(join(dir, 'screen.json'), JSON.stringify({ rev: 1, status: 'open', items: [] }));
+    writeFileSync(join(dir, 'log.jsonl'), [
+      { seq: 1, at: '2026-07-02T09:00:00.000Z', by: ownerEmail, op: 'create', from: null, logins: [] },
+      ...notes.map((text, idx) => ({ seq: idx + 2, at: `2026-07-02T09:0${idx + 1}:00.000Z`, by: writerEmail, op: 'comment', thread: `c${idx + 2}`, item: null, ref: null, text, informs: true })),
+    ].map(e => JSON.stringify(e) + '\n').join(''));
+  }
+
   writeFileSync(join(root, '.rf', 'users.json'), JSON.stringify({
     'admin@demo.test': { role: 'admin', name: 'Demo Admin', created: '2026-08-01T09:00:00.000Z' },
     'bob@demo.test': { role: 'user', name: 'Bob', created: '2026-08-01T09:00:00.000Z' },
   }));
   for (const [id, series] of Object.entries(tree.series) as [string, { workspace: string }][]) {
-    const owner = id === 'd83e3e5c41da' ? 'bob@demo.test' : 'admin@demo.test', at = '2026-08-01T09:00:00.000Z';
+    const owner = id === 'd83e3e5c41da' ? 'bob@demo.test' : id === 'slegacya' ? noteOwner : id === 'slegacyb' ? noteWriter : 'admin@demo.test', at = '2026-08-01T09:00:00.000Z';
     mkdirSync(join(root, 'series', id), { recursive: true });
     writeFileSync(join(root, 'series', id, 'series.json'), JSON.stringify({ version: 1, owner, epoch: 1, since: at, consent: { by: owner, at, workspace: series.workspace, logins: [], autonomous: false } }));
   }
@@ -2193,7 +2212,7 @@ test("series header Notes is hover- and keyboard-accessible, targets an empty se
     for (const key of ['Enter', 'Space']) {
       await notes.press(key);
       await tab.waitForSelector('#pv .pvh b:text-is("Notes on ' + name + '")');
-      assert.match(await tab.locator('#pv .pvb').innerText(), /No open notes/);
+      assert.match(await tab.locator('#pv .pvb').innerText(), /No notes on the series yet/);
       await tab.keyboard.press('Escape');
       await tab.locator('#pv').waitFor({ state: 'hidden' });
       assert.equal(tab.url(), url);
@@ -2243,35 +2262,27 @@ test("a wake carries a message; a series' notes thread takes notes from the side
     await tab.mouse.click(5, 5);
 
     const count = await tab.evaluate(() => cur.s.notes);
-    const inBar = (n: number) => `#bar [data-act=notes]:text-is("${n} open note${n === 1 ? '' : 's'}")`;
+    const inBar = (n: number) => `#bar [data-act=notes]:text-is("${n} note${n === 1 ? '' : 's'}")`;
     await tab.click('.row.ser.on > [data-act=notes]');
     await tab.waitForSelector('#pv .pvh b:text-is("Notes on Year-end pack")');
-    assert.match(await tab.locator('#pv .pvb').innerText(), /No open notes/);
+    assert.match(await tab.locator('#pv .pvb').innerText(), /No notes on the series yet/);
     await tab.fill('#notetext', 'From January the pack goes to the new bank');
     await tab.click('#pv [data-act=note-post]');
     await tab.waitForSelector('#pv .note .pb:text-is("From January the pack goes to the new bank")');
+    assert.equal(await tab.locator('#pv [data-act=note-taken], #pv [data-act=note-aside]').count(), 0, 'series notes have no settle controls');
     await tab.waitForSelector(inBar(count + 1));
     await tab.mouse.click(5, 5);
     await tab.click(inBar(count + 1));
     await tab.waitForSelector('#pv .pvh b:text-is("Notes on Year-end pack")');
-    await tab.click('#pv [data-act=note-taken]');
-    assert.equal(await tab.locator('#pv details.note').count(), 0, 'settling takes a why');
-    await tab.fill('#pv .note input', 'In the process now');
-    await tab.click('#pv [data-act=note-taken]');
-    await tab.waitForSelector('#pv details.note');
-    assert.equal(await tab.locator('#pv details.note summary').innerText(), 'From January the pack goes to the new bank \u00b7 Acted on by Demo Admin');
-    await tab.click('#pv details.note summary');
-    assert.match(await tab.locator('#pv details.note').innerText(), /Acted on by Demo Admin · .+: In the process now/);
+    await tab.waitForSelector('#pv .note .pb:text-is("From January the pack goes to the new bank")');
     await tab.mouse.click(5, 5);
-    if (count) await tab.waitForSelector(inBar(count));
-    else await tab.waitForSelector('#bar [data-act=notes]', { state: 'detached' });
     assert.equal(await tab.locator('#tree [data-act=notes]:not(.row.ser > button)').count(), 0);
   } finally {
     await tab.close();
   }
 });
 
-test("task notes use one write API, arrive as nonblocking FYIs, and notify the writer of settlement without clearing a draft", async () => {
+test("task notes use one chronological write API without settling or Waiting on you notices, keeping owner drafts intact", async () => {
   const origin = new URL(page.url()).origin, bob = 'bob@demo.test';
   const owner = await browser.newPage({ storageState: await page.context().storageState() }), writer = await browser.newPage();
   const message = async (tab: Page, selector: string) => {
@@ -2297,48 +2308,30 @@ test("task notes use one write API, arrive as nonblocking FYIs, and notify the w
     assert.equal(await writer.locator('#panes [data-act=add]').count(), 0, 'non-owner sees no instance upload button');
 
     await writer.click('#conv .compose.view-only [data-act=notes]');
+    assert.equal(await writer.locator('#note-request').count(), 0, 'no request-decision checkbox in chronological Series Notes');
     const advice = 'Use the <i>tie-out</i> file.';
     await writer.fill('#notetext', advice);
-    const told = await message(writer, '#pv [data-act=note-post]'), { id: n } = await told.json();
+    const told = await message(writer, '#pv [data-act=note-post]');
     assert.deepEqual(told.request().postDataJSON(), { series, text: advice, files: [] });
     await writer.locator('#pv .note .pb', { hasText: advice }).waitFor();
     assert.equal(await writer.locator('#pv .note .pb i').count(), 0, 'note text is escaped');
-    await writer.fill('#notetext', 'Ask before changing the report');
-    await writer.check('#note-request');
-    const asked = await message(writer, '#pv [data-act=note-post]');
-    assert.deepEqual(asked.request().postDataJSON(), { series, text: 'Ask before changing the report', files: [], request: true });
-    await writer.locator('#pv .note', { hasText: 'Ask before changing the report' }).waitFor();
+    await writer.fill('#notetext', 'Second chronological note');
+    const second = await message(writer, '#pv [data-act=note-post]');
+    assert.deepEqual(second.request().postDataJSON(), { series, text: 'Second chronological note', files: [] });
+    await writer.locator('#pv .note', { hasText: 'Second chronological note' }).waitFor();
     await writer.keyboard.press('Escape');
-    await owner.locator('#bar [data-act=notes]:text-is("2 open notes")').waitFor();
+    await owner.locator('#bar [data-act=notes]:text-is("2 notes")').waitFor();
 
-    const note = `#needs .note-notice[data-note-id="${n}"]`;
-    await owner.locator(note).waitFor();
-    assert.equal(await owner.locator(`${note} > b`).innerText(), 'FYI');
-    const dismissed = await message(owner, `${note} [data-act=note-dismiss]`);
-    assert.deepEqual(dismissed.request().postDataJSON(), { series, id: n, dismiss: 'open' });
-    await owner.locator(note).waitFor({ state: 'detached' });
-    assert.equal(await owner.locator('#bar [data-act=notes]').innerText(), '2 open notes', 'dismissing an FYI does not settle a note');
-
-    await owner.fill('#newcomment', 'Owner draft kept during settlement');
+    assert.equal(await owner.locator('#needs .note-notice').count(), 0, 'series notes emit no Needs you FYI notice');
+    await owner.fill('#newcomment', 'Owner draft kept while viewing notes');
     await owner.setInputFiles('#newfiles', { name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft') });
     await owner.click('#bar [data-act=notes]');
     await owner.locator('#pv .note .pb', { hasText: advice }).waitFor();
-    assert.equal(await owner.locator('#note-request').count(), 0, 'series owner does not see a request-decision checkbox to themselves');
-    assert.equal(await owner.locator('#pv .note').count(), 2, 'the Notes panel only shows series-anchored notes');
-    await owner.fill('#pv .note input', 'In the <process> now.');
-    const settled = await message(owner, '#pv [data-act=note-taken]');
-    assert.deepEqual(settled.request().postDataJSON(), { series, id: n, how: 'taken', text: 'In the <process> now.' });
+    assert.equal(await owner.locator('#pv .note').count(), 2, 'the Notes panel shows chronological series notes');
+    assert.equal(await owner.locator('#pv [data-act=note-taken], #pv [data-act=note-aside]').count(), 0, 'series notes have no settle controls');
     await owner.keyboard.press('Escape');
-    assert.equal(await owner.inputValue('#newcomment'), 'Owner draft kept during settlement');
+    assert.equal(await owner.inputValue('#newcomment'), 'Owner draft kept while viewing notes');
     assert.equal(await owner.locator('#newfiles').evaluate((el: HTMLInputElement) => el.files?.[0].name), 'draft.txt');
-
-    await writer.click('#tree [data-act=waiting]');
-    await writer.locator('#pv .note-notice', { hasText: 'In the <process> now.' }).waitFor();
-    assert.equal(await writer.locator('#pv .note-notice process').count(), 0);
-
-    const thanked = await message(writer, `#pv .note-notice[data-note-id="${n}"] [data-act=note-dismiss]`);
-    assert.deepEqual(thanked.request().postDataJSON(), { series, id: n, dismiss: 'settled' });
-    await writer.locator('#pv .note-notice', { hasText: 'In the <process> now.' }).waitFor({ state: 'detached' });
   } finally {
     entra.who.as = 'admin@demo.test';
     await Promise.all([owner.close(), writer.close()]);
@@ -3214,7 +3207,7 @@ test('with 2,000 instances in the sidebar and one 8,000 entries long open, event
   }
 });
 
-test('Waiting on you separates red actionable count from FYI note notices and offers Dismiss all for settled notices', async () => {
+test('Waiting on you ignores series notes, separates red actionable count from legacy FYI note notices, and offers Dismiss all for settled notices', async () => {
   const origin = new URL(page.url()).origin;
   const noteWriter = 'note-batch-writer@demo.test';
   const noteOwner = 'note-batch-owner@demo.test';
@@ -3226,38 +3219,26 @@ test('Waiting on you separates red actionable count from FYI note notices and of
   await writer.goto(`${origin}/auth/login`);
   entra.who.as = 'admin@demo.test';
   try {
-    const ws = await page.evaluate(async ([ownerEmail, writerEmail]) => {
-      const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) });
-      const { id } = await post('/api/workspaces', { name: 'WaitingBadgeWS' });
-      await api(`/api/workspaces/${id}`, { method: 'PUT', body: JSON.stringify({ owners: ['admin@demo.test'], members: [ownerEmail, writerEmail] }) });
-      return id;
-    }, [noteOwner, noteWriter]);
-    const { s1, i1 } = await owner.evaluate(async ws => {
-      const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) });
-      const { id: s1 } = await post('/api/series', { workspace: ws, name: 'Alpha', logins: [], autonomous: false });
-      const { id: i1 } = await post(`/api/series/${s1}/instances`, { label: 'Jan', quiet: true });
-      return { s1, i1 };
-    }, ws);
-    const { s2 } = await writer.evaluate(async ws => {
-      const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) });
-      const { id: s2 } = await post('/api/series', { workspace: ws, name: 'Beta', logins: [], autonomous: false });
-      return { s2 };
-    }, ws);
-    // Writer leaves 2 series notes on owner's series; owner settles both, and leaves 1 open note on writer's series
-    const { n1, n2 } = await writer.evaluate(async ([s1, i1]) => {
-      const n = await writeMessage({ series: s1, text: 'Settled note one' });
-      const n2 = await writeMessage({ series: s1, text: 'Settled note two' });
+    const ws = 'wlegacynotices', s1 = 'slegacya', i1 = 'ilegacya', s2 = 'slegacyb';
+    await page.evaluate(ws => api(`/api/workspaces/${ws}`, { method: 'PUT', body: JSON.stringify({ archived: false }) }), ws);
+
+    // Series notes are a chronological log: never settleable (400) and emit zero Waiting on you notices.
+    const { n1 } = await writer.evaluate(async ([s1, i1]) => {
+      const n = await writeMessage({ series: s1, text: 'Chrono series note' });
       const denied = await fetch('/api/messages', { method: 'POST', body: JSON.stringify({ instance: i1, text: 'Blocked instance note' }) });
       if (denied.status !== 403) throw new Error(`expected 403 on non-owner instance note, got ${denied.status}`);
-      return { n1: n.id, n2: n2.id };
+      return { n1: n.id };
     }, [s1, i1]);
-    await owner.evaluate(async ([s1, s2, n1, n2]) => {
-      await writeMessage({ series: s1, id: n1, how: 'taken', text: 'Applied one' });
-      await writeMessage({ series: s1, id: n2, how: 'aside', text: 'Applied two' });
-      await writeMessage({ series: s2, text: 'Open FYI for writer' });
-    }, [s1, s2, n1, n2]);
+    await owner.evaluate(async ([s1, s2, i1, n1]) => {
+      const badSettle = await fetch('/api/messages', { method: 'POST', body: JSON.stringify({ series: s1, id: n1, how: 'taken', text: 'Cannot settle' }) });
+      if (badSettle.status !== 400) throw new Error(`expected 400 settling series note, got ${badSettle.status}`);
+      await writeMessage({ series: s2, text: 'Chrono series note on Beta' });
+      // Settle the 2 legacy instance-anchored cN notes on AlphaLegacy/Jan
+      await writeMessage({ instance: i1, id: 'c2', how: 'taken', text: 'Applied one' });
+      await writeMessage({ instance: i1, id: 'c3', how: 'aside', text: 'Applied two' });
+    }, [s1, s2, i1, n1]);
 
-    // 1. Writer has 0 actionable and 3 FYIs (2 settled + 1 open): badge must be muted .fyi "3", no red .q
+    // 1. Writer has 0 actionable and 3 legacy FYIs (2 settled cN + 1 open cN; series notes contribute 0): badge must be muted .fyi "3", no red .q
     await writer.goto(`${origin}/#/${i1}`);
     await writer.locator('.row.waits').waitFor();
     assert.equal(await writer.locator('.row.waits .q').count(), 0, 'FYIs alone never show a red actionable badge');

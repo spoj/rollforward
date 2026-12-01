@@ -64,7 +64,7 @@ test('recovery uses a complete canonical append, not stale, forged or missing pr
   openStore(root);
   assert.deepEqual(instance(inst.id).log, [create, run, comment]);
   assert.deepEqual(readEntries(projection), [create, run, comment]);
-  assert.deepEqual(notes(dir), [{ ...note, settled }]);
+  assert.deepEqual(notes(dir), [note]);
   assert.deepEqual(readEntries(notesFile(dir)), [note, settled]);
 });
 
@@ -319,7 +319,7 @@ for (const cut of [false, true]) {
     });
     const id = messagesAt(dir).at(-1)!.id, how = cut ? 'aside' : 'taken';
     const discussion = () => conversation(messagesAt(dir), instances('s'), 0).notes;
-    assert.equal(discussion()[0].settled?.op, how);
+    assert.equal(discussion()[0].settled, undefined, 'series notes stay unsettled in the chronological log');
     if (cut) writeFileSync(eventsFile(dir, inst.id), jsonLines([{ seq: decision.seq + 1, at, by, op: 'delete' }]));
     else {
       inst.markDeleted(by, {});
@@ -331,8 +331,7 @@ for (const cut of [false, true]) {
     assert.doesNotMatch(readFileSync(messagesFile(dir), 'utf8'), /Private proposal|Private decision|private-instance-commit|proposal\.txt|"thread"/);
     assert.ok(!readFileSync(messagesFile(dir), 'utf8').includes(inst.id));
     assert.deepEqual(readEntries(notesFile(dir)), [note, already, settled]);
-    assert.equal(discussion()[0].settled?.op, how);
-    assert.deepEqual(discussion()[1].settled, settled);
+    assert.deepEqual(discussion().map(n => [n.id, n.settled]), [['n1', undefined], ['n2', undefined]]);
   });
 }
 
@@ -394,7 +393,7 @@ for (const task of [false, true]) for (const cut of [false, true]) {
       assert.deepEqual(messagesAt(dir), []);
       assert.equal(existsSync(notesDir(dir)), false);
     } else {
-      assert.deepEqual(notes(dir), [{ ...note, settled: undefined }]);
+      assert.deepEqual(notes(dir), [note]);
       assert.equal(instance(sibling!.id).log[1].text, 'Separate conversation');
       assert.deepEqual(instance(sibling!.id).log[1].see, see);
       assert.ok(existsSync(join(notesDir(dir), 'files/series.txt')));

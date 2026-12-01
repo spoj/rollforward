@@ -412,7 +412,7 @@ function renderSide() {
     const st = i.queued ? '\u29D7 queued' : i.asks.length ? `<span class="cnt" title="${i.asks.length} to answer">${i.asks.length}</span>` : i.wakes[0] ? `<span title="${when(i.wakes[0].at)}">wakes ${soon(i.wakes[0].at)}</span>` : i.status === 'open' ? ''
       : i.deleted ? `<span title="Deleted by ${esc(nameOf(i.deleted.by))} ${when(i.deleted.at)}">deleted</span>`
       : i.outcomes > 0 ? `<span class="corr" title="Read with ${plural(i.outcomes, 'outcome')}">outcome</span>` : i.status;
-    return `<a class="row inst ${i.status} ${cur?.i?.id === i.id ? 'on' : ''}" href="#/${i.id}" title="${esc(i.label)}"><span class="nm ${i.unread ? 'b' : ''}"><span class="l">${esc(i.label)}</span>${!i.owner ? '<span class="who" title="No series owner selected">?</span>' : i.owner === me.email || i.deleted ? '' : `<span class="who" title="${esc(nameOf(i.owner))} owns the series">${esc(initials(me.names[i.owner] ?? i.owner))}</span>`}${i.unread && !i.asks.length ? '<span class="dot u"></span>' : ''}</span><span class="n">${st}${i.notes ? ` <span class="note-count">${esc(plural(i.notes, 'open note'))}</span>` : ''}</span>${age(i.active, i.running)}</a>`;
+    return `<a class="row inst ${i.status} ${cur?.i?.id === i.id ? 'on' : ''}" href="#/${i.id}" title="${esc(i.label)}"><span class="nm ${i.unread ? 'b' : ''}"><span class="l">${esc(i.label)}</span>${!i.owner ? '<span class="who" title="No series owner selected">?</span>' : i.owner === me.email || i.deleted ? '' : `<span class="who" title="${esc(nameOf(i.owner))} owns the series">${esc(initials(me.names[i.owner] ?? i.owner))}</span>`}${i.unread && !i.asks.length ? '<span class="dot u"></span>' : ''}</span><span class="n">${st}${i.notes ? ` <span class="note-count">${esc(plural(i.notes, 'note'))}</span>` : ''}</span>${age(i.active, i.running)}</a>`;
   };
   const { count: waits, actionable, fyi } = waiting();
   let h = waits ? `<div class="row waits"><a class="nm" data-act="waiting">Waiting on you${actionable ? `<span class="q" title="${esc(plural(actionable, 'action'))}"> ${actionable}</span>` : ''}${fyi ? `<span class="fyi" title="${esc(plural(fyi, 'FYI'))}">${actionable ? ' \u00b7 ' : ' '}${fyi}</span>` : ''}</a></div>` : '';
@@ -437,7 +437,7 @@ function renderSide() {
       if (found) opened.add(s.id);
       const note = s.archived ? 'archived' : s.requests.length ? `<span class="q">${s.requests.length} to start</span>` : open.length && shut(s.id) ? `<span class="tally open" title="${open.length} open">${open.length}</span>` : s.wakes[0] && shut(s.id) ? `<span title="${when(s.wakes[0].at)}">wakes ${soon(s.wakes[0].at)}</span>` : '';
       h += `<div class="row ser ${on ? 'on' : ''} ${s.archived ? 'archived' : ''}">${chev(s.id)}<a class="nm" href="#/${s.id}" title="${esc(s.name)}"><span class="l">${esc(s.name)}</span>${dot(s.id, [s])}</a>`
-        + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'open note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (archived(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
+        + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (archived(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
       if (shut(s.id)) continue;
       if (found) {
         h += `<div class="tree">${found.map(row).join('')}</div>`;
@@ -493,7 +493,7 @@ function renderBar() {
   const open = editable();
   let h = `<button class="menu" data-act="menu">☰</button>`;
   const canRen = editable() && steers();
-  h += `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'open note')) : 'Notes'}</button>` : ''}</div><h1>${data && !gone() ? `<span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}` : esc(cur?.i?.label ?? 'No instance')}${data && !gone() ? owner() + `<span class="reacts">${reactHtml()}</span>` : ''}</h1></div>`;
+  h += `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'note')) : 'Notes'}</button>` : ''}</div><h1>${data && !gone() ? `<span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}` : esc(cur?.i?.label ?? 'No instance')}${data && !gone() ? owner() + `<span class="reacts">${reactHtml()}</span>` : ''}</h1></div>`;
   if (data) {
     const d = lastDone(), talk = data.waiting.length, mine = data.owner.by === me.email;
     const noConsent = !data.owner.consent && (mine
@@ -1407,8 +1407,7 @@ function startsHtml(s) {
       : `<div class="sub">${s.consent ? `Series credentials: ${s.consent.logins.length} credentials; autonomous runs ${s.consent.autonomous ? 'allowed' : 'not allowed'}.` : 'No execution consent: the owner must explicitly select credentials, including none.'}</div>`);
 }
 
-// A series' notes, for its runs: the open ones, then those settled, folded, with who settled them, how and why; and a box to tell it
-// something. The series owner and workspace managers settle one by hand.
+// A series' notes: a neutral chronological log for its runs, plus a box to add one.
 async function openNotes(id) {
   const before = pv, at = location.hash;
   const list = await api(`/api/series/${id}/notes`);
@@ -1419,18 +1418,13 @@ async function openNotes(id) {
 }
 
 function notesHtml({ id, w, s, list }) {
-  const shut = archived(w, s), settles = !shut && (w.manage || s.owner === me.email);
-  const by = e => e.by === 'agent' ? e.see ? agentOf(e) : 'Agent' : person(e.by), how = e => e.op === 'taken' ? 'Acted on' : 'Set aside';
+  const shut = archived(w, s);
+  const by = e => e.by === 'agent' ? e.see ? agentOf(e) : 'Agent' : person(e.by);
   const body = n => `<div class="pb">${esc(n.text)}</div>` + (n.files ?? []).map(f => `<div class="f"><a href="/api/series/${enc(id)}/${f.split('/').map(enc).join('/')}">${esc(fname(f))}</a></div>`).join('');
-  const open = list.filter(n => !n.settled), done = list.filter(n => n.settled);
-  return `<div class="sub">Notes here are for the series as a whole. Notes on an instance stay in its conversation. Notes don't start the agent. The agent can act on advice about its method; requests go to the series owner as proposals.</div>`
-    + (open.length ? '' : '<div class="sub">No open notes on the series itself.</div>')
-    + open.map(n => `<div class="note"><div class="sub"><b>${by(n)}</b> \u00b7 ${when(n.at)}${noteChip({ op: 'open', request: n.request })}</div>${body(n)}`
-      + (n.proposal ? `<div class="sub">Waiting for the owner to decide · <a href="#/${enc(n.proposal.inst)}/c${enc(n.proposal.seq)}">Proposal on ${esc(n.proposal.label)}</a></div>` : '')
-      + (settles && !n.request && !n.proposal ? `<div class="row2"><input type="text" placeholder="What was done, or why not"><button class="btn" data-act="note-taken" data-seq="${n.seq}">Mark done</button><button class="quiet" data-act="note-aside" data-seq="${n.seq}">Set aside</button></div>` : '') + '</div>').join('')
-    + done.map(n => `<details class="note"><summary>${esc(firstLine(n.text))} \u00b7 ${how(n.settled)} by ${by(n.settled)}</summary><div class="sub"><b>${by(n)}</b> \u00b7 ${when(n.at)}${noteChip({ op: n.settled.op, request: n.request })}</div>${body(n)}`
-      + `<div class="sub">${how(n.settled)} by ${by(n.settled)} \u00b7 ${when(n.settled.at)}: ${esc(n.settled.text)}${seeHtml(n.settled.see)}</div></details>`).join('')
-    + (shut ? '' : `<h3>Tell this series</h3><textarea id="notetext" rows="3" placeholder="Such as: from October, the bank file comes from the new portal"></textarea><input type="file" id="notefiles" multiple><div class="row2"><button class="btn primary" data-act="note-post">Tell</button>${s.owner === me.email ? '' : `<label class="note-request"><input type="checkbox" id="note-request"> For ${s.owner ? esc(nameOf(s.owner)) : 'the owner'} to decide</label>`}</div>`);
+  return `<div class="sub">Notes here are a chronological log for the series as a whole. Notes don't start the agent; each run reads recent notes in its first message.</div>`
+    + (list.length ? '' : '<div class="sub">No notes on the series yet.</div>')
+    + list.map(n => `<div class="note"><div class="sub"><b>${by(n)}</b> \u00b7 ${when(n.at)} \u00b7 n${n.seq}${n.request ? ' <span class="note-chip">Request</span>' : ''}</div>${body(n)}</div>`).join('')
+    + (shut ? '' : `<h3>Tell this series</h3><textarea id="notetext" rows="3" placeholder="Such as: from October, the bank file comes from the new portal"></textarea><input type="file" id="notefiles" multiple><div class="row2"><button class="btn primary" data-act="note-post">Tell</button></div>`);
 }
 
 // Wakes for an instance or a series, each one-off or weekly on the days ticked at its time, editable in place, and a row to add one.
@@ -1990,18 +1984,11 @@ async function onAct(act, el) {
     await refresh();
   }
   if (act === 'note-post') {
-    const p = pv, { id } = p.settings, text = $('#notetext').value.trim(), wanted = !!$('#note-request')?.checked, files = [];
+    const p = pv, { id } = p.settings, text = $('#notetext').value.trim(), files = [];
     if (!text) return;
     for (const f of $('#notefiles').files) files.push((await api(`/api/series/${id}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
-    await writeMessage({ series: id, text, files, ...(wanted && { request: true }) });
+    await writeMessage({ series: id, text, files });
     if (pv === p) await openNotes(id);
-    await refresh();
-  }
-  if (act === 'note-taken' || act === 'note-aside') {
-    const p = pv, series = p.settings.id, box = el.closest('.row2').querySelector('input'), text = box.value.trim();
-    if (!text) return box.focus();
-    await writeMessage({ series, id: `n${el.dataset.seq}`, how: act === 'note-taken' ? 'taken' : 'aside', text });
-    if (pv === p) await openNotes(series);
     await refresh();
   }
   if (act === 'comment' || act === 'reply-post') {

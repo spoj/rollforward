@@ -19,7 +19,7 @@ import { confirm } from './entra.ts';
 import { grants, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
-import { askWaitsOn, binds, conversation, isPerson, openNotes, type Note } from './messages.ts';
+import { askWaitsOn, binds, conversation, isPerson, openNotes, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
@@ -150,7 +150,7 @@ export function seriesConversation(id: string, periods = instances(id), epoch = 
 }
 
 // Messages describe the captured lease, never a later-expanded series selection.
-export function message(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}): string {
+export function message(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}, seriesOmitted = 0): string {
   const us = users(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
   const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)], sites = websitesOf(by);
   const offers = new Map(logins(by).flatMap(l => l.offers.map(o => [o.id, o.name])));
@@ -226,7 +226,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : `starting ${k.label}`} at ${k.at}${k.days ? `, then each ${k.days.join(', ')}` : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
     + (outcomes.length ? ` Outcomes on earlier instances: ${outcomes.join('; ')}.` : '')
     + (asks.length ? ` Pending ${asks.length === 1 ? 'reply' : 'replies'}: ${asks.map(({ e, forWho }) => `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, ${JSON.stringify(e.text)}`).join('; ')}.` : '')
-    + (series.length ? ` Open notes on the series: ${series.map(e => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${(e.files as string[] | undefined)?.map(f => `, ../.notes/${f}`).join('') ?? ''}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`).join('; ')}.` : '')
+    + (series.length ? ` ${first ? 'Series notes' : 'New series notes'}${seriesOmitted ? ` (latest ${series.length} of ${series.length + seriesOmitted}; older in ../.notes/log.jsonl)` : ''}: ${series.map(e => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${(e.files as string[] | undefined)?.map(f => `, ../.notes/${f}`).join('') ?? ''}${e.request ? ' [request]' : ''}`).join('; ')}.` : '')
     + (here.length ? ` Open notes on this instance: ${here.map(e => `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${files(e).map(f => `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`).join('')}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`).join('; ')}.` : '')
     + (skipped.length ? ` Skipped wake checks before this run: ${skipped.map(s => `${s.count} (${s.since} to ${s.until}${s.lastMessage ? `, last: ${JSON.stringify(s.lastMessage)}` : ''})`).join('; ')}.` : '')
     + ' New log entries:\n'
@@ -291,12 +291,16 @@ export function kick(inst: Instance, quiet = false) {
 function flush(a: Active) {
   if (a.stopped) return;
   const all = seriesConversation(a.inst.seriesId).notes, local = new Set(all.filter(e => e.anchor?.inst === a.inst.id).map(e => e.seq));
-  const entries = a.inst.log.filter(e => e.seq > a.sent && (e.by !== 'agent' || e.note)), fresh = openNotes(all, a.inst.id).filter(e => e.seq > (e.anchor ? a.sent : a.noted));
+  const entries = a.inst.log.filter(e => e.seq > a.sent && (e.by !== 'agent' || e.note));
+  const newSeries = all.filter(e => !e.anchor && e.seq > a.noted);
+  const steerTail = seriesNotesTail(newSeries);
+  const freshLocal = openNotes(all, a.inst.id).filter(e => e.seq > a.sent);
+  const fresh = [...steerTail.shown, ...freshLocal];
   // What it is told of reaches it at once, notes too.
   if (!entries.some(told) && !fresh.length) return;
-  const text = message(a.inst, a.n, entries.filter(e => !local.has(e.seq)), false, fresh, a.authority, a.view.names);
+  const text = message(a.inst, a.n, entries.filter(e => !local.has(e.seq)), false, fresh, a.authority, a.view.names, steerTail.omitted);
   a.sent = entries.at(-1)?.seq ?? a.sent;
-  a.noted = fresh.findLast(e => !e.anchor)?.seq ?? a.noted;
+  a.noted = newSeries.at(-1)?.seq ?? a.noted;
   a.texts.set(text, a.sent);
   a.run!.steer(text).catch(err => !a.stopped && finishRun(a, true, String(err)));
 }
@@ -361,7 +365,8 @@ async function begin(inst: Instance, tried: Set<Instance>) {
   const entries = inst.log.filter(e => e.seq > seen && (e.by !== 'agent' || e.note)), left = seriesConversation(series).notes;
   const local = new Set(left.filter(e => e.anchor?.inst === inst.id).map(e => e.seq));
   const work = view(inst, lease);
-  const text = message(inst, n, entries.filter(e => !local.has(e.seq)), true, openNotes(left, inst.id), lease, work.names);
+  const tail = seriesNotesTail(left);
+  const text = message(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, inst.id)], lease, work.names, tail.omitted);
   // Authority and carried code are captured before the process starts.
   // The versions live as its Pi starts, which it uses to its end.
   const live = skills().map(s => ({ ...s, dir: realpathSync(s.dir) }));

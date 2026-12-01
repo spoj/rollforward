@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { answered, answers, binds, conversation, messageAuthority, notices, openNotes, waitsOn } from '../src/messages.ts';
+import { answered, answers, binds, conversation, decidable, messageAuthority, notices, openNotes, seriesNotesTail, waitsOn } from '../src/messages.ts';
 import type { Entry } from '../src/store.ts';
 
 const at = '2026-10-01T00:00:00Z';
@@ -110,14 +110,48 @@ test('ordinary proposals can still be decided by a colleague, without giving an 
   assert.equal(binds(inst, decision, owner, current), 'note');
 });
 
-for (const how of ['taken', 'aside']) test(`an unlinked note-verdict preserves a ${how} request after its deciding instance is gone`, () => {
+for (const how of ['taken', 'aside']) test(`historical ${how} note-verdict rows on series notes are ignored cleanly without settling or creating notices`, () => {
   const note = entry(1, named, 'note', { text: 'A request', request: true });
   const sibling = entry(2, named, 'note', { text: 'Sibling advice' });
   const verdict = entry(1, owner, 'note-verdict', { on: 1, how });
   const rows = [{ anchor: {}, entry: note }, { anchor: {}, entry: sibling }, { anchor: {}, entry: verdict }];
   const { notes, dismissed } = conversation(rows, [], 9);
-  const text = how === 'taken' ? 'The owner approved the proposal.' : 'The owner rejected the proposal.';
-  assert.deepEqual(openNotes(notes).map(n => n.id), ['n2']);
-  assert.deepEqual(notes[0].settled, { seq: 1, at, by: owner, op: how, text });
-  assert.deepEqual(notices(notes, dismissed, named, owner, 'Series').map(({ id, kind, text }) => [id, kind, text]), [['n1', 'settled', text]]);
+  assert.deepEqual(notes.map(n => [n.id, n.settled]), [['n1', undefined], ['n2', undefined]]);
+  assert.deepEqual(openNotes(notes), [], 'openNotes returns only legacy instance-anchored cN notes');
+  assert.deepEqual(notices(notes, dismissed, named, owner, 'Series'), [], 'series notes emit no Waiting on you notices');
+  assert.deepEqual(notices(notes, dismissed, owner, owner, 'Series'), []);
+});
+
+test('seriesNotesTail caps at count and char budgets while keeping oldest-to-newest order and always returning the newest note', async () => {
+  const { seriesNotesTail } = await import('../src/messages.ts');
+  const all = Array.from({ length: 25 }, (_, i) => ({
+    ...entry(i + 1, named, 'note', { text: `note ${i + 1}` }),
+    id: `n${i + 1}` as const,
+  }));
+  const byCount = seriesNotesTail(all, 20, 8000);
+  assert.equal(byCount.total, 25);
+  assert.equal(byCount.omitted, 5);
+  assert.deepEqual(byCount.shown.map(n => n.seq), Array.from({ length: 20 }, (_, i) => i + 6));
+
+  const big = Array.from({ length: 10 }, (_, i) => ({
+    ...entry(i + 1, named, 'note', { text: 'x'.repeat(2500) }),
+    id: `n${i + 1}` as const,
+  }));
+  const byChars = seriesNotesTail(big, 20, 8000);
+  assert.equal(byChars.shown.length, 3);
+  assert.equal(byChars.omitted, 7);
+  assert.deepEqual(byChars.shown.map(n => n.seq), [8, 9, 10]);
+
+  const hugeNewest = [...all.slice(0, 2), { ...entry(3, named, 'note', { text: 'y'.repeat(12000) }), id: 'n3' as const }];
+  const keptNewest = seriesNotesTail(hugeNewest, 20, 8000);
+  assert.deepEqual(keptNewest.shown.map(n => n.seq), [3]);
+  assert.equal(keptNewest.omitted, 2);
+});
+
+test('pre-upgrade in-flight proposal carrying noteFor nN remains decidable only by the current-epoch owner', () => {
+  const prop = entry(2, 'agent', 'comment', { thread: 'c2', ask: 'proposal', noteFor: 'n1', noteEpoch: 8, authorityOwner: owner, authorityEpoch: 8, text: 'Adopt n1' });
+  const inst = instance([authority(1, 8), prop]);
+  assert.equal(decidable(inst, prop, owner, current, []), true);
+  assert.equal(decidable(inst, prop, named, current, []), false);
+  assert.equal(decidable(inst, prop, owner, { ...current, epoch: 9 }, []), false);
 });

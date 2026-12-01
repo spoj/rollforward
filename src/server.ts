@@ -30,7 +30,7 @@ import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './m
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSeriesScripts, pushSeriesScripts, rollbackSeriesScripts, seriesScriptVersion, seriesScriptVersions } from './series-scripts.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
-import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, openNotes, post, waitsOn, type ScopedNote } from './messages.ts';
+import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
 import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isRetiring, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
@@ -449,7 +449,7 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
       return {
         id: sid, name: s.name, archived: !!s.archived, single: !!s.single, owner: owner ?? null, ownerUnavailable: !person || !canSee(person, w), epoch, since, consent: consent ?? null,
         scheduleRevision,
-        wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: openNotes(discussion.notes).length,
+        wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: discussion.notes.filter(n => !n.anchor).length,
         noteNotices: s.archived || w.archived ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
         requests: (grouped(w8).requestsBySeries.get(sid) ?? []).map(([id, r]) => ({
           id, ...r, label: requestLabel(r), who: asked(r),
@@ -1126,7 +1126,7 @@ changes.on('change', (id: string) => {
 // An instance's sidebar row as someone sees it, with its series' notes: what /summary answers, and what a v2 event carries.
 function rowOf(inst: Instance, me: Me, t: Readonly<Tree> = treeView()) {
   const settings = seriesSettings(inst.series()), s = t.series[inst.seriesId], discussion = seriesConversation(inst.seriesId, undefined, settings.epoch);
-  return { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: openNotes(discussion.notes).length,
+  return { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
     noteNotices: archived(t, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, me.email, settings.owner, s.name) } };
 }
 
@@ -1304,8 +1304,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       payload.series = id;
       delete payload.instance;
       if (other) {
-        if (!/^n[1-9]\d*$/.test(other) || !['taken', 'aside'].includes(payload.how)) throw new HttpError(400, 'name a note and how to settle it');
-        Object.assign(payload, { id: other, see: payload.thread ?? undefined, thread: undefined });
+        throw new HttpError(400, 'series notes are a chronological log and cannot be settled');
       }
     } else {
       payload.instance = id;
@@ -1380,21 +1379,22 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
   }
   if (action === 'note-state') {
-    const on = other[0] === 'c' ? instance(id) : undefined, sid = kind === 'series' ? id : instance(id).seriesId;
+    if (other[0] === 'n') throw new HttpError(400, 'series notes are a chronological log and cannot be settled');
+    const on = instance(id), sid = on.seriesId;
     const s = t.series[sid];
     if (!s) throw new HttpError(404, 'no such series');
     const w = t.workspaces[s.workspace];
     if (!run) mustSee(me, w);
-    if (run && (run.inst.seriesId !== sid || on && run.inst !== on)) throw new HttpError(403, 'a run settles notes on its series or own instance');
+    if (run && (run.inst.seriesId !== sid || run.inst !== on)) throw new HttpError(403, 'a run settles notes on its own instance');
     mustKeepNotes(sid, s);
     const dir = seriesDir(sid), settings = seriesSettings(dir), thread = seriesConversation(sid, undefined, settings.epoch);
-    const note = thread.notes.find(n => n.id === other && n.anchor?.inst === on?.id);
+    const note = thread.notes.find(n => n.id === other && n.anchor?.inst === on.id);
     if (!note) throw new HttpError(404, `no open or settled note ${other}`);
     const { how, text, see: link, dismiss } = payload;
     if (dismiss !== undefined) {
       if (run || !notices([note], thread.dismissed, by, settings.owner, s.name).some(n => n.kind === dismiss))
         throw new HttpError(404, 'this notice does not wait on you');
-      appendMessage(dir, on ? { instance: on.id } : {}, { seq: note.seq, by, at: new Date().toISOString(), op: 'dismiss-note', on: note.seq, notice: dismiss });
+      appendMessage(dir, { instance: on.id }, { seq: note.seq, by, at: new Date().toISOString(), op: 'dismiss-note', on: note.seq, notice: dismiss });
       return send(res, 200, 'dismissed');
     }
     if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'say what changed or why it was set aside');
@@ -2046,9 +2046,11 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (request !== undefined) throw new HttpError(400, 'only a series note can be a request');
     let linked: ScopedNote | undefined;
     if (noteFor !== undefined) {
-      if (typeof noteFor !== 'string' || !/^[cn][1-9]\d*$/.test(noteFor) || !run || ask !== 'proposal' || (who && who !== run.runner))
-        throw new HttpError(400, 'link an open note only to a proposal to your series owner in your own instance');
-      linked = seriesConversation(inst.seriesId).notes.find(n => n.id === noteFor && (n.anchor?.inst ?? inst.id) === inst.id);
+      if (typeof noteFor === 'string' && /^n[1-9]\d*$/.test(noteFor))
+        throw new HttpError(400, 'series notes are a chronological log and cannot be linked to a proposal; use ordinary --propose TEXT');
+      if (typeof noteFor !== 'string' || !/^c[1-9]\d*$/.test(noteFor) || !run || ask !== 'proposal' || (who && who !== run.runner))
+        throw new HttpError(400, 'link an open instance note cN only to a proposal to your series owner in your own instance');
+      linked = seriesConversation(inst.seriesId).notes.find(n => n.id === noteFor && n.anchor?.inst === inst.id);
       if (!linked || linked.settled || linked.proposal) throw new HttpError(409, `${noteFor} is not an open note without a pending proposal`);
     }
     const said = post({ op: 'comment', inst, by, text, under, item, ref, files, quiet, ask, to: who, run, word: word || undefined, noteFor: linked?.id, execpolicy: validatedScope });
@@ -2164,7 +2166,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (ask) {
         currentProposal();
         const note = typeof text === 'string' ? text.trim() : '';
-        const decision = { thread: ask.thread, on: ask.seq, ...(note && { text: note }), ...(quiet && { quiet: true }), ...(ask.noteFor && { noteDecision: true, noteFor: ask.noteFor }) };
+        const isLegacyInstanceNote = typeof ask.noteFor === 'string' && ask.noteFor.startsWith('c');
+        const decision = { thread: ask.thread, on: ask.seq, ...(note && { text: note }), ...(quiet && { quiet: true }), ...(isLegacyInstanceNote && { noteDecision: true, noteFor: ask.noteFor }) };
         if (action === 'reject') inst.append(by, 'reject', decision);
         else {
           if (mine) throw new HttpError(409, 'wait for the run to end');

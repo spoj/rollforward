@@ -64,8 +64,11 @@ export function decidable(inst: Pick<Instance, 'id' | 'log' | 'copied'>, e: Entr
   if (!current.by || e.op !== 'comment' || e.by !== 'agent' || (e.ask !== 'proposal' && e.ask !== true) || e.seq <= inst.copied) return false;
   if (by !== current.by) return namedTo(inst.log, inst.copied, by, e, current, 'proposal');
   return currentMessage(inst.log, e, current) && !answered(inst.log, e, inst.log.length, current.by)
-    && (!e.noteFor || (e.noteEpoch === current.epoch && notes.some(n => n.id === e.noteFor && (n.anchor?.inst ?? inst.id) === inst.id
-      && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === e.seq)));
+    && (!e.noteFor || (e.noteEpoch === current.epoch && (
+      typeof e.noteFor === 'string' && e.noteFor.startsWith('n')
+        ? true
+        : notes.some(n => n.id === e.noteFor && n.anchor?.inst === inst.id && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === e.seq)
+    )));
 }
 
 function replyTarget(log: readonly Entry[], e: Entry) {
@@ -153,7 +156,8 @@ export type NoticeKind = 'open' | 'settled';
 export type Notice = { id: NoteId; kind: NoticeKind; by: string; at: string; label: string; text: string; anchor?: NoteAnchor };
 type MessageRow = { anchor: { instance?: string; item?: string; ref?: string }; entry: Entry; legacyOpen?: boolean };
 
-// cN belongs to an instance, nN to its series. Index both, then apply verdicts and pending proposals in log order.
+// nN belongs to its series as a neutral chronological log (never settled or proposal-locked);
+// legacy cN belongs to an instance and retains historical settlement and proposal links.
 export function conversation(rows: readonly MessageRow[], instances: readonly Instance[], epoch: number) {
   const byId = new Map(instances.map(i => [i.id, i]));
   const notes = new Map<string, ScopedNote>(), proposals = new Map<string, ScopedNote>(), dismissed = new Set<string>();
@@ -165,15 +169,8 @@ export function conversation(rows: readonly MessageRow[], instances: readonly In
       const id = `${i ? 'c' : 'n'}${e.seq}` as NoteId;
       const at = i && { inst: i.id, seq: e.seq, label: i.label, ...(anchor.item && { item: anchor.item }), ...(anchor.ref && { ref: anchor.ref }) };
       notes.set(`${scope}/${id}`, { ...e, id, ...(at && { anchor: at }) });
-    } else if (e.op === 'note-verdict' && !i) {
-      const note = notes.get(`/n${e.on}`);
-      if (note && !note.settled) {
-        note.settled = { seq: e.seq, at: e.at, by: e.by, op: e.how as string,
-          text: e.how === 'taken' ? 'The owner approved the proposal.' : 'The owner rejected the proposal.' };
-        delete note.proposal;
-      }
-    } else if (e.op === 'taken' || e.op === 'aside' || e.op === 'settle') {
-      const note = notes.get(`${scope}/${i ? 'c' : 'n'}${e.on}`);
+    } else if (i && (e.op === 'taken' || e.op === 'aside' || e.op === 'settle')) {
+      const note = notes.get(`${scope}/c${e.on}`);
       if (note && !note.settled) { note.settled = e.op === 'settle' ? { ...e, op: e.how as string } : e; delete note.proposal; }
     } else if (i && e.op === 'comment' && typeof e.settlesNote === 'number') {
       const note = notes.get(`${scope}/c${e.settlesNote}`);
@@ -182,8 +179,8 @@ export function conversation(rows: readonly MessageRow[], instances: readonly In
       }
     } else if (e.op === 'dismiss-note') {
       dismissed.add(JSON.stringify([scope, e.on, e.by, e.notice]));
-    } else if (i && e.op === 'comment' && e.ask === 'proposal' && typeof e.noteFor === 'string') {
-      const note = notes.get(`${e.noteFor.startsWith('c') ? i.id : ''}/${e.noteFor}`);
+    } else if (i && e.op === 'comment' && e.ask === 'proposal' && typeof e.noteFor === 'string' && e.noteFor.startsWith('c')) {
+      const note = notes.get(`${i.id}/${e.noteFor}`);
       if (note && !note.settled) {
         proposals.set(`${scope}/${e.seq}`, note);
         const proof = messageAuthority(i.log, e);
@@ -191,8 +188,9 @@ export function conversation(rows: readonly MessageRow[], instances: readonly In
           note.proposal = { inst: i.id, seq: e.seq, label: i.label };
       }
     } else if (i && (e.op === 'signoff' || e.op === 'reject') && e.noteDecision === true) {
-      const note = typeof e.noteFor === 'string' && typeof e.on === 'number' && e.on > i.copied
-        ? notes.get(`${e.noteFor.startsWith('c') ? i.id : ''}/${e.noteFor}`) : proposals.get(`${scope}/${e.on}`);
+      const note = typeof e.noteFor === 'string'
+        ? (e.noteFor.startsWith('c') && typeof e.on === 'number' && e.on > i.copied ? notes.get(`${i.id}/${e.noteFor}`) : undefined)
+        : proposals.get(`${scope}/${e.on}`);
       if (note && !note.settled) {
         note.settled = { seq: e.seq, op: e.op === 'signoff' ? 'taken' : 'aside', at: e.at, by: e.by,
           text: e.op === 'signoff' ? 'The owner approved the proposal.' : 'The owner rejected the proposal.', see: { inst: i.id, label: i.label, thread: `c${e.on}` } };
@@ -203,14 +201,35 @@ export function conversation(rows: readonly MessageRow[], instances: readonly In
   return { notes: [...notes.values()], dismissed };
 }
 
+export const SERIES_NOTES_TAIL_COUNT = 20;
+export const SERIES_NOTES_TAIL_CHARS = 8000;
+
+export function seriesNotesTail<T extends Note>(
+  allNotes: readonly T[],
+  maxCount = SERIES_NOTES_TAIL_COUNT,
+  maxChars = SERIES_NOTES_TAIL_CHARS,
+): { shown: T[]; total: number; omitted: number } {
+  const series = allNotes.filter(n => !n.anchor);
+  if (!series.length) return { shown: [], total: 0, omitted: 0 };
+  const picked: T[] = [];
+  let chars = 0;
+  for (let i = series.length - 1; i >= 0 && picked.length < maxCount; i--) {
+    const n = series[i];
+    const len = (typeof n.text === 'string' ? n.text.length : 0) + 80;
+    if (picked.length > 0 && chars + len > maxChars) break;
+    picked.push(n);
+    chars += len;
+  }
+  picked.reverse();
+  return { shown: picked, total: series.length, omitted: series.length - picked.length };
+}
+
 export function openNotes<T extends Note>(notes: readonly T[], instance?: string): T[] {
-  return notes.filter(n => !n.settled && (instance === undefined || !n.anchor || n.anchor.inst === instance));
+  return notes.filter(n => !!n.anchor && !n.settled && (instance === undefined || n.anchor.inst === instance));
 }
 
 export function notes(dir: string): Note[] {
-  const all = noteEntries(dir), settled = new Map<number, Entry>();
-  for (const e of all) if (typeof e.on === 'number' && e.op !== 'note' && !settled.has(e.on)) settled.set(e.on, e);
-  return all.filter(e => e.op === 'note').map(n => ({ ...n, settled: settled.get(n.seq) }));
+  return noteEntries(dir).filter(e => e.op === 'note');
 }
 
 export function addNote(dir: string, by: string, op: 'note' | 'taken' | 'aside', fields: Record<string, unknown>): Entry {
@@ -249,10 +268,11 @@ export function post(p: Post): Entry {
   return p.op !== 'note' && p.inst ? p.inst.append(by, 'settle', { ...fields, how: p.op }) : addNote(p.book, by, p.op, fields);
 }
 
-export function notices(notes: readonly ScopedNote[], dismissed: Set<string>, email: string, owner: string | undefined, series: string): Notice[] {
+export function notices(notes: readonly ScopedNote[], dismissed: Set<string>, email: string, owner: string | undefined, _series: string): Notice[] {
   return notes.flatMap(n => {
+    if (!n.anchor) return [];
     const kind: NoticeKind = n.settled ? 'settled' : 'open';
-    if ((n.settled ? n.by !== email : email !== owner || email === n.by) || dismissed.has(JSON.stringify([n.anchor?.inst ?? '', n.seq, email, kind]))) return [];
-    return [{ id: n.id, kind, by: n.by, at: n.settled?.at ?? n.at, label: n.anchor?.label ?? series, text: (n.settled?.text ?? n.text) as string, ...(n.anchor && { anchor: n.anchor }) }];
+    if ((n.settled ? n.by !== email : email !== owner || email === n.by) || dismissed.has(JSON.stringify([n.anchor.inst, n.seq, email, kind]))) return [];
+    return [{ id: n.id, kind, by: n.by, at: n.settled?.at ?? n.at, label: n.anchor.label, text: (n.settled?.text ?? n.text) as string, anchor: n.anchor }];
   });
 }

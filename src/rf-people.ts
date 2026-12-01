@@ -31,18 +31,17 @@ rf pull PATH DIR [--delete] [-n|--dry-run] [--exclude PATTERN]... [--max-size SI
                                   that differ only in case, the second is skipped
 rf help [COMMAND]                 how rollforward works and how to use rf, for an agent, or COMMAND's usage
 rf --version                      rf's own version, to tell whether it's older than what the guide names
-rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose] [--to EMAIL] [--for cN|nN] [--request] [--wake|--wait] TEXT
-                                  TARGET is WORKSPACE/SERIES[/INSTANCE]. On a series, posts a note and starts no run.
+rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose] [--to EMAIL] [--for cN] [--request] [--wake|--wait] TEXT
+                                  TARGET is WORKSPACE/SERIES[/INSTANCE]. On a series, posts a chronological note and starts no run.
                                   On an instance, starts a thread or replies under cN. --to names who an ask or proposal waits on.
-                                  --for links a proposal to an informing message. A non-owner's note can use --request
-                                  to ask for a proposal without starting a run.
+                                  --request marks a series note as a request for the series owner to consider, without starting a run.
                                   --wake or --wait starts an instance run for the owner or an answer to a named ask
                                   under current consent; --wait prints what the agent says back.
-rf comment SERIES [--json]        lists Notes on WORKSPACE/SERIES, open and settled
-rf comment --mine [--json]        lists your own notes and their settlements
-rf settle TARGET#cN|TARGET#nN taken|aside|withdrawn TEXT
-                                  IDs are local: use WORKSPACE/SERIES/INSTANCE#cN or WORKSPACE/SERIES#nN.
-                                  Say where a note was taken, why it was set aside, or why an ask or proposal was withdrawn.
+rf comment SERIES [--json]        lists Notes on WORKSPACE/SERIES in chronological order
+rf comment --mine [--json]        lists your own notes
+rf settle TARGET#cN taken|aside|withdrawn TEXT
+                                  IDs are local: use WORKSPACE/SERIES/INSTANCE#cN (legacy instance notes or withdrawing asks;
+                                  series notes nN are a chronological log and are not settled).
 rf upload PATH FILE [--onto ITEM] [--output] [--wake]
 rf approve PATH cN [TEXT] [--wake]   records content approval of proposal cN, not permission to run as you; the folder is
                                   committed as it is now, in your name
@@ -254,8 +253,7 @@ Usual work
   autonomous opt-in and use their current series credentials at fire time; collaborators' wakes become requests for the owner.
   A one-off: rf new task WORKSPACE --clear --comment TEXT --wake. Promotion with rf new series PATH NAME keeps its owner.
 - Tell a series something for its runs, or while no instance is open: rf comment SERIES TEXT, which starts no run.
-  rf comment SERIES lists its notes; rf comment --mine lists your notes. Settle an informing note with
-  rf settle SERIES#nN taken|aside TEXT or rf settle PATH#cN taken|aside TEXT.
+  rf comment SERIES lists its chronological notes; rf comment --mine lists your notes. Series notes are never settled.
 - Read what a run did: rf show PATH for its last run, rf log PATH for every entry, --follow as they come, and rf cat PATH/FILE
   for a file; rf pull PATH/ DIR copies the folder, with session/ for every step.
 
@@ -790,8 +788,10 @@ else if (cmd === 'comment' && args.length < 2) {
   if (flags.json) console.log(JSON.stringify(rows, null, 1));
   else for (const n of rows) {
     const by = n.by === 'agent' && n.see ? `agent of ${n.see.label}, for ${n.runner}` : n.by;
+    const isSeries = !n.anchor && !(String(n.id ?? '').startsWith('c'));
     const how = n.settled?.how ?? n.settled?.op;
-    console.log(`${n.path ? `${n.path}#` : ''}${n.id ?? `n${n.seq}`}  ${when(n.at)}  ${by}  ${n.settled ? `${how === 'aside' ? 'set aside' : how} by ${n.settled.by}: ${n.settled.text}` : 'open'}${n.request ? ' (request to propose)' : ''}\n  ${n.text.split('\n')[0].slice(0, 200)}`);
+    const state = isSeries ? '' : `  ${n.settled ? `${how === 'aside' ? 'set aside' : how} by ${n.settled.by}: ${n.settled.text}` : 'open'}`;
+    console.log(`${n.path ? `${n.path}#` : ''}${n.id ?? `n${n.seq}`}  ${when(n.at)}  ${by}${state}${n.request ? ' [request]' : ''}\n  ${n.text.split('\n')[0].slice(0, 200)}`);
   }
 } else if (cmd === 'comment') {
   const [path, ...words] = args, text = words.join(' '), { in: thread, ask, propose, to, for: linked, request, wake, wait } = flags;
@@ -801,7 +801,8 @@ else if (cmd === 'comment' && args.length < 2) {
   if (thread !== undefined && (on !== undefined || !/^c\d+$/.test(String(thread)))) throw new Error('use --in cN or --on ITEM[@REF], not both');
   if (on !== undefined && (!item?.trim() || ref?.trim() === '')) throw new Error('use --on ITEM[@REF]');
   if (ask && propose || (to !== undefined && (!String(to).trim() || !(ask || propose)))) throw new Error('use --ask or --propose, with optional --to EMAIL');
-  if (linked !== undefined && (!propose || !/^[cn]\d+$/.test(String(linked)))) throw new Error('--for cN|nN requires --propose');
+  if (linked !== undefined && /^n\d+$/.test(String(linked))) throw new Error('series notes (nN) are a chronological log and cannot be linked with --for');
+  if (linked !== undefined && (!propose || !/^c\d+$/.test(String(linked)))) throw new Error('--for cN requires --propose');
   if (!text.trim()) throw new Error('a comment needs text');
   if (wake && wait) throw new Error('use --wake or --wait, not both');
   const { series, inst, at } = await find(path);
@@ -853,9 +854,10 @@ else if (cmd === 'comment' && args.length < 2) {
 } else if (cmd === 'settle') {
   const [qualified, how, ...words] = args, text = words.join(' '), target = /^(.+)#([cn]\d+)$/.exec(qualified ?? '');
   if (!target || !['taken', 'aside', 'withdrawn'].includes(how) || !text.trim())
-    throw new Error('use rf settle WORKSPACE/SERIES/INSTANCE#cN or WORKSPACE/SERIES#nN, followed by taken|aside|withdrawn TEXT');
+    throw new Error('use rf settle WORKSPACE/SERIES/INSTANCE#cN, followed by taken|aside|withdrawn TEXT');
   const [, path, id] = target;
-  const scope = id.startsWith('c') ? { instance: (await instanceAt(path)).inst.id } : { series: (await seriesAt(path)).id };
+  if (id.startsWith('n')) throw new Error('series notes (nN) are a chronological log and cannot be settled');
+  const scope = { instance: (await instanceAt(path)).inst.id };
   await post('/api/messages', { ...scope, id, how, text });
   console.log(`${qualified} ${how === 'aside' ? 'set aside' : how}`);
 } else if (cmd === 'react' && [2, 3].includes(args.length) && ['up', 'down', 'none'].includes(args.at(-1)!)) {

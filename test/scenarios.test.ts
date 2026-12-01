@@ -655,7 +655,7 @@ test("approvals are git commits: the agent commits a moment worth keeping and pr
   assert.match(again.prompt!, /"op":"signoff"[^]*"text":"Fine by me\."[^]*"op":"reject"[^]*"text":"Use the new rate\."/, 'the run reads the quiet approval, then the rejection');
   assert.match(again.saw[1], new RegExp(`^withdrew ${question()}\\s*$`));
   assert.match(again.saw[2], new RegExp(`${question()} is no question or proposal of yours still waiting; those that are: c\\d+`), 'once');
-  assert.match(again.saw[3], /^rf settle ID taken\|aside\|withdrawn \[--see cN\] TEXT/, 'a withdrawal says why');
+  assert.match(again.saw[3], /^rf settle cN withdrawn\|taken\|aside \[--see cM\] TEXT/, 'a withdrawal says why');
   const withdrawn = log.find(e => e.op === 'withdraw')!;
   assert.deepEqual([withdrawn.by, withdrawn.run, `c${withdrawn.on}`, withdrawn.text, withdrawn.see], ['agent', 3, question(), 'The file names the account.', first.seq]);
 
@@ -1090,7 +1090,7 @@ test("a later run records an outcome on a closed instance, never changing it, li
   assert.match(next.prompt!, new RegExp(`Outcomes on earlier instances: m1: "The rate was a day stale\\.", see m2 ${said.thread}\\.`));
 });
 
-test("a run leaves notes only at series level in its workspace (never inside another instance), settles its own series' open notes, and accepts a text-only named answer", async () => {
+test("a run leaves notes only at series level in its workspace, multiple open instances all read the chronological series notes without settling, and a text-only named answer binds", async () => {
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Notes' })).json();
   const { id: rec } = await (await call('POST', '/api/series', { workspace: ws, name: 'Rec', logins: [], autonomous: false })).json();
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, { members: [BOB] })).status, 200);
@@ -1114,19 +1114,26 @@ test("a run leaves notes only at series level in its workspace (never inside ano
   scripts.push(noting);
   const { id } = await (await call('POST', `/api/series/${rec}`, { label: 'r1' })).json();
   const log = await runs(id, 1);
-  assert.match(noting.prompt!, new RegExp(`Open notes on the series: ${n}, from Demo Admin <admin@demo\\.test> at [^,]+, "Parse the bank file only once\\."\\. New log entries:`));
+  assert.match(noting.prompt!, new RegExp(`Series notes: ${n}, from Demo Admin <admin@demo\\.test> at [^,]+, "Parse the bank file only once\\."\\. New log entries:`));
   assert.match(noting.saw[0], /runs write notes only at series level/);
   assert.match(noting.saw[1], /runs write notes only at series level/);
   assert.match(noting.saw[2], /^Use an instance for --in, --on, --ask or --propose/);
   assert.match(noting.saw[3], /^noted n1 on Notes\/Feed, which its runs read\s*$/);
-  assert.match(noting.saw[4], new RegExp(`^${n} taken\\s*$`));
-  assert.match(noting.saw[5], new RegExp(`${n} is settled already`));
-  assert.equal(noting.saw[6].trim(), '2', "its series' notes, as the run started, read where it reads its series");
+  assert.match(noting.saw[4], /series notes.*chronological log/i);
+  assert.match(noting.saw[5], /series notes.*chronological log/i);
+  assert.equal(noting.saw[6].trim(), '1', "its series' notes, as the run started, read where it reads its series");
+  // A second open instance on the same series also sees the exact same chronological series notes in its first message.
+  const secondInst: Script = { bash: [], report: 'Read notes.', saw: [] };
+  scripts.push(secondInst);
+  const { id: id2 } = await (await call('POST', `/api/series/${rec}`, { label: 'r2' })).json();
+  await runs(id2, 1);
+  assert.match(secondInst.prompt!, new RegExp(`Series notes: ${n}, from Demo Admin <admin@demo\\.test> at [^,]+, "Parse the bank file only once\\."\\. New log entries:`));
+
   const there = (await (await call('GET', `/api/instances/${fed}`)).json()).log;
   assert.equal(there.some((e: { op: string }) => e.op === 'comment'), false, 'denied away-run comment leaves zero trace in target instance');
   assert.equal(log.some(e => e.op === 'said'), false, 'denied away-run comment leaves no said entry in source instance');
-  const [taken] = await (await call('GET', `/api/series/${rec}/notes`)).json();
-  assert.deepEqual([taken.settled.op, taken.settled.by, taken.settled.runner, taken.settled.see.inst], ['taken', 'agent', ADMIN, id]);
+  const [keptNote] = await (await call('GET', `/api/series/${rec}/notes`)).json();
+  assert.equal(keptNote.settled, undefined, 'series notes stay unsettled');
   const [left] = await (await call('GET', `/api/series/${feed}/notes`)).json();
   assert.deepEqual([left.by, left.text, left.request, left.run, left.see.inst], ['agent', 'The feed should carry the rates.', true, 1, id]);
   const own = JSON.parse(noting.saw[8]) as { path: string; id: string; text: string }[];
@@ -1152,7 +1159,7 @@ test("a run leaves notes only at series level in its workspace (never inside ano
   assert.match(takenUp.prompt!, /Use 7\.82\./);
 });
 
-test('a scheduled run picks up series-level informing notes, taking method advice and proposing a request only the owner can decide', async () => {
+test('a scheduled run reads chronological series notes, adopts method advice, and puts external changes to the owner with an ordinary proposal', async () => {
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Scheduled notes' })).json();
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, { members: [BOB] })).status, 200);
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Rec', logins: [], autonomous: true })).json();
@@ -1171,20 +1178,20 @@ test('a scheduled run picks up series-level informing notes, taking method advic
   const pickup: Script = {
     bash: [
       `printf '%s\\n' '${advice}' > working/process.md && rf comment . 'Reused the rows; see [process.md](working/process.md).' 2>&1`,
-      () => `rf settle ${nAdvice} taken --see ${pickup.saw[0].match(/c\d+/)![0]} In process.md. 2>&1`,
-      `rf settle ${n} taken Use the reviewers. 2>&1`,
+      `rf settle ${nAdvice} taken In process.md. 2>&1`,
       `rf comment . --propose --for ${n} Send a copy to the reviewers. 2>&1`,
+      `rf comment . --propose Send a copy to the reviewers. 2>&1`,
     ],
-    report: 'Took advice and proposed the request.', saw: [],
+    report: 'Took advice and proposed the external action.', saw: [],
   };
   scripts.push(pickup);
   const { id: wake } = await (await call('PUT', `/api/wakes/${id}`, { at: 'now' })).json();
   const log = await runs(id, 1);
   assert.ok(log.some(e => e.op === 'wake' && e.schedule === wake), 'the schedule, not an owner reply, starts the run');
-  assert.match(pickup.prompt!, new RegExp(`Open notes on the series:.*${nAdvice}.*Parse the CSV once`));
-  assert.match(pickup.prompt!, new RegExp(`Open notes on the series:.*${n}.*Send a copy to the reviewers.*\\[request\\]`));
-  assert.equal(pickup.saw[1].trim(), `${nAdvice} taken`);
-  assert.match(pickup.saw[2], /a request settles only when its owner decides its proposal/);
+  assert.match(pickup.prompt!, new RegExp(`Series notes:.*${nAdvice}.*Parse the CSV once`));
+  assert.match(pickup.prompt!, new RegExp(`Series notes:.*${n}.*Send a copy to the reviewers.*\\[request\\]`));
+  assert.match(pickup.saw[1], /series notes.*chronological log/i);
+  assert.match(pickup.saw[2], /series notes.*chronological log/i);
   assert.match(pickup.saw[3], /^proposed c\d+\s*$/);
   const p = pickup.saw[3].trim().slice('proposed '.length);
   for (const how of ['approve', 'reject'])
@@ -1195,14 +1202,12 @@ test('a scheduled run picks up series-level informing notes, taking method advic
   assert.equal((await call('POST', '/api/messages', { instance: id, id: p, how: 'reject', quiet: true })).status, 200);
   const seriesNotes = async () => (await call('GET', `/api/series/${series}/notes`, undefined, bob)).json();
   const request = (await seriesNotes()).find((x: any) => x.id === n);
-  assert.deepEqual([request.id, request.settled.op, request.settled.by], [n, 'aside', ADMIN]);
-  assert.equal(request.settled.see.inst, id);
+  assert.deepEqual([request.id, request.settled], [n, undefined]);
   assert.equal((await call('POST', `${path}/delete`, {})).status, 200);
   const kept = (await seriesNotes()).find((x: any) => x.id === n);
-  assert.deepEqual([kept.id, kept.settled.op, kept.settled.by, kept.settled.see], [n, 'aside', ADMIN, undefined]);
+  assert.deepEqual([kept.id, kept.settled], [n, undefined]);
   const { noteNotices } = await (await call('GET', '/api/status', undefined, bob)).json();
-  const notices = noteNotices.filter(k => k.id === n && k.path === 'Scheduled notes/Rec');
-  assert.deepEqual(notices.map(k => [k.kind, k.text, k.anchor]), [['settled', 'The owner rejected the proposal.', undefined]]);
+  assert.deepEqual(noteNotices.filter((k: any) => k.path === 'Scheduled notes/Rec'), [], 'series notes emit no Waiting on you notices');
   const raw = readFileSync(join(root, 'series', series, 'messages.jsonl'), 'utf8');
   assert.ok(raw.includes(advice), 'series notes survive instance deletion');
 });
