@@ -1148,6 +1148,45 @@ function isMailMessageChild(cols: string[]): boolean {
   return i === cols.length - 3 && cols[i] === 'messages'
 }
 
+function hasCaseInsensitiveDupKeys(rec: Record<string, unknown>): boolean {
+  const seen = new Set<string>()
+  for (const k of Object.keys(rec)) {
+    const lk = k.toLowerCase()
+    if (seen.has(lk)) return true
+    seen.add(lk)
+  }
+  return false
+}
+
+function containsReferenceAttachment(val: unknown, depth = 0): boolean {
+  if (depth > 8 || !val || typeof val !== 'object') return false
+  if (Array.isArray(val)) return val.some(item => containsReferenceAttachment(item, depth + 1))
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (k.toLowerCase() === '@odata.type' && typeof v === 'string' && v.toLowerCase().includes('referenceattachment')) return true
+    if (v && typeof v === 'object' && containsReferenceAttachment(v, depth + 1)) return true
+  }
+  return false
+}
+
+function getAllowedMailAttachmentType(rec: Record<string, unknown>): 'fileAttachment' | 'itemAttachment' | undefined {
+  if (hasCaseInsensitiveDupKeys(rec)) return undefined
+  let raw: unknown
+  for (const [k, v] of Object.entries(rec)) {
+    if (k.toLowerCase() === '@odata.type') {
+      raw = v
+      break
+    }
+  }
+  if (typeof raw !== 'string') return undefined
+  const norm = raw.trim().toLowerCase().replace(/^#/, '')
+  if (norm === 'microsoft.graph.fileattachment') return 'fileAttachment'
+  if (norm === 'microsoft.graph.itemattachment') {
+    if (containsReferenceAttachment(rec)) return undefined
+    return 'itemAttachment'
+  }
+  return undefined
+}
+
 export function extractSemantic(input: ExtractInput): ExtractOutput {
   return extractSemanticWithBody(input).output
 }
@@ -1311,11 +1350,11 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
       }
     } else if (isGraph) {
       const segs = lowerPath.replace(/^\/(?:v1\.0|beta)\//, '').split('/').filter(Boolean)
-      const segCollections = segs.map(s => {
-        let dec = s
-        try { dec = decodeURIComponent(s) } catch {}
-        return dec.toLowerCase().replace(/\(.*$/, '')
+      const segDecoded = segs.map(s => {
+        try { return decodeURIComponent(s).toLowerCase() } catch { return s.toLowerCase() }
       })
+      const segCollections = segDecoded.map(dec => dec.replace(/\(.*$/, ''))
+      const rawLastSeg = segDecoded.at(-1) ?? ''
       const lastSeg = (segCollections.at(-1) ?? '').split('.').pop() ?? ''
       const hasIfMatch = hasStrongIfMatch(input.rawHeaders)
       const eff = input.effectiveMethod
@@ -1355,6 +1394,25 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           coverage: defaultCov,
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
+      } else if (
+        input.isWrite &&
+        eff === 'POST' &&
+        rawLastSeg === 'attachments' &&
+        isMailMessageChild(segCollections) &&
+        fullyIntact &&
+        !structuredJsonParseFailed &&
+        !dupKeys &&
+        obj &&
+        getAllowedMailAttachmentType(obj) !== undefined
+      ) {
+        actions.push({
+          family: 'graph',
+          op: 'graph:mail_attachment',
+          resource: input.sanitizedPath,
+          details: { attachmentType: getAllowedMailAttachmentType(obj), targetDigest: makeTargetDigest() },
+          coverage: defaultCov,
+        })
+        extractStatus = 'complete'
       } else if (
         input.isWrite &&
         eff === 'POST' &&

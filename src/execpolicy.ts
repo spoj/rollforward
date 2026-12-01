@@ -841,7 +841,7 @@ export function findCurrentEpochApproval(
   }
 }
 
-const KNOWN_ALLOWED_GRAPH_OPS = new Set(['graph:draft', 'graph:mail_patch', 'graph:upload_session'])
+const KNOWN_ALLOWED_GRAPH_OPS = new Set(['graph:draft', 'graph:mail_patch', 'graph:mail_attachment', 'graph:upload_session'])
 
 export function stage1(
   safe: SafeRequestProjection,

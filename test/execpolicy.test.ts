@@ -982,6 +982,47 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
   assert.equal(stage1(sendForward.safe).action, 'requireApproval');
   assert.equal(stage1(sendForward.safe).ruleId, 'graph_send_mail');
 
+  // S6b: POST .../messages/:id/attachments -> graph:mail_attachment only for fileAttachment / itemAttachment; reject referenceAttachment & case-dup keys
+  for (const [p, body] of [
+    ['/v1.0/users/alice@demo.test/messages/m1/attachments', { '@odata.type': '#microsoft.graph.fileAttachment', name: 'inv.pdf', contentBytes: 'JVBERg==' }],
+    ['/v1.0/me/mailFolders/drafts/messages/m1/attachments', { '@odata.type': '#microsoft.graph.itemAttachment', name: 'orig.eml', item: { '@odata.type': '#microsoft.graph.message', subject: 'Ref' } }],
+  ] as const) {
+    const d = buildApiRequestDescriptor({
+      connection: 'graph', connectionType: 'graph', method: 'POST',
+      url: new URL(`https://graph.microsoft.com${p}`),
+      headers: { 'content-type': 'application/json' },
+      rawBody: Buffer.from(JSON.stringify(body)), bodyComplete: true,
+    }).descriptor;
+    assert.equal(d.safe.actions[0]?.op, 'graph:mail_attachment', p);
+    assert.equal(stage1(d.safe).action, 'allow', p);
+  }
+  for (const [label, p, body] of [
+    ['referenceAttachment', '/v1.0/users/alice@demo.test/messages/m1/attachments', { '@odata.type': '#microsoft.graph.referenceAttachment', name: 'shared.xlsx', sourceUrl: 'https://contoso.sharepoint.com/x' }],
+    ['nested referenceAttachment', '/v1.0/me/messages/m1/attachments', { '@odata.type': '#microsoft.graph.itemAttachment', item: { attachments: [{ '@odata.type': '#microsoft.graph.referenceAttachment' }] } }],
+    ['missing @odata.type', '/v1.0/me/messages/m1/attachments', { name: 'x.pdf', contentBytes: 'AA==' }],
+    ['case-variant dup @odata.type', '/v1.0/me/messages/m1/attachments', { '@odata.type': '#microsoft.graph.fileAttachment', '@ODATA.TYPE': '#microsoft.graph.referenceAttachment' }],
+    ['dot-prefixed attachments', '/v1.0/me/messages/m1/microsoft.graph.attachments', { '@odata.type': '#microsoft.graph.fileAttachment', name: 'x.pdf' }],
+    ['non-mailbox chats path', '/v1.0/chats/c1/messages/m1/attachments', { '@odata.type': '#microsoft.graph.fileAttachment', name: 'x.pdf' }],
+  ] as const) {
+    const d = buildApiRequestDescriptor({
+      connection: 'graph', connectionType: 'graph', method: 'POST',
+      url: new URL(`https://graph.microsoft.com${p}`),
+      headers: { 'content-type': 'application/json' },
+      rawBody: Buffer.from(JSON.stringify(body)), bodyComplete: true,
+    }).descriptor;
+    assert.equal(stage1(d.safe).action, 'escalate', label);
+    assert.equal(stage1(d.safe).ruleId, 'graph_unknown_write', label);
+  }
+  const attDupExact = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/me/messages/m1/attachments'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from('{"@odata.type":"#microsoft.graph.fileAttachment","@odata.type":"#microsoft.graph.referenceAttachment"}'),
+    bodyComplete: true,
+  }).descriptor;
+  assert.equal(stage1(attDupExact.safe).action, 'deny');
+  assert.equal(stage1(attDupExact.safe).ruleId, 'write_duplicate_json_keys');
+
   const uploadSess = buildApiRequestDescriptor({
     connection: 'graph', connectionType: 'graph', method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/createUploadSession'),
