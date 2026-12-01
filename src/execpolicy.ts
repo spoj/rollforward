@@ -510,7 +510,11 @@ export function validateAndNormalizeApprovalScope(
     explicitHost = obj.host.trim().toLowerCase()
   }
 
-  const foundConn = connection ? ctx.connections?.find(c => c.name === connection) : undefined
+  const foundConn = connection
+    ? ctx.connections?.find(c => c.name === connection)
+    : !site && explicitHost?.endsWith('.rf.internal')
+      ? ctx.connections?.find(c => c.type === 'service' && `${c.name.toLowerCase()}.rf.internal` === explicitHost)
+      : undefined
   const serviceBaseRaw = foundConn?.type === 'service' && typeof foundConn.url === 'string'
     ? (URL.parse(foundConn.url)?.pathname ?? '').replace(/\/$/, '')
     : ''
@@ -540,7 +544,7 @@ export function validateAndNormalizeApprovalScope(
       throw new HttpError(400, 'sharepoint_destructive_write target must be a /_api/ or /_vti_bin/ path')
     }
     if (!site && foundConn?.type === 'service') {
-      const expectedSvcHost = `${connection!.toLowerCase()}.rf.internal`
+      const expectedSvcHost = `${foundConn.name.toLowerCase()}.rf.internal`
       if (explicitHost && explicitHost !== expectedSvcHost) {
         throw new HttpError(400, 'sharepoint_destructive_write host conflicts with service connection')
       }
@@ -551,6 +555,9 @@ export function validateAndNormalizeApprovalScope(
     } else {
       if (!explicitHost) {
         throw new HttpError(400, 'sharepoint_destructive_write requires a valid host')
+      }
+      if (!site && explicitHost.endsWith('.rf.internal') && ctx.connections) {
+        throw new HttpError(400, 'sharepoint_destructive_write .rf.internal host must match a configured service connection')
       }
       host = explicitHost
     }

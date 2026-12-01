@@ -1190,6 +1190,20 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   assert.equal(engine.evaluate(spRemountedDesc, { mode: 'enforce', log: makeApprovedLog(spMountedScope), owner: 'alice@demo.test', workspace: 'w' }).action, 'requireApproval');
   assert.equal(engine.evaluate(spRemountedDesc, { mode: 'enforce', log: makeApprovedLog(spMountedScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_write');
 
+  // Host-only SharePoint proposal naming a configured service .rf.internal host (without explicit connection) MUST resolve upstream base and match runtime digest!
+  const spHostOnlyScope = validateAndNormalizeApprovalScope({
+    action: 'sharepoint_destructive_write', host: 'sp-api.rf.internal',
+    target: "/web/lists/getbytitle('My Docs')/items(7)/recycle()", maxUses: 1,
+  }, { workspace: 'w', connections: spMountedConns });
+  assert.equal(engine.evaluate(spMountedDesc, { mode: 'enforce', log: makeApprovedLog(spHostOnlyScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'sharepoint_destructive_approved');
+  assert.throws(
+    () => validateAndNormalizeApprovalScope({
+      action: 'sharepoint_destructive_write', host: 'unknown-svc.rf.internal',
+      target: '/sites/fin/_api/web/items(7)/recycle()', maxUses: 1,
+    }, { workspace: 'w', connections: spMountedConns }),
+    /service connection/,
+  );
+
   const spMountedIdsScope = validateAndNormalizeApprovalScope({
     action: 'sharepoint_destructive_write', connection: 'sp-api',
     target: '/web/RecycleBin/DeleteByIds', ids: [9], maxUses: 1,
