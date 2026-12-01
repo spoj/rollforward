@@ -954,7 +954,7 @@ test('POST /api/messages dismissAll settles only the caller’s visible unarchiv
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ owners: [adminEmail], members: [bob] }))).status, 200);
   assert.equal((await call('PUT', `/api/series/${s3}/owner`, JSON.stringify({ owner: bob }))).status, 200);
 
-  // Series notes emit zero notices and cannot be settled (400)
+  // Series notes emit zero notices and cannot be settled (400), including on archived unseen series (no archive-state oracle)
   const sn = (await (await postMessage({ series: s1, text: 'Chrono series note' }, b)).json()).id;
   assert.equal((await postMessage({ instance: i1, text: 'Instance advice' }, b)).status, 403);
   assert.equal((await postMessage({ series: s1, id: sn, how: 'taken', text: 'Nope' })).status, 400);
@@ -987,6 +987,8 @@ test('POST /api/messages dismissAll settles only the caller’s visible unarchiv
   assert.equal((await call('PUT', `/api/series/${s3}/owner`, JSON.stringify({ owner: adminEmail }))).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ owners: [adminEmail], members: [] }))).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ archived: true }))).status, 200);
+  // Settling a series note n1 on an archived unseen series returns 400 (never 403/409 archive oracle).
+  assert.equal((await postMessage({ series: s1, id: 'n1', how: 'taken', text: 'Nope' }, b)).status, 400);
 });
 
 test("only the series owner starts a request, its wake and text logged beside that owner's act as a note, though the old server saved the request without the instance that set it", async () => {

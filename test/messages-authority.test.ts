@@ -146,6 +146,15 @@ test('seriesNotesTail caps at count and char budgets while keeping oldest-to-new
   const keptNewest = seriesNotesTail(hugeNewest, 20, 8000);
   assert.deepEqual(keptNewest.shown.map(n => n.seq), [3]);
   assert.equal(keptNewest.omitted, 2);
+
+  // Files path lengths count toward the char budget so attachment-heavy notes do not bypass the cap.
+  const manyFiles = Array.from({ length: 5 }, (_, i) => ({
+    ...entry(i + 1, named, 'note', { text: 'ok', files: Array.from({ length: 40 }, (_, j) => `files/file-${i}-${j}-${'a'.repeat(40)}.csv`) }),
+    id: `n${i + 1}` as const,
+  }));
+  const byFiles = seriesNotesTail(manyFiles, 20, 8000);
+  assert.ok(byFiles.shown.length < 5 && byFiles.shown.length >= 1, 'attachment-heavy notes are capped by char budget');
+  assert.equal(byFiles.omitted, 5 - byFiles.shown.length);
 });
 
 test('pre-upgrade in-flight proposal carrying noteFor nN remains decidable only by the current-epoch owner', () => {
@@ -154,4 +163,9 @@ test('pre-upgrade in-flight proposal carrying noteFor nN remains decidable only 
   assert.equal(decidable(inst, prop, owner, current, []), true);
   assert.equal(decidable(inst, prop, named, current, []), false);
   assert.equal(decidable(inst, prop, owner, { ...current, epoch: 9 }, []), false);
+  assert.equal(decidable(inst, prop, owner, { by: owner, workspace: current.workspace }, []), false);
+  for (const bad of ['n0', 'nope', 'n1x']) {
+    const malformed = entry(2, 'agent', 'comment', { thread: 'c2', ask: 'proposal', noteFor: bad, noteEpoch: 8, authorityOwner: owner, authorityEpoch: 8, text: 'Bad' });
+    assert.equal(decidable(instance([authority(1, 8), malformed]), malformed, owner, current, []), false, `reject malformed noteFor ${bad}`);
+  }
 });

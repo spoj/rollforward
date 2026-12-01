@@ -64,8 +64,8 @@ export function decidable(inst: Pick<Instance, 'id' | 'log' | 'copied'>, e: Entr
   if (!current.by || e.op !== 'comment' || e.by !== 'agent' || (e.ask !== 'proposal' && e.ask !== true) || e.seq <= inst.copied) return false;
   if (by !== current.by) return namedTo(inst.log, inst.copied, by, e, current, 'proposal');
   return currentMessage(inst.log, e, current) && !answered(inst.log, e, inst.log.length, current.by)
-    && (!e.noteFor || (e.noteEpoch === current.epoch && (
-      typeof e.noteFor === 'string' && e.noteFor.startsWith('n')
+    && (!e.noteFor || (typeof current.epoch === 'number' && e.noteEpoch === current.epoch && (
+      typeof e.noteFor === 'string' && /^n[1-9]\d*$/.test(e.noteFor)
         ? true
         : notes.some(n => n.id === e.noteFor && n.anchor?.inst === inst.id && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === e.seq)
     )));
@@ -215,7 +215,8 @@ export function seriesNotesTail<T extends Note>(
   let chars = 0;
   for (let i = series.length - 1; i >= 0 && picked.length < maxCount; i--) {
     const n = series[i];
-    const len = (typeof n.text === 'string' ? n.text.length : 0) + 80;
+    const filesLen = Array.isArray(n.files) ? n.files.reduce((a, f) => a + String(f).length + 14, 0) : 0;
+    const len = (typeof n.text === 'string' ? n.text.length : 0) + filesLen + 80;
     if (picked.length > 0 && chars + len > maxChars) break;
     picked.push(n);
     chars += len;

@@ -16,10 +16,10 @@ import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
 import { authority, logins, ownerOf, runnerAt, sameAuthority } from './logins.ts';
 import { confirm } from './entra.ts';
-import { grants, pruneGrants } from './grants.ts';
+import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
-import { askWaitsOn, binds, conversation, isPerson, openNotes, seriesNotesTail, type Note } from './messages.ts';
+import { askWaitsOn, binds, conversation, isPerson, openNotes, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
@@ -151,7 +151,7 @@ export function seriesConversation(id: string, periods = instances(id), epoch = 
 
 // Messages describe the captured lease, never a later-expanded series selection.
 export function message(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}, seriesOmitted = 0): string {
-  const us = users(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
+  const t = treeView(), us = usersView(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
   const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)], sites = websitesOf(by);
   const offers = new Map(logins(by).flatMap(l => l.offers.map(o => [o.id, o.name])));
   const delegated = (l: string) => l.startsWith('web:') && sites[l.slice(4)] ? `${l} at ${sites[l.slice(4)].url}` : offers.has(l) ? `${l} (${offers.get(l)})` : l;
@@ -162,7 +162,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
       try {
         const s = instance(see.inst);
         if (s.hole) return see.label;
-        return s.seriesId === inst.seriesId ? s.label : `${tree().series[s.seriesId]?.name ?? ''}/${s.label}`.replace(/^\//, '');
+        return s.seriesId === inst.seriesId ? s.label : `${t.series[s.seriesId]?.name ?? ''}/${s.label}`.replace(/^\//, '');
       } catch { return see.label; }
     })();
     return `${i.label}${e.item ? ` ${e.item}${e.ref ? `@${e.ref}` : ''}` : ''}: ${JSON.stringify(e.text)}${see ? `, see ${seeLabel}${see.thread ? ` ${see.thread}` : ''}` : ''}`;
@@ -175,10 +175,29 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
       // Older notes can point at a deleted origin or a series since moved outside the recipient's reach.
       let origin: Instance | undefined;
       try { origin = instance(see.inst); } catch (err) { if (!(err instanceof HttpError) || err.status !== 404) throw err; }
-      const t = tree();
       if (origin && !origin.hole && t.series[origin.seriesId]?.workspace === t.series[inst.seriesId].workspace) label = `${named(t, origin.seriesId)}/${origin.label}`;
     }
     return `the agent of ${label}, run ${e.run}, for ${who(e.runner as string)}`;
+  };
+  const clipNote = (raw: unknown) => {
+    const str = String(raw ?? '');
+    if (str.length <= SERIES_NOTES_TAIL_CHARS) return str;
+    let end = SERIES_NOTES_TAIL_CHARS;
+    const c = str.charCodeAt(end - 1);
+    if (c >= 0xd800 && c <= 0xdbff) end--;
+    return `${str.slice(0, end)}… (truncated; full note in ../.notes/log.jsonl)`;
+  };
+  const noteFiles = (e: Note) => {
+    const fs = Array.isArray(e.files) ? e.files : [];
+    const shown: string[] = [];
+    let chars = 0;
+    for (const f of fs) {
+      const part = `, ../.notes/${f}`;
+      if (shown.length >= 20 || (shown.length > 0 && chars + part.length > 2000)) break;
+      shown.push(part);
+      chars += part.length;
+    }
+    return shown.join('') + (shown.length < fs.length ? `, (+${fs.length - shown.length} more in ../.notes/log.jsonl)` : '');
   };
   const paths = new Map(Object.entries(names).map(([path, id]) => [id, path]));
   // Bound synchronous I/O per prompt, including files that grow while being read. Filter the prompt, not the mounted log.
@@ -214,7 +233,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   const owner = first ? asPerson(by) : null;
   const untickedApproved = first && by && lease.workspace
     ? [...new Set(
-        Object.values(grants())
+        Object.values(grantsView())
           .filter(g => g.state === 'approved' && g.person === by && g.workspace === lease.workspace && Object.hasOwn(sites, g.site) && !ticked.includes(`web:${g.site}`))
           .map(g => g.site),
       )].sort()
@@ -226,7 +245,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : `starting ${k.label}`} at ${k.at}${k.days ? `, then each ${k.days.join(', ')}` : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
     + (outcomes.length ? ` Outcomes on earlier instances: ${outcomes.join('; ')}.` : '')
     + (asks.length ? ` Pending ${asks.length === 1 ? 'reply' : 'replies'}: ${asks.map(({ e, forWho }) => `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, ${JSON.stringify(e.text)}`).join('; ')}.` : '')
-    + (series.length ? ` ${first ? 'Series notes' : 'New series notes'}${seriesOmitted ? ` (latest ${series.length} of ${series.length + seriesOmitted}; older in ../.notes/log.jsonl)` : ''}: ${series.map(e => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${(e.files as string[] | undefined)?.map(f => `, ../.notes/${f}`).join('') ?? ''}${e.request ? ' [request]' : ''}`).join('; ')}.` : '')
+    + (series.length ? ` ${first ? 'Series notes' : 'New series notes'}${seriesOmitted ? ` (latest ${series.length} of ${series.length + seriesOmitted}; older in ../.notes/log.jsonl)` : ''}: ${series.map(e => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(clipNote(e.text))}${noteFiles(e)}${e.request ? ' [request]' : ''}`).join('; ')}.` : '')
     + (here.length ? ` Open notes on this instance: ${here.map(e => `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${files(e).map(f => `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`).join('')}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`).join('; ')}.` : '')
     + (skipped.length ? ` Skipped wake checks before this run: ${skipped.map(s => `${s.count} (${s.since} to ${s.until}${s.lastMessage ? `, last: ${JSON.stringify(s.lastMessage)}` : ''})`).join('; ')}.` : '')
     + ' New log entries:\n'
@@ -292,15 +311,20 @@ function flush(a: Active) {
   if (a.stopped) return;
   const all = seriesConversation(a.inst.seriesId).notes, local = new Set(all.filter(e => e.anchor?.inst === a.inst.id).map(e => e.seq));
   const entries = a.inst.log.filter(e => e.seq > a.sent && (e.by !== 'agent' || e.note));
-  const newSeries = all.filter(e => !e.anchor && e.seq > a.noted);
+  const newSeriesAll = all.filter(e => !e.anchor && e.seq > a.noted);
+  // Never steer a run's own series notes back into itself.
+  const newSeries = newSeriesAll.filter(e => !(e.by === 'agent' && e.run === a.n && (e.see as { inst?: string } | undefined)?.inst === a.inst.id));
   const steerTail = seriesNotesTail(newSeries);
   const freshLocal = openNotes(all, a.inst.id).filter(e => e.seq > a.sent);
   const fresh = [...steerTail.shown, ...freshLocal];
   // What it is told of reaches it at once, notes too.
-  if (!entries.some(told) && !fresh.length) return;
+  if (!entries.some(told) && !fresh.length) {
+    a.noted = newSeriesAll.at(-1)?.seq ?? a.noted;
+    return;
+  }
   const text = message(a.inst, a.n, entries.filter(e => !local.has(e.seq)), false, fresh, a.authority, a.view.names, steerTail.omitted);
   a.sent = entries.at(-1)?.seq ?? a.sent;
-  a.noted = newSeries.at(-1)?.seq ?? a.noted;
+  a.noted = newSeriesAll.at(-1)?.seq ?? a.noted;
   a.texts.set(text, a.sent);
   a.run!.steer(text).catch(err => !a.stopped && finishRun(a, true, String(err)));
 }

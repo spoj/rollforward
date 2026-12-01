@@ -607,11 +607,22 @@ test("a run's first message includes its series' chronological notes tail, each 
   assert.match(message(oct, 9, [], true, tail.shown, undefined, new Map(), tail.omitted), new RegExp(`Series notes: n1, from .+ <${alice}> at [^,]+, "use the new rate", \\.\\./\\.notes/files/rates\\.csv; n2, from the agent of Acme/Bank rec/2026-10, run 3, for .+ <${alice}> at [^,]+, "the bank moved"; n3, from .+ <bob@demo\\.test> at [^,]+, "old news"\\. New log entries:`));
   const truncated = message(oct, 9, [], true, tail.shown.slice(1), undefined, new Map(), 1);
   assert.match(truncated, /Series notes \(latest 2 of 3; older in \.\.\/\.notes\/log\.jsonl\): n2,/);
+  // Individual oversized note text and attachment lists are capped in the prompt (surrogate-safe) with a pointer to ../.notes/log.jsonl.
+  const hugeNote = {
+    seq: 99, at: '2026-10-01T00:00:00Z', by: alice, op: 'note',
+    text: `${'a'.repeat(7999)}😀${'b'.repeat(5000)}`,
+    files: Array.from({ length: 25 }, (_, i) => `files/f${i}.csv`),
+  };
+  const renderedHuge = message(oct, 9, [], true, [hugeNote]);
+  assert.ok(renderedHuge.length < 12000, 'rendered prompt stays bounded for huge newest note');
+  assert.match(renderedHuge, /… \(truncated; full note in \.\.\/\.notes\/log\.jsonl\)"/);
+  assert.match(renderedHuge, /\(\+5 more in \.\.\/\.notes\/log\.jsonl\)/);
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(renderedHuge), 'truncation splits no UTF-16 surrogate pair');
   const read = view(oct).ro.filter(([, at]) => /Bank rec|Close/.test(at));
   assert.deepEqual(read, [[join(book, 'content'), '/work/Acme/Bank rec'], [join(tmp, 'series', 's5', 'content'), '/work/Main/Close']], "series content mounts expose each reachable series' .notes/");
 });
 
-test("a note reaches a run going at once, though it starts none: another person's comment, and a note left on its series", async () => {
+test("a note reaches a run going at once, though it starts none: another person's comment, and a note left on its series (never self-steering own notes)", async () => {
   const { addNote } = await import('../src/messages.ts'), going = make('s8', 'going'), steered: string[] = [];
   const a = { inst: going, n: 1, authority: authority(going), runner: alice, workspace: 'w', view: view(going), sent: going.log.at(-1)!.seq, noted: 0, texts: new Map(), run: { steer: async (t: string) => void steered.push(t) } } as unknown as Active;
   active.set('s8', a);
@@ -620,14 +631,19 @@ test("a note reaches a run going at once, though it starts none: another person'
   addNote(join(tmp, 'series', 's8'), alice, 'note', { text: 'from now on, weekly' });
   const { noted } = await import('../src/waker.ts');
   noted('s8');
+  // A note posted by this same active run does not steer back into itself, while advancing a.noted.
+  addNote(join(tmp, 'series', 's8'), 'agent', 'note', { text: 'my own note for next period', run: 1, runner: alice, see: { inst: going.id, label: going.label } });
+  noted('s8');
+  assert.equal(steered.length, 2, 'own-run series note does not self-steer');
+  assert.equal(a.noted, 2, 'a.noted advances past own-run note');
   for (let i = 0; i < 25; i++) addNote(join(tmp, 'series', 's8'), alice, 'note', { text: `burst ${i + 1}` });
   noted('s8');
   active.delete('s8');
   assert.equal(steered.length, 3);
   assert.match(steered[0], /"by":"bob@demo\.test","op":"comment".*"note":true/);
   assert.match(steered[1], /New series notes: n\d+, from .+ "from now on, weekly"\. New log entries:\n$/);
-  assert.match(steered[2], /New series notes \(latest 20 of 25; older in \.\.\/\.notes\/log\.jsonl\): n7, .*"burst 6".*"burst 25"\. New log entries:\n$/);
-  assert.equal(a.noted, 26);
+  assert.match(steered[2], /New series notes \(latest 20 of 25; older in \.\.\/\.notes\/log\.jsonl\): n8, .*"burst 6".*"burst 25"\. New log entries:\n$/);
+  assert.equal(a.noted, 27);
 });
 
 test('folders deeper than PATH_MAX in .pylib and working/ neither wedge active nor stop deletion and recovery', async () => {

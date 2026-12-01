@@ -1350,7 +1350,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (how === 'withdrawn' ? run?.inst.id !== inst : !!run) throw new HttpError(403, 'a run withdraws its own asks; people approve or reject');
         action = how === 'approve' ? 'signoff' : how === 'withdrawn' ? 'withdraw' : 'reject';
         payload.thread = other;
-      } else action = 'note-state';
+      } else {
+        if (other[0] === 'n') throw new HttpError(400, 'series notes are a chronological log and cannot be settled');
+        action = 'note-state';
+      }
     } else {
       if (payload.id !== undefined) throw new HttpError(400, 'a new message has no id yet');
       if (payload.ask !== undefined && !run) throw new HttpError(403, 'only a run asks or proposes');
@@ -1379,7 +1382,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
   }
   if (action === 'note-state') {
-    if (other[0] === 'n') throw new HttpError(400, 'series notes are a chronological log and cannot be settled');
     const on = instance(id), sid = on.seriesId;
     const s = t.series[sid];
     if (!s) throw new HttpError(404, 'no such series');
@@ -1829,7 +1831,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const who = owner(inst), current = { ...who, workspace: s.workspace };
     const stOf = standingOf(inst), said = new Map(inst.log.flatMap(e => { const st = stOf(e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
-    const on = discussion.notes.filter(n => n.anchor?.inst === inst.id), own = discussion.notes.filter(n => !n.anchor || n.anchor.inst === inst.id);
+    const on = discussion.notes.filter(n => n.anchor?.inst === inst.id);
     return send(res, 200, { doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
       run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], yours: mine.browsers?.yours(by) ?? [] } : null,
@@ -1840,7 +1842,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       answerableAsks: openNow && who.by && by !== who.by
         ? inst.log.filter(e => e.ask === 'question' && askWaitsOn(inst.log, inst.copied, e, current) === by).map(e => e.seq) : [],
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
-      noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(own, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
+      noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(on, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
       held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by)) });
   }
   if (action === 'trace') return send(res, 200, trace(inst));
