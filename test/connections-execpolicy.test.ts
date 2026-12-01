@@ -1067,6 +1067,39 @@ test('R10-2: sensitive query parameters are redacted in persisted call and send 
   const nestedCall = entries.findLast(e => e.op === 'call')!;
   assert.equal(nestedCall.path, '/AP/items?next=[REDACTED]&page=4');
 
-  // Marker must never appear anywhere in persisted instance log
+  // 4. R11: lowercase apikey with UUID value, relative callback query secret, high-entropy path token on service refusal,
+  //    Graph u! share token, and Graph unsupported-resource refusal with ?client_secret=... are all redacted from path AND refused!
+  const apiKeyUuid = '123e4567-e89b-12d3-a456-426614174000';
+  const rApiKey = await sendViaProxy(run, 'erp.rf.internal', 'GET', `/AP/items?apikey=${apiKeyUuid}&next=%2Fcb%3Faccess_token%3D${marker}`, {});
+  assert.equal(rApiKey.status, 200, rApiKey.text);
+  const apiKeyCall = entries.findLast(e => e.op === 'call')!;
+  assert.equal(apiKeyCall.path, '/AP/items?apikey=[REDACTED]&next=[REDACTED]');
+
+  const highEntropySeg = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const rSegRefused = await sendViaProxy(run, 'erp.rf.internal', 'GET', `/GL/${highEntropySeg}`, {});
+  assert.equal(rSegRefused.status, 403);
+  const segCall = entries.findLast(e => e.op === 'call')!;
+  assert.equal(segCall.path, '/GL/[REDACTED:seg]');
+  assert.equal(String(segCall.refused).includes(highEntropySeg), false, 'high-entropy path segment must not leak into call.refused');
+
+  const graphRun = makeRun(['m365:mail:alice@demo.test']);
+  const rGraphRefused = await sendViaProxy(graphRun.run, 'graph.microsoft.com', 'GET', `/v1.0/users?client_secret=${marker}&page=1`, {});
+  assert.equal(rGraphRefused.status, 403);
+  const graphRefusedCall = graphRun.entries.findLast(e => e.op === 'call')!;
+  assert.equal(graphRefusedCall.path, '/v1.0/users?client_secret=[REDACTED]&page=1');
+  assert.equal(String(graphRefusedCall.refused).includes(marker), false, 'Graph refusal must not echo secret query value');
+
+  const shareTok = 'u!' + Buffer.from(`https://share.test/anyone-secret?sig=${marker}`).toString('base64url');
+  const rShareRefused = await sendViaProxy(graphRun.run, 'graph.microsoft.com', 'GET', `/v1.0/shares/${shareTok}/site/drive`, {});
+  assert.equal(rShareRefused.status, 403);
+  const shareCall = graphRun.entries.findLast(e => e.op === 'call')!;
+  assert.equal(shareCall.path, '/v1.0/shares/[REDACTED:seg]/site/drive');
+  assert.equal(String(shareCall.refused).includes(shareTok), false, 'Graph u! share token must not leak into call.refused');
+
+  // Markers must never appear anywhere in persisted instance logs
   assert.equal(JSON.stringify(entries).includes(marker), false, 'secret query value must never be persisted in log.jsonl');
+  assert.equal(JSON.stringify(entries).includes(apiKeyUuid), false, 'UUID apikey value must never be persisted in log.jsonl');
+  assert.equal(JSON.stringify(entries).includes(highEntropySeg), false, 'high-entropy path token must never be persisted in log.jsonl');
+  assert.equal(JSON.stringify(graphRun.entries).includes(marker), false, 'Graph secret query value must never be persisted in log.jsonl');
+  assert.equal(JSON.stringify(graphRun.entries).includes(shareTok), false, 'Graph share token must never be persisted in log.jsonl');
 });

@@ -4,6 +4,7 @@ import { token } from '../entra.ts';
 import { logins, saveLogin, type Offer } from '../logins.ts';
 import { isValidEmailDomain } from '../extract.ts';
 import { encodeGraphPathPart as encodePart } from '../shared/classify.ts';
+import { redactAuditTarget, sanitizePath } from '../shared/redact.ts';
 import type { MailRecipients, Request, Type } from '../connections.ts';
 
 // Microsoft Graph, as the runner, as far as the instance's ticks reach: /me/… or /users/ADDRESS/… for a mailbox's messages and
@@ -197,31 +198,31 @@ function mime(body: Buffer | undefined, box: string, bare: string): MailRecipien
 // Location for a validated file's content without a SharePoint site. Each redirect grants only the exact URL.
 async function check(runner: string, ticks: string[], { method, url, headers, json, body: raw }: Request, checkpoint: () => void): Promise<{ offer: string; redirect?: string | true; pathname: string; mailRecipients?: MailRecipients; fileExists?: boolean }> {
   const [, ver] = /^\/(v1\.0|beta)\//.exec(url.pathname) ?? [];
-  if (!ver) throw new HttpError(403, `${url.pathname}: Microsoft Graph, under /v1.0/ or /beta/`);
+  if (!ver) throw new HttpError(403, `${sanitizePath(url.pathname)}: Microsoft Graph, under /v1.0/ or /beta/`);
   // Neither another method in a header, nor a Prefer that redeems a sharing link, which grants the runner access.
   if (Object.keys(headers).some(h => /^(?:x-http-method|x-method-override)/i.test(h)) || /redeemsharinglink/i.test(String(headers.prefer ?? ''))) throw new HttpError(403, 'no X-HTTP-Method header, and no Prefer that redeems a sharing link');
   const rawBare = url.pathname.slice(ver.length + 1);
   let segments: string[];
   try { segments = rawBare.split('/').slice(1).map(s => decodeURIComponent(s)); }
-  catch { throw new HttpError(403, `${rawBare}: invalid path encoding`); }
+  catch { throw new HttpError(403, `${sanitizePath(rawBare)}: invalid path encoding`); }
   // Each part a name, as the checks below read it: none empty, as a trailing / makes, and none holding / or \, control characters, or . or ..,
   // as %2F, %5C and %2E%2E decode to, which Graph may read as more parts.
-  if (segments.some(s => !s || /[/\\\x00-\x1f\x7f]/.test(s) || s === '.' || s === '..')) throw new HttpError(403, `${rawBare}: each part of the path is a name, none empty, with no / or \\ in it, nor . or ..`);
-  const bare = `/${segments.map(encodePart).join('/')}`, path = bare + url.search;
+  if (segments.some(s => !s || /[/\\\x00-\x1f\x7f]/.test(s) || s === '.' || s === '..')) throw new HttpError(403, `${sanitizePath(rawBare)}: each part of the path is a name, none empty, with no / or \\ in it, nor . or ..`);
+  const bare = `/${segments.map(encodePart).join('/')}`, safeBare = sanitizePath(bare), path = bare + url.search;
   // /me is the runner, and mailFolders('inbox') is mailFolders.
   const segs = segments[0].toLowerCase() === 'me' ? ['users', runner, ...segments.slice(1)] : segments;
   const [rawTop, id = '', rawPart = ''] = segs.map(s => s.replace(/\(.*$/, '')), top = rawTop.toLowerCase(), part = rawPart.toLowerCase();
   const resources = segs.join('/').split(':', 1)[0].split('/');
-  if (resources.some(s => /(^|\.)(me|users|sites|drives|shares|items)\(/i.test(s))) throw new HttpError(403, `${bare}: name resources as /drives/ID or /items/ID, not with (...)`);
+  if (resources.some(s => /(^|\.)(me|users|sites|drives|shares|items)\(/i.test(s))) throw new HttpError(403, `${safeBare}: name resources as /drives/ID or /items/ID, not with (...)`);
   // An action by its last dotted part, as Graph takes it qualified or not: send, graph.send and microsoft.graph.send alike.
   const write = method !== 'GET', actions = segs.map(s => s.replace(/\(.*$/, '').split('.').pop()!.toLowerCase()), action = actions.at(-1);
   // A link, an invitation, a permission, a mailbox's rule, a subscription's webhook or a label's change shares what is ticked, now or
   // as it comes; a OneNote copy puts it where its body says, which no tick covers.
-  if (write && actions.some(a => ['createlink', 'invite', 'grant', 'permissions', 'messagerules', 'subscriptions', 'assignsensitivitylabel'].includes(a))) throw new HttpError(403, `${bare} would share it: nothing is shared, past the ticks or within them`);
-  if (write && actions.some(a => ['copynotebook', 'copytonotebook', 'copytosection', 'copytosectiongroup'].includes(a))) throw new HttpError(403, `${bare} would copy it where no tick reaches`);
+  if (write && actions.some(a => ['createlink', 'invite', 'grant', 'permissions', 'messagerules', 'subscriptions', 'assignsensitivitylabel'].includes(a))) throw new HttpError(403, `${safeBare} would share it: nothing is shared, past the ticks or within them`);
+  if (write && actions.some(a => ['copynotebook', 'copytonotebook', 'copytosection', 'copytosectiongroup'].includes(a))) throw new HttpError(403, `${safeBare} would copy it where no tick reaches`);
   const mailbox = top === 'users' && (part === 'messages' || part === 'mailfolders' || (write && actions[2] === 'sendmail'));
   const body = headers['transfer-encoding'] !== undefined || Number(headers['content-length'] ?? 0) > 0, object = typeof json === 'object' && json !== null;
-  if (write && body && !object && !mailbox && !(method === 'PUT' && action === 'content')) throw new HttpError(403, `${bare}: a write's body is a JSON object, but a file's content, with PUT …/content, or mail as MIME`);
+  if (write && body && !object && !mailbox && !(method === 'PUT' && action === 'content')) throw new HttpError(403, `${safeBare}: a write's body is a JSON object, but a file's content, with PUT …/content, or mail as MIME`);
   let offer: string | undefined, mail = false, redirect: string | true | undefined;
   let mailRecipients: MailRecipients | undefined;
   let fileExists: boolean | undefined;
@@ -233,9 +234,9 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     offer = `m365:mail:${id.toLowerCase()}`;
     mail = true;
     let mimeRecips: MailRecipients | undefined;
-    if (write && body && !object) mimeRecips = mime(String(headers['content-type']).toLowerCase().startsWith('text/plain') ? raw : undefined, id.toLowerCase(), bare);
+    if (write && body && !object) mimeRecips = mime(String(headers['content-type']).toLowerCase().startsWith('text/plain') ? raw : undefined, id.toLowerCase(), safeBare);
     const said = [json, ...keyed(json, 'message')].flatMap(m => [...keyed(m, 'from'), ...keyed(m, 'sender')]), at = (x: unknown) => keyed(x, 'emailaddress').flatMap(e => keyed(e, 'address'));
-    if (said.some(x => !at(x).length || at(x).some(a => String(a).toLowerCase() !== id.toLowerCase()))) throw new HttpError(403, `${bare}: mail from ${id} goes out as ${id}`);
+    if (said.some(x => !at(x).length || at(x).some(a => String(a).toLowerCase() !== id.toLowerCase()))) throw new HttpError(403, `${safeBare}: mail from ${id} goes out as ${id}`);
     if (write && (action === 'sendmail' || action === 'forward')) {
       mailRecipients = mimeRecips ?? (object ? extractJsonMailRecipients(json, { allowTopLevelWithMessage: action === 'forward' }) : { domains: [], count: 0, complete: false });
     } else if (write && action === 'send') {
@@ -288,33 +289,33 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     // A share's site and list are the whole site and library its item is in, past what is ticked.
     // A drive's own search, recent, sharedWithMe and following list other drives' items too; a search under its root stays in it.
     const idx = top === 'sites' && part === 'drives' ? 4 : part === 'drive' ? 3 : 2, of = segs[idx] ?? '';
-    if (top !== 'shares' && /(^|\.)(search|recent|sharedwithme|following)(\(|$)/i.test(of)) throw new HttpError(403, `${bare}: a drive's ${of.replace(/\(.*$/, '')} lists other drives' items too; search under its root, as /drives/ID/root/search(q='...')`);
+    if (top !== 'shares' && /(^|\.)(search|recent|sharedwithme|following)(\(|$)/i.test(of)) throw new HttpError(403, `${safeBare}: a drive's ${of.replace(/\(.*$/, '')} lists other drives' items too; search under its root, as /drives/ID/root/search(q='...')`);
     // An item by its own id, not as a child of a ticked one.
-    if (actions.some((a, k) => a === 'children' && k < actions.length - 1) || segs.some(s => /(^|\.)children\(./i.test(s))) throw new HttpError(403, `${bare}: name an item by its own id, as /drives/ID/items/ITEM, not under another's children`);
-    if (actions[idx] === 'items' && !segs[idx + 1]) throw new HttpError(403, `${bare}: name an item by its own id, as /drives/ID/items/ITEM`);
-    if (top === 'shares' && !['', 'driveitem', 'root', 'items', 'listitem'].includes(part)) throw new HttpError(403, `${bare}: a share is read through its driveItem, root or items, not its ${rawPart}, which reaches past what is ticked`);
+    if (actions.some((a, k) => a === 'children' && k < actions.length - 1) || segs.some(s => /(^|\.)children\(./i.test(s))) throw new HttpError(403, `${safeBare}: name an item by its own id, as /drives/ID/items/ITEM, not under another's children`);
+    if (actions[idx] === 'items' && !segs[idx + 1]) throw new HttpError(403, `${safeBare}: name an item by its own id, as /drives/ID/items/ITEM`);
+    if (top === 'shares' && !['', 'driveitem', 'root', 'items', 'listitem'].includes(part)) throw new HttpError(403, `${safeBare}: a share is read through its driveItem, root or items, not its ${rawPart}, which reaches past what is ticked`);
     const { item, exists } = await located(runner, addressed(`/${segs.map(encodePart).join('/')}`), checkpoint);
     if (write && method === 'PUT' && action === 'content') fileExists = exists;
     offer = await covering(runner, ticks, item.parentReference.driveId, item.id, item.parentReference.id, checkpoint);
-    if (!offer) throw new HttpError(403, `${bare} is in no folder, file or SharePoint site ticked for this instance`);
+    if (!offer) throw new HttpError(403, `${safeBare} is in no folder, file or SharePoint site ticked for this instance`);
     const site = (await siteOf(runner, item.parentReference.driveId, checkpoint)).split(',')[0];
     redirect = site ? `https://${site}` : !write && action === 'content' ? true : undefined;
   } else if (top === 'sites') {
     needs(!write ? 'Sites.Read.All' : part === 'drives' ? 'Files.ReadWrite.All' : 'Sites.ReadWrite.All', `${write ? 'write' : 'read'} SharePoint sites`);
-    if (segments.some(s => /(^|\.)getbypath\(/i.test(s))) throw new HttpError(403, `${bare}: getByPath reaches any site by its path; read the ticked one by its id`);
-    if (actions[2] === 'sites') throw new HttpError(403, `${bare}: a site's subsites are ticked by themselves`);
-    if (actions.slice(3).some(a => a === 'drive' || a === 'drives')) throw new HttpError(403, `${bare}: read a library's files through /drives/ID or /sites/ID/drives/ID`);
+    if (segments.some(s => /(^|\.)getbypath\(/i.test(s))) throw new HttpError(403, `${safeBare}: getByPath reaches any site by its path; read the ticked one by its id`);
+    if (actions[2] === 'sites') throw new HttpError(403, `${safeBare}: a site's subsites are ticked by themselves`);
+    if (actions.slice(3).some(a => a === 'drive' || a === 'drives')) throw new HttpError(403, `${safeBare}: read a library's files through /drives/ID or /sites/ID/drives/ID`);
     offer = `m365:site:${id}`;
-  } else throw new HttpError(403, `the graph connection reaches mailboxes, and folders, files and SharePoint sites ticked for this instance, not ${path}`);
+  } else throw new HttpError(403, `the graph connection reaches mailboxes, and folders, files and SharePoint sites ticked for this instance, not ${redactAuditTarget(path)}`);
   // A link, an invitation, a permission or a mailbox's rule shares what is ticked, now or as it comes.
   if (write && !mail) {
     // A move, a copy or a restore names its folder in the body, which a tick covers too.
     const tos = keyed(json, 'parentreference');
-    if (tos.length > 1 || tos.some(t => keyed(t, 'path').length || keyed(t, 'id').length !== 1 || keyed(t, 'driveid').length > 1)) throw new HttpError(403, `${bare}: name the folder by its parentReference's id, and driveId for another drive, each once`);
+    if (tos.length > 1 || tos.some(t => keyed(t, 'path').length || keyed(t, 'id').length !== 1 || keyed(t, 'driveid').length > 1)) throw new HttpError(403, `${safeBare}: name the folder by its parentReference's id, and driveId for another drive, each once`);
     if (tos.length) {
       const [to] = keyed(tos[0], 'id'), drive = keyed(tos[0], 'driveid')[0] ?? (await graph(runner, `${method === 'PATCH' ? bare : bare.replace(/\/[^/]+$/, '')}?$select=parentReference`, checkpoint)).parentReference.driveId;
       const folder = await graph(runner, `/drives/${encodeURIComponent(drive)}/items/${encodeURIComponent(to)}?$select=id,parentReference`, checkpoint);
-      if (!await covering(runner, ticks, folder.parentReference.driveId, folder.id, folder.parentReference.id, checkpoint)) throw new HttpError(403, `${bare} would put it in a folder no tick covers`);
+      if (!await covering(runner, ticks, folder.parentReference.driveId, folder.id, folder.parentReference.id, checkpoint)) throw new HttpError(403, `${safeBare} would put it in a folder no tick covers`);
     }
   }
   return { offer, redirect, pathname: `/${ver}${bare}`, ...(mailRecipients && { mailRecipients }), ...(fileExists !== undefined && { fileExists }) };
@@ -391,7 +392,7 @@ async function located(email: string, at: string, checkpoint: () => void, isFall
 // else about the drive, such as a search across it.
 function addressed(path: string): string {
   const m = /^(\/(?:drives|shares)\/[^/]+|\/sites\/[^/]+\/drives\/[^/]+|\/(?:users|sites)\/[^/]+\/drive(?=\/|$))(\/(?:root|driveItem|items\/[^/:]+)(?::[^:]*:?)?)?/i.exec(path);
-  if (!m) throw new HttpError(403, `${path}: invalid files path`);
+  if (!m) throw new HttpError(403, `${sanitizePath(path)}: invalid files path`);
   return m[1] + (m[2]?.replace(/(:[^:]*[^:])$/, '$1:') ?? (/^\/shares\//i.test(m[1]) ? '/driveItem' : '/root'));
 }
 

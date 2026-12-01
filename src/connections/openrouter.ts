@@ -2,6 +2,7 @@ import type { IncomingHttpHeaders } from 'node:http';
 import { calculateCost } from '@earendil-works/pi-ai/models';
 import { OPENROUTER_CLASSIFIER_MODELS, OPENROUTER_IMAGE_MODELS, OPENROUTER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models';
 import { HttpError } from '../store.ts';
+import { sanitizePath } from '../shared/redact.ts';
 import type { Request } from '../connections.ts';
 
 // OpenRouter, any model and any request, with the server's key or its runner's own, one of the server's own connections
@@ -28,7 +29,7 @@ export function maxTokensCap(): number {
 
 export function check({ method, url, json, body }: Request): unknown {
   if (!body?.length) return undefined;
-  if (typeof json !== 'object' || json === null) throw new HttpError(403, `${method} ${url.pathname}: its body is a JSON object, sent as application/json, which goes on asking only for providers that don't collect its data`);
+  if (typeof json !== 'object' || json === null) throw new HttpError(403, `${method} ${sanitizePath(url.pathname)}: its body is a JSON object, sent as application/json, which goes on asking only for providers that don't collect its data`);
   const out: Record<string, unknown> = { ...json, provider: { ...json.provider, data_collection: 'deny' } };
   const cap = maxTokensCap();
   if (cap) {
