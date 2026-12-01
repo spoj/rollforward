@@ -10,13 +10,14 @@ import { pipeline } from 'node:stream/promises';
 import { HttpError, instance, openFile, replaceReadOnly, type Instance } from './store.ts';
 import { lender, loginGeneration, logins, personDir, saveLogin, seal, secret, signOut, use, type Trace } from './logins.ts';
 import { getDomain } from 'tldts';
-import { checkHost, covers, except, letIn, reached, resolvesInternal, serverCall, setLetIn } from './connections.ts';
+import { checkHost, covers, except, instanceAuthorityContext, letIn, reached, resolvesInternal, serverCall, setLetIn } from './connections.ts';
 import { answer, model } from './connections/openrouter.ts';
+import { recordCost } from './costs.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, forgetGrants, unapproved } from './grants.ts';
-import { act, changes, readJson, readLines, replaceFile, rfDir, tree } from './system.ts';
+import { act, changes, readJson, readLines, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
+import { compactDecision, computeProjectionHash, resolveExecPolicyMode, shouldObserveAllWrites, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { REDACT_V } from './redact.ts';
 
@@ -1372,12 +1373,13 @@ export async function drainBrowserJudgments(ms = 5_000): Promise<void> {
 }
 
 // Post-publish observe-only policy evaluation: reads the verified published http.jsonl (never mutating it,
-// never comparing container vs server clocks), runs Stage 1 + optional Stage-2 `decide` on `escalate` entries,
-// and writes `<id>.policy.json` sidecar beside `<manifestsDir>/<inst>/<id>.json`.
+// never comparing container vs server clocks), runs Stage 1 + optional Stage-2 `decide` on `escalate` entries
+// (and, when `observeAllWrites` is enabled in observe mode, on non-denied writes deduped per session by `projHash`
+// when `payloadSensitive < 0.5`), and writes `<id>.policy.json` sidecar beside `<manifestsDir>/<inst>/<id>.json`.
 export async function judgeBrowserSession(
   inst: Instance,
   manifest: BrowserAuditManifest,
-  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string } = {},
+  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string; observeAllWrites?: boolean } = {},
 ): Promise<BrowserPolicySidecar | undefined> {
   if (isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
@@ -1386,7 +1388,14 @@ export async function judgeBrowserSession(
 
   const decide = opts.decide ?? defaultBrowserDecide;
   const deadlineMs = opts.deadlineMs ?? defaultBrowserDecideDeadlineMs;
-  const task = opts.task ?? `${tree().series[inst.seriesId]?.name ?? inst.seriesId}/${inst.label} run ${manifest.run} (${manifest.site})`;
+  const t = treeView();
+  const seriesObj = inst.seriesId ? t.series[inst.seriesId] : undefined;
+  const task = opts.task ?? `${seriesObj?.name ?? inst.seriesId}/${inst.label} run ${manifest.run} (${manifest.site})`;
+  const authority = decide ? instanceAuthorityContext(inst, manifest.email ?? '') : undefined;
+  const observeAll = opts.observeAllWrites ?? (
+    shouldObserveAllWrites()
+    && resolveExecPolicyMode({ workspaceId: seriesObj?.workspace, seriesId: inst.seriesId || undefined }) === 'observe'
+  );
 
   const sidecar: BrowserPolicySidecar = {
     version: 1,
@@ -1406,6 +1415,25 @@ export async function judgeBrowserSession(
   };
   let anyEvaluated = false;
   let stage2Calls = 0;
+  const seenByProjHash = new Map<string, BrowserDecideVerdict>();
+
+  const recordBrowserStage2Cost = (verdict: BrowserDecideVerdict) => {
+    const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
+    const estimated = verdict.estimated === true;
+    if (!(cost > 0 || estimated)) return;
+    if (!manifest.email || !(manifest.run > 0)) return;
+    try {
+      recordCost({
+        at: new Date().toISOString(),
+        service: 'openrouter',
+        inst: inst.id,
+        run: manifest.run,
+        person: manifest.email,
+        cost,
+        ...(estimated && { estimated: true }),
+      });
+    } catch {}
+  };
 
   for (const line of res.buf.toString('utf8').split('\n')) {
     if (isInstanceDeleted(inst)) return undefined;
@@ -1418,17 +1446,42 @@ export async function judgeBrowserSession(
     if (!isV2 || !isWrite || entry.blocked) continue;
 
     const safe = entry as unknown as SafeRequestProjection;
+    const projHash = computeProjectionHash(safe);
     const decision = stage1(safe, undefined, { mode: 'observe' });
-    const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision(decision);
+    const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision({ ...decision, projHash });
 
-    if (decision.action === 'escalate' && decide && stage2Calls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
-      if (isInstanceDeleted(inst)) return undefined;
-      stage2Calls++;
-      compact.stage2 = await decide(
-        { decisionId: decision.decisionId, ruleId: decision.ruleId, task, req: safe },
-        AbortSignal.timeout(deadlineMs),
-      ).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }));
-      if (isInstanceDeleted(inst)) return undefined;
+    const isObserveAllWrite = observeAll && decision.action !== 'escalate' && decision.action !== 'deny';
+    if (decide && (decision.action === 'escalate' || isObserveAllWrite)) {
+      if (isObserveAllWrite && seenByProjHash.has(projHash)) {
+        compact.stage2 = seenByProjHash.get(projHash)!;
+      } else if (stage2Calls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
+        if (isInstanceDeleted(inst)) return undefined;
+        stage2Calls++;
+        let failed = false;
+        const verdict = await decide(
+          {
+            decisionId: decision.decisionId,
+            ruleId: decision.ruleId,
+            stage1Action: decision.action,
+            projHash,
+            task,
+            authority,
+            req: safe,
+          },
+          AbortSignal.timeout(deadlineMs),
+        ).catch(() => {
+          failed = true;
+          return { action: 'deny' as const, reason: 'stage2_error' };
+        });
+        if (isInstanceDeleted(inst)) return undefined;
+        compact.stage2 = verdict;
+        if (!failed) {
+          recordBrowserStage2Cost(verdict);
+          if (isObserveAllWrite && (verdict.payloadSensitive === undefined || verdict.payloadSensitive < 0.5)) {
+            seenByProjHash.set(projHash, verdict);
+          }
+        }
+      }
     }
 
     anyEvaluated = true;
@@ -1440,7 +1493,7 @@ export async function judgeBrowserSession(
 
     if (typeof entry.n === 'number') sidecar.decisions[String(entry.n)] = compact;
 
-    if (compact.action !== 'allow' && sidecar.flagged.length < 32) {
+    if ((compact.action !== 'allow' || compact.stage2?.action === 'deny') && sidecar.flagged.length < 32) {
       const op = Array.isArray(entry.actions) && (entry.actions as any[])[0]?.op
         ? String((entry.actions as any[])[0].op)
         : String(entry.effectiveMethod ?? entry.method);

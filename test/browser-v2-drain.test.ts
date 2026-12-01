@@ -257,6 +257,7 @@ const {
   readBrowserAudit,
   readBrowserAuditShot,
   reap,
+  setBrowserDecide,
   viewActivity,
 } = await import('../src/browsers.ts');
 
@@ -943,4 +944,138 @@ test('A2-13 & A2-19: resuming phase=published generates missing policy sidecar, 
   assert.equal(stalled?.status, 0);
   assert.equal(stalled?.incomplete, true);
   assert.equal(stalled?.liveAtEnd, true);
+});
+
+test('browser judgeBrowserSession observeAllWrites: per-session projHash dedup for low-sensitivity writes, no dedup for payload-sensitive writes, owner provenance, and cost logging', async () => {
+  const { syncCosts } = await import('../src/costs.ts');
+  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
+
+  const inst = makeInst('observe-all-browser');
+  inst.append(ALICE, 'comment', { text: 'Owner rule: sync telemetry and post approved journals.' });
+  inst.append('agent', 'comment', { text: 'Agent note: should NEVER appear in authority.' });
+
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  const sess = remoteSessions.get(id)!;
+
+  sess.http = [
+    // 1 & 2: Two low-sensitivity telemetry POSTs with different numeric IDs -> same projHash -> only 1 Stage-2 call!
+    {
+      n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+      t: '2026-12-01T15:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/api/telemetry/101', url: 'https://erp.example.com/api/telemetry/101',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { event: 'string' },
+      prefixBytes: 24, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/telemetry/101', coverage: 'complete' }],
+      status: 204, dispatch: 'dispatched',
+    },
+    {
+      n: 2, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 2,
+      t: '2026-12-01T15:00:02Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/api/telemetry/202', url: 'https://erp.example.com/api/telemetry/202',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { event: 'string' },
+      prefixBytes: 24, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/telemetry/202', coverage: 'complete' }],
+      status: 204, dispatch: 'dispatched',
+    },
+    // 3 & 4: Two payload-sensitive E1 writes (requireApproval) -> payloadSensitive=0.92 -> NOT collapsed, both judged!
+    {
+      n: 3, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 3,
+      t: '2026-12-01T15:00:03Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/jderest/v2/formservice', url: 'https://erp.example.com/jderest/v2/formservice',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { formName: 'string', action: 'string' },
+      prefixBytes: 42, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'e1-ais', op: 'formservice:W', resource: 'P0911_W0911A', details: { formName: 'P0911_W0911A', action: 'W' }, coverage: 'complete' }],
+      status: 200, dispatch: 'dispatched',
+    },
+    {
+      n: 4, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 4,
+      t: '2026-12-01T15:00:04Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/jderest/v2/formservice', url: 'https://erp.example.com/jderest/v2/formservice',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { formName: 'string', action: 'string' },
+      prefixBytes: 42, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'e1-ais', op: 'formservice:W', resource: 'P0911_W0911A', details: { formName: 'P0911_W0911A', action: 'W' }, coverage: 'complete' }],
+      status: 200, dispatch: 'dispatched',
+    },
+    // 5: Stage-1 deny (dupKeys) -> MUST NOT invoke Stage 2 even under observeAllWrites!
+    {
+      n: 5, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 5,
+      t: '2026-12-01T15:00:05Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/api/dup', url: 'https://erp.example.com/api/dup',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      dupKeys: true, prefixBytes: 18, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/dup', coverage: 'complete' }],
+      status: 200, dispatch: 'dispatched',
+    },
+    // 6: Stage-1 allow write that Stage 2 denies -> appears in sidecar.flagged!
+    {
+      n: 6, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 6,
+      t: '2026-12-01T15:00:06Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/api/export-all', url: 'https://erp.example.com/api/export-all',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { scope: 'string' },
+      prefixBytes: 18, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/export-all', coverage: 'complete' }],
+      status: 200, dispatch: 'dispatched',
+    },
+  ];
+
+  writeFileSync(join(rfDir(), 'execpolicy-scopes.json'), JSON.stringify({ observeAllWrites: true }));
+  reloadExecPolicyConfig({ strict: true });
+
+  const calls: any[] = [];
+  const prevCostsCount = syncCosts().filter(c => !('by' in c) && c.inst === inst.id && c.run === 1).length;
+  setBrowserDecide(async q => {
+    calls.push(q);
+    if (q.req.path.startsWith('/api/telemetry/')) {
+      return { action: 'allow', reason: 'systemone:allow', model: 'typesafe/jev-1.14', pAllow: 0.96, confidence: 0.92, payloadSensitive: 0.05, cost: 0.000019 };
+    }
+    if (q.req.path === '/jderest/v2/formservice') {
+      return { action: 'deny', reason: 'systemone:deny', model: 'typesafe/jev-1.14', pAllow: 0.12, confidence: 0.76, payloadSensitive: 0.92, cost: 0.000021 };
+    }
+    return { action: 'deny', reason: 'systemone:deny unexpected export', model: 'typesafe/jev-1.14', pAllow: 0.08, confidence: 0.84, payloadSensitive: 0.88, cost: 0.000020 };
+  });
+
+  try {
+    await b.close('erp');
+    await drainBrowserJudgments();
+  } finally {
+    setBrowserDecide(undefined);
+    rmSync(join(rfDir(), 'execpolicy-scopes.json'), { force: true });
+    reloadExecPolicyConfig({ strict: true });
+  }
+
+  // 4 total Stage-2 calls: 1 telemetry (deduped across n=1 & n=2), 2 E1 writes (payloadSensitive=0.92 not deduped), 1 export-all; 0 for dupKeys deny!
+  assert.equal(calls.length, 4, `expected 4 Stage-2 calls, got ${calls.length}`);
+  assert.equal(calls.filter(c => c.req.path.startsWith('/api/telemetry/')).length, 1, 'telemetry writes deduped by projHash');
+  assert.equal(calls.filter(c => c.req.path === '/jderest/v2/formservice').length, 2, 'payload-sensitive writes NOT collapsed');
+  assert.equal(calls.some(c => c.req.path === '/api/dup'), false, 'Stage-1 deny never hits Stage 2');
+
+  // Owner-only provenance verified (owner comment included, agent comment excluded)
+  for (const c of calls) {
+    assert.ok(typeof c.projHash === 'string' && /^[a-f0-9]{16}$/.test(c.projHash));
+    assert.deepEqual(c.authority?.ownerInstructions, ['Owner rule: sync telemetry and post approved journals.']);
+  }
+
+  const sidecarPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`);
+  const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
+  assert.equal(sidecar.totalWrites, 6);
+  assert.equal(sidecar.decisions['1'].projHash, sidecar.decisions['2'].projHash);
+  assert.deepEqual(sidecar.decisions['2'].stage2, sidecar.decisions['1'].stage2, 'deduped entry inherits cached stage2 verdict');
+  assert.equal(sidecar.decisions['5'].stage2, undefined, 'Stage-1 deny has no stage2 verdict');
+  assert.ok(sidecar.flagged.some((f: any) => f.n === 6 && f.stage2?.action === 'deny'), 'Stage-2 deny on allow write surfaces in flagged');
+
+  // Exactly 4 billable per-run cost records written (deduped entry #2 not double-billed!)
+  const newCosts = syncCosts().filter(c => !('by' in c) && c.inst === inst.id && c.run === 1);
+  assert.equal(newCosts.length - prevCostsCount, 4, 'only actual Stage-2 calls billed to costs.jsonl');
 });

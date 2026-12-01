@@ -130,4 +130,4 @@ Approvals must be signed by the series owner in the current authority epoch and 
 
 ## Browser sessions
 
-Browser sessions (`rollforward-browser`) carry no inline policy hook. Policy evaluation runs on the RollForward host after session drain/publish (observe-only), never mutating the browser HTTP log.
+Browser sessions (`rollforward-browser`) carry no inline policy hook. Policy evaluation (`judgeBrowserSession`) runs on the RollForward host after session drain/publish (observe-only), never mutating the browser HTTP log. Every evaluated browser write records `projHash` in `<id>.policy.json`, passes owner-only `authority` context to Stage 2, and records billable Stage-2 costs onto the run in `.rf/costs.jsonl`. When `.rf/execpolicy-scopes.json` sets `"observeAllWrites": true` and the series' effective mode is `observe`, Stage-1 `allow` and `requireApproval` browser writes also run Stage 2 (bounded by `MAX_STAGE2_JUDGMENTS_PER_SESSION = 32` and deduplicated per session by `projHash` whenever `payloadSensitive < 0.5`, while payload-sensitive writes and Stage-1 escalations are never collapsed).
