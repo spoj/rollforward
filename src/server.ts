@@ -2009,7 +2009,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (action === 'signoff' || action === 'close') {
         if (action === 'close') mustOwnSeries(before.who, inst.seriesId, 'close it, making it the record');
         if (before.mine) throw new HttpError(409, 'wait for the run to end');
-        if (action === 'close' && hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
       }
       const { thread, text, approved } = payload;
       const target = action === 'signoff' || action === 'reject' ? commentAt(inst.log, thread) : undefined;
@@ -2594,7 +2593,7 @@ process.on('SIGHUP', () => {
     console.error('execpolicy config reload failed; keeping previous config:', (e as Error).message);
   }
 });
-let browserReap: { closed?: Promise<unknown>; stop(): void } | undefined;
+let browserReap: Awaited<ReturnType<typeof startBrowserReap>> | undefined;
 if (!verifyOnly) {
   passAllowed();
   migrateBrowserManifests();
@@ -2613,7 +2612,7 @@ process.on('SIGTERM', async () => {
 server.listen(port, host, () => {
   if (verifyOnly) return console.log(`rollforward on http://${host}:${port}, data in ${root} (verification only)`);
   startIndexing();
-  startWaking(browserReap?.closed);
+  startWaking(browserReap);
   let keepAliveRunning = false;
   if (process.env.RF_BROWSER_URL) setInterval(() => {
     lapse();

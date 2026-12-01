@@ -1713,7 +1713,7 @@ test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /ses
     // Simulate a SECOND restart while browser service is still 503 (done already written, audit still pending)
     reapHandle.stop();
     reapHandle = await startBrowserReap();
-    recover(reapHandle.closed);
+    recover(reapHandle);
 
     // Service recovers -> retry publishes browser audit -> non-blocking follow-up commit captures browser/run 1 erp.jsonl!
     capFailStatus = 0;
@@ -1731,13 +1731,44 @@ test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /ses
     reapHandle.stop();
     reapHandle = undefined;
 
-    // Part C (R11): When pass-1 reap() is running and stalled on instSlow's /seal, unrelated instFast commits IMMEDIATELY!
+    // Part B2 (R12): Second restart where remote session is GONE -> startBrowserReap() publishes & clears browsers.json
+    // BEFORE recover(reapHandle) even runs -> pre-reap pending snapshot still ensures browser/run 1 erp.jsonl is committed!
+    const instGone = makeRunningInstance('r12-gone-second-restart');
+    instGone.append('server', 'done', { run: 1, aborted: true, seen: 0, cost: 0, estimated: false, error: 'restart' });
+    mkdirSync(join(rfDir(), 'browser-spool', 'r12-sess-gone'), { recursive: true });
+    writeFileSync(join(rfDir(), 'browser-spool', 'r12-sess-gone', 'http.jsonl'), JSON.stringify({
+      n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+      t: '2026-11-30T10:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+      path: '/r12-gone', url: 'https://erp.example.com/r12-gone', method: 'GET', effectiveMethod: 'GET',
+      methodSource: 'wire', isWrite: false, prefixBytes: 0, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'not-read', decode: 'none', extract: 'none' }, actions: [],
+      status: 200, dispatch: 'dispatched',
+    }) + '\n');
+    writeJson('browsers.json', {
+      'r12-sess-gone': { inst: instGone.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
+    });
+    reapHandle = await startBrowserReap();
+    await waitWithTimeout(reapHandle.closed ?? Promise.resolve(), 2_000, 'reap published gone session before recover()');
+    assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0, 'browsers.json already cleared before recover() runs');
+    recover(reapHandle);
+    await sleep(20);
+    await waitWithTimeout(committed(instGone.id) ?? Promise.resolve(), 3_000, 'gone-session audit committed after recover(reapHandle)');
+    const goneTree = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: instGone.dir, encoding: 'utf8' });
+    assert.ok(goneTree.split('\n').includes('browser/run 1 erp.jsonl'), `pre-recover publish must still be committed, got: ${goneTree}`);
+    reapHandle.stop();
+    reapHandle = undefined;
+
+    // Part C (R11/R12): When pass-1 reap() is running and stalled on instSlow's /seal, BOTH unrelated instFast AND
+    // peer audited instPeer (whose own /seal succeeds) commit IMMEDIATELY without waiting on instSlow!
     const instSlow = makeRunningInstance('r11-slow');
+    const instPeer = makeRunningInstance('r12-peer');
     const instFast = makeRunningInstance('r11-fast');
     writeFileSync(join(instFast.dir, 'fast.txt'), 'done');
     remoteSessions.set('r11-sess-slow', { sealed: false, state: null, http: [], cdp: [], shots: [] });
+    remoteSessions.set('r12-sess-peer', { sealed: false, state: null, http: [], cdp: [], shots: [] });
     writeJson('browsers.json', {
       'r11-sess-slow': { inst: instSlow.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
+      'r12-sess-peer': { inst: instPeer.id, run: 1, site: 'erp', email: ALICE, since: '2026-11-30T00:00:00Z', writeback: false, file: 'browser/run 1 erp.jsonl', generation: 0, auditV2: true, phase: 'open' },
     });
     const slowSeen = Promise.withResolvers<void>();
     const slowGate = Promise.withResolvers<void>();
@@ -1745,11 +1776,15 @@ test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /ses
     sealGates.set('r11-sess-slow', slowGate);
     reapHandle = await startBrowserReap();
     await waitWithTimeout(slowSeen.promise, 2_000, 'pass-1 reap stalled on instSlow /seal');
-    recover(reapHandle.closed);
+    recover(reapHandle);
     // instFast has no pending browser audit -> MUST commit while instSlow's seal is still blocked!
     await waitWithTimeout(committed(instFast.id) ?? Promise.resolve(), 2_000, 'unrelated instFast commits without waiting on instSlow pass-1 reap');
     const fastTree = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: instFast.dir, encoding: 'utf8' });
     assert.ok(fastTree.split('\n').includes('fast.txt'));
+    // instPeer's own audit finishes -> MUST commit with browser/run 1 erp.jsonl while instSlow's seal is STILL blocked!
+    await waitWithTimeout(committed(instPeer.id) ?? Promise.resolve(), 2_000, 'peer instPeer commits once its own audit finishes');
+    const peerTree = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: instPeer.dir, encoding: 'utf8' });
+    assert.ok(peerTree.split('\n').includes('browser/run 1 erp.jsonl'), `peer commit includes its audit, got: ${peerTree}`);
     slowGate.resolve();
     await waitWithTimeout(reapHandle.closed ?? Promise.resolve(), 2_000, 'instSlow pass-1 reap finished');
     await waitWithTimeout(committed(instSlow.id) ?? Promise.resolve(), 2_000, 'instSlow committed with audit');

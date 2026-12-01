@@ -1371,7 +1371,13 @@ export function migrateWakes() {
 
 // Recovery accounts for the captured executor and resumes only a still-valid captured authority.
 // No git runs at startup, so interrupted commit locks can be removed.
-export function recover(after?: Promise<unknown>) {
+export type ReapWait = Promise<unknown> | {
+  closed?: Promise<unknown>;
+  closedFor?: (instId: string) => Promise<unknown> | undefined;
+  pending?: ReadonlySet<string>;
+};
+
+export function recover(after?: ReapWait) {
   migrateWakes();
   // A deletion a restart cut is done: what's left of its folder goes.
   const t = tree();
@@ -1379,14 +1385,17 @@ export function recover(after?: Promise<unknown>) {
   // Prune any pending wakes targeting instances that are already closed (including legacy abandoned).
   const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && i.doc.status === 'closed').map(i => i.id));
   if (terminal.length) cancelWakes(terminal);
-  const wait = after?.catch(() => {});
-  const pendingAudits = pendingBrowserAuditInsts();
+  const isHandle = Boolean(after && typeof after === 'object' && !('then' in after));
+  const globalWait = (isHandle ? (after as { closed?: Promise<unknown> }).closed : after as Promise<unknown> | undefined)?.catch(() => {});
+  const closedFor = isHandle ? (after as { closedFor?: (instId: string) => Promise<unknown> | undefined }).closedFor : undefined;
+  const initialPending = isHandle ? (after as { pending?: ReadonlySet<string> }).pending : undefined;
+  const pendingAudits = new Set<string>([...(initialPending ?? []), ...pendingBrowserAuditInsts()]);
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => !i.hole)) {
     for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock', 'refs/rf/staged']) rmSync(join(inst.dir, '.git', f), { force: true });
     if (inst.doc.status !== 'open') continue;
     const run = inst.log.findLast(e => e.op === 'run' || e.op === 'done');
     const hadPendingAudit = pendingAudits.has(inst.id);
-    const instWait = hadPendingAudit ? wait : undefined;
+    const instWait = hadPendingAudit ? (closedFor ? closedFor(inst.id)?.catch(() => {}) : globalWait) : undefined;
     if (run?.op === 'run') {
       const calls = inst.log.filter(e => e.op === 'call' && e.run === run.run);
       const cost = calls.reduce((t, e) => t + ((e.cost as number | undefined) ?? 0), 0);
@@ -1412,7 +1421,7 @@ export function recover(after?: Promise<unknown>) {
         });
       };
       if (instWait) void instWait.then(() => watchAudit(run?.op !== 'run'));
-      else watchAudit(false);
+      else watchAudit(run?.op !== 'run');
     }
     kick(inst);
   }
@@ -1443,7 +1452,7 @@ changes.on('login', (email: string, id: string, name: string) => {
   }
 });
 
-export function startWaking(after?: Promise<unknown>) {
+export function startWaking(after?: ReapWait) {
   recover(after);
   fire();
   setInterval(fire, Number(process.env.RF_WAKE_TICK_MS ?? 60_000)).unref();

@@ -2178,13 +2178,31 @@ export async function reap(opts?: { skipLive?: boolean }) {
     }
   };
 
-  const tasks: Promise<void>[] = unkeyed.map(id => reapOne(id));
+  const tasksByInst = new Map<string, Promise<void>[]>();
+  const trackInst = (id: string, p: Promise<void>) => {
+    const instId = left[id]?.inst;
+    if (!instId) return;
+    let list = tasksByInst.get(instId);
+    if (!list) tasksByInst.set(instId, list = []);
+    list.push(p);
+  };
+  const tasks: Promise<void>[] = unkeyed.map(id => {
+    const p = reapOne(id);
+    trackInst(id, p);
+    return p;
+  });
   for (const [key, ids] of byKey) {
     const existing = leases.get(key);
     if (!opts?.skipLive && existing && existing.owner !== 'restart') existing.release();
     const cur = leases.get(key);
     const initialLease = cur?.owner === 'restart' ? cur : tryTakeLease(key, 'restart');
     if (initialLease) initialLease.closing = true;
+    const doneById = new Map<string, PromiseWithResolvers<void>>();
+    for (const id of ids) {
+      const d = Promise.withResolvers<void>();
+      doneById.set(id, d);
+      trackInst(id, d.promise);
+    }
     tasks.push((async () => {
       let lease = initialLease;
       while (!lease) {
@@ -2194,8 +2212,12 @@ export async function reap(opts?: { skipLive?: boolean }) {
         if (other) await waitForLease(other);
       }
       try {
-        for (const id of ids) await reapOne(id);
+        for (const id of ids) {
+          try { await reapOne(id); }
+          finally { doneById.get(id)!.resolve(); }
+        }
       } finally {
+        for (const d of doneById.values()) d.resolve();
         const latestJournal = journal();
         if (!Object.values(latestJournal).some(b => `${b.email} ${b.site}` === key && needsWritebackHold(b))) lease.release();
       }
@@ -2204,13 +2226,25 @@ export async function reap(opts?: { skipLive?: boolean }) {
 
   return {
     closed: Promise.all(tasks),
+    closedFor: (instId: string): Promise<unknown> | undefined => {
+      const list = tasksByInst.get(instId);
+      return list ? Promise.all(list) : undefined;
+    },
     failed: () => hadFailure || deferredConcurrent,
   };
 }
 
 let scheduleReapRetry: (() => void) | undefined;
 
-export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; stop(): void }> {
+export type BrowserReapHandle = {
+  closed?: Promise<unknown>;
+  closedFor?: (instId: string) => Promise<unknown> | undefined;
+  pending: ReadonlySet<string>;
+  stop(): void;
+};
+
+export async function startBrowserReap(): Promise<BrowserReapHandle> {
+  const pending = pendingBrowserAuditInsts();
   let timer: NodeJS.Timeout | undefined, stopped = false, active = true, rerun = false;
   const baseMs = Math.max(10, Number(process.env.RF_REAP_RETRY_MS ?? 5_000));
   const maxMs = Math.max(baseMs, Number(process.env.RF_REAP_RETRY_MAX_MS ?? 5 * 60_000));
@@ -2279,7 +2313,7 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
       if (stopped) return;
       if (r.failed() || rerun) { rerun = false; retry(1); }
     });
-    return { closed: done, stop };
+    return { closed: done, closedFor: r.closedFor, pending, stop };
   } catch (e) {
     active = false;
     if (e instanceof BrowserIncompatibleError) {
@@ -2289,7 +2323,7 @@ export async function startBrowserReap(): Promise<{ closed?: Promise<unknown>; s
     console.error('the browser service: browsers a restart left open are still open', e);
     rerun = false;
     retry(1);
-    return { stop };
+    return { pending, stop };
   }
 }
 
