@@ -86,7 +86,7 @@ function addRecipientItems(
 
 export function extractJsonMailRecipients(
   obj: unknown,
-  opts?: { allowTopLevelWithMessage?: boolean },
+  opts?: { allowTopLevelWithMessage?: boolean; allowEmpty?: boolean },
 ): MailRecipients {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { domains: [], count: 0, complete: false };
   const rec = obj as Record<string, unknown>;
@@ -128,7 +128,7 @@ export function extractJsonMailRecipients(
   return {
     domains: [...domains].sort(),
     count: state.count,
-    complete: state.complete && state.count > 0 && state.count === state.resolved,
+    complete: state.complete && (Boolean(opts?.allowEmpty) || state.count > 0) && state.count === state.resolved,
     attachmentCount,
   };
 }
@@ -261,17 +261,17 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
         } else {
           addRecipientItems(primary, domains, state);
         }
-        if (object) {
-          const extra = extractJsonMailRecipients(json, { allowTopLevelWithMessage: true });
-          if (extra.count > 0) {
-            for (const d of extra.domains) {
-              if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(d)) state.complete = false;
-              else domains.add(d);
-            }
-            state.count += extra.count;
-            if (extra.complete) state.resolved += extra.count;
-            else state.complete = false;
+        const extra = object
+          ? extractJsonMailRecipients(json, { allowTopLevelWithMessage: true, allowEmpty: true })
+          : mimeRecips;
+        if (extra) {
+          for (const d of extra.domains) {
+            if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(d)) state.complete = false;
+            else domains.add(d);
           }
+          state.count += extra.count;
+          if (extra.complete) state.resolved += extra.count;
+          else state.complete = false;
         }
         mailRecipients = {
           domains: [...domains].sort(),

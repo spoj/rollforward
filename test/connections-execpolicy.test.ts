@@ -584,6 +584,17 @@ test('R2 enforce-mode availability: buffered JSON writes > 64 KiB, Graph mail re
   assert.equal(rReplyAllEvil.status, 403, 'replyAll with unapproved cc domain must be denied');
   assert.equal(JSON.parse(rReplyAllEvil.text).error.ruleId, 'graph_send_mail');
 
+  // MIME reply carrying extra unapproved Cc domain MUST merge MIME recipients and block under partner.test approval!
+  const mimeReplyEvil = Buffer.from(`From: ${ALICE}\r\nCc: leak@attacker.test\r\nSubject: Re: hi\r\n\r\nhello`).toString('base64');
+  const rReplyMimeEvil = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m-reply/reply', { 'content-type': 'text/plain' }, mimeReplyEvil);
+  assert.equal(rReplyMimeEvil.status, 403, 'MIME reply with unapproved Cc domain must be denied');
+  assert.equal(JSON.parse(rReplyMimeEvil.text).error.ruleId, 'graph_send_mail');
+
+  // JSON reply with malformed extra recipients MUST fail closed (recipientsComplete: false) rather than ignoring extra fields!
+  const rReplyBadJsonRecips = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m-reply/reply', { 'content-type': 'application/json' }, JSON.stringify({ comment: 'hi', message: { toRecipients: 'not-an-array' } }));
+  assert.equal(rReplyBadJsonRecips.status, 403, 'JSON reply with malformed extra recipients must be denied');
+  assert.equal(JSON.parse(rReplyBadJsonRecips.text).error.ruleId, 'graph_send_mail');
+
   // Draft send keeps recipientsComplete=false (a concurrent PATCH can mutate draft recipients before dispatch) so enforce mode blocks it.
   const rDraftSend = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m-draft/send', {}, '');
   assert.equal(rDraftSend.status, 403, `draft send must stay blocked in enforce mode, got ${rDraftSend.text}`);
