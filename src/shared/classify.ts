@@ -1132,6 +1132,8 @@ export type ExtractInput = {
   kind: 'http' | 'upgrade'
   surface?: 'browser' | 'api'
   connectionType?: 'graph' | 'databricks' | 'service'
+  upstreamPathname?: string
+  rawDupKeys?: boolean
   mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
   fileExists?: boolean
   hdr?: Record<string, string>
@@ -1330,7 +1332,9 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
 
     const body = prepareExtractBody(rawBuf, input.reqType, input.bodyComplete)
     if (body.reasons.length) reasons.push(...body.reasons)
-    const { hasBody, isBinary, decodedText, isJson, parsedJson, obj, dupKeys, structuredJsonParseFailed } = body
+    const { hasBody, isBinary, decodedText, isJson, parsedJson, obj, structuredJsonParseFailed } = body
+    const dupKeys = body.dupKeys || Boolean(input.rawDupKeys)
+    if (dupKeys && !reasons.includes('dupKeys')) reasons.push('dupKeys')
 
     let bodyShape: Record<string, string> | undefined
     if (!input.isLive && hasBody && !isBinary) {
@@ -1367,12 +1371,14 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
     const isGraph = input.connectionType === 'graph' || (input.surface === 'api' && isGraphHost)
     const isDatabricks = input.connectionType === 'databricks' || (input.surface === 'api' && input.url.hostname.toLowerCase().endsWith('.azuredatabricks.net'))
     const isService = input.connectionType === 'service'
+    const upstreamDecodedPath = input.upstreamPathname ? decodePathSegmentsStrict(input.upstreamPathname).decodedPath : decodedPathInfo.decodedPath
+    const upstreamDecodedLower = upstreamDecodedPath.toLowerCase()
     const isGraphApiPath = isGraphHost && (decodedLowerPath.startsWith('/v1.0/') || decodedLowerPath.startsWith('/beta/'))
-    const isSharePointRoute = !isGraphApiPath && (decodedLowerPath.includes('/_api/') || decodedLowerPath.includes('/_vti_bin/'))
-    const spRestPath = extractSharePointRestSubpath(decodedLowerPath)
+    const isSharePointRoute = !isGraphApiPath && (upstreamDecodedLower.includes('/_api/') || upstreamDecodedLower.includes('/_vti_bin/'))
+    const spRestPath = extractSharePointRestSubpath(upstreamDecodedLower)
     const spDestructiveOp = spRestPath !== '' && /\/(?:recycle|recyclewithparameters|deleteobject|deletebyids?|deleteall|deleteallsecondstageitems|deletewithparameters)(?:\(|$|\/)/i.test(spRestPath)
     const isDeleteByIdsPath = spRestPath !== '' && /\/deletebyids(?:\(|$|\/)/i.test(spRestPath)
-    const isSpBatchPath = /(?:^|\/)(?:_api|_vti_bin)(?:\/[^/]*)?\/\$batch\/?$/i.test(decodedLowerPath)
+    const isSpBatchPath = /(?:^|\/)(?:_api|_vti_bin)(?:\/[^/]*)?\/\$batch\/?$/i.test(upstreamDecodedLower)
 
     if (isSharePointRoute) {
       const spResource = extractSharePointRestSubpath(input.sanitizedPath) || input.sanitizedPath
@@ -1671,7 +1677,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         extractStatus = fullyIntact ? 'complete' : 'partial'
       }
     } else if (
-      decodedLowerPath.includes('/jderest/') ||
+      upstreamDecodedLower.includes('/jderest/') ||
       (surface === 'browser' &&
         !input.isLive &&
         obj &&
@@ -1679,8 +1685,8 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         !(isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions) &&
         isE1BodyShape(obj))
     ) {
-      const isJderestPath = decodedLowerPath.includes('/jderest/')
-      const m = isJderestPath ? /\/jderest\/(?:v\d+\/)?([^/;?]+)/i.exec(decodedPathInfo.decodedPath) : null
+      const isJderestPath = upstreamDecodedLower.includes('/jderest/')
+      const m = isJderestPath ? /\/jderest\/(?:v\d+\/)?([^/;?]+)/i.exec(upstreamDecodedPath) : null
       const rawEndpoint = m ? m[1].toLowerCase() : 'ais'
       const endpoint = isJderestPath && E1_ENDPOINTS.has(rawEndpoint) ? rawEndpoint : 'ais'
 

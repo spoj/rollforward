@@ -9,6 +9,7 @@ import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, tree, writeJson } from './system.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
+import { scanJsonDuplicateKeys } from './shared/redact.ts';
 import { compactDecision, findCurrentEpochApproval, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
 import { scrubText } from './redact.ts';
@@ -719,13 +720,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       raw = Buffer.concat(chunks);
     }
     let json: any;
+    let rawDupKeys = false;
     if (isJson && raw?.length) {
+      const rawText = raw.toString('utf8');
       try {
-        json = JSON.parse(raw.toString());
+        json = JSON.parse(rawText);
       } catch {
         // Fixed diagnostic so malformed OpenRouter/Exa/API JSON never leaks prompt or body fragments into log.jsonl.
         throw new HttpError(400, 'invalid JSON request body');
       }
+      rawDupKeys = scanJsonDuplicateKeys(rawText);
     }
     const r = { method, url, headers: req.headers, json, body: raw, target: req.url! };
     let out = json, auth: Record<string, string> = {}, as = '', ticks: string[] = [], redirect: string | true | undefined, targetPath = url.pathname;
@@ -813,9 +817,13 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         if (offer) use(a.inst, a.n, offer);
       }
 
+      const serviceBasePath = c?.type === 'service' ? (URL.parse(c.url)?.pathname ?? '').replace(/\/$/, '') : '';
+      const upstreamPathname = serviceBasePath ? `${serviceBasePath}${targetPath}` : undefined;
       const { descriptor, methods } = buildApiRequestDescriptor({
         connection: name,
         connectionType,
+        upstreamPathname,
+        rawDupKeys: rawDupKeys || undefined,
         mailRecipients,
         fileExists,
         method,

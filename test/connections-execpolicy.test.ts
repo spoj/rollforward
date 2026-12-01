@@ -149,6 +149,9 @@ upstreams['openrouter.ai'] = upstreamBase;
 await setConnection('erp', { type: 'service', url: upstreamBase, paths: 'AP/,jderest/', key: 'svc-secret-key' }, ALICE);
 const erpLogin = loginOf({ name: 'erp', type: 'service', url: upstreamBase, paths: ['AP/', 'jderest/'] });
 logins.saveLogin(ALICE, { ...erpLogin, since: '2026-11-01T00:00:00Z' } as never);
+await setConnection('erp-jde', { type: 'service', url: `${upstreamBase}/jderest`, paths: 'v2/', key: 'svc-secret-key' }, ALICE);
+const erpJdeLogin = loginOf({ name: 'erp-jde', type: 'service', url: `${upstreamBase}/jderest`, paths: ['v2/'] });
+logins.saveLogin(ALICE, { ...erpJdeLogin, since: '2026-11-01T00:00:00Z' } as never);
 
 let runSeq = 0;
 function makeRun(ticks: string[]) {
@@ -705,7 +708,7 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     process.env.RF_EXECPOLICY_MODE = 'shadow';
     writeFileSync(cfgPath, JSON.stringify({ mode: 'shadow', decide: { model: 'test-model', deadlineMs: 1000, maxInFlight: 1 } }));
     reloadExecPolicyConfig({ strict: true });
-    const sh = makeRun([`m365:mail:${ALICE}`, 'm365:item:d1/i1', 'dbx:adb-1.azuredatabricks.net/wh1', 'erp:jderest/']);
+    const sh = makeRun([`m365:mail:${ALICE}`, 'm365:item:d1/i1', 'dbx:adb-1.azuredatabricks.net/wh1', 'erp:jderest/', 'erp-jde:v2/']);
     const hitsSh0 = writeUpstreamHits;
     // Stage-1 deny & requireApproval BLOCKED in shadow
     const shDrop = await sendViaProxy(sh.run, 'adb-1.azuredatabricks.net', 'POST', '/api/2.0/sql/statements', { 'content-type': 'application/json' }, JSON.stringify({ warehouse_id: 'wh1', statement: 'DROP TABLE t' }));
@@ -719,6 +722,17 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     const shE1Conflict = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', action: 'R', formServiceAction: 'W' }));
     assert.equal(shE1Conflict.status, 403);
     assert.match(shE1Conflict.text, /e1_ais_ambiguous_or_malformed/);
+    // Service connection with /jderest in base c.url must still classify as e1-ais (not allow_service_stream)!
+    const shE1Base = await sendViaProxy(sh.run, 'erp-jde.rf.internal', 'POST', '/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' }));
+    assert.equal(shE1Base.status, 403);
+    assert.match(shE1Base.text, /e1_ais_write/);
+    const shE1BaseTrunc = await sendViaProxy(sh.run, 'erp-jde.rf.internal', 'POST', '/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W', pad: 'x'.repeat(80 * 1024) }));
+    assert.equal(shE1BaseTrunc.status, 403);
+    assert.match(shE1BaseTrunc.text, /e1_ais_ambiguous_or_malformed/);
+    // Buffered Graph JSON with duplicate keys must preserve dupKeys and deny as write_duplicate_json_keys
+    const shGraphDup = await sendViaProxy(sh.run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m1/attachments', { 'content-type': 'application/json' }, '{"@odata.type":"#microsoft.graph.fileAttachment","@odata.type":"#microsoft.graph.referenceAttachment","name":"a.pdf"}');
+    assert.equal(shGraphDup.status, 403);
+    assert.equal(JSON.parse(shGraphDup.text).error.ruleId, 'write_duplicate_json_keys');
     // Approved E1 write with duplicate JSON keys must be DENIED in shadow (never bypass maxUses via escalate)
     const shE1Prop = sh.inst.append('agent', 'comment', {
       ask: 'proposal', text: 'Approve E1 P0411_W0411A', run: 1,
