@@ -1179,6 +1179,7 @@ export type ExtractInput = {
   rawHeaders: Record<string, string | string[] | undefined>
   reqType?: string
   decodedBuf?: Buffer
+  decodeError?: boolean
   bodyComplete: boolean
   transport: 'complete' | 'truncated' | 'not-read'
   transportReasons?: string[]
@@ -1371,8 +1372,13 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
 
   try {
     const rawBuf = input.decodedBuf ?? Buffer.alloc(0)
-    const decodeStatus: Completeness['decode'] = rawBuf.length ? (input.bodyComplete ? 'complete' : 'truncated') : 'none'
-    const decodeComplete = input.bodyComplete
+    const decodeStatus: Completeness['decode'] = input.decodeError
+      ? 'error'
+      : rawBuf.length
+        ? (input.bodyComplete ? 'complete' : 'truncated')
+        : 'none'
+    const decodeComplete = input.bodyComplete && !input.decodeError
+    if (input.decodeError && !reasons.includes('decode-error')) reasons.push('decode-error')
     if (input.isLive && !reasons.includes('live')) reasons.push('live')
 
     const body = prepareExtractBody(rawBuf, input.reqType, input.bodyComplete)
@@ -1390,7 +1396,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
       }
     }
 
-    const fullyIntact = input.bodyComplete && !dupKeys
+    const fullyIntact = input.bodyComplete && !input.decodeError && !dupKeys
     const defaultCov: SemanticAction['coverage'] = fullyIntact ? 'complete' : 'partial'
     const lowerPath = input.url.pathname.toLowerCase()
     const decodedLowerPath = decodedPathInfo.decodedPath.toLowerCase()

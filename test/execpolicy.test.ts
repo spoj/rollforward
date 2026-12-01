@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import {
   buildBodyShape,
   buildFormBodyShape,
@@ -501,6 +502,48 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   }).descriptor;
   assert.equal(evaluateStage1(svcDupKeys.safe, 'enforce', { approved: false }).ruleId, 'write_duplicate_json_keys');
   assert.equal(evaluateStage1(svcDupKeys.safe, 'enforce', { approved: false }).action, 'deny');
+
+  // Compressed API writes (Content-Encoding: gzip) must be decompressed for dupKeys/semantic inspection and fail closed on corrupt/unknown encodings
+  const svcGzipDup = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 261, method: 'POST',
+    url: new URL('https://dms.rf.internal/AP/batch'),
+    headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+    rawBody: gzipSync(Buffer.from('{"a":1,"a":2}')),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(evaluateStage1(svcGzipDup.safe, 'enforce', { approved: false }).action, 'deny');
+  assert.equal(evaluateStage1(svcGzipDup.safe, 'enforce', { approved: false }).ruleId, 'write_duplicate_json_keys');
+
+  const svcGzipCorrupt = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 262, method: 'POST',
+    url: new URL('https://dms.rf.internal/AP/batch'),
+    headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+    rawBody: Buffer.from('not-valid-gzip'),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(svcGzipCorrupt.safe.completeness.decode, 'error');
+  assert.equal(evaluateStage1(svcGzipCorrupt.safe, 'enforce', { approved: false }).action, 'deny');
+  assert.equal(evaluateStage1(svcGzipCorrupt.safe, 'enforce', { approved: false }).ruleId, 'write_incomplete_body');
+
+  const svcUnknownEnc = buildApiRequestDescriptor({
+    connection: 'dms', connectionType: 'service', seq: 263, method: 'POST',
+    url: new URL('https://dms.rf.internal/AP/batch'),
+    headers: { 'content-type': 'application/json', 'content-encoding': 'gzip, br' },
+    rawBody: Buffer.from('{"a":1}'),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(svcUnknownEnc.safe.completeness.decode, 'error');
+  assert.equal(evaluateStage1(svcUnknownEnc.safe, 'enforce', { approved: false }).action, 'deny');
+
+  const e1GzipWrite = buildApiRequestDescriptor({
+    connection: 'erp', connectionType: 'service', seq: 264, method: 'POST',
+    url: new URL('https://erp.rf.internal/jderest/v2/formservice'),
+    headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+    rawBody: gzipSync(Buffer.from(JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' }))),
+    bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(evaluateStage1(e1GzipWrite.safe, 'enforce', { approved: false }).action, 'requireApproval');
+  assert.equal(evaluateStage1(e1GzipWrite.safe, 'enforce', { approved: false }).ruleId, 'e1_ais_write');
 
   const svcNotRead = buildApiRequestDescriptor({
     connection: 'dms', connectionType: 'service', seq: 27, method: 'PUT',

@@ -1,3 +1,4 @@
+import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib'
 import {
   DESC_V,
   EXTRACTOR_V,
@@ -53,6 +54,36 @@ export function buildApiRequestDescriptor(opts: {
   )
   const effectiveComplete = opts.bodyComplete && transport === 'complete'
 
+  const rawEncHeader = Array.isArray(opts.headers['content-encoding'])
+    ? opts.headers['content-encoding'].join(',')
+    : typeof opts.headers['content-encoding'] === 'string'
+      ? opts.headers['content-encoding']
+      : ''
+  const enc = rawEncHeader.trim().toLowerCase()
+  const knownEnc = enc === 'gzip' || enc === 'x-gzip' || enc === 'deflate' || enc === 'br' || enc === 'zstd'
+  let decodedBuf = bodyBuf
+  let decodeError = false
+  if (isWrite && bodyBuf.length > 0 && enc && enc !== 'identity') {
+    if (!knownEnc) {
+      decodeError = true
+      decodedBuf = Buffer.alloc(0)
+    } else if (effectiveComplete) {
+      const maxOut = 32 * 1024 * 1024
+      try {
+        decodedBuf = enc === 'gzip' || enc === 'x-gzip'
+          ? gunzipSync(bodyBuf, { maxOutputLength: maxOut })
+          : enc === 'deflate'
+            ? inflateSync(bodyBuf, { maxOutputLength: maxOut })
+            : enc === 'br'
+              ? brotliDecompressSync(bodyBuf, { maxOutputLength: maxOut })
+              : zstdDecompressSync(bodyBuf, { maxOutputLength: maxOut })
+      } catch {
+        decodeError = true
+        decodedBuf = Buffer.alloc(0)
+      }
+    }
+  }
+
   const extracted = extractSemantic({
     url: opts.url,
     sanitizedPath: san.path,
@@ -68,7 +99,8 @@ export function buildApiRequestDescriptor(opts: {
     hdr: methods.hdr,
     rawHeaders: opts.headers,
     reqType,
-    decodedBuf: bodyBuf,
+    decodedBuf,
+    decodeError: decodeError || undefined,
     bodyComplete: effectiveComplete,
     transport,
     transportReasons: opts.transportReasons,
