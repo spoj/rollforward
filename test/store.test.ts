@@ -461,3 +461,30 @@ test('Instance.append rejects unsafe integers and non-finite numbers before writ
   }
 });
 
+test('Instance.append honors { sync: true } by fsyncing the canonical events log', async () => {
+  const fsMod = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-sync-append-'));
+  const origFsync = fsMod.fsyncSync;
+  let fsyncCalls = 0;
+  try {
+    openStore(tmp);
+    const inst = createInstance('monthly', 'sync-send', 'alex');
+    fsMod.fsyncSync = ((fd: number) => {
+      fsyncCalls++;
+      return origFsync(fd);
+    }) as typeof fsMod.fsyncSync;
+    syncBuiltinESMExports();
+
+    inst.append('agent', 'send', { run: 1, name: 'graph', method: 'POST', path: '/v1.0/me/messages' });
+    assert.equal(fsyncCalls, 0, 'ordinary send append does not fsync');
+
+    inst.append('agent', 'send', { run: 1, name: 'graph', method: 'POST', path: '/v1.0/me/sendMail', approvalRef: 'c2', decisionId: 'd1' }, { sync: true });
+    assert.equal(fsyncCalls, 1, 'approval-bearing send with { sync: true } must fsync');
+  } finally {
+    fsMod.fsyncSync = origFsync;
+    syncBuiltinESMExports();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
