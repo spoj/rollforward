@@ -726,20 +726,27 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     assert.equal(shDrop.status, 403);
     const shMail = await sendViaProxy(sh.run, 'graph.microsoft.com', 'POST', '/v1.0/me/sendMail', { 'content-type': 'application/json' }, JSON.stringify({ message: { toRecipients: [{ emailAddress: { address: 'a@b.test' } }] } }));
     assert.equal(shMail.status, 403);
-    // S8: Truncated (>64 KiB) and conflicting-action E1 AIS writes are denied (403) in shadow, never bypassed as escalations!
-    const shE1Trunc = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W', pad: 'x'.repeat(80 * 1024) }));
-    assert.equal(shE1Trunc.status, 403);
-    assert.match(shE1Trunc.text, /e1_ais_ambiguous_or_malformed/);
+    // S8 + >64 KiB E1 JSON buffering: >64 KiB JSON to /jderest/ is inspected whole (requireApproval when unapproved, succeeds when approved),
+    // while non-JSON/malformed/conflicting E1 payloads remain unconditionally denied in shadow!
+    const shE1BigUnapproved = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W', pad: 'x'.repeat(80 * 1024) }));
+    assert.equal(shE1BigUnapproved.status, 403);
+    assert.match(shE1BigUnapproved.text, /e1_ais_write/);
+    const shE1NonJsonTrunc = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'text/plain' }, '{"formName":"P0411_W0411A","formServiceAction":"W","pad":"' + 'x'.repeat(80 * 1024) + '"}');
+    assert.equal(shE1NonJsonTrunc.status, 403);
+    assert.match(shE1NonJsonTrunc.text, /e1_ais_ambiguous_or_malformed/);
+    const shE1BadJson = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, '{"formName":"P0411_W0411A","formServiceAction":"W",');
+    assert.equal(shE1BadJson.status, 403);
+    assert.match(shE1BadJson.text, /e1_ais_ambiguous_or_malformed/);
     const shE1Conflict = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', action: 'R', formServiceAction: 'W' }));
     assert.equal(shE1Conflict.status, 403);
     assert.match(shE1Conflict.text, /e1_ais_ambiguous_or_malformed/);
-    // Service connection with /jderest in base c.url must still classify as e1-ais (not allow_service_stream)!
+    // Service connection with /jderest in base c.url must still classify as e1-ais (not allow_service_stream), even >64 KiB!
     const shE1Base = await sendViaProxy(sh.run, 'erp-jde.rf.internal', 'POST', '/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' }));
     assert.equal(shE1Base.status, 403);
     assert.match(shE1Base.text, /e1_ais_write/);
-    const shE1BaseTrunc = await sendViaProxy(sh.run, 'erp-jde.rf.internal', 'POST', '/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W', pad: 'x'.repeat(80 * 1024) }));
-    assert.equal(shE1BaseTrunc.status, 403);
-    assert.match(shE1BaseTrunc.text, /e1_ais_ambiguous_or_malformed/);
+    const shE1BaseBig = await sendViaProxy(sh.run, 'erp-jde.rf.internal', 'POST', '/v2/formservice', { 'content-type': 'application/json' }, JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W', pad: 'x'.repeat(80 * 1024) }));
+    assert.equal(shE1BaseBig.status, 403);
+    assert.match(shE1BaseBig.text, /e1_ais_write/);
     // Buffered Graph JSON with duplicate keys must preserve dupKeys and deny as write_duplicate_json_keys
     const shGraphDup = await sendViaProxy(sh.run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages/m1/attachments', { 'content-type': 'application/json' }, '{"@odata.type":"#microsoft.graph.fileAttachment","@odata.type":"#microsoft.graph.referenceAttachment","name":"a.pdf"}');
     assert.equal(shGraphDup.status, 403);
@@ -754,11 +761,21 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     assert.equal(shE1Dup.status, 403);
     assert.match(shE1Dup.text, /write_duplicate_json_keys/);
     assert.equal(writeUpstreamHits, hitsSh0, 'shadow blocks Stage-1 deny and requireApproval before dialing upstream');
+    // Approved >64 KiB E1 JSON write succeeds (buffered whole up to 32 MB, forwarded verbatim with digest/size logged)
+    const bigE1Payload = JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'U', pad: 'y'.repeat(80 * 1024) });
+    const shE1BigApproved = await sendViaProxy(sh.run, 'erp.rf.internal', 'POST', '/jderest/v2/formservice', { 'content-type': 'application/json' }, bigE1Payload);
+    assert.equal(shE1BigApproved.status, 200, `approved >64 KiB E1 JSON write must succeed, got ${shE1BigApproved.text}`);
+    assert.equal(writeUpstreamHits, hitsSh0 + 1);
+    assert.equal(lastWriteLength, Buffer.byteLength(bigE1Payload));
+    const bigE1Call = sh.entries.findLast(e => e.op === 'call')!;
+    assert.equal(bigE1Call.size, Buffer.byteLength(bigE1Payload));
+    assert.match(String(bigE1Call.sha256), /^[a-f0-9]{64}$/);
+    assert.equal((bigE1Call.completeness as any).transport, 'complete');
     // Stage-1 escalate PASSES in shadow AND runs async Stage-2 verdict
     setExecPolicyDecider(async () => ({ action: 'allow', reason: 'Shadow trial allow' }));
     const shEsc = await sendViaProxy(sh.run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 'shadow-body');
     assert.equal(shEsc.status, 200);
-    assert.equal(writeUpstreamHits, hitsSh0 + 1);
+    assert.equal(writeUpstreamHits, hitsSh0 + 2);
     await drainVerdicts();
     const shVerdict = sh.entries.findLast(e => e.op === 'verdict')!;
     assert.deepEqual(shVerdict.verdict, { action: 'allow', reason: 'Shadow trial allow' });

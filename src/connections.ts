@@ -704,13 +704,27 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     // A POST's or PATCH's body, a JSON one, or any to the server's own services, is read whole, for the policy, up to 32 MB, the
     // most any of their hosts takes; a JSON body goes on as the JSON it read, as it rewrote
-    // it, never as bytes another parser might read otherwise, such as a key twice. A deployment's service takes any body as bytes,
-    // streamed, as a file's content is.
+    // it, never as bytes another parser might read otherwise, such as a key twice. A deployment's service takes ordinary bodies
+    // streamed as bytes (as a file's content is), except JSON writes on structured E1 (/jderest/) or SharePoint (/_api/, /_vti_bin/)
+    // routes, which buffer whole up to 32 MB and forward verbatim so >64 KiB payloads can be inspected without truncating.
     const isJson = /json/i.test(String(req.headers['content-type']));
     // A file's content, PUT …/content, streams on as its bytes, a JSON file's too.
     let raw: Buffer | undefined, lastSeg = '';
     try { lastSeg = decodeURIComponent(url.pathname.split('/').pop() ?? '').toLowerCase(); } catch {}
-    if (c?.type !== 'service' && !link && (s || ['POST', 'PATCH'].includes(method) || ['POST', 'PATCH'].includes(parsedMethods.effectiveMethod) || (method === 'PUT' && isJson && lastSeg !== 'content'))) {
+    const serviceBasePath = c?.type === 'service' ? (URL.parse(c.url)?.pathname ?? '').replace(/\/$/, '') : '';
+    const rawUpstreamPath = serviceBasePath ? `${serviceBasePath}${url.pathname}` : url.pathname;
+    let upstreamLower = rawUpstreamPath.toLowerCase();
+    try { upstreamLower = decodeURIComponent(rawUpstreamPath).toLowerCase(); } catch {}
+    const isStructuredServiceJson =
+      c?.type === 'service' &&
+      isJson &&
+      (!SAFE_METHODS.has(method) || !SAFE_METHODS.has(parsedMethods.effectiveMethod)) &&
+      (upstreamLower.includes('/jderest/') || upstreamLower.includes('/_api/') || upstreamLower.includes('/_vti_bin/'));
+    if (
+      !link &&
+      (isStructuredServiceJson ||
+        (c?.type !== 'service' && (s || ['POST', 'PATCH'].includes(method) || ['POST', 'PATCH'].includes(parsedMethods.effectiveMethod) || (method === 'PUT' && isJson && lastSeg !== 'content'))))
+    ) {
       const chunks: Buffer[] = [];
       let size = 0;
       for await (const b of req as AsyncIterable<Buffer>) {
@@ -721,7 +735,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     let json: any;
     let rawDupKeys = false;
-    if (isJson && raw?.length) {
+    if (c?.type !== 'service' && isJson && raw?.length) {
       const rawText = raw.toString('utf8');
       try {
         json = JSON.parse(rawText);
@@ -817,7 +831,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         if (offer) use(a.inst, a.n, offer);
       }
 
-      const serviceBasePath = c?.type === 'service' ? (URL.parse(c.url)?.pathname ?? '').replace(/\/$/, '') : '';
       const upstreamPathname = serviceBasePath ? `${serviceBasePath}${targetPath}` : undefined;
       const { descriptor, methods } = buildApiRequestDescriptor({
         connection: name,
@@ -1264,8 +1277,10 @@ function forward(target: string, req: IncomingMessage, res: ServerResponse, o: {
         else res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' }).end('provider request failed\n');
         done({ status: 502, bytes: 0, type: '', text: '', events: [], headers: {}, cut: true });
       });
-      if (o.body) up.end(o.body);
-      else {
+      if (o.body) {
+        if (o.digest) { o.digest.hash.update(o.body); o.digest.size += o.body.length; }
+        up.end(o.body);
+      } else {
         const recordChunk = (b: Buffer) => {
           if (o.digest) { o.digest.hash.update(b); o.digest.size += b.length; }
         };
