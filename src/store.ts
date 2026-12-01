@@ -479,23 +479,44 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
       if (readScreen(inst.dir).status !== inst.doc.status) inst.save();
     }
   }
-  // Reconcile tombstoned instances against the local browser journal once per writable startup:
-  // purge local audit spools before any remote browser probe (even when RF_BROWSER_URL is unset),
-  // while leaving .rf/browsers.json entries intact so reap() can still retry remote DELETE.
+  // Reconcile tombstoned/missing instances and unowned orphan spools against the local browser journal once per writable startup:
+  // purge local audit spools before any remote browser probe (even when RF_BROWSER_URL is unset), propagate cleanup errors loudly,
+  // and leave .rf/browsers.json entries intact so reap() can still retry remote DELETE.
+  const SAFE_SPOOL_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
   const browsersJournalPath = join(root, '.rf', 'browsers.json');
+  const spoolRootDir = join(root, '.rf', 'browser-spool');
+  let journalOk = true;
+  const liveJournalIds = new Set<string>();
+  const purgeSpoolIds = new Set<string>();
   if (existsSync(browsersJournalPath)) {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(readFileSync(browsersJournalPath, 'utf8')) as Record<string, { inst?: unknown } | undefined>;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [openId, entry] of Object.entries(parsed)) {
-          if (!/^[a-zA-Z0-9_-]{1,80}$/.test(openId)) continue;
-          const instId = typeof entry?.inst === 'string' ? entry.inst : '';
-          if (instId && cache.get(instId)?.hole) {
-            rmSync(join(root, '.rf', 'browser-spool', openId), { recursive: true, force: true });
-          }
-        }
+      parsed = JSON.parse(readFileSync(browsersJournalPath, 'utf8'));
+    } catch (e) {
+      journalOk = false;
+      console.error(`${browsersJournalPath}: could not read browser journal during startup cleanup:`, e);
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [openId, entry] of Object.entries(parsed as Record<string, { inst?: unknown } | undefined>)) {
+        if (!SAFE_SPOOL_ID_RE.test(openId)) continue;
+        const instId = typeof entry?.inst === 'string' ? entry.inst : '';
+        const inst = instId ? cache.get(instId) : undefined;
+        if (inst && !inst.hole) liveJournalIds.add(openId);
+        else purgeSpoolIds.add(openId);
       }
-    } catch {}
+    }
+  }
+  if (journalOk && existsSync(spoolRootDir)) {
+    for (const name of readdirSync(spoolRootDir)) {
+      if (SAFE_SPOOL_ID_RE.test(name) && !liveJournalIds.has(name)) purgeSpoolIds.add(name);
+    }
+  }
+  for (const openId of purgeSpoolIds) {
+    try {
+      rmSync(join(spoolRootDir, openId), { recursive: true, force: true });
+    } catch (e) {
+      throw new Error(`failed to purge browser spool ${openId}: ${(e as Error).message}`, { cause: e });
+    }
   }
   for (const b of loaded.values()) b.notes.sync();
 }

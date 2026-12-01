@@ -1371,10 +1371,10 @@ function gapsOf(f: { base: SealGaps; remoteGone: boolean; failureReason?: 'seal_
 }
 
 function forgetSession(id: string) {
+  if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
   const all = journal();
   delete all[id];
   setJournal(all);
-  rmSync(spoolDirOf(id), { recursive: true, force: true });
 }
 
 function ensurePolicySidecar(inst: Instance, id: string, manifest?: BrowserAuditManifest, decide?: BrowserDecide) {
@@ -2033,8 +2033,8 @@ export async function reap(opts?: { skipLive?: boolean }) {
         let inst: Instance | undefined;
         try { inst = instance(b.inst); } catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
         if (!inst) {
-          if (remoteIds.has(id)) await close(id).catch(() => {});
-          forgetSession(id);
+          if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
+          await ackRemoteAndForget(id, remoteIds.has(id) ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
         } else {
           await finalizeV2Session(id, b, inst, undefined, remoteIds.has(id));
         }

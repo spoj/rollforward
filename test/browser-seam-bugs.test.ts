@@ -1279,3 +1279,85 @@ test('R6-4: tombstoned instance with failing remote DELETE never acquires or hol
   assert.equal(remoteSessions.has(id1), false);
   assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0);
 });
+
+test('R7-4 & R7-5: writable openStore sweeps orphan spools, preserves live spools, and propagates spool purge failures loudly', TEST_OPTS, async () => {
+  const { chmodSync } = await import('node:fs');
+  const liveInst = makeRunningInstance('r74-live');
+  const bLive = new Browsers(liveInst, 1);
+  const liveId = await bLive.browser('erp');
+  assert.ok(liveId);
+  await bLive.shoot();
+  const liveSpool = join(rfDir(), 'browser-spool', liveId);
+  assert.equal(existsSync(liveSpool), true);
+
+  // Create an unowned orphan spool (e.g. crash after journal drop) with RF_BROWSER_URL unset
+  const orphanId = 'orphan_spool_r74';
+  const orphanSpool = join(rfDir(), 'browser-spool', orphanId);
+  mkdirSync(orphanSpool, { recursive: true });
+  writeFileSync(join(orphanSpool, 'http.jsonl'), '{"n":1}\n');
+
+  const prevUrl = process.env.RF_BROWSER_URL;
+  delete process.env.RF_BROWSER_URL;
+  try {
+    openStore(root);
+    assert.equal(existsSync(orphanSpool), false, 'unowned orphan spool must be swept at writable startup even without RF_BROWSER_URL');
+    assert.equal(existsSync(liveSpool), true, 'live journaled spool must be preserved for reap()');
+
+    // Non-root error propagation test: non-writable populated orphan spool must fail writable openStore with openId
+    if (process.getuid?.() !== 0) {
+      const stuckId = 'stuck_spool_r75';
+      const stuckSpool = join(rfDir(), 'browser-spool', stuckId);
+      mkdirSync(stuckSpool, { recursive: true });
+      writeFileSync(join(stuckSpool, 'http.jsonl'), '{"n":1}\n');
+      chmodSync(stuckSpool, 0o500);
+      try {
+        assert.throws(() => openStore(root), new RegExp(stuckId), 'failed spool cleanup must abort writable startup naming openId');
+      } finally {
+        chmodSync(stuckSpool, 0o700);
+        rmSync(stuckSpool, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (prevUrl !== undefined) process.env.RF_BROWSER_URL = prevUrl;
+  }
+
+  await bLive.end();
+});
+
+test('R7-6: missing instance in reap() retries failed remote DELETE (never silently forgets) while keeping writeback unlocked', TEST_OPTS, async () => {
+  const inst = makeRunningInstance('r76-missing');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  assert.ok(id);
+  await b.shoot();
+  const spoolDir = join(rfDir(), 'browser-spool', id);
+  assert.equal(existsSync(spoolDir), true);
+
+  // Release in-memory Browsers lease and remove the instance from store so reap() sees !inst (404)
+  deleteFailIds.add(id);
+  await b.end().catch(() => {});
+  const curJ = readJson<Record<string, any>>('browsers.json', {});
+  curJ[id] = { ...curJ[id], inst: 'nonexistent-inst-r76' };
+  writeJson('browsers.json', curJ);
+
+  const r1 = await reap();
+  await r1.closed;
+  assert.equal(r1.failed(), true, 'reap() must report failure when missing-instance remote DELETE returns 503');
+  assert.equal(existsSync(spoolDir), false, 'missing-instance local spool still purged');
+  assert.ok(readJson<Record<string, unknown>>('browsers.json', {})[id], 'journal entry retained for retry');
+
+  // Another run must not be blocked by a writeback lease for the missing instance
+  const liveInst = makeRunningInstance('r76-live');
+  const b2 = new Browsers(liveInst, 1);
+  const id2 = await waitWithTimeout(b2.browser('erp'), 1_000, 'missing instance must not hold writeback lease');
+  assert.ok(id2 && id2 !== id);
+  await b2.end();
+
+  // Recovery: once remote DELETE succeeds, reap() forgets the journal entry
+  deleteFailIds.delete(id);
+  const r2 = await reap();
+  await r2.closed;
+  assert.equal(r2.failed(), false);
+  assert.equal(remoteSessions.has(id), false);
+  assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0);
+});
