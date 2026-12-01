@@ -999,6 +999,16 @@ export function purgeBrowserManifests(instId: string) {
   }
 }
 
+export function pendingBrowserAuditInsts(): Set<string> {
+  const out = new Set<string>();
+  for (const b of Object.values(journal())) {
+    if (b?.auditV2 && b.phase !== 'published' && typeof b.inst === 'string') out.add(b.inst);
+  }
+  return out;
+}
+
+export const hasPendingBrowserAudit = (instId: string): boolean => pendingBrowserAuditInsts().has(instId);
+
 const MAX_SHOTS = 120;
 const SAFE_OPEN_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 const FINALIZE_ATTEMPTS = () => Math.max(1, Number(process.env.RF_BROWSER_FINALIZE_ATTEMPTS ?? 3));

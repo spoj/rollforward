@@ -20,7 +20,7 @@ import { checkLogins } from './entra.ts';
 import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
 import { reloadExecPolicyConfig, validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, hasPendingBrowserAudit, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -2095,12 +2095,14 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       }
       if (action === 'close') {
         if (mine) throw new HttpError(409, 'wait for the run to end');
+        if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
         mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         const allowClose = () => {
           recheckRequest(req);
           mustUnarchived(by, inst.seriesId, who);
           const aNow = active.get(inst.seriesId);
           if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
+          if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
           mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         };
         await inst.close(who, { quiet, allow: allowClose });

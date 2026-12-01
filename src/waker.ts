@@ -9,7 +9,7 @@ import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, type Snapshot } from './indexes.ts';
 import { act, canSee, changes, readJson, rfDir, tree, type Tree, writeJson } from './system.ts';
 import { asPerson, can, users, type User } from './auth.ts';
-import { purgeBrowserManifests, websitesOf, type Browsers } from './browsers.ts';
+import { hasPendingBrowserAudit, pendingBrowserAuditInsts, purgeBrowserManifests, websitesOf, type Browsers } from './browsers.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
@@ -1282,11 +1282,11 @@ export async function sweepIdleUngrouped(
   const cfg = ungroupedGcConfig();
   if (process.env.RF_UNGROUPED_GC_OWNERS !== undefined && !cfg.enabled) return [];
   const allowedOwners = cfg.owners;
-  const t = tree(), bySeries = instancesBySeries(), closed: string[] = [];
+  const t = tree(), bySeries = instancesBySeries(), pendingAudits = pendingBrowserAuditInsts(), closed: string[] = [];
   for (const [sid, s] of Object.entries(t.series)) {
     if (!s.single || archived(t, sid) || busy(sid)) continue;
     for (const inst of bySeries(sid)) {
-      if (sweeping.has(inst.id)) continue;
+      if (sweeping.has(inst.id) || pendingAudits.has(inst.id)) continue;
       if (!isIdleUngroupedEligible(sid, inst, now, idleMs, allowedOwners)) continue;
       sweeping.add(inst.id);
       try {
@@ -1294,6 +1294,7 @@ export async function sweepIdleUngrouped(
           quiet: true,
           skipFileCheck: true,
           allow: () => {
+            if (hasPendingBrowserAudit(inst.id)) throw SKIP_SWEEP;
             if (!isIdleUngroupedEligible(sid, inst, Math.max(now, Date.now()), idleMs, allowedOwners, true)) throw SKIP_SWEEP;
           },
         });

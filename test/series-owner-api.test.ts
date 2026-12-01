@@ -565,3 +565,34 @@ test('authority mutation persists epoch and revokes tokens synchronously before 
   await result;
   assert.equal(done, true);
 });
+
+test('R9-2: closing an instance returns 409 while an unpublished audited browser session is pending, and succeeds once published', async () => {
+  const sid = await series('PendingAuditClose', alice);
+  const created = await (await ok('POST', `/api/series/${sid}/instances`, { label: 'pending-audit' }, alice)).json() as { id: string };
+  const browsersPath = join(root, '.rf', 'browsers.json');
+  const prev = existsSync(browsersPath) ? readFileSync(browsersPath, 'utf8') : undefined;
+  try {
+    writeFileSync(browsersPath, JSON.stringify({
+      'sess-open': { inst: created.id, run: 1, site: 'erp', email: alice, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'open' },
+    }));
+    const rOpen = await request('POST', `/api/instances/${created.id}/close`, {}, alice);
+    assert.equal(rOpen.status, 409);
+    assert.match(await rOpen.text(), /browser audit is still finishing/);
+
+    writeFileSync(browsersPath, JSON.stringify({
+      'sess-open': { inst: created.id, run: 1, site: 'erp', email: alice, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'sealed' },
+    }));
+    const rSealed = await request('POST', `/api/instances/${created.id}/close`, {}, alice);
+    assert.equal(rSealed.status, 409);
+
+    // Already-published session awaiting only remote DELETE ack does not block close
+    writeFileSync(browsersPath, JSON.stringify({
+      'sess-open': { inst: created.id, run: 1, site: 'erp', email: alice, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'published' },
+    }));
+    const rPub = await request('POST', `/api/instances/${created.id}/close`, {}, alice);
+    assert.equal(rPub.status, 200, await rPub.text());
+  } finally {
+    if (prev !== undefined) writeFileSync(browsersPath, prev);
+    else rmSync(browsersPath, { force: true });
+  }
+});
