@@ -1361,3 +1361,26 @@ test('R7-6: missing instance in reap() retries failed remote DELETE (never silen
   assert.equal(remoteSessions.has(id), false);
   assert.equal(Object.keys(readJson<Record<string, unknown>>('browsers.json', {})).length, 0);
 });
+
+test('R7-7: deleting or crash-recovering a tombstone purges legacy .rf-backups browser-manifests copies for that instance only', TEST_OPTS, async () => {
+  const instA = makeRunningInstance('r77-del');
+  const instB = makeRunningInstance('r77-keep');
+  const snapDir = join(root, '.rf-backups', '2026-11-30T00-00-00-000Z', 'browser-manifests');
+  mkdirSync(join(snapDir, instA.id), { recursive: true });
+  mkdirSync(join(snapDir, instB.id), { recursive: true });
+  writeFileSync(join(snapDir, instA.id, 's1.json'), '{"inst":"a"}');
+  writeFileSync(join(snapDir, instB.id, 's2.json'), '{"inst":"b"}');
+
+  // Crash recovery (markDeleted -> openStore) purges instA from retained .rf-backups while preserving instB
+  instA.markDeleted(ALICE, {});
+  openStore(root);
+  assert.equal(existsSync(join(snapDir, instA.id)), false, 'openStore recovery must purge tombstoned manifest from .rf-backups');
+  assert.equal(existsSync(join(snapDir, instB.id, 's2.json')), true, 'live instance backup manifest untouched');
+
+  // Direct purgeBrowserManifests also removes retained .rf-backups copy
+  mkdirSync(join(snapDir, instA.id), { recursive: true });
+  writeFileSync(join(snapDir, instA.id, 's1.json'), '{"inst":"a"}');
+  purgeBrowserManifests(instA.id);
+  assert.equal(existsSync(join(snapDir, instA.id)), false, 'purgeBrowserManifests must purge retained .rf-backups copy');
+  assert.equal(existsSync(join(snapDir, instB.id, 's2.json')), true);
+});

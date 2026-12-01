@@ -958,6 +958,12 @@ export function migrateBrowserManifests(): number {
 export function purgeBrowserManifests(instId: string) {
   if (!SAFE_OPEN_ID_RE.test(instId)) return;
   rmSync(instManifestDir(instId), { recursive: true, force: true });
+  const backupsRoot = join(rfDir(), '..', '.rf-backups');
+  if (existsSync(backupsRoot)) {
+    for (const snap of readdirSync(backupsRoot)) {
+      rmSync(join(backupsRoot, snap, 'browser-manifests', instId), { recursive: true, force: true });
+    }
+  }
   for (const [id, entry] of Object.entries(journal())) {
     if (entry?.inst === instId && SAFE_OPEN_ID_RE.test(id)) {
       rmSync(spoolDirOf(id), { recursive: true, force: true });

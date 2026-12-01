@@ -59,7 +59,7 @@ openStore(root, verifyOnly ? undefined : () => {
     recursive: true,
     filter: p => {
       const parts = relative(rfDir, p).split(sep);
-      return !['index', 'runs', 'session.key', 'seal.key', 'browser-spool'].includes(parts[0])
+      return !['index', 'runs', 'session.key', 'seal.key', 'browser-spool', 'browser-manifests'].includes(parts[0])
         && !(parts[0] === 'people' && parts[2] === 'index')
         && !(parts[0] === 'ca' && parts[1] === 'ca.key');
     },

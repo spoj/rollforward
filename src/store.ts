@@ -472,8 +472,10 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
   installMessageBooks(loaded);
   for (const sid of ids) if (existsSync(join(seriesRoot, sid))) ensureSeriesContent(sid);
   for (const [id, state] of replayed) cache.set(id, new Instance(id, state.dir, state));
+  const backupsRoot = join(root, '.rf-backups');
+  const backupDirs = existsSync(backupsRoot) ? readdirSync(backupsRoot).map(snap => join(backupsRoot, snap)) : [];
   for (const inst of cache.values()) {
-    if (inst.hole) inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single);
+    if (inst.hole) inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single, backupDirs);
     else {
       inst.syncLog();
       if (readScreen(inst.dir).status !== inst.doc.status) inst.save();
@@ -861,7 +863,7 @@ export class Instance {
     return e;
   }
 
-  clear(task = !!tree().series[this.seriesId]?.single) {
+  clear(task = !!tree().series[this.seriesId]?.single, backupDirs?: string[]) {
     purgeMessages(this.series(), this.id, this.label, task);
     const delRoot = join(this.series(), 'deleted'), delDir = join(delRoot, this.id);
     if (this.dir !== delDir) {
@@ -896,7 +898,11 @@ export class Instance {
       wipe(Buffer.from(join(this.series(), '.pylib')));
       wipe(Buffer.from(notesDir(this.series())));
     }
-    if (/^[a-zA-Z0-9_-]{1,80}$/.test(this.id)) rmSync(join(root, '.rf', 'browser-manifests', this.id), { recursive: true, force: true });
+    if (/^[a-zA-Z0-9_-]{1,80}$/.test(this.id)) {
+      rmSync(join(root, '.rf', 'browser-manifests', this.id), { recursive: true, force: true });
+      const snaps = backupDirs ?? (existsSync(join(root, '.rf-backups')) ? readdirSync(join(root, '.rf-backups')).map(s => join(root, '.rf-backups', s)) : []);
+      for (const snap of snaps) rmSync(join(snap, 'browser-manifests', this.id), { recursive: true, force: true });
+    }
   }
 
   put(text: string, run: number) {
