@@ -2159,3 +2159,70 @@ test('T2-1: unified E1-AIS classifier covers browser body-shape, formRequests ba
   assert.equal('body' in pubOut, false);
   assert.equal(JSON.stringify(pubOut).includes('SecretQuery'), false);
 });
+
+test('R5-3: in-place GraphQL scanner handles large docs, fragments, directives, block strings, and malformed syntax cleanly', () => {
+  const mkGql = (body: unknown) =>
+    buildApiRequestDescriptor({
+      connection: 'svc',
+      connectionType: 'service',
+      method: 'POST',
+      url: new URL('https://svc.rf.internal/graphql'),
+      headers: { 'content-type': 'application/json' },
+      rawBody: Buffer.from(JSON.stringify(body)),
+      bodyComplete: true,
+      transport: 'complete',
+    }).descriptor.safe;
+
+  // Large whitespace-padded document scans quickly without per-character array allocations
+  const t0 = performance.now();
+  const big = mkGql({ query: ' '.repeat(2 * 1024 * 1024) + '# lead comment\nquery BigRead($f: Filter = { a: 1, s: "x}y" }) @cached(ttl: 30) { items { id } }' });
+  assert.ok(performance.now() - t0 < 500, '2 MiB GraphQL query should scan well under 500ms');
+  assert.equal(big.graphqlOp, 'query');
+  assert.deepEqual(big.actions[0].details?.opNames, ['BigRead']);
+  assert.deepEqual(big.actions[0].details?.opKinds, ['query']);
+
+  // Many shorthand operations stay bounded at 16 opNames/opKinds and classify as mixed
+  const many = mkGql({ query: '{ a }'.repeat(1000) });
+  assert.equal(many.graphqlOp, 'mixed');
+  assert.equal((many.actions[0].details?.opNames as string[]).length, 16);
+  assert.equal((many.actions[0].details?.opKinds as string[]).length, 16);
+
+  // Fragments, directives, escaped block strings, and operationName selection
+  const withFrag = mkGql({
+    query: 'fragment UserFields on User @dir(arg: { k: """a \\""" } mutation M { x }""" }) { id } query GetUser @cached { user { ...UserFields } }',
+  });
+  assert.equal(withFrag.graphqlOp, 'query');
+  assert.deepEqual(withFrag.actions[0].details?.opNames, ['GetUser']);
+
+  const selectedMut = mkGql({
+    query: 'query ReadOne { a } mutation WriteOne { b }',
+    operationName: 'WriteOne',
+  });
+  assert.equal(selectedMut.graphqlOp, 'mutation');
+  assert.equal(stage1(selectedMut, () => undefined, { mode: 'enforce' }).ruleId, 'allow_write_observed');
+
+  const anonMut = mkGql({ query: 'mutation ($id: ID!) { deleteItem(id: $id) }' });
+  assert.equal(anonMut.graphqlOp, 'mutation');
+  assert.deepEqual(anonMut.actions[0].details?.opNames, ['<anonymous>']);
+
+  // Query named "mutation" (valid GraphQL Name) stays a query, while fragment named "query" is ignored
+  const namedMut = mkGql({ query: 'fragment query on User { id } query mutation { user { id } }' });
+  assert.equal(namedMut.graphqlOp, 'query');
+  assert.deepEqual(namedMut.actions[0].details?.opNames, ['mutation']);
+
+  // Malformed / truncated / unexpected top-level tokens MUST fail closed to mixed (never allow_graphql_query)
+  for (const [label, q] of [
+    ['unbalanced open brace', 'query Q { id'],
+    ['unbalanced close brace', 'query Q { id } }'],
+    ['unbalanced paren', 'query Q($a: Int { id }'],
+    ['trailing dangling keyword', 'query Q { id } mutation'],
+    ['unexpected top-level word', 'extend { id }'],
+    ['unexpected bare word in header', 'query A mutation B { id }'],
+    ['unterminated block string', 'query Q { f(x: """abc'],
+    ['unterminated string newline', 'query Q { f(x: "abc\ndef") }'],
+  ] as const) {
+    const d = mkGql({ query: q });
+    assert.equal(d.graphqlOp, 'mixed', label);
+    assert.equal(stage1(d, () => undefined, { mode: 'enforce' }).ruleId, 'graphql_mixed_operation', label);
+  }
+});

@@ -24,116 +24,223 @@ export * from './shared/classify.ts'
 
 type GraphqlOp = NonNullable<SafeRequestProjection['graphqlOp']>
 const GQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/
-const GQL_TOP_HEADER_RE = /\b(?:(fragment)\b|(query|mutation|subscription)(?:\s+([A-Za-z_]\w*))?)/g
+const MAX_GQL_OP_META = 16
 
-function stripGraphqlStringsAndComments(query: string): { stripped: string; unterminated: boolean } {
-  const out: string[] = []
-  const len = query.length
-  let i = 0
-  while (i < len) {
-    const ch = query[i]
-    if (ch === '#') {
-      out.push(' ')
-      i++
-      while (i < len && query[i] !== '\n' && query[i] !== '\r') i++
-      continue
-    }
-    if (ch === '"') {
-      if (query[i + 1] === '"' && query[i + 2] === '"') {
-        i += 3
-        let closed = false
-        while (i < len) {
-          if (query[i] === '\\' && query[i + 1] === '"' && query[i + 2] === '"' && query[i + 3] === '"') {
-            i += 4
-            continue
-          }
-          if (query[i] === '"' && query[i + 1] === '"' && query[i + 2] === '"') {
-            i += 3
-            closed = true
-            break
-          }
-          i++
-        }
-        if (!closed) return { stripped: '', unterminated: true }
-        out.push(' ')
-        continue
-      }
-      i++
-      let closed = false
-      while (i < len) {
-        const c = query[i]
-        if (c === '\n' || c === '\r') return { stripped: '', unterminated: true }
-        if (c === '\\') {
-          if (i + 1 >= len) return { stripped: '', unterminated: true }
-          i += 2
-          continue
-        }
-        if (c === '"') {
-          i++
-          closed = true
-          break
-        }
-        i++
-      }
-      if (!closed) return { stripped: '', unterminated: true }
-      out.push(' ')
-      continue
-    }
-    out.push(ch)
-    i++
-  }
-  return { stripped: out.join(''), unterminated: false }
+function isGqlNameStart(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95
+}
+
+function isGqlNameContinue(c: number): boolean {
+  return isGqlNameStart(c) || (c >= 48 && c <= 57)
+}
+
+function isGqlIgnored(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 44 || c === 0xfeff
 }
 
 function classifyGraphqlQuery(
   query: string,
   operationName?: string,
 ): { op: GraphqlOp; opNames: string[]; opKinds: string[] } {
-  const { stripped, unterminated } = stripGraphqlStringsAndComments(query)
-  if (unterminated) return { op: 'mixed', opNames: [], opKinds: [] }
-  const ops: Array<{ kind: 'query' | 'mutation' | 'subscription'; name?: string }> = []
+  const mixed = () => ({ op: 'mixed' as const, opNames: [] as string[], opKinds: [] as string[] })
+  const len = query.length
+  const opNames: string[] = []
+  const opKinds: string[] = []
+  let totalOps = 0
+  let firstKind: 'query' | 'mutation' | 'subscription' = 'query'
+  let matchedCount = 0
+  let matchedKind: 'query' | 'mutation' | 'subscription' = 'query'
+
   let depth = 0
   let pDepth = 0
-  let headerStart = 0
+  let declKind: 'query' | 'mutation' | 'subscription' | 'fragment' | undefined
+  let declName: string | undefined
+  let expectName = false
+  let expectDirectiveName = false
+  let fragStage = 0
 
-  for (let i = 0; i < stripped.length; i++) {
-    const ch = stripped[i]
-    if (ch === '(') { pDepth++; continue }
-    if (ch === ')') { if (pDepth > 0) pDepth--; continue }
-    if (pDepth > 0) continue
-    if (ch === '{') {
-      if (depth === 0) {
-        const hdr = stripped.slice(headerStart, i)
-        let match: RegExpExecArray | null
-        let isFrag = false
-        let kind: 'query' | 'mutation' | 'subscription' = 'query'
-        let name: string | undefined
-        GQL_TOP_HEADER_RE.lastIndex = 0
-        while ((match = GQL_TOP_HEADER_RE.exec(hdr))) {
-          if (match[1]) { isFrag = true; break }
-          if (match[2]) {
-            kind = match[2] as 'query' | 'mutation' | 'subscription'
-            name = match[3]
+  let i = 0
+  while (i < len) {
+    const c = query.charCodeAt(i)
+
+    // Comment (#... until newline/EOF) at any depth
+    if (c === 35) {
+      i++
+      while (i < len) {
+        const cc = query.charCodeAt(i)
+        if (cc === 10 || cc === 13) break
+        i++
+      }
+      continue
+    }
+
+    // String ("..." or """...""") at any depth
+    if (c === 34) {
+      if (depth === 0 && pDepth === 0) return mixed()
+      if (i + 2 < len && query.charCodeAt(i + 1) === 34 && query.charCodeAt(i + 2) === 34) {
+        i += 3
+        let closed = false
+        while (i < len) {
+          const cc = query.charCodeAt(i)
+          if (
+            cc === 92 &&
+            i + 3 < len &&
+            query.charCodeAt(i + 1) === 34 &&
+            query.charCodeAt(i + 2) === 34 &&
+            query.charCodeAt(i + 3) === 34
+          ) {
+            i += 4
+            continue
+          }
+          if (
+            cc === 34 &&
+            i + 2 < len &&
+            query.charCodeAt(i + 1) === 34 &&
+            query.charCodeAt(i + 2) === 34
+          ) {
+            i += 3
+            closed = true
             break
           }
+          i++
         }
-        if (!isFrag) ops.push({ kind, name })
+        if (!closed) return mixed()
+        continue
+      }
+      i++
+      let closed = false
+      while (i < len) {
+        const cc = query.charCodeAt(i)
+        if (cc === 10 || cc === 13) return mixed()
+        if (cc === 92) {
+          if (i + 1 >= len) return mixed()
+          i += 2
+          continue
+        }
+        if (cc === 34) {
+          i++
+          closed = true
+          break
+        }
+        i++
+      }
+      if (!closed) return mixed()
+      continue
+    }
+
+    // Parentheses
+    if (c === 40) {
+      if (depth === 0 && pDepth === 0) {
+        if (declKind === undefined || expectDirectiveName || (declKind === 'fragment' && fragStage !== 3)) return mixed()
+        expectName = false
+      }
+      pDepth++
+      i++
+      continue
+    }
+    if (c === 41) {
+      if (pDepth === 0) return mixed()
+      pDepth--
+      i++
+      continue
+    }
+
+    if (pDepth > 0) {
+      i++
+      continue
+    }
+
+    if (c === 123) {
+      if (depth === 0) {
+        if (expectDirectiveName || (declKind === 'fragment' && fragStage !== 3)) return mixed()
+        if (declKind !== 'fragment') {
+          const kind: 'query' | 'mutation' | 'subscription' = declKind ?? 'query'
+          const name = declName
+          totalOps++
+          if (totalOps === 1) firstKind = kind
+          if (operationName && name === operationName) {
+            matchedCount++
+            matchedKind = kind
+          }
+          if (opNames.length < MAX_GQL_OP_META) {
+            opNames.push(name ?? '<anonymous>')
+            opKinds.push(kind)
+          }
+        }
+        declKind = undefined
+        declName = undefined
+        expectName = false
+        fragStage = 0
       }
       depth++
-    } else if (ch === '}') {
-      if (depth > 0) depth--
-      if (depth === 0) headerStart = i + 1
+      i++
+      continue
     }
+    if (c === 125) {
+      if (depth === 0) return mixed()
+      depth--
+      i++
+      continue
+    }
+
+    if (depth > 0) {
+      i++
+      continue
+    }
+
+    if (isGqlIgnored(c)) {
+      i++
+      continue
+    }
+    if (c === 64) {
+      if (declKind === undefined || expectDirectiveName || (declKind === 'fragment' && fragStage !== 3)) return mixed()
+      expectName = false
+      expectDirectiveName = true
+      i++
+      continue
+    }
+    if (isGqlNameStart(c)) {
+      const start = i
+      i++
+      while (i < len && isGqlNameContinue(query.charCodeAt(i))) i++
+      const word = query.slice(start, i)
+      if (expectDirectiveName) {
+        expectDirectiveName = false
+      } else if (declKind === undefined) {
+        if (word === 'query' || word === 'mutation' || word === 'subscription') {
+          declKind = word
+          expectName = true
+        } else if (word === 'fragment') {
+          declKind = 'fragment'
+          expectName = false
+          fragStage = 0
+        } else {
+          return mixed()
+        }
+      } else if (declKind === 'fragment') {
+        if (fragStage === 0 && word !== 'on') fragStage = 1
+        else if (fragStage === 1 && word === 'on') fragStage = 2
+        else if (fragStage === 2) fragStage = 3
+        else return mixed()
+      } else if (expectName) {
+        declName = word
+        expectName = false
+      } else {
+        return mixed()
+      }
+      continue
+    }
+
+    return mixed()
   }
 
-  const opNames = ops.map(o => o.name ?? '<anonymous>')
-  const opKinds = ops.map(o => o.kind)
-  if (ops.length === 0) return { op: 'mixed', opNames, opKinds }
-  if (operationName) {
-    const matches = ops.filter(o => o.name === operationName)
-    return { op: matches.length === 1 ? matches[0].kind : 'mixed', opNames, opKinds }
+  if (depth !== 0 || pDepth !== 0 || declKind !== undefined || expectDirectiveName || totalOps === 0) {
+    return mixed()
   }
-  return { op: ops.length === 1 ? ops[0].kind : 'mixed', opNames, opKinds }
+  if (operationName) {
+    return { op: matchedCount === 1 ? matchedKind : 'mixed', opNames, opKinds }
+  }
+  return { op: totalOps === 1 ? firstKind : 'mixed', opNames, opKinds }
 }
 
 export function buildApiRequestDescriptor(opts: {
@@ -256,12 +363,29 @@ export function buildApiRequestDescriptor(opts: {
       const outReasons = [...(completeness.reasons ?? [])]
       if (batchTruncated && !outReasons.includes('batch-truncated')) outReasons.push('batch-truncated')
       const gqlActions: SemanticAction[] = []
-      const opsSeen: GraphqlOp[] = []
+      let totalItems = 0
+      let seenQuery = false
+      let seenMutation = false
+      let seenSubscription = false
+      let seenPersisted = false
+      let seenMixed = false
+      const recordItemOp = (op: GraphqlOp) => {
+        totalItems++
+        if (op === 'query') seenQuery = true
+        else if (op === 'mutation') seenMutation = true
+        else if (op === 'subscription') seenSubscription = true
+        else if (op === 'persisted') seenPersisted = true
+        else seenMixed = true
+      }
+      const isAlreadyMixed = () =>
+        seenMixed ||
+        (Number(seenQuery) + Number(seenMutation) + Number(seenSubscription) + Number(seenPersisted)) > 1
 
       for (let idx = 0; idx < allItems.length; idx++) {
+        if (idx >= 16 && isAlreadyMixed()) break
         const rawItem = allItems[idx]
         if (!isPlainRecord(rawItem)) {
-          opsSeen.push('mixed')
+          recordItemOp('mixed')
           if (idx < 16) gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: san.path, coverage: 'unknown' })
           continue
         }
@@ -274,7 +398,7 @@ export function buildApiRequestDescriptor(opts: {
           : undefined
 
         if (!qStr && hasPersisted) {
-          opsSeen.push('persisted')
+          recordItemOp('persisted')
           if (idx < 16) {
             gqlActions.push({
               family: 'graphql',
@@ -289,7 +413,7 @@ export function buildApiRequestDescriptor(opts: {
         if (qStr) {
           const res = classifyGraphqlQuery(qStr, opNameRaw)
           const itemOp: GraphqlOp = dupKeys ? 'mixed' : res.op
-          opsSeen.push(itemOp)
+          recordItemOp(itemOp)
           if (idx < 16) {
             const safeNames = res.opNames.slice(0, 16).map(n => n === '<anonymous>' ? n : (validateStructuralIdent(n, GQL_IDENT_RE) ?? '<redacted>'))
             const resource = safeOpName ?? (safeNames.length === 1 && safeNames[0] !== '<anonymous>' && safeNames[0] !== '<redacted>' ? safeNames[0] : san.path)
@@ -302,24 +426,24 @@ export function buildApiRequestDescriptor(opts: {
             })
           }
         } else {
-          opsSeen.push('mixed')
+          recordItemOp('mixed')
           if (idx < 16) gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: san.path, coverage: 'unknown' })
         }
       }
 
       let extractStatus: Completeness['extract'] = 'opaque'
-      if (opsSeen.length === 0) {
+      if (totalItems === 0) {
         gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: san.path, coverage: 'unknown' })
         graphqlOp = 'mixed'
-      } else if (opsSeen.includes('persisted')) {
-        graphqlOp = opsSeen.every(o => o === 'persisted') ? 'persisted' : 'mixed'
-      } else if (opsSeen.every(o => o === 'query') && fullyIntact && !batchTruncated) {
+      } else if (seenPersisted) {
+        graphqlOp = !seenQuery && !seenMutation && !seenSubscription && !seenMixed ? 'persisted' : 'mixed'
+      } else if (seenQuery && !seenMutation && !seenSubscription && !seenMixed && fullyIntact && !batchTruncated) {
         graphqlOp = 'query'
         extractStatus = 'complete'
-      } else if (opsSeen.every(o => o === 'mutation')) {
+      } else if (seenMutation && !seenQuery && !seenSubscription && !seenMixed) {
         graphqlOp = 'mutation'
         extractStatus = fullyIntact && !batchTruncated ? 'complete' : 'partial'
-      } else if (opsSeen.every(o => o === 'subscription')) {
+      } else if (seenSubscription && !seenQuery && !seenMutation && !seenMixed) {
         graphqlOp = 'subscription'
         extractStatus = fullyIntact && !batchTruncated ? 'complete' : 'partial'
       } else {
