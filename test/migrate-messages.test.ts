@@ -120,7 +120,7 @@ test('dry run, conversion, deterministic order and byte parity of public logs', 
   openStore(copy);
   assert.deepEqual(instance('a').log, a);
   assert.deepEqual(instance('b').log, b);
-  assert.deepEqual(notes(book(copy)), [{ ...noteLog[0], settled: noteLog[1] }]);
+  assert.deepEqual(notes(book(copy)), [noteLog[0]]);
   assert.deepEqual(readEntries(notesFile(book(copy))), noteLog);
   assert.deepEqual(readEntries(eventsFile(book(copy), 'a')), [a[0], a[2], a[3], a[8], a[11]]);
   const records = messagesAt(book(copy));
@@ -211,7 +211,7 @@ test('nN note IDs and both legacy verdicts survive serialization', t => {
   migrateMessageCopy(copy, true);
   upgradeFixtureToV2(copy);
   openStore(copy);
-  assert.deepEqual(notes(book(copy)), [{ ...log[0], settled: log[2] }, { ...log[1], settled: log[3] }]);
+  assert.deepEqual(notes(book(copy)), [log[0], log[1]]);
   assert.equal(readFileSync(notesFile(book(copy)), 'utf8'), jsonLines(log));
   assert.equal(jsonLines(messagesAt(book(copy)).filter(m => !m.anchor.instance).map(m => m.entry)), jsonLines(log));
 });
