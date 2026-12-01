@@ -1139,6 +1139,32 @@ test('Proposal-to-runtime digest round-trip: every canonical scope action valida
   }).descriptor;
   assert.equal(engine.evaluate(e1Desc, { mode: 'enforce', log: makeApprovedLog(e1Scope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'e1_ais_write_approved');
 
+  // 5b. Service-bound E1 approval (by connection or .rf.internal host) MUST bind upstream base URL so remounting staging -> prod invalidates it!
+  const e1StgConns = [...conns, { name: 'erp-stg', type: 'service', url: 'http://e1-staging.internal/jderest' }];
+  const e1StgScope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', connection: 'erp-stg', maxUses: 1 }, { workspace: 'w', connections: e1StgConns });
+  const e1StgHostOnlyScope = validateAndNormalizeApprovalScope({ action: 'e1_ais_write', target: 'P0411_W0411A', host: 'erp-stg.rf.internal', maxUses: 1 }, { workspace: 'w', connections: e1StgConns });
+  const e1StgDesc = buildApiRequestDescriptor({
+    connection: 'erp-stg', connectionType: 'service', method: 'POST',
+    upstreamBase: 'http://e1-staging.internal/jderest',
+    upstreamPathname: '/jderest/v2/formservice',
+    url: new URL('https://erp-stg.rf.internal/v2/formservice'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(e1StgDesc, { mode: 'enforce', log: makeApprovedLog(e1StgScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'e1_ais_write_approved');
+  assert.equal(engine.evaluate(e1StgDesc, { mode: 'enforce', log: makeApprovedLog(e1StgHostOnlyScope), owner: 'alice@demo.test', workspace: 'w' }).ruleId, 'e1_ais_write_approved');
+
+  const e1ProdRemountDesc = buildApiRequestDescriptor({
+    connection: 'erp-stg', connectionType: 'service', method: 'POST',
+    upstreamBase: 'http://e1-prod.internal/jderest',
+    upstreamPathname: '/jderest/v2/formservice',
+    url: new URL('https://erp-stg.rf.internal/v2/formservice'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({ formName: 'P0411_W0411A', formServiceAction: 'W' })), bodyComplete: true,
+  }).descriptor;
+  assert.equal(engine.evaluate(e1ProdRemountDesc, { mode: 'enforce', log: makeApprovedLog(e1StgScope), owner: 'alice@demo.test', workspace: 'w' }).action, 'requireApproval');
+  assert.equal(engine.evaluate(e1ProdRemountDesc, { mode: 'enforce', log: makeApprovedLog(e1StgHostOnlyScope), owner: 'alice@demo.test', workspace: 'w' }).action, 'requireApproval');
+
   // 6a. sharepoint_destructive_write (recycle with space in title)
   const spRecycleScope = validateAndNormalizeApprovalScope({
     action: 'sharepoint_destructive_write', connection: 'sp-svc', host: 'sp-svc.rf.internal',

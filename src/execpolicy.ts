@@ -9,6 +9,7 @@ import {
   classifySqlStatement,
   computeSqlContextDigest,
   computeTargetDigest,
+  computeUpstreamBaseDigest,
   decodePathSegmentsStrict,
   effectiveAuthority,
   extractSharePointRestSubpath,
@@ -65,6 +66,7 @@ export type ApprovalScope = {
   action: string
   target?: string
   targetDigest?: string
+  upstreamBaseDigest?: string
   domains?: string[]
   ids?: string[]
   sql?: string
@@ -468,9 +470,28 @@ export function validateAndNormalizeApprovalScope(
     if (port !== undefined && !host) {
       throw new HttpError(400, 'execpolicy port requires host')
     }
+    const e1Conn = connection
+      ? ctx.connections?.find(c => c.name === connection)
+      : !site && host?.endsWith('.rf.internal')
+        ? ctx.connections?.find(c => c.type === 'service' && `${c.name.toLowerCase()}.rf.internal` === host)
+        : undefined
+    let upstreamBaseDigest: string | undefined
+    if (!site && e1Conn?.type === 'service') {
+      const expectedSvcHost = `${e1Conn.name.toLowerCase()}.rf.internal`
+      if (host && host !== expectedSvcHost) {
+        throw new HttpError(400, 'e1_ais_write host conflicts with service connection')
+      }
+      if (port !== undefined && port !== 443) {
+        throw new HttpError(400, 'e1_ais_write port conflicts with service connection')
+      }
+      upstreamBaseDigest = computeUpstreamBaseDigest(e1Conn.url)
+    } else if (!site && !e1Conn && host?.endsWith('.rf.internal') && ctx.connections) {
+      throw new HttpError(400, 'e1_ais_write .rf.internal host must match a configured service connection')
+    }
     return {
       action,
       target,
+      ...(upstreamBaseDigest && { upstreamBaseDigest }),
       ...(connection && { connection }),
       ...(host && { host }),
       ...(port !== undefined && { port }),
@@ -773,6 +794,9 @@ function matchesApprovalScope(safe: SafeRequestProjection, scope: ApprovalScope)
     }
     if (hasDigest) {
       if (!digestEqual(e1Act.details?.targetDigest, scope.targetDigest)) return false
+    }
+    if (scope.upstreamBaseDigest !== undefined) {
+      if (!digestEqual(e1Act.details?.upstreamBaseDigest, scope.upstreamBaseDigest)) return false
     }
     return true
   }
