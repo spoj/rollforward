@@ -932,6 +932,18 @@ const manifestPathOf = (instId: string, openId: string) => join(instManifestDir(
 const policySidecarPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.policy.json`);
 const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
+function purgeFlatManifestsInDir(manifestsDir: string, instId: string) {
+  if (!existsSync(manifestsDir)) return;
+  for (const entry of readdirSync(manifestsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const p = join(manifestsDir, entry.name);
+    try {
+      const m = JSON.parse(readFileSync(p, 'utf8')) as { inst?: unknown };
+      if (m?.inst === instId) rmSync(p, { force: true });
+    } catch {}
+  }
+}
+
 // One-shot startup migration (delete in 0.13): move legacy flat browser-manifests/<id>.json to browser-manifests/<inst>/<id>.json.
 export function migrateBrowserManifests(): number {
   const root = manifestRoot();
@@ -944,6 +956,13 @@ export function migrateBrowserManifests(): number {
       const m = JSON.parse(readFileSync(src, 'utf8')) as { inst?: unknown };
       const instId = typeof m?.inst === 'string' ? m.inst : '';
       if (!SAFE_OPEN_ID_RE.test(instId)) continue;
+      let deleted = false;
+      try { deleted = isInstanceDeleted(instance(instId)); }
+      catch (e) { if (e instanceof HttpError && e.status === 404) deleted = true; else throw e; }
+      if (deleted) {
+        rmSync(src, { force: true });
+        continue;
+      }
       const dstDir = instManifestDir(instId);
       mkdirSync(dstDir, { recursive: true, mode: 0o700 });
       renameSync(src, join(dstDir, entry.name));
@@ -958,10 +977,13 @@ export function migrateBrowserManifests(): number {
 export function purgeBrowserManifests(instId: string) {
   if (!SAFE_OPEN_ID_RE.test(instId)) return;
   rmSync(instManifestDir(instId), { recursive: true, force: true });
+  purgeFlatManifestsInDir(manifestRoot(), instId);
   const backupsRoot = join(rfDir(), '..', '.rf-backups');
   if (existsSync(backupsRoot)) {
     for (const snap of readdirSync(backupsRoot)) {
-      rmSync(join(backupsRoot, snap, 'browser-manifests', instId), { recursive: true, force: true });
+      const snapManifests = join(backupsRoot, snap, 'browser-manifests');
+      rmSync(join(snapManifests, instId), { recursive: true, force: true });
+      purgeFlatManifestsInDir(snapManifests, instId);
     }
   }
   for (const [id, entry] of Object.entries(journal())) {

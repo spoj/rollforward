@@ -1384,3 +1384,49 @@ test('R7-7: deleting or crash-recovering a tombstone purges legacy .rf-backups b
   assert.equal(existsSync(join(snapDir, instA.id)), false, 'purgeBrowserManifests must purge retained .rf-backups copy');
   assert.equal(existsSync(join(snapDir, instB.id, 's2.json')), true);
 });
+
+test('R8-C: invalid browsers.json aborts startup without erasing live spools, and flat legacy manifests for tombstones are purged (never migrated back)', TEST_OPTS, async () => {
+  const { migrateBrowserManifests } = await import('../src/browsers.ts');
+  const liveInst = makeRunningInstance('r8c-live');
+  const delInst = makeRunningInstance('r8c-del');
+
+  // 1. Live spool must survive when browsers.json contains invalid JSON shape ([] or null)
+  const liveSpool = join(rfDir(), 'browser-spool', 'live_sess_r8c');
+  mkdirSync(liveSpool, { recursive: true });
+  writeFileSync(join(liveSpool, 'http.jsonl'), '{"n":1}\n');
+  for (const badJournal of ['[]', 'null', '{not-json', '{"bad":123}']) {
+    writeFileSync(join(rfDir(), 'browsers.json'), badJournal);
+    assert.throws(() => openStore(root), /invalid browser journal/, `invalid journal ${badJournal} must abort startup`);
+    assert.equal(existsSync(join(liveSpool, 'http.jsonl')), true, `live spool must stay intact for ${badJournal}`);
+  }
+  writeJson('browsers.json', { live_sess_r8c: { inst: liveInst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'open' } });
+
+  // 2. Legacy flat manifests in live .rf/browser-manifests AND retained .rf-backups are purged for tombstones, never migrated back
+  const liveManifests = join(rfDir(), 'browser-manifests');
+  const snapManifests = join(root, '.rf-backups', '2026-11-30T00-00-00-000Z', 'browser-manifests');
+  mkdirSync(liveManifests, { recursive: true });
+  mkdirSync(snapManifests, { recursive: true });
+  writeFileSync(join(liveManifests, 'flat-del.json'), JSON.stringify({ inst: delInst.id, sessionId: 'flat-del' }));
+  writeFileSync(join(liveManifests, 'flat-live.json'), JSON.stringify({ inst: liveInst.id, sessionId: 'flat-live' }));
+  writeFileSync(join(snapManifests, 'flat-del.json'), JSON.stringify({ inst: delInst.id, sessionId: 'flat-del' }));
+  writeFileSync(join(snapManifests, 'flat-live.json'), JSON.stringify({ inst: liveInst.id, sessionId: 'flat-live' }));
+
+  delInst.markDeleted(ALICE, {});
+  openStore(root);
+  assert.equal(existsSync(join(liveManifests, 'flat-del.json')), false, 'openStore purges flat live manifest for tombstone');
+  assert.equal(existsSync(join(snapManifests, 'flat-del.json')), false, 'openStore purges flat backup manifest for tombstone');
+  assert.equal(existsSync(join(liveManifests, 'flat-live.json')), true, 'live flat manifest kept');
+  assert.equal(existsSync(join(snapManifests, 'flat-live.json')), true, 'live backup flat manifest kept');
+
+  // Even if a flat manifest for a tombstoned/missing instance appears before migrateBrowserManifests(), it is deleted instead of migrated back
+  writeFileSync(join(liveManifests, 'flat-del2.json'), JSON.stringify({ inst: delInst.id, sessionId: 'flat-del2' }));
+  writeFileSync(join(liveManifests, 'flat-missing.json'), JSON.stringify({ inst: 'missing-inst-r8c', sessionId: 'flat-missing' }));
+  migrateBrowserManifests();
+  assert.equal(existsSync(join(liveManifests, 'flat-del2.json')), false);
+  assert.equal(existsSync(join(liveManifests, delInst.id)), false, 'migrateBrowserManifests must not recreate tombstoned manifest dir');
+  assert.equal(existsSync(join(liveManifests, 'flat-missing.json')), false);
+  assert.equal(existsSync(join(liveManifests, liveInst.id, 'flat-live.json')), true, 'live flat manifest still migrated cleanly');
+
+  writeJson('browsers.json', {});
+  rmSync(liveSpool, { recursive: true, force: true });
+});

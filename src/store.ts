@@ -474,20 +474,25 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
   for (const [id, state] of replayed) cache.set(id, new Instance(id, state.dir, state));
   const backupsRoot = join(root, '.rf-backups');
   const backupDirs = existsSync(backupsRoot) ? readdirSync(backupsRoot).map(snap => join(backupsRoot, snap)) : [];
+  const deletedIds = new Set<string>();
   for (const inst of cache.values()) {
-    if (inst.hole) inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single, backupDirs);
-    else {
+    if (inst.hole) {
+      deletedIds.add(inst.id);
+      inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single, backupDirs);
+    } else {
       inst.syncLog();
       if (readScreen(inst.dir).status !== inst.doc.status) inst.save();
     }
   }
+  purgeFlatManifestsForInsts(join(root, '.rf', 'browser-manifests'), deletedIds);
+  for (const snap of backupDirs) purgeFlatManifestsForInsts(join(snap, 'browser-manifests'), deletedIds);
   // Reconcile tombstoned/missing instances and unowned orphan spools against the local browser journal once per writable startup:
-  // purge local audit spools before any remote browser probe (even when RF_BROWSER_URL is unset), propagate cleanup errors loudly,
-  // and leave .rf/browsers.json entries intact so reap() can still retry remote DELETE.
+  // validate journal shape before sweeping anything (never erase live spools on an invalid journal), purge local audit spools
+  // before any remote browser probe (even when RF_BROWSER_URL is unset), propagate cleanup errors loudly, and leave
+  // .rf/browsers.json entries intact so reap() can still retry remote DELETE.
   const SAFE_SPOOL_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
   const browsersJournalPath = join(root, '.rf', 'browsers.json');
   const spoolRootDir = join(root, '.rf', 'browser-spool');
-  let journalOk = true;
   const liveJournalIds = new Set<string>();
   const purgeSpoolIds = new Set<string>();
   if (existsSync(browsersJournalPath)) {
@@ -495,20 +500,25 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
     try {
       parsed = JSON.parse(readFileSync(browsersJournalPath, 'utf8'));
     } catch (e) {
-      journalOk = false;
-      console.error(`${browsersJournalPath}: could not read browser journal during startup cleanup:`, e);
+      throw new Error(`${browsersJournalPath}: invalid browser journal; refusing to sweep browser spools: ${(e as Error).message}`, { cause: e });
     }
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const [openId, entry] of Object.entries(parsed as Record<string, { inst?: unknown } | undefined>)) {
-        if (!SAFE_SPOOL_ID_RE.test(openId)) continue;
-        const instId = typeof entry?.inst === 'string' ? entry.inst : '';
-        const inst = instId ? cache.get(instId) : undefined;
-        if (inst && !inst.hole) liveJournalIds.add(openId);
-        else purgeSpoolIds.add(openId);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`${browsersJournalPath}: invalid browser journal (expected JSON object); refusing to sweep browser spools`);
+    }
+    for (const [openId, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!SAFE_SPOOL_ID_RE.test(openId)) {
+        throw new Error(`${browsersJournalPath}: invalid browser journal session id ${JSON.stringify(openId)}; refusing to sweep browser spools`);
       }
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof (entry as { inst?: unknown }).inst !== 'string' || !(entry as { inst: string }).inst) {
+        throw new Error(`${browsersJournalPath}: invalid browser journal entry ${openId}; refusing to sweep browser spools`);
+      }
+      const instId = (entry as { inst: string }).inst;
+      const inst = cache.get(instId);
+      if (inst && !inst.hole) liveJournalIds.add(openId);
+      else purgeSpoolIds.add(openId);
     }
   }
-  if (journalOk && existsSync(spoolRootDir)) {
+  if (existsSync(spoolRootDir)) {
     for (const name of readdirSync(spoolRootDir)) {
       if (SAFE_SPOOL_ID_RE.test(name) && !liveJournalIds.has(name)) purgeSpoolIds.add(name);
     }
@@ -521,6 +531,18 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
     }
   }
   for (const b of loaded.values()) b.notes.sync();
+}
+
+function purgeFlatManifestsForInsts(manifestsDir: string, deletedIds: ReadonlySet<string>) {
+  if (!deletedIds.size || !existsSync(manifestsDir)) return;
+  for (const entry of readdirSync(manifestsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const p = join(manifestsDir, entry.name);
+    try {
+      const m = JSON.parse(readFileSync(p, 'utf8')) as { inst?: unknown };
+      if (typeof m?.inst === 'string' && deletedIds.has(m.inst)) rmSync(p, { force: true });
+    } catch {}
+  }
 }
 
 export const newId = () => randomBytes(6).toString('hex');
@@ -899,9 +921,15 @@ export class Instance {
       wipe(Buffer.from(notesDir(this.series())));
     }
     if (/^[a-zA-Z0-9_-]{1,80}$/.test(this.id)) {
-      rmSync(join(root, '.rf', 'browser-manifests', this.id), { recursive: true, force: true });
+      const liveManifests = join(root, '.rf', 'browser-manifests');
+      rmSync(join(liveManifests, this.id), { recursive: true, force: true });
       const snaps = backupDirs ?? (existsSync(join(root, '.rf-backups')) ? readdirSync(join(root, '.rf-backups')).map(s => join(root, '.rf-backups', s)) : []);
       for (const snap of snaps) rmSync(join(snap, 'browser-manifests', this.id), { recursive: true, force: true });
+      if (backupDirs === undefined) {
+        const one = new Set([this.id]);
+        purgeFlatManifestsForInsts(liveManifests, one);
+        for (const snap of snaps) purgeFlatManifestsForInsts(join(snap, 'browser-manifests'), one);
+      }
     }
   }
 

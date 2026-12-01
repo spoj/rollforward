@@ -178,7 +178,7 @@ Stored data is files on the host's disk (Storage v2), with no database. Each ser
                               browser-manifests/<instId>/ (sealed v2 browser audit manifests),
                               tokens.json and token-uses.jsonl, brand.json (the deployment's logo and text), guide.pdf (its user guide), capabilities.json (whom admins let publish, create, keep logins alive, use VPNs or schedule wake checks), grants.json (whose logins to which websites runs in which workspace use, see Grants), internal.json (the hosts at internal addresses admins let every website reach, see Hosts), profiles.json (admin-curated website classifications, see Hosts), runs/<token>/ (each run's folder, holding its copies of indexes,
                               see Indexes, and naming its scratch for cleanup at the next start), and the keys session.key and seal.key
-    .rf-backups/<time>/       .rf/ as each of the server's last five starts found it, excluding index/, runs/, people/*/index/, session.key, seal.key, ca/ca.key, browser-spool/, and browser-manifests/, to put back by hand (keep live keys when restoring)
+    .rf-backups/<time>/       .rf/ as each of the server's last five starts found it, excluding index/, runs/, people/*/index/, session.key, seal.key, ca/ca.key, browser-spool/, and browser-manifests/, to put back by hand (keep live keys and browser-manifests/ when restoring)
       tree.json               {format:"rollforward-series-owner", version:2, minReader:"0.13.0", state:"complete", tree:{
                               workspaces:{id:{name,owners,members,archived?,proposal?,moved?,readers?}},
                               series:{id:{name,workspace,archived?,single?}}, groups?:{Entra group id:label}}}
