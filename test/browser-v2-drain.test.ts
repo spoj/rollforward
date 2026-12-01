@@ -1075,7 +1075,107 @@ test('browser judgeBrowserSession observeAllWrites: per-session projHash dedup f
   assert.equal(sidecar.decisions['5'].stage2, undefined, 'Stage-1 deny has no stage2 verdict');
   assert.ok(sidecar.flagged.some((f: any) => f.n === 6 && f.stage2?.action === 'deny'), 'Stage-2 deny on allow write surfaces in flagged');
 
-  // Exactly 4 billable per-run cost records written (deduped entry #2 not double-billed!)
+  // Batched billable per-run cost record written once at session end (sum of 4 actual Stage-2 calls; deduped #2 not double-billed!)
   const newCosts = syncCosts().filter(c => !('by' in c) && c.inst === inst.id && c.run === 1);
-  assert.equal(newCosts.length - prevCostsCount, 4, 'only actual Stage-2 calls billed to costs.jsonl');
+  assert.equal(newCosts.length - prevCostsCount, 1, 'browser Stage-2 exact costs batched into one recordCost call');
+  assert.equal(Number(newCosts.at(-1)!.cost.toFixed(6)), 0.000081, 'batched cost equals sum of 4 actual Stage-2 calls');
+});
+
+test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves run-bounded authority across post-run transfer, separates multi-host projHash, and fails closed when payloadSensitive is missing', async () => {
+  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
+
+  const secretTok = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz1234';
+  const inst = makeInst(`run-${secretTok}`);
+  // Mark autonomous:true on run 1 authority & add Alice's instruction before run 1
+  const run1Entry = inst.log.find(e => e.op === 'run' && e.run === 1)!;
+  (run1Entry.authority as any).autonomous = true;
+  inst.append(ALICE, 'comment', { text: 'Alice run 1 rule', authorityOwner: ALICE, authorityEpoch: (run1Entry.authority as any).epoch });
+
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  const sess = remoteSessions.get(id)!;
+
+  sess.http = [
+    // Two writes with identical path/bodyShape on DIFFERENT hosts under site 'erp' -> distinct projHash, NOT collapsed!
+    {
+      n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+      t: '2026-12-01T15:10:01Z', kind: 'http', scheme: 'https', authority: 'telemetry.vendor.com',
+      path: '/api/v1/submit', url: 'https://telemetry.vendor.com/api/v1/submit',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { ok: 'boolean' },
+      prefixBytes: 12, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/v1/submit', coverage: 'complete' }],
+      status: 200, dispatch: 'dispatched',
+    },
+    {
+      n: 2, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 2,
+      t: '2026-12-01T15:10:02Z', kind: 'http', scheme: 'https', authority: 'erp.vendor.com',
+      path: '/api/v1/submit', url: 'https://erp.vendor.com/api/v1/submit',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { ok: 'boolean' },
+      prefixBytes: 12, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/v1/submit', coverage: 'complete' }],
+      status: 200, dispatch: 'dispatched',
+    },
+    // Two identical writes judged by a chat model returning payloadSensitive: undefined -> MUST NOT collapse!
+    {
+      n: 3, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 3,
+      t: '2026-12-01T15:10:03Z', kind: 'http', scheme: 'https', authority: 'erp.vendor.com',
+      path: '/api/chat-model-write', url: 'https://erp.vendor.com/api/chat-model-write',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { v: 'number' },
+      prefixBytes: 12, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/chat-model-write', coverage: 'complete' }],
+      status: 200, dispatch: 'dispatched',
+    },
+    {
+      n: 4, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 4,
+      t: '2026-12-01T15:10:04Z', kind: 'http', scheme: 'https', authority: 'erp.vendor.com',
+      path: '/api/chat-model-write', url: 'https://erp.vendor.com/api/chat-model-write',
+      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      reqType: 'application/json', bodyShape: { v: 'number' },
+      prefixBytes: 12, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/chat-model-write', coverage: 'complete' }],
+      status: 200, dispatch: 'dispatched',
+    },
+  ];
+
+  // Simulate an ownership transfer happening right before browser close/judgment!
+  inst.append('server', 'authority', { owner: 'bob@demo.test', epoch: ((run1Entry.authority as any).epoch ?? 1) + 1, workspace: 'w' });
+  inst.append('bob@demo.test', 'comment', { text: 'Bob future rule should not bleed into run 1' });
+
+  writeFileSync(join(rfDir(), 'execpolicy-scopes.json'), JSON.stringify({ observeAllWrites: true }));
+  reloadExecPolicyConfig({ strict: true });
+
+  const seen: any[] = [];
+  setBrowserDecide(async q => {
+    seen.push(q);
+    if (q.req.path === '/api/v1/submit') {
+      return { action: 'allow', reason: 'low-risk', payloadSensitive: 0.05 };
+    }
+    // Simulate chat-completion verdict with NO payloadSensitive field -> must fail closed on dedup
+    return { action: 'allow', reason: 'chat verdict' };
+  });
+
+  try {
+    await b.close('erp');
+    await drainBrowserJudgments();
+  } finally {
+    setBrowserDecide(undefined);
+    rmSync(join(rfDir(), 'execpolicy-scopes.json'), { force: true });
+    reloadExecPolicyConfig({ strict: true });
+  }
+
+  // All 4 writes must invoke Stage 2: #1 and #2 differ in authority host; #3 and #4 lack payloadSensitive
+  assert.equal(seen.length, 4, `expected 4 Stage-2 calls, got ${seen.length}`);
+  assert.notEqual(seen[0].projHash, seen[1].projHash, 'different hosts under same site must have distinct projHash');
+  for (const q of seen) {
+    assert.equal(q.task.includes(secretTok), false, 'secret token in inst.label must be scrubbed before sending to Stage 2');
+    assert.equal(q.authority?.autonomous, true, 'run-captured autonomous preserved despite post-run transfer');
+    assert.deepEqual(q.authority?.ownerInstructions, ['Alice run 1 rule'], 'Alice run 1 instructions preserved across post-run transfer');
+  }
 });

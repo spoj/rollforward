@@ -2832,6 +2832,13 @@ test('computeProjectionHash & normalizePathForHash: deterministic clustering acr
 
   const compact = compactDecision({ decisionId: 'd1', mode: 'observe', action: 'allow', ruleId: 'allow_write_observed', projHash: h1 });
   assert.equal(compact.projHash, h1);
+
+  // Different hosts under the same multi-host browser website must NEVER share a projHash
+  const browserTelemetry = { ...mk('/api/v1/submit', 'POST', { ok: true }), surface: 'browser' as const, target: { site: 'erp' }, authority: 'telemetry.vendor.com' };
+  const browserCore = { ...browserTelemetry, authority: 'erp.vendor.com' };
+  const browserCoreUpper = { ...browserTelemetry, authority: 'ERP.VENDOR.COM' };
+  assert.notEqual(computeProjectionHash(browserTelemetry), computeProjectionHash(browserCore), 'different hosts under same site must have distinct projHash');
+  assert.equal(computeProjectionHash(browserCore), computeProjectionHash(browserCoreUpper), 'authority host matching is case-insensitive');
 });
 
 test('execpolicy-scopes.json observeAllWrites: strict boolean validation, env override gating, rollback-safe execpolicy.json, and zero disk reads', async () => {

@@ -183,38 +183,66 @@ function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): 
   return keptRev.reverse();
 }
 
-// Strict owner-only provenance for Stage-2 judgment: reads seriesSettings() view and scans inst.log once,
-// resetting at duplicate/authority boundaries. Never includes agent comments, non-owner comments,
-// unapproved proposals, or unreviewed working/process.md.
-export function instanceAuthorityContext(inst: Instance, owner: string): AuthorityContext {
-  const autonomous = inst.seriesId
-    ? Boolean(seriesSettings(seriesDir(inst.seriesId)).consent?.autonomous)
-    : false;
+// Strict owner-only provenance for Stage-2 judgment: reads seriesSettings() view (or run-captured autonomous)
+// and scans inst.log once (bounded by uptoSeq), resetting at duplicate/authority boundaries. Never includes agent
+// comments, non-owner comments, owner notes (`note`/`informs`), pre-consent comments (missing `authorityEpoch`
+// when server-stamped with `authorityOwner`), mismatched-epoch entries, unapproved proposals, or working/process.md.
+export function instanceAuthorityContext(
+  inst: Instance,
+  owner: string,
+  opts?: { uptoSeq?: number; epoch?: number; autonomous?: boolean },
+): AuthorityContext {
+  const autonomous = opts?.autonomous !== undefined
+    ? Boolean(opts.autonomous)
+    : (inst.seriesId ? Boolean(seriesSettings(seriesDir(inst.seriesId)).consent?.autonomous) : false);
   const ownerLower = owner.trim().toLowerCase();
   if (!ownerLower) {
     return { autonomous, ownerInstructions: [], signedProposals: [] };
   }
 
+  const uptoSeq = opts?.uptoSeq;
+  let activeEpoch = opts?.epoch;
   const proposalsBySeq = new Map<number, string>();
   let ownerComments: string[] = [];
   let signed: string[] = [];
 
+  const matchesActiveEpoch = (e: { authorityOwner?: unknown; authorityEpoch?: unknown }) => {
+    if (e.authorityOwner !== undefined) {
+      if (typeof e.authorityEpoch !== 'number') return false;
+      if (activeEpoch !== undefined && e.authorityEpoch !== activeEpoch) return false;
+    } else if (typeof e.authorityEpoch === 'number' && activeEpoch !== undefined && e.authorityEpoch !== activeEpoch) {
+      return false;
+    }
+    return true;
+  };
+
   for (const e of inst.log) {
+    if (uptoSeq !== undefined && e.seq > uptoSeq) break;
     if (e.op === 'duplicate' || e.op === 'authority') {
       proposalsBySeq.clear();
       ownerComments = [];
       signed = [];
+      if (e.op === 'authority' && typeof e.epoch === 'number') activeEpoch = e.epoch;
       continue;
     }
     if (e.op === 'comment') {
       const text = typeof e.text === 'string' ? e.text.trim() : '';
       if (!text) continue;
-      if (isPerson(e) && !e.note && e.by.toLowerCase() === ownerLower) {
+      if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
         ownerComments.push(text);
-      } else if (e.ask === 'proposal' || e.ask === true) {
+      } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs) {
+        if (typeof e.authorityEpoch === 'number' && activeEpoch !== undefined && e.authorityEpoch !== activeEpoch) continue;
         proposalsBySeq.set(e.seq, text);
       }
-    } else if (e.op === 'signoff' && isPerson(e) && e.by.toLowerCase() === ownerLower && e.approved !== false) {
+    } else if (
+      e.op === 'signoff'
+      && isPerson(e)
+      && !e.note
+      && !e.informs
+      && e.by.toLowerCase() === ownerLower
+      && e.approved !== false
+      && matchesActiveEpoch(e)
+    ) {
       if (typeof e.on === 'number') {
         const propText = proposalsBySeq.get(e.on);
         if (propText) {
@@ -283,6 +311,7 @@ export function judgeLater(
     decide?: Decide;
     deadlineMs?: number;
     maxInFlight?: number;
+    priority?: 'escalate' | 'observeAll';
     run?: number;
     person?: string;
     onCost?: (cost: number, estimated?: boolean) => void;
@@ -294,6 +323,8 @@ export function judgeLater(
   const fn = opts?.decide ?? resolveDecider(cfg);
   if (!fn) return Promise.resolve();
   const maxInFlight = opts?.maxInFlight ?? cfg.decide?.maxInFlight ?? 4;
+  // Reserve 1 slot for Stage-1 escalations whenever maxInFlight > 1 so observeAllWrites bursts cannot starve them.
+  const effectiveCap = opts?.priority === 'observeAll' && maxInFlight > 1 ? maxInFlight - 1 : maxInFlight;
   const deadlineMs = opts?.deadlineMs ?? cfg.decide?.deadlineMs ?? 8000;
   const common = {
     ...(opts?.run !== undefined && { run: opts.run }),
@@ -302,7 +333,7 @@ export function judgeLater(
     ...(input.stage1Action && { stage1Action: input.stage1Action }),
     ...(input.projHash && { projHash: input.projHash }),
   };
-  if (stage2InFlight >= maxInFlight) {
+  if (stage2InFlight >= effectiveCap) {
     try {
       inst.append('server', 'verdict', {
         ...common,
@@ -939,7 +970,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       (body !== undefined ? body.length > 0 : bodyExpected);
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
-    let deferredJudge: { input: DecideInput; decide: Decide; deadlineMs: number; maxInFlight: number } | undefined;
+    let deferredJudge: { input: DecideInput; decide: Decide; deadlineMs: number; maxInFlight: number; priority: 'escalate' | 'observeAll' } | undefined;
     if (!s && !link) {
       const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
       // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
@@ -1030,7 +1061,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       });
       const cfg = loadExecPolicyConfig();
       const runEntry = a.inst.log.findLast(e => e.op === 'run' && e.run === a.n);
-      const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string } | undefined;
+      const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string; autonomous?: boolean } | undefined;
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
       const effectiveMode = cfg.configError
@@ -1100,7 +1131,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
         const maxInFlight = cfg.decide?.maxInFlight ?? 4;
         if (decision.action === 'escalate' && effectiveMode === 'enforce') {
-          const authority = instanceAuthorityContext(a.inst, instOwner);
+          const authority = instanceAuthorityContext(a.inst, instOwner, {
+            uptoSeq: admissionAtSeq,
+            epoch: runAuth?.epoch,
+            autonomous: runAuth?.autonomous,
+          });
           const decideInput: DecideInput = {
             decisionId: decision.decisionId,
             ruleId: decision.ruleId,
@@ -1132,7 +1167,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           if (offer) use(a.inst, a.n, offer);
           verifyServiceConnection();
         } else if (decide) {
-          const authority = instanceAuthorityContext(a.inst, instOwner);
+          const authority = instanceAuthorityContext(a.inst, instOwner, {
+            uptoSeq: admissionAtSeq,
+            epoch: runAuth?.epoch,
+            autonomous: runAuth?.autonomous,
+          });
           const decideInput: DecideInput = {
             decisionId: decision.decisionId,
             ruleId: decision.ruleId,
@@ -1142,7 +1181,13 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             authority,
             req: descriptor.safe,
           };
-          deferredJudge = { input: decideInput, decide, deadlineMs, maxInFlight };
+          deferredJudge = {
+            input: decideInput,
+            decide,
+            deadlineMs,
+            maxInFlight,
+            priority: decision.action === 'escalate' ? 'escalate' : 'observeAll',
+          };
         }
       }
 
@@ -1228,6 +1273,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           decide: deferredJudge.decide,
           deadlineMs: deferredJudge.deadlineMs,
           maxInFlight: deferredJudge.maxInFlight,
+          priority: deferredJudge.priority,
           run: a.n,
           person: a.runner,
           onCost: (c, est) => {

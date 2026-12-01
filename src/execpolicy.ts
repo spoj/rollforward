@@ -1290,6 +1290,7 @@ export function computeProjectionHash(safe: SafeRequestProjection): string {
   const canonical = {
     surface: safe.surface,
     target,
+    authority: (safe.authority ?? '').toLowerCase(),
     method: safe.effectiveMethod,
     path: normalizePathForHash(safe.path),
     reqType: safe.reqType ?? '',

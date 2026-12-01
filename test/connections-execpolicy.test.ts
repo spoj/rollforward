@@ -1538,6 +1538,34 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.equal(enfMail.status, 403);
     await drainVerdicts();
     assert.equal(orCalls.length, 0, 'observeAllWrites must NOT fire Stage 2 on allow/requireApproval writes in shadow or enforce');
+
+    // 4. R1 P1-1 regression: instanceAuthorityContext excludes informs:true owner notes, pre-consent comments (authorityOwner without authorityEpoch),
+    // non-agent proposals, stale-epoch comments, and entries beyond uptoSeq
+    const provRun = makeScopedRun('w-obs-global', 's-prov-r1', ticks, true);
+    const provInst = provRun.inst;
+    const epochNow = (provInst.log.findLast(e => e.op === 'run')?.authority as any)?.epoch ?? 1;
+    // Pre-consent comment (authorityOwner set, no authorityEpoch) -> MUST be excluded
+    provInst.log.push({ seq: 100, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'pre-consent comment', authorityOwner: ALICE } as any);
+    // Owner informing note (informs: true) -> MUST be excluded
+    provInst.log.push({ seq: 101, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'owner informs note', informs: true, authorityOwner: ALICE, authorityEpoch: epochNow } as any);
+    // Owner note (note: true) -> MUST be excluded
+    provInst.log.push({ seq: 102, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'owner note flag', note: true, authorityOwner: ALICE, authorityEpoch: epochNow } as any);
+    // Stale-epoch owner comment -> MUST be excluded
+    provInst.log.push({ seq: 103, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'stale epoch comment', authorityOwner: ALICE, authorityEpoch: epochNow + 99 } as any);
+    // Non-agent proposal + owner signoff -> MUST be excluded
+    provInst.log.push({ seq: 104, at: new Date().toISOString(), by: 'mallory@demo.test', op: 'comment', ask: 'proposal', text: 'forged non-agent proposal' } as any);
+    provInst.log.push({ seq: 105, at: new Date().toISOString(), by: ALICE, op: 'signoff', on: 104, authorityOwner: ALICE, authorityEpoch: epochNow } as any);
+    // Valid current-epoch owner instruction + valid agent proposal + valid owner signoff -> INCLUDED
+    provInst.log.push({ seq: 106, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'valid current-epoch owner rule', authorityOwner: ALICE, authorityEpoch: epochNow } as any);
+    provInst.log.push({ seq: 107, at: new Date().toISOString(), by: 'agent', op: 'comment', ask: 'proposal', text: 'valid agent proposal', authorityEpoch: epochNow } as any);
+    provInst.log.push({ seq: 108, at: new Date().toISOString(), by: ALICE, op: 'signoff', on: 107, text: 'approved', authorityOwner: ALICE, authorityEpoch: epochNow } as any);
+    // Future owner comment past uptoSeq -> excluded when bounded
+    provInst.log.push({ seq: 109, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'future comment after uptoSeq', authorityOwner: ALICE, authorityEpoch: epochNow } as any);
+
+    const boundedAuth = instanceAuthorityContext(provInst, ALICE, { uptoSeq: 108, epoch: epochNow, autonomous: false });
+    assert.equal(boundedAuth.autonomous, false, 'explicit run-captured autonomous overrides seriesSettings');
+    assert.deepEqual(boundedAuth.ownerInstructions, ['valid current-epoch owner rule']);
+    assert.deepEqual(boundedAuth.signedProposals, ['valid agent proposal [owner signoff: approved]']);
   } finally {
     upstreams['openrouter.ai'] = prevOrUpstream;
     if (prevPrimary === undefined) delete process.env.OPENROUTER_API_KEY;
