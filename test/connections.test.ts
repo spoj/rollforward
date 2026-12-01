@@ -401,6 +401,7 @@ test("the proxy refuses, with a plain 403 and why, what isn't ticked: the runner
   for (const out of ['/drives/b!d1/root:/Reports/y2026%2F..%2F..%2Fx.csv:/content', '/me/messages/', '/me//messages']) await refused(out, /each part of the path is a name/);
   await refused('/me/messages', /no X-HTTP-Method header, and no Prefer that redeems a sharing link/, { prefer: 'redeemSharingLink' });
   await refused('/me/messages', /no X-HTTP-Method header/, { 'x-http-method-override': 'DELETE' });
+  await refused('/me/messages', /no X-HTTP-Method header/, { 'x-method-override': 'DELETE' });
   assert.deepEqual(calls().at(-1), { run: 1, name: 'graph', method: 'GET', path: '/v1.0/me/messages', status: 403, bytes: 0, refused: 'no X-HTTP-Method header, and no Prefer that redeems a sharing link' });
   assert.equal((await via('GET', `${G}/me/messages`, { headers: { prefer: 'outlook.body-content-type="text"' } })).status, 200);
 });

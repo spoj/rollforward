@@ -199,7 +199,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
   const [, ver] = /^\/(v1\.0|beta)\//.exec(url.pathname) ?? [];
   if (!ver) throw new HttpError(403, `${url.pathname}: Microsoft Graph, under /v1.0/ or /beta/`);
   // Neither another method in a header, nor a Prefer that redeems a sharing link, which grants the runner access.
-  if (Object.keys(headers).some(h => /^x-http-method/i.test(h)) || /redeemsharinglink/i.test(String(headers.prefer ?? ''))) throw new HttpError(403, 'no X-HTTP-Method header, and no Prefer that redeems a sharing link');
+  if (Object.keys(headers).some(h => /^(?:x-http-method|x-method-override)/i.test(h)) || /redeemsharinglink/i.test(String(headers.prefer ?? ''))) throw new HttpError(403, 'no X-HTTP-Method header, and no Prefer that redeems a sharing link');
   const rawBare = url.pathname.slice(ver.length + 1);
   let segments: string[];
   try { segments = rawBare.split('/').slice(1).map(s => decodeURIComponent(s)); }

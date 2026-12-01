@@ -590,6 +590,17 @@ test('Stage-1 execpolicy deterministic rules: method-override escalation/downgra
   assert.equal(evaluateStage1(delGraphWrite, 'enforce', { approved: false }).action, 'requireApproval');
   assert.equal(evaluateStage1(delGraphWrite, 'enforce', { approved: false }).ruleId, 'http_delete');
 
+  // R10-1: Mailbox permanentDelete MUST classify as graph:file_delete (requireApproval) even with effective PATCH
+  const permDelPatch = buildApiRequestDescriptor({
+    connection: 'graph', connectionType: 'graph', seq: 255, method: 'POST',
+    url: new URL('https://graph.microsoft.com/v1.0/me/messages/m1/permanentDelete'),
+    headers: { 'x-method-override': 'PATCH' },
+    rawBody: Buffer.alloc(0), bodyComplete: true, transport: 'complete',
+  }).descriptor;
+  assert.equal(permDelPatch.safe.actions[0].op, 'graph:file_delete');
+  assert.equal(evaluateStage1(permDelPatch.safe, 'enforce', { approved: false }).action, 'requireApproval');
+  assert.equal(evaluateStage1(permDelPatch.safe, 'enforce', { approved: false }).ruleId, 'graph_file_delete');
+
   const svcDupKeys = buildApiRequestDescriptor({
     connection: 'dms', connectionType: 'service', seq: 26, method: 'POST',
     url: new URL('https://dms.rf.internal/AP/batch'),
@@ -1417,6 +1428,16 @@ test('Table-driven connector check() refusals: Graph exfil/$batch/encoding and D
         }, noop)),
         (err: any) => err?.status === 403,
         `graph.check() must refuse 403: ${method} ${rawTarget}`,
+      );
+    }
+    for (const ovHdr of ['x-http-method', 'x-http-method-override', 'x-method-override']) {
+      await assert.rejects(
+        () => Promise.resolve(connectionTypes.graph.check!(graphConn, 'alice@demo.test', graphTicks, {
+          method: 'POST', url: new URL('https://graph.microsoft.com/v1.0/me/messages/m1/permanentDelete'),
+          headers: { [ovHdr]: 'PATCH' }, target: '/v1.0/me/messages/m1/permanentDelete',
+        }, noop)),
+        (err: any) => err?.status === 403,
+        `graph.check() must refuse ${ovHdr}`,
       );
     }
 
