@@ -1023,6 +1023,46 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
   assert.equal(stage1(attDupExact.safe).action, 'deny');
   assert.equal(stage1(attDupExact.safe).ruleId, 'write_duplicate_json_keys');
 
+  // S6c: POST drive .../children -> graph:create_folder with strict body/query whitelist; reject replace, file, remoteItem, sourceUrl, case-dup keys, and lists
+  for (const [p, body] of [
+    ['/v1.0/drives/d1/items/i1/children', { name: '2026-12', folder: {} }],
+    ['/v1.0/drives/d1/root/children', { name: 'Archive', folder: {}, '@microsoft.graph.conflictBehavior': 'rename' }],
+    ['/v1.0/me/drive/root:/Invoices:/children?@microsoft.graph.conflictBehavior=fail', { name: 'Dec', folder: {} }],
+    ['/v1.0/sites/s1/drives/d1/items/i1/children', { name: 'Sub', folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }],
+    ['/v1.0/shares/u!abc/driveItem/children', { name: 'SharedSub', folder: {} }],
+  ] as const) {
+    const d = buildApiRequestDescriptor({
+      connection: 'graph', connectionType: 'graph', method: 'POST',
+      url: new URL(`https://graph.microsoft.com${p}`),
+      headers: { 'content-type': 'application/json' },
+      rawBody: Buffer.from(JSON.stringify(body)), bodyComplete: true,
+    }).descriptor;
+    assert.equal(d.safe.actions[0]?.op, 'graph:create_folder', p);
+    assert.equal(stage1(d.safe).action, 'allow', p);
+  }
+  for (const [label, p, body] of [
+    ['body conflictBehavior=replace', '/v1.0/drives/d1/items/i1/children', { name: 'X', folder: {}, '@microsoft.graph.conflictBehavior': 'replace' }],
+    ['query conflictBehavior=replace', '/v1.0/drives/d1/items/i1/children?@microsoft.graph.conflictBehavior=replace', { name: 'X', folder: {} }],
+    ['query short conflictBehavior=replace', '/v1.0/drives/d1/items/i1/children?conflictBehavior=REPLACE', { name: 'X', folder: {} }],
+    ['file payload', '/v1.0/drives/d1/items/i1/children', { name: 'a.txt', file: {} }],
+    ['folder + file payload', '/v1.0/drives/d1/items/i1/children', { name: 'a', folder: {}, file: {} }],
+    ['remoteItem shortcut', '/v1.0/drives/d1/items/i1/children', { name: 'link', folder: {}, remoteItem: { id: 'x' } }],
+    ['sourceUrl upload', '/v1.0/drives/d1/items/i1/children', { name: 'evil', folder: {}, '@microsoft.graph.sourceUrl': 'https://evil.test/x' }],
+    ['case-variant dup name', '/v1.0/drives/d1/items/i1/children', { name: 'ok', Name: 'evil', folder: {} }],
+    ['SharePoint list children', '/v1.0/sites/s1/lists/l1/items/i1/children', { name: 'X', folder: {} }],
+    ['SharePoint list direct children', '/v1.0/sites/s1/lists/l1/children', { name: 'X', folder: {} }],
+    ['dot-prefixed children', '/v1.0/drives/d1/items/i1/microsoft.graph.children', { name: 'X', folder: {} }],
+  ] as const) {
+    const d = buildApiRequestDescriptor({
+      connection: 'graph', connectionType: 'graph', method: 'POST',
+      url: new URL(`https://graph.microsoft.com${p}`),
+      headers: { 'content-type': 'application/json' },
+      rawBody: Buffer.from(JSON.stringify(body)), bodyComplete: true,
+    }).descriptor;
+    assert.equal(stage1(d.safe).action, 'escalate', label);
+    assert.equal(stage1(d.safe).ruleId, 'graph_unknown_write', label);
+  }
+
   const uploadSess = buildApiRequestDescriptor({
     connection: 'graph', connectionType: 'graph', method: 'POST',
     url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/createUploadSession'),

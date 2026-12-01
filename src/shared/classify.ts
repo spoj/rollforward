@@ -1187,6 +1187,50 @@ function getAllowedMailAttachmentType(rec: Record<string, unknown>): 'fileAttach
   return undefined
 }
 
+const CREATE_FOLDER_ALLOWED_KEYS = new Set(['name', 'folder', '@microsoft.graph.conflictbehavior'])
+const SAFE_CONFLICT_BEHAVIORS = new Set(['fail', 'rename'])
+
+function isDriveChildrenPath(segDecoded: string[], segCollections: string[]): boolean {
+  if (segDecoded.at(-1) !== 'children') return false
+  if (segCollections.includes('lists') || segCollections.includes('listitem')) return false
+  const top = segCollections[0]
+  let drivePrefix = false
+  if (top === 'drives' && segCollections.length >= 4) drivePrefix = true
+  else if (top === 'shares' && segCollections.length >= 4) drivePrefix = true
+  else if (top === 'me' && segCollections[1] === 'drive' && segCollections.length >= 4) drivePrefix = true
+  else if ((top === 'users' || top === 'sites') && segCollections[1] && segCollections[2] === 'drive' && segCollections.length >= 5) drivePrefix = true
+  else if (top === 'sites' && segCollections[1] && segCollections[2] === 'drives' && segCollections[3] && segCollections.length >= 6) drivePrefix = true
+  if (!drivePrefix) return false
+  const prev = segCollections.at(-2) ?? ''
+  const prev2 = segCollections.at(-3) ?? ''
+  return prev === 'root' || prev === 'driveitem' || prev2 === 'items' || prev.endsWith(':')
+}
+
+function isSafeCreateFolderRequest(url: URL, rec: Record<string, unknown>): boolean {
+  for (const [k, v] of url.searchParams.entries()) {
+    if (k.toLowerCase().includes('conflictbehavior')) {
+      if (!SAFE_CONFLICT_BEHAVIORS.has(v.trim().toLowerCase())) return false
+    }
+  }
+  if (hasCaseInsensitiveDupKeys(rec)) return false
+  let hasName = false
+  let hasFolder = false
+  for (const [k, v] of Object.entries(rec)) {
+    const lk = k.toLowerCase()
+    if (!CREATE_FOLDER_ALLOWED_KEYS.has(lk)) return false
+    if (lk === 'name') {
+      if (typeof v !== 'string' || !v.trim()) return false
+      hasName = true
+    } else if (lk === 'folder') {
+      if (!isPlainRecord(v)) return false
+      hasFolder = true
+    } else if (lk === '@microsoft.graph.conflictbehavior') {
+      if (typeof v !== 'string' || !SAFE_CONFLICT_BEHAVIORS.has(v.trim().toLowerCase())) return false
+    }
+  }
+  return hasName && hasFolder
+}
+
 export function extractSemantic(input: ExtractInput): ExtractOutput {
   return extractSemanticWithBody(input).output
 }
@@ -1410,6 +1454,24 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           op: 'graph:mail_attachment',
           resource: input.sanitizedPath,
           details: { attachmentType: getAllowedMailAttachmentType(obj), targetDigest: makeTargetDigest() },
+          coverage: defaultCov,
+        })
+        extractStatus = 'complete'
+      } else if (
+        input.isWrite &&
+        eff === 'POST' &&
+        isDriveChildrenPath(segDecoded, segCollections) &&
+        fullyIntact &&
+        !structuredJsonParseFailed &&
+        !dupKeys &&
+        obj &&
+        isSafeCreateFolderRequest(input.url, obj)
+      ) {
+        actions.push({
+          family: 'graph',
+          op: 'graph:create_folder',
+          resource: input.sanitizedPath,
+          details: { targetDigest: makeTargetDigest() },
           coverage: defaultCov,
         })
         extractStatus = 'complete'
