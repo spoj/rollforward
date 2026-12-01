@@ -997,3 +997,46 @@ test('R6-6: >64 KiB persisted GraphQL on custom service routes escalates (never 
     setExecPolicyDecider(undefined);
   }
 });
+
+test('R8-B: changing a service connection URL mid-request rejects with 409 instead of forwarding to the retired destination', async () => {
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  process.env.RF_EXECPOLICY_MODE = 'enforce';
+  let retiredHits = 0;
+  const retiredSrv = createServer((_req, res) => { retiredHits++; res.writeHead(200).end('retired'); });
+  const newSrv = createServer((_req, res) => { res.writeHead(200).end('new'); });
+  await new Promise<void>(ok => retiredSrv.listen(0, '127.0.0.1', ok));
+  await new Promise<void>(ok => newSrv.listen(0, '127.0.0.1', ok));
+  const retiredUrl = `http://127.0.0.1:${(retiredSrv.address() as { port: number }).port}`;
+  const newUrl = `http://127.0.0.1:${(newSrv.address() as { port: number }).port}`;
+  try {
+    await setConnection('remount-svc', { type: 'service', url: retiredUrl, paths: 'AP/', key: 'k1' }, ALICE);
+    logins.saveLogin(ALICE, { ...loginOf({ name: 'remount-svc', type: 'service', url: retiredUrl, paths: ['AP/'] }), since: '2026-11-01T00:00:00Z' } as never);
+    const { run, entries } = makeRun(['remount-svc:AP/']);
+    const sendsBefore = entries.filter(e => e.op === 'send').length;
+
+    // While Stage 2 is awaiting its decision, admin repoints remount-svc to newUrl with the same name and AP/ prefix.
+    setExecPolicyDecider(async () => {
+      await setConnection('remount-svc', { type: 'service', url: newUrl, paths: 'AP/', key: 'k1' }, ALICE);
+      return { action: 'allow', reason: 'allowed' };
+    });
+    const res = await sendViaProxy(
+      run,
+      'remount-svc.rf.internal',
+      'POST',
+      '/AP/graphql',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ extensions: { persistedQuery: { version: 1, sha256Hash: 'abc' } } }),
+    );
+    assert.equal(res.status, 409, res.text);
+    assert.match(res.text, /settings changed during request/);
+    assert.equal(retiredHits, 0, 'retired destination must never receive body or bearer key');
+    assert.equal(entries.filter(e => e.op === 'send').length, sendsBefore, 'no send entry recorded for rejected request');
+  } finally {
+    removeConnection('remount-svc');
+    retiredSrv.close();
+    newSrv.close();
+    if (prevMode !== undefined) process.env.RF_EXECPOLICY_MODE = prevMode;
+    else delete process.env.RF_EXECPOLICY_MODE;
+    setExecPolicyDecider(undefined);
+  }
+});

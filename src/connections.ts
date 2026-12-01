@@ -717,6 +717,21 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     try { lastSeg = decodeURIComponent(url.pathname.split('/').pop() ?? '').toLowerCase(); } catch {}
     const serviceUpstreamBase = c?.type === 'service' ? normalizeServiceUpstreamBase(c.url) : undefined;
     const serviceBasePath = serviceUpstreamBase ? (URL.parse(serviceUpstreamBase)?.pathname ?? '').replace(/\/+$/, '') : '';
+    const serviceSnapshot = c?.type === 'service'
+      ? { url: serviceUpstreamBase, key: c.key ?? '', updatedAt: c.updated_at ?? '' }
+      : undefined;
+    const verifyServiceConnection = () => {
+      if (!serviceSnapshot || !c) return;
+      const now = connections().find(x => x.name === c.name && x.type === 'service');
+      if (
+        !now ||
+        normalizeServiceUpstreamBase(now.url) !== serviceSnapshot.url ||
+        (now.key ?? '') !== serviceSnapshot.key ||
+        (now.updated_at ?? '') !== serviceSnapshot.updatedAt
+      ) {
+        throw new HttpError(409, `${c.name} settings changed during request; retry`);
+      }
+    };
     if (
       !link &&
       c?.type !== 'service' &&
@@ -880,9 +895,10 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             if (!pr.eof) transportReasons = ['prefix-only'];
           }
         }
-        // Recheck run/authority/offer after awaiting streamed prefix bytes.
+        // Recheck run/authority/offer and service connection settings after awaiting streamed prefix/buffered body bytes.
         checkpoint();
         if (offer) use(a.inst, a.n, offer);
+        verifyServiceConnection();
       }
 
       const upstreamPathname = serviceBasePath ? `${serviceBasePath}${targetPath}` : undefined;
@@ -982,6 +998,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           }
           checkpoint();
           if (offer) use(a.inst, a.n, offer);
+          verifyServiceConnection();
         } else if (decide) {
           deferredJudge = { input: decideInput, decide, deadlineMs, maxInFlight };
         }
