@@ -6,7 +6,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -861,8 +861,14 @@ test('rf pull FILE/ DIR --delete rejects trailing slash on a file and deletes no
 test('rf show, rf comment --wait, and rf approve surface execpolicy scopes and require --yes when scoped', async t => {
   const scope = { action: 'graph:sendMail', domains: ['partner.test'], workspace: 'w1', maxUses: 1 };
   const posted: unknown[] = [];
-  let waitPoll = 0;
+  let waitPoll = 0, instGets = 0;
   const at = '2026-11-15T08:00:00.000Z';
+  const baseLog = () => [
+    { seq: 1, at, by: 'carol@demo.test', op: 'create' },
+    { seq: 2, at, by: 'carol@demo.test', op: 'comment', thread: 'c2', text: 'Proceed' },
+    { seq: 3, at, by: 'agent', op: 'comment', thread: 'c3', ask: 'proposal', text: 'Send quarterly update', execpolicy: scope },
+    { seq: 4, at, by: 'agent', op: 'comment', thread: 'c4', ask: 'proposal', text: 'Send plain notice' },
+  ];
   const srv = createHttpServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -883,14 +889,14 @@ test('rf show, rf comment --wait, and rf approve surface execpolicy scopes and r
       res.writeHead(200, { 'content-type': 'application/json', 'X-RF-Comment-Seq': '2' });
       return void res.end(JSON.stringify('ok'));
     }
+    if (req.url === '/files/inst1/log.jsonl') {
+      res.setHeader('content-type', 'text/plain');
+      return void res.end(baseLog().map(e => JSON.stringify(e)).join('\n') + '\n');
+    }
     if (req.url === '/api/instances/inst1') {
+      instGets++;
       waitPoll++;
-      const log: any[] = [
-        { seq: 1, at, by: 'carol@demo.test', op: 'create' },
-        { seq: 2, at, by: 'carol@demo.test', op: 'comment', thread: 'c2', text: 'Proceed' },
-        { seq: 3, at, by: 'agent', op: 'comment', thread: 'c3', ask: 'proposal', text: 'Send quarterly update', execpolicy: scope },
-        { seq: 4, at, by: 'agent', op: 'comment', thread: 'c4', ask: 'proposal', text: 'Send plain notice' },
-      ];
+      const log: any[] = baseLog();
       if (waitPoll >= 2) log.push({ seq: 5, at, by: 'server', op: 'done', run: 1, seen: 2, aborted: false });
       return void res.end(JSON.stringify({
         doc: { status: 'open', items: [] },
@@ -928,6 +934,7 @@ test('rf show, rf comment --wait, and rf approve surface execpolicy scopes and r
   assert.equal(waited.code, 0, waited.stderr);
   assert.match(waited.stdout, /Proposes in c3:\nSend quarterly update\nscope \{"action":"graph:sendMail"/);
   posted.length = 0;
+  instGets = 0;
 
   const refused = await runRf(home, ['approve', 'ws/ser/p', 'c3'], {}, [], '');
   assert.equal(refused.code, 1);
@@ -945,6 +952,7 @@ test('rf show, rf comment --wait, and rf approve surface execpolicy scopes and r
   assert.equal(approvedPlain.code, 0, approvedPlain.stderr);
   assert.equal(approvedPlain.stdout.trim(), 'approved c4');
   assert.deepEqual(posted.at(-1), { instance: 'inst1', id: 'c4', how: 'approve', quiet: true });
+  assert.equal(instGets, 0, 'rf approve reads /files/.../log.jsonl without triggering GET /api/instances/:id');
 });
 
 test('non-JSON terminal views strip ANSI CSI/OSC and C0/C1 control chars while --json preserves raw text', async t => {
@@ -1046,7 +1054,7 @@ test('non-JSON terminal views strip ANSI CSI/OSC and C0/C1 control chars while -
   assertClean(waited.stdout, clean('err'));
 });
 
-test('people CLI hardening: --az --resource, --flag=value, login URL/stdin, and 401 offline usage fallback', async t => {
+test('people CLI hardening: --az --resource, --flag=value, login URL/stdin, and offline vs configured help errors', async t => {
   const seenAuth: string[] = [];
   const seenBrand: unknown[] = [];
   let status401 = false;
@@ -1081,9 +1089,17 @@ test('people CLI hardening: --az --resource, --flag=value, login URL/stdin, and 
   assert.equal(badHttp.code, 1);
   assert.match(badHttp.stderr, /https:\/\/ off loopback/);
 
-  // 2. --az --resource requires api:// prefix
-  for (const badRes of ['https://graph.microsoft.com', 'api://', '-bad']) {
-    const r = await runRf(offlineHome, ['login', `http://127.0.0.1:${port}`, '--az', `--resource=${badRes}`]);
+  // 2. --az --resource accepts api://<app> and bare client-id GUIDs, and rejects arbitrary URLs
+  const mockAz = join(tmp, 'mock-az-hardening.sh');
+  writeFileSync(mockAz, '#!/usr/bin/env bash\necho "az-tok"\n');
+  chmodSync(mockAz, 0o755);
+  for (const goodRes of ['api://rf-test-app', '11111111-2222-3333-4444-555555555555']) {
+    const r = await runRf(offlineHome, ['login', `http://127.0.0.1:${port}`, '--az', `--resource=${goodRes}`], { RF_AZ_BIN: mockAz });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /signed in as carol@demo\.test \(az\)/);
+  }
+  for (const badRes of ['https://graph.microsoft.com', 'https://management.azure.com/', 'api://', '-bad']) {
+    const r = await runRf(offlineHome, ['login', `http://127.0.0.1:${port}`, '--az', `--resource=${badRes}`], { RF_AZ_BIN: mockAz });
     assert.equal(r.code, 1);
     assert.match(r.stderr, /invalid --resource for --az/);
   }
@@ -1132,23 +1148,28 @@ test('people CLI hardening: --az --resource, --flag=value, login URL/stdin, and 
   assert.equal(brandEq.code, 0, brandEq.stderr);
   assert.deepEqual(seenBrand.at(-1), { text: 'a=b=c' });
 
-  // 5. rf / rf help / unknown command falls back to offline usage if /me returns 401
+  // 5. Offline help works without a config; configured rf / rf help / unknown command propagates /me 401
+  const notSignedInHome = join(tmp, 'home-not-signed-in');
+  mkdirSync(notSignedInHome, { recursive: true });
+  const offlineBare = await runRf(notSignedInHome, []);
+  assert.equal(offlineBare.code, 0, offlineBare.stderr);
+  assert.match(offlineBare.stdout, /rf login URL/);
+
+  const offlineHelp = await runRf(notSignedInHome, ['help']);
+  assert.equal(offlineHelp.code, 0, offlineHelp.stderr);
+  assert.match(offlineHelp.stdout, /rollforward runs a team's recurring work/);
+
+  const offlineHelpCmd = await runRf(notSignedInHome, ['help', 'show']);
+  assert.equal(offlineHelpCmd.code, 0, offlineHelpCmd.stderr);
+  assert.match(offlineHelpCmd.stdout, /rf show PATH/);
+
   status401 = true;
-  const bare = await runRf(offlineHome, []);
-  assert.equal(bare.code, 0, bare.stderr);
-  assert.match(bare.stdout, /rf login URL/);
-
-  const help = await runRf(offlineHome, ['help']);
-  assert.equal(help.code, 0, help.stderr);
-  assert.match(help.stdout, /rollforward runs a team's recurring work/);
-
-  const helpCmd = await runRf(offlineHome, ['help', 'show']);
-  assert.equal(helpCmd.code, 0, helpCmd.stderr);
-  assert.match(helpCmd.stdout, /rf show PATH/);
-
-  const unknown = await runRf(offlineHome, ['nosuchcommand']);
-  assert.equal(unknown.code, 2);
-  assert.match(unknown.stderr, /rf login URL/);
+  for (const args of [[], ['help'], ['help', 'show'], ['nosuchcommand']]) {
+    const r = await runRf(offlineHome, args);
+    assert.equal(r.code, 1);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /GET \/me: 401/);
+  }
 });
 
 

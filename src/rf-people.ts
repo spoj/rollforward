@@ -343,7 +343,7 @@ function assertSafeUrl(rawUrl: string) {
 }
 
 function assertValidAzResource(res: string) {
-  if (!/^api:\/\/[A-Za-z0-9:/._-]+$/.test(res)) {
+  if (!/^(?:api:\/\/[A-Za-z0-9:/._-]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(res)) {
     throw new Error('invalid --resource for --az; pass an explicit Entra resource such as --resource api://<app-id>');
   }
 }
@@ -411,8 +411,7 @@ const get = async (path: string) => (await api(path)).json();
 const post = (path: string, body: unknown, method = 'POST') => api(path, { method, body: JSON.stringify(body) });
 
 if (isHelp) {
-  const me = await get('/me').catch(() => ({ can: [], role: undefined }));
-  const vpn = Boolean(me.can?.includes('vpn')), admin = me.role === 'admin';
+  const me = await get('/me'), vpn = Boolean(me.can?.includes('vpn')), admin = me.role === 'admin';
   const guide = GUIDE + (vpn ? `\n\nClient VPNs
 ${usage('vpns', vpn, admin)}
 ${admin ? `${usage('vpn', vpn, admin)}\n` : ''}rf site set NAME --via VPN uses your connection to that client VPN for this website; --via '' clears it.
@@ -653,7 +652,7 @@ async function pull(path: string, dir: string) {
     deleted++;
     if (!dry) rmSync(into);
   }
-  if (flags.delete && !keep.has('') && !list.some(f => !rel(f)) && existsSync(into) && lstatSync(into).isDirectory()) {
+  if (flags.delete && !(at.endsWith('/') && keep.has('')) && existsSync(into) && lstatSync(into).isDirectory()) {
     // Windows' and macOS's disks ignore case, as the fetches above did: a file renamed only in case is kept, as fetched.
     const mine = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap(e => {
       const full = join(d, e.name), r = relative(into, full).split(sep).join('/');
@@ -673,7 +672,10 @@ async function pull(path: string, dir: string) {
       }
       if (d !== into && !excluded(relative(into, d).split(sep).join('/')) && !readdirSync(d).length) rmdirSync(d);
     };
-    if (!dry) prune(into);
+    if (!dry) {
+      prune(into);
+      if (list.some(f => !rel(f) && !excluded('')) && !readdirSync(into).length) rmdirSync(into);
+    }
   }
   // Up to 8 files are fetched at once, each started in the list's order.
   await Promise.all(Array.from({ length: 8 }, async () => {
@@ -891,8 +893,11 @@ else if (cmd === 'comment' && args.length < 2) {
   await post(`${(await instanceAt(args[0])).at}/react`, { ...(on !== undefined && { on }), up });
   console.log(`${args.at(-1)} on ${args.length === 3 ? args[1] : args[0]}`);
 } else if (['approve', 'reject'].includes(cmd) && [2, 3].includes(args.length)) {
-  const { inst, at } = await instanceAt(args[0]);
-  const scope = cmd === 'approve' && (await get(at)).log.find(e => `c${e.seq}` === args[1])?.execpolicy;
+  const { inst } = await instanceAt(args[0]);
+  const scope = cmd === 'approve'
+    ? (await (await api(`/files/${inst.id}/log.jsonl`)).text()).split('\n').filter(l => l.trim())
+        .map(l => JSON.parse(l)).find((e: any) => `c${e.seq}` === args[1])?.execpolicy
+    : undefined;
   if (scope) {
     console.log(`${args[1]} asks to approve this execution-policy scope:\n${scopeJson(scope, 1)}`);
     if (!flags.yes) {
@@ -1480,7 +1485,7 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
   }
   console.log('done');
 } else {
-  const me = await get('/me').catch(() => ({ can: [], role: undefined }));
+  const me = await get('/me');
   console.error(usage(cmd, Boolean(me.can?.includes('vpn')), me.role === 'admin'));
   process.exitCode = 2;
 }

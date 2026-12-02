@@ -3394,6 +3394,30 @@ test('toggleAudit() ignores stale trace responses after switching instances', as
   }
 });
 
+test('renderAudit() ignores stale linesKey from another instance', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f01`);
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-11")');
+    await tab.evaluate(() => {
+      ui.open = true;
+      ui.audit = true;
+      lines = [{ kind: 'say', at: '2026-08-01T09:11:00.000Z', text: 'STALE_OTHER_INSTANCE_TRACE' }];
+      linesKey = '/api/instances/a5c0ff5e1f00:1';
+      renderAudit();
+    });
+    assert.equal(await tab.locator('#audit .e', { hasText: 'STALE_OTHER_INSTANCE_TRACE' }).count(), 0);
+    await tab.evaluate(() => {
+      linesKey = '/api/instances/a5c0ff5e1f01:1';
+      renderAudit();
+    });
+    assert.equal(await tab.locator('#audit .e', { hasText: 'STALE_OTHER_INSTANCE_TRACE' }).count(), 1);
+  } finally {
+    await tab.close();
+  }
+});
+
 test('#/<workspace> pins resolved hash to the instance id so subsequent refreshes never jump series', async () => {
   const origin = new URL(page.url()).origin;
   const tab = await browser.newPage({ storageState: await page.context().storageState() });

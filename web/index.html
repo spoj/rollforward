@@ -242,8 +242,10 @@ function refresh(how) {
         who.role === 'admin' ? (earlyStatus ?? api('/api/status').catch(() => null)) : null,
       ]);
       if (n === refreshes) {
-        const nextHash = `#/${(i ?? s ?? w).id}`;
-        if ((!found?.[2] || at) && w && location.hash !== nextHash) history.replaceState(null, '', nextHash);
+        if ((!found?.[2] || at) && w) {
+          const nextHash = `#/${(i ?? s ?? w).id}`;
+          if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
+        }
         [tree, me, refused] = [t, who, statusData?.refused ?? []];
         applyLogins(mine);
         land(w && { w, s, i }, path, d, st);
@@ -921,7 +923,8 @@ function renderAudit() {
   publishedV2 = new Set(data.log.filter(x => x.op === 'browser' && !x.action && x.sessionId).map(x => x.sessionId));
   const res = s => s.result === undefined ? (data.run ? '<span class="spin"></span>' : 'no result') : s.error ? `<span class="bad">${esc(firstLine(s.result) || 'failed')}</span>`
     : s.kind === 'read' ? `${s.lines} lines` : firstLine(s.result) ? esc(firstLine(s.result)) + (s.lines > 1 ? ` +${s.lines - 1} lines` : '') : 'no output';
-  const steps = lines.filter(s => s.kind !== 'user').map(s => ({ at: s.at, html: s.kind === 'say' ? `${actor('agent', s.at)} said ${esc(firstLine(s.text))}`
+  const trace = cur?.i && linesKey.startsWith(`${instPath()}:`) ? lines : [];
+  const steps = trace.filter(s => s.kind !== 'user').map(s => ({ at: s.at, html: s.kind === 'say' ? `${actor('agent', s.at)} said ${esc(firstLine(s.text))}`
     : `<b>${VERB[s.kind] ?? esc(s.kind)}</b> <code>${esc(firstLine(s.kind === 'bash' ? s.text : s.text.split(`/${cur.s.name}/`).pop()))}</code> \u23BF ${res(s)}` }));
   const rows = [...data.log.map(e => ({ at: e.at, html: logText(e) })), ...steps].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   const runs = data.log.filter(e => e.op === 'run').length, cost = data.log.reduce((t, e) => t + (e.op === 'done' ? e.cost : 0), 0) + (data.run?.cost ?? 0);
