@@ -33,10 +33,13 @@ for (const callback of ['/signin/return', '/']) test(`sign-in at a custom OIDC c
     writeFileSync(path, JSON.stringify({ g: { workspace: 'w', person: email, site: 'portal', reason: 'Read invoices', at: new Date().toISOString(), state: 'approved' } }));
     entra.who.groups[email] = [other];
     assert.equal((await entra.signIn(base, email)).status, 302);
+    // Let the server finish post-sign-in reconciliation (runs after 302 res.end()) before mutating grants.json.
+    assert.equal((await fetch(`${base}/css/layout.css`)).status, 200);
     assert.equal(JSON.parse(readFileSync(path, 'utf8')).g.state, 'approved');
     const grant = JSON.parse(readFileSync(path, 'utf8')).g;
     writeFileSync(path, JSON.stringify({ g: { ...grant, workspace: 'missing' } }));
     assert.equal((await fetch(`${base}${callback}?state=bogus&code=unused`, { redirect: 'manual' })).status, 400);
+    assert.equal((await fetch(`${base}/css/layout.css`)).status, 200);
     assert.equal(JSON.parse(readFileSync(path, 'utf8')).g.state, 'approved', 'an invalid callback does not reconcile');
     writeFileSync(path, JSON.stringify({ g: grant }));
     entra.who.groups[email] = [];
