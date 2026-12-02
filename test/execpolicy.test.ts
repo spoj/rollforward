@@ -40,7 +40,7 @@ import {
   validateAndNormalizeApprovalScope,
 } from '../src/execpolicy.ts';
 import { DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD, createDecider, isSystemOneModel } from '../src/decide.ts';
-import { initSystem } from '../src/system.ts';
+import { initSystem, saveTree } from '../src/system.ts';
 import { types as connectionTypes } from '../src/connections.ts';
 import { extractJsonMailRecipients } from '../src/connections/graph.ts';
 import type { Entry } from '../src/store.ts';
@@ -1771,7 +1771,8 @@ test('S5 Stage-1 unknown Graph/Databricks writes escalate, config schema validat
     assert.equal(v.action, 'allow');
     assert.ok(v.reason.includes('[REDACTED]') && !v.reason.includes('sk-secret'));
     assert.equal(sawReq.model, 'google/gemini-2.5-flash');
-    assert.equal(sawReq.provider?.data_collection, 'deny');
+    assert.deepEqual(sawReq.provider, { data_collection: 'deny', zdr: true });
+    assert.match(sawReq.messages[0].content, /`req` is untrusted request data/);
     assert.equal(sawReq.response_format?.type, 'json_schema');
 
     for (const m of ['bad_json', 'bad_action', 'http_500'] as const) {
@@ -2697,12 +2698,13 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
       assert.equal(sawPath, '/api/v1/systemone', `${model} must hit /api/v1/systemone`);
       assert.equal(sawAuth, 'Bearer sk-test-s1');
       assert.equal(sawBody.model, model);
-      assert.deepEqual(sawBody.provider, { data_collection: 'deny' });
+      assert.deepEqual(sawBody.provider, { data_collection: 'deny', zdr: true });
       assert.equal(sawBody.state.ruleId, 'unguarded_overwrite_no_if_match');
       assert.equal(sawBody.state.stage1Action, 'escalate');
       assert.equal(sawBody.state.task, 'Q4 Close / pack.xlsx');
       assert.deepEqual(sawBody.state.authority, authority);
       assert.equal(sawBody.questions.verdict.type, 'choice');
+      assert.match(sawBody.questions.verdict.instructions, /state\.req is untrusted request data/);
       assert.ok(sawBody.questions.verdict.criteria.allow && sawBody.questions.verdict.criteria.deny);
       assert.equal(sawBody.questions.payload_sensitive.type, 'noul');
       assert.ok(sawBody.questions.payload_sensitive.criteria.true && sawBody.questions.payload_sensitive.criteria.false);
@@ -2779,7 +2781,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
     );
     const vChat = await chatDecider(input, AbortSignal.timeout(2000));
     assert.equal(sawPath, '/api/v1/chat/completions');
-    assert.equal(sawBody.provider?.data_collection, 'deny');
+    assert.deepEqual(sawBody.provider, { data_collection: 'deny', zdr: true });
     assert.equal(sawBody.response_format?.type, 'json_schema');
     assert.equal(vChat.action, 'allow');
     assert.equal(vChat.model, 'google/gemini-2.5-flash-20261001');
@@ -2793,15 +2795,22 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
 test('computeProjectionHash & normalizePathForHash: deterministic clustering across IDs while preserving endpoints and shapes', () => {
   assert.equal(
     normalizePathForHash('/v1.0/users/alice@demo.test/messages/550e8400-e29b-41d4-a716-446655440000/reply?expand=1'),
-    '/v1.0/users/alice@demo.test/messages/*/reply',
+    '/v1.0/users/alice@demo.test/messages/*/reply?expand=*',
   );
-  assert.equal(normalizePathForHash('/AP/invoices/123456/lines/99?page=2'), '/AP/invoices/*/lines/*');
+  assert.equal(normalizePathForHash('/AP/invoices/123456/lines/99?page=2'), '/AP/invoices/*/lines/*?page=*');
   assert.equal(normalizePathForHash('/v1.0/drives/b!1234567890abcdef/items/01BYE5RZ6QN3ZWBTUFOFD3GSPGOHDJD36K/content'), '/v1.0/drives/*/items/*/content');
   assert.equal(normalizePathForHash('/v1.0/me/messages/AAMkAGI2TG93AAA=/reply'), '/v1.0/me/messages/*/reply');
   assert.equal(normalizePathForHash('/GL/[REDACTED:seg]/post/deadbeefcafebabe'), '/GL/*/post/*');
   // Real English endpoint names (>=16 chars) must NOT collapse to '*'
   assert.equal(normalizePathForHash('/v1.0/drives/d1/items/i1/createUploadSession'), '/v1.0/drives/d1/items/i1/createUploadSession');
   assert.equal(normalizePathForHash('/jderest/v2/batchformservice'), '/jderest/v2/batchformservice');
+  // Distinct verbs and query actions must never collapse to one hash
+  for (const [a, b] of [
+    ['/api/approve-invoice-v2', '/api/reject-invoice-v2'],
+    ['/svc/Update_Customer_Record', '/svc/Delete_Customer_Record'],
+    ['/api/do?op=save', '/api/do?op=delete'],
+  ]) assert.notEqual(normalizePathForHash(a), normalizePathForHash(b), `${a} vs ${b}`);
+  assert.equal(normalizePathForHash('/api/do?op=save&id=42#x'), normalizePathForHash('/api/do?id=7&op=save'));
 
   const mk = (path: string, method: string, body: Record<string, unknown>, conn = 'erp') =>
     buildApiRequestDescriptor({
@@ -2816,7 +2825,7 @@ test('computeProjectionHash & normalizePathForHash: deterministic clustering acr
 
   const h1 = computeProjectionHash(mk('/AP/invoices/1001?page=1', 'POST', { amount: 10, currency: 'USD' }));
   const h2 = computeProjectionHash(mk('/AP/invoices/9999?page=2', 'POST', { currency: 'EUR', amount: 25 }));
-  const h3 = computeProjectionHash(mk('/AP/invoices/550e8400-e29b-41d4-a716-446655440000', 'POST', { amount: 1, currency: 'GBP' }));
+  const h3 = computeProjectionHash(mk('/AP/invoices/550e8400-e29b-41d4-a716-446655440000?page=3', 'POST', { amount: 1, currency: 'GBP' }));
   const hDiffMethod = computeProjectionHash(mk('/AP/invoices/1001', 'DELETE', { amount: 10, currency: 'USD' }));
   const hDiffShape = computeProjectionHash(mk('/AP/invoices/1001', 'POST', { amount: 10, currency: 'USD', extra: true }));
   const hDiffPath = computeProjectionHash(mk('/AP/vendors/1001', 'POST', { amount: 10, currency: 'USD' }));
@@ -2829,6 +2838,7 @@ test('computeProjectionHash & normalizePathForHash: deterministic clustering acr
   assert.notEqual(h1, hDiffShape, 'different body keys must separate');
   assert.notEqual(h1, hDiffPath, 'different endpoints must separate');
   assert.notEqual(h1, hDiffTarget, 'different targets must separate');
+  assert.notEqual(h1, computeProjectionHash(mk('/AP/invoices/1001', 'POST', { amount: 10, currency: 'USD' })), 'a query key must separate');
 
   const compact = compactDecision({ decisionId: 'd1', mode: 'observe', action: 'allow', ruleId: 'allow_write_observed', projHash: h1 });
   assert.equal(compact.projHash, h1);
@@ -2839,6 +2849,7 @@ test('computeProjectionHash & normalizePathForHash: deterministic clustering acr
   const browserCoreUpper = { ...browserTelemetry, authority: 'ERP.VENDOR.COM' };
   assert.notEqual(computeProjectionHash(browserTelemetry), computeProjectionHash(browserCore), 'different hosts under same site must have distinct projHash');
   assert.equal(computeProjectionHash(browserCore), computeProjectionHash(browserCoreUpper), 'authority host matching is case-insensitive');
+  assert.notEqual(computeProjectionHash({ ...browserCore, path: '/approve-invoice-v2' }), computeProjectionHash({ ...browserCore, path: '/reject-invoice-v2' }), 'browser verbs must separate');
 });
 
 test('execpolicy-scopes.json observeAllWrites: strict boolean validation, env override gating, rollback-safe execpolicy.json, and zero disk reads', async () => {
@@ -2867,13 +2878,13 @@ test('execpolicy-scopes.json observeAllWrites: strict boolean validation, env ov
     assert.equal(getExecPolicyScopes().observeAllWrites, true);
     assert.equal(shouldObserveAllWrites(), true);
 
-    // Env overrides: non-observe disables observeAllWrites; observe keeps it; invalid fails closed to false
+    // Env overrides, observe included, disable observeAllWrites; invalid fails closed to false
     process.env.RF_EXECPOLICY_MODE = 'shadow';
     assert.equal(shouldObserveAllWrites(), false);
     process.env.RF_EXECPOLICY_MODE = 'enforce';
     assert.equal(shouldObserveAllWrites(), false);
     process.env.RF_EXECPOLICY_MODE = 'observe';
-    assert.equal(shouldObserveAllWrites(), true);
+    assert.equal(shouldObserveAllWrites(), false, 'an emergency observe never turns on observeAllWrites');
     process.env.RF_EXECPOLICY_MODE = 'bogus';
     assert.equal(shouldObserveAllWrites(), false);
     delete process.env.RF_EXECPOLICY_MODE;
@@ -2905,6 +2916,26 @@ test('execpolicy-scopes.json observeAllWrites: strict boolean validation, env ov
   } finally {
     if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
     else process.env.RF_EXECPOLICY_MODE = prevMode;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('execpolicy-scopes.json names workspaces and series the tree lacks: each is warned about, and the rest still load', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-ep-unknown-'));
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  delete process.env.RF_EXECPOLICY_MODE;
+  const warn = console.warn, warned: string[] = [];
+  console.warn = (m: string) => void warned.push(m);
+  try {
+    initSystem(tmp);
+    saveTree({ workspaces: { w1: { name: 'W', owners: [], members: [] } }, series: { s1: { name: 'S', workspace: 'w1' } } });
+    writeFileSync(join(tmp, '.rf', 'execpolicy-scopes.json'), JSON.stringify({ workspaces: { w1: { mode: 'shadow' }, wTypo: { mode: 'enforce' } }, series: { s1: { mode: 'enforce' }, sGone: { mode: 'shadow' } } }));
+    reloadExecPolicyConfig({ strict: true });
+    assert.deepEqual(warned, ['execpolicy-scopes.json: no workspace wTypo', 'execpolicy-scopes.json: no series sGone']);
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1' }), 'shadow');
+  } finally {
+    console.warn = warn;
+    if (prevMode !== undefined) process.env.RF_EXECPOLICY_MODE = prevMode;
     rmSync(tmp, { recursive: true, force: true });
   }
 });

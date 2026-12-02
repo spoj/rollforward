@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, saveTree, tree, viewStats, writeJson } from '../src/system.ts';
@@ -61,6 +61,7 @@ const upstream = createServer(async (req, res) => {
   for await (const ch of req) chunks.push(ch as Buffer);
   const rawBuf = Buffer.concat(chunks);
   const rawBody = rawBuf.toString('utf8');
+  if (req.url?.startsWith('/AP/reset')) return void req.socket.destroy();
   if (req.method === 'GET' && req.url?.startsWith('/v1.0/me/messages/m1/extensions/com.foo.createUploadSession')) {
     res.writeHead(200, { 'content-type': 'application/json' });
     return void res.end(JSON.stringify({
@@ -1383,7 +1384,7 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.equal(writeUpstreamHits, hits0 + 1);
     assert.equal(orCalls.length, 1);
     assert.equal(orCalls[0].path, '/api/v1/systemone');
-    assert.deepEqual(orCalls[0].body.provider, { data_collection: 'deny' });
+    assert.deepEqual(orCalls[0].body.provider, { data_collection: 'deny', zdr: true });
     assert.equal(orCalls[0].body.state.stage1Action, 'escalate');
     assert.equal(orCalls[0].body.state.authority.autonomous, true);
     assert.deepEqual(orCalls[0].body.state.authority.ownerInstructions, authCtx.ownerInstructions);
@@ -1589,5 +1590,59 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     else process.env.RF_EXECPOLICY_MODE = prevMode;
     configureExecPolicy(reloadExecPolicyConfig());
     mockOr.close();
+  }
+});
+
+test('instanceAuthorityContext goes on from its last scan: each call reads only the entries since, and an earlier bound scans afresh', () => {
+  const log: any[] = [];
+  let reads = 0;
+  const counted = new Proxy(log, { get: (t, k, r) => { if (typeof k === 'string' && /^\d+$/.test(k)) reads++; return Reflect.get(t, k, r); } });
+  const inst = { log: counted, seriesId: '' } as unknown as Instance;
+  const at = new Date().toISOString();
+  for (let i = 1; i <= 2000; i++) log.push({ seq: i, at, by: i % 2 ? 'agent' : ALICE, op: 'comment', text: `c${i}` });
+  assert.deepEqual(instanceAuthorityContext(inst, ALICE, { autonomous: false }).ownerInstructions, ['c1992', 'c1994', 'c1996', 'c1998', 'c2000']);
+  reads = 0;
+  log.push({ seq: 2001, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'p' }, { seq: 2002, at, by: ALICE, op: 'signoff', on: 2001, text: 'ok' });
+  const next = instanceAuthorityContext(inst, ALICE, { autonomous: false });
+  assert.deepEqual(next.signedProposals, ['p [owner signoff: ok]']);
+  assert.ok(reads < 20, `read ${reads} entries for 2 new ones`);
+  assert.deepEqual(instanceAuthorityContext(inst, ALICE, { uptoSeq: 10, autonomous: false }).ownerInstructions, ['c2', 'c4', 'c6', 'c8', 'c10']);
+  log.push({ seq: 2003, at, by: 'server', op: 'authority', owner: ALICE, epoch: 2 }, { seq: 2004, at, by: ALICE, op: 'comment', text: 'after boundary' });
+  assert.deepEqual(instanceAuthorityContext(inst, ALICE, { autonomous: false }), { autonomous: false, ownerInstructions: ['after boundary'], signedProposals: [] });
+});
+
+test('observe-all: a write whose upstream resets is still judged, and a write observed while Stage 2 is full is skipped unlogged', async () => {
+  const cfgPath = join(tmp, '.rf', 'execpolicy.json'), scopesPath = join(tmp, '.rf', 'execpolicy-scopes.json');
+  delete process.env.RF_EXECPOLICY_MODE;
+  writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'test-model', deadlineMs: 2000, maxInFlight: 2 } }));
+  writeFileSync(scopesPath, JSON.stringify({ observeAllWrites: true }));
+  configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+  const judged: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(ok => { release = ok; });
+  setExecPolicyDecider(async q => { judged.push(q.req.path); if (q.req.path === '/AP/slow') await gate; return { action: 'allow', reason: 'ok' }; });
+  try {
+    const { run, entries } = makeRun(['erp:AP/']);
+    const reset = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/reset', { 'content-type': 'application/json' }, JSON.stringify({ qty: 1 }));
+    assert.equal(reset.status, 502);
+    await drainVerdicts();
+    const resetCall = entries.findLast(e => e.op === 'call')!;
+    assert.deepEqual(entries.findLast(e => e.op === 'verdict')?.verdict, { action: 'allow', reason: 'ok' });
+    assert.equal(entries.findLast(e => e.op === 'verdict')?.decisionId, (resetCall.policy as any).decisionId);
+
+    assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/slow', { 'content-type': 'application/json' }, '{"a":1}')).status, 200);
+    const verdicts = entries.filter(e => e.op === 'verdict').length;
+    assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/busy', { 'content-type': 'application/json' }, '{"a":2}')).status, 200);
+    const quiet = judgeLater(run.inst, { decisionId: 'quiet', ruleId: 'r', task: 't', req: {} as any }, { maxInFlight: 2, priority: 'observeAll' });
+    await quiet;
+    release();
+    await drainVerdicts();
+    assert.deepEqual(judged, ['/AP/reset', '/AP/slow']);
+    assert.equal(entries.filter(e => e.op === 'verdict').length, verdicts + 1, 'only the slow write\'s verdict; no skipped entries');
+  } finally {
+    setExecPolicyDecider(undefined);
+    rmSync(cfgPath, { force: true });
+    rmSync(scopesPath, { force: true });
+    configureExecPolicy(reloadExecPolicyConfig());
   }
 });

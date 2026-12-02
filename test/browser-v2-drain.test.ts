@@ -1071,7 +1071,8 @@ test('browser judgeBrowserSession observeAllWrites: per-session projHash dedup f
   const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
   assert.equal(sidecar.totalWrites, 6);
   assert.equal(sidecar.decisions['1'].projHash, sidecar.decisions['2'].projHash);
-  assert.deepEqual(sidecar.decisions['2'].stage2, sidecar.decisions['1'].stage2, 'deduped entry inherits cached stage2 verdict');
+  assert.deepEqual(sidecar.decisions['2'].stage2, { ...sidecar.decisions['1'].stage2, dedupOf: sidecar.decisions['1'].decisionId }, 'deduped entry inherits cached stage2 verdict, marked with the decision it reuses');
+  assert.equal(sidecar.decisions['1'].stage2.dedupOf, undefined);
   assert.equal(sidecar.decisions['5'].stage2, undefined, 'Stage-1 deny has no stage2 verdict');
   assert.ok(sidecar.flagged.some((f: any) => f.n === 6 && f.stage2?.action === 'deny'), 'Stage-2 deny on allow write surfaces in flagged');
 
@@ -1178,4 +1179,42 @@ test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves r
     assert.equal(q.authority?.autonomous, true, 'run-captured autonomous preserved despite post-run transfer');
     assert.deepEqual(q.authority?.ownerInstructions, ['Alice run 1 rule'], 'Alice run 1 instructions preserved across post-run transfer');
   }
+});
+
+test('browser judgeBrowserSession observeAllWrites never reuses a verdict across distinct verbs or query actions', async () => {
+  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
+  const inst = makeInst('observe-all-verbs');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  const write = (n: number, path: string, query = '') => ({
+    n, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: n,
+    t: `2026-12-01T15:20:0${n}Z`, kind: 'http', scheme: 'https', authority: 'erp.example.com',
+    path, url: `https://erp.example.com${path}${query}`,
+    method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+    reqType: 'application/json', bodyShape: { id: 'number' },
+    prefixBytes: 12, bodyComplete: true, decodeComplete: true,
+    completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+    actions: [{ family: 'rest', op: 'POST', resource: path, coverage: 'complete' }],
+    status: 200, dispatch: 'dispatched',
+  });
+  remoteSessions.get(id)!.http = [
+    write(1, '/api/approve-invoice-v2'), write(2, '/api/reject-invoice-v2'),
+    write(3, '/svc/Update_Customer_Record'), write(4, '/svc/Delete_Customer_Record'),
+    write(5, '/api/do', '?op=<str>'), write(6, '/api/do', '?op=<str>'),
+  ];
+  writeFileSync(join(rfDir(), 'execpolicy-scopes.json'), JSON.stringify({ observeAllWrites: true }));
+  reloadExecPolicyConfig({ strict: true });
+  const seen: any[] = [];
+  setBrowserDecide(async q => { seen.push(q); return { action: 'allow', reason: 'low-risk', payloadSensitive: 0.05 }; });
+  try {
+    await b.close('erp');
+    await drainBrowserJudgments();
+  } finally {
+    setBrowserDecide(undefined);
+    rmSync(join(rfDir(), 'execpolicy-scopes.json'), { force: true });
+    reloadExecPolicyConfig({ strict: true });
+  }
+  assert.equal(seen.length, 6, 'every write judged on its own');
+  assert.notEqual(seen[0].projHash, seen[1].projHash);
+  assert.notEqual(seen[2].projHash, seen[3].projHash);
 });

@@ -3,10 +3,10 @@ import { request as httpsRequest } from 'node:https';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { brotliDecompressSync, createBrotliDecompress, createGunzip, createInflate, createZstdDecompress, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
-import { HttpError, seriesDir, type Instance } from './store.ts';
+import { HttpError, seriesDir, type Entry, type Instance } from './store.ts';
 import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
-import { act, changes, isPrivate, key, readJson, treeView, writeJson } from './system.ts';
+import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
 import { seriesSettings } from './series.ts';
 import { isPerson } from './messages.ts';
 import { recordCost } from './costs.ts';
@@ -58,7 +58,7 @@ export type Type = {
 };
 export const types: Record<string, Type> = { graph, databricks, service };
 
-export const connections = (): Connection[] => Object.entries(readJson<Record<string, any>>('connections.json', {})).map(([name, c]) => ({ name, ...c }));
+export const connections = (): Connection[] => readView('connections.json', {}, (all: Record<string, any>) => Object.entries(all).map(([name, c]) => ({ name, ...c })));
 
 // Whether a host, exact or *.domain for any name under the domain, covers another, which may be either too.
 export const covers = (pattern: string, host: string) => pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1)));
@@ -68,9 +68,9 @@ export const resolvesInternal = async (h: string) => (await lookup(h, { all: tru
 
 // The hosts at internal addresses an admin let websites reach, as an intranet's ERP and its sign-on: once each, for everyone's, so any
 // person's website at one, or that allows one, reaches it with no admin again; .rf/internal.json, by host, who let it and when.
-export const letIn = () => readJson<Record<string, { by: string; at: string }>>('internal.json', {});
+export const letIn = () => readView<Record<string, { by: string; at: string }>>('internal.json', {});
 export function setLetIn(hosts: string[], by: string, let_: boolean) {
-  const all = letIn(), at = new Date().toISOString();
+  const all = readJson<Record<string, { by: string; at: string }>>('internal.json', {}), at = new Date().toISOString();
   for (const h of hosts) if (let_) all[h] ??= { by, at }; else delete all[h];
   writeJson('internal.json', all);
 }
@@ -133,13 +133,32 @@ export const reachable = (inst: Instance, run?: number) => {
 // What a run, as the proxy knows it, has: its instance, its number, the links its connections' answers held, each the name of
 // the connection that gave it, the offer that allowed it, and its kind, and what its calls have cost.
 export type LinkKind = 'upload_session' | 'download' | 'redirect';
-export type CallRun = { inst: Instance; n: number; runner: string; links: Map<string, { name: string; offer: string; kind?: LinkKind }>; cost: number; estimated?: boolean; stopped?: boolean; live?: () => boolean };
+type Link = { name: string; offer: string; kind?: LinkKind };
+export type CallRun = { inst: Instance; n: number; runner: string; links: Map<string, Link>; cost: number; estimated?: boolean; stopped?: boolean; live?: () => boolean };
+
+// A run's links by host, counted, for intercepts(); a run keeps its latest 2,000 links, as one paging through a large listing
+// would otherwise gather them without end.
+const linkHosts = new WeakMap<Map<string, Link>, Map<string, number>>();
+function addLink(a: CallRun, url: URL, link: Link) {
+  let hosts = linkHosts.get(a.links);
+  if (!hosts) linkHosts.set(a.links, hosts = new Map());
+  if (!a.links.has(url.href)) {
+    if (a.links.size >= 2000) {
+      const oldest = a.links.keys().next().value!, h = new URL(oldest).host, n = hosts.get(h)! - 1;
+      a.links.delete(oldest);
+      if (n) hosts.set(h, n); else hosts.delete(h);
+    }
+    hosts.set(url.host, (hosts.get(url.host) ?? 0) + 1);
+  }
+  a.links.set(url.href, link);
+}
 
 let customDecider: Decide | undefined;
 let configDeciderModel: string | undefined;
 let configDecider: Decide | undefined;
 let stage2InFlight = 0;
 const pendingVerdicts = new Set<Promise<void>>();
+const runEntries = new WeakMap<CallRun, Entry>();
 
 export function setExecPolicyDecider(fn: Decide | undefined) {
   customDecider = fn;
@@ -174,7 +193,7 @@ function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): 
   const keptRev: string[] = [];
   let remaining = maxTotalChars;
   for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
-    const cleaned = scrubText(recent[i]).text.trim();
+    const cleaned = scrubText(recent[i].slice(0, remaining + 512)).text.trim();
     if (!cleaned) continue;
     const clipped = cleaned.length > remaining ? cleaned.slice(0, remaining) : cleaned;
     keptRev.push(clipped);
@@ -184,9 +203,12 @@ function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): 
 }
 
 // Strict owner-only provenance for Stage-2 judgment: reads seriesSettings() view (or run-captured autonomous)
-// and scans inst.log once (bounded by uptoSeq), resetting at duplicate/authority boundaries. Never includes agent
+// and scans inst.log (bounded by uptoSeq), resetting at duplicate/authority boundaries. Never includes agent
 // comments, non-owner comments, owner notes (`note`/`informs`), pre-consent comments (missing `authorityEpoch`
 // when server-stamped with `authorityOwner`), mismatched-epoch entries, unapproved proposals, or working/process.md.
+// The scan is kept per log, owner and epoch, and goes on from where it stopped, so each write reads only the entries since.
+type AuthorityScan = { idx: number; epoch?: number; proposals: Map<number, string>; ownerComments: string[]; signed: string[] };
+const authorityScans = new WeakMap<readonly Entry[], Map<string, AuthorityScan>>();
 export function instanceAuthorityContext(
   inst: Instance,
   owner: string,
@@ -200,39 +222,41 @@ export function instanceAuthorityContext(
     return { autonomous, ownerInstructions: [], signedProposals: [] };
   }
 
-  const uptoSeq = opts?.uptoSeq;
-  let activeEpoch = opts?.epoch;
-  const proposalsBySeq = new Map<number, string>();
-  let ownerComments: string[] = [];
-  let signed: string[] = [];
+  const log = inst.log, uptoSeq = opts?.uptoSeq ?? Infinity;
+  let scans = authorityScans.get(log);
+  if (!scans) authorityScans.set(log, scans = new Map());
+  const key = `${ownerLower}\n${opts?.epoch ?? ''}`, cached = scans.get(key);
+  const resumable = cached && cached.idx <= log.length && (cached.idx === 0 || log[cached.idx - 1].seq <= uptoSeq);
+  const st: AuthorityScan = resumable ? cached : { idx: 0, epoch: opts?.epoch, proposals: new Map(), ownerComments: [], signed: [] };
+  if (!resumable) scans.set(key, st);
 
   const matchesActiveEpoch = (e: { authorityOwner?: unknown; authorityEpoch?: unknown }) => {
     if (e.authorityOwner !== undefined) {
       if (typeof e.authorityOwner !== 'string' || e.authorityOwner.toLowerCase() !== ownerLower) return false;
       if (typeof e.authorityEpoch !== 'number') return false;
-      if (activeEpoch !== undefined && e.authorityEpoch !== activeEpoch) return false;
-    } else if (typeof e.authorityEpoch === 'number' && activeEpoch !== undefined && e.authorityEpoch !== activeEpoch) {
+      if (st.epoch !== undefined && e.authorityEpoch !== st.epoch) return false;
+    } else if (typeof e.authorityEpoch === 'number' && st.epoch !== undefined && e.authorityEpoch !== st.epoch) {
       return false;
     }
     return true;
   };
 
-  for (const e of inst.log) {
-    if (uptoSeq !== undefined && e.seq > uptoSeq) break;
+  for (; st.idx < log.length && log[st.idx].seq <= uptoSeq; st.idx++) {
+    const e = log[st.idx];
     if (e.op === 'duplicate' || e.op === 'authority') {
-      proposalsBySeq.clear();
-      ownerComments = [];
-      signed = [];
-      if (opts?.epoch === undefined && e.op === 'authority' && typeof e.epoch === 'number') activeEpoch = e.epoch;
+      st.proposals.clear();
+      st.ownerComments = [];
+      st.signed = [];
+      if (opts?.epoch === undefined && e.op === 'authority' && typeof e.epoch === 'number') st.epoch = e.epoch;
       continue;
     }
     if (e.op === 'comment') {
       const text = typeof e.text === 'string' ? e.text.trim() : '';
       if (!text) continue;
       if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
-        ownerComments.push(text);
+        st.ownerComments.push(text);
       } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && matchesActiveEpoch(e)) {
-        proposalsBySeq.set(e.seq, text);
+        st.proposals.set(e.seq, text);
       }
     } else if (
       e.op === 'signoff'
@@ -244,10 +268,10 @@ export function instanceAuthorityContext(
       && matchesActiveEpoch(e)
     ) {
       if (typeof e.on === 'number') {
-        const propText = proposalsBySeq.get(e.on);
+        const propText = st.proposals.get(e.on);
         if (propText) {
           const note = typeof e.text === 'string' ? e.text.trim() : '';
-          signed.push(note ? `${propText} [owner signoff: ${note}]` : propText);
+          st.signed.push(note ? `${propText} [owner signoff: ${note}]` : propText);
         }
       }
     }
@@ -255,8 +279,8 @@ export function instanceAuthorityContext(
 
   return {
     autonomous,
-    ownerInstructions: capScrubbedItems(ownerComments, 5, 1500),
-    signedProposals: capScrubbedItems(signed, 5, 1500),
+    ownerInstructions: capScrubbedItems(st.ownerComments, 5, 1500),
+    signedProposals: capScrubbedItems(st.signed, 5, 1500),
   };
 }
 
@@ -304,6 +328,10 @@ function instanceTaskSummary(inst: Instance, authority: AuthorityContext): strin
   return scrubText(combined).text.slice(0, 1500);
 }
 
+// Reserve 1 slot for Stage-1 escalations whenever maxInFlight > 1 so observeAllWrites bursts cannot starve them.
+const stage2Full = (maxInFlight: number, priority: 'escalate' | 'observeAll') =>
+  stage2InFlight >= (priority === 'observeAll' && maxInFlight > 1 ? maxInFlight - 1 : maxInFlight);
+
 export function judgeLater(
   inst: Instance,
   input: DecideInput,
@@ -323,8 +351,6 @@ export function judgeLater(
   const fn = opts?.decide ?? resolveDecider(cfg);
   if (!fn) return Promise.resolve();
   const maxInFlight = opts?.maxInFlight ?? cfg.decide?.maxInFlight ?? 4;
-  // Reserve 1 slot for Stage-1 escalations whenever maxInFlight > 1 so observeAllWrites bursts cannot starve them.
-  const effectiveCap = opts?.priority === 'observeAll' && maxInFlight > 1 ? maxInFlight - 1 : maxInFlight;
   const deadlineMs = opts?.deadlineMs ?? cfg.decide?.deadlineMs ?? 8000;
   const common = {
     ...(opts?.run !== undefined && { run: opts.run }),
@@ -333,7 +359,9 @@ export function judgeLater(
     ...(input.stage1Action && { stage1Action: input.stage1Action }),
     ...(input.projHash && { projHash: input.projHash }),
   };
-  if (stage2InFlight >= effectiveCap) {
+  if (stage2Full(maxInFlight, opts?.priority ?? 'escalate')) {
+    // An observed write's skip is not logged: observeAllWrites bursts would fill log.jsonl with them.
+    if (opts?.priority === 'observeAll') return Promise.resolve();
     try {
       inst.append('server', 'verdict', {
         ...common,
@@ -390,7 +418,7 @@ export const upstreams: Record<string, string> = {};
 const own = (host: string) => [openrouter, exa].find(s => s.host === host && process.env[s.key]);
 
 export const intercepts = (a: CallRun, host: string): 'intercept' | 'deny' | 'passthrough' => {
-  if (own(host) || [...a.links.keys()].some(u => new URL(u).host === host)) return 'intercept';
+  if (own(host) || linkHosts.get(a.links)?.has(host)) return 'intercept';
   const conns = connections();
   if (conns.some(c => (types[c.type].hosts?.(c) ?? []).some(h => !h.startsWith('*.') && h === host))) return 'intercept';
   const wildcardMatches = conns.filter(c => (types[c.type].hosts?.(c) ?? []).some(h => h.startsWith('*.') && covers(h, host)));
@@ -914,7 +942,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         // Fixed diagnostic so malformed OpenRouter/Exa/API JSON never leaks prompt or body fragments into log.jsonl.
         throw new HttpError(400, 'invalid JSON request body');
       }
-      rawDupKeys = scanJsonDuplicateKeys(rawText);
+      if (!s) rawDupKeys = scanJsonDuplicateKeys(rawText);
     }
     const r = { method, url, headers: req.headers, json, body: raw, target: req.url! };
     let out = json, auth: Record<string, string> = {}, as = '', ticks: string[] = [], redirect: string | true | undefined, targetPath = url.pathname;
@@ -1060,7 +1088,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         transportReasons,
       });
       const cfg = loadExecPolicyConfig();
-      const runEntry = a.inst.log.findLast(e => e.op === 'run' && e.run === a.n);
+      let runEntry = runEntries.get(a);
+      if (!runEntry) {
+        runEntry = a.inst.log.findLast(e => e.op === 'run' && e.run === a.n);
+        if (runEntry) runEntries.set(a, runEntry);
+      }
       const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string; autonomous?: boolean } | undefined;
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
@@ -1130,6 +1162,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         const decide = resolveDecider(cfg);
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
         const maxInFlight = cfg.decide?.maxInFlight ?? 4;
+        // An observed write's verdict is skipped, unlogged, while Stage 2 is full, before its authority is read; an escalation's skip is logged.
+        const priority = decision.action === 'escalate' ? 'escalate' : 'observeAll';
         if (decision.action === 'escalate' && effectiveMode === 'enforce') {
           const authority = instanceAuthorityContext(a.inst, instOwner, {
             uptoSeq: admissionAtSeq,
@@ -1166,7 +1200,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           checkpoint();
           if (offer) use(a.inst, a.n, offer);
           verifyServiceConnection();
-        } else if (decide) {
+        } else if (decide && (priority === 'escalate' || !stage2Full(maxInFlight, priority))) {
           const authority = instanceAuthorityContext(a.inst, instOwner, {
             uptoSeq: admissionAtSeq,
             epoch: runAuth?.epoch,
@@ -1186,7 +1220,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             decide,
             deadlineMs,
             maxInFlight,
-            priority: decision.action === 'escalate' ? 'escalate' : 'observeAll',
+            priority,
           };
         }
       }
@@ -1236,7 +1270,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const answer = await forward(`${c?.type === 'service' ? (serviceUpstreamBase ?? c.url) : upstreams[host] ?? url.origin}${targetPath}${url.search}`, req, res, {
         auth, body, stripContentEncoding: rewroteEncodedBody, digest, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
         beforeRetry: s === openrouter ? verifyModelKey : undefined,
-        location: to => { const l = URL.parse(to); if (l && (redirect === true || l.origin === redirect)) a.links.set(l.href, { name, offer, kind: 'redirect' }); },
+        location: to => { const l = URL.parse(to); if (l && (redirect === true || l.origin === redirect)) addLink(a, l, { name, offer, kind: 'redirect' }); },
       });
       // An answer's links go through for this run; what a service's answer cost, whole, in its stream's events, from OpenRouter's
       // generation endpoint, or estimated where none could be learned, adds to the run's as it comes.
@@ -1249,7 +1283,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             for (const entry of links) {
               const rawUrl = typeof entry === 'string' ? entry : entry.url;
               const kind: LinkKind = typeof entry === 'string' ? 'download' : entry.kind;
-              a.links.set(new URL(rawUrl).href, { name, offer, kind });
+              addLink(a, new URL(rawUrl), { name, offer, kind });
             }
           } catch (e) { if (current()) throw e; }
         }
@@ -1268,6 +1302,20 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       }
       const failed = answer.failed && [process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_FALLBACK_KEY, process.env.EXA_API_KEY, apiKey].reduce((m, k) => k ? m.replaceAll(k, '[redacted]') : m, answer.failed);
       log(failed ? 502 : answer.status, failed ? 0 : answer.bytes, s ? { ...(typeof json?.model === 'string' && json.model && { model: json.model }), cost, ...(estimated && { estimated: true }), ...(failed && { failed }) } : answer.incomplete ? { incomplete: true } : undefined);
+      if (s === openrouter && !mine && !answer.failed) keyOut(apiKey, answer.status, answer.events.at(-1), method);
+      if (mine && answer.status === 402) {
+        // A revoked lease, a disabled key, or a replacement key must not receive a late expiry.
+        if (!current()) return;
+        const now = logins(runner).find(l => l.id === mine.id);
+        if (!now?.enabled || now.since !== mine.since || loginGeneration(now) !== loginGeneration(mine)) return;
+        saveLogin(runner, { ...now, expired: true });
+        logExpired(a, 'openrouter', loginGeneration(now) ?? '', 'OpenRouter', runner);
+      }
+    } finally {
+      sending.delete(req);
+      inFlight.get(a)?.delete(doneWork.promise);
+      doneWork.resolve();
+      // Judged whether or not the upstream answered: a reset write may still have reached it.
       if (deferredJudge) {
         void judgeLater(a.inst, deferredJudge.input, {
           decide: deferredJudge.decide,
@@ -1282,19 +1330,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           },
         });
       }
-      if (s === openrouter && !mine && !answer.failed) keyOut(apiKey, answer.status, answer.events.at(-1), method);
-      if (mine && answer.status === 402) {
-        // A revoked lease, a disabled key, or a replacement key must not receive a late expiry.
-        if (!current()) return;
-        const now = logins(runner).find(l => l.id === mine.id);
-        if (!now?.enabled || now.since !== mine.since || loginGeneration(now) !== loginGeneration(mine)) return;
-        saveLogin(runner, { ...now, expired: true });
-        logExpired(a, 'openrouter', loginGeneration(now) ?? '', 'OpenRouter', runner);
-      }
-    } finally {
-      sending.delete(req);
-      inFlight.get(a)?.delete(doneWork.promise);
-      doneWork.resolve();
     }
   } catch (e) {
     // A refusal, or an expired login, is the server's answer; anything else, a failure to reach the host.

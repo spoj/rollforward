@@ -4,7 +4,7 @@ import { lookup } from 'node:dns/promises';
 import { TLSSocket } from 'node:tls';
 import { join } from 'node:path';
 import { agentRoot } from './agent.ts';
-import { isPrivate, readJson } from './system.ts';
+import { isPrivate, readView } from './system.ts';
 import { serveBrowsers, upgradeBrowser, type Browsers } from './browsers.ts';
 import { contextFor } from './ca.ts';
 
@@ -29,7 +29,7 @@ const matchesHost = (patterns: string[], host: string) =>
   patterns.some(p => (p.startsWith('*.') ? host.endsWith(p.slice(1)) : host === p));
 
 export const builtInAllowed = (host: string) => matchesHost(ALLOWED, host);
-export const allowed = (host: string) => matchesHost([...ALLOWED, ...readJson<string[]>('egress.json', [])], host);
+export const allowed = (host: string) => matchesHost([...ALLOWED, ...readView<string[]>('egress.json', [])], host);
 
 // What the server knows of a run, by its token.
 export type InterceptDecision = boolean | 'intercept' | 'deny' | 'passthrough';
@@ -84,7 +84,7 @@ export function serveSandboxes(o: { agent(req: IncomingMessage, res: ServerRespo
       if (head.length) client.unshift(head);
       const tls = new TLSSocket(client, { isServer: true, secureContext: contextFor(host), ALPNProtocols: ['http/1.1'] });
       tls.on('error', () => client.destroy());
-      return void createServer((q, s) => void run.call(host, q, s)).emit('connection', tls);
+      return void createServer((q, s) => void run.call(host, q, s).catch(e => { console.error(`${host}: proxy call:`, e); s.destroy(); })).emit('connection', tls);
     }
     const listed = allowed(host) && port === '443';
     const addresses = listed ? await lookup(host, { all: true }).catch(() => []) : [];

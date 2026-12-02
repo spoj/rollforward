@@ -17,7 +17,7 @@ import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, forgetGrants, unapproved } from './grants.ts';
 import { act, changes, readJson, readLines, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, computeProjectionHash, resolveExecPolicyMode, shouldObserveAllWrites, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
+import { compactDecision, computeProjectionHash, queryOf, resolveExecPolicyMode, shouldObserveAllWrites, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { REDACT_V, scrubText } from './redact.ts';
 
@@ -1490,7 +1490,8 @@ export async function judgeBrowserSession(
 
       const isEscalate = decision.action === 'escalate';
       const isObserveAllWrite = observeAll && !isEscalate && decision.action !== 'deny';
-      const canDedup = isObserveAllWrite && decision.action === 'allow';
+      // A query's string values never reach the server, so a write carrying one, as ?op=save or ?op=delete, is never deduplicated.
+      const canDedup = isObserveAllWrite && decision.action === 'allow' && !/<str>|<key>|\[REDACTED/.test(queryOf(safe.url));
       if (decide && (isEscalate || isObserveAllWrite)) {
         if (canDedup && seenByProjHash.has(projHash)) {
           compact.stage2 = seenByProjHash.get(projHash)!;
@@ -1526,7 +1527,7 @@ export async function judgeBrowserSession(
               hasExactCost = true;
             }
             if (canDedup && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
-              seenByProjHash.set(projHash, verdict);
+              seenByProjHash.set(projHash, { ...verdict, dedupOf: decision.decisionId });
             }
           }
         }

@@ -23,7 +23,7 @@ import {
 import { isSensitiveKey, scrubText } from './redact.ts'
 import { isPerson, messageAuthority } from './messages.ts'
 import { HttpError, type Entry } from './store.ts'
-import { rfDir } from './system.ts'
+import { rfDir, treeView } from './system.ts'
 
 export const POLICY_VERSION = 'v1'
 
@@ -40,6 +40,8 @@ export type Verdict = {
   payloadSensitive?: number
   cost?: number
   estimated?: true
+  // A browser write that reused this session's earlier verdict for the same projHash: that verdict's decisionId.
+  dedupOf?: string
 }
 export type AuthorityContext = {
   autonomous: boolean
@@ -276,6 +278,11 @@ export function reloadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyC
   try {
     const cfg = parseExecPolicyConfig(baseDir, envRaw)
     const scopes = parseExecPolicyScopes(baseDir)
+    if (scopes.workspaces.size || scopes.series.size) {
+      const t = treeView()
+      for (const id of scopes.workspaces.keys()) if (!t.workspaces[id]) console.warn(`execpolicy-scopes.json: no workspace ${id}`)
+      for (const id of scopes.series.keys()) if (!t.series[id]) console.warn(`execpolicy-scopes.json: no series ${id}`)
+    }
     cachedConfigDir = baseDir
     cachedConfigEnv = envRaw
     cachedConfig = cfg
@@ -307,11 +314,12 @@ export function getExecPolicyScopes(): ExecPolicyScopes {
 }
 
 // Whether observe-mode writes should also run async Stage-2 telemetry (zero disk I/O per request).
-// Returns false on configError or when RF_EXECPOLICY_MODE forces a non-observe mode.
+// Returns false on configError or while RF_EXECPOLICY_MODE overrides every series' mode: an emergency observe
+// must not judge the writes of series the scopes never put in observe.
 export function shouldObserveAllWrites(): boolean {
   const cfg = loadExecPolicyConfig()
   if (cfg.configError) return false
-  if (cachedConfigEnv !== undefined && cachedConfigEnv.trim() !== '' && cfg.mode !== 'observe') return false
+  if (cachedConfigEnv !== undefined && cachedConfigEnv.trim() !== '') return false
   return cachedScopes.observeAllWrites
 }
 
@@ -1009,30 +1017,39 @@ export function findCurrentEpochApproval(
   const ownerLower = effectiveOwner.toLowerCase()
 
   let matchedApprovalRef: string | undefined
+  const bySeq = new Map<number, Entry>()
+  const sendSeqs = new Map<string, number[]>()
+  for (const e of slice) {
+    bySeq.set(e.seq, e)
+    if (e.op === 'send' && typeof e.approvalRef === 'string') {
+      const seqs = sendSeqs.get(e.approvalRef)
+      if (seqs) seqs.push(e.seq)
+      else sendSeqs.set(e.approvalRef, [e.seq])
+    }
+  }
 
   for (const e of slice) {
     if (e.seq <= boundarySeq) continue
     if (e.op !== 'signoff' || e.approved === false || !isPerson(e)) continue
     if (e.by.toLowerCase() !== ownerLower) continue
 
-    const auth = messageAuthority(slice, e, upto)
-    if (auth.stale) continue
-    if (activeEpoch !== undefined && auth.epoch !== undefined && auth.epoch !== activeEpoch) continue
-    if (activeOwner !== undefined && auth.owner !== undefined && auth.owner !== activeOwner) continue
-
     // Signoff MUST reference a current-epoch proposal comment carrying structured execpolicy scope.
     if (typeof e.on !== 'number') continue
-    const ask = slice.find(x => x.seq === e.on)
+    const ask = bySeq.get(e.on)
     if (!ask || ask.op !== 'comment' || (ask.ask !== 'proposal' && ask.ask !== true)) continue
     if (ask.seq <= boundarySeq) continue
-    const askAuth = messageAuthority(slice, ask, upto)
-    if (askAuth.stale) continue
-    if (activeEpoch !== undefined && askAuth.epoch !== undefined && askAuth.epoch !== activeEpoch) continue
-
     const scope = ask.execpolicy as ApprovalScope | undefined
     if (!scope || typeof scope !== 'object' || Array.isArray(scope) || typeof scope.action !== 'string' || !scope.action.trim()) {
       continue
     }
+
+    const auth = messageAuthority(slice, e, upto)
+    if (auth.stale) continue
+    if (activeEpoch !== undefined && auth.epoch !== undefined && auth.epoch !== activeEpoch) continue
+    if (activeOwner !== undefined && auth.owner !== undefined && auth.owner !== activeOwner) continue
+    const askAuth = messageAuthority(slice, ask, upto)
+    if (askAuth.stale) continue
+    if (activeEpoch !== undefined && askAuth.epoch !== undefined && askAuth.epoch !== activeEpoch) continue
 
     // Fail-closed workspace binding: whenever expectedWorkspace is known, proposal MUST declare an exact match!
     const scopeWs = typeof scope.workspace === 'string' ? scope.workspace.trim() : ''
@@ -1048,10 +1065,7 @@ export function findCurrentEpochApproval(
     // Count durable pre-flight `send` entries with `approvalRef === ref` against `maxUses` (default 1).
     const ref = `c${e.on}`
     const maxUses = typeof scope.maxUses === 'number' && scope.maxUses >= 1 ? scope.maxUses : 1
-    let usedCount = 0
-    for (const prior of slice) {
-      if (prior.seq > e.seq && prior.op === 'send' && prior.approvalRef === ref) usedCount++
-    }
+    const usedCount = (sendSeqs.get(ref) ?? []).filter(seq => seq > e.seq).length
     if (usedCount >= maxUses) continue
 
     matchedApprovalRef = ref
@@ -1257,30 +1271,30 @@ const HASH_UUID_SEG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 const HASH_DIGITS_SEG_RE = /^\d+$/
 const HASH_HEX_ID_SEG_RE = /^[0-9a-f]{16,}$/i
 const HASH_B64_ID_SEG_RE = /^[A-Za-z0-9+_=!-]{16,}$/
-const HASH_SNAKE_LOWER_RE = /^[a-z]+(?:_[a-z]+)+$/
 const HASH_REDACTED_SEG_RE = /^\[REDACTED[^\]]*\]$/i
 
+// An ID, not a name: a verb or noun joined by - or _, as approve-invoice-v2 or Update_Customer_Record, names an action, which
+// a write's hash keeps.
+const isIdToken = (seg: string) =>
+  HASH_REDACTED_SEG_RE.test(seg) ||
+  HASH_UUID_SEG_RE.test(seg) ||
+  HASH_DIGITS_SEG_RE.test(seg) ||
+  HASH_HEX_ID_SEG_RE.test(seg) ||
+  (HASH_B64_ID_SEG_RE.test(seg) && /[\d+_=!]/.test(seg) && seg.split(/[-_]/).filter(w => /^[A-Za-z][a-z]{2,}$/.test(w)).length < 2)
+
+// A path with its ID segments and ID query values as '*', its query's keys sorted, its fragment dropped.
 export function normalizePathForHash(p: string): string {
-  const q = p.indexOf('?')
-  const h = p.indexOf('#')
-  const cut = q >= 0 && h >= 0 ? Math.min(q, h) : q >= 0 ? q : h
-  const pathOnly = cut >= 0 ? p.slice(0, cut) : p
-  return pathOnly
-    .split('/')
-    .map(seg => {
-      if (!seg) return seg
-      if (
-        HASH_REDACTED_SEG_RE.test(seg) ||
-        HASH_UUID_SEG_RE.test(seg) ||
-        HASH_DIGITS_SEG_RE.test(seg) ||
-        HASH_HEX_ID_SEG_RE.test(seg) ||
-        (HASH_B64_ID_SEG_RE.test(seg) && (/\d/.test(seg) || (/[+_=!]/.test(seg) && !HASH_SNAKE_LOWER_RE.test(seg))))
-      ) {
-        return '*'
-      }
-      return seg
-    })
-    .join('/')
+  const h = p.indexOf('#'), [pathOnly, query] = (h >= 0 ? p.slice(0, h) : p).split(/\?(.*)/s)
+  const path = pathOnly.split('/').map(seg => seg && isIdToken(seg) ? '*' : seg).join('/')
+  if (!query) return path
+  const params = [...new URLSearchParams(query)].map(([k, v]) => `${k}=${v && isIdToken(v) ? '*' : v}`).sort()
+  return `${path}?${params.join('&')}`
+}
+
+// A projection's query, as its sanitized url keeps it: keys, and values only by type (<num>, <bool>, <str>) or [REDACTED].
+export const queryOf = (url: string) => {
+  const q = url.indexOf('?')
+  return q >= 0 ? url.slice(q) : ''
 }
 
 export function computeProjectionHash(safe: SafeRequestProjection): string {
@@ -1292,7 +1306,7 @@ export function computeProjectionHash(safe: SafeRequestProjection): string {
     target,
     authority: (safe.authority ?? '').toLowerCase(),
     method: safe.effectiveMethod,
-    path: normalizePathForHash(safe.path),
+    path: normalizePathForHash(safe.path + queryOf(safe.url)),
     reqType: safe.reqType ?? '',
     graphqlOp: safe.graphqlOp ?? '',
     bodyKeys: Object.keys(safe.bodyShape ?? {}).sort(),
