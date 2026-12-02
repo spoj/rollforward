@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { BlockList } from 'node:net';
 import { dirname, join } from 'node:path';
 import { AUTHORITY_FORMAT, authorityTree } from './authority-format.ts';
@@ -27,6 +27,7 @@ export const changes = new EventEmitter().setMaxListeners(0);
 
 export function initSystem(root: string, readOnly = false) {
   dir = join(root, '.rf');
+  acts = undefined;
   views.clear();
   if (!readOnly) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
@@ -158,10 +159,39 @@ export const rfDir = () => dir;
 // The system's log, .rf/log.jsonl: what people did beyond an instance, one act a line, by seq, each by who did it; an instance's acts
 // are in its own log. A secret, or a file's content, is never written: such a field goes, however deep.
 const UNLOGGED = ['key', 'header', 'token', 'secret', 'password', 'data', 'files'];
-let acts = 0;
+let acts: number | undefined;
 export function act(by: string, fields: Record<string, unknown>) {
   const p = join(dir, 'log.jsonl');
-  acts ||= readLines(p).length;
+  if (acts === undefined) {
+    let count = 0;
+    if (existsSync(p)) {
+      const fd = openSync(p, 'r'), chunk = Buffer.alloc(64 * 1024);
+      let offset = 0, end = 0, nonempty = false;
+      try {
+        for (let n; (n = readSync(fd, chunk)) > 0; offset += n) {
+          for (let i = 0; i < n; i++) {
+            if (chunk[i] === 10) {
+              if (nonempty) count++;
+              nonempty = false;
+              end = offset + i + 1;
+            } else nonempty = true;
+          }
+        }
+      } finally { closeSync(fd); }
+      if (end < offset) {
+        console.error(`${p}: dropped a torn last line, ${offset - end} bytes`);
+        truncateSync(p, end);
+      }
+    }
+    acts = count;
+  }
+  // A body over 4 KB keeps its small fields, a larger one as its size.
+  const size = (v: unknown) => Buffer.byteLength(JSON.stringify(v) ?? '');
+  if (size(fields.body) > 4096) {
+    const body = fields.body, bytes = size(body), small = body && typeof body === 'object' && !Array.isArray(body)
+      ? Object.fromEntries(Object.entries(body).map(([k, v]) => [k, size(v) > 256 ? { truncated: size(v) } : v])) : undefined;
+    fields = { ...fields, body: small && size(small) <= 4096 ? small : { truncated: bytes } };
+  }
   appendLine(p, JSON.stringify({ ...fields, seq: acts + 1, at: new Date().toISOString(), by }, (k, v) => UNLOGGED.includes(k) ? undefined : v), 0o600);
   acts++;
 }
@@ -214,6 +244,14 @@ export function tree(): Tree {
 export const treeView = (): Tree => readView('tree.json', { ...AUTHORITY_FORMAT, tree: { workspaces: {}, series: {} } }, authorityTree);
 
 export function saveTree(t: Tree, actor?: string) {
+  if (t.groups && Object.keys(t.groups).length) {
+    const unused = new Set(Object.keys(t.groups));
+    for (const w of Object.values(t.workspaces)) {
+      for (const p of everyone(w)) unused.delete(p);
+      if (!unused.size) break;
+    }
+    for (const g of unused) delete t.groups[g];
+  }
   writeJson('tree.json', { ...AUTHORITY_FORMAT, tree: t }, actor);
 }
 

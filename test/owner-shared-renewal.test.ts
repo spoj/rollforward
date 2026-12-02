@@ -1,13 +1,13 @@
 import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import type { CallRun } from '../src/connections.ts';
 
-import { initSystem, saveTree, writeJson } from '../src/system.ts';
+import { changes, initSystem, saveTree, writeJson } from '../src/system.ts';
 import { createInstance, HttpError, openStore } from '../src/store.ts';
 import { saveSeriesSettings } from '../src/series.ts';
 
@@ -66,7 +66,7 @@ Object.assign(process.env, {
   RF_M365_SCOPES: 'Mail.Read Mail.Send Files.Read.All Files.ReadWrite.All Sites.Read.All',
 });
 
-const { authority, logins, saveLogin, secret } = await import('../src/logins.ts');
+const { authority, logins, personDir, saveLogin, secret } = await import('../src/logins.ts');
 const { token } = await import('../src/entra.ts');
 const { call, upstreams } = await import('../src/connections.ts');
 const { endpoints, offer: addGraphOffer, scope } = await import('../src/connections/graph.ts');
@@ -322,4 +322,21 @@ test('an unexpected checkpoint failure is not swallowed by another authorized wa
   assert.deepEqual(results.map(r => r.status), ['rejected', 'rejected']);
   for (const result of results) if (result.status === 'rejected') assert.equal(result.reason, error);
   assert.equal(sent.filter(s => s.path === '/token').length, 1, 'unexpected failure must not start a fallback renewal');
+});
+
+test('rotating only a refresh token does not rewrite logins or announce a tree change', async () => {
+  saveLogin(ALICE, { id: 'm365', kind: 'm365', name: 'Microsoft 365', since: `rotation-${seq}`, offers: [] }, 'old-refresh');
+  saveLogin(ALICE, { id: 'other', kind: 'website', name: 'Other', since: 'first', offers: [] });
+  const file = join(personDir(ALICE), 'logins.json'), before = readFileSync(file, 'utf8'), ino = statSync(file).ino;
+  const events: string[] = [], changed = (id: string) => events.push(id);
+  changes.on('change', changed);
+  try {
+    await token(ALICE, 'm365', ['Mail.Read']);
+    assert.match(secret(ALICE, 'm365'), /^synthetic-rt-/);
+    assert.equal(readFileSync(file, 'utf8'), before);
+    assert.equal(statSync(file).ino, ino);
+    assert.deepEqual(events, []);
+  } finally {
+    changes.off('change', changed);
+  }
 });

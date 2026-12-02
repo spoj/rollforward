@@ -1136,29 +1136,49 @@ function rowOf(inst: Instance, me: Me, t: Readonly<Tree> = treeView()) {
 const TREE_SPREAD_MS = 1000;
 function events(me: Me, req: IncomingMessage, res: ServerResponse, v2 = false) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).flushHeaders(); // the page hears it's open at once
-  const due = new Map<string, NodeJS.Timeout>(), beat = setInterval(() => res.write(': beat\n\n'), 30_000);
+  const refresh = () => {
+    if (res.writableEnded) return false;
+    try {
+      me = recheckRequest(req, true)!;
+      return true;
+    } catch (e) {
+      if (!(e instanceof HttpError)) console.error('event stream recheck failed', e);
+      res.end();
+      return false;
+    }
+  };
+  const due = new Map<string, NodeJS.Timeout>(), beat = setInterval(() => { if (refresh()) res.write(': beat\n\n'); }, 30_000);
   const message = (id: string) => {
-    if (!v2) return id;
-    if (id === 'tree') return JSON.stringify({ id });
-    try { return JSON.stringify({ id, summary: rowOf(instance(id), me) }); } catch (e) {
-      // Gone meanwhile, the page asks; anything else is said, and the page asks all the same, as the stream mustn't break.
+    if (id === 'tree') return v2 ? JSON.stringify({ id }) : id;
+    try {
+      const inst = instance(id), t = treeView(), w = t.workspaces[t.series[inst.seriesId]?.workspace];
+      if (!w || !canSee(me, w)) return;
+      if (!v2) return id;
+      try { return JSON.stringify({ id, summary: rowOf(inst, me, t) }); } catch (e) {
+        if (!(e instanceof HttpError)) console.error('event row failed', id, e);
+        return JSON.stringify({ id });
+      }
+    } catch (e) {
       if (!(e instanceof HttpError)) console.error('event row failed', id, e);
-      return JSON.stringify({ id });
     }
   };
   const send = (id: string) => {
     if (due.has(id)) return;
-    due.set(id, setTimeout(() => { due.delete(id); res.write(`data: ${message(id)}\n\n`); }, 1000 + (id === 'tree' ? Math.random() * TREE_SPREAD_MS : 0)));
+    due.set(id, setTimeout(() => {
+      due.delete(id);
+      if (!refresh()) return;
+      const data = message(id);
+      if (data !== undefined) res.write(`data: ${data}\n\n`);
+    }, 1000 + (id === 'tree' ? Math.random() * TREE_SPREAD_MS : 0)));
   };
   const on = (id: string, workspace: () => Workspace) => {
-    if (due.has(id) || (id !== 'tree' && !canSee(me, workspace()))) return;
-    send(id);
+    if (id === 'tree' ? refresh() : !due.has(id) && canSee(me, workspace())) send(id);
   };
   // What this person has seen refreshes their own pages alone (system.ts see()).
   const seen = (email: string, id: string) => { if (email === me.email) send(id); };
   streams.add(on);
   changes.on('seen', seen);
-  req.on('close', () => { streams.delete(on); changes.off('seen', seen); clearInterval(beat); for (const t of due.values()) clearTimeout(t); });
+  res.on('close', () => { streams.delete(on); changes.off('seen', seen); clearInterval(beat); for (const t of due.values()) clearTimeout(t); });
 }
 
 const text = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : '');
@@ -1178,6 +1198,7 @@ const json = async (req: IncomingMessage) => {
 };
 const people = (w: { owners?: unknown; members?: unknown }) => {
   const [owners, members] = [w.owners, w.members].map(list => {
+    if (Array.isArray(list) && list.length > 500) throw new HttpError(400, 'a workspace has at most 500 owners and 500 members');
     if (!isPeople(list)) throw new HttpError(400, `owners and members are lists of emails and Entra group ids: ${JSON.stringify(list)}`);
     return [...new Set(list.map(p => p.toLowerCase()))];
   });
@@ -1472,6 +1493,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     // Whoever manages a workspace labels its Entra groups, for everyone who sees one of them.
     for (const [g, label] of Object.entries(change.groups ?? {})) {
       if (g.includes('@') || !everyone(w).includes(g) || typeof label !== 'string' || !label.trim() || label.includes('@')) throw new HttpError(400, `a label is some text, without an @, for an Entra group in this workspace: not ${g}: ${JSON.stringify(label)}`);
+      if (label.length > 120) throw new HttpError(400, 'a group label is at most 120 characters');
       (t.groups ??= {})[g] = label.trim();
     }
     // Archived, it does no work: a run going in it ends first, and what waited for one as it was archived runs once it's restored.
@@ -1535,13 +1557,16 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (shut) throw new HttpError(409, `${shut.name} is archived`);
     // Moving withdraws workspace-bound consent before waiting for retirement; the owner must consent again there.
     const [owners, members] = people(payload);
+    const toOwners = [...new Set([...b.owners, ...owners])];
+    const toMembers = [...new Set([...b.members, ...members, ...(p.kind === 'merge' ? everyone(a) : [])])].filter(x => !toOwners.includes(x));
+    if (toOwners.length > 500 || toMembers.length > 500) throw new HttpError(400, 'a workspace has at most 500 owners and 500 members');
     const retirements = moving.map(sid => {
       const { consent, ...settings } = seriesSettings(seriesDir(sid));
       return changeAuthority(sid, { ...settings, epoch: settings.epoch + 1, since: new Date().toISOString() }, by);
     });
     const moved = move(t);
-    b.owners = [...new Set([...b.owners, ...owners])];
-    b.members = [...new Set([...b.members, ...members, ...(p.kind === 'merge' ? everyone(a) : [])])].filter(x => !b.owners.includes(x));
+    b.owners = toOwners;
+    b.members = toMembers;
     if (p.kind === 'merge') {
       const add = text(agentsFile(id)), keep = text(agentsFile(p.into)).trimEnd();
       if (add) replaceFile(agentsFile(p.into), `${keep && `${keep}\n\n`}## ${a.name}\n\n${add}`);
@@ -1688,7 +1713,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       noted(id);
       return send(res, 200, run ? `noted n${e.seq} on ${named(t, id)}, which its runs read` : { id: `n${e.seq}` });
     }
-    if (req.method === 'POST') {
+    if (req.method === 'POST' && (!action || action === 'instances') && !other && !rest.length) {
       return inOrder(id, async () => {
         recheckRequest(req);
         mustUnarchived(by, id, me);
@@ -1699,6 +1724,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         return send(res, 200, { id: startWith(id, String(payload.label ?? ''), by, payload.quiet ? [] : [{ from: by }]).id });
       });
     }
+    if (action || other || rest.length) throw new HttpError(404, 'not found');
     if (s.single) throw new HttpError(400, `${s.name} is a task with one instance; promote it before creating more periods`);
     if (req.method !== 'PUT') throw new HttpError(405, 'PUT, or POST a new instance');
     mustSteer(me, id, 'change this series', t);
@@ -2427,13 +2453,22 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     // Whether an update may stop the server (scripts/update.ts), its answer alone, to anyone: 200 drained, else 503.
     if (req.method === 'GET' && url.pathname === '/drained') return void res.writeHead(drained() ? 200 : 503).end();
     const me = await authenticate(req, res, url, !verifyOnly);
-    if (!me) {
-      if (!verifyOnly && url.pathname === redirectPath) { const retired = closeUnlent(); pruneGrants(); await endUnpermittedSignIns(); await dropUnpermittedVpns(); await retired; }
+    if (me === 'signed-in') {
+      const retired = closeUnlent();
+      pruneGrants();
+      await endUnpermittedSignIns();
+      await dropUnpermittedVpns();
+      await retired;
       return;
     }
+    if (!me) return;
     // Conversations live only in their series store. The global audit never copies text or attachment paths from them.
     if (!['GET', 'HEAD'].includes(req.method!) && !url.pathname.startsWith('/api/instances/'))
-      res.on('finish', () => res.statusCode < 400 && !messageWrites.has(req) && act(me.email, { method: req.method, path: url.pathname + url.search, body: bodies.get(req) }));
+      res.on('finish', () => {
+        if (res.statusCode >= 400 || messageWrites.has(req)) return;
+        try { act(me.email, { method: req.method, path: url.pathname + url.search, body: bodies.get(req) }); }
+        catch (e) { console.error(e); }
+      });
     if (url.pathname === '/') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(readFileSync(page));

@@ -100,6 +100,7 @@ for (const credential of ['session', 'token']) {
       if (change === 'remove-recreate') {
         await call('DELETE', `/users/${ACTOR}`);
         await call('PUT', '/users', { roles: { [ACTOR]: 'user' } });
+        await call('PUT', '/capabilities', { cap: 'create', people: [ACTOR] });
       }
       if (change === 'revoke') await call('DELETE', `/tokens/${tokenId}`, undefined, cookie);
       if (change === 'expire') {

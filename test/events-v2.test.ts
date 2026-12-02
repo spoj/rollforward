@@ -84,3 +84,30 @@ test("with v=2 an instance's change carries its row as each person sees it, whic
     for (const s of [v1, mine, bobs, carols]) s.stop();
   }
 });
+
+test('v2 refreshes the viewer’s groups and drops a queued row after workspace access is lost', async () => {
+  const group = '00000000-0000-0000-0000-000000000001';
+  entra.who.groups[bob] = [group];
+  assert.equal((await entra.signIn(base, bob)).status, 302);
+  assert.equal((await call('PUT', `/api/workspaces/${space}`, { members: [group] })).status, 200);
+  const stream = await listen(bob, true);
+  try {
+    assert.equal((await call('POST', `/api/instances/${inst}/react`, { up: false })).status, 200);
+    entra.who.groups[bob] = [];
+    assert.equal((await entra.signIn(base, bob)).status, 302);
+    await until('the tree event', () => stream.data().some(d => d === '{"id":"tree"}'));
+    assert.ok(stream.data().every(d => JSON.parse(d).id !== inst));
+  } finally {
+    await stream.stop();
+  }
+});
+
+test('both event streams end when the viewer is signed out', async () => {
+  const streams = await Promise.all([false, true].map(async v2 => {
+    const res = await fetch(`${base}/api/events${v2 ? '?v=2' : ''}`, { headers: { cookie: cookies[bob] }, signal: AbortSignal.timeout(3000) });
+    assert.equal(res.status, 200);
+    return res;
+  }));
+  assert.equal((await call('PUT', `/users/${bob}`, { signout: true })).status, 200);
+  assert.deepEqual(await Promise.all(streams.map(r => r.text())), ['', '']);
+});

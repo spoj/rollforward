@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -269,8 +270,11 @@ test("a series' canonical notes and the system's log drop a torn last line and g
   assert.deepEqual(notes(book).map(n => n.seq), [1]);
   assert.equal(addNote(book, 'alex', 'note', { text: 'Second.' }).seq, 2);
   assert.deepEqual(notes(book).map(n => n.text), ['First.', 'Second.']);
-  writeFileSync(system, `${JSON.stringify({ seq: 1, by: 'alex', op: 'x' })}\n{"seq":2,"by`);
-  act('alex', { op: 'y' });
+  writeFileSync(system, `${JSON.stringify({ seq: 1, by: 'alex', op: 'x', text: 'é'.repeat(65_536) })}\n{"seq":2,"by`);
+  const reads = t.mock.method(fs, 'readFileSync');
+  syncBuiltinESMExports();
+  try { act('alex', { op: 'y' }); } finally { reads.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(reads.mock.calls.every(c => c.arguments[0] !== system), 'counting audit entries does not load the whole log');
   assert.deepEqual(readFileSync(system, 'utf8').trim().split('\n').map(l => JSON.parse(l).seq), [1, 2]);
   rmSync(tmp, { recursive: true, force: true });
 });

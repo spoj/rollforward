@@ -41,7 +41,8 @@ export function token(email: string, id: string, scope: string[], checkpoint?: (
         const sealed = secret(email, id), r = await renew(sealed, scope, authorized).catch(e => e.consent && login.scopes ? renew(sealed, login.scopes.map(s => `https://graph.microsoft.com/${s}`), authorized) : Promise.reject(e));
         const now = current(email, id);
         if (now && loginGeneration(now) === generation) {
-          saveLogin(email, { ...now, ...(id === 'm365' && r.scopes && { scopes: r.scopes }) }, r.refresh);
+          if (id === 'm365' && r.scopes && JSON.stringify(r.scopes) !== JSON.stringify(now.scopes)) saveLogin(email, { ...now, scopes: r.scopes }, r.refresh);
+          else if (r.refresh !== sealed) seal(email, id, r.refresh);
           tokens.set(key, { token: r.access, exp: r.expires, generation });
         }
         return r.access;

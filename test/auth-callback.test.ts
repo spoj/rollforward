@@ -34,6 +34,11 @@ for (const callback of ['/signin/return', '/']) test(`sign-in at a custom OIDC c
     entra.who.groups[email] = [other];
     assert.equal((await entra.signIn(base, email)).status, 302);
     assert.equal(JSON.parse(readFileSync(path, 'utf8')).g.state, 'approved');
+    const grant = JSON.parse(readFileSync(path, 'utf8')).g;
+    writeFileSync(path, JSON.stringify({ g: { ...grant, workspace: 'missing' } }));
+    assert.equal((await fetch(`${base}${callback}?state=bogus&code=unused`, { redirect: 'manual' })).status, 400);
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).g.state, 'approved', 'an invalid callback does not reconcile');
+    writeFileSync(path, JSON.stringify({ g: grant }));
     entra.who.groups[email] = [];
     assert.equal((await entra.signIn(base, email)).status, 302);
     for (let i = 0; i < 50 && JSON.parse(readFileSync(path, 'utf8')).g.state === 'approved'; i++) await new Promise(r => setTimeout(r, 10));

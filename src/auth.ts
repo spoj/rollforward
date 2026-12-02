@@ -102,6 +102,14 @@ export function removeUser(email: string) {
   recordRevocation(email, all[email].oid, Date.now());
   delete all[email];
   writeJson('users.json', all);
+  const caps = capabilities();
+  let changed = false;
+  for (const [cap, people] of Object.entries(caps)) {
+    if (!people.includes(email)) continue;
+    caps[cap] = people.filter(p => p !== email);
+    changed = true;
+  }
+  if (changed) writeJson('capabilities.json', caps);
   forgetPerson(email);
   forgetLogins(email);
   for (const t of myTokens(email)) revokeToken(email, t.id);
@@ -114,8 +122,10 @@ const digest = (token: string) => createHash('sha256').update(token).digest('hex
 const tokens = () => readJson<Record<string, Token>>('tokens.json', {});
 
 export function newToken(email: string, name: string, days: number): string {
-  if (!name || !(days >= 1 && days <= 90)) throw new HttpError(400, 'a token has a name and lasts 1 to 90 days');
-  const token = `rft_${randomBytes(24).toString('base64url')}`, all = tokens(), now = Date.now();
+  if (!name || name.length > 80 || !(days >= 1 && days <= 90)) throw new HttpError(400, 'a token has a name of at most 80 characters and lasts 1 to 90 days');
+  const all = tokens(), now = Date.now();
+  if (Object.values(all).filter(t => t.email === email && t.expires > new Date(now).toISOString()).length >= 50) throw new HttpError(409, 'at most 50 personal tokens; revoke one first');
+  const token = `rft_${randomBytes(24).toString('base64url')}`;
   all[digest(token)] = { id: randomBytes(6).toString('hex'), email, name, created: new Date(now).toISOString(), expires: new Date(now + days * 86_400_000).toISOString(), epoch: users()[email].epoch ?? 0 };
   writeJson('tokens.json', all);
   return token;
@@ -135,7 +145,7 @@ export function asPerson(email: string, u: Readonly<User> | undefined = usersVie
 function bearer(req: IncomingMessage, url: URL, record = true): Me | null {
   const token = /^Bearer (rft_\S+)$/.exec(req.headers.authorization ?? '')?.[1];
   if (!token) return null;
-  const t = tokens()[digest(token)], u = t && users()[t.email];
+  const t = readView<Record<string, Token>>('tokens.json', {})[digest(token)], u = t && usersView()[t.email];
   if (!u || u.disabled || (u.epoch ?? 0) !== t.epoch || t.expires < new Date().toISOString()) throw new HttpError(401, 'this token has expired or was revoked');
   if (record) appendFileSync(join(rfDir(), 'token-uses.jsonl'), JSON.stringify({ at: new Date().toISOString(), token: t.id, email: t.email, method: req.method, path: url.pathname }) + '\n');
   return asPerson(t.email, u);
@@ -144,13 +154,13 @@ function bearer(req: IncomingMessage, url: URL, record = true): Me | null {
 const admitted = new WeakMap<IncomingMessage, { me: Me; url: URL; caps: string[]; entraJwt?: { email: string; oid: string; epoch: number; exp: number; groups: string[] } }>();
 
 // Revalidate the credential, not just its person; pre-body permission checks cannot survive changed authority.
-export function recheckRequest(req: IncomingMessage) {
+export function recheckRequest(req: IncomingMessage, refresh = false) {
   const before = admitted.get(req);
   if (!before) return; // Sandbox requests authenticate by their run, not a person's credential.
   let now: Me | null;
   if (before.entraJwt) {
     const j = before.entraJwt;
-    const u = j.exp > Date.now() ? users()[j.email] : undefined;
+    const u = j.exp > Date.now() ? usersView()[j.email] : undefined;
     if (!u || u.disabled || u.oid !== j.oid || (u.epoch ?? 0) !== j.epoch) now = null;
     else {
       const p = asPerson(j.email, u);
@@ -161,8 +171,9 @@ export function recheckRequest(req: IncomingMessage) {
   }
   const { me, caps } = before;
   if (!now) throw new HttpError(401, 'sign in first');
-  if (now.email !== me.email || now.role !== me.role || now.groups.length !== me.groups.length || now.groups.some(g => !me.groups.includes(g)) || caps.some(c => !can(now, c)))
+  if (now.email !== me.email || !refresh && (now.role !== me.role || now.groups.length !== me.groups.length || now.groups.some(g => !me.groups.includes(g)) || caps.some(c => !can(now, c))))
     throw new HttpError(403, 'permissions changed during the request; try again');
+  return now;
 }
 
 export function signOutEverywhere(email: string) {
@@ -191,7 +202,7 @@ function cookie(name: string, value: string, maxAge: number, path = '/') {
 
 export function session(req: IncomingMessage): Me | null {
   const [email = '', exp = '', sig = ''] = (cookies(req).rf_session ?? '').split('.');
-  const id = unb64(email), u = users()[id];
+  const id = unb64(email), u = usersView()[id];
   if (!u || !(Number(exp) > Date.now()) || !same(sig, mac(`${id} ${exp} ${u.epoch ?? 0}`))) return null;
   return asPerson(id, u);
 }
@@ -210,6 +221,7 @@ function admit(res: ServerResponse, email: string, name: string | undefined, who
   const exp = String(Date.now() + SESSION_MS);
   res.writeHead(302, { location: next, 'set-cookie': [cookie('rf_session', `${b64(email)}.${exp}.${mac(`${email} ${exp} ${u.epoch ?? 0}`)}`, SESSION_MS / 1000), ...extra] });
   res.end();
+  return 'signed-in' as const;
 }
 
 // The sign-in pages wear the page's theme (web/css/signin.css and the theme RF_THEME names): a box in the middle, with the brand's
@@ -496,7 +508,7 @@ async function finishSignIn(res: ServerResponse, claims: any, p: Pending, refres
   const email = String(claims.email ?? claims.preferred_username ?? claims.upn ?? '').toLowerCase();
   if (!email.includes('@')) return page(res, 403, 'Your account has no email address.');
   if (domains.length && !domains.includes(email.split('@')[1])) return page(res, 403, `${email} is not in an allowed domain.`);
-  admit(res, email, claims.name, { sub: claims.sub, ...(claims.oid && { oid: `${claims.tid}/${claims.oid}` }) }, Array.isArray(claims.groups) ? claims.groups.map(String) : [], p.next, [cookie(pendingCookie(p.state), '', 0)], refresh);
+  return admit(res, email, claims.name, { sub: claims.sub, ...(claims.oid && { oid: `${claims.tid}/${claims.oid}` }) }, Array.isArray(claims.groups) ? claims.groups.map(String) : [], p.next, [cookie(pendingCookie(p.state), '', 0)], refresh);
 }
 
 async function callback(req: IncomingMessage, res: ServerResponse, url: URL) {
@@ -516,7 +528,7 @@ async function callback(req: IncomingMessage, res: ServerResponse, url: URL) {
   // Straight from the token endpoint over TLS, so the token's signature needn't be checked (OpenID Connect Core 3.1.3.7).
   const claims = JSON.parse(unb64(t.id_token.split('.')[1]));
   if (p.login) return finishLogin(req, res, claims, t, p);
-  await finishSignIn(res, claims, p, t.refresh_token);
+  return finishSignIn(res, claims, p, t.refresh_token);
 }
 
 export async function connect(res: ServerResponse, email: string, login: EntraLogin) {
@@ -533,6 +545,7 @@ async function finishLogin(req: IncomingMessage, res: ServerResponse, claims: an
   const scopes = id === 'm365' && granted(t.scope);
   saveLogin(email, { id, kind, name, account: email, since: new Date().toISOString(), ...(id === 'm365' && { generation: randomUUID() }), offers: offers ?? logins(email).find(l => l.id === id)?.offers ?? [], ...(scopes && { scopes }) }, t.refresh_token);
   res.writeHead(302, { location: p.next, 'set-cookie': cookie(pendingCookie(p.state), '', 0) }).end();
+  return 'signed-in' as const;
 }
 
 // Fresh access and ID tokens for a person's login, and the refresh token that replaces theirs. Microsoft refusing the login answers 401,
@@ -557,18 +570,19 @@ export async function renew(refreshToken: string, scope: string[], checkpoint?: 
   return { access: t.access_token, idToken: t.id_token, refresh: t.refresh_token ?? refreshToken, expires: Date.now() + (Number(t.expires_in ?? 3600) - 120) * 1000, scopes: granted(t.scope) };
 }
 
-// Where a sign-in goes once done: a path on this site, as a browser reads it, which takes \ for / and drops tabs and line breaks.
+// Where a sign-in goes once done: a path on this site, as a browser reads it, which takes \ for /; anything but printable Latin-1,
+// which a Location header can't hold, goes home.
 const nextOf = (url: URL | URLSearchParams) => {
   const n = (url instanceof URL ? url.searchParams : url).get('next') ?? '/';
-  return n.startsWith('/') && new URL(n, 'http://x').host === 'x' ? n : '/';
+  return n.startsWith('/') && !/^\/[\\/]/.test(n) && !/[^\x20-\x7e\xa0-\xff]/.test(n) ? n : '/';
 };
 
-// Who is asking. Answers the sign-in routes itself, and shows the sign-in page to anyone not signed in, then returns null.
-export async function authenticate(req: IncomingMessage, res: ServerResponse, url: URL, record = true): Promise<Me | null> {
+// Who is asking, or the result of answering a sign-in route.
+export async function authenticate(req: IncomingMessage, res: ServerResponse, url: URL, record = true): Promise<Me | 'signed-in' | null> {
   if (url.pathname === '/auth/login') await microsoft(res, nextOf(url));
   else if (url.pathname === redirectPath && url.searchParams.has('state') && (url.searchParams.has('code') || url.searchParams.has('error'))) {
     // Microsoft's return, which may be the site's own root if that is what the app registers.
-    await callback(req, res, url);
+    return await callback(req, res, url) ?? null;
   } else if (url.pathname === '/auth/cli' && req.method === 'POST') await ask(req, res);
   else if (url.pathname === '/auth/cli/poll' && req.method === 'POST') await collect(req, res);
   else if (url.pathname === '/auth/info' && req.method === 'GET') {
