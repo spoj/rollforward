@@ -228,6 +228,7 @@ test('prompt.md states fresh bash CWD, working/ ownership split, background proc
   assert.match(prompt, /leaving screen outputs and proposed or signed-off files intact/);
   assert.match(prompt, /background processes end with the run/);
   assert.match(prompt, /keep run logs and scratch notes in separate files under `working\/`/);
+  assert.match(prompt, /## Method[\s\S]*## This period[\s\S]*\.\.\/\*\/working\/process\.md/);
   assert.match(prompt, /the logins your series owner delegates to you/);
   assert.doesNotMatch(prompt, /\b(lend\w*|lent)\b/i);
 });
