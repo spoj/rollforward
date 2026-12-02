@@ -14,7 +14,7 @@ process.on('uncaughtException', e => {
 });
 
 const usage = (c?: string, vpn = false, admin = false) => {
-  const all = `rf login URL [TOKEN] [--az [--resource URI]]   without a TOKEN, through the browser; with --az, short-lived Entra tokens via Azure CLI (no token on disk); run via npx @rfany/rf@latest
+  const all = `rf login URL [TOKEN] [--az [--resource api://APP]]   without a TOKEN, through the browser; TOKEN - reads it from stdin; URL is https://, or http:// on loopback; with --az, short-lived Entra tokens via Azure CLI (no token on disk); run via npx @rfany/rf@latest
 rf ls [--mine] [--json]           every workspace, series and instance you see, with its status, owner, asks waiting and wakes;
                                   --mine, only open instances of series you own
 rf waiting [--json] [--dismiss-settled]   what waits on you: asks, proposals, requests and expired logins; also note notices (FYI).
@@ -43,8 +43,9 @@ rf settle TARGET#cN taken|aside|withdrawn TEXT
                                   IDs are local: use WORKSPACE/SERIES/INSTANCE#cN (legacy instance notes or withdrawing asks;
                                   series notes nN are a chronological log and are not settled).
 rf upload PATH FILE [--onto ITEM] [--output] [--wake]
-rf approve PATH cN [TEXT] [--wake]   records content approval of proposal cN, not permission to run as you; the folder is
-                                  committed as it is now, in your name
+rf approve PATH cN [TEXT] [--yes] [--wake]   records content approval of proposal cN, not permission to run as you; the folder is
+                                  committed as it is now, in your name; a proposal with an execution-policy scope prints the scope
+                                  and asks to confirm, or takes --yes
 rf reject PATH cN [TEXT] [--wake]   rejects the agent's proposal cN, with feedback on missing information or changes;
                                   revised work takes a new proposal
 rf react PATH [cN] up|down|none   your thumbs up or down on comment cN, or on the instance, or none; quiet, open or closed
@@ -301,12 +302,18 @@ if (cmd === 'comment' || cmd === 'settle') {
   Object.assign(flags, parsed.values);
   args.push(...parsed.positionals);
 } else for (let i = 0; i < argv.length; i++) {
-  const flag = argv[i] === '-n' ? 'dry-run' : argv[i] === '-d' ? 'delay' : argv[i].match(/^--(.+)$/)?.[1];
+  const [, long, inline] = /^--([^=]+)(?:=([\s\S]*))?$/.exec(argv[i]) ?? [];
+  const flag = argv[i] === '-n' ? 'dry-run' : argv[i] === '-d' ? 'delay' : long;
   if (!flag) args.push(argv[i]);
-  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled'].includes(flag)) flags[flag] = true;
-  else if (argv[i + 1] === undefined) throw new Error(`--${flag} takes a value`);
-  else if (flag === 'exclude') excludes.push(argv[++i]);
-  else flags[flag] = argv[++i];
+  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled'].includes(flag)) {
+    if (inline !== undefined) throw new Error(`--${flag} takes no value`);
+    flags[flag] = true;
+  } else {
+    const value = inline ?? argv[++i];
+    if (value === undefined) throw new Error(`--${flag} takes a value`);
+    if (flag === 'exclude') excludes.push(value);
+    else flags[flag] = value;
+  }
 }
 if (cmd === '--version') {
   // Its package's: cli/ in the repo, beside rf.mjs once published.
@@ -319,11 +326,9 @@ if (isHelp && !existsSync(config)) {
   process.exit();
 }
 if (cmd !== 'login' && !isHelp && !existsSync(config)) throw new Error('sign in first: rf login URL');
-let { url, token, auth, resource } = cmd === 'login'
-  ? { url: args[0]?.replace(/\/$/, ''), token: args[1], auth: flags.az ? 'az' : (typeof flags.auth === 'string' ? flags.auth : undefined), resource: typeof flags.resource === 'string' ? flags.resource : undefined }
-  : JSON.parse(readFileSync(config, 'utf8'));
+if (cmd === 'login' && !args[0]?.replace(/\/$/, '')) throw new Error('use rf login URL [TOKEN] [--az [--resource api://APP]]');
 
-function assertSafeAzUrl(rawUrl: string) {
+function assertSafeUrl(rawUrl: string) {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -332,16 +337,33 @@ function assertSafeAzUrl(rawUrl: string) {
   }
   const host = parsed.hostname.toLowerCase();
   const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-  if (parsed.protocol !== 'https:' && !isLoopback) {
-    throw new Error('--az requires https:// off loopback');
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new Error('rf login requires https:// off loopback');
   }
 }
 
 function assertValidAzResource(res: string) {
-  if (!res || res.startsWith('-') || !/^[A-Za-z0-9:/._-]+$/.test(res)) {
+  if (!/^api:\/\/[A-Za-z0-9:/._-]+$/.test(res)) {
     throw new Error('invalid --resource for --az; pass an explicit Entra resource such as --resource api://<app-id>');
   }
 }
+
+let { url, token, auth, resource } = (() => {
+  if (cmd !== 'login') return JSON.parse(readFileSync(config, 'utf8'));
+  const loginUrl = args[0].replace(/\/$/, '');
+  assertSafeUrl(loginUrl);
+  let tok = args[1];
+  if (tok === '-') {
+    tok = readFileSync(0, 'utf8').trim();
+    if (!tok) throw new Error('empty token on stdin');
+  }
+  return {
+    url: loginUrl,
+    token: tok,
+    auth: flags.az ? 'az' : (typeof flags.auth === 'string' ? flags.auth : undefined),
+    resource: typeof flags.resource === 'string' ? flags.resource : undefined,
+  };
+})();
 
 function jwtExpMs(tok: string): number {
   try {
@@ -360,7 +382,7 @@ function bearerToken(): string {
     if (cachedAzToken && (cachedAzToken.expMs === 0 || cachedAzToken.expMs - Date.now() > 300_000)) {
       return cachedAzToken.token;
     }
-    assertSafeAzUrl(url);
+    assertSafeUrl(url);
     if (!resource) throw new Error('missing resource for --az auth; run rf login URL --az --resource api://<app-id>');
     assertValidAzResource(resource);
     const azBin = process.env.RF_AZ_BIN || 'az';
@@ -389,7 +411,8 @@ const get = async (path: string) => (await api(path)).json();
 const post = (path: string, body: unknown, method = 'POST') => api(path, { method, body: JSON.stringify(body) });
 
 if (isHelp) {
-  const me = await get('/me'), vpn = me.can.includes('vpn'), admin = me.role === 'admin';
+  const me = await get('/me').catch(() => ({ can: [], role: undefined }));
+  const vpn = Boolean(me.can?.includes('vpn')), admin = me.role === 'admin';
   const guide = GUIDE + (vpn ? `\n\nClient VPNs
 ${usage('vpns', vpn, admin)}
 ${admin ? `${usage('vpn', vpn, admin)}\n` : ''}rf site set NAME --via VPN uses your connection to that client VPN for this website; --via '' clears it.
@@ -469,8 +492,13 @@ const table = (header: string[], rows: string[][], indent = '  ') => {
   const all = header.length ? [header, ...rows] : rows, widths = (all[0] ?? []).map((_, i) => Math.max(...all.map(r => cols(r[i] ?? ''))));
   return all.map(r => indent + r.map((c, i) => (i === r.length - 1 ? c : c + ' '.repeat(widths[i] - cols(c)))).join('  ').trimEnd()).join('\n');
 };
+// What the server or an agent says, made safe to print: no escape sequence or control character but a newline or a tab.
+const plain = (t: string) => t.replace(/\x1b(?:\][^\x07\x1b\n]*(?:\x07|\x1b\\)?|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+const firstLine = (t: string, max: number) => plain(t).split('\n')[0].slice(0, max);
+// A proposal's execution-policy scope, exactly, as JSON with every control character escaped.
+const scopeJson = (scope: unknown, indent?: number) => JSON.stringify(scope, null, indent).replace(/[\x7f-\x9f]/g, c => `\\u00${c.charCodeAt(0).toString(16)}`);
 // What a person reads of an agent's words in a list: the first line, without markdown's marks, cut to `max` columns.
-const gist = (text: string, max: number) => clip((text.split('\n').find(l => l.trim()) ?? '').trim()
+const gist = (text: string, max: number) => clip((plain(text).split('\n').find(l => l.trim()) ?? '').trim()
   .replace(/\*\*|__|`/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/^#+\s*/, ''), max);
 // An error as one line: an answer's JSON body gives way to its message, as in "402 This request requires more credits".
 function brief(error: string, max = 100) {
@@ -576,6 +604,7 @@ async function pull(path: string, dir: string) {
   const to = existsSync(dir) ? realpathSync(dir) : resolve(dir);
   const into = !from || at.endsWith('/') ? to : under(to, from.slice(from.lastIndexOf('/') + 1)), rel = (f: { path: string }) => f.path.slice(from ? from.length + 1 : 0);
   if (!into) throw new Error(`${from} can't be a name here: pull ${from}/ into a folder of your choosing`);
+  if (at.endsWith('/') && list.some(f => !rel(f))) throw new Error('PATH names a file: drop the trailing /');
   let fetched = 0, same = 0, deleted = 0, failed = 0, big = 0;
   const fold = (r: string) => ['win32', 'darwin'].includes(process.platform) ? r.toLowerCase() : r;
   const fetches: (() => Promise<void>)[] = [], cased = new Map<string, string>(), keep = new Set<string>();
@@ -624,7 +653,7 @@ async function pull(path: string, dir: string) {
     deleted++;
     if (!dry) rmSync(into);
   }
-  if (flags.delete && existsSync(into) && lstatSync(into).isDirectory()) {
+  if (flags.delete && !keep.has('') && !list.some(f => !rel(f)) && existsSync(into) && lstatSync(into).isDirectory()) {
     // Windows' and macOS's disks ignore case, as the fetches above did: a file renamed only in case is kept, as fetched.
     const mine = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap(e => {
       const full = join(d, e.name), r = relative(into, full).split(sep).join('/');
@@ -644,10 +673,7 @@ async function pull(path: string, dir: string) {
       }
       if (d !== into && !excluded(relative(into, d).split(sep).join('/')) && !readdirSync(d).length) rmdirSync(d);
     };
-    if (!dry) {
-      prune(into);
-      if (list.some(f => !rel(f) && !excluded('')) && !readdirSync(into).length) rmdirSync(into);
-    }
+    if (!dry) prune(into);
   }
   // Up to 8 files are fetched at once, each started in the list's order.
   await Promise.all(Array.from({ length: 8 }, async () => {
@@ -671,9 +697,9 @@ async function browserToken(): Promise<string> {
   }
 }
 
-if (cmd === 'login' && url) {
+if (cmd === 'login') {
+  assertSafeUrl(url);
   if (auth === 'az') {
-    assertSafeAzUrl(url);
     resource ||= process.env.RF_AZ_RESOURCE;
     if (!resource) throw new Error('--az requires an explicit trusted --resource api://<app-id> (or RF_AZ_RESOURCE)');
     assertValidAzResource(resource);
@@ -696,9 +722,9 @@ if (cmd === 'login' && url) {
   ]));
   if (flags.json) console.log(JSON.stringify(rows, null, 1));
   else for (const r of rows) {
-    console.log(r.deleted ? `${r.path}  deleted by ${r.deleted.by} ${when(r.deleted.at)}` : r.status ? `${r.path}  ${r.status}${r.running ? ', running' : ''}${r.asks ? `, ${r.asks} asks waiting` : ''}, owner ${r.owner}` : `${r.path}${r.requests ? `  ${r.requests} asking to start` : ''}`);
-    if (r.wakeCheck) console.log(`  Wake check stopped: ${clip(r.wakeCheck.message.replace(/[\x00-\x1f\x7f-\x9f]/g, ' '), TEXT_COLS)}`);
-    for (const k of r.wakes) console.log(`  wake ${k.id} ${k.at}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : ''}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`);
+    console.log(plain(r.deleted ? `${r.path}  deleted by ${r.deleted.by} ${when(r.deleted.at)}` : r.status ? `${r.path}  ${r.status}${r.running ? ', running' : ''}${r.asks ? `, ${r.asks} asks waiting` : ''}, owner ${r.owner}` : `${r.path}${r.requests ? `  ${r.requests} asking to start` : ''}`));
+    if (r.wakeCheck) console.log(`  Wake check stopped: ${clip(plain(r.wakeCheck.message).replace(/[\t\n]+/g, ' '), TEXT_COLS)}`);
+    for (const k of r.wakes) console.log(plain(`  wake ${k.id} ${k.at}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : ''}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`));
   }
 } else if (cmd === 'waiting' && flags['dismiss-settled'] && !args.length) {
   const res = await (await post('/api/messages', { dismissAll: 'settled' })).json();
@@ -722,14 +748,14 @@ if (cmd === 'login' && url) {
     ...all.filter(w => w.manage).flatMap(w => w.grants.filter(g => g.state === 'pending').map(g => ({ kind: 'grant', path: w.name, since: g.at, id: g.id, text: grantText(g) }))),
   ];
   if (flags.json) console.log(JSON.stringify(rows, null, 1));
-  else console.log(rows.map(r => r.kind === 'open' || r.kind === 'settled'
+  else console.log(plain(rows.map(r => r.kind === 'open' || r.kind === 'settled'
     ? `note ${r.kind}  ${r.path}#${r.id} by ${r.by} at ${when(r.at)}: ${gist(r.text, 120)}`
-    : `${r.kind}  ${r.path ?? r.login}${r.since ? ` since ${when(r.since)}` : ''}${r.id ? `, ${r.kind === 'grant' ? 'grant' : 'request'} ${r.id}` : ''}: ${r.kind === 'grant' ? r.text : r.text.split('\n')[0].slice(0, 120)}`).join('\n') || 'Nothing waits on you.');
+    : `${r.kind}  ${r.path ?? r.login}${r.since ? ` since ${when(r.since)}` : ''}${r.id ? `, ${r.kind === 'grant' ? 'grant' : 'request'} ${r.id}` : ''}: ${r.kind === 'grant' ? r.text : firstLine(r.text, 120)}`).join('\n')) || 'Nothing waits on you.');
 } else if (cmd === 'show' && args.length === 1) {
   const { ws, series, inst, at } = await instanceAt(args[0]), { doc, log, run, queued, owner, waiting: w } = await get(at);
   const waiting = w.map(({ who, seq }) => {
     const e = log[seq - 1], first = log.find(x => `c${x.seq}` === e.thread);
-    return { comment: `c${seq}`, thread: e.thread, kind: e.ask === true ? 'ask' : e.ask ?? 'note', for: who, by: e.by, item: first.item, ref: first.ref, text: e.text };
+    return { comment: `c${seq}`, thread: e.thread, kind: e.ask === true ? 'ask' : e.ask ?? 'note', for: who, by: e.by, item: first.item, ref: first.ref, text: e.text, ...(e.execpolicy && { execpolicy: e.execpolicy }) };
   });
   const done = log.findLast(e => e.op === 'done'), last = done ? { run: done.run, cost: done.cost, ...(done.estimated && { estimated: true }), error: done.error ?? null } : null;
   const seriesPath = args[0].replace(/\/+$/, '').split('/').slice(0, 2).join('/');
@@ -746,10 +772,10 @@ if (cmd === 'login' && url) {
       }
     }
     const ownerLabel = owner.by ? `series owner ${owner.by}` : 'no series owner';
-    console.log(doc.status === 'deleted' ? `${args[0]}  deleted by ${log[0].by} ${when(log[0].at)}` : `${args[0]}  ${doc.status}, ${ownerLabel}${owner.by ? noConsent : ''}${run ? `, run ${run.n} going, ${usdNote(run.cost, run.estimated)}` : queued ? ', queued' : ''}`);
-    for (const i of doc.items) console.log(`  ${i.kind.padEnd(6)} ${i.id}  ${i.name}  ${i.file ?? 'no file yet'}${i.from?.length ? `  from ${i.from.join(', ')}` : ''}${i.headline ? `  ${i.headline}` : ''}`);
-    for (const w of waiting) console.log(`${w.comment}  ${w.kind} for ${w.for}${w.comment === w.thread ? '' : ` in ${w.thread}`}${w.item ? `, on ${w.item}${w.ref ? ` at ${w.ref}` : ''}` : ''}: ${w.text.split('\n')[0].slice(0, 160)}`);
-    if (last) console.log(`last run ${last.run}  ${usdNote(last.cost ?? 0, last.estimated)}${last.error ? `  ${last.error}` : ''}`);
+    console.log(plain(doc.status === 'deleted' ? `${args[0]}  deleted by ${log[0].by} ${when(log[0].at)}` : `${args[0]}  ${doc.status}, ${ownerLabel}${owner.by ? noConsent : ''}${run ? `, run ${run.n} going, ${usdNote(run.cost, run.estimated)}` : queued ? ', queued' : ''}`));
+    for (const i of doc.items) console.log(plain(`  ${i.kind.padEnd(6)} ${i.id}  ${i.name}  ${i.file ?? 'no file yet'}${i.from?.length ? `  from ${i.from.join(', ')}` : ''}${i.headline ? `  ${i.headline}` : ''}`));
+    for (const w of waiting) console.log(plain(`${w.comment}  ${w.kind} for ${w.for}${w.comment === w.thread ? '' : ` in ${w.thread}`}${w.item ? `, on ${w.item}${w.ref ? ` at ${w.ref}` : ''}` : ''}: ${firstLine(w.text, 160)}${w.execpolicy ? `\n  scope ${scopeJson(w.execpolicy)}` : ''}`));
+    if (last) console.log(plain(`last run ${last.run}  ${usdNote(last.cost ?? 0, last.estimated)}${last.error ? `  ${last.error}` : ''}`));
   }
 } else if (cmd === 'log' && args.length === 1) {
   const { at } = await instanceAt(args[0]);
@@ -757,7 +783,7 @@ if (cmd === 'login' && url) {
     const fresh = (await get(at)).log.filter(e => e.seq > since);
     for (const e of fresh) {
       const { seq, at, by, op, text, ...rest } = e;
-      console.log(flags.json ? JSON.stringify(e) : `${seq}  ${when(at)}  ${by}  ${op}${Object.keys(rest).length ? `  ${JSON.stringify(rest)}` : ''}${text ? `  ${String(text).split('\n')[0].slice(0, 200)}` : ''}`);
+      console.log(flags.json ? JSON.stringify(e) : plain(`${seq}  ${when(at)}  ${by}  ${op}${Object.keys(rest).length ? `  ${JSON.stringify(rest)}` : ''}${text ? `  ${firstLine(String(text), 200)}` : ''}`));
     }
     since = fresh.at(-1)?.seq ?? since;
     if (!flags.follow) break;
@@ -791,7 +817,7 @@ else if (cmd === 'comment' && args.length < 2) {
     const isSeries = !n.anchor && !(String(n.id ?? '').startsWith('c'));
     const how = n.settled?.how ?? n.settled?.op;
     const state = isSeries ? '' : `  ${n.settled ? `${how === 'aside' ? 'set aside' : how} by ${n.settled.by}: ${n.settled.text}` : 'open'}`;
-    console.log(`${n.path ? `${n.path}#` : ''}${n.id ?? `n${n.seq}`}  ${when(n.at)}  ${by}${state}${n.request ? ' [request]' : ''}\n  ${n.text.split('\n')[0].slice(0, 200)}`);
+    console.log(plain(`${n.path ? `${n.path}#` : ''}${n.id ?? `n${n.seq}`}  ${when(n.at)}  ${by}${state}${n.request ? ' [request]' : ''}\n  ${firstLine(n.text, 200)}`));
   }
 } else if (cmd === 'comment') {
   const [path, ...words] = args, text = words.join(' '), { in: thread, ask, propose, to, for: linked, request, wake, wait } = flags;
@@ -840,8 +866,8 @@ else if (cmd === 'comment' && args.length < 2) {
       });
       if (done) {
         const from = Math.max(seq, log.find(e => e.op === 'run' && e.run === done.run)?.seq ?? 0);
-        for (const e of log.filter(e => e.seq > from && e.seq < done.seq && e.op === 'comment' && e.by === 'agent' && !e.see)) console.log(`${e.ask === 'proposal' ? 'Proposes' : e.ask ? 'Asks' : 'Says'} in ${e.thread}:\n${e.text}\n`);
-        if (done.error) console.log(`The run failed: ${done.error}`);
+        for (const e of log.filter(e => e.seq > from && e.seq < done.seq && e.op === 'comment' && e.by === 'agent' && !e.see)) console.log(plain(`${e.ask === 'proposal' ? 'Proposes' : e.ask ? 'Asks' : 'Says'} in ${e.thread}:\n${e.text}\n${e.execpolicy ? `scope ${scopeJson(e.execpolicy)}\n` : ''}`));
+        if (done.error) console.log(plain(`The run failed: ${done.error}`));
         else if (done.aborted && done.seen < seq) console.log('The run was stopped.');
         break;
       }
@@ -865,7 +891,18 @@ else if (cmd === 'comment' && args.length < 2) {
   await post(`${(await instanceAt(args[0])).at}/react`, { ...(on !== undefined && { on }), up });
   console.log(`${args.at(-1)} on ${args.length === 3 ? args[1] : args[0]}`);
 } else if (['approve', 'reject'].includes(cmd) && [2, 3].includes(args.length)) {
-  const { inst } = await instanceAt(args[0]);
+  const { inst, at } = await instanceAt(args[0]);
+  const scope = cmd === 'approve' && (await get(at)).log.find(e => `c${e.seq}` === args[1])?.execpolicy;
+  if (scope) {
+    console.log(`${args[1]} asks to approve this execution-policy scope:\n${scopeJson(scope, 1)}`);
+    if (!flags.yes) {
+      if (!process.stdin.isTTY) throw new Error(`${args[1]} carries an execution-policy scope: confirm with --yes`);
+      const { createInterface } = await import('node:readline/promises'), rl = createInterface({ input: process.stdin, output: process.stdout });
+      const answer = await rl.question('Approve it? [y/N] ');
+      rl.close();
+      if (!/^y(es)?$/i.test(answer.trim())) throw new Error(`left ${args[1]} waiting`);
+    }
+  }
   await post('/api/messages', { instance: inst.id, id: args[1], how: cmd, text: args[2], quiet: !flags.wake });
   console.log(`${cmd === 'approve' ? 'approved' : 'rejected'} ${args[1]}`);
 } else if (['close', 'interrupt'].includes(cmd) && args.length === 1) {
@@ -896,7 +933,7 @@ else if (cmd === 'comment' && args.length < 2) {
   else console.log(`${args[1]}: series owner ${s.owner ?? 'not selected'}`);
 } else if (cmd === 'series' && args[0] === 'credentials' && args.length === 2) {
   const s = await seriesAt(args[1]);
-  const fmtSched = (k: any) => `  ${k.id}  ${k.targetLabel ?? k.target}  ${k.at}${k.deadline ? ` (deadline ${k.deadline})` : ''}${k.days ? ` (${k.days.join(',')})` : ''}${k.label ? `  ${k.label}` : ''}${k.from ? `  by ${k.from}` : ''}${k.check ? `  check=${k.check}` : ''}${k.text ? `  ${k.text}` : ''}`;
+  const fmtSched = (k: any) => plain(`  ${k.id}  ${k.targetLabel ?? k.target}  ${k.at}${k.deadline ? ` (deadline ${k.deadline})` : ''}${k.days ? ` (${k.days.join(',')})` : ''}${k.label ? `  ${k.label}` : ''}${k.from ? `  by ${k.from}` : ''}${k.check ? `  check=${k.check}` : ''}${k.text ? `  ${k.text}` : ''}`);
   if (flags.set !== undefined || flags.clear) {
     if (!['true', 'false'].includes(String(flags.autonomous))) throw new Error('saving requires --autonomous true|false');
     const previewRes = await api(`/api/series/${s.id}/credentials`, {}, flags.autonomous === 'true' ? [] : [404, 405]);
@@ -1211,19 +1248,19 @@ else if (cmd === 'comment' && args.length < 2) {
       ['Indexes crawling or failing', failing.length, table(['INDEX', 'PERSON', 'STATE', 'ERROR'], failing)],
     ].filter(([, n]) => n) as [string, number, string][];
     const body = sections.map(([title, n, rows]) => `${title} (${n})\n${rows}`).join('\n\n');
-    return [creditErrLine, lowLine, body].filter(Boolean).join('\n\n') || 'Nothing is running, queued, waiting or failed.';
+    return plain([creditErrLine, lowLine, body].filter(Boolean).join('\n\n')) || 'Nothing is running, queued, waiting or failed.';
   }
 });
 else if (cmd === 'indexes' && !args.length) {
   const ix = await get('/api/indexes');
   if (flags.json) console.log(JSON.stringify(ix, null, 1));
-  else console.log(ix.map(x => [`${x.name}  ${x.kind}  ${x.items} items  ${(x.bytes / 2 ** 20).toFixed(1)} MB`, ...x.people.map(p =>
-    `  ${p.who}  ${p.phase}  ${p.pages} pages  caught up ${p.caught_up ? when(p.caught_up) : 'never'}${p.error ? `  ${p.retry_at ? `again ${when(p.retry_at)}` : 'stopped'}: ${p.error}` : ''}`)].join('\n')).join('\n\n') || 'No indexes.');
+  else console.log(plain(ix.map(x => [`${x.name}  ${x.kind}  ${x.items} items  ${(x.bytes / 2 ** 20).toFixed(1)} MB`, ...x.people.map(p =>
+    `  ${p.who}  ${p.phase}  ${p.pages} pages  caught up ${p.caught_up ? when(p.caught_up) : 'never'}${p.error ? `  ${p.retry_at ? `again ${when(p.retry_at)}` : 'stopped'}: ${p.error}` : ''}`)].join('\n')).join('\n\n')) || 'No indexes.');
 } else if (cmd === 'runs' && args.length <= 1) await watch(async () => {
   const rows = (await runsIn(args[0])).filter(r => (!flags.failed || r.outcome === 'failed') && (!flags.running || r.outcome === 'running') && (!flags.long || r.seconds >= Number(flags.long) * 60));
   if (flags.json) return JSON.stringify(rows, null, 1);
-  return rows.length ? table(['START', 'PATH', 'RUN', 'OUTCOME', 'TIME', 'COST', 'STARTED BY', 'MESSAGE / ERROR'], rows.map(r => [when(r.at), clip(r.path, PATH_COLS), r.run === null ? '—' : String(r.run),
-    `${r.outcome}${r.failure ? ` (${r.failure})` : ''}`, took(r.seconds), usdNote(r.cost, r.estimated), r.started ? `${r.started.op} by ${r.started.by}` : '', r.error ? brief(r.error, TEXT_COLS) : clip((r.message ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, ' '), TEXT_COLS)]), '') : 'No runs.';
+  return rows.length ? plain(table(['START', 'PATH', 'RUN', 'OUTCOME', 'TIME', 'COST', 'STARTED BY', 'MESSAGE / ERROR'], rows.map(r => [when(r.at), clip(r.path, PATH_COLS), r.run === null ? '—' : String(r.run),
+    `${r.outcome}${r.failure ? ` (${r.failure})` : ''}`, took(r.seconds), usdNote(r.cost, r.estimated), r.started ? `${r.started.op} by ${r.started.by}` : '', r.error ? brief(r.error, TEXT_COLS) : clip(plain(r.message ?? '').replace(/[\t\n]+/g, ' '), TEXT_COLS)]), '')) : 'No runs.';
 });
 else if (cmd === 'top' && !args.length) await watch(async () => {
   const m = await get('/monitor');
@@ -1232,13 +1269,13 @@ else if (cmd === 'top' && !args.length) await watch(async () => {
     const h = m.host, at = (p: any) => `${clip(p.path, PATH_COLS)} run ${p.run}`;
     const procs = (ps: any[]) => table(['PID', 'CPU', 'MEMORY', 'AGE', 'RUN', 'SCRIPT', 'COMMAND'], ps.map(p => [`${p.pid}${p.own ? '*' : ''}`, `${p.cpu}%`, mb(p.rss), took(p.age), at(p),
       clip(p.script, TEXT_COLS / 2), clip(p.command, TEXT_COLS)]));
-    return [
+    return plain([
       `Host${h.cpus} CPUs, ${h.cpu}% busy, load ${h.load.map((l: number) => l.toFixed(2)).join(' ')}, ${mb(h.memory.free)} free of ${mb(h.memory.total)}; the server ${h.server.cpu}% CPU, ${mb(h.server.rss)}`,
       m.runs.length ? `Runs going (${m.runs.length})\n${table(['PATH', 'RUN', 'SERIES OWNER', 'FOR', 'PROCESSES', 'CPU', 'MEMORY'], m.runs.map((r: any) => [clip(r.path, PATH_COLS), String(r.run), r.runner,
         took((Date.parse(m.at) - Date.parse(r.since)) / 1000), String(r.procs), `${r.cpu}%`, mb(r.rss)]))}` : 'No run is going.',
       ...(m.runs.length ? [`Top ${m.cpu.length} by CPU\n${procs(m.cpu)}`, `Top ${m.memory.length} by memory\n${procs(m.memory)}`,
         "* the sandbox's own, its bwrap, Pi or its socket: rf interrupt PATH stops the run; rf kill PID ends any other, with all it started"] : []),
-    ].join('\n\n');
+    ].join('\n\n'));
   }
 });
 else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
@@ -1324,22 +1361,22 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
   ])).filter(r => !at || r.path === at || r.path.startsWith(at + '/'));
   if (flags.json) console.log(JSON.stringify(rows, null, 1));
   else for (const r of rows) {
-    console.log(`${r.path}  last woken ${r.fired ? when(r.fired) : 'never'}${r.wakes.length || r.requests.length ? '' : ', none pending'}`);
-    for (const k of r.wakes) console.log(`  wake ${k.id} ${when(k.at)}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : ''}, set by ${k.from}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`);
-    for (const q of r.requests) console.log(`  request ${q.id} to ${q.target ? 'wake' : 'start'} ${q.label}, from ${q.from} since ${when(q.at)}, waits on ${q.who ?? 'anyone'}${q.text ? `: ${q.text}` : ''}`);
+    console.log(plain(`${r.path}  last woken ${r.fired ? when(r.fired) : 'never'}${r.wakes.length || r.requests.length ? '' : ', none pending'}`));
+    for (const k of r.wakes) console.log(plain(`  wake ${k.id} ${when(k.at)}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : ''}, set by ${k.from}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`));
+    for (const q of r.requests) console.log(plain(`  request ${q.id} to ${q.target ? 'wake' : 'start'} ${q.label}, from ${q.from} since ${when(q.at)}, waits on ${q.who ?? 'anyone'}${q.text ? `: ${q.text}` : ''}`));
   }
 } else if (cmd === 'activity' && args.length <= 1) {
   const at = (args[0] ?? '').replace(/\/+$/, ''), blocks = (await get(`/api/activity?since=${since}`))
     .filter(b => !at || b.path === at || b.path.startsWith(at + '/'));
   if (flags.json) console.log(JSON.stringify(blocks, null, 1));
   else for (const b of blocks) {
-    console.log(b.path);
-    for (const e of b.entries) console.log(`  ${when(e.at)}  ${e.op === 'done' ? `run ${e.run} failed: ${e.error}`
-      : `${e.by}  ${e.op === 'comment' ? `says: ${e.text.split('\n')[0].slice(0, 200)}`
+    console.log(plain(b.path));
+    for (const e of b.entries) console.log(plain(`  ${when(e.at)}  ${e.op === 'done' ? `run ${e.run} failed: ${e.error}`
+      : `${e.by}  ${e.op === 'comment' ? `says: ${firstLine(e.text, 200)}`
         : e.op === 'upload' ? `uploads ${e.file}`
-        : e.op === 'outcome' ? `records outcome: ${String(e.text ?? '').split('\n')[0].slice(0, 200)}`
-        : e.op === 'correction' ? `marks ${e.kind ?? 'outcome'}: ${String(e.text ?? '').split('\n')[0].slice(0, 200)}`
-        : `${{ close: 'closes', abandon: 'abandons', delete: 'deletes' }[e.op] ?? e.op} it`}`}`);
+        : e.op === 'outcome' ? `records outcome: ${firstLine(String(e.text ?? ''), 200)}`
+        : e.op === 'correction' ? `marks ${e.kind ?? 'outcome'}: ${firstLine(String(e.text ?? ''), 200)}`
+        : `${{ close: 'closes', abandon: 'abandons', delete: 'deletes' }[e.op] ?? e.op} it`}`}`));
   }
 } else if (cmd === 'egress' && (!args.length || (args.length === 2 && ['add', 'remove'].includes(args[0])))) {
   let hosts: string[] = await (await api('/egress')).json();
@@ -1443,7 +1480,7 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
   }
   console.log('done');
 } else {
-  const me = await get('/me');
-  console.error(usage(cmd, me.can.includes('vpn'), me.role === 'admin'));
+  const me = await get('/me').catch(() => ({ can: [], role: undefined }));
+  console.error(usage(cmd, Boolean(me.can?.includes('vpn')), me.role === 'admin'));
   process.exitCode = 2;
 }

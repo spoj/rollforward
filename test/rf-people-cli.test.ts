@@ -838,6 +838,319 @@ test('rf waiting deduplicates refused hosts with per-host timestamps and counts;
   assert.deepEqual(calls.at(-1), { method: 'POST', url: '/api/messages', body: { dismissAll: 'settled' } });
 });
 
+test('rf pull FILE/ DIR --delete rejects trailing slash on a file and deletes nothing in DIR', async () => {
+  const dest = join(tmp, 'pull-file-slash');
+  mkdirSync(join(dest, 'subdir'), { recursive: true });
+  writeFileSync(join(dest, 'keep.txt'), 'keep me');
+  writeFileSync(join(dest, 'subdir', 'nested.txt'), 'nested keep');
+
+  const bad = await runRf(carol.home, ['pull', 'larkfield/Bank pack/January/upload/wrong.csv/', dest, '--delete']);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /PATH names a file: drop the trailing \//);
+  assert.equal(readFileSync(join(dest, 'keep.txt'), 'utf8'), 'keep me');
+  assert.equal(readFileSync(join(dest, 'subdir', 'nested.txt'), 'utf8'), 'nested keep');
+  assert.equal(existsSync(join(dest, 'wrong.csv')), false);
+
+  const ok = await runRf(carol.home, ['pull', 'larkfield/Bank pack/January/upload/wrong.csv', dest, '--delete']);
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(readFileSync(join(dest, 'wrong.csv'), 'utf8'), 'a,b\n1,2\n');
+  assert.equal(readFileSync(join(dest, 'keep.txt'), 'utf8'), 'keep me');
+  assert.equal(readFileSync(join(dest, 'subdir', 'nested.txt'), 'utf8'), 'nested keep');
+});
+
+test('rf show, rf comment --wait, and rf approve surface execpolicy scopes and require --yes when scoped', async t => {
+  const scope = { action: 'graph:sendMail', domains: ['partner.test'], workspace: 'w1', maxUses: 1 };
+  const posted: unknown[] = [];
+  let waitPoll = 0;
+  const at = '2026-11-15T08:00:00.000Z';
+  const srv = createHttpServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString();
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/me') return void res.end(JSON.stringify({ email: 'carol@demo.test', role: 'user', can: [] }));
+    if (req.url === '/api') return void res.end(JSON.stringify([{
+      id: 'w1', name: 'ws', archived: false, series: [{
+        id: 's1', name: 'ser', archived: false, owner: 'carol@demo.test', requests: [], wakes: [],
+        instances: [{ id: 'inst1', label: 'p', status: 'open', owner: 'carol@demo.test', asks: [], wakes: [] }],
+      }],
+    }]));
+    if (req.method === 'POST' && req.url === '/api/messages') {
+      const body = JSON.parse(raw);
+      posted.push(body);
+      if (body.id) return void res.end('ok');
+      waitPoll = 0;
+      res.writeHead(200, { 'content-type': 'application/json', 'X-RF-Comment-Seq': '2' });
+      return void res.end(JSON.stringify('ok'));
+    }
+    if (req.url === '/api/instances/inst1') {
+      waitPoll++;
+      const log: any[] = [
+        { seq: 1, at, by: 'carol@demo.test', op: 'create' },
+        { seq: 2, at, by: 'carol@demo.test', op: 'comment', thread: 'c2', text: 'Proceed' },
+        { seq: 3, at, by: 'agent', op: 'comment', thread: 'c3', ask: 'proposal', text: 'Send quarterly update', execpolicy: scope },
+        { seq: 4, at, by: 'agent', op: 'comment', thread: 'c4', ask: 'proposal', text: 'Send plain notice' },
+      ];
+      if (waitPoll >= 2) log.push({ seq: 5, at, by: 'server', op: 'done', run: 1, seen: 2, aborted: false });
+      return void res.end(JSON.stringify({
+        doc: { status: 'open', items: [] },
+        owner: { by: 'carol@demo.test', consent: true },
+        starts: true,
+        run: null,
+        queued: false,
+        waiting: [{ who: 'carol@demo.test', seq: 3 }, { who: 'carol@demo.test', seq: 4 }],
+        log,
+      }));
+    }
+    res.statusCode = 404; res.end('not found');
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+
+  const home = join(tmp, 'home-execpolicy');
+  mkdirSync(join(home, '.config'), { recursive: true });
+  writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({
+    url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, token: 'tok',
+  }));
+
+  const showJson = await runRf(home, ['show', 'ws/ser/p', '--json']);
+  assert.equal(showJson.code, 0, showJson.stderr);
+  const waitingJson = JSON.parse(showJson.stdout).waiting;
+  assert.deepEqual(waitingJson.find((w: any) => w.comment === 'c3')?.execpolicy, scope);
+  assert.equal(waitingJson.find((w: any) => w.comment === 'c4')?.execpolicy, undefined);
+
+  const showText = await runRf(home, ['show', 'ws/ser/p']);
+  assert.equal(showText.code, 0, showText.stderr);
+  assert.match(showText.stdout, new RegExp(`c3  proposal for carol@demo\\.test: Send quarterly update\\n  scope ${JSON.stringify(scope).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+
+  const fastPoll = ['--import', 'data:text/javascript,const _st=global.setTimeout;global.setTimeout=(f,n,...a)=>_st(f,n===5000?15:n,...a);'];
+  const waited = await runRf(home, ['comment', 'ws/ser/p', 'Proceed', '--wait'], {}, fastPoll);
+  assert.equal(waited.code, 0, waited.stderr);
+  assert.match(waited.stdout, /Proposes in c3:\nSend quarterly update\nscope \{"action":"graph:sendMail"/);
+  posted.length = 0;
+
+  const refused = await runRf(home, ['approve', 'ws/ser/p', 'c3'], {}, [], '');
+  assert.equal(refused.code, 1);
+  assert.match(refused.stdout, /c3 asks to approve this execution-policy scope:\n\{\n "action": "graph:sendMail"/);
+  assert.match(refused.stderr, /c3 carries an execution-policy scope: confirm with --yes/);
+  assert.equal(posted.length, 0, 'non-interactive approve without --yes must not post');
+
+  const approvedScoped = await runRf(home, ['approve', 'ws/ser/p', 'c3', 'Looks good', '--yes'], {}, [], '');
+  assert.equal(approvedScoped.code, 0, approvedScoped.stderr);
+  assert.match(approvedScoped.stdout, /c3 asks to approve this execution-policy scope:/);
+  assert.match(approvedScoped.stdout, /approved c3/);
+  assert.deepEqual(posted.at(-1), { instance: 'inst1', id: 'c3', how: 'approve', text: 'Looks good', quiet: true });
+
+  const approvedPlain = await runRf(home, ['approve', 'ws/ser/p', 'c4'], {}, [], '');
+  assert.equal(approvedPlain.code, 0, approvedPlain.stderr);
+  assert.equal(approvedPlain.stdout.trim(), 'approved c4');
+  assert.deepEqual(posted.at(-1), { instance: 'inst1', id: 'c4', how: 'approve', quiet: true });
+});
+
+test('non-JSON terminal views strip ANSI CSI/OSC and C0/C1 control chars while --json preserves raw text', async t => {
+  const dirty = (tag: string) => `\r\x1b[2K${tag} start\x1b]52;c;YWJj\x07 middle\x1b]52;c;eHl6\x1b\\\x9b31m end`;
+  const clean = (tag: string) => `${tag} start middle31m end`;
+  const at = '2026-11-15T08:00:00.000Z';
+  let waitPoll = 0;
+  const srv = createHttpServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/me') return void res.end(JSON.stringify({ email: 'carol@demo.test', role: 'user', can: [] }));
+    if (req.url === '/api') return void res.end(JSON.stringify([{
+      id: 'w1', name: 'ws', archived: false, manage: false, grants: [],
+      series: [{
+        id: 's1', name: 'ser', archived: false, owner: 'carol@demo.test',
+        requests: [{ id: 'r1', from: 'bob@demo.test', at, label: 'lbl', who: 'carol@demo.test', text: dirty('req') }],
+        wakes: [{ id: 'k1', at, from: 'agent', text: dirty('wake') }],
+        instances: [{ id: 'inst1', label: 'lbl', status: 'open', owner: 'carol@demo.test', asks: [], wakes: [] }],
+      }],
+    }]));
+    if (req.url === '/api/indexes') return void res.end(JSON.stringify([]));
+    if (req.url === '/api/status') return void res.end(JSON.stringify({
+      ownership: [],
+      asks: [{ who: 'carol@demo.test', path: 'ws/ser/lbl', since: at, text: dirty('ask') }],
+      noteNotices: [{ id: 'c2', path: 'ws/ser/lbl', kind: 'open', by: 'bob@demo.test', at, text: dirty('notice') }],
+      requests: [{ id: 'r1', from: 'bob@demo.test', at, path: 'ws/ser', label: 'lbl', who: 'carol@demo.test', text: dirty('req') }],
+      proposals: [],
+      expired: [],
+      running: [],
+      queued: [],
+      failed: [{ path: 'ws/ser/lbl', run: 1, at, error: dirty('fail') }],
+    }));
+    if (req.url === '/api/series/s1/notes') return void res.end(JSON.stringify([
+      { seq: 1, at, by: 'bob@demo.test', text: dirty('note') },
+    ]));
+    if (req.url?.startsWith('/api/activity')) return void res.end(JSON.stringify([
+      { path: 'ws/ser/lbl', entries: [{ at, by: 'agent', op: 'comment', text: dirty('act') }] },
+    ]));
+    if (req.method === 'POST' && req.url === '/api/messages') {
+      waitPoll = 0;
+      res.writeHead(200, { 'content-type': 'application/json', 'X-RF-Comment-Seq': '1' });
+      return void res.end(JSON.stringify('ok'));
+    }
+    if (req.url === '/api/instances/inst1') {
+      waitPoll++;
+      const log: any[] = [
+        { seq: 1, at, by: 'carol@demo.test', op: 'comment', thread: 'c1', text: 'go' },
+        { seq: 2, at, by: 'agent', op: 'comment', thread: 'c1', ask: 'question', text: dirty('agent') },
+      ];
+      if (waitPoll >= 2) log.push({ seq: 3, at, by: 'server', op: 'done', run: 1, seen: 1, aborted: false, error: dirty('err') });
+      return void res.end(JSON.stringify({
+        doc: { status: 'open', items: [{ id: 'o1', kind: 'output', name: 'out', file: 'working/out.csv', headline: dirty('head') }] },
+        owner: { by: 'carol@demo.test', consent: true },
+        starts: true,
+        run: null,
+        queued: false,
+        waiting: [{ who: 'carol@demo.test', seq: 2 }],
+        log,
+      }));
+    }
+    res.statusCode = 404; res.end('not found');
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+
+  const home = join(tmp, 'home-sanitize');
+  mkdirSync(join(home, '.config'), { recursive: true });
+  writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({
+    url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, token: 'tok',
+  }));
+
+  const assertClean = (out: string, expected: string) => {
+    assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(out), false, `unexpected control char in: ${JSON.stringify(out)}`);
+    assert.ok(out.includes(expected), `expected ${JSON.stringify(expected)} in ${JSON.stringify(out)}`);
+  };
+
+  for (const [cmdArgs, expected, jsonCheck] of [
+    [['waiting'], clean('ask'), (j: any) => j.find((r: any) => r.kind === 'ask').text === dirty('ask')],
+    [['show', 'ws/ser/lbl'], clean('agent'), (j: any) => j.waiting[0].text === dirty('agent')],
+    [['log', 'ws/ser/lbl'], clean('agent'), (j: any) => j.text === dirty('agent')],
+    [['comment', 'ws/ser'], clean('note'), (j: any) => j[0].text === dirty('note')],
+    [['wakes'], clean('wake'), (j: any) => j[0].wakes[0].text === dirty('wake')],
+    [['status'], clean('ask'), (j: any) => j.asks[0].text === dirty('ask')],
+    [['activity'], clean('act'), (j: any) => j[0].entries[0].text === dirty('act')],
+  ] as const) {
+    const txt = await runRf(home, cmdArgs);
+    assert.equal(txt.code, 0, txt.stderr);
+    assertClean(txt.stdout, expected);
+
+    const js = await runRf(home, [...cmdArgs, '--json']);
+    assert.equal(js.code, 0, js.stderr);
+    const parsed = cmdArgs[0] === 'log' ? JSON.parse(js.stdout.trim().split('\n')[1]) : JSON.parse(js.stdout);
+    assert.equal(jsonCheck(parsed), true, `raw JSON check failed for ${cmdArgs.join(' ')}`);
+  }
+
+  const fastPoll = ['--import', 'data:text/javascript,const _st=global.setTimeout;global.setTimeout=(f,n,...a)=>_st(f,n===5000?15:n,...a);'];
+  const waited = await runRf(home, ['comment', 'ws/ser/lbl', 'go', '--wait'], {}, fastPoll);
+  assert.equal(waited.code, 0, waited.stderr);
+  assertClean(waited.stdout, clean('agent'));
+  assertClean(waited.stdout, clean('err'));
+});
+
+test('people CLI hardening: --az --resource, --flag=value, login URL/stdin, and 401 offline usage fallback', async t => {
+  const seenAuth: string[] = [];
+  const seenBrand: unknown[] = [];
+  let status401 = false;
+  const srv = createHttpServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString();
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/me') {
+      seenAuth.push(req.headers.authorization ?? '');
+      if (status401) { res.statusCode = 401; return void res.end('unauthorized'); }
+      return void res.end(JSON.stringify({ email: 'carol@demo.test', role: 'admin', can: [] }));
+    }
+    if (req.method === 'PUT' && req.url === '/brand') {
+      seenBrand.push(JSON.parse(raw));
+      return void res.end('ok');
+    }
+    res.statusCode = 404; res.end('not found');
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  const port = (srv.address() as { port: number }).port;
+
+  // 1. rf login without URL and non-loopback http:// rejection
+  const offlineHome = join(tmp, 'home-hardening');
+  mkdirSync(offlineHome, { recursive: true });
+  const noUrl = await runRf(offlineHome, ['login']);
+  assert.equal(noUrl.code, 1);
+  assert.match(noUrl.stderr, /use rf login URL/);
+
+  const badHttp = await runRf(offlineHome, ['login', 'http://example.com', 'tok']);
+  assert.equal(badHttp.code, 1);
+  assert.match(badHttp.stderr, /https:\/\/ off loopback/);
+
+  // 2. --az --resource requires api:// prefix
+  for (const badRes of ['https://graph.microsoft.com', 'api://', '-bad']) {
+    const r = await runRf(offlineHome, ['login', `http://127.0.0.1:${port}`, '--az', `--resource=${badRes}`]);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /invalid --resource for --az/);
+  }
+
+  // 3. --flag=value splits on first = and rejects inline values on boolean flags
+  for (const badBool of [['ls', '--json=true'], ['ls', '--mine=1'], ['approve', 'w/s/i', 'c1', '--yes=true'], ['login', `http://127.0.0.1:${port}`, '--az=1']]) {
+    const r = await runRf(carol.home, badBool);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /takes no value/);
+  }
+
+  // 4. rf login - reads token from stdin and accepts loopback http://localhost, http://127.0.0.1, http://[::1]
+  const emptyStdin = await runRf(offlineHome, ['login', `http://127.0.0.1:${port}`, '-'], {}, [], '   \n');
+  assert.equal(emptyStdin.code, 1);
+  assert.match(emptyStdin.stderr, /empty token on stdin/);
+
+  const stdinLogin = await runRf(offlineHome, ['login', `http://127.0.0.1:${port}`, '-'], {}, [], 'stdin-tok-123\n');
+  assert.equal(stdinLogin.code, 0, stdinLogin.stderr);
+  assert.equal(seenAuth.at(-1), 'Bearer stdin-tok-123');
+  assert.deepEqual(JSON.parse(readFileSync(join(offlineHome, '.config', 'rollforward.json'), 'utf8')), {
+    url: `http://127.0.0.1:${port}`, token: 'stdin-tok-123',
+  });
+
+  const localhostLogin = await runRf(offlineHome, ['login', `http://localhost:${port}`, 'tok-local']);
+  assert.equal(localhostLogin.code, 0, localhostLogin.stderr);
+
+  const v6Srv = createHttpServer((_req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ email: 'carol@demo.test' })));
+  const v6Up = await new Promise<boolean>(ok => {
+    v6Srv.once('error', () => ok(false));
+    v6Srv.listen(0, '::1', () => ok(true));
+  });
+  if (v6Up) {
+    t.after(() => v6Srv.close());
+    const v6Port = (v6Srv.address() as { port: number }).port;
+    const v6Login = await runRf(offlineHome, ['login', `http://[::1]:${v6Port}`, 'tok-v6']);
+    assert.equal(v6Login.code, 0, v6Login.stderr);
+  } else {
+    const v6Blocked = await runRf(offlineHome, ['login', 'http://[::1]:1', 'tok-v6']);
+    assert.equal(v6Blocked.code, 1);
+    assert.doesNotMatch(v6Blocked.stderr, /https:\/\/ off loopback/);
+  }
+
+  // Re-point offlineHome back to IPv4 stub and verify --flag=value splits on first =
+  writeFileSync(join(offlineHome, '.config', 'rollforward.json'), JSON.stringify({ url: `http://127.0.0.1:${port}`, token: 'tok' }));
+  const brandEq = await runRf(offlineHome, ['brand', '--text=a=b=c']);
+  assert.equal(brandEq.code, 0, brandEq.stderr);
+  assert.deepEqual(seenBrand.at(-1), { text: 'a=b=c' });
+
+  // 5. rf / rf help / unknown command falls back to offline usage if /me returns 401
+  status401 = true;
+  const bare = await runRf(offlineHome, []);
+  assert.equal(bare.code, 0, bare.stderr);
+  assert.match(bare.stdout, /rf login URL/);
+
+  const help = await runRf(offlineHome, ['help']);
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /rollforward runs a team's recurring work/);
+
+  const helpCmd = await runRf(offlineHome, ['help', 'show']);
+  assert.equal(helpCmd.code, 0, helpCmd.stderr);
+  assert.match(helpCmd.stdout, /rf show PATH/);
+
+  const unknown = await runRf(offlineHome, ['nosuchcommand']);
+  assert.equal(unknown.code, 2);
+  assert.match(unknown.stderr, /rf login URL/);
+});
+
 
 
 
