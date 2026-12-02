@@ -18,14 +18,15 @@ const bridge = `
   exec "$@"
 `;
 
-// -I -S starts without workspace imports or site hooks. Restore import paths only after that, without processing .pth files.
+// -I -S starts without workspace imports or site hooks. Restore import paths only after that, without processing .pth files,
+// with /pylib after the standard library, which it can't shadow.
 const python = `
 import sys, sysconfig
 sys.argv = sys.argv[1:]
 __file__ = sys.argv[0]
 paths = sysconfig.get_paths('venv', vars={'base': '/opt/venv', 'platbase': '/opt/venv'})
-sys.path[:0] = [__file__.rsplit('/', 1)[0], '/pylib']
-sys.path.extend(dict.fromkeys((paths['purelib'], paths['platlib'])))
+sys.path[:0] = [__file__.rsplit('/', 1)[0]]
+sys.path.extend(dict.fromkeys(('/pylib', paths['purelib'], paths['platlib'])))
 with open(__file__, 'rb') as f:
     code = compile(f.read(), __file__, 'exec')
 exec(code)

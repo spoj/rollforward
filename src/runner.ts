@@ -191,7 +191,7 @@ export type View = { instance: string; dir: string; pylib: string; ro: [string, 
 // files from / down to the instance. Each run starts a session of its own, its transcript in the instance's session/ beside the
 // earlier runs'. Pi starts from a transcript there with its session's id, so the id is one no earlier run, which could write
 // there, knew. The skills are the versions live as it starts, read-only at /skills/<id>, so a push applies from the next run.
-export function pi(o: { token: string; id: string; n: number; view: View; skills: { id: string; dir: string }[] }): RpcClient {
+export async function pi(o: { token: string; id: string; n: number; view: View; skills: { id: string; dir: string }[] }): Promise<RpcClient> {
   const run = join(scratch, 'runs', o.token), home = join(run, 'home'), agentDir = join(home, '.pi', 'agent'), tmp = join(run, 'tmp');
   const { instance, dir, pylib } = o.view, working = join(dir, 'working'), session = join(dir, 'session');
   const socketDir = join(run, 'socket');
@@ -199,7 +199,7 @@ export function pi(o: { token: string; id: string; n: number; view: View; skills
   // The copy of the skills that earlier versions' runs kept in an open instance goes, with its next commit.
   rmSync(join(dir, 'skills'), { recursive: true, force: true });
   writeFileSync(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
-  listenRun(join(socketDir, 'rf.sock'), o.token);
+  await once(listenRun(join(socketDir, 'rf.sock'), o.token), 'listening');
   const local = `http://127.0.0.1:${PORT}`, proxy = `http://rf:${o.token}@127.0.0.1:${PORT}`;
   writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ steeringMode: 'all' }));
   mkdirSync(join(home, '.officecli'));
@@ -209,10 +209,11 @@ export function pi(o: { token: string; id: string; n: number; view: View; skills
   const args = sandboxArgs({
     cwd: instance, home, tmp, socketDir,
     ro: [
-      ...['bin', 'src', 'node_modules', 'package.json', 'prompt.md'].map(f => [join(app, f), `/app/${f}`] as [string, string]), ...o.skills.map(s => [s.dir, `/skills/${s.id}`] as [string, string]),
+      ...['bin', 'src', 'node_modules', 'package.json', 'prompt.md'].map(f => [join(app, f), `/app/${f}`] as [string, string]),
       ...(process.env.RF_SANDBOX_RO ?? '').split(delimiter).map(p => [p, p] as [string, string]),
     ].filter(([p]) => p && existsSync(p)),
     rw: [[pylib, '/pylib']],
+    skills: o.skills.map(s => [s.dir, `/skills/${s.id}`] as [string, string]).filter(([p]) => existsSync(p)),
     work: { ro: o.view.ro.filter(([src]) => existsSync(src)), rw: [[working, `${instance}/working`], [session, `${instance}/session`]] },
     env: {
       // The image's node, its venv's python and pip, and its programs; the host's time zone.
@@ -243,13 +244,19 @@ export function pi(o: { token: string; id: string; n: number; view: View; skills
 }
 
 // A series' .pylib, which every later run of the series runs, whoever its runner, as a run starts: what Python runs there unasked
-// goes, sitecustomize and usercustomize in any form, and .pth files, which Python reads only in site-packages, so nothing pip put
-// there needs them; and its listing, each file's path, size and change time, which a run can't set, is the instance's pylib.tsv,
-// which the run's commit keeps, and its sha256 the run entry's. Its folders are made the server's to read first, never through a
-// link, and names are bytes, as a run may leave them.
+// goes, sitecustomize and usercustomize in any form, .pth files, which Python reads only in site-packages, so nothing pip put
+// there needs them, and what would shadow the standard library's modules Python imports as it starts, before any script; and
+// its listing, each file's path, size and change time, which a run can't set, is the instance's pylib.tsv, which the run's commit
+// keeps, and its sha256 the run entry's. Its folders are made the server's to read first, never through a link, and names are
+// bytes, as a run may leave them, with \, tab, CR and LF escaped. The listing stops at PYLIB_ENTRIES, with a last line saying so.
+const UNASKED = /^((site|user)customize|site|sysconfig|_sitebuiltins|encodings|codecs|io|abc|os|stat|posixpath|genericpath|_collections_abc|linecache|apport_python_hook)(\.|$)|\.pth$/;
+const PYLIB_ENTRIES = 100_000;
+const escapes: Record<string, string> = { '\\': '\\\\', '\t': '\\t', '\r': '\\r', '\n': '\\n' };
+const escaped = (b: Buffer) => (b.some(c => c === 9 || c === 10 || c === 13 || c === 92) ? Buffer.from(b.toString('latin1').replace(/[\\\t\r\n]/g, c => escapes[c]), 'latin1') : b);
 export function pylib(dir: string, instance: string): string {
   mkdirSync(dir, { recursive: true });
   const lines: Buffer[] = [], slash = Buffer.from('/'), O_PATH = 0o10000000;
+  let walked = 0;
   const openDir = (at: Buffer) => {
     const p = openSync(at, O_PATH | constants.O_NOFOLLOW), self = `/proc/self/fd/${p}`;
     try {
@@ -260,13 +267,18 @@ export function pylib(dir: string, instance: string): string {
   };
   let dfd = openDir(Buffer.from(dir)), rel = Buffer.alloc(0);
   try {
-    const stack = [{ name: Buffer.alloc(0), entries: readdirSync(`/proc/self/fd/${dfd}`, { withFileTypes: true, encoding: 'buffer' }), stat: fstatSync(dfd) }];
+    const top = readdirSync(`/proc/self/fd/${dfd}`, { withFileTypes: true, encoding: 'buffer' }).filter(e => {
+      const name = e.name as unknown as Buffer;
+      if (!UNASKED.test(name.toString('latin1'))) return true;
+      wipe(Buffer.concat([Buffer.from(`/proc/self/fd/${dfd}/`), name]));
+    });
+    const stack = [{ name: Buffer.alloc(0), entries: top, stat: fstatSync(dfd) }];
     while (stack.length) {
       const e = stack.at(-1)!.entries.pop();
+      if (e && ++walked > PYLIB_ENTRIES) break;
       if (e) {
         const name = e.name as unknown as Buffer, path = Buffer.concat([Buffer.from(`/proc/self/fd/${dfd}/`), name]);
         const at = rel.length ? Buffer.concat([rel, slash, name]) : name;
-        if (!rel.length && /^(site|user)customize(\.|$)|\.pth$/.test(name.toString('latin1'))) { wipe(path); continue; }
         if (e.isDirectory()) {
           const sub = openDir(path);
           try {
@@ -277,7 +289,7 @@ export function pylib(dir: string, instance: string): string {
           rel = at;
         } else {
           const st = lstatSync(path);
-          lines.push(Buffer.concat([at, Buffer.from(`\t${st.size}\t${st.ctime.toISOString()}\n`)]));
+          lines.push(Buffer.concat([escaped(at), Buffer.from(`\t${st.size}\t${st.ctime.toISOString()}\n`)]));
         }
       } else {
         if (stack.length === 1) break;
@@ -292,7 +304,9 @@ export function pylib(dir: string, instance: string): string {
       }
     }
   } finally { closeSync(dfd); }
-  const list = Buffer.concat(lines.sort(Buffer.compare));
+  lines.sort(Buffer.compare);
+  if (walked > PYLIB_ENTRIES) lines.push(Buffer.from(`\t\tthe listing stops at ${PYLIB_ENTRIES} entries\n`));
+  const list = Buffer.concat(lines);
   writeFileSync(join(instance, 'pylib.tsv'), list);
   return createHash('sha256').update(list).digest('hex');
 }
@@ -366,11 +380,11 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
       cwd: instance, home, tmp, socketDir,
       ro: [
         ...['bin', 'src', 'node_modules', 'package.json', 'prompt.md'].map(f => [join(app, f), `/app/${f}`] as [string, string]),
-        ...o.skills.map(s => [s.dir, `/skills/${s.id}`] as [string, string]),
         [promptFile, '/run/rf-prompt.txt'],
         ...(process.env.RF_SANDBOX_RO ?? '').split(delimiter).map(p => [p, p] as [string, string]),
       ].filter(([p]) => p && existsSync(p)),
       rw: [[pylibDir, '/pylib'], [doneDir, '/run/rf-done']],
+      skills: o.skills.map(s => [s.dir, `/skills/${s.id}`] as [string, string]).filter(([p]) => existsSync(p)),
       work: { ro: o.view.ro.filter(([src]) => existsSync(src)), rw: [[working, `${instance}/working`]] },
       env: {
         PATH: ['/app/bin', '/opt/venv/bin', '/usr/local/bin', '/usr/bin'].join(delimiter), LANG: 'C.UTF-8', TZ: Intl.DateTimeFormat().resolvedOptions().timeZone, PYTHONPATH: '/pylib',
@@ -399,6 +413,10 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
       env: { PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS },
       stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     });
+    // A spawn that fails, as on EMFILE, says so in an 'error' event, without stdio when it ran out of descriptors.
+    let spawnErr: string | undefined;
+    child.once('error', err => { spawnErr ??= err.message; });
+    if (!child.stdout) throw new Error('could not start the pre-run script');
     const scheduleOomAttach = (attempt: number) => {
       if (finished || stopped || oom.armed || !child?.pid || child.exitCode !== null || child.signalCode !== null) return;
       oom.attach(child.pid, scopeCmd);
@@ -409,7 +427,7 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
     };
     scheduleOomAttach(0);
 
-    let tail = Buffer.alloc(0), truncated = false, spawnErr: string | undefined;
+    let tail = Buffer.alloc(0), truncated = false;
     const appendTail = (d: Buffer) => {
       if (!d.length) return;
       if (d.length >= PRE_OUTPUT_BYTES) {
@@ -517,7 +535,7 @@ export async function startRun(o: Parameters<typeof pi>[0] & { onEvent: (e: Json
     wipe(Buffer.from(run));
   };
   try {
-    const rpcClient = client = pi(o);
+    const rpcClient = client = await pi(o);
     let settle = (_: TurnEnd) => {}, settled = Promise.resolve<TurnEnd>({ aborted: false });
     rpcClient.onEvent(e => e.type === 'agent_settled' && settle({ aborted: e.aborted }));
     rpcClient.onEvent(o.onEvent);

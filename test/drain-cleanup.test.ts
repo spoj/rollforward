@@ -19,7 +19,8 @@ mkdirSync(join(root, 'series', 's'), { recursive: true });
 ownSeries('s', alice);
 after(() => rmSync(root, { recursive: true, force: true }));
 
-test('a failed scratch cleanup cannot leave a stopped run in retiring and hold drained false', async () => {
+test('a failed scratch cleanup cannot leave a stopped run in retiring and hold drained false', async t => {
+  const logged = t.mock.method(console, 'error', () => {});
   const inst = createInstance('s', 'Cleanup', alice), token = 'cleanup';
   const locked = join(root, '.rf', 'runs', token, 'locked');
   mkdirSync(locked, { recursive: true });
@@ -31,7 +32,8 @@ test('a failed scratch cleanup cannot leave a stopped run in retiring and hold d
   byToken.set(token, a);
   drain();
   try {
-    await assert.rejects(remove(inst, alice, () => ({ cost: 0, runs: [] })), /EACCES/);
+    await remove(inst, alice, () => ({ cost: 0, runs: [] }));
+    assert.ok(logged.mock.calls.some(c => /EACCES/.test(String(c.arguments[1]))), 'the failed cleanup is logged, not thrown at whoever waits on the run');
     assert.equal(updating(), 0, 'retiring was cleared even though cleanup failed');
     assert.equal(drained(), true, 'the sandbox has stopped; a cleanup error is not a live run');
   } finally {

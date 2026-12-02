@@ -44,7 +44,7 @@ bash "$RF_SKILLS/subagent/run_subagent.sh" \
 
 Keep the default 10-minute (`600s`) timeout even when a task may take 30–60 minutes overall:
 - **Checkpoint & steer:** Returning every 10 minutes lets you inspect progress, catch wrong turns early, and stay responsive to user messages.
-- **Safe & cheap to continue:** When a subagent hits the 10-minute mark, its full transcript is preserved in `session/subagents/<id>.jsonl` and printed to stdout. Resuming with `--resume <path> --prompt "Continue"` picks up cleanly where it stopped — there is no need to set a long timeout.
+- **Safe & cheap to continue:** When a subagent hits the 10-minute mark, its full transcript is preserved at the `session:` path it prints, `session/subagents/<run-scope>/<stamp>-<name>-<rand>.jsonl`. Resuming with `--resume <path> --prompt "Continue"` picks up cleanly where it stopped — there is no need to set a long timeout.
 
 ## Boundaries
 

@@ -189,12 +189,14 @@ test('V1: missing-target wake-check imports from /pylib and receives EROFS when 
   mkdirSync(checkWorking, { recursive: true });
   mkdirSync(join(prevDir, 'working'), { recursive: true });
   writeFileSync(join(pylib, 'v1_pkg.py'), 'ANSWER = 42\n');
+  writeFileSync(join(pylib, 'json.py'), "raise SystemExit('the series .pylib shadowed the standard library')\n");
   writeFileSync(join(prevDir, 'working', 'v1_check.py'), `
 import errno, json, os
 from pathlib import Path
 import v1_pkg
 assert v1_pkg.ANSWER == 42
 assert os.path.realpath(v1_pkg.__file__) == '/pylib/v1_pkg.py'
+assert json.__file__.startswith('/usr/lib/python3'), json.__file__
 try:
     Path('/pylib/mutated.py').write_text('blocked')
 except OSError as e:

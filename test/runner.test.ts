@@ -65,7 +65,7 @@ writeFileSync(i('p1/working/payroll.csv'), 'names');
 mkdirSync(join(tmp, 'index'));
 writeFileSync(join(tmp, 'index', 'LFM.ndjson.zst'), Buffer.concat([{ id: 'f1', name: 'aging.xlsx', size: 1200 }, { id: 'f2', name: 'march.xlsx', size: 800 }].map(i => zstdCompressSync(`${JSON.stringify(i)}\n`))));
 const series = '/work/ws/Weekly: AR', at = `${series}/w2`;
-const agent = pi({
+const agent = await pi({
   token: TOKEN, id: 'w2', n: 1, skills: skills().filter(s => s.id === 'tool').map(s => ({ ...s, dir: realpathSync(s.dir) })),
   view: {
     instance: at, dir: i('w2'), pylib: join(root, 'series', 'weekly', '.pylib'), ro: [[i('w1'), `${series}/w1`], [i('w2'), at], [i('r1'), '/work/ws/Shared/r1'], [join(tmp, 'index'), '/index']],
@@ -115,8 +115,12 @@ test("git finds the instance's repository from working/, across the mount betwee
 test("writes land only in the instance's working/ and session/ and the series' .pylib", async () => {
   assert.equal(await sh('touch working/out.csv /pylib/pkg.py && echo ok'), 'ok');
   assert.ok(existsSync(i('w2/working/out.csv')) && existsSync(join(root, 'series', 'weekly', '.pylib', 'pkg.py')));
-  for (const p of ['../w1/working/x.csv', '../notes.md', 'screen.json', 'names.tsv', '../../Shared/r1/working/x.csv', '/work/x', '/app/x', '/skills/tool/x'])
+  for (const p of ['../w1/working/x.csv', '../notes.md', 'screen.json', 'names.tsv', '../../Shared/r1/working/x.csv', '/work/x', '/app/x', '/skills/tool/x', '/skills/x', '/x', '/run/x', '/scripts'])
     assert.match(await sh(`touch ${p} 2>&1`), /Read-only file system/, p);
+});
+
+test('a run has no capabilities', async () => {
+  assert.match(await sh('grep -E "^Cap(Inh|Prm|Eff|Bnd|Amb)" /proc/self/status'), /^(Cap\w+:\t0{16}\n?){5}$/);
 });
 
 test("no key or server setting is inside: OpenRouter and Exa are at their own addresses, through the proxy, with stand-in keys, which their SDKs take", async () => {

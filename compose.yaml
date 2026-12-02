@@ -11,5 +11,8 @@ services:
     volumes: ["data:/data"]
     # bubblewrap, for each run's sandbox, needs to mount /proc and make namespaces
     security_opt: [seccomp=unconfined, systempaths=unconfined]
+    # above RF_MAX_RUNS (20) times RF_RUN_TASKS (2048), for the server too; and its memory and its runs', which have no scope here
+    pids_limit: 65536
+    mem_limit: 32g
 volumes:
   data:
