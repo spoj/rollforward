@@ -24,7 +24,7 @@ async function reads(act: () => Promise<void>) {
   const was = count();
   await act();
   const now = count(), grew = (name: string) => (now[name] ?? 0) - (was[name] ?? 0);
-  return { tree: grew('tree.json'), users: grew('users.json'), series: grew('series.json'), logs: grew('messages.jsonl') + grew('events.jsonl') + grew('notes/log.jsonl') };
+  return { tree: grew('tree.json'), users: grew('users.json'), series: grew('series.json'), wakes: grew('wakes.json'), logs: grew('messages.jsonl') + grew('events.jsonl') + grew('notes/log.jsonl') };
 }
 
 before(async () => {
@@ -48,6 +48,7 @@ before(async () => {
     }
   }
   writeLegacyFixtureTree(root, { workspaces: { w: { name: 'Books', owners: [], members: [] } }, series });
+  writeFileSync(join(root, '.rf', 'wakes.json'), JSON.stringify({ pending: {}, fired: {}, requests: {} }));
   migrateFixtureMessages(root);
   entra = await idp();
   const probe = createServer();
@@ -132,4 +133,27 @@ test('status with many expired logins reads tree.json, users.json, and each seri
   assert.ok(n.users < SERIES, `GET /api/status read users.json ${n.users} times for ${SERIES} series and ${expiredPeople * 2} expired logins`);
   assert.ok(n.series <= SERIES, `GET /api/status read series.json ${n.series} times for ${SERIES} series and ${expiredPeople * 2} expired logins`);
   assert.equal(n.logs, 0, 'status reuses the loaded logs');
+});
+
+test("listings, status and every event stream's rows read wakes.json once per write of it, not per instance, stream or request", async () => {
+  const open = new AbortController(), got: string[][] = [];
+  try {
+    for (let k = 0; k < STREAMS; k++) {
+      const r = await fetch(`${base}/api/events?v=2`, { headers: { cookie }, signal: open.signal }), reader = r.body!.getReader(), mine: string[] = [];
+      got.push(mine);
+      (async () => { for (let c; !(c = await reader.read()).done;) mine.push(new TextDecoder().decode(c.value)); })().catch(() => {});
+    }
+    await fetch(`${base}/api`, { headers: { cookie } });
+    const n = await reads(async () => {
+      for (const path of ['/api', '/api/status', '/api', '/api/status']) assert.equal((await fetch(`${base}${path}`, { headers: { cookie } })).status, 200);
+      assert.equal((await fetch(`${base}/api/messages`, { method: 'POST', headers: { cookie }, body: JSON.stringify({ instance: 's1i1', text: 'A change every stream hears', quiet: true }) })).status, 200);
+      for (let waited = 0; !got.every(m => m.join('').includes('"id":"s1i1"')); waited += 50) {
+        assert.ok(waited < 10_000, 'every stream heard the change');
+        await new Promise(r => setTimeout(r, 50));
+      }
+    });
+    assert.equal(n.wakes, 0, `read wakes.json ${n.wakes} times`);
+  } finally {
+    open.abort();
+  }
 });

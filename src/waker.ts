@@ -7,8 +7,8 @@ import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpErro
 import { OOM_ERROR, pylib, startPreScript, startRun, type PreScriptRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, type Snapshot } from './indexes.ts';
-import { act, canSee, changes, memo, readJson, rfDir, tree, treeView, type Tree, writeJson } from './system.ts';
-import { asPerson, can, users, usersView, type User } from './auth.ts';
+import { act, canSee, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
+import { asPerson, can, usersView, type User } from './auth.ts';
 import { hasPendingBrowserAudit, pendingBrowserAuditInsts, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, websitesOf, type Browsers } from './browsers.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { liveSeriesScripts } from './series-scripts.ts';
@@ -19,7 +19,7 @@ import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
-import { askWaitsOn, binds, conversation, isPerson, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
+import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
@@ -56,7 +56,7 @@ type Check = { id: string; wake: Wake; seriesId: string; label?: string; inst?: 
 const checking = new Map<string, Check>();
 export const busy = (series: string) => active.has(series) || checking.has(series);
 
-function sees(i: Instance, t = tree()) {
+function sees(i: Instance, t = treeView()) {
   const r = ownerOf(i), owner = asPerson(r.by);
   return !!owner && !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace && canSee(owner, t.workspaces[t.series[i.seriesId].workspace]);
 }
@@ -67,7 +67,7 @@ function end(token: string, run: { stop(): Promise<void> } | Promise<{ stop(): P
 }
 
 function seenBefore(inst: Instance): number {
-  return Math.max((inst.log.findLast(e => e.op === 'done')?.seen as number | undefined) ?? 0, inst.copied);
+  return Math.max((logIndex(inst.log).byOp.get('done')?.at(-1)?.seen as number | undefined) ?? 0, inst.copied);
 }
 
 const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?: string } | undefined)?.reason === 'oom';
@@ -79,7 +79,7 @@ const stands = (e: Entry) => e.op === 'wake' || (['upload', 'comment', 'signoff'
 export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): Standing | undefined {
   if (!stands(e)) return undefined;
   if (inst.doc.status !== 'open') return e.note ? { word: 'note', starts: false } : undefined;
-  const r = ownerOf(inst, t, settings), line = inst.log.findLast(e => e.seq <= upto && e.op === 'authority')?.seq ?? 0;
+  const r = ownerOf(inst, t, settings), line = lastUpTo(logIndex(inst.log).byOp.get('authority'), upto)?.seq ?? 0;
   const epoch = e.authorityEpoch ?? (e.seq > inst.log.length ? r.epoch : undefined);
   const owner = (e.authorityOwner ?? (e.seq > inst.log.length ? r.by : runnerAt(inst.log, e.seq))) as string | undefined;
   const lease = e.authority as Authority | undefined;
@@ -95,8 +95,12 @@ export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: T
 }
 // Read history stays history across an authority boundary; unread instructions become notes.
 function readAt(inst: Instance, line: number): number {
-  const runs = inst.log.filter(e => e.seq < line && e.op === 'run').length;
-  return Math.max(inst.copied, ...inst.log.filter(e => e.op === 'done' && (e.run as number) <= runs).map(e => (e.seen as number | undefined) ?? 0));
+  const ix = logIndex(inst.log), key = `readAt:${line}:${inst.copied}`;
+  if (!ix.memo.has(key)) {
+    const runs = (ix.byOp.get('run') ?? []).filter(e => e.seq < line).length;
+    ix.memo.set(key, Math.max(inst.copied, ...(ix.byOp.get('done') ?? []).filter(e => (e.run as number) <= runs).map(e => (e.seen as number | undefined) ?? 0)));
+  }
+  return ix.memo.get(key) as number;
 }
 // A wake as it fires: its standing, which its entry keeps.
 const woken = (inst: Instance, wake: Woken) => standing(inst, { seq: inst.log.length + 1, at: '', by: 'server', op: 'wake', ...wake })!;
@@ -134,7 +138,7 @@ function stopped(inst: Instance): number {
   return cut;
 }
 const due = (inst: Instance) => inst.doc.status === 'open' && !inst.closing && pending(inst, Math.max(seenBefore(inst), stopped(inst))).length > 0
-  && !archived(tree(), inst.seriesId);
+  && !archived(treeView(), inst.seriesId);
 
 // What a run is told of: people's acts, other instances' agents' notes, and the server's wakes, expired logins, uploads made items,
 // renames and a run cut or failed; not the server's bookkeeping, such as a run's start, its hosts and screenshots, which the log keeps.
@@ -273,7 +277,7 @@ export function view(inst: Instance, lease = authority(inst)): View {
 }
 
 export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instance): View {
-  const t = tree(), at = (id: string) => `/work/${named(t, id)}`, series = [seriesId, ...reach(t, seriesId)];
+  const t = treeView(), at = (id: string) => `/work/${named(t, id)}`, series = [seriesId, ...reach(t, seriesId)];
   const names = Object.fromEntries(series.flatMap(id => instances(id).filter(i => !i.hole).map(i => {
     i.syncLog();
     return [`${at(id)}/${i.label}`, i.id];
@@ -569,7 +573,7 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
   });
   clearSkipStreak(a.inst);
   // On a confirmed kernel OOM kill, wake at most 1 consecutive fresh run under current autonomous consent.
-  if (allowOomRetry && !a.interrupted && !a.cut && a.run && a.inst.doc.status === 'open' && !a.inst.closing && !archived(tree(), series) && sees(a.inst)
+  if (allowOomRetry && !a.interrupted && !a.cut && a.run && a.inst.doc.status === 'open' && !a.inst.closing && !archived(treeView(), series) && sees(a.inst)
     && a.authority.autonomous && ownerOf(a.inst).consent?.autonomous && sameAuthority(a.inst, a.authority) && !prevDone?.oom) {
     a.inst.append('server', 'wake', {
       reason: `Run ${a.n} hit the memory limit and was killed by the kernel; check working/ and logs to see what already ran before continuing, and stream or chunk large files instead of loading them into memory.`,
@@ -600,7 +604,7 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
 // A run is a lease on its series and authority: its own series moving, its runner no longer seeing its workspace, or its authority
 // ending cuts it at once, its token first, so nothing more goes out. Changes to its read view wait for the next run.
 function leases() {
-  const t = tree();
+  const t = treeView();
   for (const a of active.values()) {
     const ws = t.series[a.inst.seriesId].workspace;
     const why = ws !== a.workspace ? CUT.moved : !sees(a.inst, t) ? CUT.runner
@@ -608,7 +612,7 @@ function leases() {
     if (why) cut(a, why);
   }
   if (checking.size) {
-    const w = wakes();
+    const w = wakesView();
     for (const c of checking.values()) {
       if (!currentCheck(c, w, t)) c.cancel.abort();
       else if (c.indexes && !c.indexes.valid()) c.indexCut?.abort();
@@ -667,7 +671,7 @@ function cut(a: Active, why: string) {
 // nothing runs in its folder, its last commit is done and its runs' browsers have logged what they did, it becomes a hole. `fields`
 // says what it cost, as its runs ended.
 export async function remove(inst: Instance, by: string, fields: () => Record<string, unknown>): Promise<Entry> {
-  const t = tree(), task = !!t.series[inst.seriesId].single;
+  const t = treeView(), task = !!t.series[inst.seriesId].single;
   inst.doc.status = 'deleted';
   clearTimeout(debounce.get(inst.id));
   debounce.delete(inst.id);
@@ -746,7 +750,7 @@ export function recordOutcome(inst: Instance, by: string, o: { item?: string; re
   const run = o.run && { run: o.run };
   const e = inst.append(by, 'outcome', { ...run, ...(o.item && { item: o.item }), ...(o.ref && { ref: o.ref }), text: o.text, ...(o.see && { see: { inst: o.see.id, label: o.see.label, ...(o.thread && { thread: o.thread }) } }) });
   const f = o.see?.append(by, 'corrected', { ...run, inst: inst.id, label: inst.label, seq: e.seq, ...(o.item && { item: o.item }) });
-  const who = by === 'agent' || by === 'server' ? AGENT : { name: users()[by]?.name ?? by, email: by };
+  const who = by === 'agent' || by === 'server' ? AGENT : { name: usersView()[by]?.name ?? by, email: by };
   const summaryText = o.text.replace(/\s+/g, ' ').slice(0, 80);
   for (const [i, m, x] of [[inst, `Outcome: ${o.item ?? inst.label}: ${summaryText}${o.see ? `, see ${o.see.label}` : ''}`, e], [o.see, `Outcome on ${inst.label}${o.item ? ` ${o.item}` : ''}: ${summaryText}`, f]] as const)
     if (i?.doc.status === 'closed') commit(i.id, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
@@ -786,9 +790,26 @@ function trimSeriesChecks(list: SeriesWakeCheck[]): SeriesWakeCheck[] {
 }
 type Wakes = { version?: number; pending: Record<string, Wake>; fired: Record<string, string>; requests: Record<string, Request>; checks?: SeriesWakeCheck[] };
 
-// Keep the request scope in its pointer too: a tombstone can explain a missing row even after the canonical body has been purged.
+const NO_WAKES: Wakes = { pending: {}, fired: {}, requests: {} };
 export function wakes(): Wakes {
-  const stored = readJson<Wakes>('wakes.json', { pending: {}, fired: {}, requests: {} });
+  return resolved(readJson<Wakes>('wakes.json', NO_WAKES));
+}
+// What only reads the wakes, as rows and listings for every page after each step of a run: wakes() once per write of wakes.json
+// or change of a message book one of its requests is in, frozen.
+const wakeViews = new Map<string, { key: string; value: Wakes }>();
+let wakesSeen: Wakes | undefined, wakesWritten = 0;
+export function wakesView(): Wakes {
+  const raw = readView<Wakes>('wakes.json', NO_WAKES);
+  if (raw !== wakesSeen) { wakesSeen = raw; wakesWritten++; }
+  const books = [...new Set(Object.values(raw.requests ?? {}).map(r => r?.series))].map(sid => {
+    const rows = typeof sid === 'string' && /^[\w-]+$/.test(sid) ? messagesAt(seriesDir(sid)) : [];
+    return `${rows.length}:${rows.at(-1)?.id ?? 0}`;
+  });
+  return memo('wakes', wakeViews, '', `${wakesWritten}|${books.join(',')}`, () => deepFreeze(wakes()));
+}
+
+// Keep the request scope in its pointer too: a tombstone can explain a missing row even after the canonical body has been purged.
+function resolved(stored: Wakes): Wakes {
   if (!stored?.requests || typeof stored.requests !== 'object' || Array.isArray(stored.requests)) throw new Error('invalid scheduler requests');
   let t: Tree | undefined;
   for (const [id, r] of Object.entries(stored.requests)) {
@@ -809,7 +830,7 @@ export function wakes(): Wakes {
       const { from, at, text } = row.entry;
       Object.assign(r, { from, at, ...(text !== undefined && { text }) });
     } else {
-      const book = (t ??= tree()).series[series];
+      const book = (t ??= treeView()).series[series];
       if (book) try {
         const to = target ? instance(target) : undefined, from = source ? instance(source) : undefined;
         if ((!to || to.seriesId === series) && (to?.hole || from?.hole
@@ -849,11 +870,11 @@ const publicWake = (id: string, k: Wake): Wake & { id: string } => {
   return { id, ...shown };
 };
 const byAt = (a: { at: string }, b: { at: string }) => a.at.localeCompare(b.at);
-export const wakesOf = (target: string, w = wakes()) => Object.entries(w.pending).filter(([, k]) => k.target === target)
+export const wakesOf = (target: string, w = wakesView()) => Object.entries(w.pending).filter(([, k]) => k.target === target)
   .map(([id, k]) => publicWake(id, k)).sort(byAt);
 // Each target's pending wakes as wakesOf gives them, from one pass, for what lists many targets at once; a target's are sorted only
 // once it's asked for, as with wakesOf, so a bad one fails only what asks for its target.
-export function wakesByTarget(w = wakes()): (target: string) => (Wake & { id: string })[] {
+export function wakesByTarget(w = wakesView()): (target: string) => (Wake & { id: string })[] {
   const by = new Map<string, (Wake & { id: string })[]>(), sorted = new Set<string>();
   for (const [id, k] of Object.entries(w.pending)) {
     const ks = by.get(k.target), pub = publicWake(id, k);
@@ -896,7 +917,7 @@ export function weekly(text: string, at: Date, label?: string): string[] | undef
 // A series' one-off wake for a label pending already moves it, or is one a weekly wake starting that label has made; any other adds
 // up, unless the same is pending, to 20 a target.
 export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me): Wake & { id: string } {
-  const w = wakes(), t = tree(), sid = t.series[target] ? target : instance(target).seriesId, s = seriesSettings(seriesDir(sid));
+  const w = wakes(), t = treeView(), sid = t.series[target] ? target : instance(target).seriesId, s = seriesSettings(seriesDir(sid));
   if (wake.inst) {
     const srcInst = instance(wake.inst);
     if (srcInst.seriesId !== sid) throw new HttpError(403, `${named(t, sid)} is another series: runs can only wake their own series`);
@@ -962,7 +983,7 @@ export function cancelPendingOom(insts: Instance[], by: string) {
 }
 
 export function seriesWakeChecks(): SeriesWakeCheck[] {
-  const list = wakes().checks;
+  const list = wakesView().checks;
   return Array.isArray(list) ? list : [];
 }
 
@@ -978,7 +999,7 @@ export function dropRequest(id: string, by: string, how: 'started' | 'dismissed'
 
 // Creation records its real actor; only an authorized wake can initiate execution.
 export function startWith(seriesId: string, label: string, by: string, wakes: Woken[]): Instance {
-  if (instances(seriesId).filter(i => i.doc.status === 'open').length >= MAX_OPEN) throw new HttpError(409, `${MAX_OPEN} instances of ${tree().series[seriesId].name} are open: a new one waits until one closes`);
+  if (instances(seriesId).filter(i => i.doc.status === 'open').length >= MAX_OPEN) throw new HttpError(409, `${MAX_OPEN} instances of ${treeView().series[seriesId].name} are open: a new one waits until one closes`);
   return wakeWith(createInstance(seriesId, label, by), wakes);
 }
 
@@ -1042,7 +1063,7 @@ export function wakeCheckStatus(inst: Instance): { at: string; message: string }
   if (inst.doc.status === 'open' && e?.op === 'wake-check') return { at: e.at, message: e.message as string };
 }
 
-function currentCheck(c: Check, w = wakes(), t = tree()) {
+function currentCheck(c: Check, w = wakesView(), t = treeView()) {
   const { seriesId, inst, authority: lease } = c, owner = asPerson(lease.owner);
   const target = inst ?? seriesId;
   if (stopping || c.cancel.signal.aborted || !owner || !can(owner, 'wake-check')
@@ -1212,7 +1233,7 @@ function addRequest(w: Wakes, r: Request, coalesce: boolean, id = newId()) {
 export function fire() {
   if (stopping) return;
   startWaiting();
-  const w = wakes(), now = new Date().toISOString(), t = tree();
+  const w = wakes(), now = new Date().toISOString(), t = treeView();
   const ready = Object.entries(w.pending).map(([id, wake]) => ({ id, wake, at: wake.deadlineTarget || wake.deadlineLabel ? wake.deadline! : wake.at }))
     .filter(k => k.at <= now).sort((a, b) => a.at.localeCompare(b.at));
   let changed = false;
@@ -1336,27 +1357,25 @@ function hasLoginHold(inst: Instance): boolean {
   return false;
 }
 
-function isIdleUngroupedEligible(sid: string, inst: Instance, now: number, idleMs: number, allowedOwners?: Set<string>, ignoreClosing = false): boolean {
-  const t = tree();
+// What reads a log, due() and hasLoginHold(), goes last, as a sweep asks this of every task.
+function isIdleUngroupedEligible(sid: string, inst: Instance, now: number, idleMs: number, allowedOwners?: Set<string>, ignoreClosing = false, t = treeView(), w = wakesView()): boolean {
+  if (inst.hole || (!ignoreClosing && inst.closing) || inst.doc.status !== 'open') return false;
+  const lastMs = Date.parse(inst.log.at(-1)?.at ?? '');
+  if (!Number.isFinite(lastMs) || now - lastMs < idleMs) return false;
   const s = t.series[sid];
   if (!s || !s.single || archived(t, sid) || busy(sid)) return false;
   if (allowedOwners) {
-    const owner = ownerOf(sid).by?.toLowerCase();
+    const owner = ownerOf(sid, t).by?.toLowerCase();
     if (!owner || !allowedOwners.has(owner)) return false;
   }
-  if (inst.hole || (!ignoreClosing && inst.closing) || inst.doc.status !== 'open') return false;
-  if (debounce.has(inst.id) || waiting.has(inst) || starting.has(inst.id) || due(inst) || hasLoginHold(inst)) return false;
-  const w = wakes();
+  if (debounce.has(inst.id) || waiting.has(inst) || starting.has(inst.id)) return false;
   for (const k of Object.values(w.pending)) {
     if (k.target === inst.id || k.target === sid) return false;
   }
   for (const r of Object.values(w.requests)) {
     if (r.series === sid || r.inst === inst.id) return false;
   }
-  const last = inst.log.at(-1)?.at;
-  const lastMs = last ? Date.parse(last) : NaN;
-  if (!Number.isFinite(lastMs) || now - lastMs < idleMs) return false;
-  return true;
+  return !due(inst) && !hasLoginHold(inst);
 }
 
 const SKIP_SWEEP = Symbol('skip-sweep');
@@ -1371,12 +1390,12 @@ export async function sweepIdleUngrouped(
   const cfg = ungroupedGcConfig();
   if (process.env.RF_UNGROUPED_GC_OWNERS !== undefined && !cfg.enabled) return [];
   const allowedOwners = cfg.owners;
-  const t = tree(), bySeries = instancesBySeries(), pendingAudits = pendingBrowserAuditInsts(), closed: string[] = [];
+  const t = treeView(), w = wakesView(), bySeries = instancesBySeries(), pendingAudits = pendingBrowserAuditInsts(), closed: string[] = [];
   for (const [sid, s] of Object.entries(t.series)) {
     if (!s.single || archived(t, sid) || busy(sid)) continue;
     for (const inst of bySeries(sid)) {
       if (sweeping.has(inst.id) || pendingAudits.has(inst.id)) continue;
-      if (!isIdleUngroupedEligible(sid, inst, now, idleMs, allowedOwners)) continue;
+      if (!isIdleUngroupedEligible(sid, inst, now, idleMs, allowedOwners, false, t, w)) continue;
       sweeping.add(inst.id);
       try {
         await inst.close(AGENT, {
@@ -1415,7 +1434,7 @@ export const LEGACY_CUT: readonly string[] = ['its reach narrowed', 'an instance
 // every v2 wake carries an explicit boolean `request` marker; unmarked, stale,
 // unauthorized, or credential-broadening legacy wakes become `request: true`.
 export function migrateWakes() {
-  const w = wakes(), t = tree();
+  const w = wakes(), t = treeView();
   let changed = false;
   const legacy = w.version !== 2;
   for (const [id, raw] of Object.entries(w.pending)) {
@@ -1468,7 +1487,7 @@ export type ReapWait = Promise<unknown> | {
 export function recover(after?: ReapWait) {
   migrateWakes();
   // A deletion a restart cut is done: what's left of its folder goes.
-  const t = tree();
+  const t = treeView();
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => i.hole)) inst.clear();
   // Prune any pending wakes targeting instances that are already closed (including legacy abandoned).
   const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && i.doc.status === 'closed').map(i => i.id));
@@ -1530,7 +1549,7 @@ export function held(inst: Instance, login: string, who: string, ticked = true, 
 
 // An open instance whose run met its runner's expired login carries on when they sign in to it again, or stop using an expired key.
 changes.on('login', (email: string, id: string, name: string) => {
-  for (const sid of Object.keys(tree().series)) for (const inst of instances(sid).filter(i => i.doc.status === 'open' && ownerOf(i).by === email)) {
+  for (const sid of Object.keys(treeView().series)) for (const inst of instances(sid).filter(i => i.doc.status === 'open' && ownerOf(i).by === email)) {
     if (!held(inst, id, email, id !== 'openrouter')) continue;
     const hit = inst.log.findLast(e => e.op === 'expired' && !e.left && e.login === id && e.runner === email)!, run = inst.log.find(e => e.op === 'run' && e.run === hit.run);
     const lease = (hit.authority ?? run?.authority) as Authority;

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -2430,6 +2430,29 @@ test('GET /trace preserves multi-MB sessions and complete records at the sampled
     } finally { closeSync(fd); }
     assert.deepEqual((await json(`/api/instances/${inst}/trace`)).map(l => l.text), aligned ? ['head', 'tail-first', 'tail-second'] : ['head', 'tail-second']);
   }
+});
+
+test('GET /trace reads only what a session appended since, its tool results reaching their calls, and starts again on a new file', async () => {
+  const { openSync, writeSync, closeSync } = await import('node:fs');
+  const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'TraceGrows' }))).json();
+  const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'S' }))).json();
+  const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }))).json();
+  const sdir = join(instDir(inst), 'session'), path = join(sdir, '001.jsonl');
+  mkdirSync(sdir);
+  const user = (text: string) => JSON.stringify({ type: 'message', message: { role: 'user', content: text } }) + '\n';
+  const texts = async () => (await json(`/api/instances/${inst}/trace`)).map((l: { text: string; result?: string }) => l.result ? `${l.text} -> ${l.result}` : l.text);
+  writeFileSync(path, user('first') + user('second'));
+  assert.deepEqual(await texts(), ['first', 'second']);
+  appendFileSync(path, JSON.stringify({ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 't1', name: 'bash', arguments: { command: 'ls' } }] } }) + '\n' + user('half').slice(0, 10));
+  assert.deepEqual(await texts(), ['first', 'second', 'ls'], 'a line not yet ended waits for its newline');
+  appendFileSync(path, user('half').slice(10) + JSON.stringify({ type: 'message', message: { role: 'toolResult', toolCallId: 't1', content: [{ type: 'text', text: 'a.csv' }] } }) + '\n');
+  assert.deepEqual(await texts(), ['first', 'second', 'ls -> a.csv', 'half']);
+  const fd = openSync(path, 'r+');
+  try { writeSync(fd, user('FIRST'), 0); } finally { closeSync(fd); }
+  assert.deepEqual((await texts())[0], 'first', 'what was read already is not read again');
+  writeFileSync(`${path}.new`, user('replaced'));
+  renameSync(`${path}.new`, path);
+  assert.deepEqual(await texts(), ['replaced']);
 });
 
 test('updating company or workspace AGENTS.md replaces the file atomically without mutating an open descriptor', async () => {

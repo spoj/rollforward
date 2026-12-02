@@ -401,3 +401,16 @@ for (const task of [false, true]) for (const cut of [false, true]) {
     }
   });
 }
+
+test("dismissing notices tells the dismisser's pages alone, never every listener of the tree once a notice", t => {
+  const { dir, inst } = fixture(t);
+  const note = inst.append(by, 'comment', { text: 'Legacy note', thread: 'c2', informs: true });
+  const heard: string[] = [], seen: string[] = [];
+  const hear = (id: string) => heard.push(id), saw = (email: string, id: string) => seen.push(`${email} ${id}`);
+  changes.on('change', hear);
+  changes.on('seen', saw);
+  t.after(() => { changes.off('change', hear); changes.off('seen', saw); });
+  for (const notice of ['open', 'settled']) appendMessage(dir, { instance: inst.id }, { seq: note.seq, by, at, op: 'dismiss-note', on: note.seq, notice });
+  assert.deepEqual(heard, []);
+  assert.deepEqual(seen, [`${by} tree`, `${by} tree`]);
+});

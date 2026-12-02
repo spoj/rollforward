@@ -353,7 +353,9 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry):
   b.messages.push(m);
   indexMessage(b, m);
   p?.update(entry);
-  changes.emit('change', instanceMessage(entry) ? anchor.instance : 'tree');
+  // A notice dismissed changes what its person alone sees: their pages hear of it, not every listener of the tree, once a notice.
+  if (entry.op === 'dismiss-note') changes.emit('seen', entry.by, 'tree');
+  else changes.emit('change', instanceMessage(entry) ? anchor.instance : 'tree');
   return m;
 }
 

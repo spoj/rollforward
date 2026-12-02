@@ -126,7 +126,7 @@ Notes are informing messages at the series level (`nN`), kept as a neutral chron
 
 A note starts no run. Every run's first message neutrally includes the recent chronological tail of series notes (up to the latest 20 notes within ~8,000 characters, oldest to newest, each counted as shown: the newest note's text up to 8,000 characters and each earlier one's up to 2,000, and each one's attachment list up to about 2,000, so one long note never pushes out the notes before it; noting if older entries or extra attachments live in `../.notes/log.jsonl`), along with any legacy open instance notes, pending asks and proposals, and wakes. New series notes posted mid-run still steer into an active run (excluding notes posted by that run itself). An attachment with a historical SHA-256 pin appears in the prompt only if it is in the captured view and matches when read, within a 64 MiB hashing budget per prompt; legacy sibling-period `../<label>/(upload|working)/…` attachment paths are preserved as read-only history during migration without being accepted for new writes or listed in run prompts. The mounted history and ordinary file access do not change. Advice can change the run's method, not outputs, approvals, recipients or what leaves the series; the run tells the owner what it changed. If a series note asks for more than method advice, the agent puts it to the series owner with an ordinary `rf comment . --propose TEXT`.
 
-Series notes produce no *Waiting on you* or *Needs you* notices (only legacy instance-anchored `cN` notes retain open/settled FYI notices, with `POST /api/messages` `{"dismissAll":"settled"}` and `rf waiting --dismiss-settled`). `rf comment --mine` lists your own notes. The retired CLI verbs `rf note`, `rf say`, `rf ask`, `rf propose` and `rf withdraw` report how to rewrite the command, without executing it.
+Series notes produce no *Waiting on you* or *Needs you* notices (only legacy instance-anchored `cN` notes retain open/settled FYI notices, with `POST /api/messages` `{"dismissAll":"settled"}` and `rf waiting --dismiss-settled`; a dismissal refreshes only its person's own pages). `rf comment --mine` lists your own notes. The retired CLI verbs `rf note`, `rf say`, `rf ask`, `rf propose` and `rf withdraw` report how to rewrite the command, without executing it.
 
 ## Runs
 
@@ -206,7 +206,8 @@ Stored data is files on the host's disk (Storage v2), with no database. Each ser
           screen.json         the screen, read-only (legacy "abandoned" status maps to "closed" on read without rewriting)
           log.jsonl           projection of its messages and non-message events, in instance seq order
           session/            each run's Pi session, <time>_run-<n>-<random>.jsonl, which the audit shows
-                              (first 4 MiB and last 60 MiB of a file over 64 MiB, skipping partial or malformed records and lines over 8 MiB)
+                              (first 4 MiB and last 60 MiB of a file over 64 MiB, skipping partial or malformed records and lines over 8 MiB;
+                              the server keeps each smaller file's trace by inode and reads only what was appended since)
           names.tsv           the latest run's names: each instance in its reach, id<TAB>/work/<workspace>/<series>/<label>
           pylib.tsv           the series' .pylib as the latest run started: each file, path<TAB>size<TAB>change time, sorted
                               (\, tab, CR and LF escaped C-style; after 100,000 entries, a last line <TAB><TAB>the listing stops…)

@@ -4,6 +4,41 @@ import { appendMessage, noteEntries } from './message-store.ts';
 
 export const isPerson = (e: Entry) => e.by !== 'server' && e.by !== 'agent';
 
+// What answering, authority and standing look up in a log, made in one pass for each length of it, as a log only grows: each was a
+// scan of the whole log, for each entry of it (AGENTS.md). Its lists are in log order, which is seq order.
+export type LogIndex = {
+  byOp: Map<string, Entry[]>;
+  runs: Map<unknown, Entry[]>;
+  threads: Map<unknown, Entry[]>;
+  accepted: Map<string, number[]>;
+  memo: Map<string, unknown>;
+};
+const logIndexes = new WeakMap<readonly Entry[], { n: number; index: LogIndex }>();
+const add = <K, V>(map: Map<K, V[]>, k: K, v: V) => { const l = map.get(k); if (l) l.push(v); else map.set(k, [v]); };
+export function logIndex(log: readonly Entry[]): LogIndex {
+  const was = logIndexes.get(log);
+  if (was?.n === log.length) return was.index;
+  const index: LogIndex = { byOp: new Map(), runs: new Map(), threads: new Map(), accepted: new Map(), memo: new Map() };
+  for (const e of log) {
+    add(index.byOp, e.op, e);
+    if (e.op === 'run') add(index.runs, e.run, e);
+    add(index.threads, e.thread, e);
+    if (e.op === 'close' && Array.isArray(e.accepted)) for (const id of e.accepted) add(index.accepted, String(id), e.seq);
+  }
+  logIndexes.set(log, { n: log.length, index });
+  return index;
+}
+// The last of `list` at or before seq `upto`.
+export function lastUpTo(list: readonly Entry[] | undefined, upto: number): Entry | undefined {
+  if (!list) return undefined;
+  let lo = 0, hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].seq <= upto) lo = mid + 1; else hi = mid;
+  }
+  return list[lo - 1];
+}
+
 export function commentAt(log: Entry[], id: unknown): Entry | undefined {
   return log.find(e => e.op === 'comment' && `c${e.seq}` === id);
 }
@@ -18,13 +53,13 @@ function conflicts(a: Proof, b: Proof) {
 
 // A later boundary retires every proposal, including those made before authority was stamped. It does not establish their old authority.
 export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.length): Proof & { stale: boolean; explicit: boolean } {
-  const run = e.by === 'agent' && e.ask && e.run !== undefined
-    ? log.findLast(r => r.seq < e.seq && r.op === 'run' && r.run === e.run) : undefined;
+  const ix = logIndex(log), lines = ix.byOp.get('authority');
+  const run = e.by === 'agent' && e.ask && e.run !== undefined ? lastUpTo(ix.runs.get(e.run), e.seq - 1) : undefined;
   const lease = (run?.authority ?? {}) as Proof;
-  const line = log.findLast(r => r.seq < e.seq && r.op === 'authority');
+  const line = lastUpTo(lines, e.seq - 1);
   const crossed = !!run && !!line && run.seq < line.seq;
-  const boundary = (crossed ? log.findLast(r => r.seq < run.seq && r.op === 'authority') : line) as Proof | undefined;
-  const after = log.findLast(r => r.seq > e.seq && r.seq <= upto && r.op === 'authority') as Proof | undefined;
+  const boundary = (crossed ? lastUpTo(lines, run.seq - 1) : line) as Proof | undefined;
+  const last = lastUpTo(lines, upto), after = (last && last.seq > e.seq ? last : undefined) as Proof | undefined;
   const stamp: Proof = { owner: e.authorityOwner as Proof['owner'], epoch: e.authorityEpoch as Proof['epoch'] };
   const stampedEpoch = stamp.epoch ?? lease.epoch;
   const explicit = stampedEpoch !== undefined;
@@ -74,7 +109,7 @@ export function decidable(inst: Pick<Instance, 'id' | 'log' | 'copied'>, e: Entr
 function replyTarget(log: readonly Entry[], e: Entry) {
   const on = e.parent ?? e.on;
   return on !== undefined ? log[(on as number) - 1]
-    : log.findLast(x => x.seq < e.seq && x.op === 'comment' && x.thread === e.thread && x.by === 'agent');
+    : logIndex(log).threads.get(e.thread)?.findLast(x => x.seq < e.seq && x.op === 'comment' && x.by === 'agent');
 }
 
 function responds(log: readonly Entry[], c: Entry, e: Entry, owner?: string): boolean {
@@ -93,8 +128,9 @@ function responds(log: readonly Entry[], c: Entry, e: Entry, owner?: string): bo
 
 // A close accepts work without approving it; recorded verdicts and historical replies are read as of their own sequence.
 export function answered(log: readonly Entry[], c: Entry, upto = log.length, owner?: string): boolean {
-  return log.some(e => e.seq > c.seq && e.seq <= upto &&
-    (e.op === 'close' && (e.accepted as string[] | undefined)?.includes(`c${c.seq}`) || responds(log, c, e, owner)));
+  const ix = logIndex(log);
+  return !!ix.accepted.get(`c${c.seq}`)?.some(seq => seq > c.seq && seq <= upto)
+    || !!ix.threads.get(c.thread)?.some(e => e.seq > c.seq && e.seq <= upto && responds(log, c, e, owner));
 }
 
 export function answers(inst: History, e: Entry, current?: Current): Entry | undefined {

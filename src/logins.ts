@@ -7,6 +7,7 @@ import { asPerson, usersView, type User } from './auth.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent, type SeriesSettings } from './series.ts';
 import { seriesDir } from './store.ts';
 import service from './connections/service.ts';
+import { lastUpTo, logIndex } from './messages.ts';
 
 // Every login is personal: a person's sign-in to Microsoft 365, Databricks or a website, their opt-in to a deployment's service,
 // or their own OpenRouter key, which, `enabled`, their runs use in place of the server's (connections.ts), kept in .rf/people/<id>/. logins.json
@@ -96,7 +97,10 @@ const MADE = ['create', 'duplicate', 'takeover', 'assign'];
 const ranBy = (e: Entry) => e.op === 'assign' ? e.to as string : e.by;
 
 // Who ran an instance as an entry, by its seq, was made, as the page shows history and costs count runs.
-export const runnerAt = (log: Entry[], seq: number) => ranBy(log.findLast(e => e.seq < seq && MADE.includes(e.op))!);
+export const runnerAt = (log: Entry[], seq: number) => {
+  const ix = logIndex(log);
+  return ranBy(MADE.flatMap(op => lastUpTo(ix.byOp.get(op), seq - 1) ?? []).reduce((a, b) => (b.seq > a.seq ? b : a)));
+};
 
 export function ownerOf(inst: Instance | string, t?: Tree, settings?: SeriesSettings): { by: string; logins: string[]; epoch: number; workspace: string; consent?: SeriesConsent } {
   const sid = typeof inst === 'string' ? inst : inst.seriesId;

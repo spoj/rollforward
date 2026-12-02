@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { accessSync, closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type ReadStream } from 'node:fs';
+import { closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Dirent, type ReadStream } from 'node:fs';
+import { access, opendir, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { execFile, execFileSync } from 'node:child_process';
@@ -13,7 +14,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, treeView, fileView, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -32,7 +33,7 @@ import { openSeriesScripts, pushSeriesScripts, rollbackSeriesScripts, seriesScri
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
-import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isRetiring, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, wakes, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
+import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isRetiring, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -71,7 +72,7 @@ const authorityKey = (epoch: number, workspace: string) => `${epoch}:${workspace
 const authorityBoundaries = new Map(Object.entries(tree().series).map(([sid, s]) => [sid, authorityKey(seriesSettings(seriesDir(sid)).epoch, s.workspace)]));
 changes.on('change', (id: string, actor?: string) => {
   if (id !== 'tree') return;
-  const t = tree();
+  const t = treeView();
   for (const [sid, s] of Object.entries(t.series)) {
     const settings = seriesSettings(seriesDir(sid)), next = authorityKey(settings.epoch, s.workspace), previous = authorityBoundaries.get(sid);
     authorityBoundaries.set(sid, next);
@@ -265,10 +266,14 @@ function watched(me: Me, id: string, site: string): { browsers: Browsers; id: st
   return { browsers: a!.browsers!, id: b };
 }
 
+// What waits in an open instance, which each listing and /api/status ask of every one: made again only once its log, its copy
+// point, its series' settings, its owner's reading of it or its run's change.
+const waited = new Map<string, { key: string; value: { who: string; e: Entry }[] }>();
 function waits(inst: Instance, workspace: string, settings = seriesSettings(inst.series())): { who: string; e: Entry }[] {
   if (inst.doc.status !== 'open') return [];
-  const by = settings.owner ?? '', a = active.get(inst.seriesId);
-  return waitsOn(inst, by, seen(by).at[inst.id] ?? 0, a?.inst === inst ? a.seen : 0, { epoch: settings.epoch, workspace });
+  const by = settings.owner ?? '', a = active.get(inst.seriesId), opened = seen(by).at[inst.id] ?? 0, runSeen = a?.inst === inst ? a.seen : 0;
+  const key = `${inst.log.length}:${inst.copied}:${settingsKey(settings)}:${workspace}:${opened}:${runSeen}`;
+  return memo('waits', waited, inst.id, key, () => waitsOn(inst, by, opened, runSeen, { epoch: settings.epoch, workspace }));
 }
 
 function asked(r: Request): string | null {
@@ -294,16 +299,16 @@ function guard(before: string[], after: string[], force: unknown) {
 const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string }[]; owner: string; acted: string[]; cost: number; estimated: boolean; outcomes: number; otherOutcomes: string[] }>();
 function owner(inst: Instance) {
   const r = ownerOf(inst), offers = logins(r.by).flatMap(l => l.offers);
-  return { ...r, name: users()[r.by]?.name ?? r.by, since: seriesSettings(inst.series()).since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
+  return { ...r, name: usersView()[r.by]?.name ?? r.by, since: seriesSettings(inst.series()).since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
 }
 
 // Whom the page names: whoever has signed in, by their Entra name, as colleagues see each other in the directory; and the Entra
 // groups in the workspaces `me` sees, by the labels their owners write, which may say more about a team than its members would.
 function names(me: Me) {
-  const t = tree(), seen = Object.values(t.workspaces).filter(w => canSee(me, w));
+  const t = treeView(), seen = Object.values(t.workspaces).filter(w => canSee(me, w));
   return {
     ...Object.fromEntries(Object.entries(t.groups ?? {}).filter(([g]) => seen.some(w => everyone(w).includes(g)))),
-    ...Object.fromEntries(Object.entries(users()).filter(([, u]) => u.name).map(([email, u]) => [email, u.name])),
+    ...Object.fromEntries(Object.entries(usersView()).filter(([, u]) => u.name).map(([email, u]) => [email, u.name])),
   };
 }
 
@@ -321,7 +326,7 @@ const estimatedOf = (i: Instance) => i.log.slice(i.log.findLastIndex(e => e.op =
 // changes, not once per instance per request.
 const settingsKeys = new WeakMap<object, string>();
 const settingsKey = (s: Readonly<SeriesSettings>) => { let k = settingsKeys.get(s); if (k === undefined) settingsKeys.set(s, k = JSON.stringify(s)); return k; };
-function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
+function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
   const email = me.email, by = settings.owner ?? '';
   const key = `${i.log.length}:${i.doc.rev}:${settingsKey(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
   const news = i.log.findLast(e => e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)), s = seen(email);
@@ -345,10 +350,23 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakes(), settings 
   };
 }
 
+// Each instance's browser entries naming the hosts its pages were refused, kept up as its log grows, as /api/status asks for every
+// instance's.
+const refusals = new WeakMap<Instance, { log: Entry[]; n: number; list: Entry[] }>();
+function refusalsOf(i: Instance): Entry[] {
+  let r = refusals.get(i);
+  if (r?.log !== i.log || r.n > i.log.length) refusals.set(i, r = { log: i.log, n: 0, list: [] });
+  for (; r.n < i.log.length; r.n++) {
+    const e = i.log[r.n];
+    if (e.op === 'browser' && e.hosts && typeof e.login === 'string' && e.login) r.list.push(e);
+  }
+  return r.list;
+}
+
 // Only admins decide hosts: those rated high or internal, with why, for a week, globally deduplicated per (login, site, host).
 function refusedHosts(me: Me) {
   if (me.role !== 'admin') return [];
-  const t = tree(), bySeries = instancesBySeries(), siteCache = new Map<string, ReturnType<typeof websitesOf>>();
+  const t = treeView(), bySeries = instancesBySeries(), siteCache = new Map<string, ReturnType<typeof websitesOf>>();
   const sitesFor = (login: string) => {
     let s = siteCache.get(login);
     if (!s) siteCache.set(login, s = websitesOf(login));
@@ -360,18 +378,18 @@ function refusedHosts(me: Me) {
     for (const [sid, s] of Object.entries(t.series)) {
       if (s.workspace !== wid || s.archived) continue;
       for (const i of bySeries(sid)) {
-        for (const e of i.log) {
-          if (e.op !== 'browser' || !e.hosts || !fresh(e.at) || typeof e.login !== 'string' || !e.login) continue;
-          const site = e.site as string, siteObj = sitesFor(e.login)[site];
+        for (const e of refusalsOf(i)) {
+          if (!fresh(e.at)) continue;
+          const login = e.login as string, site = e.site as string, siteObj = sitesFor(login)[site];
           if (!siteObj) continue;
           const ts = Date.parse(e.at) || 0;
           if (typeof e.siteId === 'string' ? siteIdentity(siteObj) !== e.siteId : (siteObj.added && ts < (Date.parse(siteObj.added) || 0))) continue;
           const checks = siteObj.checks ?? {};
-          const hosts = unreached(e.login, site, Object.keys(e.hosts as Record<string, number>)).filter(h => Object.hasOwn(checks, h) && ['high', 'internal'].includes(checks[h].verdict));
+          const hosts = unreached(login, site, Object.keys(e.hosts as Record<string, number>)).filter(h => Object.hasOwn(checks, h) && ['high', 'internal'].includes(checks[h].verdict));
           for (const h of hosts) {
             const n = Math.max(1, Number((e.hosts as Record<string, number>)[h]) || 1), rev = siteIdentity(siteObj);
-            const key = `${e.login}\0${site}\0${h}`, prev = byHost.get(key);
-            if (!prev) byHost.set(key, { login: e.login, site, host: h, count: n, at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}`, why: checks[h].why, rev });
+            const key = `${login}\0${site}\0${h}`, prev = byHost.get(key);
+            if (!prev) byHost.set(key, { login, site, host: h, count: n, at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}`, why: checks[h].why, rev });
             else {
               prev.count += n;
               if (ts > prev.t || (ts === prev.t && (e.run as number) >= prev.run)) {
@@ -413,7 +431,7 @@ function grouped(w8: Wakes8) {
   return g;
 }
 
-function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakes()) {
+function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakesView()) {
   const instById = new Map(labels(sid).map(l => [l.id, l.label])), byTarget = grouped(w8).byTarget;
   const schedules = [sid, ...instById.keys()].flatMap(target => byTarget.get(target) ?? [])
     .filter(([, k]) => k.request === false)
@@ -440,7 +458,7 @@ function seriesOf(t: Tree) {
 }
 
 function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: Record<string, User>; instancesOf: ReturnType<typeof instancesBySeries>; settingsOf: (sid: string) => SeriesSettings }) {
-  const t = shared?.t ?? treeView(), w8 = shared?.w8 ?? wakes(), wakesFor = wakesByTarget(w8), us = shared?.us ?? usersView(), instancesOf = shared?.instancesOf ?? instancesBySeries(), settingsOf = shared?.settingsOf ?? ((sid: string) => seriesSettings(seriesDir(sid))), open = proposals(t), granted = visible(me).filter(g => ['pending', 'approved'].includes(g.state)), byName = (a: [string, { name: string }], b: [string, { name: string }]) => a[1].name.localeCompare(b[1].name);
+  const t = shared?.t ?? treeView(), w8 = shared?.w8 ?? wakesView(), wakesFor = wakesByTarget(w8), us = shared?.us ?? usersView(), instancesOf = shared?.instancesOf ?? instancesBySeries(), settingsOf = shared?.settingsOf ?? ((sid: string) => seriesSettings(seriesDir(sid))), open = proposals(t), granted = visible(me).filter(g => ['pending', 'approved'].includes(g.state)), byName = (a: [string, { name: string }], b: [string, { name: string }]) => a[1].name.localeCompare(b[1].name);
   return Object.entries(t.workspaces).filter(([, w]) => canSee(me, w)).sort(byName).map(([id, w]) => {
     const series = (seriesOf(t).get(id) ?? []).map(([sid, s]) => {
       const settings = settingsOf(sid), { owner, consent, epoch, since } = settings, person = owner && asPerson(owner, us[owner]);
@@ -592,7 +610,7 @@ function runsOf(i: Instance, since = ''): (RunRow | WakeCheckRow)[] {
 
 // Every run in what `me` sees, started since `since`, by where it ran.
 function runs(me: Me, since: string) {
-  const t = tree();
+  const t = treeView();
   const visible = Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace]));
   const visibleIds = new Set(visible.map(([sid]) => sid));
   const instRuns = visible.flatMap(([sid]) => instances(sid).flatMap(i => runsOf(i, since).map(r => ({ path: `${named(t, sid)}/${i.label}`, ...r }))));
@@ -610,7 +628,7 @@ function runs(me: Me, since: string) {
 // What people and the agent said, what people uploaded, closed and deleted, and each run's failure, per instance `me` sees, since
 // `since`.
 function activity(me: Me, since: string) {
-  const t = tree();
+  const t = treeView();
   return Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace])).flatMap(([sid]) => instances(sid).map(i => ({
     path: `${named(t, sid)}/${i.label}`,
     entries: i.log.filter(e => e.at >= since && ((e.op === 'done' && e.error) || e.op === 'comment' || (isPerson(e) && ['upload', 'close', 'abandon', 'delete'].includes(e.op)))).map(e => ({
@@ -629,7 +647,7 @@ async function costs(me: Me, since: string, tz: string) {
     throw new HttpError(400, `invalid timezone: ${tz}`);
   }
   const dayOf = (iso: string) => fmt.format(new Date(iso));
-  const t = tree(), records = syncCosts(), isAdmin = me.role === 'admin';
+  const t = treeView(), records = syncCosts(), isAdmin = me.role === 'admin';
   type DayRun = { at: string; path: string; workspace: string; series: string; run: number; person: string; outcome: string; failure: string | null; cost: number; estimated?: true; key?: 'own' | 'shared' };
   type ServerItem = { kind: 'website-check' | 'try'; site?: string; person: string; calls: number; cost: number; estimated?: true };
   type DayEntry = {
@@ -738,7 +756,7 @@ async function costs(me: Me, since: string, tz: string) {
 
 async function status(me: Me) {
   const k = !verifyOnly && me.role === 'admin' ? await keyStatus() : null;
-  const t = treeView(), w8 = wakes(), us = usersView(), instancesOf = instancesBySeries(), path = (i: Instance) => `${named(t, i.seriesId)}/${i.label}`;
+  const t = treeView(), w8 = wakesView(), us = usersView(), instancesOf = instancesBySeries(), path = (i: Instance) => `${named(t, i.seriesId)}/${i.label}`;
   const settingsCache = new Map<string, SeriesSettings>();
   const settingsOf = (sid: string) => { let s = settingsCache.get(sid); if (!s) settingsCache.set(sid, s = seriesSettings(seriesDir(sid))); return s; };
   const listed = listing(me, { t, w8, us, instancesOf, settingsOf });
@@ -816,63 +834,118 @@ function* jsonlLines(dir: string, name: string): Generator<string> {
   } finally { closeSync(fd); }
 }
 
+type TraceLine = { kind: string; text: string; at?: string; result?: string; lines?: number; error?: boolean };
+type Session = { ino: number; end: number; out: TraceLine[]; calls: Map<string, TraceLine> };
+
+function traced(s: Pick<Session, 'out' | 'calls'>, line: string) {
+  let e;
+  try { e = JSON.parse(line); } catch { return; }
+  if (e?.type !== 'message' || !e.message || typeof e.message !== 'object') return;
+  const m = e.message, { out, calls } = s;
+  if (m.role === 'user') out.push({ kind: 'user', at: e.timestamp, text: typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.map((b: { text?: unknown }) => typeof b?.text === 'string' ? b.text : '').join('') : '' });
+  if (m.role === 'assistant' && Array.isArray(m.content)) for (const b of m.content) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) out.push({ kind: 'say', at: e.timestamp, text: b.text });
+    if (b.type === 'toolCall' && typeof b.name === 'string') {
+      const args = b.arguments && typeof b.arguments === 'object' ? b.arguments : {};
+      out.push({ kind: b.name, at: e.timestamp, text: typeof args.command === 'string' ? args.command : typeof args.path === 'string' ? args.path : JSON.stringify(args) });
+      if (typeof b.id === 'string') calls.set(b.id, out.at(-1)!);
+    }
+  }
+  if (m.role === 'toolResult') {
+    const hit = typeof m.toolCallId === 'string' ? calls.get(m.toolCallId) : undefined;
+    if (!hit) return;
+    const text = Array.isArray(m.content) ? m.content.map((b: { text?: unknown }) => typeof b?.text === 'string' ? b.text : '').join('') : '';
+    Object.assign(hit, { result: text.slice(0, 4000), lines: text.trimEnd().split('\n').length, error: !!m.isError });
+  }
+}
+
+// A session's trace, kept by its file's inode and the bytes read of it, as a page polls it through a run: what a session appends is
+// all that is read again. One over 64 MiB, which jsonlLines() samples, is read whole each time; a line a restart cut left half
+// written is skipped, as Pi skips it, and one not yet ended waits for its newline.
+const sessions = new WeakMap<Instance, Map<string, Session>>();
+function sessionTrace(inst: Instance, kept: Map<string, Session>, f: string): TraceLine[] {
+  const rel = `session/${f}`, fd = openFile(inst.dir, rel);
+  if (fd === undefined) return [];
+  try {
+    const { ino, size } = fstatSync(fd), maxLine = 8 << 20;
+    if (size > 64 << 20) {
+      kept.delete(f);
+      const whole = { out: [], calls: new Map() };
+      for (const line of jsonlLines(inst.dir, rel)) traced(whole, line);
+      return whole.out;
+    }
+    let s = kept.get(f);
+    if (!s || s.ino !== ino || size < s.end) kept.set(f, s = { ino, end: 0, out: [], calls: new Map() });
+    const buf = Buffer.allocUnsafe(65536);
+    let carry: Buffer[] = [], carried = 0, drop = false;
+    for (let pos = s.end; pos < size;) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+      if (!n) break;
+      let from = 0;
+      for (let nl; (nl = buf.indexOf(10, from)) !== -1 && nl < n; from = nl + 1) {
+        if (!drop && carried + nl - from <= maxLine) {
+          const line = Buffer.concat([...carry, buf.subarray(from, nl)]).toString('utf8');
+          if (line) traced(s, line);
+        }
+        carry = [];
+        carried = 0;
+        drop = false;
+        s.end = pos + nl + 1;
+      }
+      if (from < n && !drop) {
+        if (carried + n - from > maxLine) { carry = []; carried = 0; drop = true; }
+        else { carry.push(Buffer.from(buf.subarray(from, n))); carried += n - from; }
+      }
+      pos += n;
+    }
+    return s.out;
+  } finally { closeSync(fd); }
+}
+
 function trace(inst: Instance) {
   const dir = join(inst.dir, 'session');
   if (inst.doc.status === 'deleted' || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
-  type Line = { kind: string; text: string; at?: string; result?: string; lines?: number; error?: boolean };
-  const out: Line[] = [], calls = new Map<string, Line>();
-  for (const f of readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort()) {
-    // A line a restart cut left half written is skipped, as Pi skips it.
-    for (const line of jsonlLines(inst.dir, `session/${f}`)) {
-      let e;
-      try { e = JSON.parse(line); } catch { continue; }
-      if (e?.type !== 'message' || !e.message || typeof e.message !== 'object') continue;
-      const m = e.message;
-      if (m.role === 'user') out.push({ kind: 'user', at: e.timestamp, text: typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.map((b: { text?: unknown }) => typeof b?.text === 'string' ? b.text : '').join('') : '' });
-      if (m.role === 'assistant' && Array.isArray(m.content)) for (const b of m.content) {
-        if (!b || typeof b !== 'object') continue;
-        if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) out.push({ kind: 'say', at: e.timestamp, text: b.text });
-        if (b.type === 'toolCall' && typeof b.name === 'string') {
-          const args = b.arguments && typeof b.arguments === 'object' ? b.arguments : {};
-          out.push({ kind: b.name, at: e.timestamp, text: typeof args.command === 'string' ? args.command : typeof args.path === 'string' ? args.path : JSON.stringify(args) });
-          if (typeof b.id === 'string') calls.set(b.id, out.at(-1)!);
-        }
-      }
-      if (m.role === 'toolResult') {
-        const hit = typeof m.toolCallId === 'string' ? calls.get(m.toolCallId) : undefined;
-        if (!hit) continue;
-        const text = Array.isArray(m.content) ? m.content.map((b: { text?: unknown }) => typeof b?.text === 'string' ? b.text : '').join('') : '';
-        Object.assign(hit, { result: text.slice(0, 4000), lines: text.trimEnd().split('\n').length, error: !!m.isError });
-      }
-    }
-  }
-  return out;
+  const files = readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort();
+  let kept = sessions.get(inst);
+  if (!kept) sessions.set(inst, kept = new Map());
+  for (const f of kept.keys()) if (!files.includes(f)) kept.delete(f);
+  return files.flatMap(f => sessionTrace(inst, kept, f));
 }
 
 // Files by hand, never into a link: a run may have made links anywhere in working/. Nothing named as git takes a .git, such as the
 // instance's history or a run's .GIT/, which is one on a disk that ignores case, is copied.
-function walk(dir: string): string[] {
-  let entries: Dirent[];
-  try { entries = readdirSync(dir, { withFileTypes: true }); }
+// Asynchronous, as an instance's working/ may hold tens of thousands of files, which no other request should wait for.
+async function walk(dir: string): Promise<string[]> {
+  let entries: Dir;
+  try { entries = await opendir(dir); }
   catch (e) { if (['EACCES', 'ENOENT'].includes((e as NodeJS.ErrnoException).code!)) return []; throw e; }
-  return entries.filter(d => existsSync(join(dir, d.name))).flatMap(d => refused(d.name, false) ? [] : d.isDirectory() ? walk(join(dir, d.name)) : d.isFile() ? [join(dir, d.name)] : []);
+  const out: string[] = [], listed: Dirent[] = [];
+  for await (const d of entries) listed.push(d);
+  // In readdir's order, its names' bytes'.
+  for (const d of listed.sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)))) {
+    if (refused(d.name, false)) continue;
+    if (d.isDirectory()) out.push(...await walk(join(dir, d.name)));
+    else if (d.isFile()) out.push(join(dir, d.name));
+  }
+  return out;
 }
 
 // What rf pull copies: every file under `path` that `me` sees, in the layout runs see (workspace/series/label/ and the instance's own
 // files), with its size and time; the AGENTS.md files whole, and each instance file at its /files address.
-function pullable(me: Me, path: string) {
-  const t = tree(), out: { path: string; size: number; mtime: string; url?: string; text?: string }[] = [];
+async function pullable(me: Me, path: string) {
+  const t = treeView(), out: { path: string; size: number; mtime: string; url?: string; text?: string }[] = [];
   // A name that isn't UTF-8, as unzipping an old archive leaves, reads back as another name, which no file has: it is left out.
-  const add = (at: string, file: string, more: { url?: string; text?: string }) => {
-    const st = statSync(file, { throwIfNoEntry: false });
+  const add = async (at: string, file: string, more: { url?: string; text?: string }) => {
+    const st = await stat(file).catch(() => undefined);
     if (!st) return;
-    if (more.url) try { accessSync(file, constants.R_OK); } catch { return; }
+    if (more.url) try { await access(file, constants.R_OK); } catch { return; }
     out.push({ path: at, size: more.text === undefined ? st.size : Buffer.byteLength(more.text), mtime: st.mtime.toISOString(), ...more });
   };
   const near = (at: string) => !path || at === path || at.startsWith(path + '/') || path.startsWith(at + '/');
-  if (existsSync(agentsFile())) add('AGENTS.md', agentsFile(), { text: text(agentsFile()) });
+  if (existsSync(agentsFile())) await add('AGENTS.md', agentsFile(), { text: text(agentsFile()) });
   for (const [wid, w] of Object.entries(t.workspaces).filter(([, w]) => canSee(me, w))) {
-    if (existsSync(agentsFile(wid))) add(`${w.name}/AGENTS.md`, agentsFile(wid), { text: text(agentsFile(wid)) });
+    if (existsSync(agentsFile(wid))) await add(`${w.name}/AGENTS.md`, agentsFile(wid), { text: text(agentsFile(wid)) });
     for (const [sid, s] of Object.entries(t.series).filter(([, s]) => s.workspace === wid)) {
       const periods = instances(sid), liveLabels = new Set(periods.filter(i => !i.hole).map(i => i.label));
       for (const inst of periods) {
@@ -881,10 +954,10 @@ function pullable(me: Me, path: string) {
         if (!near(at)) continue;
         inst.syncLog();
         if (inst.hole) {
-          add(`${at}/instance.json`, join(dir, 'instance.json'), { text: text(join(dir, 'instance.json')) });
-          add(`${at}/screen.json`, join(dir, 'screen.json'), { text: JSON.stringify(inst.doc) });
-          add(`${at}/log.jsonl`, join(dir, 'log.jsonl'), { text: JSON.stringify(inst.log[0]) + '\n' });
-        } else for (const f of walk(dir)) add(`${at}/${relative(dir, f).split(sep).join('/')}`, f, { url: `/files/${inst.id}/${relative(dir, f).split(sep).map(encodeURIComponent).join('/')}` });
+          await add(`${at}/instance.json`, join(dir, 'instance.json'), { text: text(join(dir, 'instance.json')) });
+          await add(`${at}/screen.json`, join(dir, 'screen.json'), { text: JSON.stringify(inst.doc) });
+          await add(`${at}/log.jsonl`, join(dir, 'log.jsonl'), { text: JSON.stringify(inst.log[0]) + '\n' });
+        } else for (const f of await walk(dir)) await add(`${at}/${relative(dir, f).split(sep).join('/')}`, f, { url: `/files/${inst.id}/${relative(dir, f).split(sep).map(encodeURIComponent).join('/')}` });
       }
     }
   }
@@ -1042,7 +1115,8 @@ async function file(me: Me, res: ServerResponse, url: URL, preview: boolean) {
   const rel = rest.join('/');
   if (posix.normalize(rel) !== rel || rel.split('/').includes('..')) throw new HttpError(400, 'bad path');
   const inst = instance(id);
-  mustSee(me, tree().workspaces[tree().series[inst.seriesId].workspace]);
+  const t = treeView();
+  mustSee(me, t.workspaces[t.series[inst.seriesId].workspace]);
   if (inst.doc.status === 'deleted') throw new HttpError(404, 'the instance was deleted');
   if (rel === 'log.jsonl') inst.syncLog();
   const pin = url.searchParams.get('sha256');
@@ -1852,7 +1926,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst, i.file!)])));
     const prev = await previous(inst, items, itemSums);
     if (!verifyOnly) see(by, inst.id, inst.log.at(-1)!.seq);
-    const liveTree = tree(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
+    const liveTree = treeView(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
     const openNow = inst.doc.status === 'open';
     const who = owner(inst), current = { ...who, workspace: s.workspace };
     const stOf = standingOf(inst), said = new Map(inst.log.flatMap(e => { const st = stOf(e); return st ? [[e.seq, st.word]] : []; }));
@@ -2571,13 +2645,13 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (url.pathname === '/api/events') events(me, req, res, url.searchParams.get('v') === '2');
     else if (url.pathname === '/api') send(res, 200, listing(me));
-    else if (url.pathname === '/api/files') send(res, 200, pullable(me, url.searchParams.get('path') ?? ''));
+    else if (url.pathname === '/api/files') send(res, 200, await pullable(me, url.searchParams.get('path') ?? ''));
     else if (url.pathname === '/api/runs') send(res, 200, runs(me, url.searchParams.get('since') ?? ''));
     else if (url.pathname === '/api/costs') send(res, 200, await costs(me, url.searchParams.get('since') ?? '', url.searchParams.get('tz') ?? ''));
     else if (url.pathname === '/api/activity') send(res, 200, activity(me, url.searchParams.get('since') ?? ''));
     else if (url.pathname === '/api/status') send(res, 200, await status(me));
     else if (req.method === 'GET' && url.pathname === '/api/messages' && url.searchParams.get('mine') === '1') {
-      const t = tree(), periods = instancesBySeries();
+      const t = treeView(), periods = instancesBySeries();
       send(res, 200, Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace])).flatMap(([id]) =>
         seriesConversation(id, periods(id)).notes.filter(n => n.by === me.email).map(n => ({ ...n, path: `${named(t, id)}${n.anchor ? `/${n.anchor.label}` : ''}` }))));
     }
