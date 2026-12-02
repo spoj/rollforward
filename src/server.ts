@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Dirent, type ReadStream } from 'node:fs';
 import { access, opendir, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -13,7 +14,7 @@ import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
-import { asPerson, usersView, authenticate, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
+import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
 import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
@@ -41,7 +42,9 @@ checkTheme();
 // The release this checkout is at, as git describes it; an image built without .git has none.
 const version = existsSync(join(app, '.git')) ? execFileSync('git', ['describe', '--tags', '--always'], { cwd: app, encoding: 'utf8' }).trim() : null;
 const exec = promisify(execFile);
-const port = Number(process.argv[3] ?? 8780);
+const rawPort = process.argv[3];
+const port = rawPort === undefined ? 8780 : /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN;
+if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`PORT must be an integer 0..65535, not ${JSON.stringify(rawPort)}`);
 const verifyOnly = process.argv[4] === '--verify-only';
 if (process.argv[4] !== undefined && (!verifyOnly || process.argv.length !== 5)) throw new Error('usage: node src/server.ts DATA_ROOT PORT [--verify-only]');
 const host = verifyOnly ? '127.0.0.1' : process.env.RF_HOST ?? '127.0.0.1';
@@ -127,7 +130,7 @@ function freeName(t: Tree, ws: string, name: string): string {
   return n;
 }
 
-checkConfig();
+checkConfig(port);
 if (!verifyOnly) {
   const retirementOps = new Set(['call', 'done', 'commit', 'browser', 'browsers', 'shot', 'egress', 'expired']);
   for (const [sid, s] of Object.entries(tree().series)) {
@@ -2441,7 +2444,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     const url = new URL(req.url!, 'http://x');
     if (verifyOnly) {
       const p = url.pathname;
-      if (req.method !== 'GET' || p === redirectPath && url.searchParams.has('state') ||
+      if (req.method !== 'GET' || p === redirectPath() && url.searchParams.has('state') ||
         !(['/', '/me', '/logins', '/brand/logo', '/guide', '/api', '/api/events', '/api/status', '/api/files', '/api/runs', '/api/activity', '/api/messages'].includes(p)
           || /^\/(?:css\/|files\/|api\/series\/[\w-]+\/files\/)/.test(p)
           || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace))?|series\/[\w-]+\/notes)$/.test(p)))
@@ -2792,7 +2795,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
 server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => socket.destroy());
   if (verifyOnly) return socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
-  const me = req.headers.origin === new URL(process.env.RF_PUBLIC_URL!).origin ? session(req) : null, path = URL.parse(req.url!, 'http://x')?.pathname ?? '';
+  const me = req.headers.origin === publicOrigin() ? session(req) : null, path = URL.parse(req.url!, 'http://x')?.pathname ?? '';
   const signIn = /^\/signins\/(\w+)\/(view\/(?:watch|drive))$/.exec(path), run = /^\/runs\/(\w+)\/([a-z0-9-]+)\/view\/(watch|drive)$/.exec(path);
   let to;
   if (me && signIn && (isSignIn(me.email, signIn[1]) || can(me, 'vpn') && isVpnSignIn(me.email, signIn[1]))) {
@@ -2850,7 +2853,10 @@ process.on('SIGTERM', async () => {
   process.exit();
 });
 server.listen(port, host, () => {
-  if (verifyOnly) return console.log(`rollforward on http://${host}:${port}, data in ${root} (verification only)`);
+  const boundPort = (server.address() as AddressInfo).port;
+  if (port === 0) bindPublicOriginPort(boundPort);
+  const displayHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  if (verifyOnly) return console.log(`rollforward on http://${displayHost}:${boundPort}, data in ${root} (verification only)`);
   startIndexing();
   startWaking(browserReap);
   // Each minute's sweep starts the turns due, without waiting for an earlier sweep's still going (browsers.ts keepAlive()).
@@ -2865,5 +2871,5 @@ server.listen(port, host, () => {
   const midnight = () => setTimeout(() => { if (process.env.OPENROUTER_API_KEY) refreshKeys(); midnight(); }, 86_400_000 - (Date.now() % 86_400_000) + 30_000).unref();
   midnight();
   checkLogins(connections().map(loginOf).flatMap(l => l.scope ? [l] : []));
-  console.log(`rollforward on http://${host}:${port}, data in ${root}${process.env.RF_TODAY ? `, skills take today as ${process.env.RF_TODAY} (RF_TODAY)` : ''}`);
+  console.log(`rollforward on http://${displayHost}:${boundPort}, data in ${root}${process.env.RF_TODAY ? `, skills take today as ${process.env.RF_TODAY} (RF_TODAY)` : ''}`);
 });

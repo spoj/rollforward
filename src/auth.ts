@@ -29,13 +29,116 @@ export const can = (me: Me, cap: string) => (cap !== 'vpn' || !!process.env.RF_T
 const env = process.env;
 const oidc = {
   issuer: env.RF_OIDC_ISSUER?.replace(/\/$/, ''), clientId: env.RF_OIDC_CLIENT_ID ?? '', clientSecret: env.RF_OIDC_CLIENT_SECRET ?? '',
-  scopes: env.RF_OIDC_SCOPES ?? 'openid profile email', publicUrl: (env.RF_PUBLIC_URL ?? '').replace(/\/$/, ''),
-  // Where Microsoft sends people back, exactly as the app registers it. Without a client secret the app is a public client, and the
-  // code is redeemed with its PKCE verifier alone.
-  redirect: '',
+  scopes: env.RF_OIDC_SCOPES ?? 'openid profile email',
 };
-oidc.redirect = env.RF_OIDC_REDIRECT_URI ?? `${oidc.publicUrl}/auth/callback`;
-export const redirectPath = URL.canParse(oidc.redirect) ? new URL(oidc.redirect).pathname : '/auth/callback';
+
+export type PublicOriginConfig = {
+  publicUrl: string;
+  origin: string;
+  redirect: string;
+  redirectPath: string;
+  secure: boolean;
+  pendingPort: boolean;
+};
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const EPHEMERAL_LOOPBACK_RE = /^(http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])):0(?=$|[/?#])/i;
+
+function inspectOriginUrl(raw: string, label: string, requestedPort: number | undefined, boundPort: number | undefined): { value: string; url: URL; pendingPort: boolean } {
+  if (!URL.canParse(raw)) throw new Error(`${label} must be a valid http:// or https:// URL`);
+  const url = new URL(raw);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`${label} must use http:// or https://`);
+  if (url.port === '0') {
+    const eligible = url.protocol === 'http:' && !url.username && !url.password
+      && LOOPBACK_HOSTS.has(url.hostname.toLowerCase()) && EPHEMERAL_LOOPBACK_RE.test(raw);
+    if (!eligible) {
+      throw new Error(`${label} port :0 is only allowed for plain http loopback addresses (127.0.0.1, localhost, [::1]) without userinfo`);
+    }
+    if (requestedPort !== 0) {
+      throw new Error(`${label} port :0 requires PORT=0`);
+    }
+    if (boundPort !== undefined) {
+      if (!Number.isInteger(boundPort) || boundPort < 1 || boundPort > 65535) {
+        throw new Error(`bound port must be an integer 1..65535, not ${boundPort}`);
+      }
+      const value = raw.replace(EPHEMERAL_LOOPBACK_RE, `$1:${boundPort}`);
+      return { value, url: new URL(value), pendingPort: false };
+    }
+    return { value: raw, url, pendingPort: true };
+  }
+  return { value: raw, url, pendingPort: false };
+}
+
+// Resolves RF_PUBLIC_URL and RF_OIDC_REDIRECT_URI into a unified config separating the normalized WebSocket origin
+// from the exact OIDC redirect_uri string (preserving trailing slashes). Ephemeral :0 expansion is strictly scoped
+// to explicit plain-HTTP loopback URLs when CLI PORT=0.
+export function resolvePublicOriginConfig(
+  rawPublicUrl: string | undefined,
+  rawRedirectUri: string | undefined,
+  opts: { requestedPort?: number; boundPort?: number } = {},
+): PublicOriginConfig {
+  if (typeof rawPublicUrl !== 'string' || !rawPublicUrl) {
+    throw new Error('RF_PUBLIC_URL must be a valid http:// or https:// URL');
+  }
+  const pub = inspectOriginUrl(rawPublicUrl, 'RF_PUBLIC_URL', opts.requestedPort, opts.boundPort);
+  const publicUrl = pub.value.replace(/\/$/, '');
+  if (rawRedirectUri !== undefined) {
+    const red = inspectOriginUrl(rawRedirectUri, 'RF_OIDC_REDIRECT_URI', opts.requestedPort, opts.boundPort);
+    return {
+      publicUrl,
+      origin: pub.url.origin,
+      redirect: red.value,
+      redirectPath: red.url.pathname,
+      secure: pub.url.protocol === 'https:',
+      pendingPort: pub.pendingPort || red.pendingPort,
+    };
+  }
+  const redirect = `${publicUrl}/auth/callback`;
+  return {
+    publicUrl,
+    origin: pub.url.origin,
+    redirect,
+    redirectPath: new URL(redirect).pathname,
+    secure: pub.url.protocol === 'https:',
+    pendingPort: pub.pendingPort,
+  };
+}
+
+const rawPublicUrl = env.RF_PUBLIC_URL;
+const rawRedirectUri = env.RF_OIDC_REDIRECT_URI;
+let originConfig: PublicOriginConfig | undefined;
+let originConfigError: Error | undefined;
+if (rawPublicUrl) {
+  try {
+    originConfig = resolvePublicOriginConfig(rawPublicUrl, rawRedirectUri, { requestedPort: 0 });
+  } catch (err) {
+    originConfigError = err as Error;
+  }
+}
+
+function requireResolvedOrigin(): PublicOriginConfig {
+  if (originConfigError) throw originConfigError;
+  if (!originConfig) throw new Error('RF_PUBLIC_URL is not configured');
+  if (originConfig.pendingPort) throw new Error('public origin port :0 has not been bound yet');
+  return originConfig;
+}
+
+export function bindPublicOriginPort(boundPort: number): PublicOriginConfig {
+  if (!Number.isInteger(boundPort) || boundPort < 1 || boundPort > 65535) {
+    throw new Error(`bound port must be an integer 1..65535, not ${boundPort}`);
+  }
+  originConfig = resolvePublicOriginConfig(rawPublicUrl, rawRedirectUri, { requestedPort: 0, boundPort });
+  originConfigError = undefined;
+  return originConfig;
+}
+
+export function publicOrigin(): string {
+  return requireResolvedOrigin().origin;
+}
+
+export function redirectPath(): string {
+  return originConfig?.redirectPath ?? '/auth/callback';
+}
 // A person's Microsoft 365 login asks the same app for delegated Graph access: RF_M365_SCOPES, by default reading mail, shared
 // mailboxes, files and sites. The server keeps its refresh token.
 export const graphScopes = (env.RF_M365_SCOPES ?? 'Mail.Read Mail.Read.Shared Files.Read.All Sites.Read.All').split(/[\s,]+/).filter(Boolean);
@@ -58,7 +161,6 @@ const admins = new Set((env.RF_ADMINS ?? '').split(',').map(s => s.trim().toLowe
 const domains = (env.RF_ALLOWED_DOMAINS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const apiScope = (env.RF_API_SCOPE ?? 'access_as_user').trim();
 const SESSION_MS = Number(env.RF_SESSION_HOURS ?? 12) * 3_600_000;
-const secure = oidc.publicUrl.startsWith('https:');
 
 export function users(): Record<string, User> {
   return readJson<Record<string, User>>('users.json', {});
@@ -197,7 +299,7 @@ function cookies(req: IncomingMessage): Record<string, string> {
 }
 
 function cookie(name: string, value: string, maxAge: number, path = '/') {
-  return `${name}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+  return `${name}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${requireResolvedOrigin().secure ? '; Secure' : ''}`;
 }
 
 export function session(req: IncomingMessage): Me | null {
@@ -477,8 +579,9 @@ async function microsoft(res: ServerResponse, next: string, connect?: { login: E
   const state = randomBytes(16).toString('base64url'), nonce = randomBytes(16).toString('base64url'), verifier = randomBytes(32).toString('base64url');
   const pending = b64(JSON.stringify({ state, nonce, verifier, next, exp: Date.now() + 600_000, ...connect }));
   const to = new URL(d.authorization_endpoint);
+  const { redirect } = requireResolvedOrigin();
   for (const [k, v] of Object.entries({
-    response_type: 'code', client_id: oidc.clientId, redirect_uri: oidc.redirect, scope: connect ? entraScope(connect.login.scope) : `${oidc.scopes} offline_access`, state, nonce,
+    response_type: 'code', client_id: oidc.clientId, redirect_uri: redirect, scope: connect ? entraScope(connect.login.scope) : `${oidc.scopes} offline_access`, state, nonce,
     code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', ...(connect ? { login_hint: connect.email } : { prompt: 'select_account' }),
   })) to.searchParams.set(k, v);
   res.writeHead(302, { location: to.href, 'set-cookie': cookie(pendingCookie(state), `${pending}.${mac(pending)}`, 600) });
@@ -519,10 +622,11 @@ async function callback(req: IncomingMessage, res: ServerResponse, url: URL) {
   if (!p) return expired(req, res);
   if (url.searchParams.get('error')) return page(res, 401, `Microsoft refused: ${url.searchParams.get('error_description') ?? url.searchParams.get('error')}`);
   const d = await discovery();
+  const { redirect } = requireResolvedOrigin();
   const r = await fetch(d.token_endpoint, {
     method: 'POST', signal: AbortSignal.timeout(15_000),
     body: new URLSearchParams({
-      grant_type: 'authorization_code', code: url.searchParams.get('code') ?? '', redirect_uri: oidc.redirect, client_id: oidc.clientId, code_verifier: p.verifier,
+      grant_type: 'authorization_code', code: url.searchParams.get('code') ?? '', redirect_uri: redirect, client_id: oidc.clientId, code_verifier: p.verifier,
       ...(oidc.clientSecret && { client_secret: oidc.clientSecret }),
     }),
   });
@@ -583,7 +687,7 @@ const nextOf = (url: URL | URLSearchParams) => {
 // Who is asking, or the result of answering a sign-in route.
 export async function authenticate(req: IncomingMessage, res: ServerResponse, url: URL, record = true): Promise<Me | 'signed-in' | null> {
   if (url.pathname === '/auth/login') await microsoft(res, nextOf(url));
-  else if (url.pathname === redirectPath && url.searchParams.has('state') && (url.searchParams.has('code') || url.searchParams.has('error'))) {
+  else if (url.pathname === redirectPath() && url.searchParams.has('state') && (url.searchParams.has('code') || url.searchParams.has('error'))) {
     // Microsoft's return, which may be the site's own root if that is what the app registers.
     return await callback(req, res, url) ?? null;
   } else if (url.pathname === '/auth/cli' && req.method === 'POST') await ask(req, res);
@@ -592,9 +696,10 @@ export async function authenticate(req: IncomingMessage, res: ServerResponse, ur
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ clientId: oidc.clientId, resource: oidc.clientId ? `api://${oidc.clientId}` : '', scope: oidc.clientId ? `api://${oidc.clientId}/${apiScope}` : '' }));
   } else if (url.pathname === '/auth/logout' && req.method === 'POST') {
+    const { publicUrl } = requireResolvedOrigin();
     const end = (await discovery().catch(() => undefined))?.end_session_endpoint;
     res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': cookie('rf_session', '', 0) });
-    res.end(JSON.stringify({ next: end ? `${end}?post_logout_redirect_uri=${encodeURIComponent(oidc.publicUrl + '/')}` : '/' }));
+    res.end(JSON.stringify({ next: end ? `${end}?post_logout_redirect_uri=${encodeURIComponent(publicUrl + '/')}` : '/' }));
   } else {
     const jwtMatch = /^Bearer ([^\s.]+\.[^\s.]+\.[^\s.]+)$/.exec(req.headers.authorization ?? '');
     let me = bearer(req, url, record);
@@ -615,7 +720,9 @@ export async function authenticate(req: IncomingMessage, res: ServerResponse, ur
   return null;
 }
 
-export function checkConfig() {
+export function checkConfig(requestedPort?: number) {
   if (![undefined, '0', '1'].includes(env.RF_AUTO_PROVISION)) throw new Error(`RF_AUTO_PROVISION is 0 or 1, not ${JSON.stringify(env.RF_AUTO_PROVISION)}`);
-  if (!oidc.issuer || !oidc.clientId || !oidc.publicUrl || !URL.canParse(oidc.redirect)) throw new Error('sign-in needs an app registered in Microsoft Entra ID: RF_OIDC_ISSUER, RF_OIDC_CLIENT_ID and RF_PUBLIC_URL (and RF_OIDC_CLIENT_SECRET unless the app is a public client)');
+  if (!oidc.issuer || !oidc.clientId || !rawPublicUrl) throw new Error('sign-in needs an app registered in Microsoft Entra ID: RF_OIDC_ISSUER, RF_OIDC_CLIENT_ID and RF_PUBLIC_URL (and RF_OIDC_CLIENT_SECRET unless the app is a public client)');
+  originConfig = resolvePublicOriginConfig(rawPublicUrl, rawRedirectUri, { requestedPort });
+  originConfigError = undefined;
 }
