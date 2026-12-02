@@ -1424,7 +1424,7 @@ test("personal websites are checked after Save, grants reuse the profile without
   assert.deepEqual(sent.evidence, { requests: Object.fromEntries(hosts.map(h => [h, { 403: 1 }])), kinds: Object.fromEntries(hosts.map(h => [h, { dest: [], from: [] }])), blocked: hosts, seconds: 0 });
   assert.doesNotMatch(JSON.stringify(sent), /https:\/\/|secret/);
   const log = readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  const allowed = ['cdn.bobs.example.com', 'static.cdnhost.test'], why = { 'cdn.bobs.example.com': "It is within example.com, the website's own domain.", 'static.cdnhost.test': 'Its CDN.' };
+  const allowed = ['cdn.bobs.example.com', 'static.cdnhost.test'], why = { 'cdn.bobs.example.com': "It is within or above bobs.example.com, the website's own address.", 'static.cdnhost.test': 'Its CDN.' };
   assert.deepEqual(log.filter(e => e.action === 'allowed').map(e => [e.by, e.login, e.allowed, e.why]), [['server', BOB, allowed, why]]);
   const acts = () => readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.deepEqual(acts().filter(a => a.op === 'hosts').map(a => [a.by, a.person, a.site, a.inst, a.run, a.allowed]), [['server', BOB, 'bobs', id, 1, why]]);

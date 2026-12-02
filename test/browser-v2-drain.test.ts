@@ -334,7 +334,7 @@ test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -
   const rawDiskLines = readFileSync(join(inst.dir, manifests[0].file), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.equal(rawDiskLines.some((r: any) => 'policy' in r), false, 'http.jsonl on disk is never mutated with policy labels');
   assert.equal(audit.integrity.ok, true);
-  assert.equal(audit.integrity.checked, 4); // http.jsonl + cdp.jsonl + 2 shots
+  assert.equal(audit.integrity.checked, 2); // http.jsonl + cdp.jsonl; shots are hashed as each is fetched
   assert.equal(audit.http.length, 2, 'server filters _summary and merges http_end into http records');
   assert.equal(audit.httpTotal, 2);
   assert.equal(audit.http[0].error, 'upstream_reset', 'http_end error merged onto ref record server-side');
@@ -361,7 +361,7 @@ test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -
   assert.deepEqual(inst.log.map(e => e.seq), inst.log.map((_, idx) => idx + 1), 'instance event log seq remains strictly monotonic 1..N');
   openStore(tmp);
 
-  // Tamper with workspace copy of log AND shot -> integrity check MUST detect mismatch, NOT parse tampered bytes, omit imageUrl, and reject readBrowserAuditShot!
+  // Tamper with workspace copy of log AND shot -> integrity check MUST detect the log's mismatch and NOT parse tampered bytes; the shot is refused as it is fetched.
   const logFile = join(inst.dir, manifests[0].file);
   chmodSync(logFile, 0o644);
   writeFileSync(logFile, '{"tampered":true}\n');
@@ -370,13 +370,14 @@ test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -
   writeFileSync(shotFile, 'tampered-jpeg-bytes');
   const tampered = readBrowserAudit(inst, id);
   assert.equal(tampered.integrity.ok, false);
-  assert.deepEqual(tampered.integrity.tampered, [manifests[0].file, manifests[0].shots[0].file]);
+  assert.deepEqual(tampered.integrity.tampered, [manifests[0].file]);
   assert.deepEqual(tampered.http, [], 'tampered log bytes are not parsed or served');
-  assert.equal(tampered.shots[0].integrity, 'tampered');
-  assert.equal((tampered.shots[0] as any).imageUrl, undefined, 'tampered shot never emits imageUrl');
   assert.throws(() => readBrowserAuditShot(inst, id, 1), { status: 409 }, 'readBrowserAuditShot rejects tampered shot with 409');
   assert.ok(String((tampered.shots[1] as any).imageUrl).includes('&shot=2'));
   assert.deepEqual(readBrowserAuditShot(inst, id, 2), Buffer.from('jpeg-shot-2'));
+  rmSync(shotFile, { force: true });
+  const gone = readBrowserAudit(inst, id);
+  assert.deepEqual([gone.shots[0].integrity, (gone.shots[0] as any).imageUrl, gone.integrity.missing], ['missing', undefined, [manifests[0].shots[0].file]]);
 });
 
 test('spool torn-tail recovery, publish-with-gaps after retries, writeback(null) safety, symlink containment, and remoteGone recovery', async () => {
@@ -606,6 +607,8 @@ test('S1 browser floor: reap() rejects 404, auditV2 < 2, or !seal; migrates pre-
       cookie: 'rf_session=secret',
       'x-rf-internal': 'spoofed-nonce',
       'X-RF-Custom': 'spoofed',
+      x_rf_run: 'spoofed',
+      'X-Rf_Series': 'spoofed',
       'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
     },
   } as any;
@@ -613,6 +616,8 @@ test('S1 browser floor: reap() rejects 404, auditV2 < 2, or !seal; migrates pre-
   await new Promise(r => setTimeout(r, 80));
   assert.equal(upgradeHeadersSeen['x-rf-internal'], undefined);
   assert.equal(upgradeHeadersSeen['x-rf-custom'], undefined);
+  assert.equal(upgradeHeadersSeen.x_rf_run, undefined);
+  assert.equal(upgradeHeadersSeen['x-rf_series'], undefined);
   assert.equal(upgradeHeadersSeen.cookie, undefined);
   assert.ok(String(upgradeHeadersSeen.authorization).startsWith('Bearer '));
 });

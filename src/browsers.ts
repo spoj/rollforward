@@ -265,9 +265,9 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
   socket.on('close', () => up.destroy());
   const headers: Record<string, unknown> = { ...req.headers, host: u.host, ...key() };
   delete headers.cookie;
-  // Strip all x-rf-* headers so external callers can never spoof internal nonces (§3.1.1).
+  // Strip all x-rf-* and x_rf_* headers so external callers can never spoof internal nonces (§3.1.1).
   for (const k of Object.keys(headers)) {
-    if (k.toLowerCase().startsWith('x-rf-')) delete headers[k];
+    if (/^x[-_]rf[-_]/i.test(k)) delete headers[k];
   }
   up.write(`GET ${path} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`);
   up.write(head);
@@ -1469,7 +1469,9 @@ export async function judgeBrowserSession(
           estimated: true,
         });
       }
-    } catch {}
+    } catch (e) {
+      console.error(`browser Stage-2 cost for ${inst.id} run ${manifest.run}:`, e);
+    }
   };
 
   try {
@@ -1927,19 +1929,13 @@ export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offs
     }
   }
 
-  // Stream-verify each shot without holding image bytes in memory or inlining base64 data URLs.
+  // A shot is hashed as its image is fetched (readBrowserAuditShot), which refuses a tampered one; here it is only found.
   const shotBase = `/api/instances/${encodeURIComponent(inst.id)}/browser-audit?session=${encodeURIComponent(sessionId)}&shot=`;
   const shots = manifest.shots.map(s => {
-    checked++;
-    const expected = manifest.artifacts[s.file] ?? s.sha256;
-    const res = readVerifiedWorkspaceFile(inst.dir, s.file, expected, MAX_AUDIT_SHOT_BYTES, true);
-    if (res.status === 'missing') missing.push(s.file);
-    else if (res.status === 'tampered') tampered.push(s.file);
-    return {
-      ...s,
-      integrity: res.status,
-      ...(res.status === 'ok' ? { imageUrl: `${shotBase}${s.seq}` } : {}),
-    };
+    const fd = openFile(inst.dir, s.file);
+    if (fd === undefined) missing.push(s.file);
+    else closeSync(fd);
+    return { ...s, ...(fd === undefined ? { integrity: 'missing' as const } : { imageUrl: `${shotBase}${s.seq}` }) };
   });
 
   const policySummary: BrowserPolicySummary | undefined = sidecar
@@ -2013,7 +2009,8 @@ export async function checkWebsite(email: string, site: string, given?: Trace, s
   }
   const pending = (async () => {
   const candidates = [...new Set([address, ...w.hosts.filter(h => !h.startsWith('*.')), ...Object.keys(trace?.requests ?? {}), ...trace?.blocked ?? []])];
-  const todo = candidates.filter(h => !w.checks?.[h] || (w.checks[h].verdict === 'internal' && (!!letIn()[h] || throughVpn(w, h))));
+  // At most 25 hosts a check, the rest left unchecked, and so refused, until the next.
+  const todo = candidates.filter(h => !w.checks?.[h] || (w.checks[h].verdict === 'internal' && (!!letIn()[h] || throughVpn(w, h)))).slice(0, 25);
   const checks: NonNullable<Website['checks']> = {}, queries: string[] = [];
   let profile = w.profile && !('curated' in w.profile) ? w.profile : undefined, failed: string | undefined, checkCost = 0, checkEstimated = false;
   const settle = (decisions: NonNullable<Website['checks']>, result?: Profile) => {
@@ -2041,10 +2038,9 @@ export async function checkWebsite(email: string, site: string, given?: Trace, s
         else if (throughVpn(w, h)) rules[h] = { verdict: 'pass', why: `It is within the website's own domain, through client VPN ${w.via}.` };
         else if (!letIn()[h] && await resolvesInternal(h)) rules[h] = { verdict: 'internal', why: 'It is at an internal address.' };
         else if (letIn()[h]) rules[h] = { verdict: 'pass', why: 'An admin allowed this internal host.' };
-        else {
-          const domain = getDomain(h, { allowPrivateDomains: true });
-          if (h === address || (domain && domain === getDomain(address, { allowPrivateDomains: true }))) rules[h] = { verdict: 'pass', why: `It is within ${domain ?? h}, the website's own domain.` };
-        }
+        // Only the address itself, a name under it or one it is under: a sibling, as another tenant's name under a shared
+        // SaaS domain such as atlassian.net or sharepoint.com, is the model's to check.
+        else if (h === address || h.endsWith(`.${address}`) || address.endsWith(`.${h}`)) rules[h] = { verdict: 'pass', why: `It is within or above ${address}, the website's own address.` };
       }));
       settle(rules);
     }

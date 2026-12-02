@@ -126,15 +126,15 @@ test('endSignIn and checkRefused handle unparseable request URLs in browser prox
   const br = new Browsers(inst, 1);
   nextSessionId = 'bs-malformed-run';
   closeLog = [
-    { method: 'GET', url: 'https://cdn.vendor.com/app.js', status: 403, blocked: 'host not on the list' },
+    { method: 'GET', url: 'https://cdn.portal.vendor.com/app.js', status: 403, blocked: 'host not on the list' },
     { method: 'OPTIONS', url: '*', status: 403, blocked: 'malformed request' },
   ];
   await (br as any).browser('portal');
   await br.close();
-  for (let i = 0; i < 40 && !websitesOf(USER).portal.hosts.includes('cdn.vendor.com'); i++) {
+  for (let i = 0; i < 40 && !websitesOf(USER).portal.hosts.includes('cdn.portal.vendor.com'); i++) {
     await new Promise(ok => setTimeout(ok, 25));
   }
-  assert.ok(websitesOf(USER).portal.hosts.includes('cdn.vendor.com'));
+  assert.ok(websitesOf(USER).portal.hosts.includes('cdn.portal.vendor.com'));
 });
 
 test('revokeInternalHosts strips revoked internal hosts from websites.json folders of unlogged-in bootstrap admins', async () => {

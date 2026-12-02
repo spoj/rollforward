@@ -152,10 +152,10 @@ test('one shared conversation searches with Exa and persists profile and rule/mo
 test('only an exact starting host with passing host checks can skip the model', async () => {
   const curated = { what: 'Curated business portal.', category: 'company', risk: 'medium' };
   const record = { ...curated, by: email, at: '2026-11-20T00:00:00.000Z' };
-  const evidence = trace('erp.company.test', 'cdn.company.test');
+  const evidence = trace('erp.company.test', 'cdn.erp.company.test');
   const login = (requests: Trace) => saveLogin(email, { id: 'web:curated', kind: 'website', name: 'curated', since: '', offers: [], trace: requests });
   await site('not-curated');
-  writeJson('profiles.json', { 'company.test': record, 'cdn.company.test': record });
+  writeJson('profiles.json', { 'company.test': record, 'cdn.erp.company.test': record });
   assert.deepEqual(await checkWebsite(email, 'not-curated', evidence), profile, 'neither the parent nor a dependency matches');
   assert.equal(models.length, 1);
 
@@ -164,7 +164,7 @@ test('only an exact starting host with passing host checks can skip the model', 
   writeJson('profiles.json', { 'erp.company.test': record, 'upload.vendor.test': record });
   assert.deepEqual(await checkWebsite(email, 'curated'), { ...curated, flags: [], curated: true });
   assert.equal(models.length, 1);
-  assert.deepEqual(blockQueries.at(-1), ['erp.company.test', 'cdn.company.test']);
+  assert.deepEqual(blockQueries.at(-1), ['erp.company.test', 'cdn.erp.company.test']);
 
   const redirected = trace('erp.company.test', 'upload.vendor.test');
   redirected.kinds = { 'upload.vendor.test': { dest: ['document'], from: ['erp.company.test'] } };
@@ -219,20 +219,20 @@ test('a search naming an internal host never reaches Exa, and still counts towar
 test('model and blocklist failures store only profile.error; unchecked hosts can be retried', async () => {
   await site('retry');
   mode = 'fail';
-  const evidence = trace('cdn.company.test', 'auth.vendor.test');
+  const evidence = trace('cdn.erp.company.test', 'auth.vendor.test');
   assert.deepEqual(await checkWebsite(email, 'retry', evidence), { error: 'OpenRouter answered 500' });
-  assert.equal(websitesOf(email).retry.checks!['cdn.company.test'].verdict, 'pass');
+  assert.equal(websitesOf(email).retry.checks!['cdn.erp.company.test'].verdict, 'pass');
   assert.equal(websitesOf(email).retry.checks!['auth.vendor.test'], undefined);
   mode = 'normal';
   assert.deepEqual(await checkWebsite(email, 'retry', evidence), profile);
   assert.equal(websitesOf(email).retry.checks!['auth.vendor.test'].verdict, 'pass');
   await site('lists');
   blockFailure = true;
-  assert.match((await checkWebsite(email, 'lists', trace('cdn.company.test')) as { error: string }).error, /blocklists not loaded yet/);
-  assert.equal(websitesOf(email).lists.checks?.['cdn.company.test'], undefined);
+  assert.match((await checkWebsite(email, 'lists', trace('cdn.erp.company.test')) as { error: string }).error, /blocklists not loaded yet/);
+  assert.equal(websitesOf(email).lists.checks?.['cdn.erp.company.test'], undefined);
   blockFailure = false;
-  await checkWebsite(email, 'lists', trace('cdn.company.test'));
-  assert.equal(websitesOf(email).lists.checks!['cdn.company.test'].verdict, 'pass');
+  await checkWebsite(email, 'lists', trace('cdn.erp.company.test'));
+  assert.equal(websitesOf(email).lists.checks!['cdn.erp.company.test'].verdict, 'pass');
 });
 
 test("a failed search is the model's to weigh, as the tool's error, and a check that fails keeps an earlier good profile", async () => {
@@ -554,4 +554,37 @@ test('abandoned sign-ins are swept after TTL + grace, sessionGone maps 404/410 t
   assert.equal(websitesOf(email)['removed-live'], undefined, 'removeSite does not resurrect removed website');
   assert.equal(isSignIn(email, keptId), true, 'other site open sign-in remains intact');
   await endSignIn(email, keptId, false);
+});
+
+test("a sibling of the website's address under a shared domain goes to the model; the address, names under it and above it pass by rule", async () => {
+  await addSite(email, 'tenant', 'https://acme.saas.test/');
+  await checkWebsite(email, 'tenant', trace('evil.saas.test', 'login.acme.saas.test', 'saas.test'));
+  assert.deepEqual(JSON.parse(models[0].messages[1].content).unchecked, ['evil.saas.test']);
+  const checks = websitesOf(email).tenant.checks!;
+  for (const h of ['acme.saas.test', 'login.acme.saas.test', 'saas.test']) assert.deepEqual(checks[h], { verdict: 'pass', why: "It is within or above acme.saas.test, the website's own address." }, h);
+});
+
+test('a check decides at most 25 new hosts, with at most two DNS lookups at a time', async () => {
+  const dns = (await import('node:dns')).promises, { syncBuiltinESMExports } = await import('node:module');
+  const lookup = dns.lookup;
+  let now = 0, most = 0;
+  dns.lookup = (async (...a: Parameters<typeof lookup>) => {
+    most = Math.max(most, ++now);
+    await new Promise(ok => setTimeout(ok, 5));
+    now--;
+    return [{ address: '93.184.216.34', family: 4 }];
+  }) as typeof lookup;
+  syncBuiltinESMExports();
+  try {
+    await site('many');
+    const hosts = Array.from({ length: 60 }, (_, i) => `h${i}.vendor${i}.test`);
+    await checkWebsite(email, 'many', trace(...hosts));
+    const checks = websitesOf(email).many.checks!;
+    assert.equal(Object.keys(checks).length, 25);
+    assert.equal(checks['h59.vendor59.test'], undefined, 'left unchecked, so refused, until the next check');
+    assert.equal(most, 2);
+  } finally {
+    dns.lookup = lookup;
+    syncBuiltinESMExports();
+  }
 });

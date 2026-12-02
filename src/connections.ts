@@ -63,8 +63,20 @@ export const connections = (): Connection[] => readView('connections.json', {}, 
 // Whether a host, exact or *.domain for any name under the domain, covers another, which may be either too.
 export const covers = (pattern: string, host: string) => pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1)));
 export const reached = (w: { url: string; hosts: string[] }) => [new URL(w.url).hostname, ...w.hosts];
-// Whether a host is at an internal address, as an intranet's is; one that doesn't resolve isn't.
-export const resolvesInternal = async (h: string) => (await lookup(h, { all: true }).catch(() => [])).some(isPrivate);
+// Whether a host is at an internal address, as an intranet's is; one that doesn't resolve isn't. Two lookups at a time, each a
+// thread of libuv's pool of four, which file reads share, however many hosts a website check brings.
+let resolving = 0;
+const resolveWaiting: (() => void)[] = [];
+export async function resolvesInternal(h: string) {
+  if (resolving >= 2) await new Promise<void>(ok => resolveWaiting.push(ok));
+  else resolving++;
+  try {
+    return (await lookup(h, { all: true }).catch(() => [])).some(isPrivate);
+  } finally {
+    const next = resolveWaiting.shift();
+    if (next) next(); else resolving--;
+  }
+}
 
 // The hosts at internal addresses an admin let websites reach, as an intranet's ERP and its sign-on: once each, for everyone's, so any
 // person's website at one, or that allows one, reaches it with no admin again; .rf/internal.json, by host, who let it and when.

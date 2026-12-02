@@ -379,20 +379,20 @@ test('saving trims to settled hosts before background profiling, keeps reduced e
   sites({ crm: { url: 'https://crm.example.com/private-login?token=secret', hosts: [], writeback: false } });
   requested = [
     { method: 'GET', url: 'https://crm.example.com/private-start?code=secret', status: 302, dest: 'document' },
-    { method: 'GET', url: 'https://cdn.example.com/private.js?key=secret', status: 200, dest: 'script', from: 'https://crm.example.com/private-page' },
+    { method: 'GET', url: 'https://cdn.crm.example.com/private.js?key=secret', status: 200, dest: 'script', from: 'https://crm.example.com/private-page' },
     { method: 'GET', url: 'https://sso.idp.test/private-signin?code=secret', status: 200, dest: 'document', from: 'https://crm.example.com/private-page' },
     { method: 'GET', url: 'https://tracker.third.test/private-pixel', status: 200, dest: 'image', from: 'https://crm.example.com/private-page' },
     { method: 'GET', url: 'https://blocked.example.com/private-malware', status: 403, blocked: 'on a blocklist' },
     { method: 'GET', url: 'https://10.77.88.99/private-api', status: 403, blocked: 'host not on the list' },
   ];
-  const hosts = ['crm.example.com', 'cdn.example.com', 'sso.idp.test', 'tracker.third.test', 'blocked.example.com', '10.77.88.99'];
+  const hosts = ['crm.example.com', 'cdn.crm.example.com', 'sso.idp.test', 'tracker.third.test', 'blocked.example.com', '10.77.88.99'];
   back = { cookies: hosts.map(h => state('secret-cookie', h).cookies[0]), origins: hosts.map(h => ({ origin: `https://${h}`, localStorage: [{ name: 'token', value: 'secret-storage' }] })) };
   await endSignIn(alice, await startSignIn(alice, 'crm', ''), true);
   await checkWebsite(alice, 'crm');
   const w = websitesOf(alice).crm, kept = JSON.parse(secret(alice, 'web:crm')), trace = logins(alice).find(l => l.id === 'web:crm')!.trace!;
   assert.deepEqual(w.profile, profile);
   assert.equal(w.writeback, false);
-  assert.equal(w.checks!['cdn.example.com'].verdict, 'pass');
+  assert.equal(w.checks!['cdn.crm.example.com'].verdict, 'pass');
   assert.equal(w.checks!['blocked.example.com'].verdict, 'refused', 'a blocklist beats the own-domain rule and a model pass');
   assert.equal(w.checks!['10.77.88.99'].verdict, 'internal');
   assert.deepEqual(kept.cookies.map((c: { domain: string }) => c.domain), ['crm.example.com']);
@@ -828,25 +828,26 @@ const checked = async (site: string, hosts: string[]) => {
   return websitesOf(alice)[site];
 };
 
-test('a refused run uses the shared rules: own-domain hosts pass and are logged, internal hosts wait on admins, and without a model key the rest stay unchecked for retry', async () => {
+test('a refused run uses the shared rules: hosts within the address pass and are logged, internal hosts wait on admins, and without a model key the rest stay unchecked for retry', async () => {
   sites({ crm: { url: 'https://crm.example.com/', hosts: ['erp.acme.localhost'], writeback: false } });
   saveLogin(alice, website('crm', 'CRM'), '{}');
-  requested = refusing('https://cdn.example.com/app.js', 'https://intra.acme.localhost/api', 'https://sso.other.test/login');
-  const inst = running('2028-01', ['web:crm']), browsers = new Browsers(inst, 1), own = "It is within example.com, the website's own domain.";
+  requested = refusing('https://cdn.crm.example.com/app.js', 'https://intra.acme.localhost/api', 'https://sso.other.test/login', 'https://tenant2.example.com/x');
+  const inst = running('2028-01', ['web:crm']), browsers = new Browsers(inst, 1), own = "It is within or above crm.example.com, the website's own address.";
   await browsers.browser('crm');
   await browsers.close();
   requested = plain;
-  const w = await checked('crm', ['cdn.example.com', 'intra.acme.localhost']);
-  assert.deepEqual([w.hosts, w.checks], [['cdn.example.com'], {
-    'crm.example.com': { verdict: 'pass', why: own }, 'cdn.example.com': { verdict: 'pass', why: own },
+  const w = await checked('crm', ['cdn.crm.example.com', 'intra.acme.localhost']);
+  assert.deepEqual([w.hosts, w.checks], [['cdn.crm.example.com'], {
+    'crm.example.com': { verdict: 'pass', why: own }, 'cdn.crm.example.com': { verdict: 'pass', why: own },
     'erp.acme.localhost': { verdict: 'internal', why: 'It is at an internal address.' }, 'intra.acme.localhost': { verdict: 'internal', why: 'It is at an internal address.' },
   }]);
   assert.ok(w.profile && 'error' in w.profile);
   assert.match(w.profile.error, /OPENROUTER_API_KEY/);
   assert.equal(w.checks!['sso.other.test'], undefined, 'a failed check is not a human decision or a permanent verdict');
-  assert.deepEqual(inst.log.filter(e => e.action === 'allowed').map(e => [e.by, e.run, e.site, e.login, e.allowed, e.why]), [['server', 1, 'crm', alice, ['cdn.example.com'], { 'cdn.example.com': own }]]);
+  assert.equal(w.checks!['tenant2.example.com'], undefined, 'a sibling of the address is the model\'s to check, not passed as its own');
+  assert.deepEqual(inst.log.filter(e => e.action === 'allowed').map(e => [e.by, e.run, e.site, e.login, e.allowed, e.why]), [['server', 1, 'crm', alice, ['cdn.crm.example.com'], { 'cdn.crm.example.com': own }]]);
   const act = readFileSync(join(tmp, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).findLast(a => a.op === 'hosts');
-  assert.deepEqual([act.by, act.person, act.site, act.inst, act.run, act.allowed], ['server', alice, 'crm', inst.id, 1, { 'cdn.example.com': own }]);
+  assert.deepEqual([act.by, act.person, act.site, act.inst, act.run, act.allowed], ['server', alice, 'crm', inst.id, 1, { 'cdn.crm.example.com': own }]);
   const { allowHost } = await import('../src/browsers.ts');
   await assert.rejects(allowHost({ email: alice, role: 'user' } as never, 'crm', 'intra.acme.localhost'), (e: { status: number }) => e.status === 403, 'only admins allow any host');
 });
@@ -1038,7 +1039,7 @@ test("the shared website check profiles the site, accepts fenced answers, uses a
   assert.doesNotMatch(serialized, /private-|secret|token=|id=|secret-cookie/);
   assert.deepEqual(w.profile, profile, 'the same check stores the website profile');
   assert.deepEqual([w.hosts, w.checks], [['static.cdnhost.test'], {
-    'crm.example.com': { verdict: 'pass', why: "It is within example.com, the website's own domain." },
+    'crm.example.com': { verdict: 'pass', why: "It is within or above crm.example.com, the website's own address." },
     'static.cdnhost.test': { verdict: 'pass', why: 'Its CDN.' }, 'www.tracker.test': { verdict: 'refused', why: 'Analytics.' }, 'upload.elsewhere.test': { verdict: 'high', why: 'Data upload destination.' },
   }], 'the model passes required assets, refuses analytics and leaves upload exceptions for admins');
   assert.deepEqual(inst.log.filter(e => e.action === 'allowed').map(e => [e.allowed, e.why]), [[['static.cdnhost.test'], { 'static.cdnhost.test': 'Its CDN.' }]]);
