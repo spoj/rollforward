@@ -2544,7 +2544,11 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         catch (e) { console.error(e); }
       });
     if (url.pathname === '/') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-security-policy': "frame-ancestors 'none'",
+        'x-frame-options': 'DENY',
+      });
       res.end(readFileSync(page));
     } else if (url.pathname === '/me') {
       const { text, logo } = brand(), k = !verifyOnly && me.role === 'admin' ? await keyStatus() : null;

@@ -87,9 +87,34 @@ const talkOn = id => {
 };
 const sig = i => `${i.file}|${data.sums[i.id] ?? ''}|${talkOn(i.id).length}|${i.headline ?? ''}`;
 
+const hasDraft = d => d && (
+  Object.values(d.kept ?? {}).some(v => v.trim())
+  || Object.values(d.keptFiles ?? {}).some(fl => fl.length)
+  || [...d.el.querySelectorAll('textarea')].some(t => !t.closest('.reply[hidden]') && t.value.trim())
+  || [...d.el.querySelectorAll('input[type=file]')].some(f => !f.closest('.reply[hidden]') && f.files.length)
+);
+
 function markSeen(items) {
   for (const i of items) seen[i.id] = sig(i);
-  localStorage[`seen:${instPath()}`] = JSON.stringify(seen);
+  const key = `seen:${instPath()}`, val = JSON.stringify(seen);
+  try {
+    let order = [];
+    try { order = JSON.parse(localStorage.getItem('seenOrder') || '[]'); } catch {}
+    if (!Array.isArray(order)) order = [];
+    const existing = new Set(Object.keys(localStorage).filter(k => k.startsWith('seen:')));
+    order = [...[...existing].filter(k => k !== key && !order.includes(k)), ...order.filter(k => k !== key && existing.has(k)), key];
+    while (order.length > 200) localStorage.removeItem(order.shift());
+    for (;;) {
+      try {
+        localStorage.setItem(key, val);
+        break;
+      } catch (e) {
+        if (order.length <= 1) throw e;
+        localStorage.removeItem(order.shift());
+      }
+    }
+    localStorage.setItem('seenOrder', JSON.stringify(order));
+  } catch {}
 }
 
 // Toasts sit in the top layer, shown again for each one, so they come above a dialog that opened since.
@@ -117,11 +142,14 @@ function put(el, html) {
 // each again.
 addEventListener('pagehide', () => {
   if (!me) return;
-  for (const [path, d] of drafts) sessionStorage[`drafts:${me.email}:${path}`] = JSON.stringify({
-    on: d.on, ref: d.ref,
-    boxes: { ...d.kept, ...Object.fromEntries([...d.el.querySelectorAll('textarea')].filter(t => !t.closest('.reply[hidden]') && t.value.trim())
-      .map(t => [t.id || `${t.closest('.post').dataset.seq}:${t.closest('.reply').dataset.mode}`, t.value])) },
-  });
+  for (const [path, d] of drafts) {
+    if (!hasDraft(d)) { delete sessionStorage[`drafts:${me.email}:${path}`]; continue; }
+    sessionStorage[`drafts:${me.email}:${path}`] = JSON.stringify({
+      on: d.on, ref: d.ref,
+      boxes: { ...d.kept, ...Object.fromEntries([...d.el.querySelectorAll('textarea')].filter(t => !t.closest('.reply[hidden]') && t.value.trim())
+        .map(t => [t.id || `${t.closest('.post').dataset.seq}:${t.closest('.reply').dataset.mode}`, t.value])) },
+    });
+  }
 });
 
 // A call that fails throws the server's words; a toast shows them, unless the caller shows them itself.
@@ -214,7 +242,8 @@ function refresh(how) {
         who.role === 'admin' ? (earlyStatus ?? api('/api/status').catch(() => null)) : null,
       ]);
       if (n === refreshes) {
-        if ((!found || at) && w) history.replaceState(null, '', `#/${(i ?? s ?? w).id}`);
+        const nextHash = `#/${(i ?? s ?? w).id}`;
+        if ((!found?.[2] || at) && w && location.hash !== nextHash) history.replaceState(null, '', nextHash);
         [tree, me, refused] = [t, who, statusData?.refused ?? []];
         applyLogins(mine);
         land(w && { w, s, i }, path, d, st);
@@ -245,19 +274,26 @@ function refresh(how) {
   return p;
 }
 
+function unfoldPost(seq) {
+  const t = threads.find(t => t.posts.some(p => p.seq === seq));
+  if (!t) return null;
+  const k = `folds:${cur.i.id}`, folds = JSON.parse(localStorage[k] ?? '{}');
+  let depth = 0, changed = false;
+  for (let p = t.posts.find(p => p.seq === seq); p; p = t.posts.find(x => x.seq === p.under), depth++) {
+    if (p.seq in folds) { delete folds[p.seq]; changed = true; }
+    if (p.withdrawn) ui.withdrawn.add(p.seq);
+  }
+  if (changed) try { localStorage.setItem(k, JSON.stringify(folds)); } catch {}
+  return { t, depth };
+}
+
 // A comment brought into view and marked a moment: the panel open on the conversation, its thread unfolded and withdrawn asks opened
 // down to it, shown alone from it if it's deeper than the conversation shows; a half-written reply holds the conversation still, as it was.
 function showComment(seq) {
-  const t = threads.find(t => t.posts.some(p => p.seq === seq)), k = `folds:${cur.i.id}`, folds = JSON.parse(localStorage[k] ?? '{}');
-  if (!t) return;
-  let depth = 0;
-  for (let p = t.posts.find(p => p.seq === seq); p; p = t.posts.find(x => x.seq === p.under), depth++) {
-    delete folds[p.seq];
-    if (p.withdrawn) ui.withdrawn.add(p.seq);
-  }
-  localStorage[k] = JSON.stringify(folds);
+  const info = unfoldPost(seq);
+  if (!info) return;
   closePv();
-  Object.assign(ui, { open: true, audit: false, alone: !ui.timeline && depth > 4 ? seq : null });
+  Object.assign(ui, { open: true, audit: false, alone: !ui.timeline && info.depth > 4 ? seq : null });
   renderLog(); renderBar(); renderAudit();
   const el = $(`#conv .post[data-seq="${seq}"]`);
   if (!el) return;
@@ -285,6 +321,7 @@ async function patch(ids) {
     if (seriesNotes) Object.assign(s, seriesNotes);
     touched.add(s.id);
   }
+  labelOf.tree = null;
   if (detail) {
     land(cur, path, ...detail);
     if (minesSeen) aroundSeen = around(tree, minesSeen, me.role);
@@ -309,6 +346,10 @@ let checkDelete = null;
 
 function land(next, path, d, st) {
   const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !archived(), open = d?.doc.status === 'open' && !archived(next?.w, next?.s), wasWorkspace = cur?.w.archived, wasSeries = cur?.s?.archived, wasManage = cur?.w.manage;
+  if (shown && path !== shown && !hasDraft(draft)) {
+    drafts.delete(shown);
+    delete sessionStorage[`drafts:${me.email}:${shown}`];
+  }
   // A new selection opens its rows in the sidebar; from then on only their chevrons fold and open them.
   if (next?.w && next.w.id !== cur?.w.id) expandRow(next.w.id, true);
   if (next?.s && next.s.id !== cur?.s?.id) expandRow(next.s.id, true);
@@ -424,7 +465,7 @@ function renderSide() {
     const series = sorted(w.series.filter(s => !s.single && listed(s, cur?.s?.id === s.id)), sAct, s => s.name).map(s => [s, wHit || hit(s.name) ? null : s.instances.filter(i => hit(i.label))]).filter(([, found]) => !found || found.length);
     const tasks = sorted(w.series.filter(s => s.single && listed(s, cur?.s?.id === s.id)).flatMap(s => s.instances.map(i => ({ ...i, notes: s.notes, _s: s }))), recent, i => i.label).filter(i => wHit || hit(i.label));
     const reqRow = (s, r) => `<div class="row req"><span class="nm" title="${esc(`${r.from} asks to ${r.target ? 'wake' : 'start'} ${r.label}${r.text ? `: ${r.text}` : ''}`)}"><span class="l">${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span></span>`
-      + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}"${r.target ? ` data-target="${r.target}"` : ''} title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
+      + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}" title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
     if (!wHit && !series.length && !tasks.length) continue;
     shown++;
     if (!wHit) opened.add(w.id);
@@ -678,7 +719,15 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 // People by name, with their email on hover, and Entra groups by label, with their id; a name that two of them share, with the email
 // or id beside it, so no one passes for another; anyone the page has no name for, as they are. who and nameOf say you, and Agent;
 // actor names the agent as its runner's at the time, on whose behalf it acted.
-const called = id => Object.values(me.names).filter(n => n === me.names[id]).length > 1 ? `${me.names[id]} <${id}>` : me.names[id];
+const called = id => {
+  if (called.names !== me.names) {
+    const seen = new Set(), dups = new Set();
+    for (const n of Object.values(me.names)) seen.has(n) ? dups.add(n) : seen.add(n);
+    called.names = me.names;
+    called.dups = dups;
+  }
+  return called.dups.has(me.names[id]) ? `${me.names[id]} <${id}>` : me.names[id];
+};
 const person = id => me.names[id] ? `<span title="${esc(id)}">${esc(called(id))}</span>` : esc(id);
 const who = id => id === 'agent' ? 'Agent' : id === me.email ? 'you' : person(id);
 const nameOf = id => id === 'agent' ? 'Agent' : id === me.email ? 'you' : me.names[id] ? called(id) : id;
@@ -690,7 +739,17 @@ const actor = (by, at, run) => {
   return by === 'server' ? '<span class="w">Server</span>' : `<span class="w p" title="${esc(r ? `Acting for ${r}` : by)}">${esc(r ? (r === me.email ? 'Your agent' : `${nameOf(r)}'s agent`) : by === me.email ? 'You' : nameOf(by))}</span>`;
 };
 // An instance by its label now, with its series' name where it's a series', else as an entry named it then.
-const labelOf = (id, then) => tree.flatMap(w => w.series.flatMap(s => s.instances.filter(i => i.id === id).map(i => s.single ? i.label : `${s.name} \u00b7 ${i.label}`)))[0] ?? then;
+const labelOf = (id, then) => {
+  if (labelOf.tree !== tree) {
+    const map = new Map();
+    for (const w of tree) for (const s of w.series) for (const i of s.instances) {
+      if (!map.has(i.id)) map.set(i.id, s.single ? i.label : `${s.name} \u00b7 ${i.label}`);
+    }
+    labelOf.tree = tree;
+    labelOf.map = map;
+  }
+  return labelOf.map.get(id) ?? then;
+};
 // Another instance's agent, which left a note here or on the series, and whom it acted for.
 const agentOf = e => `Agent of <a href="#/${esc(e.see.inst)}">${esc(labelOf(e.see.inst, e.see.label))}</a>, for ${person(e.runner)}`;
 const isPublishedV2Session = sid => Boolean(sid && publishedV2.has(sid));
@@ -892,7 +951,12 @@ function renderPlayer() {
 // The audit shows with the session's steps, fetched for it.
 async function toggleAudit() {
   ui.audit = !ui.audit;
-  if (ui.audit) [lines, linesKey] = [await api(instPath() + '/trace'), `${instPath()}:${data.log.length}`];
+  if (ui.audit) {
+    const p = instPath();
+    const t = await api(p + '/trace');
+    if (!ui.audit || !cur?.i || instPath() !== p) return;
+    [lines, linesKey] = [t, `${p}:${data.log.length}`];
+  }
   $('#log').dataset.end = 'yes';
   renderLog();
   renderAudit();
@@ -1504,7 +1568,8 @@ function openWorkspaceSettings() {
 }
 
 async function openSeriesSettings() {
-  const s = cur.s, logins = applyLogins(await readLogins());
+  const before = pv, at = location.hash, s = cur.s, logins = applyLogins(await readLogins());
+  if (pv !== before || location.hash !== at || cur?.s?.id !== s?.id) return;
   pv = { title: 'Series settings', settings: { ...s, kind: 'series', logins, cost: s.instances.reduce((t, i) => t + i.cost, 0), estimated: s.instances.some(i => i.estimated), closed: s.instances.filter(i => i.status === 'closed').length } };
   renderPv();
 }
@@ -1520,7 +1585,7 @@ function saved() {
 
 // Personal tokens: rf, on your own machine or for your desktop agent, acts as you with one.
 function tokensHtml(s) {
-  return `<div class="sub">rf does what this page does, from a shell or your desktop agent, as you: list and pull what you can see, comment and reply, upload and wake${me.role === 'admin' ? ", and manage people, skills and the company's AGENTS.md" : me.can.includes('publish') ? ', and push skills' : ''}. Install it with <code>npm i -g @rfany/rf</code> (Node 22 or later), then <code>rf login ${esc(location.origin)}</code> and allow it on the page it opens; or make a token below and <code>rf login ${esc(location.origin)} TOKEN</code>.</div>`
+  return `<div class="sub">rf does what this page does, from a shell or your desktop agent, as you: list and pull what you can see, comment and reply, upload and wake${me.role === 'admin' ? ", and manage people, skills and the company's AGENTS.md" : me.can.includes('publish') ? ', and push skills' : ''}. Run it with <code>npx @rfany/rf@latest</code> (Node 22 or later): <code>npx @rfany/rf@latest login ${esc(location.origin)}</code> and allow it on the page it opens; or make a token below and <code>npx @rfany/rf@latest login ${esc(location.origin)} TOKEN</code>.</div>`
     + (s.made ? `<h3>Your new token</h3><div class="sub">Copy it now: it isn't shown again.</div><input type="text" readonly value="${esc(s.made)}" onclick="this.select()">` : '')
     + (s.tokens.length ? `<h3>Your tokens</h3>` + s.tokens.map(t => `<div class="wt">${esc(t.name)} <span class="sub">made ${esc(when(t.created))}, ${t.expires < new Date().toISOString() ? 'expired' : 'until ' + esc(when(t.expires))}</span><button class="quiet" data-act="revoke-token" data-id="${esc(t.id)}">Revoke</button></div>`).join('') : '')
     + `<h3>New token</h3><div class="row2"><input type="text" id="tname" placeholder="Name, such as laptop" style="flex:1"><select id="tdays"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">90 days</option></select><button class="btn primary" data-act="new-token">Make</button></div>`;
@@ -1648,11 +1713,10 @@ function ownershipHtml(w, s) {
 }
 
 function noteNoticeHtml(s, n) {
-  const instance = n.id.startsWith('c') ? n.anchor.inst : undefined;
-  const label = esc(n.label), link = instance ? `<a href="#/${enc(instance)}/c${enc(n.anchor.seq)}">${label}</a>` : `<button class="quiet series-notes" data-act="notes" data-id="${esc(s.id)}">${label}</button>`;
+  const instance = n.anchor.inst, link = `<a href="#/${enc(instance)}/c${enc(n.anchor.seq)}">${esc(n.label)}</a>`;
   const line = n.kind === 'open' ? `${who(n.by)} left a note on ${link}` : `Your note on ${link} was settled`;
   return `<div class="note-notice" data-note-id="${esc(n.id)}"><b>FYI</b><span title="${esc(`${when(n.at)} · ${n.text}`)}">${line}: ${esc(n.text)}</span>`
-    + `<button class="quiet" data-act="note-dismiss" data-series="${esc(s.id)}"${instance ? ` data-instance="${esc(instance)}"` : ''} data-id="${esc(n.id)}" data-kind="${esc(n.kind)}" aria-label="Dismiss note notice">Dismiss</button></div>`;
+    + `<button class="quiet" data-act="note-dismiss" data-instance="${esc(instance)}" data-id="${esc(n.id)}" data-kind="${esc(n.kind)}" aria-label="Dismiss note notice">Dismiss</button></div>`;
 }
 
 // Asks and other actions, followed by nonblocking note notices.
@@ -1669,7 +1733,7 @@ function waiting() {
       if (i.recentOutcomes && i.owner === me.email) out.push(`<div class="wt">${at(w, s, i)}: ${i.recentOutcomes} outcome${i.recentOutcomes > 1 ? 's' : ''} recorded</div>`);
     }
     for (const r of s.requests.filter(() => s.owner === me.email)) {
-      out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}"${r.target ? ` data-target="${esc(r.target)}"` : ''}>${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
+      out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}">${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
     }
   }
   if (me.role === 'admin') for (const r of refused) {
@@ -1777,7 +1841,8 @@ function closePv(restore = false) {
 }
 
 async function openStart(title, go, then, label, on, ws = cur.w.id, warn) {
-  const logins = applyLogins(await readLogins());
+  const before = pv, at = location.hash, logins = applyLogins(await readLogins());
+  if (pv !== before || location.hash !== at) return;
   pv = { title, settings: { kind: 'start', go, then, label, on, ws, warn, logins } };
   renderPv();
   $('#slabel')?.focus();
@@ -1975,8 +2040,8 @@ async function onAct(act, el) {
   if (act === 'comment-on') { Object.assign(ui, { open: true, audit: false }); Object.assign(draft, { on: el.dataset.item, ref: null }); renderLog(); renderBar(); renderAudit(); $('#newcomment')?.focus(); }
   if (act === 'notes') await openNotes(el.dataset.id);
   if (act === 'note-dismiss') {
-    const { id, kind, instance, series } = el.dataset;
-    await writeMessage({ ...(instance ? { instance } : { series }), id, dismiss: kind });
+    const { id, kind, instance } = el.dataset;
+    await writeMessage({ instance, id, dismiss: kind });
     await refresh();
   }
   if (act === 'note-dismiss-all') {
@@ -2023,10 +2088,12 @@ async function onAct(act, el) {
   if (act === 'reply') {
     const seq = +el.dataset.seq, mode = el.dataset.mode ?? 'reply', toggle = !!el.closest('.post');
     if (!toggle) {
+      unfoldPost(seq);
       closePv();
       Object.assign(ui, { open: true, audit: false });
-      if (!$(`#conv .post[data-seq="${seq}"]`)) ui.alone = seq;
-      renderLog(); renderBar();
+      renderLog();
+      if (!$(`#conv .post[data-seq="${seq}"]`)) { ui.alone = seq; renderLog(); }
+      renderBar(); renderAudit();
     }
     const box = $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"]`);
     if (!box) return;
@@ -2152,7 +2219,8 @@ async function onAct(act, el) {
   // Accepting shows what it does now: the series coming and their names here, and who joins, as members unless made owners; for a
   // series, its owner if not here, whom you may leave out.
   if (act === 'accept') {
-    const id = el.dataset.id, p = await api(`/api/proposals/${id}`), merge = p.kind === 'merge';
+    const before = pv, at = location.hash, id = el.dataset.id, p = await api(`/api/proposals/${id}`), merge = p.kind === 'merge';
+    if (pv !== before || location.hash !== at) return;
     const html = `<ul>${p.series.map(x => `<li>${esc(x.from)} \u2192 ${esc(x.to)}${x.since ? ', made since it was proposed' : ''}</li>`).join('')}</ul>`
       + (p.agents ? `<h3>Its AGENTS.md, added to ${esc(p.to)}'s</h3><pre class="agents">${esc(p.agents)}</pre>` : '')
       + p.people.map(x => `<div class="row2"><select data-p="${esc(x)}"><option value="members">Member</option><option value="owners">Owner</option>${merge ? '' : '<option value="">Not added</option>'}</select> ${person(x)}</div>`).join('');
@@ -2175,15 +2243,17 @@ async function onAct(act, el) {
     if (pv?.settings?.kind === 'waiting') renderPv();
   }
   if (act === 'browser-audit') {
-    const sid = el.dataset.session;
-    const res = await api(`${instPath()}/browser-audit?session=${encodeURIComponent(sid)}`);
+    const before = pv, at = location.hash, path = instPath(), sid = el.dataset.session;
+    const res = await api(`${path}/browser-audit?session=${encodeURIComponent(sid)}`);
+    if (pv !== before || location.hash !== at || !cur?.i || instPath() !== path) return;
     pv = { title: `Browser audit \u00b7 ${res.manifest?.site ?? sid} (run ${res.manifest?.run ?? ''})`, browserAudit: { ...res, sid, filter: 'all', q: '' } };
     renderPv();
     return;
   }
   if (act === 'ba-more' && pv?.browserAudit) {
-    const ba = pv.browserAudit, nextOffset = (ba.offset ?? 0) + (ba.limit ?? 500), limit = ba.limit ?? 500;
-    const res = await api(`${instPath()}/browser-audit?session=${encodeURIComponent(ba.sid)}&offset=${nextOffset}&limit=${limit}`);
+    const p = pv, at = location.hash, path = instPath(), ba = p.browserAudit, nextOffset = (ba.offset ?? 0) + (ba.limit ?? 500), limit = ba.limit ?? 500;
+    const res = await api(`${path}/browser-audit?session=${encodeURIComponent(ba.sid)}&offset=${nextOffset}&limit=${limit}`);
+    if (pv !== p || location.hash !== at || !cur?.i || instPath() !== path) return;
     ba.http = [...(ba.http ?? []), ...(res.http ?? [])];
     ba.cdp = [...(ba.cdp ?? []), ...(res.cdp ?? [])];
     ba.offset = res.offset ?? nextOffset;
@@ -2369,10 +2439,12 @@ async function onAct(act, el) {
     act: name => api(`${seriesPath(cur)}/promote`, { method: 'POST', body: JSON.stringify({ name }) }),
   })) await refresh();
   if (act === 'series-owner') {
+    const before = pv, at = globalThis.location?.hash;
     const w = el.dataset.id ? tree.find(w => w.series.some(s => s.id === el.dataset.id)) : cur.w;
     const s = el.dataset.id ? w.series.find(s => s.id === el.dataset.id) : cur.s;
     const path = `/api/series/${s.id}`;
     const people = (await api(`${path}/owners`)).filter(p => p !== s.owner).sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+    if (pv !== before || globalThis.location?.hash !== at) return;
     if (!people.length) return ask({ title: 'Transfer whole series', text: 'No other enabled person can see this workspace.' });
     if (await ask({
       title: `Transfer whole series: ${w.name} · ${s.name}`, text: 'Changes the owner of every instance, not just this one. Stops old runs and clears execution consent (pending schedules pause as requests until the new owner opts in). No credentials transfer: the incoming owner must explicitly consent before any run. This starts no run.',
@@ -2770,11 +2842,16 @@ function hear(raw) {
 // The browser gives up on a stream that comes back with an error, as during a deploy behind a proxy or once the session has ended: the
 // page asks who it is every 5 s until the server answers, reloading only to sign in again, and else listens again, catching up as it
 // opens, so a restart keeps what is being written.
+let sseOpened = false;
 function listen() {
   const events = new EventSource('/api/events?v=2');
   events.onmessage = e => hear(e.data);
-  events.onopen = () => { pend.add('reopen'); drain(); };
+  events.onopen = () => {
+    if (sseOpened) { pend.add('reopen'); drain(); }
+    sseOpened = true;
+  };
   events.onerror = async () => {
+    sseOpened = true;
     if (events.readyState !== EventSource.CLOSED) return;
     for (;;) {
       await new Promise(ok => setTimeout(ok, 5000));
@@ -2794,10 +2871,16 @@ $('#log').addEventListener('scroll', e => { const el = e.currentTarget; el.datas
 const logs = new Map();
 document.addEventListener('mouseover', async e => {
   const a = e.target.closest('a.cref:not([title])'), inst = a?.dataset.inst;
-  if (!a || inst === cur.i.id) return;
-  if (!logs.has(inst)) logs.set(inst, fetch(`/files/${inst}/log.jsonl`).then(async r => r.ok ? (await r.text()).trim().split('\n').map(l => JSON.parse(l)) : []));
-  const c = (await logs.get(inst))[a.dataset.seq - 1];
-  if (c?.op === 'comment') a.title = `${nameOf(c.by)}: ${firstLine(c.text).slice(0, 80)}`;
+  if (!a || inst === cur?.i?.id) return;
+  if (!logs.has(inst)) logs.set(inst, fetch(`/files/${inst}/log.jsonl`).then(async r => {
+    if (!r.ok) return [];
+    const text = (await r.text()).trim();
+    return text ? text.split('\n').map(l => JSON.parse(l)) : [];
+  }).catch(err => { logs.delete(inst); throw err; }));
+  try {
+    const c = (await logs.get(inst))[a.dataset.seq - 1];
+    if (c?.op === 'comment') a.title = `${nameOf(c.by)}: ${firstLine(c.text).slice(0, 80)}`;
+  } catch {}
 });
 // A post's image that loads once the log is at its end keeps it there.
 $('#log').addEventListener('load', () => { if ($('#log').dataset.end !== 'no') $('#log').scrollTop = $('#log').scrollHeight; }, true);

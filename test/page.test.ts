@@ -3364,3 +3364,145 @@ test('strict executive instances: owner quiet staging works for comments and upl
     await Promise.all([ownerCtx.close(), viewerCtx.close()]);
   }
 });
+
+test('toggleAudit() ignores stale trace responses after switching instances', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  const traceStarted = Promise.withResolvers<void>(), releaseTrace = Promise.withResolvers<void>();
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
+    if (!await tab.locator('#log.open').count()) await tab.click('#bar [data-act=panel]');
+    await tab.route('**/api/instances/a5c0ff5e1f00/trace', async route => {
+      traceStarted.resolve();
+      await releaseTrace.promise;
+      await route.fulfill({ json: [{ kind: 'say', at: '2026-08-01T09:11:00.000Z', text: 'STALE_A_TRACE' }] });
+    });
+    await tab.click('#log .seg [data-act=audit]');
+    await traceStarted.promise;
+    await tab.evaluate(() => { location.hash = '#/a5c0ff5e1f01'; });
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-11")');
+    await tab.locator('#audit .e', { hasText: 'called adb' }).first().waitFor();
+    releaseTrace.resolve();
+    await tab.waitForTimeout(100);
+    assert.equal(await tab.locator('#audit .e', { hasText: 'STALE_A_TRACE' }).count(), 0);
+    assert.ok(await tab.locator('#audit .e', { hasText: 'called adb' }).count() > 0);
+    assert.match(await tab.evaluate(() => linesKey), /^\/api\/instances\/a5c0ff5e1f01:/);
+  } finally {
+    releaseTrace.resolve();
+    await tab.close();
+  }
+});
+
+test('#/<workspace> pins resolved hash to the instance id so subsequent refreshes never jump series', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    await tab.goto(`${origin}/#/1b3031035ff6`);
+    await tab.waitForFunction(() => !!cur?.i?.id);
+    const pinned = await tab.evaluate(() => ({ w: cur.w.id, s: cur.s.id, i: cur.i.id, hash: location.hash }));
+    assert.equal(pinned.w, '1b3031035ff6');
+    assert.equal(pinned.hash, `#/${pinned.i}`, 'workspace hash is pinned to the resolved instance id');
+
+    // Make a different series in the same workspace appear running on the next /api response.
+    const realTree = await (await tab.request.get(`${origin}/api`)).json();
+    const ws = realTree.find((w: any) => w.id === '1b3031035ff6');
+    const otherSeries = ws.series.find((s: any) => s.id !== pinned.s && !s.archived && s.instances.length);
+    assert.ok(otherSeries, 'workspace has another series');
+    otherSeries.instances[0].running = true;
+    await tab.route(u => u.pathname === '/api', route => route.fulfill({ json: realTree }));
+    await tab.evaluate(() => refresh({ keepOpen: true }));
+    const after = await tab.evaluate(() => ({ s: cur.s.id, i: cur.i.id, hash: location.hash }));
+    assert.deepEqual(after, { s: pinned.s, i: pinned.i, hash: `#/${pinned.i}` });
+  } finally {
+    await tab.close();
+  }
+});
+
+test('clicking Reply or Approve in Needs you on a collapsed post unfolds it and focuses the reply box', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    const baseDetail = await (await tab.request.get(`${origin}/api/instances/a5c0ff5e1f07`)).json();
+    const at = '2026-07-02T09:05:00.000Z';
+    const detail = {
+      ...baseDetail,
+      doc: { status: 'open', items: [] },
+      log: [
+        { seq: 1, at: '2026-07-02T09:00:00.000Z', by: 'admin@demo.test', op: 'create', from: null, logins: [] },
+        { seq: 2, at, by: 'agent', op: 'comment', thread: 'c2', text: 'Which account does it go to?', ask: 'question' },
+        { seq: 3, at, by: 'agent', op: 'comment', thread: 'c3', text: 'I will send the pack.', ask: 'proposal' },
+      ],
+      waiting: [{ who: 'admin@demo.test', seq: 2 }, { who: 'admin@demo.test', seq: 3 }],
+      answerableAsks: [2],
+      decidableProposals: [3],
+      standing: {},
+      noteStates: {},
+    };
+    await tab.route(u => u.pathname === '/api/instances/a5c0ff5e1f07', route => route.fulfill({ json: detail }));
+    await tab.goto(`${origin}/#/a5c0ff5e1f07`);
+    await tab.waitForSelector('#bar h1 .t:text-is("January")');
+    if (!await tab.locator('#log.open').count()) await tab.click('#bar [data-act=panel]');
+    await tab.waitForSelector('#conv .post[data-seq="2"]');
+    await tab.waitForSelector('#conv .post[data-seq="3"]');
+
+    await tab.click('#conv .post[data-seq="2"] .fold');
+    await tab.waitForSelector('#conv .post.folded[data-seq="2"]');
+    await tab.click('#conv .post[data-seq="3"] .fold');
+    await tab.waitForSelector('#conv .post.folded[data-seq="3"]');
+
+    await tab.click('#needs [data-act=reply][data-seq="2"]');
+    assert.equal(await tab.locator('#conv .post.folded[data-seq="2"]').count(), 0);
+    await tab.waitForSelector('#conv .post[data-seq="2"] > .reply[data-mode="reply"]:not([hidden])');
+    assert.equal(await tab.evaluate(() => document.activeElement === document.querySelector('#conv .post[data-seq="2"] > .reply[data-mode="reply"] textarea')), true);
+
+    await tab.click('#needs [data-act=reply][data-mode="approve"][data-seq="3"]');
+    assert.equal(await tab.locator('#conv .post.folded[data-seq="3"]').count(), 0);
+    await tab.waitForSelector('#conv .post[data-seq="3"] > .reply[data-mode="approve"]:not([hidden])');
+    assert.equal(await tab.evaluate(() => document.activeElement === document.querySelector('#conv .post[data-seq="3"] > .reply[data-mode="approve"] textarea')), true);
+  } finally {
+    await tab.close();
+  }
+});
+
+test('QuotaExceededError in markSeen() does not abort render() or leave previous instance tiles on screen, and seen:* entries are capped at 200', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  const pageErrors: Error[] = [];
+  tab.on('pageerror', err => pageErrors.push(err));
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f05`);
+    await tab.waitForSelector('#steps .tile .fn:text-is("Invoices")');
+    await tab.evaluate(() => {
+      localStorage.removeItem('seen:/api/instances/3d70f7ca6f20');
+      localStorage.setItem = () => { throw new DOMException('Quota exceeded', 'QuotaExceededError'); };
+    });
+    await tab.evaluate(() => { location.hash = '#/3d70f7ca6f20'; });
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-08-30")');
+    await tab.waitForSelector('#ins .tile .fn:text-is("AR aging")');
+    assert.equal(await tab.locator('#steps .tile .fn:text-is("Invoices")').count(), 0);
+    assert.equal(await tab.locator('#steps .tile .fn:text-is("Eligible AR")').count(), 1);
+    assert.equal(pageErrors.length, 0);
+
+    // Also verify seen:* entries are capped at 200 when localStorage works normally.
+    const remaining = await tab.evaluate(() => {
+      delete (localStorage as unknown as { setItem?: unknown }).setItem;
+      for (let k = 0; k < 210; k++) localStorage.setItem(`seen:/api/instances/old-${k}`, '{}');
+      markSeen([]);
+      return Object.keys(localStorage).filter(k => k.startsWith('seen:')).length;
+    });
+    assert.ok(remaining <= 200, `expected <= 200 seen:* entries, got ${remaining}`);
+  } finally {
+    await tab.close();
+  }
+});
+
+test('/ and /cli respond with frame-ancestors none and x-frame-options DENY', async () => {
+  const origin = new URL(page.url()).origin;
+  for (const path of ['/', '/cli']) {
+    const res = await page.request.get(`${origin}${path}`);
+    assert.equal(res.status(), 200, `${path} status`);
+    assert.equal(res.headers()['content-security-policy'], "frame-ancestors 'none'", `${path} CSP`);
+    assert.equal(res.headers()['x-frame-options'], 'DENY', `${path} X-Frame-Options`);
+  }
+});
