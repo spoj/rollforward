@@ -107,13 +107,21 @@ export function wipe(path: Buffer) {
 let wiper: Worker | undefined;
 function toWiper(path: string) {
   if (!wiper) {
-    wiper = new Worker(`
+    const w = new Worker(`
       const { parentPort } = require('node:worker_threads');
       import(${JSON.stringify(import.meta.url)}).then(({ wipe }) => parentPort.on('message', p => {
         try { wipe(Buffer.from(p)); } catch (e) { console.error('could not empty ' + p + ' from the trash', e); }
       }));
-    `, { eval: true }).on('error', e => { console.error('the trash worker failed', e); wiper = undefined; });
-    wiper.unref();
+    `, { eval: true });
+    w.on('error', e => {
+      console.error('the trash worker failed', e);
+      if (wiper === w) wiper = undefined;
+    });
+    w.on('exit', () => {
+      if (wiper === w) wiper = undefined;
+    });
+    w.unref();
+    wiper = w;
   }
   wiper.postMessage(path);
 }

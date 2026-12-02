@@ -105,4 +105,22 @@ test("seeing an instance tells that person's own pages, not everyone's", async (
   assert.deepEqual(heard, [`seen ${alice} i-seen`], 'one seen event for the person, no change for everyone, and none again for the same seq');
 });
 
+test('key() caches session.key and seal.key via fileView and reloads when changed on disk', async () => {
+  const { key } = await import('../src/system.ts');
+  const k1 = key('session.key'), k2 = key('session.key');
+  assert.deepEqual(k1, k2);
+  const seal1 = key('seal.key');
+  const before = viewStats().filter(v => v.name === 'session.key' || v.name === 'seal.key');
+  for (let i = 0; i < 50; i++) {
+    assert.deepEqual(key('session.key'), k1);
+    assert.deepEqual(key('seal.key'), seal1);
+  }
+  const after = viewStats().filter(v => v.name === 'session.key' || v.name === 'seal.key');
+  assert.equal(after.reduce((n, v) => n + v.misses, 0), before.reduce((n, v) => n + v.misses, 0));
+  assert.ok(after.reduce((n, v) => n + v.hits, 0) >= before.reduce((n, v) => n + v.hits, 0) + 100);
+  const rotated = Buffer.alloc(32, 0xab);
+  writeFileSync(join(rfDir(), 'session.key'), rotated);
+  assert.deepEqual(key('session.key'), rotated);
+});
+
 test.after(() => rmSync(tmp, { recursive: true, force: true }));

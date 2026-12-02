@@ -205,7 +205,13 @@ function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): 
   const keptRev: string[] = [];
   let remaining = maxTotalChars;
   for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
-    const cleaned = scrubText(recent[i].slice(0, remaining + 512)).text.trim();
+    const item = recent[i];
+    let raw = item;
+    if (item.length > 65536) {
+      const ws = item.slice(remaining + 512).search(/\s/);
+      raw = ws >= 0 ? item.slice(0, remaining + 512 + ws) : item;
+    }
+    const cleaned = scrubText(raw).text.trim();
     if (!cleaned) continue;
     const clipped = cleaned.length > remaining ? cleaned.slice(0, remaining) : cleaned;
     keptRev.push(clipped);

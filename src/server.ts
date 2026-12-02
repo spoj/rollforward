@@ -863,7 +863,8 @@ function traced(s: Pick<Session, 'out' | 'calls'>, line: string) {
 // A session's trace, kept by its file's inode and the bytes read of it, as a page polls it through a run: what a session appends is
 // all that is read again. One over 64 MiB, which jsonlLines() samples, is read whole each time; a line a restart cut left half
 // written is skipped, as Pi skips it, and one not yet ended waits for its newline.
-const sessions = new WeakMap<Instance, Map<string, Session>>();
+const MAX_TRACE_CACHE = 50;
+const sessions = new Map<string, Map<string, Session>>();
 function sessionTrace(inst: Instance, kept: Map<string, Session>, f: string): TraceLine[] {
   const rel = `session/${f}`, fd = openFile(inst.dir, rel);
   if (fd === undefined) return [];
@@ -905,10 +906,16 @@ function sessionTrace(inst: Instance, kept: Map<string, Session>, f: string): Tr
 
 function trace(inst: Instance) {
   const dir = join(inst.dir, 'session');
-  if (inst.doc.status === 'deleted' || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
+  if (inst.doc.status === 'deleted' || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+    sessions.delete(inst.id);
+    return [];
+  }
   const files = readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort();
-  let kept = sessions.get(inst);
-  if (!kept) sessions.set(inst, kept = new Map());
+  let kept = sessions.get(inst.id);
+  if (kept) sessions.delete(inst.id);
+  else kept = new Map();
+  sessions.set(inst.id, kept);
+  while (sessions.size > MAX_TRACE_CACHE) sessions.delete(sessions.keys().next().value!);
   for (const f of kept.keys()) if (!files.includes(f)) kept.delete(f);
   return files.flatMap(f => sessionTrace(inst, kept, f));
 }
@@ -1987,6 +1994,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     });
     for (const p of readdirSync(previews)) if (p.startsWith(inst.id + '-')) rmSync(join(previews, p));
     for (const k of sums.keys()) if (k.startsWith(inst.id + ':')) sums.delete(k);
+    sessions.delete(inst.id);
     return send(res, 200, 'ok');
   }
   if (action === 'rename') {

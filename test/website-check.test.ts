@@ -588,3 +588,41 @@ test('a check decides at most 25 new hosts, with at most two DNS lookups at a ti
     syncBuiltinESMExports();
   }
 });
+
+test('public-suffix parents and children do not auto-pass (e.g. bucket.s3.amazonaws.com -> s3.amazonaws.com)', async () => {
+  await addSite(email, 's3bucket', 'https://bucket.s3.amazonaws.com/');
+  await checkWebsite(email, 's3bucket', trace('s3.amazonaws.com', 'sub.bucket.s3.amazonaws.com'));
+  assert.deepEqual(JSON.parse(models[0].messages[1].content).unchecked, ['s3.amazonaws.com']);
+  const checks = websitesOf(email).s3bucket.checks!;
+  assert.equal(checks['sub.bucket.s3.amazonaws.com'].verdict, 'pass');
+  assert.equal(checks['s3.amazonaws.com'].why, 'Its role was checked.');
+
+  await addSite(email, 's3root', 'https://s3.amazonaws.com/');
+  await checkWebsite(email, 's3root', trace('other.s3.amazonaws.com'));
+  assert.deepEqual(JSON.parse(models[1].messages[1].content).unchecked, ['other.s3.amazonaws.com']);
+});
+
+test('enrolFlagged streams log.jsonl and skips malformed or torn lines safely', async () => {
+  const { enrolFlagged } = await import('../src/browsers.ts');
+  const { personDir } = await import('../src/logins.ts');
+  const { letIn } = await import('../src/connections.ts');
+  const { appendFileSync } = await import('node:fs');
+  const logFile = join(rfDir(), 'log.jsonl');
+  const prevLog = readFileSync(logFile, 'utf8');
+  writeJson('users.json', { [email]: { role: 'user', name: 'Alice' } });
+  const file = join(personDir(email), 'websites.json');
+  const prevSites = readFileSync(file, 'utf8');
+  try {
+    writeFileSync(file, JSON.stringify({
+      ...JSON.parse(prevSites),
+      flagged: { url: 'https://erp.company.test/', hosts: ['10.9.9.9'], writeback: true, internal: true },
+    }));
+    appendFileSync(logFile, '{"op":"internal","let":false,"hosts":["10.9.9.9"]}\n{torn json line\n{"op":"internal","let":false,"hosts":');
+    await enrolFlagged();
+    assert.equal(letIn()['10.9.9.9'], undefined, 'valid internal removal before malformed lines still respected');
+  } finally {
+    writeFileSync(logFile, prevLog);
+    writeFileSync(file, prevSites);
+    writeJson('users.json', {});
+  }
+});

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { connect, isIP } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
-import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request as httpRequest, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -15,7 +15,7 @@ import { answer, model } from './connections/openrouter.ts';
 import { recordCost } from './costs.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, forgetGrants, unapproved } from './grants.ts';
-import { act, changes, readJson, readLines, replaceFile, rfDir, tree, treeView } from './system.ts';
+import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, computeProjectionHash, queryOf, resolveExecPolicyMode, shouldObserveAllWrites, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
@@ -590,10 +590,37 @@ export async function revokeInternalHosts(hosts: string[]) {
 // its exact hosts at internal addresses join those admins let websites reach, as setting it again would, but for one an admin took
 // out since, and the flag goes; one none of whose hosts resolves so yet, as before its network is up, keeps it for the next start.
 export async function enrolFlagged() {
-  const log = join(rfDir(), 'log.jsonl');
-  const out = new Set(readLines<{ op: string; let?: boolean; hosts: string[] }>(log).filter(a => a.op === 'internal' && a.let === false).flatMap(a => a.hosts));
-  for (const email of Object.keys(users())) for (const [name, { internal, ...w }] of Object.entries(websitesOf(email) as Record<string, Website & { internal?: true }>)) try {
-    if (!internal) continue;
+  const flagged = Object.keys(users()).flatMap(email => Object.entries(websitesOf(email) as Record<string, Website & { internal?: true }>).filter(([, w]) => w.internal).map(([name, w]) => [email, name, w] as const));
+  if (!flagged.length) return;
+  const out = new Set<string>(), log = join(rfDir(), 'log.jsonl');
+  if (existsSync(log)) {
+    const parse = (line: string) => {
+      if (!line) return;
+      try {
+        const a = JSON.parse(line) as { op?: unknown; let?: unknown; hosts?: unknown };
+        if (a?.op === 'internal' && a.let === false && Array.isArray(a.hosts)) {
+          for (const h of a.hosts) if (typeof h === 'string') out.add(h);
+        }
+      } catch {}
+    };
+    const maxLine = 8 << 20;
+    let rest = '', drop = false;
+    const stream = createReadStream(log, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+    for await (const chunk of stream) {
+      let from = 0;
+      for (let nl; (nl = chunk.indexOf('\n', from)) !== -1; from = nl + 1) {
+        if (!drop && rest.length + nl - from <= maxLine) parse(rest + chunk.slice(from, nl));
+        rest = '';
+        drop = false;
+      }
+      if (from < chunk.length && !drop) {
+        if (rest.length + chunk.length - from > maxLine) { rest = ''; drop = true; }
+        else rest += chunk.slice(from);
+      }
+    }
+    if (!drop) parse(rest);
+  }
+  for (const [email, name, { internal: _, ...w }] of flagged) try {
     const hosts = (await Promise.all(reached(w).filter(h => !throughVpn(w, h) && !h.startsWith('*.') && !out.has(h)).map(async h => await resolvesInternal(h) && h))).filter(h => h) as string[];
     if (!hosts.length) continue;
     setLetIn(hosts, 'server', true);
@@ -2038,9 +2065,13 @@ export async function checkWebsite(email: string, site: string, given?: Trace, s
         else if (throughVpn(w, h)) rules[h] = { verdict: 'pass', why: `It is within the website's own domain, through client VPN ${w.via}.` };
         else if (!letIn()[h] && await resolvesInternal(h)) rules[h] = { verdict: 'internal', why: 'It is at an internal address.' };
         else if (letIn()[h]) rules[h] = { verdict: 'pass', why: 'An admin allowed this internal host.' };
-        // Only the address itself, a name under it or one it is under: a sibling, as another tenant's name under a shared
-        // SaaS domain such as atlassian.net or sharepoint.com, is the model's to check.
-        else if (h === address || h.endsWith(`.${address}`) || address.endsWith(`.${h}`)) rules[h] = { verdict: 'pass', why: `It is within or above ${address}, the website's own address.` };
+        // Only the address itself, a name under it or one it is under (neither being a public suffix): a sibling, as another
+        // tenant's name under a shared SaaS domain such as atlassian.net or sharepoint.com, is the model's to check.
+        else if (
+          h === address
+          || (h.endsWith(`.${address}`) && getDomain(address, { allowPrivateDomains: true }) !== null)
+          || (address.endsWith(`.${h}`) && getDomain(h, { allowPrivateDomains: true }) !== null)
+        ) rules[h] = { verdict: 'pass', why: `It is within or above ${address}, the website's own address.` };
       }));
       settle(rules);
     }

@@ -1,12 +1,12 @@
 import { addAbortListener } from 'node:events';
 import { freemem } from 'node:os';
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
 import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, seriesDir, type Entry, type Instance } from './store.ts';
 import { OOM_ERROR, pylib, startPreScript, startRun, type PreScriptRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
-import { prepare, type Snapshot } from './indexes.ts';
+import { prepare, prune, type Snapshot } from './indexes.ts';
 import { act, canSee, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
 import { asPerson, can, usersView, type User } from './auth.ts';
 import { hasPendingBrowserAudit, pendingBrowserAuditInsts, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, websitesOf, type Browsers } from './browsers.ts';
@@ -339,7 +339,9 @@ const start = (inst: Instance, tried = new Set<Instance>()) => {
   starting.add(inst.id);
   return begin(inst, tried)
     .catch(e => console.error(`a run of ${inst.id} failed to start`, e))
-    .finally(() => starting.delete(inst.id));
+    .finally(() => {
+      if (starting.delete(inst.id) && waiting.size) startWaiting();
+    });
 };
 
 const runnable = (i: Instance) => due(i) && sees(i) && !held(i, 'entra', ownerOf(i).by);
@@ -406,6 +408,7 @@ async function begin(inst: Instance, tried: Set<Instance>) {
   a.live = () => !a.stopped && active.get(series) === a;
   active.set(series, a);
   byToken.set(a.token, a);
+  starting.delete(inst.id);
   let settled: Promise<TurnEnd>, loggedRun = false;
   try {
     const scripts = liveSeriesScripts(series);
@@ -424,7 +427,8 @@ async function begin(inst: Instance, tried: Set<Instance>) {
     mkdirSync(index, { recursive: true });
     const indexed = await prepare(inst, index, n);
     if (a.stopped) return;
-    if (indexed) {
+    if (indexed) prune(inst, n, a.token);
+    if (indexed && readdirSync(index).some(f => f.endsWith('.json'))) {
       a.view.ro.push([index, '/index']);
       a.view.env.RF_INDEX = '/index';
     }
@@ -480,7 +484,7 @@ async function begin(inst: Instance, tried: Set<Instance>) {
     if (a.stopped) return;
   } catch (err) {
     if (loggedRun) await finishRun(a, true, String(err));
-    else { active.delete(series); byToken.delete(a.token); bail(inst, tried); throw err; }
+    else { active.delete(series); byToken.delete(a.token); bail(inst, tried); if (waiting.size) startWaiting(); throw err; }
     return;
   }
   flush(a);
@@ -563,6 +567,7 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
   revokeRun(a);
   const series = a.inst.seriesId;
   active.delete(series);
+  starting.delete(a.inst.id);
   const prevDone = a.inst.log.findLast(e => e.seq > a.inst.copied && e.op === 'done');
   const closing = a.browsers?.end().catch(e => a.inst.append('server', 'browsers', { run: a.n, error: e.message }));
   // The rules it added to the process, or reworded, for the thread whose entry started it, where they were likely agreed.

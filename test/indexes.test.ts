@@ -1,7 +1,7 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -729,4 +729,83 @@ test("a cache's .json a disk left torn is skipped by rf indexes and reset as the
   assert.ok(!ix.indexes().some(i => i.source === FOLDER && i.people[0].who === ALICE));
   await work(() => existsSync(json) && readFileSync(json, 'utf8') !== torn && settled(ALICE, FOLDER)());
   assert.equal(cache(ALICE, FOLDER).source, FOLDER, 'the cache starts again');
+});
+
+test('revoking an offer while prepare() is in flight does not leave the revoked copy or .json behind', () => {
+  const raceRoot = mkdtempSync(join(tmpdir(), 'rf-prepare-race-'));
+  try {
+    execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { mock } from 'node:test';
+      import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+      import * as fsp from 'node:fs/promises';
+      import { join } from 'node:path';
+      import { zstdCompressSync } from 'node:zlib';
+      import { createHash } from 'node:crypto';
+      let onCopy = () => {};
+      mock.module('node:fs/promises', {
+        namedExports: {
+          ...fsp,
+          copyFile: async (...args) => { await onCopy(args); return fsp.copyFile(...args); },
+        },
+      });
+      const { initSystem, saveTree, writeJson } = await import('./src/system.ts');
+      const { openStore } = await import('./src/store.ts');
+      const logins = await import('./src/logins.ts');
+      const { saveSeriesSettings } = await import('./src/series.ts');
+      const ix = await import('./src/indexes.ts');
+
+      const root = ${JSON.stringify(raceRoot)}, alice = 'alice@demo.test';
+      const offerA = 'm365:item:d1/a', offerB = 'm365:item:d1/b';
+      initSystem(root);
+      openStore(root);
+      saveTree({ workspaces: { w: { name: 'Work', owners: [alice], members: [] } }, series: { s1: { name: 'S1', workspace: 'w' }, s2: { name: 'S2', workspace: 'w' } } });
+      writeJson('users.json', { [alice]: { role: 'user' } });
+      logins.saveLogin(alice, { id: 'm365', kind: 'm365', name: 'M365', since: '', offers: [{ id: offerA, name: 'Folder A' }, { id: offerB, name: 'Folder B' }] }, 'r');
+      const idxDir = join(logins.personDir(alice), 'index');
+      mkdirSync(idxDir, { recursive: true });
+      for (const [offer, name] of [[offerA, 'Folder A'], [offerB, 'Folder B']]) {
+        const stem = createHash('sha256').update(offer).digest('hex').slice(0, 16);
+        const compressed = zstdCompressSync(JSON.stringify({ id: 'x', name }) + '\\n');
+        writeFileSync(join(idxDir, stem + '.0.ndjson.zst'), compressed);
+        writeFileSync(join(idxDir, stem + '.json'), JSON.stringify({
+          person: alice, source: offer, name, gen: 0, length: compressed.length, lines: 1, base: 0,
+          parts: { '': { link: 'x', delta: 'd', as_of: '2026-12-01T00:00:00Z', pages: 1, due: Date.now() + 3600e3, error: null, tries: 0 } },
+        }));
+      }
+
+      // Case 1: unoffer single source while prepare() copy is in flight.
+      const s1Dir = join(root, 'series', 's1');
+      mkdirSync(s1Dir, { recursive: true });
+      saveSeriesSettings(s1Dir, { version: 1, owner: alice, epoch: 1, since: '', consent: { by: alice, at: '', workspace: 'w', logins: [offerA], autonomous: false } });
+      const inst1 = { seriesId: 's1', series: () => s1Dir, log: [{ seq: 1, at: '', by: alice, op: 'create' }, { seq: 2, at: '', by: 'server', op: 'run', run: 1, runner: alice, initiator: alice, authority: { version: 1, owner: alice, epoch: 1, workspace: 'w', logins: [offerA] } }] };
+      const to1 = join(root, '.rf', 'runs', 'tok-1');
+      onCopy = async () => { logins.unoffer(alice, 'm365', offerA); };
+      assert.equal(await ix.prepare(inst1, to1, 1), false);
+      assert.deepEqual(readdirSync(to1), []);
+
+      // Case 2: two sources, first copied and written while valid, then first unoffered while second is copying
+      // (which retires the run's authority epoch, so both the already-written first copy and second copy must be cleaned up).
+      logins.saveLogin(alice, { id: 'm365', kind: 'm365', name: 'M365', since: '', offers: [{ id: offerA, name: 'Folder A' }, { id: offerB, name: 'Folder B' }] }, 'r');
+      const s2Dir = join(root, 'series', 's2');
+      mkdirSync(s2Dir, { recursive: true });
+      saveSeriesSettings(s2Dir, { version: 1, owner: alice, epoch: 1, since: '', consent: { by: alice, at: '', workspace: 'w', logins: [offerA, offerB], autonomous: false } });
+      const inst2 = { seriesId: 's2', series: () => s2Dir, log: [{ seq: 1, at: '', by: alice, op: 'create' }, { seq: 2, at: '', by: 'server', op: 'run', run: 1, runner: alice, initiator: alice, authority: { version: 1, owner: alice, epoch: 1, workspace: 'w', logins: [offerA, offerB] } }] };
+      const to2 = join(root, '.rf', 'runs', 'tok-2');
+      let calls = 0, firstAlreadyWritten = false;
+      onCopy = async () => {
+        if (++calls === 2) {
+          firstAlreadyWritten = existsSync(join(to2, 'Folder A.json')) && existsSync(join(to2, 'Folder A.ndjson.zst'));
+          logins.unoffer(alice, 'm365', offerA);
+        }
+      };
+      assert.equal(await ix.prepare(inst2, to2, 1), false);
+      assert.equal(firstAlreadyWritten, true);
+      assert.deepEqual(readdirSync(to2), []);
+    `], { cwd: join(import.meta.dirname, '..'), timeout: 10_000, stdio: 'pipe' });
+  } catch (e) {
+    assert.fail((e as { stderr: Buffer }).stderr.toString());
+  } finally {
+    rmSync(raceRoot, { recursive: true, force: true });
+  }
 });

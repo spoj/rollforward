@@ -600,19 +600,46 @@ export function prepare(inst: Instance | string, to: string, run?: number | Auth
       try {
         if (!opened.length) return false;
         mkdirSync(to, { recursive: true });
+        const kept: { o: Offer; file: string; meta: string }[] = [];
         for (const { o, c, name, ps, fd } of opened) {
+          const file = join(to, `${name}.ndjson.zst`), meta = join(to, `${name}.json`);
           if (fd !== undefined) {
-            const file = join(to, `${name}.ndjson.zst`), from = `/proc/self/fd/${fd}`;
+            const from = `/proc/self/fd/${fd}`;
             try {
               await copyFile(from, file, constants.COPYFILE_FICLONE_FORCE);
               await truncate(file, c.length);
             } catch (e) {
-              if (!isReflinkUnsupported(e)) throw e;
-              await pipeline(createReadStream(from, { end: c.length - 1 }), createWriteStream(file));
+              if (!isReflinkUnsupported(e)) {
+                rmSync(file, { force: true });
+                throw e;
+              }
+              try {
+                await pipeline(createReadStream(from, { end: c.length - 1 }), createWriteStream(file));
+              } catch (err) {
+                rmSync(file, { force: true });
+                throw err;
+              }
             }
           }
-          writeFileSync(join(to, `${name}.json`), JSON.stringify({ source: o.id, as_of: ps.length && ps.every(p => p.as_of) ? ps.map(p => p.as_of!).sort()[0] : null, deltaLinks: ps.flatMap(p => p.delta ?? []) }, null, 1));
+          try {
+            use(inst as Instance, run as number, o.id);
+          } catch {
+            if (fd !== undefined) rmSync(file, { force: true });
+            continue;
+          }
+          writeFileSync(meta, JSON.stringify({ source: o.id, as_of: ps.length && ps.every(p => p.as_of) ? ps.map(p => p.as_of!).sort()[0] : null, deltaLinks: ps.flatMap(p => p.delta ?? []) }, null, 1));
+          kept.push({ o, file, meta });
         }
+        for (let i = kept.length - 1; i >= 0; i--) {
+          try {
+            use(inst as Instance, run as number, kept[i].o.id);
+          } catch {
+            rmSync(kept[i].file, { force: true });
+            rmSync(kept[i].meta, { force: true });
+            kept.splice(i, 1);
+          }
+        }
+        if (!kept.length) return false;
         writeFileSync(join(to, 'README.md'), README);
         return true;
       } finally {

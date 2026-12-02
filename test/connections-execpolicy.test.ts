@@ -1646,3 +1646,23 @@ test('observe-all: a write whose upstream resets is still judged, and a write ob
     configureExecPolicy(reloadExecPolicyConfig());
   }
 });
+
+test('instanceAuthorityContext scrubs JWTs spanning past remaining + 512 without slicing mid-JWT', () => {
+  const jwt = 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNlY3JldFVzZXIifQ.' + 'A'.repeat(3000);
+  const pad = 'x'.repeat(1900);
+  const shortItem = `${pad} ${jwt} tail`;
+  const hugeItem = `${pad} ${jwt} ${'y'.repeat(70000)}`;
+  const at = new Date().toISOString();
+  const inst = {
+    seriesId: '',
+    log: [
+      { seq: 1, at, by: ALICE, op: 'comment', text: shortItem },
+      { seq: 2, at, by: ALICE, op: 'comment', text: hugeItem },
+    ],
+  } as unknown as Instance;
+  const ctx = instanceAuthorityContext(inst, ALICE, { autonomous: false });
+  assert.ok(ctx.ownerInstructions.length >= 1);
+  for (const instr of ctx.ownerInstructions) {
+    assert.equal(instr.includes('eyJ'), false, 'JWT must be scrubbed rather than truncated before its second dot');
+  }
+});

@@ -219,10 +219,11 @@ export function see(email: string, id: string, seq: number) {
 // A 32-byte key. Where systemd runs the server, it's the credential of that name (LoadCredentialEncrypted=, sealed to the machine's
 // TPM), so a copy of the data holds only ciphertext; elsewhere, as in the container image, it's made once and kept in .rf/.
 export function key(name: string): Buffer {
-  if (process.env.CREDENTIALS_DIRECTORY) return readFileSync(join(process.env.CREDENTIALS_DIRECTORY, name));
-  const p = join(dir, name);
-  if (!existsSync(p)) writeFileSync(p, randomBytes(32), { mode: 0o600, flag: 'wx' });
-  return readFileSync(p);
+  const p = process.env.CREDENTIALS_DIRECTORY ? join(process.env.CREDENTIALS_DIRECTORY, name) : join(dir, name);
+  if (!process.env.CREDENTIALS_DIRECTORY && !existsSync(p)) {
+    try { writeFileSync(p, randomBytes(32), { mode: 0o600, flag: 'wx' }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
+  }
+  return Buffer.from(fileView(p, () => readFileSync(p).toString('base64'), name), 'base64');
 }
 
 export const everyone = (w: Workspace) => [...w.owners, ...w.members];
