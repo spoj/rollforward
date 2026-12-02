@@ -1,15 +1,14 @@
 import { RpcClient, type JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listenRun, PORT, sandboxArgs, unlistenRun } from './sandbox.ts';
 import { bundle } from './ca.ts';
 import { model, provider } from './connections/openrouter.ts';
-import { scrubText } from './redact.ts';
 import { wipe, wipeAsync } from './store.ts';
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -40,39 +39,6 @@ export type Run = {
   stop(): Promise<void>;
   pid?: number;
 };
-
-export type PreScriptOutcome = {
-  done: boolean;
-  summary?: string;
-  exitCode: number | null;
-  signal?: string;
-  output: string;
-  truncated: boolean;
-  seconds: number;
-  oom?: boolean;
-  error?: string;
-};
-
-export type PreScriptRun = {
-  pid?: number;
-  settled: Promise<PreScriptOutcome>;
-  stop(): Promise<void>;
-};
-
-const PRE_OUTPUT_BYTES = 16 * 1024;
-const PRE_PROMPT_CHARS = 8000;
-const PRE_DONE_BYTES = 4096;
-const PRE_SUMMARY_CHARS = 500;
-const OOM_ATTACH_DELAYS_MS = [25, 50, 100, 250, 500, 1000];
-const PRE_BRIDGE = `
-  socat TCP-LISTEN:${PORT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/rf/rf.sock >/dev/null 2>&1 &
-  bridge=$!
-  until (: </dev/tcp/127.0.0.1/${PORT}) 2>/dev/null; do
-    kill -0 "$bridge" || exit 1
-    sleep .01
-  done
-  exec "$@"
-`;
 
 const liveScopes = new Set<string>();
 
@@ -131,53 +97,6 @@ function createOomMonitor() {
     }
   };
   return { attach, sample, close, get armed() { return !!eventsFile; }, get sawOom() { return sawOom; } };
-}
-
-function sliceHeadSafe(s: string, maxChars: number): { text: string; truncated: boolean } {
-  if (s.length <= maxChars) return { text: s, truncated: false };
-  let end = maxChars;
-  if (end > 0) {
-    const code = s.charCodeAt(end - 1);
-    if (code >= 0xd800 && code <= 0xdbff) end--;
-  }
-  return { text: s.slice(0, end), truncated: true };
-}
-
-function sliceTailSafe(s: string, maxChars: number): { text: string; truncated: boolean } {
-  if (s.length <= maxChars) return { text: s, truncated: false };
-  let start = s.length - maxChars;
-  if (start < s.length) {
-    const code = s.charCodeAt(start);
-    if (code >= 0xdc00 && code <= 0xdfff) start++;
-  }
-  return { text: s.slice(start), truncated: true };
-}
-
-function sanitizePreText(raw: string, token: string, maxChars: number, mode: 'head' | 'tail' = 'head'): { text: string; truncated: boolean } {
-  const withoutToken = token ? raw.split(token).join('[redacted]') : raw;
-  const scrubbed = scrubText(withoutToken).text.trim();
-  return mode === 'tail' ? sliceTailSafe(scrubbed, maxChars) : sliceHeadSafe(scrubbed, maxChars);
-}
-
-function readDoneSignal(donePath: string, token: string): { done: boolean; summary?: string } {
-  let fd: number;
-  try {
-    if (!lstatSync(donePath, { throwIfNoEntry: false })?.isFile()) return { done: false };
-    fd = openSync(donePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return { done: false };
-  }
-  try {
-    if (!fstatSync(fd).isFile()) return { done: false };
-    const buf = Buffer.allocUnsafe(PRE_DONE_BYTES);
-    const n = readSync(fd, buf, 0, buf.length, 0);
-    const summary = n > 0 ? sanitizePreText(buf.subarray(0, n).toString('utf8'), token, PRE_SUMMARY_CHARS, 'head').text : '';
-    return { done: true, ...(summary && { summary }) };
-  } catch {
-    return { done: false };
-  } finally {
-    closeSync(fd);
-  }
 }
 
 // The run's view of the data, which the server builds: its own instance at instance, such as /work/<workspace>/<series>/<label>,
@@ -322,200 +241,6 @@ async function ready(client: RpcClient, tries = 4): Promise<void> {
     } catch (e) {
       if (i === tries || !(e as Error).message.startsWith('Timeout waiting for response')) throw e;
     }
-  }
-}
-
-export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: string }): Promise<PreScriptRun> {
-  const startedAt = Date.now();
-  const run = join(scratch, 'runs', o.token), pre = join(run, 'pre');
-  const home = join(pre, 'home'), tmp = join(pre, 'tmp'), doneDir = join(pre, 'done'), promptFile = join(pre, 'prompt.txt');
-  const { instance, dir, pylib: pylibDir } = o.view, working = join(dir, 'working');
-  const socketDir = join(run, 'socket');
-  const scopeCmd = process.env.RF_SANDBOX_SCOPE ?? SCOPE;
-  const oom = createOomMonitor();
-  let child: ChildProcess | undefined;
-  let listening = false, stopped = false, finished = false;
-  let scopeTimer: NodeJS.Timeout | undefined;
-  let cleaned: Promise<void> | undefined;
-
-  const cleanup = () => cleaned ??= (async () => {
-    clearTimeout(scopeTimer);
-    oom.close();
-    if (child?.pid && child.exitCode === null && child.signalCode === null) {
-      try { child.kill('SIGTERM'); } catch {}
-      const killer = setTimeout(() => {
-        if (child && child.exitCode === null && child.signalCode === null) {
-          try { child.kill('SIGKILL'); } catch {}
-        }
-      }, 1500);
-      killer.unref();
-      await once(child, 'exit').catch(() => {});
-      clearTimeout(killer);
-    }
-    if (listening) {
-      unlistenRun(o.token);
-      listening = false;
-    }
-    wipeAsync(Buffer.from(run), scratchTrash);
-  })();
-
-  const stop = async () => {
-    stopped = true;
-    await cleanup();
-  };
-
-  try {
-    for (const d of [home, tmp, doneDir, pylibDir, working, socketDir]) mkdirSync(d, { recursive: true });
-    rmSync(join(dir, 'skills'), { recursive: true, force: true });
-    writeFileSync(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
-    mkdirSync(join(home, '.officecli'), { recursive: true });
-    writeFileSync(join(home, '.officecli', 'config.json'), JSON.stringify({ autoUpdate: false }));
-    writeFileSync(join(home, 'ca.pem'), bundle());
-    writeFileSync(promptFile, o.prompt);
-
-    const server = listenRun(join(socketDir, 'rf.sock'), o.token);
-    listening = true;
-    await once(server, 'listening');
-
-    const local = `http://127.0.0.1:${PORT}`, proxy = `http://rf:${o.token}@127.0.0.1:${PORT}`;
-    const mounts = sandboxArgs({
-      cwd: instance, home, tmp, socketDir,
-      ro: [
-        ...['bin', 'src', 'node_modules', 'package.json', 'prompt.md'].map(f => [join(app, f), `/app/${f}`] as [string, string]),
-        [promptFile, '/run/rf-prompt.txt'],
-        ...(process.env.RF_SANDBOX_RO ?? '').split(delimiter).map(p => [p, p] as [string, string]),
-      ].filter(([p]) => p && existsSync(p)),
-      rw: [[pylibDir, '/pylib'], [doneDir, '/run/rf-done']],
-      skills: o.skills.map(s => [s.dir, `/skills/${s.id}`] as [string, string]).filter(([p]) => existsSync(p)),
-      work: { ro: o.view.ro.filter(([src]) => existsSync(src)), rw: [[working, `${instance}/working`]] },
-      env: {
-        PATH: ['/app/bin', '/opt/venv/bin', '/usr/local/bin', '/usr/bin'].join(delimiter), LANG: 'C.UTF-8', TZ: Intl.DateTimeFormat().resolvedOptions().timeZone, PYTHONPATH: '/pylib',
-        PIP_TARGET: '/pylib', PI_OFFLINE: '1', PI_TELEMETRY: '0', OFFICECLI_NO_AUTO_RESIDENT: '1',
-        PLAYWRIGHT_MCP_OUTPUT_DIR: '/tmp/playwright-cli',
-        GIT_DISCOVERY_ACROSS_FILESYSTEM: '1',
-        RF_URL: local, RF_TOKEN: o.token, RF_BROWSERS: `${local}/browsers/${o.token}`, RF_INSTANCE: o.id, RF_WORKING: `${instance}/working`, RF_SKILLS: '/skills',
-        ...(process.env.RF_TODAY && { RF_TODAY: process.env.RF_TODAY }),
-        HTTPS_PROXY: proxy, HTTP_PROXY: proxy, https_proxy: proxy, http_proxy: proxy, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost', NODE_USE_ENV_PROXY: '1',
-        OPENROUTER_API_KEY: 'rf', ...(process.env.EXA_API_KEY && { EXA_API_KEY: 'rf' }),
-        ...Object.fromEntries(['SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS', 'CURL_CA_BUNDLE'].map(k => [k, '/home/agent/ca.pem'])),
-        ...o.view.env,
-        RF_RUN: String(o.n),
-        RF_PROMPT: '/run/rf-prompt.txt',
-        RF_DONE_FILE: '/run/rf-done/done',
-      },
-    });
-    const input = Buffer.from(`${mounts.join('\0')}\0`);
-    const scope = scopeCmd.match(/\S+/g) ?? [];
-    const [cmd, ...args] = [
-      ...scope, 'env', '-i', `PATH=${process.env.PATH ?? '/usr/bin:/bin'}`, 'bwrap', '--args', '3', '--',
-      '/usr/bin/prlimit', `--nproc=${TASKS}`, `--fsize=${FILE_GB * 2 ** 30}`,
-      '/bin/bash', '-c', PRE_BRIDGE, 'start-script', '/bin/bash', '/scripts/start.sh',
-    ];
-    child = spawn(cmd, args, {
-      env: { PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS },
-      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
-    });
-    // A spawn that fails, as on EMFILE, says so in an 'error' event, without stdio when it ran out of descriptors.
-    let spawnErr: string | undefined;
-    child.once('error', err => { spawnErr ??= err.message; });
-    if (!child.stdout) throw new Error('could not start the pre-run script');
-    const scheduleOomAttach = (attempt: number) => {
-      if (finished || stopped || oom.armed || !child?.pid || child.exitCode !== null || child.signalCode !== null) return;
-      oom.attach(child.pid, scopeCmd);
-      if (!oom.armed && attempt < OOM_ATTACH_DELAYS_MS.length) {
-        scopeTimer = setTimeout(() => scheduleOomAttach(attempt + 1), OOM_ATTACH_DELAYS_MS[attempt]);
-        scopeTimer.unref();
-      }
-    };
-    scheduleOomAttach(0);
-
-    let tail = Buffer.alloc(0), truncated = false;
-    const appendTail = (d: Buffer) => {
-      if (!d.length) return;
-      if (d.length >= PRE_OUTPUT_BYTES) {
-        tail = Buffer.from(d.subarray(d.length - PRE_OUTPUT_BYTES));
-        truncated = true;
-        return;
-      }
-      const combined = tail.length ? Buffer.concat([tail, d]) : Buffer.from(d);
-      if (combined.length > PRE_OUTPUT_BYTES) {
-        tail = Buffer.from(combined.subarray(combined.length - PRE_OUTPUT_BYTES));
-        truncated = true;
-      } else {
-        tail = combined;
-      }
-    };
-    child.stdout!.on('data', appendTail);
-    child.stderr!.on('data', appendTail);
-    child.stdout!.on('error', () => {});
-    child.stderr!.on('error', () => {});
-    child.stdio[3]!.on('error', err => { spawnErr ??= err.message; }).end(input);
-
-    let exitSampled = false, exitArmed = false, exitEnoent = false;
-    child.once('exit', () => {
-      clearTimeout(scopeTimer);
-      if (exitSampled) return;
-      exitSampled = true;
-      exitArmed = oom.armed;
-      exitEnoent = oom.sample();
-      oom.close();
-    });
-
-    const settled = new Promise<PreScriptOutcome>(resolve => {
-      const finishPre = (code: number | null, signal: NodeJS.Signals | null) => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(scopeTimer);
-        if (!exitSampled) {
-          exitSampled = true;
-          exitArmed = oom.armed;
-          exitEnoent = oom.sample();
-          oom.close();
-        }
-        if (!stopped && exitArmed && exitEnoent && !oom.sawOom) {
-          console.warn(`run ${o.n} of ${o.id} pre-run script exited (${signal ?? code}) after its cgroup scope vanished`);
-        }
-        const hitOom = !stopped && oom.sawOom;
-        const doneSig = (!stopped && !hitOom && !spawnErr && code === 0 && !signal)
-          ? readDoneSignal(join(doneDir, 'done'), o.token)
-          : { done: false };
-        let slice = tail;
-        if (truncated) {
-          let i = 0;
-          while (i < slice.length && (slice[i] & 0xc0) === 0x80) i++;
-          slice = slice.subarray(i);
-        }
-        const out = slice.length ? sanitizePreText(slice.toString('utf8'), o.token, PRE_PROMPT_CHARS, 'tail') : { text: '', truncated: false };
-        const output = out.text;
-        const outputTruncated = truncated || out.truncated;
-        const seconds = +((Date.now() - startedAt) / 1000).toFixed(1);
-        void cleanup()
-          .catch(e => console.error('a pre-run script left its scratch folder', e))
-          .finally(() => {
-            resolve({
-              done: doneSig.done,
-              ...(doneSig.summary && { summary: doneSig.summary }),
-              exitCode: code,
-              ...(signal && { signal }),
-              output,
-              truncated: outputTruncated,
-              seconds,
-              ...(hitOom && { oom: true }),
-              ...(spawnErr && { error: sanitizePreText(spawnErr, o.token, 240, 'head').text }),
-            });
-          });
-      };
-      child!.once('error', err => {
-        spawnErr ??= err.message;
-        finishPre(null, null);
-      });
-      child!.once('close', (code, signal) => finishPre(code, signal));
-    });
-
-    return { pid: child.pid, settled, stop };
-  } catch (e) {
-    await stop();
-    throw e;
   }
 }
 

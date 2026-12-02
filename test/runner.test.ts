@@ -115,7 +115,7 @@ test("git finds the instance's repository from working/, across the mount betwee
 test("writes land only in the instance's working/ and session/ and the series' .pylib", async () => {
   assert.equal(await sh('touch working/out.csv /pylib/pkg.py && echo ok'), 'ok');
   assert.ok(existsSync(i('w2/working/out.csv')) && existsSync(join(root, 'series', 'weekly', '.pylib', 'pkg.py')));
-  for (const p of ['../w1/working/x.csv', '../notes.md', 'screen.json', 'names.tsv', '../../Shared/r1/working/x.csv', '/work/x', '/app/x', '/skills/tool/x', '/skills/x', '/x', '/run/x', '/scripts'])
+  for (const p of ['../w1/working/x.csv', '../notes.md', 'screen.json', 'names.tsv', '../../Shared/r1/working/x.csv', '/work/x', '/app/x', '/skills/tool/x', '/skills/x', '/x', '/run/x'])
     assert.match(await sh(`touch ${p} 2>&1`), /Read-only file system/, p);
 });
 

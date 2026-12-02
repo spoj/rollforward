@@ -152,7 +152,7 @@ for (const phase of ['startup', 'prompt']) test(`shutdown sends no new work afte
   }
 });
 
-test('a run already in active is not double-counted in starting when startWaiting runs, and pre-run done frees its starting slot before startWaiting', () => {
+test('a run already in active is not double-counted in starting when startWaiting runs, and a startRun failure after logging releases its slot', () => {
   const root = mkdtempSync(join(tmpdir(), 'rf-starting-slots-'));
   try {
     execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
@@ -195,11 +195,6 @@ test('a run already in active is not double-counted in starting when startWaitin
             if (g?.startup) return g.startup.promise;
             return runFor(id, g?.settled ? g.settled.promise : Promise.resolve({ aborted: false }), onEvent);
           },
-          startPreScript: async ({ id }) => {
-            const g = gates.get(id);
-            g?.started.resolve();
-            return { settled: g.pre.promise, stop: async () => {} };
-          },
         },
       });
       mock.module('./src/entra.ts', { namedExports: { ...entra, confirm: async () => {} } });
@@ -230,7 +225,7 @@ test('a run already in active is not double-counted in starting when startWaitin
       await gates.get(i3.id).started.promise;
       assert.equal(active.get('s3')?.inst.id, i3.id, 'queued waiting run immediately takes freed slot');
 
-      // Part 2: finishRun inside begin() (pre-run script exits done) removes inst.id from starting before startWaiting().
+      // Part 2: startRun rejecting after loggedRun=true calls finishRun() inside begin(), freeing the slot for a queued run.
       const s4 = 's4', s5 = 's5';
       saveTree({
         workspaces: { w: { name: 'Work', owners: [alice], members: [] } },
@@ -240,16 +235,13 @@ test('a run already in active is not double-counted in starting when startWaitin
         },
       });
       for (const s of [s4, s5]) { mkdirSync(root + '/series/' + s, { recursive: true }); ownSeries(s, alice, [], true); }
-      const { openSeriesScripts, pushSeriesScripts } = await import('./src/series-scripts.ts');
-      openSeriesScripts(root);
-      pushSeriesScripts(s4, { 'start.sh': Buffer.from('#!/bin/sh\\nexit 0\\n').toString('base64') }, alice, 0);
 
       gates.get(i3.id).settled.resolve({ aborted: false });
       await new Promise(r => setTimeout(r, 50));
 
       const i4 = createInstance(s4, 'R4', alice);
       const i5 = createInstance(s5, 'R5', alice);
-      gates.set(i4.id, { started: Promise.withResolvers(), pre: Promise.withResolvers() });
+      gates.set(i4.id, { started: Promise.withResolvers(), startup: Promise.withResolvers() });
       gates.set(i5.id, { started: Promise.withResolvers(), settled: Promise.withResolvers() });
       i4.append(alice, 'comment', { text: 'go4' });
       kick(i4);
@@ -261,16 +253,17 @@ test('a run already in active is not double-counted in starting when startWaitin
       await new Promise(r => setTimeout(r, 1700));
       assert.equal(active.has(s5), false);
 
-      // Resolving i4's pre-run script with done calls finishRun() inside begin().
-      gates.get(i4.id).pre.resolve({ done: true, oom: false, exitCode: 0, signal: null, seconds: 0.1, output: '', truncated: false });
+      // Rejecting i4's startRun triggers catch (loggedRun=true) -> finishRun() inside begin().
+      gates.get(i4.id).startup.reject(new Error('synthetic startRun failure'));
       await gates.get(i5.id).started.promise;
-      assert.equal(active.get(s5)?.inst.id, i5.id, 'pre-run done inside begin() immediately frees slot for waiting run');
+      assert.equal(active.get(s5)?.inst.id, i5.id, 'startRun failure inside begin() immediately frees slot for waiting run');
+      assert.match(i4.log.findLast(e => e.op === 'done')?.error ?? '', /synthetic startRun failure/);
 
       gates.get(i5.id).settled.resolve({ aborted: false });
       stop();
       gates.get(i1.id).startup.resolve({ turn: async () => ({ settled: new Promise(() => {}) }), steer: async () => {}, stop: async () => {} });
       await new Promise(r => setTimeout(r, 100));
-    `], { cwd: join(import.meta.dirname, '..'), env: { ...process.env, RF_MIN_FREE_GB: '0', RF_MAX_RUNS: '2', RF_SERIES_SCRIPTS: '1' }, timeout: 15_000, stdio: 'pipe' });
+    `], { cwd: join(import.meta.dirname, '..'), env: { ...process.env, RF_MIN_FREE_GB: '0', RF_MAX_RUNS: '2' }, timeout: 15_000, stdio: 'pipe' });
   } catch (e) {
     assert.fail((e as { stderr: Buffer }).stderr.toString());
   } finally {

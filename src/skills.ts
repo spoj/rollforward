@@ -27,7 +27,7 @@ function checkId(id: string) {
   if (!ID.test(id)) throw new HttpError(400, 'a skill id is lowercase letters, digits and dashes');
 }
 
-export function checkBundlePath(rel: string) {
+function checkBundlePath(rel: string) {
   if (!rel || rel.includes('\\') || rel.includes('\0') || posix.normalize(rel) !== rel || rel.startsWith('../') || posix.isAbsolute(rel)
     || rel === '.pushed.json' || rel === '.pushed.json.tmp'
     || rel.split('/').some(n => !n || n === '.' || n === '..' || refused(n, false))) {
@@ -35,7 +35,7 @@ export function checkBundlePath(rel: string) {
   }
 }
 
-export function writePushedMarker(dir: string, meta: object) {
+function writePushedMarker(dir: string, meta: object) {
   const marker = join(dir, '.pushed.json');
   try {
     writeFileSync(`${marker}.tmp`, JSON.stringify(meta));
@@ -46,7 +46,7 @@ export function writePushedMarker(dir: string, meta: object) {
   }
 }
 
-export function swapSymlink(linkPath: string, target: string) {
+function swapSymlink(linkPath: string, target: string) {
   const tmp = `${linkPath}.new`;
   rmSync(tmp, { force: true });
   try {
