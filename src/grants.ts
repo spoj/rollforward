@@ -18,10 +18,10 @@ export const grants = () => readJson<Record<string, Grant>>('grants.json', {});
 export const grantsView = (): Readonly<Record<string, Readonly<Grant>>> => readView('grants.json', {});
 const save = (all: Record<string, Grant>) => writeJson('grants.json', all);
 const WEEK = 7 * 86_400_000;
-const live = (g: Grant) => g.state === 'pending' || g.state === 'approved';
+const live = (g: Readonly<Grant>) => g.state === 'pending' || g.state === 'approved';
 
 // Whether a website's use is approved: for a person in a workspace, for a person anywhere, or for anyone.
-export const approved = (site: string, person?: string, workspace?: string) => Object.values(grants())
+export const approved = (site: string, person?: string, workspace?: string) => Object.values(grantsView())
   .some(g => g.state === 'approved' && g.site === site && (!person || g.person === person) && (!workspace || g.workspace === workspace));
 
 // Each instance's browser closes since its latest duplication, read again only once its log grows.
@@ -149,16 +149,19 @@ export function revoke(me: Me, id: string): Grant {
 
 // Live grants in workspaces a person can no longer see are revoked, and unused logins signed out.
 export function pruneGrants() {
-  const all = grants(), t = tree(), us = users(), dropped: Grant[] = [];
+  const all = grantsView(), t = treeView(), us = usersView(), dropped: Readonly<Grant>[] = [];
+  let next: Record<string, Grant> | undefined;
   for (const [id, g] of Object.entries(all)) {
     if (!live(g)) continue;
     const w = t.workspaces[g.workspace], u = us[g.person];
     // Disabling suspends lending, not approval; RF_ADMINS still determines the person's effective role.
     if (w && (!u || canSee(asPerson(g.person, { ...u, disabled: false })!, w))) continue;
-    all[id] = { ...g, state: 'revoked', by: 'server', decided: new Date().toISOString() };
+    next ??= Object.assign(Object.create(null), all);
+    next[id] = { ...g, state: 'revoked', by: 'server', decided: new Date().toISOString() };
     dropped.push(g);
   }
-  if (dropped.length) save(all);
+  if (!next) return;
+  save(next);
   for (const g of dropped) unused(g.person, g.site);
 }
 
@@ -174,7 +177,7 @@ export function forgetGrants(person: string, site?: string) {
 
 // Signed out of a website once nothing of theirs for it is pending or approved.
 function unused(person: string, site: string) {
-  if (!Object.values(grants()).some(g => live(g) && g.person === person && g.site === site) && logins(person).some(l => l.id === `web:${site}`)) signOut(person, `web:${site}`);
+  if (!Object.values(grantsView()).some(g => live(g) && g.person === person && g.site === site) && logins(person).some(l => l.id === `web:${site}`)) signOut(person, `web:${site}`);
 }
 
 // Requests a week old lapse, and logins no approved grant uses are signed out a week after their sign-in, each an act of the

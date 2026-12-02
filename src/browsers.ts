@@ -2681,7 +2681,7 @@ export class Browsers {
     if (this.ended || b.conns > 0) return;
     if (!b.rec.writeback && site !== PRINT) return;
     const wait = site === PRINT || (b.used && b.lease && b.lease.waiters > 0) ? 0 : IDLE_MS;
-    b.idle = setTimeout(() => this.close(site).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: e.message })), wait);
+    b.idle = setTimeout(() => this.close(site).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: e.message })), wait).unref();
   }
 
   private nudge(site: string, lease: WritebackLease): boolean {
