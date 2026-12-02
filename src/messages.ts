@@ -81,6 +81,7 @@ export function currentMessage(log: readonly Entry[], e: Entry, current: Current
 
 export function namedTo(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current, kind: 'question' | 'proposal', upto = log.length): boolean {
   if (!current.by || current.epoch === undefined || !ask || ask.op !== 'comment' || ask.by !== 'agent') return false;
+  if (kind === 'question' && (typeof ask.thread !== 'string' || !ask.thread)) return false;
   if (ask.ask !== kind || ask.to !== by || ask.seq <= copied) return false;
   if (kind === 'proposal' && (ask.noteFor || ask.execpolicy)) return false;
   const proof = messageAuthority(log, ask);

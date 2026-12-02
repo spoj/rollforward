@@ -2099,7 +2099,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (run && run.inst !== inst) {
       throw new HttpError(403, 'runs write notes only at series level (rf comment .. TEXT or rf comment ../../SERIES TEXT), not inside another instance');
     }
-    const instOwner = { ...ownerOf(inst), workspace: t.series[inst.seriesId].workspace };
+    const settings = seriesSettings(inst.series());
+    const instOwner = { ...ownerOf(inst, t, settings), workspace: t.series[inst.seriesId].workspace };
     if (!run) {
       const ws = t.workspaces[instOwner.workspace];
       if (!instOwner.by) throw new HttpError(403, `${noOwnerHint(ws)}; leave feedback or requests in Series Notes`);
@@ -2145,7 +2146,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const seq = inst.log.length + 1;
     const fields = { ...(under ? { thread: under.thread, parent: under.seq } : { thread: `c${seq}`, item: item ?? null, ref: ref ?? null }),
       text: text.trim(), ...(files.length && { files }), ...(quiet && { quiet: true }) };
-    const word = !run && standing(inst, { seq, at: '', by, op: 'comment', ...fields })?.word;
+    const word = !run && standing(inst, { seq, at: '', by, op: 'comment', ...fields }, inst.log.length, t, settings)?.word;
+    if (!run && by !== instOwner.by && word !== 'answer') {
+      throw new HttpError(403, `only the series owner, ${instOwner.by}, comments here — leave feedback or requests in Series Notes`);
+    }
     if (request !== undefined) throw new HttpError(400, 'only a series note can be a request');
     let linked: ScopedNote | undefined;
     if (noteFor !== undefined) {

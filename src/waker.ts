@@ -85,8 +85,12 @@ export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: T
   const stale = e.op === 'wake' ? !lease || !sameAuthority(inst, lease, t, settings, us) : epoch !== r.epoch;
   if ((e.seq < line && e.seq <= readAt(inst, line)) || (stale && e.seq <= seenBefore(inst))) return undefined;
   const sameSeries = !e.inst || (() => { try { return instance(e.inst as string).seriesId === inst.seriesId; } catch { return false; } })();
+  const hasConsent = !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace;
+  const target = e.seq > inst.log.length && e.op !== 'wake' && isPerson(e)
+    ? { ...e, ...(e.authorityOwner === undefined && { authorityOwner: r.by || null }), ...(e.authorityEpoch === undefined && hasConsent && { authorityEpoch: r.epoch }) }
+    : e;
   const word = e.seq < line || e.note || e.informs || stale ? 'note'
-    : e.op !== 'wake' ? binds(inst, e, owner, r)
+    : e.op !== 'wake' ? binds(inst, target, owner, r)
     : lease && (e.recovery || e.initiator === lease.owner) && sameSeries ? 'runner' : 'note';
   const valid = e.op === 'wake' ? !stale && sameSeries && (!(e.recovery || (e.schedule && !e.immediate)) || (!!lease?.autonomous && !!r.consent?.autonomous))
     : epoch === r.epoch && owner === r.by;
