@@ -141,6 +141,29 @@ export function readLines<T>(path: string): T[] {
   return all.subarray(0, end).toString().split('\n').filter(Boolean).map(l => JSON.parse(l));
 }
 
+// Drop an incomplete trailing line without loading the whole file into memory.
+export function dropTornLine(path: string) {
+  if (!existsSync(path)) return;
+  const fd = openSync(path, 'r');
+  let size = 0, end = 0;
+  try {
+    size = fstatSync(fd).size;
+    if (!size) return;
+    const chunk = Buffer.alloc(64 * 1024);
+    for (let pos = size; pos > 0;) {
+      const len = Math.min(chunk.length, pos);
+      pos -= len;
+      const n = readSync(fd, chunk, 0, len, pos);
+      const idx = chunk.subarray(0, n).lastIndexOf(10);
+      if (idx !== -1) { end = pos + idx + 1; break; }
+    }
+  } finally { closeSync(fd); }
+  if (end < size) {
+    console.error(`${path}: dropped a torn last line, ${size - end} bytes`);
+    truncateSync(path, end);
+  }
+}
+
 export function appendLine(path: string, line: string, mode?: number, durable = false) {
   const fd = openSync(path, 'a', mode), size = fstatSync(fd).size;
   try {

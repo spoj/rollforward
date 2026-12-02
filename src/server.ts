@@ -14,7 +14,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, canManage, canSee, changes, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -2902,6 +2902,7 @@ process.on('SIGHUP', () => {
 });
 let browserReap: Awaited<ReturnType<typeof startBrowserReap>> | undefined;
 if (!verifyOnly) {
+  dropTornLine(join(rfDir(), 'log.jsonl'));
   passAllowed();
   migrateBrowserManifests();
   await enrolFlagged();

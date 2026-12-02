@@ -652,7 +652,7 @@ async function pull(path: string, dir: string) {
     deleted++;
     if (!dry) rmSync(into);
   }
-  if (flags.delete && !(at.endsWith('/') && keep.has('')) && existsSync(into) && lstatSync(into).isDirectory()) {
+  if (flags.delete && existsSync(into) && lstatSync(into).isDirectory() && !(list.some(f => !rel(f)) && !fetches.length)) {
     // Windows' and macOS's disks ignore case, as the fetches above did: a file renamed only in case is kept, as fetched.
     const mine = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap(e => {
       const full = join(d, e.name), r = relative(into, full).split(sep).join('/');

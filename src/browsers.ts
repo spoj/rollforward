@@ -601,7 +601,7 @@ export async function enrolFlagged() {
         if (a?.op === 'internal' && a.let === false && Array.isArray(a.hosts)) {
           for (const h of a.hosts) if (typeof h === 'string') out.add(h);
         }
-      } catch {}
+      } catch (e) { console.error(`${log}: skipping malformed line`, e); }
     };
     const maxLine = 8 << 20;
     let rest = '', drop = false;
