@@ -1,9 +1,10 @@
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { dirname, extname, join, posix, sep } from 'node:path';
-import { appendLine, bypassing, changes, replaceFile, tree } from './system.ts';
+import { Worker } from 'node:worker_threads';
+import { appendLine, bypassing, changes, replaceFile, tree, treeView } from './system.ts';
 import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
-import { appendMessage, deletedEntry, eventsFile, eventsMetaFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, notesDir, projectInstance, Projection, purgeMessages, readBook, readEntries, readMessages, safeEntryJson, setMessageStoreReadOnly, startMessageStore, type Book, type TornTails } from './message-store.ts';
+import { appendMessage, deletedEntry, eventsFile, eventsMetaFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, notesDir, projectInstance, Projection, purgeMessages, unpurged, readBook, readEntries, readMessages, safeEntryJson, setMessageStoreReadOnly, startMessageStore, type Book, type TornTails } from './message-store.ts';
 import { commit, committed, pack, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
 import { answered } from './messages.ts';
@@ -100,6 +101,47 @@ export function wipe(path: Buffer) {
   rmdirSync(path);
 }
 
+// wipe() of a large folder holds the server for as long as its disk takes, so this renames it at once into `trash`, a folder of
+// the server's own on the same disk, which frees its path, and a worker wipes it from there. A restart cut a wipe short of what is
+// left in the trash: emptyTrash() goes on with it.
+let wiper: Worker | undefined;
+function toWiper(path: string) {
+  if (!wiper) {
+    wiper = new Worker(`
+      const { parentPort } = require('node:worker_threads');
+      import(${JSON.stringify(import.meta.url)}).then(({ wipe }) => parentPort.on('message', p => {
+        try { wipe(Buffer.from(p)); } catch (e) { console.error('could not empty ' + p + ' from the trash', e); }
+      }));
+    `, { eval: true }).on('error', e => { console.error('the trash worker failed', e); wiper = undefined; });
+    wiper.unref();
+  }
+  wiper.postMessage(path);
+}
+export function wipeAsync(path: Buffer, trash: string) {
+  let p: number;
+  try { p = openSync(path, O_PATH | constants.O_NOFOLLOW); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw e;
+  }
+  // A folder moves to another only where the server may write it.
+  try {
+    const st = fstatSync(p);
+    if (st.isDirectory() && (st.mode & 0o700) !== 0o700) chmodSync(`/proc/self/fd/${p}`, (st.mode | 0o700) & 0o7777);
+  } finally { closeSync(p); }
+  mkdirSync(trash, { recursive: true, mode: 0o700 });
+  const to = join(trash, randomUUID());
+  try {
+    renameSync(path, to);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EXDEV') return wipe(path);
+    throw e;
+  }
+  toWiper(to);
+}
+export function emptyTrash(trash: string) {
+  for (const name of existsSync(trash) ? readdirSync(trash) : []) toWiper(join(trash, name));
+}
+
 export type Item = { id: string; name: string; kind: 'input' | 'step' | 'output'; file: string | null; from?: string[]; headline?: string; source?: string; destination?: string };
 export type Doc = { rev: number; status: 'open' | 'closed' | 'deleted'; items: Item[] };
 export type Entry = { seq: number; at: string; by: string; op: string; [k: string]: unknown };
@@ -122,6 +164,7 @@ type EventMeta = { label: string; was?: string };
 
 let root = '';
 let index = new Map<string, Meta>();
+const trash = () => join(root, '.trash');
 const cache = new Map<string, Instance>();
 
 function readMetadata<T>(path: string): T | undefined {
@@ -196,7 +239,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
   const unpublishedMetaDirs: { evDir: string; files: string[] }[] = [];
   const orphanCandidates: { id: string; sid: string; label: string; source: string; metaPath: string; evDir: string }[] = [];
   const pendingRenames: { id: string; sid: string; from: string; to: string; metaPath: string; label: string }[] = [];
-  const pendingMetaCleanups: { metaPath: string; label: string }[] = [];
+  const pendingMetaCleanups: { id: string; sid: string; metaPath: string; label: string }[] = [];
   const deletedCandidates: { id: string; sid: string; label: string; events: Entry[] }[] = [];
   const eventsByInst = new Map<string, Entry[]>();
   const claimedContent = new Map<string, Set<string>>();
@@ -265,7 +308,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
         } else if (hasNew && !hasOld) {
           if (!hasNew.isDirectory()) throw new Error(`${newPath}: not a directory`);
           claim(claimedContent, sid, meta.label, metaPath);
-          pendingMetaCleanups.push({ metaPath, label: meta.label });
+          pendingMetaCleanups.push({ id: d.name, sid, metaPath, label: meta.label });
           metas.set(d.name, { series: sid, label: meta.label });
           liveDirs.set(d.name, newPath);
           eventsByInst.set(d.name, events);
@@ -393,7 +436,9 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
           if (doc.status !== 'deleted' || doc.items.length) repairs.push(`${expectedDel}/screen.json: deleted status mismatch`);
           if (new Projection(() => join(expectedDel, 'log.jsonl'), log).needsSync()) repairs.push(`${expectedDel}/log.jsonl: projection out of sync`);
         }
-        if (Object.hasOwn(series, m.series) && series[m.series].single) {
+        const task = Object.hasOwn(series, m.series) && !!series[m.series].single;
+        for (const path of unpurged(loaded, sdir, id, m.label, task)) repairs.push(`${path}: messages of deleted instance ${id} not purged`);
+        if (task) {
           if (existsSync(join(sdir, '.pylib'))) repairs.push(`${join(sdir, '.pylib')}: deleted task .pylib not cleared`);
           if (existsSync(notesDir(sdir))) repairs.push(`${notesDir(sdir)}: deleted task notes not cleared`);
         }
@@ -443,18 +488,28 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
     console.error(`${path}: dropped a torn last line, ${dropped} bytes`);
   }
   for (const [path, tombstone] of redacted) replaceFile(path, jsonLines([tombstone]), true);
+  // A task's instance is renamed only with its series, which leaves its instance.json as it was.
+  const relabel = (r: { id: string; sid: string; label: string }, dir: string) => {
+    if (!(Object.hasOwn(series, r.sid) && series[r.sid].single)) replaceReadOnly(join(dir, 'instance.json'), JSON.stringify({ id: r.id, label: r.label, series: r.sid }));
+  };
   for (const r of pendingRenames) {
     renameSync(r.from, r.to);
     syncDirectory(dirname(r.to));
     replaceFile(r.metaPath, JSON.stringify({ label: r.label }), true);
+    relabel(r, r.to);
     replayed.get(r.id)!.dir = r.to;
     console.error(`${r.metaPath}: finished interrupted rename to ${r.label}`);
   }
   for (const c of pendingMetaCleanups) {
     replaceFile(c.metaPath, JSON.stringify({ label: c.label }), true);
+    relabel(c, liveDirs.get(c.id)!);
   }
   // The server can clear .tmp only once removal is durable, even after an interrupted repair.
-  for (const dir of emptyEventDirs) syncDirectory(dir);
+  for (const dir of emptyEventDirs) {
+    syncDirectory(dir);
+    rmdirSync(dir);
+    syncDirectory(dirname(dir));
+  }
   for (const u of unpublishedMetaDirs) {
     for (const f of u.files) unlinkSync(f);
     syncDirectory(u.evDir);
@@ -476,6 +531,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
     seriesIndex();
   cache.clear();
   installMessageBooks(loaded);
+  emptyTrash(trash());
   for (const sid of ids) if (existsSync(join(seriesRoot, sid))) ensureSeriesContent(sid);
   for (const [id, state] of replayed) cache.set(id, new Instance(id, state.dir, state));
   const backupsRoot = join(root, '.rf-backups');
@@ -852,7 +908,7 @@ export class Instance {
     // Nothing more is said of a deleted instance, such as by a run its deletion cut, as it ends.
     if (this.hole) return { seq: 0, at: new Date().toISOString(), by, op, ...fields };
     const s = ['upload', 'comment', 'signoff', 'reject'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
-    const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === tree().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
+    const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === treeView().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
     if (instanceMessage(e)) return appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;
     appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, op === 'close' || Boolean(opts?.sync));
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
@@ -963,7 +1019,7 @@ export class Instance {
         syncDirectory(oldParent);
         syncDirectory(delRoot);
       } else if (hasOld && hasDel) {
-        wipe(Buffer.from(this.dir));
+        wipeAsync(Buffer.from(this.dir), trash());
       } else if (!hasDel) {
         mkdirSync(delDir, { recursive: true });
       }
@@ -980,10 +1036,10 @@ export class Instance {
       this.doc = { rev: this.doc.rev, status: 'deleted', items: [] };
       this.save();
     }
-    for (const name of readdirSync(this.dir, { encoding: 'buffer' })) if (!HOLE.includes(name.toString('latin1'))) wipe(Buffer.concat([Buffer.from(this.dir + sep), name]));
+    for (const name of readdirSync(this.dir, { encoding: 'buffer' })) if (!HOLE.includes(name.toString('latin1'))) wipeAsync(Buffer.concat([Buffer.from(this.dir + sep), name]), trash());
     if (task) {
-      wipe(Buffer.from(join(this.series(), '.pylib')));
-      wipe(Buffer.from(notesDir(this.series())));
+      wipeAsync(Buffer.from(join(this.series(), '.pylib')), trash());
+      wipeAsync(Buffer.from(notesDir(this.series())), trash());
     }
     if (/^[a-zA-Z0-9_-]{1,80}$/.test(this.id)) {
       const liveManifests = join(root, '.rf', 'browser-manifests');

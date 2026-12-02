@@ -36,7 +36,7 @@ before(async () => {
   mkdirSync(join(root, '.rf'), { recursive: true });
   writeLegacyFixtureTree(root, {
     workspaces: { ws: { name: 'Workspace', owners: [admin], members: [alice, bob, colleague] }, dest: { name: 'Destination', owners: [admin], members: [alice, bob] } },
-    series: { history: { name: 'History', workspace: 'ws' }, unowned: { name: 'Unowned', workspace: 'ws' } },
+    series: { history: { name: 'History', workspace: 'ws' }, unowned: { name: 'Unowned', workspace: 'ws' }, noted: { name: 'Noted', workspace: 'dest' } },
   });
   writeFileSync(join(root, '.rf', 'users.json'), JSON.stringify({ [alice]: { role: 'user' } }));
   writeFileSync(join(root, '.rf', 'session.key'), randomBytes(32), { mode: 0o600 });
@@ -88,6 +88,19 @@ before(async () => {
     { by: alice, op: 'comment', text: 'Initiate', authorityOwner: alice, authorityEpoch: 1 },
     { by: 'server', op: 'run', run: 1, runner: alice, initiator: alice, provenance: { cause: 2 }, authority: { version: 1, owner: alice, epoch: 1, workspace: 'ws', logins: [], autonomous: false }, upto: 2 },
     { by: 'server', op: 'done', run: 1, seen: 2, cost: 0.1, aborted: false },
+  ].map((e, i) => JSON.stringify({ seq: i + 1, at, ...e }) + '\n').join(''));
+  // An earlier version's proposal for a series note, in flight across the upgrade.
+  mkdirSync(join(root, 'series', 'noted', 'notes'), { recursive: true });
+  writeFileSync(join(root, 'series', 'noted', 'series.json'), JSON.stringify({ version: 1, owner: alice, epoch: 1, since: at, consent: { by: alice, at, workspace: 'dest', logins: [], autonomous: false } }));
+  writeFileSync(join(root, 'series', 'noted', 'notes', 'log.jsonl'), JSON.stringify({ seq: 1, at, by: bob, op: 'note', text: 'Use the new template' }) + '\n');
+  const noted = join(root, 'instances', 'noted-proposal');
+  mkdirSync(join(noted, 'working'), { recursive: true });
+  mkdirSync(join(noted, 'upload'));
+  writeFileSync(join(noted, 'instance.json'), JSON.stringify({ label: 'Proposed', series: 'noted' }));
+  writeFileSync(join(noted, 'screen.json'), JSON.stringify({ rev: 1, status: 'open', items: [] }));
+  writeFileSync(join(noted, 'log.jsonl'), [
+    { by: alice, op: 'create', authorityOwner: alice, authorityEpoch: 1 },
+    { by: 'agent', op: 'comment', thread: 'c2', text: 'Adopt n1?', ask: 'proposal', noteFor: 'n1', noteEpoch: 1, authorityOwner: alice, authorityEpoch: 1 },
   ].map((e, i) => JSON.stringify({ seq: i + 1, at, ...e }) + '\n').join(''));
   const nowAt = new Date().toISOString();
   for (const [id, label, tail] of [
@@ -187,6 +200,14 @@ test('managers are told about missing and ineligible series owners', async () =>
   await ok('PUT', '/api/workspaces/ws', { add: bob, as: 'member' });
   await ok('PUT', `/api/series/${sid}`, { archived: true });
   assert.equal((await ownership()).some(s => s.id === sid), false);
+});
+
+test("a decision on an earlier version's proposal for a series note still names the note, so a rollback finds it settled", async () => {
+  await ok('POST', '/api/messages', { instance: 'noted-proposal', id: 'c2', how: 'reject', quiet: true }, alice);
+  const decision = (await json('/api/instances/noted-proposal', alice)).log.at(-1);
+  assert.equal(decision.op, 'reject');
+  assert.equal(decision.noteDecision, true);
+  assert.equal(decision.noteFor, 'n1');
 });
 
 test('non-owners cannot create instances, comment, upload, or react inside an instance; series notes are a chronological log without settling or notices', async () => {

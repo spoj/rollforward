@@ -2194,8 +2194,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (ask) {
         currentProposal();
         const note = typeof text === 'string' ? text.trim() : '';
-        const isLegacyInstanceNote = typeof ask.noteFor === 'string' && ask.noteFor.startsWith('c');
-        const decision = { thread: ask.thread, on: ask.seq, ...(note && { text: note }), ...(quiet && { quiet: true }), ...(isLegacyInstanceNote && { noteDecision: true, noteFor: ask.noteFor }) };
+        // A decision on an earlier version's proposal for a series note nN, which conversation() ignores, still settles it there.
+        const decision = { thread: ask.thread, on: ask.seq, ...(note && { text: note }), ...(quiet && { quiet: true }), ...(ask.noteFor && { noteDecision: true, noteFor: ask.noteFor }) };
         if (action === 'reject') inst.append(by, 'reject', decision);
         else {
           if (mine) throw new HttpError(409, 'wait for the run to end');

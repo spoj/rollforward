@@ -157,6 +157,14 @@ test('seriesNotesTail caps at count and char budgets while keeping oldest-to-new
   assert.equal(byFiles.omitted, 5 - byFiles.shown.length);
 });
 
+test('one long note that is not the newest is shown clipped, never pushing the older notes out of the tail', async () => {
+  const { seriesNotesTail } = await import('../src/messages.ts');
+  const notes = [1, 2, 3, 4].map(seq => ({ ...entry(seq, named, 'note', { text: seq === 3 ? 'z'.repeat(10_000) : `note ${seq}` }), id: `n${seq}` as const }));
+  const tail = seriesNotesTail(notes);
+  assert.deepEqual(tail.shown.map(n => n.seq), [1, 2, 3, 4]);
+  assert.equal(tail.omitted, 0);
+});
+
 test('pre-upgrade in-flight proposal carrying noteFor nN remains decidable only by the current-epoch owner', () => {
   const prop = entry(2, 'agent', 'comment', { thread: 'c2', ask: 'proposal', noteFor: 'n1', noteEpoch: 8, authorityOwner: owner, authorityEpoch: 8, text: 'Adopt n1' });
   const inst = instance([authority(1, 8), prop]);

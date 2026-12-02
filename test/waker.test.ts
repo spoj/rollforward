@@ -618,6 +618,8 @@ test("a run's first message includes its series' chronological notes tail, each 
   assert.match(renderedHuge, /… \(truncated; full note in \.\.\/\.notes\/log\.jsonl\)"/);
   assert.match(renderedHuge, /\(\+5 more in \.\.\/\.notes\/log\.jsonl\)/);
   assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(renderedHuge), 'truncation splits no UTF-16 surrogate pair');
+  const earlier = message(oct, 9, [], true, [{ ...hugeNote, seq: 98, text: 'c'.repeat(10_000), files: [] }, { ...hugeNote, text: 'newest', files: [] }]);
+  assert.match(earlier, /n98, from .+, "c{2000}… \(truncated; full note in \.\.\/\.notes\/log\.jsonl\)"; n99/, 'an earlier note shows as much as the tail counts it for');
   const read = view(oct).ro.filter(([, at]) => /Bank rec|Close/.test(at));
   assert.deepEqual(read, [[join(book, 'content'), '/work/Acme/Bank rec'], [join(tmp, 'series', 's5', 'content'), '/work/Main/Close']], "series content mounts expose each reachable series' .notes/");
 });

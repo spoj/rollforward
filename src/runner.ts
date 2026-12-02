@@ -10,7 +10,7 @@ import { listenRun, PORT, sandboxArgs, unlistenRun } from './sandbox.ts';
 import { bundle } from './ca.ts';
 import { model, provider } from './connections/openrouter.ts';
 import { scrubText } from './redact.ts';
-import { wipe } from './store.ts';
+import { wipe, wipeAsync } from './store.ts';
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
 // Inside, the app is at /app, read-only.
@@ -20,6 +20,8 @@ export const scratch = process.env.RF_SCRATCH ?? join(tmpdir(), 'rollforward');
 // The server's user alone reaches its runs, whose folders are named by their tokens.
 mkdirSync(scratch, { recursive: true });
 chmodSync(scratch, 0o700);
+// Where a run's folder goes as it stops, for a worker to remove (store.ts wipeAsync()).
+export const scratchTrash = join(scratch, 'trash');
 // Each run's own cgroup, where systemd runs the server; the container image sets this empty. MemoryMax=4G with MemorySwapMax=0
 // (and no MemoryHigh) fails a runaway child fast with OOM instead of throttling it in reclaim or swap. Its CPU and disk weights
 // are a fifth of the default, so under load runs yield to the server and the rest of the host.
@@ -354,7 +356,7 @@ export async function startPreScript(o: Parameters<typeof pi>[0] & { prompt: str
       unlistenRun(o.token);
       listening = false;
     }
-    wipe(Buffer.from(run));
+    wipeAsync(Buffer.from(run), scratchTrash);
   })();
 
   const stop = async () => {
@@ -523,7 +525,7 @@ export async function startRun(o: Parameters<typeof pi>[0] & { onEvent: (e: Json
   let client: RpcClient | undefined;
   let stoppingRun = false, stdoutOverflow = false, stdinFailed = false, exitEnd: TurnEnd | undefined;
   const oom = createOomMonitor();
-  // A run may leave folders it can't write in its home, or named in bytes that aren't UTF-8: wipe() removes them all.
+  // A run may leave folders it can't write in its home, or named in bytes that aren't UTF-8: wipeAsync() removes them all.
   const stop = async () => {
     stoppingRun = true;
     oom.close();
@@ -532,7 +534,7 @@ export async function startRun(o: Parameters<typeof pi>[0] & { onEvent: (e: Json
     await client?.stop();
     await exited;
     unlistenRun(o.token);
-    wipe(Buffer.from(run));
+    wipeAsync(Buffer.from(run), scratchTrash);
   };
   try {
     const rpcClient = client = await pi(o);

@@ -19,7 +19,7 @@ import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
-import { askWaitsOn, binds, conversation, isPerson, openNotes, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
+import { askWaitsOn, binds, conversation, isPerson, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
@@ -179,10 +179,10 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     }
     return `the agent of ${label}, run ${e.run}, for ${who(e.runner as string)}`;
   };
-  const clipNote = (raw: unknown) => {
+  const clipNote = (raw: unknown, max: number) => {
     const str = String(raw ?? '');
-    if (str.length <= SERIES_NOTES_TAIL_CHARS) return str;
-    let end = SERIES_NOTES_TAIL_CHARS;
+    if (str.length <= max) return str;
+    let end = max;
     const c = str.charCodeAt(end - 1);
     if (c >= 0xd800 && c <= 0xdbff) end--;
     return `${str.slice(0, end)}… (truncated; full note in ../.notes/log.jsonl)`;
@@ -193,7 +193,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     let chars = 0;
     for (const f of fs) {
       const part = `, ../.notes/${f}`;
-      if (shown.length >= 20 || (shown.length > 0 && chars + part.length > 2000)) break;
+      if (shown.length >= 20 || (shown.length > 0 && chars + part.length > SERIES_NOTE_CHARS)) break;
       shown.push(part);
       chars += part.length;
     }
@@ -245,7 +245,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : `starting ${k.label}`} at ${k.at}${k.days ? `, then each ${k.days.join(', ')}` : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
     + (outcomes.length ? ` Outcomes on earlier instances: ${outcomes.join('; ')}.` : '')
     + (asks.length ? ` Pending ${asks.length === 1 ? 'reply' : 'replies'}: ${asks.map(({ e, forWho }) => `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, ${JSON.stringify(e.text)}`).join('; ')}.` : '')
-    + (series.length ? ` ${first ? 'Series notes' : 'New series notes'}${seriesOmitted ? ` (latest ${series.length} of ${series.length + seriesOmitted}; older in ../.notes/log.jsonl)` : ''}: ${series.map(e => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(clipNote(e.text))}${noteFiles(e)}${e.request ? ' [request]' : ''}`).join('; ')}.` : '')
+    + (series.length ? ` ${first ? 'Series notes' : 'New series notes'}${seriesOmitted ? ` (latest ${series.length} of ${series.length + seriesOmitted}; older in ../.notes/log.jsonl)` : ''}: ${series.map((e, i) => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(clipNote(e.text, i === series.length - 1 ? SERIES_NOTES_TAIL_CHARS : SERIES_NOTE_CHARS))}${noteFiles(e)}${e.request ? ' [request]' : ''}`).join('; ')}.` : '')
     + (here.length ? ` Open notes on this instance: ${here.map(e => `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${files(e).map(f => `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`).join('')}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`).join('; ')}.` : '')
     + (skipped.length ? ` Skipped wake checks before this run: ${skipped.map(s => `${s.count} (${s.since} to ${s.until}${s.lastMessage ? `, last: ${JSON.stringify(s.lastMessage)}` : ''})`).join('; ')}.` : '')
     + ' New log entries:\n'
@@ -418,7 +418,9 @@ async function begin(inst: Instance, tried: Set<Instance>) {
     // Copies of the indexes of what its runner ticked, on the indexes' own disk, read-only at $RF_INDEX.
     const index = join(rfDir(), 'runs', a.token);
     mkdirSync(index, { recursive: true });
-    if (prepare(inst, index, n)) {
+    const indexed = await prepare(inst, index, n);
+    if (a.stopped) return;
+    if (indexed) {
       a.view.ro.push([index, '/index']);
       a.view.env.RF_INDEX = '/index';
     }

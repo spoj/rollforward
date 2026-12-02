@@ -179,9 +179,9 @@ function instance(who: string, ticked: string[]) {
   saveSeriesSettings(dir, { version: 1, owner: who, epoch: 1, since: '', consent: { by: who, at: '', workspace: 'w', logins: ticked, autonomous: false } });
   return { seriesId, series: () => dir, log: [{ seq: 1, at: '', by: who, op: 'create' }, { seq: 2, at: '', by: 'server', op: 'run', run: 1, runner: who, initiator: who, authority: { version: 1, owner: who, epoch: 1, workspace: 'w', logins: ticked } }] } as unknown as Instance;
 }
-function run(who: string, ticked: string[]) {
+async function run(who: string, ticked: string[]) {
   const to = join(tmp, '.rf', 'runs', `run-${Math.random()}`);
-  ix.prepare(instance(who, ticked), to, 1);
+  await ix.prepare(instance(who, ticked), to, 1);
   return (name: string) => ({ lines: lines(join(to, `${name}.ndjson.zst`)), meta: existsSync(join(to, `${name}.json`)) ? JSON.parse(readFileSync(join(to, `${name}.json`), 'utf8')) : null, file: join(to, `${name}.ndjson.zst`) });
 }
 
@@ -201,7 +201,7 @@ test('a crawl cut by a restart goes on at the page it was on, and meanwhile a ru
   assert.match(cache(DAN, BIG).parts[''].link, /token=c6\./, 'the cursor is at the third page');
   // What a write cut short leaves past the committed length isn't the run's.
   appendFileSync(feedOf(DAN, BIG), zstdCompressSync(`${JSON.stringify({ id: 'b9', name: 'half-written.xlsx' })}\n`));
-  const asking = asked.length, d = run(DAN, [BIG])('Big');
+  const asking = asked.length, d = (await run(DAN, [BIG]))('Big');
   assert.equal(asked.length, asking, 'the run asked Graph nothing');
   assert.equal(d.lines.length, 6, 'two pages were committed');
   assert.equal(d.meta.as_of, null, 'still being built');
@@ -218,7 +218,7 @@ test("each person's cache is their own delta feed, and a run gets a copy of it, 
   assert.deepEqual(ix.sources(instance(ALICE, [FOLDER]), 1), [], 'none before its first crawl');
   await work(settled(ALICE, FOLDER));
   assert.deepEqual(ix.sources(instance(ALICE, [FOLDER]), 1).map(({ o }) => o.id), [FOLDER]);
-  const a = run(ALICE, [FOLDER])('Folder LFM, Reports');
+  const a = (await run(ALICE, [FOLDER]))('Folder LFM, Reports');
   assert.deepEqual(now(a.lines), ['f1', 'f2', 'f3', 'pub', 'sub', 'top']);
   assert.deepEqual(a.lines.find(l => l.id === 'pub'), state['b!d'].get('pub'), "Graph's own JSON, verbatim");
   assert.deepEqual(a.meta, { source: FOLDER, as_of: cache(ALICE, FOLDER).parts[''].as_of, deltaLinks: [`${base}/v1.0/drives/b!d/items/top/delta?token=s${seq}`] });
@@ -227,21 +227,21 @@ test("each person's cache is their own delta feed, and a run gets a copy of it, 
   // Bob can't open the folder, so he has no cache of it; the folder shared with him he has, as his token sees it.
   offer(BOB, [{ id: FOLDER, name: 'Folder LFM, Reports' }, { id: PUB, name: 'Folder Shared with Bob, Reports' }]);
   await work(settled(BOB, FOLDER, PUB));
-  const b = run(BOB, [FOLDER, PUB]);
+  const b = await run(BOB, [FOLDER, PUB]);
   assert.deepEqual(b('Folder LFM, Reports').lines, []);
   assert.equal(b('Folder LFM, Reports').meta.as_of, null);
   assert.match(cache(BOB, FOLDER).parts[''].error, /403/);
   assert.deepEqual(now(b('Folder Shared with Bob, Reports').lines), ['f3', 'pub']);
   // Someone with no cache yet gets nothing of it.
   offer(CAROL, [{ id: FOLDER, name: 'Folder LFM, Reports' }]);
-  assert.equal(run(CAROL, [FOLDER])('Folder LFM, Reports').meta, null);
+  assert.equal((await run(CAROL, [FOLDER]))('Folder LFM, Reports').meta, null);
 });
 
 test('changes are appended, a later line winning', async () => {
   put('b!d', { ...state['b!d'].get('f1')!, name: 'aging v2.xlsx' });
   put('b!d', { id: 'f3', deleted: {} });
   await due(ALICE, FOLDER);
-  const a = run(ALICE, [FOLDER])('Folder LFM, Reports');
+  const a = (await run(ALICE, [FOLDER]))('Folder LFM, Reports');
   assert.deepEqual(now(a.lines), ['f1', 'f2', 'pub', 'sub', 'top']);
   assert.equal(a.lines.findLast(l => l.id === 'f1').name, 'aging v2.xlsx');
 });
@@ -267,7 +267,7 @@ test('a 410 starts a new feed, leaving nothing from before the gap in the cache 
   const from = asked.length;
   await due(ALICE, FOLDER);
   assert.deepEqual(asked.slice(from).filter(q => q.who === ALICE).map(q => new URL(q.url, base).search).slice(0, 2), ['?token=gone', '']);
-  const current = now(lines(feedOf(ALICE, FOLDER))), copy = now(run(ALICE, [FOLDER])('Folder LFM, Reports').lines), oldExists = existsSync(old);
+  const current = now(lines(feedOf(ALICE, FOLDER))), copy = now((await run(ALICE, [FOLDER]))('Folder LFM, Reports').lines), oldExists = existsSync(old);
   put('b!d', { id: 'gap', deleted: {} });
   await due(ALICE, FOLDER);
   assert.deepEqual(current, ['f1', 'f2', 'f4', 'pub', 'sub', 'top']);
@@ -287,17 +287,18 @@ test('the tidy-up writes a new feed without what later lines replaced or removed
   Object.assign(c, { length: statSync(f).size, lines: c.lines + 20_000 });
   writeFileSync(`${at(ALICE, FOLDER)}.json`, JSON.stringify(c));
   const old = readFileSync(f), copies: { racing: boolean; bytes: Buffer }[] = [];
-  const copy = () => {
-    const racing = existsSync(next), to = join(tmp, '.rf', 'runs', `race-${copies.length}`);
-    ix.prepare(instance(ALICE, [FOLDER]), to, 1);
+  const copy = async () => {
+    // Out of .rf/runs, which each start of the worker empties, as a copy now takes turns of the event loop.
+    const racing = existsSync(next), to = join(tmp, 'races', `race-${copies.length}`);
+    await ix.prepare(instance(ALICE, [FOLDER]), to, 1);
     copies.push({ racing, bytes: readFileSync(join(to, 'Folder LFM, Reports.ndjson.zst')) });
   };
   let done = false;
-  const copying = (async () => { while (!done) copy(), await new Promise(setImmediate); })();
+  const copying = (async () => { while (!done) await copy(); })();
   await due(ALICE, FOLDER);
   done = true;
   await copying;
-  copy();
+  await copy();
   const tidied = readFileSync(feedOf(ALICE, FOLDER));
   assert.ok(copies.every(x => x.bytes.equals(old) || x.bytes.equals(tidied)), 'each copy was the old feed or the new');
   assert.ok(copies.some(x => x.racing && x.bytes.equals(old)), 'some while the new feed was being written');
@@ -316,7 +317,7 @@ test('a 429 waits as Retry-After says, at the same page', async () => {
   assert.equal(p.link, link);
   assert.match(p.error, /429/);
   assert.ok(Math.abs(p.due - (Date.now() + 120_000)) < 10_000);
-  assert.deepEqual(now(run(ALICE, [FOLDER])('Folder LFM, Reports').lines), ['f1', 'f4', 'pub', 'top']);
+  assert.deepEqual(now((await run(ALICE, [FOLDER]))('Folder LFM, Reports').lines), ['f1', 'f4', 'pub', 'top']);
 });
 
 test("a person's next run resumes parts stopped after five non-transient failures, without waiting or restarting their page", async () => {
@@ -327,13 +328,12 @@ test("a person's next run resumes parts stopped after five non-transient failure
     assert.equal(cache(ALICE, FOLDER).parts[''].tries, i);
     if (i === 1) {
       const retry = cache(ALICE, FOLDER).parts[''].due;
-      run(ALICE, [FOLDER]);
-      await new Promise(setImmediate);
+      await run(ALICE, [FOLDER]);
       assert.equal(cache(ALICE, FOLDER).parts[''].due, retry, 'a run leaves a scheduled retry alone');
     }
   }
   assert.equal(cache(ALICE, FOLDER).parts[''].due, null);
-  const from = asked.length, bytes = readFileSync(feedOf(ALICE, FOLDER)), copy = run(ALICE, [FOLDER])('Folder LFM, Reports');
+  const from = asked.length, bytes = readFileSync(feedOf(ALICE, FOLDER)), copy = (await run(ALICE, [FOLDER]))('Folder LFM, Reports');
   assert.equal(asked.length, from, 'the copy asked Graph nothing');
   assert.deepEqual(readFileSync(copy.file), bytes);
   await new Promise(setImmediate);
@@ -441,7 +441,7 @@ test('an expired login pauses its cache until its person signs in again, then it
   await due(ALICE, FOLDER);
   assert.equal(cache(ALICE, FOLDER).parts[''].due, null);
   assert.match(cache(ALICE, FOLDER).parts[''].error, /login/);
-  assert.equal(run(ALICE, [FOLDER])('Folder LFM, Reports').lines.length, 4, 'a run gets what there is');
+  assert.equal((await run(ALICE, [FOLDER]))('Folder LFM, Reports').lines.length, 4, 'a run gets what there is');
   await new Promise(setImmediate);
   assert.equal(cache(ALICE, FOLDER).parts[''].due, null, 'a run leaves an expired login paused');
   const from = asked.length;
@@ -475,7 +475,7 @@ test('losing the source deletes the cache', async () => {
   assert.equal(existsSync(f), false);
   assert.equal(cache(ALICE, FOLDER).length, 0);
   assert.match(cache(ALICE, FOLDER).parts[''].error, /403/);
-  const a = run(ALICE, [FOLDER])('Folder LFM, Reports');
+  const a = (await run(ALICE, [FOLDER]))('Folder LFM, Reports');
   assert.deepEqual(a.lines, []);
   assert.equal(a.meta.as_of, null);
 });
@@ -484,7 +484,7 @@ test("a mailbox: its folder list, then every folder's messages, 20 folders to a 
   offer(CAROL, [{ id: MAIL, name: `Mailbox ${BOX}` }]);
   const from = batches.length;
   await work(settled(CAROL, MAIL));
-  const c = run(CAROL, [MAIL])(`Mailbox ${BOX}`);
+  const c = (await run(CAROL, [MAIL]))(`Mailbox ${BOX}`);
   assert.deepEqual(now(c.lines), ['farc', 'fin', 'fsub', 'm1', 'm2', 'm3', 'm4', 'm5']);
   assert.ok(batches.slice(from).includes(3), "the folder list's second page and two folders' first pages went in one $batch");
   assert.ok(asked.filter(q => q.who === CAROL && q.url.includes('/mailFolders/')).every(q => q.prefer?.includes('outlook.body-content-type="text"')));
@@ -507,7 +507,7 @@ test("a site: every page of its libraries, each library's root delta, and a libr
   await work(settled(CAROL, SITE));
   assert.deepEqual(asked.slice(from).filter(q => q.who === CAROL && q.url.includes('/sites/')).map(q => q.url), ['/v1.0/sites/host,s1,w1/drives?$select=id', '/v1.0/sites/host,s1,w1/drives?$select=id&$skiptoken=libraries%2Bpage%2F2']);
   const big = ['b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7', 'b8', 'bigroot', 'bigtop'];
-  assert.deepEqual(now(run(CAROL, [SITE])('Site Reports').lines), [...big, 'droot', 'f1', 'f4', 'out', 'pub', 'top'].sort());
+  assert.deepEqual(now((await run(CAROL, [SITE]))('Site Reports').lines), [...big, 'droot', 'f1', 'f4', 'out', 'pub', 'top'].sort());
   assert.equal(cache(CAROL, SITE).parts['b!d'].link.split('?')[0], `${base}/v1.0/drives/b!d/root/delta`);
   closed.add(`${CAROL} b!big`);
   await due(CAROL, SITE);
@@ -539,7 +539,7 @@ test('a 410 in one site library starts every library again in the new feed', asy
 test("a whole OneDrive: its person's own drive's root delta", async () => {
   offer(DAN, [{ id: BIG, name: 'Big' }, { id: ONEDRIVE, name: 'OneDrive' }]);
   await work(settled(DAN, ONEDRIVE));
-  assert.deepEqual(now(run(DAN, [ONEDRIVE])('OneDrive').lines), ['o1', 'oroot']);
+  assert.deepEqual(now((await run(DAN, [ONEDRIVE]))('OneDrive').lines), ['o1', 'oroot']);
   assert.deepEqual(asked.filter(q => q.who === DAN && q.url.startsWith('/me/')).map(q => [q.url, q.prefer]), [['/me/drive/root/delta', 'deltashowremovedasdeleted']]);
 });
 
@@ -568,14 +568,14 @@ test("a going run's copy of a source goes as soon as it's no longer lent: untick
   await work(settled(ALICE, FOLDER, PUB));
   const inst = instance(ALICE, [FOLDER, PUB]);
   const to = join(tmp, '.rf', 'runs', 'going'), copies = () => readdirSync(to).sort();
-  ix.prepare(inst, to, 1);
+  await ix.prepare(inst, to, 1);
   const before = copies();
   assert.ok(before.includes('Folder.json') && before.includes('Shared.ndjson.zst'));
   saveSeriesSettings(inst.series(), { ...seriesSettings(inst.series()), epoch: 2, consent: { by: ALICE, at: '', workspace: 'w', logins: [PUB], autonomous: false } });
   ix.prune(inst, 1, 'going');
   assert.deepEqual(copies(), ['README.md'], 'ceiling removal retires the entire old run authority');
   const next = instance(ALICE, [PUB]);
-  ix.prepare(next, to, 1);
+  await ix.prepare(next, to, 1);
   assert.deepEqual(copies(), before.filter(f => !f.startsWith('Folder.')));
   logins.signOut(ALICE, 'm365');
   ix.prune(next, 1, 'going');
@@ -668,7 +668,7 @@ test('prepare shortens long offer names so index copies fit within 255-byte file
   await work(settled(DAN, BIG, ONEDRIVE));
   const inst = instance(DAN, [BIG, ONEDRIVE]);
   const to = join(tmp, '.rf', 'runs', 'long');
-  assert.equal(ix.prepare(inst, to, 1), true);
+  assert.equal(await ix.prepare(inst, to, 1), true);
   const files = readdirSync(to).filter(f => f !== 'README.md');
   assert.equal(files.length, 4);
   assert.ok(files.every(f => Buffer.byteLength(f) <= 255));
@@ -720,4 +720,13 @@ test('startIndexing removes persisted caches for unoffered or signed-out sources
     logins.saveLogin(DAN, { ...danLogin, expired: undefined }, DAN);
     offer(ALICE, [aliceOffer]);
   }
+});
+
+test("a cache's .json a disk left torn is skipped by rf indexes and reset as the worker starts, never crashing the server", async () => {
+  await work(() => existsSync(`${at(ALICE, FOLDER)}.json`) && settled(ALICE, FOLDER)());
+  const json = `${at(ALICE, FOLDER)}.json`, torn = readFileSync(json, 'utf8').slice(0, 20);
+  writeFileSync(json, torn);
+  assert.ok(!ix.indexes().some(i => i.source === FOLDER && i.people[0].who === ALICE));
+  await work(() => existsSync(json) && readFileSync(json, 'utf8') !== torn && settled(ALICE, FOLDER)());
+  assert.equal(cache(ALICE, FOLDER).source, FOLDER, 'the cache starts again');
 });

@@ -357,13 +357,22 @@ export function appendMessage(dir: string, anchor: MessageAnchor, entry: Entry):
   return m;
 }
 
-export function purgeMessages(dir: string, instance: string, label: string, task: boolean) {
-  for (const [path, b] of books) {
-    if (!b.messages.length) continue;
+// The books a deleted instance's purge changes, each with what it drops.
+function purges(from: Map<string, Book>, dir: string, instance: string, label: string, task: boolean) {
+  return [...from].flatMap(([path, b]) => {
+    if (!b.messages.length) return [];
     const own = path === dir, all = own && task;
     const requests = new Set(b.requests.filter(m => m.entry.source === instance || own &&
       (m.anchor.instance === instance || !m.anchor.instance && m.entry.label === label)).map(m => m.id));
-    if (!all && !(own && b.byInstance.has(instance)) && !requests.size) continue;
+    return all || own && b.byInstance.has(instance) || requests.size ? [{ path, b, own, all, requests }] : [];
+  });
+}
+
+export const unpurged = (from: Map<string, Book>, dir: string, instance: string, label: string, task: boolean) =>
+  purges(from, dir, instance, label, task).map(p => messagesFile(p.path));
+
+export function purgeMessages(dir: string, instance: string, label: string, task: boolean) {
+  for (const { path, b, own, all, requests } of purges(books, dir, instance, label, task)) {
     const remaining = all ? [] : b.messages.flatMap(m => {
       const e = m.entry;
       if (requests.has(m.id) || e.op === 'request-decision' && requests.has(e.request as number)) return [];

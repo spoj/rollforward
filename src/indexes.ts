@@ -1,18 +1,18 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, copyFileSync, createReadStream, createWriteStream, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, createReadStream, createWriteStream, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { copyFile, stat, truncate } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { createZstdCompress, createZstdDecompress, zstdCompress } from 'node:zlib';
-import { wipe, type Instance } from './store.ts';
+import { emptyTrash, wipe, type Instance } from './store.ts';
 import { changes, rfDir } from './system.ts';
 import { asPerson, can, users } from './auth.ts';
 import { token } from './entra.ts';
 import { lender, loginGeneration, logins, personDir, sameAuthority, use, type Offer, type Login } from './logins.ts';
 import type { Authority } from './series.ts';
 import { endpoints, scope } from './connections/graph.ts';
-import { scratch } from './runner.ts';
+import { scratch, scratchTrash } from './runner.ts';
 
 // Indexes of outside sources (docs/system.md: Indexes). A person's Microsoft 365 login keeps a cache of each offer it makes, but a file: the
 // delta feed Graph gave their own token, its crawl then its changes, Graph's own JSON, one item per line, in
@@ -126,11 +126,19 @@ function resetCompact(c: Cache) {
   reset(c, parts);
 }
 
+// A cache's .json a disk left torn is logged and skipped here, and reset as the server starts.
+function parsed(f: string): Cache | undefined {
+  try {
+    return JSON.parse(readFileSync(f, 'utf8'));
+  } catch (e) {
+    console.error(`${f}: unreadable index cache`, e);
+  }
+}
 function caches(): Cache[] {
   const people = join(rfDir(), 'people');
   return (existsSync(people) ? readdirSync(people) : []).flatMap(p => {
     const d = join(people, p, 'index');
-    return existsSync(d) ? readdirSync(d).filter(f => f.endsWith('.json')).map(f => JSON.parse(readFileSync(join(d, f), 'utf8')) as Cache) : [];
+    return existsSync(d) ? readdirSync(d).filter(f => f.endsWith('.json')).flatMap(f => parsed(join(d, f)) ?? []) : [];
   });
 }
 
@@ -496,7 +504,7 @@ export function forget(email: string, offer?: string) {
       const now = JSON.parse(readFileSync(`${k}.json`, 'utf8')) as Cache;
       for (const f of [feed(now), `${k}.json`]) rmSync(f, { force: true });
       changes.emit('index-removed', now.person, now.source);
-    });
+    }).catch(e => console.error(`forgetting ${k}`, e));
   }
 }
 
@@ -542,12 +550,13 @@ A ticked source with neither file has no cache yet.
 // Before a run starts, for each of its caches: into `to`, on the same disk, a copy of the feed as its .json accounts for it, by
 // reflink where the disk does that, as <name>.ndjson.zst, and <name>.json: the source, their own deltaLinks, to follow for what
 // changed since, and as_of, when the oldest of them was reached, null while the cache is still being built; and the README.md that
-// says so. Pi's copies are synchronous and resume stopped parts in their cache's queue. A wake check instead takes an async
-// snapshot without touching the feeds, so its deadline can still fire during a slow copy.
+// says so. Pi's copies are of the feeds as the call found them, streamed where the disk can't reflink, and resume stopped parts
+// in their cache's queue. A wake check instead takes a snapshot without touching the feeds, so its deadline can still fire during
+// a slow copy.
 export type Snapshot = { offers: string[]; valid(): boolean };
-export function prepare(inst: Instance, to: string, run?: number): boolean;
+export function prepare(inst: Instance, to: string, run?: number): Promise<boolean>;
 export function prepare(inst: Instance | string, to: string, run: Authority, signal: AbortSignal, maxStaleMin?: number): Promise<Snapshot | undefined>;
-export function prepare(inst: Instance | string, to: string, run?: number | Authority, signal?: AbortSignal, maxStaleMin?: number): boolean | Promise<Snapshot | undefined> {
+export function prepare(inst: Instance | string, to: string, run?: number | Authority, signal?: AbortSignal, maxStaleMin?: number): Promise<boolean | Snapshot | undefined> {
   signal?.throwIfAborted();
   const names = new Set<string>(), included = sources(inst, run);
   const lease = typeof run === 'object' ? run : undefined, login = lease && m365(lease.owner), grant = wakeGrant(login);
@@ -578,24 +587,38 @@ export function prepare(inst: Instance | string, to: string, run?: number | Auth
       if (!now) return;
       for (const p of Object.values(now.parts)) if (p.due === null && p.tries >= TRIES) Object.assign(p, { due: Date.now(), tries: 0 });
       save(now);
-    }).then(() => poke());
+    }).then(() => poke(), e => console.error(`resuming ${c.source} for ${c.person}`, e));
     let name = fit('');
     for (let k = 2; names.has(name); k++) name = fit(` ${k}`);
     names.add(name);
     planned.push({ o, c, name, ps });
-    if (!lease) {
-      mkdirSync(to, { recursive: true });
-      if (c.length) {
-        const file = join(to, `${name}.ndjson.zst`);
-        copyFileSync(feed(c), file, constants.COPYFILE_FICLONE);
-        truncateSync(file, c.length);
-      }
-      writeFileSync(join(to, `${name}.json`), JSON.stringify({ source: o.id, as_of: ps.length && ps.every(p => p.as_of) ? ps.map(p => p.as_of!).sort()[0] : null, deltaLinks: ps.flatMap(p => p.delta ?? []) }, null, 1));
-    }
   }
   if (!lease) {
-    if (names.size) writeFileSync(join(to, 'README.md'), README);
-    return names.size > 0;
+    // Each feed is opened now, as its .json accounts for it, so a tidy that replaces it meanwhile changes no copy.
+    const opened = planned.map(p => ({ ...p, fd: p.c.length ? openSync(feed(p.c), 'r') : undefined }));
+    return (async () => {
+      try {
+        if (!opened.length) return false;
+        mkdirSync(to, { recursive: true });
+        for (const { o, c, name, ps, fd } of opened) {
+          if (fd !== undefined) {
+            const file = join(to, `${name}.ndjson.zst`), from = `/proc/self/fd/${fd}`;
+            try {
+              await copyFile(from, file, constants.COPYFILE_FICLONE_FORCE);
+              await truncate(file, c.length);
+            } catch (e) {
+              if (!isReflinkUnsupported(e)) throw e;
+              await pipeline(createReadStream(from, { end: c.length - 1 }), createWriteStream(file));
+            }
+          }
+          writeFileSync(join(to, `${name}.json`), JSON.stringify({ source: o.id, as_of: ps.length && ps.every(p => p.as_of) ? ps.map(p => p.as_of!).sort()[0] : null, deltaLinks: ps.flatMap(p => p.delta ?? []) }, null, 1));
+        }
+        writeFileSync(join(to, 'README.md'), README);
+        return true;
+      } finally {
+        for (const { fd } of opened) if (fd !== undefined) closeSync(fd);
+      }
+    })();
   }
   return (async () => {
     signal!.throwIfAborted();
@@ -683,6 +706,7 @@ export function startIndexing() {
   // Scratch and index copies of this data root's runs a restart cut short.
   const runs = join(rfDir(), 'runs');
   for (const token of existsSync(runs) ? readdirSync(runs) : []) wipe(Buffer.from(join(scratch, 'runs', token)));
+  emptyTrash(scratchTrash);
   rmSync(runs, { recursive: true, force: true });
   // Recover any crash-interrupted compaction and sweep orphan feed/tmp files left by crashes.
   const people = join(rfDir(), 'people');
@@ -693,8 +717,8 @@ export function startIndexing() {
     for (const f of readdirSync(dir)) {
       if (f.endsWith('.json.tmp')) { rmSync(join(dir, f), { force: true }); continue; }
       if (!f.endsWith('.json')) continue;
-      const c = JSON.parse(readFileSync(join(dir, f), 'utf8')) as Cache;
-      if (!hasOffer(c.person, c.source)) {
+      const c = parsed(join(dir, f));
+      if (!c || !hasOffer(c.person, c.source)) {
         rmSync(join(dir, f), { force: true });
         continue;
       }
@@ -771,7 +795,7 @@ changes.on('login', (email: string, id: string) => {
       if (!c) return;
       for (const p of Object.values(c.parts)) if (p.due === null) Object.assign(p, { due: Date.now(), tries: 0 });
       save(c);
-    }).then(() => poke());
+    }).then(() => poke(), e => console.error(`resuming ${source} for ${email}`, e));
   track(email);
 });
 

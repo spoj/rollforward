@@ -203,6 +203,8 @@ export function conversation(rows: readonly MessageRow[], instances: readonly In
 
 export const SERIES_NOTES_TAIL_COUNT = 20;
 export const SERIES_NOTES_TAIL_CHARS = 8000;
+// Of each note but the newest a prompt shows this much text, and of each its files, so one long note leaves room for older ones.
+export const SERIES_NOTE_CHARS = 2000;
 
 export function seriesNotesTail<T extends Note>(
   allNotes: readonly T[],
@@ -216,7 +218,8 @@ export function seriesNotesTail<T extends Note>(
   for (let i = series.length - 1; i >= 0 && picked.length < maxCount; i--) {
     const n = series[i];
     const filesLen = Array.isArray(n.files) ? n.files.reduce((a, f) => a + String(f).length + 14, 0) : 0;
-    const len = (typeof n.text === 'string' ? n.text.length : 0) + filesLen + 80;
+    const textLen = typeof n.text === 'string' ? n.text.length : 0;
+    const len = Math.min(textLen, picked.length ? SERIES_NOTE_CHARS : SERIES_NOTES_TAIL_CHARS) + Math.min(filesLen, SERIES_NOTE_CHARS) + 80;
     if (picked.length > 0 && chars + len > maxChars) break;
     picked.push(n);
     chars += len;

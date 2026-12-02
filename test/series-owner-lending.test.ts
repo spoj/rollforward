@@ -260,7 +260,7 @@ test('index copies select only leased sources and prune after transfer', async (
   const login = logins(ALICE).find(l => l.id === 'm365')!;
   saveLogin(ALICE, { ...login, since: 'new Microsoft sign-in' });
   assert.equal(snapshot?.valid(), false, 'a new sign-in with the same offers does not lend an old snapshot');
-  assert.equal(prepare(inst, dir, 1), true);
+  assert.equal(await prepare(inst, dir, 1), true);
   assert.equal(readFileSync(join(dir, 'One.json'), 'utf8').includes(one), true);
   consent([], BOB, 2);
   prune(inst, 1, 'token');
