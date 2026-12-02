@@ -12,6 +12,8 @@ import { HttpError } from './store.ts';
 export const MAX_SERIES_SCRIPT_BYTES = 5 * 1024 * 1024;
 export const MAX_SERIES_SCRIPT_FILES = 200;
 
+export const seriesScriptsEnabled = () => process.env.RF_SERIES_SCRIPTS === '1';
+
 export type SeriesScriptMeta = {
   version: number;
   by: string;

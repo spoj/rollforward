@@ -11,7 +11,7 @@ import { act, canSee, changes, deepFreeze, memo, readJson, readView, rfDir, tree
 import { asPerson, can, usersView, type User } from './auth.ts';
 import { hasPendingBrowserAudit, pendingBrowserAuditInsts, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, websitesOf, type Browsers } from './browsers.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesSettings } from './series.ts';
-import { liveSeriesScripts } from './series-scripts.ts';
+import { liveSeriesScripts, seriesScriptsEnabled } from './series-scripts.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
 import { authority, logins, ownerOf, runnerAt, sameAuthority } from './logins.ts';
@@ -411,7 +411,7 @@ async function begin(inst: Instance, tried: Set<Instance>) {
   starting.delete(inst.id);
   let settled: Promise<TurnEnd>, loggedRun = false;
   try {
-    const scripts = liveSeriesScripts(series);
+    const scripts = seriesScriptsEnabled() ? liveSeriesScripts(series) : undefined;
     if (scripts) {
       a.view.ro.push([scripts.dir, '/scripts']);
       a.view.env.RF_SCRIPTS = '/scripts';

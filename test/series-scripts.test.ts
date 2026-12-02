@@ -325,6 +325,7 @@ before(async () => {
     RF_MIN_FREE_GB: '0',
     RF_MAX_RUNS: '0',
     RF_ADMINS: 'admin@demo.test',
+    RF_SERIES_SCRIPTS: '1',
     OPENROUTER_API_KEY: 'sk-or-test-key',
     ...entra.env(base),
   };
@@ -510,6 +511,7 @@ test('HTTP API: --verify-only allows GET reads and blocks POST writes without mu
       RF_SCRATCH: join(verifyTmp, 'scratch'),
       RF_MIN_FREE_GB: '0',
       RF_ADMINS: 'admin@demo.test',
+      RF_SERIES_SCRIPTS: '1',
       OPENROUTER_API_KEY: 'sk-or-test-key',
       ...entra.env(verifyBase),
     },
@@ -571,7 +573,7 @@ test('HTTP API: agent run token is refused with 403 on sandbox API and GET uses 
     const port = probe.address().port, base = 'http://127.0.0.1:' + port;
     await new Promise(ok => probe.close(ok));
     const entra = await idp();
-    Object.assign(process.env, entra.env(base), { RF_ADMINS: alice, RF_MIN_FREE_GB: '0', RF_MAX_RUNS: '0', RF_SCRATCH: ${JSON.stringify(join(runTmp, 'scratch'))} });
+    Object.assign(process.env, entra.env(base), { RF_ADMINS: alice, RF_MIN_FREE_GB: '0', RF_MAX_RUNS: '0', RF_SERIES_SCRIPTS: '1', RF_SCRATCH: ${JSON.stringify(join(runTmp, 'scratch'))} });
     delete process.env.RF_BROWSER_URL; delete process.env.RF_TUNNEL_URL;
 
     let agentHandler;
@@ -613,9 +615,14 @@ test('HTTP API: agent run token is refused with 403 on sandbox API and GET uses 
       return { status, out };
     }
 
-    // Active run token is refused with 403 on /api/series/:id/scripts/versions (both POST and GET)
+    // Active run token is refused with 403 on /api/series/:id/scripts/versions (both POST and GET) when enabled
     assert.equal((await callAgent('POST', '/api/series/s1/scripts/versions', { base: 0, files: { 'a.sh': 'YQ==' } })).status, 403);
     assert.equal((await callAgent('GET', '/api/series/s1/scripts/versions')).status, 403);
+    // When RF_SERIES_SCRIPTS is unset, the run token gets 404 (feature absent)
+    delete process.env.RF_SERIES_SCRIPTS;
+    assert.equal((await callAgent('POST', '/api/series/s1/scripts/versions', { base: 0, files: { 'a.sh': 'YQ==' } })).status, 404);
+    assert.equal((await callAgent('GET', '/api/series/s1/scripts/versions')).status, 404);
+    process.env.RF_SERIES_SCRIPTS = '1';
     // Run token on /agent/... has no script write path (404)
     assert.equal((await callAgent('POST', '/agent/series/s1/scripts/versions', { base: 0, files: { 'a.sh': 'YQ==' } })).status, 404);
     // Run token on public HTTP server is rejected (401)
@@ -922,6 +929,7 @@ test('Waker: pins live series scripts RO at /scripts ($RF_SCRIPTS) for own serie
       ...process.env,
       RF_MIN_FREE_GB: '0',
       RF_MAX_RUNS: '5',
+      RF_SERIES_SCRIPTS: '1',
       RF_SCRATCH: join(runTmp, 'scratch'),
       OPENROUTER_API_KEY: 'sk-or-test-key',
     },
@@ -929,4 +937,166 @@ test('Waker: pins live series scripts RO at /scripts ($RF_SCRIPTS) for own serie
     timeout: 30_000,
   });
   assert.equal(r.status, 0, `mount test failed:\nstdout: ${r.stdout}\nstderr: ${r.stderr}`);
+});
+
+test('Feature gate (default off): without RF_SERIES_SCRIPTS=1, HTTP API returns 404 (503 in --verify-only), waker skips /scripts and start.sh, and prompt.md omits scripts prompt', async t => {
+  const promptText = readFileSync(join(app, 'prompt.md'), 'utf8');
+  assert.equal(promptText.includes('RF_SCRIPTS'), false, 'prompt.md must not mention RF_SCRIPTS');
+  assert.equal(promptText.includes('/scripts/start.sh'), false, 'prompt.md must not mention /scripts/start.sh');
+  assert.equal(promptText.includes('pre_run_diagnostic_output'), false, 'prompt.md must not mention pre_run_diagnostic_output');
+
+  // 1) HTTP API + --verify-only with populated data root (serbank00001 has pushed scripts on disk) but RF_SERIES_SCRIPTS unset
+  const offTmp = mkdtempSync(join(tmpdir(), 'rf-series-scripts-off-'));
+  const offRoot = join(offTmp, 'data');
+  t.after(() => rmSync(offTmp, { recursive: true, force: true }));
+  cpSync(apiRoot, offRoot, { recursive: true, verbatimSymlinks: true });
+
+  const port = await freePort();
+  const offBase = `http://127.0.0.1:${port}`;
+  const offEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: join(offTmp, 'home'),
+    RF_SCRATCH: join(offTmp, 'scratch'),
+    RF_MIN_FREE_GB: '0',
+    RF_MAX_RUNS: '0',
+    RF_ADMINS: 'admin@demo.test',
+    OPENROUTER_API_KEY: 'sk-or-test-key',
+    ...entra.env(offBase),
+  };
+  delete offEnv.RF_SERIES_SCRIPTS;
+  delete offEnv.RF_BROWSER_URL;
+  delete offEnv.RF_TUNNEL_URL;
+  mkdirSync(offEnv.HOME!, { recursive: true });
+
+  const offSrv = spawn(process.execPath, [join(app, 'src', 'server.ts'), offRoot, String(port)], {
+    env: offEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(async () => { if (offSrv.exitCode === null) { offSrv.kill('SIGTERM'); await once(offSrv, 'exit'); } });
+  let offStderr = '';
+  offSrv.stderr!.on('data', d => { offStderr += d; });
+  await new Promise<void>((resolve, reject) => {
+    offSrv.stdout!.on('data', d => { if (String(d).includes('rollforward on')) resolve(); });
+    offSrv.once('exit', code => reject(new Error(`off server exited ${code}: ${offStderr}`)));
+  });
+
+  const sid = 'serbank00001';
+  for (const actor of [admin, owner]) {
+    for (const p of [`/api/series/${sid}/scripts/versions`, `/api/series/${sid}/scripts/versions/live`, `/api/series/${sid}/scripts/versions/1`]) {
+      const r = await fetch(offBase + p, { headers: { authorization: `Bearer ${actor.token}` } });
+      assert.equal(r.status, 404, `expected 404 for GET ${p} when RF_SERIES_SCRIPTS is unset`);
+    }
+    const rPost = await fetch(offBase + `/api/series/${sid}/scripts/versions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${actor.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ base: 5, files: { 'x.sh': b64('x') } }),
+    });
+    assert.equal(rPost.status, 404, 'expected 404 for POST scripts when RF_SERIES_SCRIPTS is unset');
+  }
+
+  // Also check --verify-only with RF_SERIES_SCRIPTS unset rejects scripts route with 503
+  const vPort = await freePort();
+  const vBase = `http://127.0.0.1:${vPort}`;
+  const vEnv: NodeJS.ProcessEnv = { ...offEnv, ...entra.env(vBase) };
+  const vSrv = spawn(process.execPath, [join(app, 'src', 'server.ts'), offRoot, String(vPort), '--verify-only'], {
+    env: vEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(async () => { if (vSrv.exitCode === null) { vSrv.kill('SIGTERM'); await once(vSrv, 'exit'); } });
+  await new Promise<void>((resolve, reject) => {
+    vSrv.stdout!.on('data', d => { if (String(d).includes('(verification only)')) resolve(); });
+    vSrv.once('exit', code => reject(new Error(`verify-off server exited ${code}`)));
+  });
+  const rVerify = await fetch(`${vBase}/api/series/${sid}/scripts/versions`, { headers: { authorization: `Bearer ${owner.token}` } });
+  assert.equal(rVerify.status, 503, 'expected 503 in --verify-only when RF_SERIES_SCRIPTS is unset');
+
+  // 2) Waker with RF_SERIES_SCRIPTS unset ignores pushed scripts & start.sh on disk
+  const script = `
+    import assert from 'node:assert/strict';
+    import { mkdirSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import * as runner from './src/runner.ts';
+    import * as entra from './src/entra.ts';
+    import { initSystem, saveTree, writeJson } from './src/system.ts';
+    import { openStore, createInstance } from './src/store.ts';
+    import { openSkills } from './src/skills.ts';
+    import { openSeriesScripts, pushSeriesScripts, seriesScriptsEnabled } from './src/series-scripts.ts';
+    import { ownSeries } from './test/owner-fixture.ts';
+
+    assert.equal(seriesScriptsEnabled(), false);
+    process.env.RF_SERIES_SCRIPTS = '0';
+    assert.equal(seriesScriptsEnabled(), false);
+    process.env.RF_SERIES_SCRIPTS = 'true';
+    assert.equal(seriesScriptsEnabled(), false);
+    delete process.env.RF_SERIES_SCRIPTS;
+
+    const root = ${JSON.stringify(join(offTmp, 'waker-data'))};
+    const alice = 'alice@demo.test';
+    initSystem(root);
+    openStore(root);
+    openSkills(root);
+    openSeriesScripts(root);
+    writeJson('users.json', { [alice]: { role: 'user', name: 'Alice' } });
+    saveTree({ workspaces: { w: { name: 'W', owners: [alice], members: [] } }, series: { s1: { name: 'S1', workspace: 'w' } } });
+    mkdirSync(join(root, 'series', 's1'), { recursive: true });
+    ownSeries('s1', alice);
+    pushSeriesScripts('s1', {
+      'start.sh': Buffer.from('#!/bin/bash\\necho should-not-run\\n').toString('base64'),
+      'helper.sh': Buffer.from('#!/bin/sh\\necho hi\\n').toString('base64'),
+    }, alice, 0);
+
+    let preCalls = 0;
+    const piCalls = [];
+    mock.module('./src/entra.ts', { namedExports: { ...entra, confirm: async () => {} } });
+    mock.module('./src/runner.ts', {
+      namedExports: {
+        ...runner,
+        startPreScript: async () => { preCalls++; throw new Error('startPreScript must not be called when RF_SERIES_SCRIPTS is unset'); },
+        startRun: async o => {
+          piCalls.push(o);
+          return {
+            turn: async text => {
+              o.onEvent({ type: 'message_start', message: { role: 'user', content: text } });
+              o.onEvent({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [] } });
+              return { settled: Promise.resolve({ aborted: false }) };
+            },
+            steer: async () => {},
+            interrupt: async () => {},
+            stop: async () => {},
+          };
+        },
+      },
+    });
+
+    const { kick } = await import('./src/waker.ts');
+    const i1 = createInstance('s1', '2026-01', alice);
+    i1.append(alice, 'comment', { text: 'go without flag' });
+    kick(i1);
+    for (let k = 0; k < 120 && !i1.log.some(e => e.op === 'done' && e.run === 1); k++) await new Promise(r => setTimeout(r, 25));
+
+    assert.equal(preCalls, 0, 'start.sh must not run when RF_SERIES_SCRIPTS is unset');
+    assert.equal(piCalls.length, 1, 'Pi must run directly');
+    assert.equal(piCalls[0].view.env.RF_SCRIPTS, undefined, 'RF_SCRIPTS must not be set');
+    assert.equal(piCalls[0].view.ro.find(([, dst]) => dst === '/scripts'), undefined, '/scripts must not be mounted');
+    const runLog = i1.log.find(e => e.op === 'run' && e.run === 1);
+    assert.equal(runLog?.scripts, undefined, 'run log must not record scripts version');
+    assert.equal(i1.log.some(e => e.op === 'start'), false, 'must not log op:start');
+    process.exit(0);
+  `;
+  const wakerEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    RF_MIN_FREE_GB: '0',
+    RF_MAX_RUNS: '5',
+    RF_SCRATCH: join(offTmp, 'waker-scratch'),
+    OPENROUTER_API_KEY: 'sk-or-test-key',
+  };
+  delete wakerEnv.RF_SERIES_SCRIPTS;
+  const r = spawnSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', script], {
+    cwd: app,
+    env: wakerEnv,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(r.status, 0, `waker default-off test failed:\nstdout: ${r.stdout}\nstderr: ${r.stderr}`);
 });

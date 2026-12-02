@@ -270,7 +270,7 @@ test('a run already in active is not double-counted in starting when startWaitin
       stop();
       gates.get(i1.id).startup.resolve({ turn: async () => ({ settled: new Promise(() => {}) }), steer: async () => {}, stop: async () => {} });
       await new Promise(r => setTimeout(r, 100));
-    `], { cwd: join(import.meta.dirname, '..'), env: { ...process.env, RF_MIN_FREE_GB: '0', RF_MAX_RUNS: '2' }, timeout: 15_000, stdio: 'pipe' });
+    `], { cwd: join(import.meta.dirname, '..'), env: { ...process.env, RF_MIN_FREE_GB: '0', RF_MAX_RUNS: '2', RF_SERIES_SCRIPTS: '1' }, timeout: 15_000, stdio: 'pipe' });
   } catch (e) {
     assert.fail((e as { stderr: Buffer }).stderr.toString());
   } finally {

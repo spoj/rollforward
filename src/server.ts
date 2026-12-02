@@ -29,7 +29,7 @@ import { addWarehouse } from './connections/databricks.ts';
 import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
 import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './monitor.ts';
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
-import { openSeriesScripts, pushSeriesScripts, rollbackSeriesScripts, seriesScriptVersion, seriesScriptVersions } from './series-scripts.ts';
+import { openSeriesScripts, pushSeriesScripts, rollbackSeriesScripts, seriesScriptsEnabled, seriesScriptVersion, seriesScriptVersions } from './series-scripts.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
@@ -1388,7 +1388,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         && (n.see as { inst?: string } | undefined)?.inst === run.inst.id && (!n.anchor || paths.has(n.anchor.inst)))
         .map(n => ({ ...n, path: (n.anchor ? paths.get(n.anchor.inst)! : path).slice('/work/'.length) }))));
   }
-  if (run && kind === 'series' && action === 'scripts')
+  if (run && kind === 'series' && action === 'scripts' && seriesScriptsEnabled())
     throw new HttpError(403, 'runs cannot access series scripts through the API');
   if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
@@ -2403,6 +2403,7 @@ async function skillsRoute(me: Me, req: IncomingMessage, res: ServerResponse, ur
 // Series scripts: versioned bundles per series, stored outside series/<id>/. Anyone who sees the series' workspace reads them;
 // only the series owner, an admin, or a publisher (`publish` capability) who sees the workspace pushes or rolls back versions (with optimistic concurrency on base).
 async function seriesScriptsRoute(me: Me, req: IncomingMessage, res: ServerResponse, url: URL) {
+  if (!seriesScriptsEnabled()) throw new HttpError(404, 'not found');
   const segs = url.pathname.split('/').slice(2);
   if (segs.length < 4 || segs.length > 5 || segs[0] !== 'series' || segs[2] !== 'scripts') throw new HttpError(404, 'not found');
   let sid: string, sub: string, ver: string | undefined;
@@ -2511,7 +2512,8 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       if (req.method !== 'GET' || p === redirectPath && url.searchParams.has('state') ||
         !(['/', '/me', '/logins', '/brand/logo', '/guide', '/api', '/api/events', '/api/status', '/api/files', '/api/runs', '/api/activity', '/api/messages'].includes(p)
           || /^\/(?:css\/|files\/|api\/series\/[\w-]+\/files\/)/.test(p)
-          || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace))?|series\/[\w-]+\/(?:notes|scripts\/versions(?:\/(?:live|[1-9]\d*))?))$/.test(p)))
+          || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace))?|series\/[\w-]+\/notes)$/.test(p)
+          || (seriesScriptsEnabled() && /^\/api\/series\/[\w-]+\/scripts\/versions(?:\/(?:live|[1-9]\d*))?$/.test(p))))
         throw new HttpError(503, 'verification only: no work starts and no writes are accepted');
     }
     const site = req.headers['sec-fetch-site'];
