@@ -1111,33 +1111,28 @@ test('A2-17: passUpgrade strips IPv6 brackets when dialing socket while keeping 
 });
 
 test('A2-18: keepAlive checks live current clock so slow earlier work past deadline prevents opening or saving', TEST_OPTS, async () => {
-  // Use fresh site names so lastTurn from B-22 (2028 clock) does not collide
-  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
-    slow1: { url: 'https://erp.example.com/', hosts: [], writeback: false, keepalive: '/app', every: 1, added: '2026-11-30T00:00:00Z', checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } },
-    late2: { url: 'https://erp.example.com/', hosts: [], writeback: false, keepalive: '/app', every: 1, added: '2026-11-30T00:00:00Z', checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } },
-  }));
-  writeJson('grants.json', {
-    g1: { workspace: 'w', person: ALICE, site: 'slow1', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
-    g2: { workspace: 'w', person: ALICE, site: 'late2', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
-  });
-  const deadline = new Date(Date.now() + 40).toISOString();
-  saveLogin(ALICE, { id: 'web:slow1', kind: 'website', name: 'slow1', since: '2026-11-30T00:00:00Z', offers: [{ id: 'web:slow1', name: 'slow1' }], keepalive: deadline }, JSON.stringify(cookieState('slow1-orig')));
-  saveLogin(ALICE, { id: 'web:late2', kind: 'website', name: 'late2', since: '2026-11-30T00:00:00Z', offers: [{ id: 'web:late2', name: 'late2' }], keepalive: deadline }, JSON.stringify(cookieState('late2-orig')));
+  // Use fresh site names so lastTurn from B-22 (2028 clock) does not collide. Eight slow sites fill every keepalive turn at once, so
+  // late2's waits behind them.
+  const slow = Array.from({ length: 8 }, (_, i) => `slow${i}`), site = { url: 'https://erp.example.com/', hosts: [], writeback: false, keepalive: '/app', every: 1, added: '2026-11-30T00:00:00Z', checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } };
+  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify(Object.fromEntries([...slow, 'late2'].map(s => [s, site]))));
+  writeJson('grants.json', Object.fromEntries([...slow, 'late2'].map(s => [`g-${s}`, { workspace: 'w', person: ALICE, site: s, reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' }])));
+  const deadline = new Date(Date.now() + 1_000).toISOString();
+  for (const s of [...slow, 'late2']) saveLogin(ALICE, { id: `web:${s}`, kind: 'website', name: s, since: '2026-11-30T00:00:00Z', offers: [{ id: `web:${s}`, name: s }], keepalive: deadline }, JSON.stringify(cookieState(`${s}-orig`)));
   defaultBackState = cookieState('should-not-overwrite-past-deadline');
 
   pageGate = Promise.withResolvers<void>();
   pageSeen = Promise.withResolvers<void>();
   const kaPromise = keepAlive();
-  await waitWithTimeout(pageSeen.promise, 3_000, 'slow1 reached /page');
-  // Delay past the keepalive deadline while slow1 is in flight
-  await sleep(80);
+  await waitWithTimeout((async () => { while (pageVisits < slow.length) await sleep(5); })(), 3_000, 'the slow sites reached /page');
+  // Delay past the keepalive deadline while the slow ones are in flight
+  await sleep(Date.parse(deadline) - Date.now() + 40);
   pageGate.resolve();
   await waitWithTimeout(kaPromise, 3_000, 'keepAlive finished');
   pageGate = undefined;
   pageSeen = undefined;
 
-  assert.equal(openCount, 1, 'late2 must NOT be opened once real clock passed its deadline');
-  assert.deepEqual(JSON.parse(secret(ALICE, 'web:slow1')), cookieState('slow1-orig'), 'slow1 must NOT be saved once real clock passed its deadline');
+  assert.equal(openCount, slow.length, 'late2 must NOT be opened once real clock passed its deadline');
+  for (const s of slow) assert.deepEqual(JSON.parse(secret(ALICE, `web:${s}`)), cookieState(`${s}-orig`), `${s} must NOT be saved once real clock passed its deadline`);
   assert.deepEqual(JSON.parse(secret(ALICE, 'web:late2')), cookieState('late2-orig'), 'late2 login untouched');
 });
 

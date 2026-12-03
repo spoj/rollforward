@@ -2890,18 +2890,24 @@ export class Browsers {
 // may still use the website, unless an active run of theirs holds that browser (an idle run browser with no open connections hands
 // off immediately); where the website writes its state back, the turn holds it, so a run that connects meanwhile waits. The browser reaches only that page's host, so a sign-in elsewhere, as single sign-on would
 // make one, never stretches a session past what the site allows: a page asking for a password, or one elsewhere, means the login
-// expired, as rf expired says, and else the browser's state is the login.
-const lastTurn = new Map<string, number>();
+// expired, as rf expired says and the server's output does, and else the browser's state is the login. Turns run side by side, at
+// most KEEPALIVE_TURNS at once, whichever sweep started them, so a round of slow pages takes minutes, not a site's idle timeout; a
+// sweep doesn't wait for another's turns. A turn that fails comes again KEEPALIVE_RETRY_MS later, or `every` if sooner, not a round.
+const KEEPALIVE_TURNS = 8, KEEPALIVE_RETRY_MS = 2 * 60_000;
+const nextTurn = new Map<string, number>();
 const keepAliveInFlight = new Set<string>();
+let turning = 0;
+const turnWaiters: (() => void)[] = [];
 
 export async function keepAlive(now?: Date) {
   const started = Date.now(), sweep = now ? now.getTime() : started;
   const nowIso = () => new Date(now ? sweep + (Date.now() - started) : Date.now()).toISOString();
   const keeping = Object.entries(users()).filter(([email, u]) => { const p = asPerson(email, u); return p && can(p, 'keepalive'); }).map(([email]) => email);
+  const turns: Promise<void>[] = [];
   for (const email of keeping) for (const [site, w] of Object.entries(websitesOf(email))) {
     const key = `${email} ${site}`;
     if (keepAliveInFlight.has(key)) continue;
-    if (sweep - (lastTurn.get(key) ?? 0) < (w.every ?? 10) * 60_000) continue;
+    if (sweep < (nextTurn.get(key) ?? 0)) continue;
     const login = logins(email).find(l => l.id === `web:${site}`);
     if (!login || login.expired) continue;
     const epoch = loginEpoch(email, site, login, w);
@@ -2916,34 +2922,51 @@ export async function keepAlive(now?: Date) {
       continue;
     }
     keepAliveInFlight.add(key);
-    lastTurn.set(key, sweep);
-    const lease = w.writeback ? tryTakeLease(key, 'keepalive') : undefined;
-    try {
-      const via = await vpnVia(email, w);
-      if (!current()) continue;
-      const page = new URL(w.keepalive ?? w.url, w.url), id = await open({ ...w, url: page.href, hosts: [] }, 300, JSON.parse(secret(email, login.id)), via);
-      let shown: { url: string; password: boolean }, state: unknown;
+    const every = (w.every ?? 10) * 60_000;
+    nextTurn.set(key, sweep + every);
+    turns.push((async () => {
+      while (turning >= KEEPALIVE_TURNS) await new Promise<void>(ok => turnWaiters.push(ok));
+      turning++;
+      const lease = w.writeback && current() ? tryTakeLease(key, 'keepalive') : undefined;
       try {
-        if (!current()) continue;
-        shown = await browserJson('GET', `/sessions/${id}/page`);
+        if (!current()) return;
+        // A run took its browser there while the turn waited: nudged, as above, and the next sweep's.
+        if (w.writeback && !lease) {
+          leases.get(key)?.nudge?.();
+          nextTurn.delete(key);
+          return;
+        }
+        const via = await vpnVia(email, w);
+        if (!current()) return;
+        const page = new URL(w.keepalive ?? w.url, w.url), id = await open({ ...w, url: page.href, hosts: [] }, 300, JSON.parse(secret(email, login.id)), via);
+        let shown: { url: string; password: boolean }, state: unknown;
+        try {
+          if (!current()) return;
+          shown = await browserJson('GET', `/sessions/${id}/page`);
+        } finally {
+          ({ state } = await close(id).catch(e => {
+            if (sessionGone(e)) return { state: null, log: [] as Entry[] };
+            throw e;
+          }));
+        }
+        if (!current()) return;
+        const after = logins(email).find(l => l.id === login.id)!, at = new URL(shown.url);
+        const over = shown.password || at.origin !== page.origin;
+        if (!over && !state) return;
+        saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(state));
+        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : 'a page elsewhere'} showed, at ${at.origin}${at.pathname}`);
+      } catch (e) {
+        nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
+        console.error(`keeping ${email}'s login to ${site} alive:`, e);
       } finally {
-        ({ state } = await close(id).catch(e => {
-          if (sessionGone(e)) return { state: null, log: [] as Entry[] };
-          throw e;
-        }));
+        keepAliveInFlight.delete(key);
+        lease?.release();
+        turning--;
+        turnWaiters.shift()?.();
       }
-      if (!current()) continue;
-      const after = logins(email).find(l => l.id === login.id)!;
-      const over = shown.password || new URL(shown.url).origin !== page.origin;
-      if (!over && !state) continue;
-      saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(state));
-    } catch (e) {
-      console.error(`keeping ${email}'s login to ${site} alive:`, e);
-    } finally {
-      keepAliveInFlight.delete(key);
-      lease?.release();
-    }
+    })());
   }
+  await Promise.all(turns);
 }
 
 // A run's browsers at $RF_BROWSERS/NAME, its token's path: GET NAME/json/version, CDP's discovery, as Playwright's connect_over_cdp
