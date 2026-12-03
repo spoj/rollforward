@@ -46,11 +46,13 @@ beforeEach(t => {
   t.after(() => { gate?.release.resolve(); rmSync(root, { recursive: true, force: true }); });
 });
 let turn = Date.now();
+// Queued, portal's turn waits behind eight others at first.review.test, as many as keepalive turns at once, all held at that page.
 async function setup(queued = false) {
-  const sites = queued ? ['first', 'portal'] : ['portal'];
+  const sites = queued ? [...Array.from({ length: 8 }, (_, i) => `first-${i}`), 'portal'] : ['portal'];
   for (const site of sites) {
-    await addSite(email, site, `https://${site}.review.test/`);
-    saveLogin(email, { id: `web:${site}`, kind: 'website', name: site, since: `original-${site}`, keepalive: new Date(Date.now() + 7 * 86_400_000).toISOString(), offers: [{ id: `web:${site}`, name: site }] }, JSON.stringify({ cookies: [{ domain: `${site}.review.test`, value: 'original' }], origins: [] }));
+    const host = `${site.replace(/-\d+$/, '')}.review.test`;
+    await addSite(email, site, site === 'portal' ? `https://${host}/` : `https://${host}/${site}/`);
+    saveLogin(email, { id: `web:${site}`, kind: 'website', name: site, since: `original-${site}`, keepalive: new Date(Date.now() + 7 * 86_400_000).toISOString(), offers: [{ id: `web:${site}`, name: site }] }, JSON.stringify({ cookies: [{ domain: host, value: 'original' }], origins: [] }));
   }
   writeJson('grants.json', Object.fromEntries(sites.flatMap(site => [
     [site, { workspace: 'w', person: email, site, at: '', reason: 'work', state: 'approved' }],
@@ -66,6 +68,7 @@ for (const phase of ['before turn', 'POST /sessions', 'GET /sessions/portal/page
     const keeping = keepAlive(new Date(turn));
     t.after(async () => { gate?.release.resolve(); await keeping; });
     await gate.seen.promise;
+    if (phase === 'before turn') while (outbound.filter(p => p === gate!.path).length < 8) await new Promise(ok => setTimeout(ok, 5));
     switch (kind) {
       case 'route': await setSite(me, 'portal', { via: 'corp' }); break;
       case 'route ABA':

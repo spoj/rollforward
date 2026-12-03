@@ -2923,14 +2923,10 @@ server.listen(port, host, () => {
   if (verifyOnly) return console.log(`rollforward on http://${host}:${port}, data in ${root} (verification only)`);
   startIndexing();
   startWaking(browserReap);
-  let keepAliveRunning = false;
+  // Each minute's sweep starts the turns due, without waiting for an earlier sweep's still going (browsers.ts keepAlive()).
   if (process.env.RF_BROWSER_URL) setInterval(() => {
     lapse();
-    if (keepAliveRunning) return;
-    keepAliveRunning = true;
-    keepAlive()
-      .catch(e => console.error('keeping logins alive:', e))
-      .finally(() => { keepAliveRunning = false; });
+    keepAlive().catch(e => console.error('keeping logins alive:', e));
   }, 60_000).unref();
   // The server's OpenRouter keys, as soon as it starts, every RF_KEY_TTL_MS, and 30 s after each UTC midnight, when OpenRouter resets
   // daily limits, so calls go back to the first key at once (connections.ts serverKey()).

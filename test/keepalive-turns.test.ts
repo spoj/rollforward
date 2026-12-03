@@ -1,0 +1,104 @@
+import { after, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { initSystem, saveTree, writeJson } from '../src/system.ts';
+import { logins, personDir, saveLogin } from '../src/logins.ts';
+
+// Keepalive turns against a stand-in browser service whose page takes `pageMs` to answer, fails for the hosts in `failing` as a page
+// that never finished loading does, and shows `shown` where set; it counts the browsers open at once.
+let pageMs = 0, open = 0, most = 0, n = 0, shown: { url: string; password: boolean } | undefined;
+const failing = new Set<string>(), sessions = new Map<string, string>(), turns: string[] = [];
+const sleep = (ms: number) => new Promise(ok => setTimeout(ok, ms));
+const service = createServer(async (req, res) => {
+  const raw = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString(), body = raw ? JSON.parse(raw) : undefined;
+  res.setHeader('content-type', 'application/json');
+  if (req.method === 'POST') {
+    const id = `s${++n}`;
+    sessions.set(id, body.site.start_url);
+    turns.push(body.state.cookies[0].value);
+    most = Math.max(most, ++open);
+    return void res.end(JSON.stringify({ id }));
+  }
+  const id = req.url!.split('/')[2], url = sessions.get(id)!;
+  if (req.method === 'DELETE') {
+    open--;
+    return void res.end(JSON.stringify({ state: { cookies: [{ domain: new URL(url).hostname, value: 'refreshed' }], origins: [] }, log: [] }));
+  }
+  await sleep(pageMs);
+  if (failing.has(new URL(url).hostname)) return void res.writeHead(500).end(JSON.stringify({ error: 'page.waitForLoadState: Timeout 30000ms exceeded.' }));
+  res.end(JSON.stringify(shown ?? { url, password: false }));
+});
+await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
+Object.assign(process.env, { RF_BROWSER_URL: `http://127.0.0.1:${(service.address() as { port: number }).port}`, RF_BROWSER_KEY: 'fake-browser' });
+const { keepAlive } = await import('../src/browsers.ts');
+after(() => new Promise<void>(ok => service.close(() => ok())));
+
+let root = '';
+beforeEach(t => {
+  root = mkdtempSync(join(tmpdir(), 'rf-keepalive-turns-'));
+  initSystem(root);
+  saveTree({ workspaces: { w: { name: 'Work', owners: [], members: [] } }, series: {} });
+  [pageMs, open, most, shown] = [0, 0, 0, undefined];
+  failing.clear();
+  turns.length = 0;
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+});
+
+// People each keeping their login to the website `e1` at `url` alive for a week from `at`, granted keepalive and approved to use it.
+function keeping(people: string[], at: number, url = 'https://e1.synthetic.test/jde/E1Menu.maf') {
+  writeJson('users.json', Object.fromEntries(people.map(p => [p, { role: 'user' }])));
+  writeJson('capabilities.json', { keepalive: people });
+  writeJson('grants.json', Object.fromEntries(people.map(p => [p, { workspace: 'w', person: p, site: 'e1', at: '', reason: 'work', state: 'approved' }])));
+  for (const p of people) {
+    mkdirSync(personDir(p), { recursive: true });
+    writeFileSync(join(personDir(p), 'websites.json'), JSON.stringify({ e1: { url, hosts: [], writeback: true, added: '' } }));
+    saveLogin(p, { id: 'web:e1', kind: 'website', name: 'e1', since: new Date(at).toISOString(), keepalive: new Date(at + 7 * 86_400_000).toISOString(), offers: [{ id: 'web:e1', name: 'e1' }] }, JSON.stringify({ cookies: [{ domain: 'e1.synthetic.test', value: p }], origins: [] }));
+  }
+}
+const people = (tag: string, count: number) => Array.from({ length: count }, (_, i) => `${tag}${i}@synthetic.test`);
+
+test('keepalive turns run side by side, at most 8 at once, so a slow website does not stretch a round past its sessions', async () => {
+  const at = Date.now(), all = people('side', 10);
+  keeping(all, at);
+  pageMs = 150;
+  const started = Date.now();
+  await keepAlive(new Date(at));
+  assert.deepEqual(turns.toSorted(), all.toSorted(), 'everyone kept alive in the one sweep');
+  assert.equal(most, 8, 'eight browsers at once, no more');
+  assert.ok(Date.now() - started < 10 * pageMs, `side by side, not one after another (${Date.now() - started} ms)`);
+});
+
+test('a keepalive turn that fails is tried again 2 minutes later, not a whole round later, and one that succeeds waits its every', async () => {
+  const at = Date.now() + 86_400_000, [p] = people('retry', 1), min = 60_000;
+  keeping([p], at);
+  failing.add('e1.synthetic.test');
+  await keepAlive(new Date(at));
+  assert.equal(turns.length, 1);
+  await keepAlive(new Date(at + 1 * min));
+  assert.equal(turns.length, 1, 'not again at once');
+  failing.clear();
+  await keepAlive(new Date(at + 2 * min));
+  assert.equal(turns.length, 2, 'again 2 minutes after it failed');
+  await keepAlive(new Date(at + 4 * min));
+  assert.equal(turns.length, 2, 'kept alive, it waits 10 minutes');
+  await keepAlive(new Date(at + 12 * min));
+  assert.equal(turns.length, 3);
+});
+
+test('a keepalive turn that finds the login signed out says so in the server output, without the page address beyond its path', async t => {
+  const at = Date.now() + 2 * 86_400_000, [p] = people('expired', 1), said: string[] = [];
+  keeping([p], at);
+  t.mock.method(console, 'log', (...x: unknown[]) => { said.push(x.join(' ')); });
+  t.mock.method(console, 'error', (...x: unknown[]) => { said.push(x.join(' ')); });
+  shown = { url: 'https://e1.synthetic.test/jde/E1Menu.maf?jdeLoginAction=LOGOUT&RID=c22583454cc1f0c6', password: true };
+  await keepAlive(new Date(at));
+  assert.equal(logins(p).find(l => l.id === 'web:e1')!.expired, true);
+  const line = said.find(s => s.includes(`${p}'s login to e1`));
+  assert.ok(line, `logged: ${JSON.stringify(said)}`);
+  assert.match(line, /expired/);
+  assert.match(line, /https:\/\/e1\.synthetic\.test\/jde\/E1Menu\.maf/);
+  assert.doesNotMatch(line, /RID|c22583454cc1f0c6/);
+});
