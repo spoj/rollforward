@@ -2,10 +2,38 @@ import { HttpError } from '../store.ts';
 import { graphScopes, needs } from '../auth.ts';
 import { token } from '../entra.ts';
 import { logins, saveLogin, type Offer } from '../logins.ts';
-import { isValidEmailDomain } from '../extract.ts';
-import { encodeGraphPathPart as encodePart } from '../shared/classify.ts';
 import { redactAuditTarget, sanitizePath } from '../shared/redact.ts';
 import type { MailRecipients, Request, Type } from '../connections.ts';
+
+export function encodeGraphPathPart(s: string): string {
+  return encodeURIComponent(s).replace(/%(?:24|26|2B|2C|3A|3B|3D|40)/gi, m => decodeURIComponent(m));
+}
+const encodePart = encodeGraphPathPart;
+
+export function isValidEmailDomain(s: string): boolean {
+  if (!s.length || s.length > 253 || s.startsWith('.') || s.endsWith('.')) return false;
+  const lastDot = s.lastIndexOf('.');
+  if (lastDot <= 0 || s.length - lastDot - 1 < 2) return false;
+  for (let i = lastDot + 1; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) return false;
+  }
+  let labelLen = 0;
+  let labelStart = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 46) {
+      if (labelLen === 0 || labelLen > 63 || s.charCodeAt(labelStart) === 45 || s.charCodeAt(i - 1) === 45) return false;
+      labelLen = 0;
+      labelStart = i + 1;
+      continue;
+    }
+    const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45;
+    if (!ok) return false;
+    labelLen++;
+  }
+  return labelLen > 0 && labelLen <= 63 && s.charCodeAt(labelStart) !== 45 && s.charCodeAt(s.length - 1) !== 45;
+}
 
 // Microsoft Graph, as the runner, as far as the instance's ticks reach: /me/… or /users/ADDRESS/… for a mailbox's messages and
 // folders, and its sendMail; /drives/ID/…, /shares/ID/…, /me/drive/… or /users/ADDRESS/drive/… for files, within a ticked folder,

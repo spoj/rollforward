@@ -1,39 +1,25 @@
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib'
-import { scrubStructuralKey } from './shared/redact.ts'
 import {
   DESC_V,
   EXTRACTOR_V,
   MAX_PREFIX_BYTES,
   REDACT_V,
   SAFE_METHODS,
-  classifyGraphqlQuery,
-  decodePathSegmentsStrict,
   extractSemanticWithBody,
-  isPlainRecord,
   normalizeContentType,
   parseSemanticMethods,
   sanitizeUrl,
-  validateStructuralIdent,
   type Completeness,
-  type GraphqlOp,
   type RequestDescriptor,
   type SafeRequestProjection,
-  type SemanticAction,
   type SemanticMethodInfo,
 } from './shared/classify.ts'
 
 export * from './shared/classify.ts'
 
-const GQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/
-
 export function buildApiRequestDescriptor(opts: {
   connection: string
-  connectionType?: 'graph' | 'databricks' | 'service'
-  upstreamBase?: string
-  upstreamPathname?: string
   rawDupKeys?: boolean
-  mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
-  fileExists?: boolean
   seq?: number
   method: string
   methods?: SemanticMethodInfo
@@ -43,7 +29,7 @@ export function buildApiRequestDescriptor(opts: {
   bodyComplete: boolean
   transport?: 'complete' | 'truncated' | 'not-read'
   transportReasons?: string[]
-}): { descriptor: RequestDescriptor; methods: SemanticMethodInfo } {
+}): { descriptor: RequestDescriptor; methods: SemanticMethodInfo; bodyPreview?: string } {
   const methods = opts.methods ?? parseSemanticMethods(opts.method, opts.headers)
   const san = sanitizeUrl(opts.url)
   const reqType = normalizeContentType(typeof opts.headers['content-type'] === 'string' ? opts.headers['content-type'] : undefined)
@@ -104,12 +90,7 @@ export function buildApiRequestDescriptor(opts: {
     effectiveMethod: methods.effectiveMethod,
     kind: 'http',
     surface: 'api',
-    connectionType: opts.connectionType,
-    upstreamBase: opts.upstreamBase,
-    upstreamPathname: opts.upstreamPathname,
     rawDupKeys: opts.rawDupKeys,
-    mailRecipients: opts.mailRecipients,
-    fileExists: opts.fileExists,
     hdr: methods.hdr,
     rawHeaders: opts.headers,
     reqType,
@@ -121,124 +102,6 @@ export function buildApiRequestDescriptor(opts: {
     isWrite,
   })
   const extracted = detailed.output
-  let actions = extracted.actions
-  let completeness = extracted.completeness
-  let graphqlOp: GraphqlOp | undefined
-
-  if (
-    opts.connectionType === 'service' &&
-    isWrite &&
-    methods.wireMethod !== 'DELETE' &&
-    methods.effectiveMethod !== 'DELETE' &&
-    actions.length === 1 &&
-    actions[0].family === 'service'
-  ) {
-    const gqlPathRaw = opts.upstreamPathname ?? opts.url.pathname
-    const gqlPathDecoded = decodePathSegmentsStrict(gqlPathRaw).decodedPath
-    const isGraphqlPath = /(?:^|\/)graphql(?:\/|$)/i.test(gqlPathDecoded)
-    const { isJson, parsedJson, obj } = detailed.body
-    const hasPersistedBody =
-      (obj !== undefined && isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions) ||
-      (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && parsedJson.some(item => isPlainRecord(item) && isPlainRecord(item.extensions) && 'persistedQuery' in item.extensions))
-
-    if (isGraphqlPath || hasPersistedBody) {
-      const dupKeys = Boolean(extracted.dupKeys)
-      const fullyIntact = effectiveComplete && !decodeError && !dupKeys
-      const allItems = isJson && Array.isArray(parsedJson) ? parsedJson : obj ? [obj] : []
-      const batchTruncated = allItems.length > 16
-      const outReasons = [...(completeness.reasons ?? [])]
-      if (batchTruncated && !outReasons.includes('batch-truncated')) outReasons.push('batch-truncated')
-      const gqlActions: SemanticAction[] = []
-      let totalItems = 0
-      let seenQuery = false
-      let seenMutation = false
-      let seenSubscription = false
-      let seenPersisted = false
-      let seenMixed = false
-      const recordItemOp = (op: GraphqlOp) => {
-        totalItems++
-        if (op === 'query') seenQuery = true
-        else if (op === 'mutation') seenMutation = true
-        else if (op === 'subscription') seenSubscription = true
-        else if (op === 'persisted') seenPersisted = true
-        else seenMixed = true
-      }
-      const isAlreadyMixed = () =>
-        seenMixed ||
-        (Number(seenQuery) + Number(seenMutation) + Number(seenSubscription) + Number(seenPersisted)) > 1
-
-      for (let idx = 0; idx < allItems.length; idx++) {
-        if (idx >= 16 && isAlreadyMixed()) break
-        const rawItem = allItems[idx]
-        if (!isPlainRecord(rawItem)) {
-          recordItemOp('mixed')
-          if (idx < 16) gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: san.path, coverage: 'unknown' })
-          continue
-        }
-        const qStr = typeof rawItem.query === 'string' ? rawItem.query : undefined
-        const opNameRaw = typeof rawItem.operationName === 'string' ? rawItem.operationName : undefined
-        const hasPersisted = isPlainRecord(rawItem.extensions) && 'persistedQuery' in rawItem.extensions
-        const safeOpName = validateStructuralIdent(opNameRaw, GQL_IDENT_RE)
-        const varKeys = idx < 16 && isPlainRecord(rawItem.variables)
-          ? Object.keys(rawItem.variables).slice(0, 32).map(k => scrubStructuralKey(k))
-          : undefined
-
-        if (!qStr && hasPersisted) {
-          recordItemOp('persisted')
-          if (idx < 16) {
-            gqlActions.push({
-              family: 'graphql',
-              op: 'graphql:persisted',
-              resource: safeOpName ?? san.path,
-              details: { ...(varKeys && { variableKeys: varKeys }) },
-              coverage: 'persisted-query-unknown',
-            })
-          }
-          continue
-        }
-        if (qStr) {
-          const res = classifyGraphqlQuery(qStr, opNameRaw)
-          const itemOp: GraphqlOp = dupKeys ? 'mixed' : res.op
-          recordItemOp(itemOp)
-          if (idx < 16) {
-            const safeNames = res.opNames.slice(0, 16).map(n => n === '<anonymous>' ? n : (validateStructuralIdent(n, GQL_IDENT_RE) ?? '<redacted>'))
-            const resource = safeOpName ?? (safeNames.length === 1 && safeNames[0] !== '<anonymous>' && safeNames[0] !== '<redacted>' ? safeNames[0] : san.path)
-            gqlActions.push({
-              family: 'graphql',
-              op: `graphql:${itemOp}`,
-              resource,
-              details: { opNames: safeNames, opKinds: res.opKinds.slice(0, 16), ...(varKeys && { variableKeys: varKeys }) },
-              coverage: !fullyIntact || itemOp === 'mixed' || batchTruncated ? 'partial' : 'complete',
-            })
-          }
-        } else {
-          recordItemOp('mixed')
-          if (idx < 16) gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: san.path, coverage: 'unknown' })
-        }
-      }
-
-      let extractStatus: Completeness['extract'] = 'opaque'
-      if (totalItems === 0) {
-        gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: san.path, coverage: 'unknown' })
-        graphqlOp = 'mixed'
-      } else if (seenPersisted) {
-        graphqlOp = !seenQuery && !seenMutation && !seenSubscription && !seenMixed ? 'persisted' : 'mixed'
-      } else if (seenQuery && !seenMutation && !seenSubscription && !seenMixed && fullyIntact && !batchTruncated) {
-        graphqlOp = 'query'
-        extractStatus = 'complete'
-      } else if (seenMutation && !seenQuery && !seenSubscription && !seenMixed) {
-        graphqlOp = 'mutation'
-        extractStatus = fullyIntact && !batchTruncated ? 'complete' : 'partial'
-      } else if (seenSubscription && !seenQuery && !seenMutation && !seenMixed) {
-        graphqlOp = 'subscription'
-        extractStatus = fullyIntact && !batchTruncated ? 'complete' : 'partial'
-      } else {
-        graphqlOp = 'mixed'
-      }
-      actions = gqlActions
-      completeness = { ...completeness, extract: extractStatus, ...(outReasons.length > 0 && { reasons: outReasons }) }
-    }
-  }
 
   const safe: SafeRequestProjection = {
     descV: DESC_V,
@@ -266,12 +129,15 @@ export function buildApiRequestDescriptor(opts: {
     prefixBytes: bodyBuf.length,
     bodyComplete: effectiveComplete,
     decodeComplete: extracted.decodeComplete,
-    completeness,
-    actions,
+    completeness: extracted.completeness,
+    actions: extracted.actions,
     bodyShape: extracted.bodyShape,
-    ...(graphqlOp && { graphqlOp }),
     dupKeys: extracted.dupKeys,
   }
 
-  return { descriptor: { safe }, methods }
+  return {
+    descriptor: { safe },
+    methods,
+    ...(extracted.bodyPreview !== undefined && { bodyPreview: extracted.bodyPreview }),
+  }
 }

@@ -1,7 +1,13 @@
 import { HttpError } from '../store.ts';
-import { normalizeServiceUpstreamBase } from '../shared/classify.ts';
 import { sanitizePath } from '../shared/redact.ts';
 import type { Type } from '../connections.ts';
+
+export function normalizeServiceUpstreamBase(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined;
+  const u = URL.parse(rawUrl);
+  if (!u) return undefined;
+  return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+}
 
 export default {
   settings: input => {
