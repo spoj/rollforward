@@ -78,8 +78,8 @@ const mockService = createServer(async (req, res) => {
         },
       ],
       cdp: [
-        { n: 1, t: '2026-11-27T10:00:01.500Z', conn: 1, method: 'Page.navigate', summary: { url: 'https://erp.example.com/app' } },
-        { n: 2, t: '2026-11-27T10:00:02.500Z', conn: 1, method: 'Runtime.callFunctionOn', severity: 'high', summary: { exprLen: 500, exprHash64: 'abc123' } },
+        { n: 1, t: '2026-11-27T10:00:01.500Z', conn: 1, method: 'Page.navigate', url: 'https://erp.example.com/app' },
+        { n: 2, t: '2026-11-27T10:00:02.500Z', conn: 1, method: 'Runtime.callFunctionOn', bytes: 500, sha256: 'a'.repeat(64) },
       ],
       shots: [
         { seq: 1, at: '2026-11-27T10:00:01.200Z', url: 'https://erp.example.com/app', trigger: 'nav', httpCursor: 1, cdpCursor: 1, jpeg: Buffer.from('jpeg-shot-1').toString('base64') },
@@ -120,7 +120,7 @@ const mockService = createServer(async (req, res) => {
       const nextLogN = (sess.http.at(-1)?.n ?? 0) + 1;
       sess.http.push({ n: nextLogN, rec: '_summary', t: '2026-11-27T10:00:05Z', collapsedGets: { 'erp.example.com:image': { count: 3, bytes: 900 } }, droppedGets: 0, refusedFullCount: 0, incompleteAtSeal: 0 });
       const nextCdpN = (sess.cdp.at(-1)?.n ?? 0) + 1;
-      sess.cdp.push({ n: nextCdpN, rec: '_tap.summary', t: '2026-11-27T10:00:05Z', methodCounts: { 'Page.navigate': 1, 'Runtime.callFunctionOn': 1 }, depthLimited: 0, droppedCdp: 0, droppedHighSeverity: 0, tapDisabledCount: 0 });
+      sess.cdp.push({ n: nextCdpN, rec: '_tap.summary', t: '2026-11-27T10:00:05Z', methodCounts: { 'Page.navigate': 1, 'Runtime.callFunctionOn': 1 }, depthLimited: 0, droppedCdp: 0 });
     }
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       sealed: true,

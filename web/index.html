@@ -1302,6 +1302,29 @@ function browserAuditItems(ba) {
   return items;
 }
 
+const KEY_CDP_METHODS = new Set([
+  'Runtime.callFunctionOn',
+  'Runtime.evaluate',
+  'Page.addScriptToEvaluateOnNewDocument',
+  'Runtime.compileScript',
+  'Debugger.evaluateOnCallFrame',
+  'Debugger.setScriptSource',
+  'Page.navigate',
+  'Target.createTarget',
+  'DOM.setFileInputFiles',
+]);
+const isKeyCdp = c => Boolean(
+  c.live
+  || c.depthLimited
+  || (typeof c.method === 'string' && c.method.startsWith('_tap.'))
+  || typeof c.url === 'string'
+  || Array.isArray(c.files)
+  || typeof c.bytes === 'number'
+  || typeof c.sha256 === 'string'
+  || typeof c.innerMethod === 'string'
+  || KEY_CDP_METHODS.has(c.method)
+);
+
 function browserAuditRowsHtml(ba) {
   const filter = ba.filter ?? 'all', q = (ba.q ?? '').trim().toLowerCase();
   const isBlockedOrErr = e => Boolean(e.blocked || e.error || e.incomplete || (typeof e.status === 'number' && e.status >= 400));
@@ -1309,7 +1332,7 @@ function browserAuditRowsHtml(ba) {
     if (filter === 'key') {
       const keep = it.kind === 'shot'
         || (it.kind === 'http' && (it.isWrite || isBlockedOrErr(it.data) || it.data.live || it.data.liveAtEnd))
-        || (it.kind === 'cdp' && (it.data.severity === 'high' || it.data.live));
+        || (it.kind === 'cdp' && isKeyCdp(it.data));
       if (!keep) return false;
     }
     if (filter === 'writes' && !(it.kind === 'http' && it.isWrite)) return false;
@@ -1336,8 +1359,12 @@ function browserAuditRowsHtml(ba) {
     }
     if (it.kind === 'cdp') {
       const c = it.data;
-      const sum = c.summary ? Object.entries(c.summary).map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`).join(' · ') : '';
-      return `<div class="ba-card ba-cdp${c.live ? ' ba-live' : ''}" data-kind="cdp"><div class="ba-hdr">${ts}<span class="ba-pill ba-pill-cdp">CDP</span><code>${esc(c.method)}</code>${c.count > 1 ? `<span class="ba-pill">\u00d7${esc(String(c.count))}</span>` : ''}${c.severity === 'high' ? '<span class="ba-pill ba-warn">high severity</span>' : ''}${c.ambiguous ? '<span class="ba-pill ba-warn">ambiguous</span>' : ''}${c.live ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}</div>${sum ? `<div class="ba-sub"><code>${esc(sum)}</code></div>` : ''}</div>`;
+      const tapWarn = c.method === '_tap.oversized' ? 'oversized' : c.method === '_tap.unparsed' ? 'unparsed' : '';
+      const details = [];
+      if (typeof c.bytes === 'number') details.push(`bytes=${c.bytes}`);
+      if (typeof c.sha256 === 'string' && c.sha256) details.push(`sha256=${c.sha256}`);
+      if (Array.isArray(c.files)) details.push(`files=${JSON.stringify(c.files)}`);
+      return `<div class="ba-card ba-cdp${c.live ? ' ba-live' : ''}" data-kind="cdp"><div class="ba-hdr">${ts}<span class="ba-pill ba-pill-cdp">CDP</span><code>${esc(c.method)}</code>${c.innerMethod ? `<span class="ba-pill">inner:${esc(c.innerMethod)}</span>` : ''}${c.cdpSession ? `<span class="ba-pill">session:${esc(c.cdpSession)}</span>` : ''}${tapWarn ? `<span class="ba-pill ba-warn">${esc(tapWarn)}</span>` : ''}${c.depthLimited ? '<span class="ba-pill ba-warn">depth limited</span>' : ''}${c.live ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${typeof c.url === 'string' && c.url ? `<span class="ba-url">${esc(c.url)}</span>` : ''}</div>${details.length ? `<div class="ba-sub"><code>${esc(details.join(' · '))}</code></div>` : ''}</div>`;
     }
     const e = it.data;
     const eff = e.effectiveMethod && e.effectiveMethod !== e.method ? `${e.method} \u2192 ${e.effectiveMethod}` : (e.method ?? 'GET');
@@ -1719,12 +1746,13 @@ function loginsHtml(s) {
 
 // The owner's explicitly selected series credentials, by kind:
 // Microsoft 365's sources fold under a tick of its own, unless some are ticked and some not, and an expired login is flagged, its
-// ticks off. Website ticks need an approved grant in workspace w; asking belongs under Logins, Websites.
+// ticks off unless preserveExpired keeps already-consented ones in Series Settings. Website ticks need an approved grant in workspace w; asking belongs under Logins, Websites.
 function ticksHtml(logins, on = [], w, scope = 'pv', preserveExpired = false) {
-  const n = l => l.expired ? 0 : l.offers.filter(o => on.includes(o.id)).length, tick = (l, o) => {
-    if (l.kind !== 'website') return `<label><input type="checkbox" class="tick" value="${esc(o.id)}" ${on.includes(o.id) && !l.expired ? 'checked' : ''}> ${esc(o.name)}${l.expired ? ' <span class="q">expired</span>' : ''}</label>`;
+  const kept = (l, o) => on.includes(o.id) && (!l.expired || preserveExpired);
+  const n = l => l.offers.filter(o => kept(l, o)).length, tick = (l, o) => {
+    if (l.kind !== 'website') return `<label><input type="checkbox" class="tick" value="${esc(o.id)}" ${kept(l, o) ? 'checked' : ''}> ${esc(o.name)}${l.expired ? ' <span class="q">expired</span>' : ''}</label>`;
     const gs = w.grants.filter(g => g.person === me.email && g.site === l.id.slice(4)), g = gs.find(g => g.state === 'approved') ?? gs.find(g => g.state === 'pending') ?? gs.at(-1);
-    const blocked = g?.state !== 'approved', keptExpired = preserveExpired && !blocked && l.expired && on.includes(o.id), disabled = blocked || (l.expired && !keptExpired), state = blocked ? `grant ${g?.state ?? 'required'}` : '';
+    const blocked = g?.state !== 'approved', keptExpired = !blocked && l.expired && kept(l, o), disabled = blocked || (l.expired && !keptExpired), state = blocked ? `grant ${g?.state ?? 'required'}` : '';
     const why = l.expired ? 'Login expired. Sign in again under Logins → Websites.' : blocked ? `Runs in ${w.name} need an approved grant to use ${o.name}.` : '';
     const next = g?.state === 'pending' ? ` You asked ${when(g.at)}; it waits on ${g.adminOnly || !w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}`}.` : blocked ? ` Ask in setup. Approval: ${g?.adminOnly || !w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}, or an admin if required`}.` : '';
     const info = `tick-info-${scope}-${o.id}`, site = l.id.slice(4);

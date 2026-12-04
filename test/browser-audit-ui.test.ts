@@ -71,10 +71,10 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
     ],
     httpTotal: 3,
     cdp: [
-      { n: 1, t: '2026-11-27T10:00:02Z', conn: 1, method: 'Runtime.callFunctionOn', severity: 'high', summary: { exprLen: 256 } },
+      { n: 1, t: '2026-11-27T10:00:02Z', conn: 1, cdpSession: 'a1', method: 'Runtime.callFunctionOn', bytes: 256, sha256: 'd'.repeat(64) },
     ],
     cdpTotal: 1,
-    cdpSummary: { n: 2, rec: '_tap.summary', t: '2026-11-27T10:00:05Z', methodCounts: { 'Runtime.callFunctionOn': 1 } },
+    cdpSummary: { n: 2, rec: '_tap.summary', t: '2026-11-27T10:00:05Z', methodCounts: { 'Runtime.callFunctionOn': 1 }, depthLimited: 0, droppedCdp: 0 },
     offset: 0,
     limit: 500,
     hasMore: false,
@@ -248,14 +248,16 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   await page.locator('[data-act="ba-shot-unzoom"]').click();
   await page.locator('#ba-list').waitFor({ state: 'visible' });
 
-  // Verify override badge, dupKeys red pill, policy badge, high-severity CDP pill, merged http_end error, and withheld tampered shot
+  // Verify override badge, dupKeys red pill, policy badge, current CdpEntry fields, merged http_end error, and withheld tampered shot
   const listText = await page.locator('#ba-list').textContent() ?? '';
   assert.match(listText, /POST → DELETE/);
   assert.match(listText, /formservice:W/);
   assert.match(listText, /dupKeys/);
   assert.match(listText, /e1_ais_write/);
   assert.ok(await page.locator('#ba-list .ba-pill', { hasText: 'cached' }).count() >= 1, 'browser audit row shows cached pill');
-  assert.match(listText, /high severity/);
+  assert.match(listText, /session:a1/);
+  assert.match(listText, /bytes=256/);
+  assert.match(listText, new RegExp(`sha256=${'d'.repeat(64)}`));
   assert.match(listText, /error:upstream_reset/);
   assert.match(listText, /incomplete/);
   assert.match(listText, /Shot tampered — image withheld/);
@@ -269,7 +271,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   assert.equal(await page.locator('#ba-list .ba-card').count(), 1, 'late http_end error matches Blocked / Errors');
 
   await page.locator('[data-act="ba-filter"][data-filter="key"]').click();
-  assert.equal(await page.locator('#ba-list .ba-card').count(), 6, 'Key shows error GET, high-sev CDP, writes, and shots');
+  assert.equal(await page.locator('#ba-list .ba-card').count(), 6, 'Key shows error GET, non-live eval CDP, writes, and shots');
 
   await page.locator('[data-act="ba-filter"][data-filter="shots"]').click();
   assert.equal(await page.locator('#ba-list .ba-card').count(), 2);
@@ -300,6 +302,126 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   assert.match(allScopesText, /"value":"42"/, 'verbatim SQL parameters rendered on card');
   assert.match(allScopesText, /IDs:\s*\["id-1","id-2"\]/, 'unambiguous JSON DeleteByIds IDs rendered on card');
   assert.match(allScopesText, /Max uses:\s*1/);
+
+  await page.close();
+});
+
+test('Browser Audit Timeline renders all CdpEntry fields and Key filter keeps non-live eval/nav/upload/tap entries while dropping routine CDP noise', async () => {
+  const page = await browser.newPage();
+  const me = 'alice@demo.test';
+  const instId = 'inst-cdp';
+  const sessionId = 'sess_cdp_v3';
+
+  const auditPayload = {
+    manifest: { version: 1, sessionId, openId: sessionId, inst: instId, run: 1, site: 'erp', openIndex: 1, email: me, file: 'browser/run 1 erp.jsonl', cdpFile: 'browser/run 1 erp.cdp.jsonl' },
+    integrity: { ok: true, checked: 2, tampered: [], missing: [] },
+    http: [],
+    httpTotal: 0,
+    cdp: [
+      { n: 1, t: '2026-11-27T10:00:01Z', conn: 1, cdpSession: 'a1', method: 'Runtime.evaluate', bytes: 0, sha256: 'e'.repeat(64) },
+      { n: 2, t: '2026-11-27T10:00:02Z', conn: 1, cdpSession: 'a1', method: 'Runtime.callFunctionOn', bytes: 128, sha256: 'f'.repeat(64) },
+      { n: 3, t: '2026-11-27T10:00:03Z', conn: 1, cdpSession: 'a1', method: 'Page.navigate', url: 'https://erp.example.com/invoices?view=1' },
+      { n: 4, t: '2026-11-27T10:00:04Z', conn: 1, cdpSession: 'a1', method: 'DOM.setFileInputFiles', files: ['/tmp/invoice.pdf', '/tmp/backup.csv'] },
+      { n: 5, t: '2026-11-27T10:00:05Z', conn: 1, cdpSession: 'sid:0123456789abcdef', method: '_tap.oversized', innerMethod: 'Runtime.evaluate', bytes: 70000 },
+      { n: 6, t: '2026-11-27T10:00:06Z', conn: 1, method: '_tap.unparsed', bytes: 42 },
+      { n: 7, t: '2026-11-27T10:00:07Z', conn: 1, cdpSession: 'beef01', method: 'Target.sendMessageToTarget', depthLimited: true },
+      { n: 8, t: '2026-11-27T10:00:08Z', conn: 2, cdpSession: 'drv1', method: 'Input.insertText', live: true },
+      { n: 9, t: '2026-11-27T10:00:09Z', conn: 1, cdpSession: 'a1', method: 'Input.dispatchMouseEvent' },
+    ],
+    cdpTotal: 9,
+    cdpSummary: { n: 10, rec: '_tap.summary', t: '2026-11-27T10:00:10Z', methodCounts: { 'Runtime.evaluate': 1, 'Input.dispatchMouseEvent': 1 }, depthLimited: 1, droppedCdp: 0 },
+    offset: 0,
+    limit: 500,
+    hasMore: false,
+    shots: [],
+  };
+
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    const p = u.pathname;
+    if (p === '/api/events') return r.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
+    if (p === '/me') return r.fulfill({ json: { email: me, name: 'Alice', role: 'admin', can: [], browsers: true, brand: {}, names: { [me]: 'Alice' } } });
+    if (p === '/connections' || p === '/grants' || p === '/logins') return r.fulfill({ json: [] });
+    if (p === '/logins/sites') return r.fulfill({ json: {} });
+    if (p === '/api/status') return r.fulfill({ json: { refused: [] } });
+    if (p === '/api') {
+      return r.fulfill({
+        json: [{
+          id: 'w1', name: 'Finance', manage: true, owners: [me], members: [], archived: false, mine: true,
+          grants: [], reads: [], readers: [], moved: [], agents: '',
+          series: [{
+            id: 's1', name: 'AP Close', single: false, archived: false, owner: me, ownerName: 'Alice',
+            requests: [], wakes: [], notes: 0, noteNotices: [],
+            instances: [{ id: instId, label: '2026-11', status: 'open', active: false, asks: [], owner: me, acted: [], cost: 0, outcomes: 0, recentOutcomes: 0, refused: [] }],
+          }],
+        }],
+      });
+    }
+    if (p === `/api/instances/${instId}`) {
+      return r.fulfill({
+        json: {
+          doc: { rev: 1, status: 'open', items: [] },
+          log: [
+            { seq: 1, at: '2026-11-27T10:00:10Z', by: 'server', op: 'browser', run: 1, site: 'erp', login: me, sessionId, requests: 0, writes: 0, blocked: 0, file: 'browser/run 1 erp.jsonl', cdpFile: 'browser/run 1 erp.cdp.jsonl' },
+          ],
+          standing: {},
+          starts: true,
+          run: null,
+          queued: false,
+          owner: { by: me, name: 'Alice', logins: [], ticked: [], epoch: 1, autonomous: false },
+          previous: null,
+          sums: {},
+          waiting: [],
+          staleProposals: [],
+          noteStates: {},
+          noteNotices: [],
+          held: [],
+        },
+      });
+    }
+    if (p === `/api/instances/${instId}/trace`) return r.fulfill({ json: [] });
+    if (p === `/api/instances/${instId}/browser-audit`) return r.fulfill({ json: auditPayload });
+    return r.continue();
+  });
+
+  await page.goto(`${origin}/#/${instId}`);
+  await page.locator('#log [data-act="audit"]').click();
+  await page.locator('button[data-act="browser-audit"]').last().click();
+  await page.locator('#ba-list').waitFor({ state: 'visible' });
+
+  // All shows all 9 CDP entries with top-level CdpEntry fields rendered
+  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 9);
+  const allText = await page.locator('#ba-list').textContent() ?? '';
+  assert.match(allText, /bytes=0/);
+  assert.match(allText, new RegExp(`sha256=${'e'.repeat(64)}`));
+  assert.match(allText, /bytes=128/);
+  assert.match(allText, new RegExp(`sha256=${'f'.repeat(64)}`));
+  assert.match(allText, /https:\/\/erp\.example\.com\/invoices\?view=1/);
+  assert.match(allText, /files=\["\/tmp\/invoice\.pdf","\/tmp\/backup\.csv"\]/);
+  assert.match(allText, /inner:Runtime\.evaluate/);
+  assert.match(allText, /session:sid:0123456789abcdef/);
+  assert.match(allText, /oversized/);
+  assert.match(allText, /bytes=70000/);
+  assert.match(allText, /unparsed/);
+  assert.match(allText, /bytes=42/);
+  assert.match(allText, /session:beef01/);
+  assert.match(allText, /depth limited/);
+  assert.match(allText, /session:drv1/);
+  assert.match(allText, /live control/);
+
+  // Key filter keeps all 8 key CDP commands (7 non-live + 1 live) and excludes routine Input.dispatchMouseEvent
+  await page.locator('[data-act="ba-filter"][data-filter="key"]').click();
+  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 8);
+  const keyMethods = await page.locator('#ba-list .ba-card[data-kind="cdp"] code').allTextContents();
+  assert.ok(!keyMethods.includes('Input.dispatchMouseEvent'), 'routine non-live CDP command filtered out by Key');
+  for (const m of ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Page.navigate', 'DOM.setFileInputFiles', '_tap.oversized', '_tap.unparsed', 'Target.sendMessageToTarget', 'Input.insertText']) {
+    assert.ok(keyMethods.some(t => t === m), `Key filter must keep ${m}`);
+  }
+
+  // CDP filter shows all 9 again
+  await page.locator('[data-act="ba-filter"][data-filter="cdp"]').click();
+  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 9);
 
   await page.close();
 });

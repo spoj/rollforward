@@ -1500,3 +1500,102 @@ test('website Settings inline edit, Allowed hosts disclosure with Block host and
     assert.equal(await page.locator('#pv a[data-act=logins]').innerText(), 'Manage logins & websites →');
   } finally { await page.close(); }
 });
+
+test('Series Settings preserves expired m365 and databricks credentials across Save, Set up ->, and inline Sign in again while New task unticks them', async () => {
+  const { page, requests, responses, series } = await openWebsiteTicks();
+  try {
+    const logins = responses['/logins'] as Array<{ id: string; name: string; kind: string; since: string; expired: boolean; missing: string[]; offers: { id: string; name: string }[] }>;
+    const m365 = logins.find(l => l.id === 'm365')!;
+    m365.expired = true;
+    logins.push({
+      id: 'adb',
+      name: 'Databricks adb',
+      kind: 'databricks',
+      since: '',
+      expired: true,
+      missing: [],
+      offers: [{ id: 'adb:adb-1.azuredatabricks.net/wh1', name: 'Warehouse Finance' }],
+    });
+
+    // 1. New task (preserveExpired = false) keeps expired m365 and databricks unticked even when passed in initial selection
+    await page.evaluate(() => openStart('New task: series credentials', 'Start', () => {}, '', ['m365:mail', 'm365:files', 'adb:adb-1.azuredatabricks.net/wh1', 'web:expired']));
+    assert.equal(await page.isChecked('#pv details.tgroup .tickall'), false);
+    assert.equal(await page.locator('#pv details.tgroup').getAttribute('open'), null);
+    assert.equal(await page.isChecked('#pv input.tick[value="m365:mail"]'), false);
+    assert.equal(await page.isChecked('#pv input.tick[value="m365:files"]'), false);
+    assert.equal(await page.isChecked('#pv input.tick[value="adb:adb-1.azuredatabricks.net/wh1"]'), false);
+    await page.click('#pv [data-act=unpv]');
+
+    // 2. Series Settings with partial expired m365 + expired databricks + expired approved website
+    Object.assign(series, {
+      consent: {
+        ...series.consent,
+        logins: ['m365:mail', 'adb:adb-1.azuredatabricks.net/wh1', 'web:expired'],
+        autonomous: true,
+      },
+    });
+    await page.evaluate(async () => { await refresh(); await openSeriesSettings(); });
+    assert.notEqual(await page.locator('#pv details.tgroup').getAttribute('open'), null, 'partial expired m365 expands .tgroup');
+    assert.equal(await page.isChecked('#pv details.tgroup .tickall'), false);
+    assert.equal(await page.isChecked('#pv input.tick[value="m365:mail"]'), true);
+    assert.equal(await page.isChecked('#pv input.tick[value="m365:files"]'), false);
+    assert.equal(await page.isChecked('#pv input.tick[value="adb:adb-1.azuredatabricks.net/wh1"]'), true);
+    assert.equal(await page.isChecked('#pv input.tick[value="web:expired"]'), true);
+
+    // Clicking Set up -> preserves expired m365 and databricks across setup and return
+    const missing = page.locator('#pv .tickrow:has(input[value="web:missing"])');
+    await missing.locator('[data-act=info]').click();
+    await missing.locator('[data-act=website-setup]').click();
+    await page.waitForSelector('#pv details[data-shown="web:missing"][open]');
+    await page.click('#pv [data-act=unpv]');
+    assert.notEqual(await page.locator('#pv details.tgroup').getAttribute('open'), null);
+    assert.equal(await page.isChecked('#pv input.tick[value="m365:mail"]'), true);
+    assert.equal(await page.isChecked('#pv input.tick[value="adb:adb-1.azuredatabricks.net/wh1"]'), true);
+
+    // Clicking inline Sign in again (data-return="series") preserves expired m365 and databricks across renewal and return
+    await page.route('**/logins/web/expired', r => r.fulfill({ json: { id: 'reauth-series', expires: new Date(Date.now() + 600_000).toISOString() } }));
+    await page.route('**/signins/reauth-series', r => {
+      if (r.request().method() === 'POST') logins.find(l => l.id === 'web:expired')!.expired = false;
+      return r.fulfill({ json: {} });
+    });
+    await page.click('#pv .tickrow:has(input[value="web:expired"]) [data-act=web-signin]');
+    await page.click('#pv [data-act=signin-save]');
+    await page.waitForFunction(() => pv?.settings?.kind === 'series');
+    assert.notEqual(await page.locator('#pv details.tgroup').getAttribute('open'), null);
+    assert.equal(await page.isChecked('#pv input.tick[value="m365:mail"]'), true);
+    assert.equal(await page.isChecked('#pv input.tick[value="adb:adb-1.azuredatabricks.net/wh1"]'), true);
+    assert.equal(await page.isChecked('#pv input.tick[value="web:expired"]'), true);
+
+    // Save series credentials submits all preserved expired m365 and databricks offers
+    await page.click('#pv [data-act=series-credentials]');
+    await page.waitForSelector('#pv .saved:text-is("Saved")');
+    const saves = requests.filter(r => r.path === '/api/series/s1/credentials' && r.method === 'PUT');
+    assert.deepEqual(saves.at(-1)!.body, {
+      logins: ['m365:mail', 'adb:adb-1.azuredatabricks.net/wh1', 'web:expired'],
+      autonomous: true,
+      expectedEpoch: 1,
+    });
+
+    // 3. Series Settings with ALL expired m365 offers ticked keeps .tickall checked and submits all m365 offers
+    Object.assign(series, {
+      consent: {
+        ...series.consent,
+        logins: ['m365:mail', 'm365:files', 'adb:adb-1.azuredatabricks.net/wh1'],
+        autonomous: false,
+      },
+    });
+    await page.evaluate(async () => { await refresh(); await openSeriesSettings(); });
+    assert.equal(await page.isChecked('#pv details.tgroup .tickall'), true, 'full expired m365 selection checks .tickall');
+    assert.equal(await page.isChecked('#pv input.tick[value="m365:mail"]'), true);
+    assert.equal(await page.isChecked('#pv input.tick[value="m365:files"]'), true);
+    assert.equal(await page.isChecked('#pv input.tick[value="adb:adb-1.azuredatabricks.net/wh1"]'), true);
+    await page.click('#pv [data-act=series-credentials]');
+    await page.waitForSelector('#pv .saved:text-is("Saved")');
+    const fullSaves = requests.filter(r => r.path === '/api/series/s1/credentials' && r.method === 'PUT');
+    assert.deepEqual(fullSaves.at(-1)!.body, {
+      logins: ['m365:mail', 'm365:files', 'adb:adb-1.azuredatabricks.net/wh1'],
+      autonomous: false,
+      expectedEpoch: 1,
+    });
+  } finally { await page.close(); }
+});
