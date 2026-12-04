@@ -300,6 +300,8 @@ test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -
   const actData = await viewActivity(id, 0) as any;
   assert.equal(actData.writeCount, 1);
   assert.equal(actData.events.length, 1);
+  await viewActivity(id, { httpAfter: 2, cdpAfter: 3 });
+  assert.match(activityRequests.at(-1) ?? '', /httpAfter=2&cdpAfter=3$/);
   activity404 = true;
   await assert.rejects(() => viewActivity(id, 0), (e: any) => e.status === 404);
   activity404 = false;

@@ -180,9 +180,21 @@ export async function probeCapabilities(): Promise<BrowserCapabilities> {
   return caps;
 }
 
-export async function viewActivity(id: string, after = 0): Promise<unknown> {
+export async function viewActivity(id: string, query?: number | { after?: number; httpAfter?: number; cdpAfter?: number }): Promise<unknown> {
+  const qs = new URLSearchParams();
+  if (typeof query === 'number') {
+    qs.set('after', String(Math.max(0, Math.floor(query))));
+  } else if (query) {
+    if (query.httpAfter !== undefined) qs.set('httpAfter', String(Math.max(0, Math.floor(query.httpAfter))));
+    if (query.cdpAfter !== undefined) qs.set('cdpAfter', String(Math.max(0, Math.floor(query.cdpAfter))));
+    if (query.after !== undefined && query.httpAfter === undefined && query.cdpAfter === undefined) {
+      qs.set('after', String(Math.max(0, Math.floor(query.after))));
+    }
+  } else {
+    qs.set('after', '0');
+  }
   try {
-    return await browserJson('GET', `/sessions/${id}/view/activity?after=${Math.max(0, Math.floor(after))}`, undefined, 5_000);
+    return await browserJson('GET', `/sessions/${id}/view/activity?${qs.toString()}`, undefined, 5_000);
   } catch (e) {
     const upstreamStatus = e instanceof HttpError ? e.upstreamStatus : undefined;
     if (upstreamStatus === 404 || upstreamStatus === 410) throw new HttpError(404, 'activity hud not available');

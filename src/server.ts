@@ -2750,8 +2750,10 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/runs\/\w+\/[a-z0-9-]+\/view\/activity$/.test(url.pathname) && req.method === 'GET') {
       const [, , id, site] = url.pathname.split('/');
-      const after = Number(url.searchParams.get('after') ?? '0') || 0;
-      const data = await viewActivity(watched(me, id, site).id, after);
+      const num = (k: string) => { const v = url.searchParams.get(k); return v !== null ? Number(v) || 0 : undefined; };
+      const httpAfter = num('httpAfter'), cdpAfter = num('cdpAfter');
+      const query = (httpAfter !== undefined || cdpAfter !== undefined) ? { httpAfter, cdpAfter } : (num('after') ?? 0);
+      const data = await viewActivity(watched(me, id, site).id, query);
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(data));
     }
     // Saved, a login may be kept alive, by those granted keepalive; or thrown away.
