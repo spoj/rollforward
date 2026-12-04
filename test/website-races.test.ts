@@ -513,7 +513,7 @@ test('concurrent route change or website replacement rejects pending internal, a
   hostPuts.length = 0;
   sessionDeletes.length = 0;
   await allowHost(admin, 'intralive', '10.9.8.18', email);
-  assert.deepEqual(hostPuts.filter(p => p.path === `/sessions/${liveId}/hosts`).map(p => p.hosts), [['10.9.8.17', '10.9.8.18']]);
+  assert.equal(hostPuts.filter(p => p.path === `/sessions/${liveId}/hosts`).length, 0, 'allowHost does not push hosts to open sign-in sessions');
   const corruptDir = personDir('corrupt@company.test');
   mkdirSync(corruptDir, { recursive: true });
   writeFileSync(join(corruptDir, 'websites.json'), '{not-json');

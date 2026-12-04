@@ -635,6 +635,11 @@ function logIndex() {
 }
 // The last a login expired, not yet left, for a runner.
 const lastExpired = (login, runner) => logIndex().expiredLast.get(`${login}\n${runner}`);
+const willAutoResume = e => {
+  if (!data?.owner?.consent?.autonomous) return false;
+  const run = e.run && logIndex().runFirst.get(e.run);
+  return Boolean((e.authority ?? run?.authority)?.autonomous);
+};
 // The entry a cN names: entry N is the log's Nth (data.log[seq - 1], as crefs read it).
 const commentAt = c => { const e = data.log[Number(c?.slice(1)) - 1]; return e && `c${e.seq}` === c ? e : undefined; };
 
@@ -820,7 +825,7 @@ function logText(e) {
     resolve: () => `${w} resolved a thread${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
     react: () => `${w} ${e.up === null ? 'took back a reaction' : e.up ? 'gave a thumbs up' : 'gave a thumbs down'} on ${e.on ? `comment c${e.on}` : 'the instance'}`,
     wake: () => `${data.standing[e.seq] === 'note' ? `${person(e.from)} would wake it: a note${data.doc.status === 'open' ? ` for ${who(data.owner.by)}` : ''}` : `Woken${e.from ? ` by ${who(e.from)}` : ''}`}${[e.reason, e.text].filter(Boolean).map(t => `<div class="d">${esc(t)}</div>`).join('')}`,
-    expired: () => e.left ? `${who(e.runner)} has left: Microsoft no longer signs them in, so a manager must explicitly transfer the whole series` : `Waiting for ${who(e.runner)} ${e.login === 'openrouter' ? 'to save another OpenRouter key, or stop using their own, out of credits' : `to sign in to ${esc(e.name ?? (e.login === 'm365' ? 'Microsoft 365' : e.login))} again`}${data.owner.by === me.email && (data.held ?? []).includes(e.login) && e === lastExpired(e.login, me.email) ? `<div>${signInHtml(e.login, e.name ?? e.login)}</div>` : ''}`,
+    expired: () => e.left ? `${who(e.runner)} has left: Microsoft no longer signs them in, so a manager must explicitly transfer the whole series` : `${willAutoResume(e) ? 'Waiting for' : 'Needs'} ${who(e.runner)} ${e.login === 'openrouter' ? 'to save another OpenRouter key, or stop using their own, out of credits' : `to sign in to ${esc(e.name ?? (e.login === 'm365' ? 'Microsoft 365' : e.login))} again`}${willAutoResume(e) ? '' : '; then the owner comments or wakes the instance to resume'}${data.owner.by === me.email && (data.held ?? []).includes(e.login) && e === lastExpired(e.login, me.email) ? `<div>${signInHtml(e.login, e.name ?? e.login, 'needs')}</div>` : ''}`,
     takeover: () => `${w} took over from ${who(e.from)}${e.logins?.length ? `<div class="d">Logins: ${esc(e.logins.join(', '))}</div>` : ''}`,
     assign: () => `${w} ${e.to === e.by ? 'took over' : `assigned it to ${who(e.to)}`} from ${who(e.from)}${e.logins?.length ? `<div class="d">Logins: ${esc(e.logins.join(', '))}</div>` : ''}`,
     promote: () => `${w} made it a series, ${esc(e.series)}`,
@@ -861,7 +866,7 @@ function renderNeeds() {
       : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + '</div>').join('')
     + (data?.noteNotices ?? []).map(n => noteNoticeHtml(cur.s, n)).join('')
     + (cur?.s ? ownershipHtml(cur.w, cur.s) : '')
-    + held.map(e => `<div><b>Login</b><span>${e.login === 'openrouter' ? 'Your OpenRouter key is out of credits' : `Your ${esc(e.name)} login has expired`}: this instance waits for it</span>${signInHtml(e.login, e.name)}</div>`).join('');
+    + held.map(e => `<div><b>Login</b><span>${e.login === 'openrouter' ? 'Your OpenRouter key is out of credits' : `Your ${esc(e.name)} login has expired`}: ${willAutoResume(e) ? 'this instance resumes automatically once you save a new one' : 'sign in again, then comment or wake this instance to resume'}</span>${signInHtml(e.login, e.name, 'needs')}</div>`).join('');
   $('#needs').hidden = !h;
   put($('#needs'), h);
   // A closed instance is read with the outcomes it took since (including legacy corrections and abandon entries).
@@ -1380,16 +1385,26 @@ function renderPv() {
   // Your account's dialog: Logins and Tokens, as tabs.
   const account = [['logins', 'Logins'], ['tokens', 'Tokens']], mine = account.some(([k]) => k === pv.settings?.kind);
   d.className = 'pv' + (pv.settings ? ' small' : '') + (mine || ['workspace', 'waiting'].includes(pv.settings?.kind) ? ' wide' : '');
+  // Keep a live sign-in iframe intact while saving or displaying an inline error; replace only once the sign-in expires or succeeds.
+  if (pv.signin && !pv.signinSaved && !pv.signinExpired && d.open && d.dataset.signin === pv.signin && d.querySelector('.pvb iframe')) {
+    const saveBtn = d.querySelector('[data-act=signin-save]'), cancelBtn = d.querySelector('[data-act=unpv]'), statusEl = d.querySelector('#signin-status'), errEl = d.querySelector('#pvn');
+    if (saveBtn) { saveBtn.disabled = !!pv.saving; saveBtn.textContent = pv.saving ? 'Saving…' : pv.vpn ? 'Connect' : 'Save login'; }
+    if (cancelBtn) { cancelBtn.disabled = !!pv.saving; }
+    if (statusEl) { statusEl.textContent = pv.saving ? 'Saving login…' : ''; }
+    if (errEl) { errEl.textContent = pv.signinError ?? ''; }
+    return;
+  }
+  const keepCapMs = Date.now() + 7 * 864e5 - 120_000, keepMax = localInput(new Date(keepCapMs));
   let h = `<div class="pvh"><b>${esc(pv.title)}</b><span class="saved"></span>${pv.sheets && /\.(xlsx|xlsm|xls|csv)$/i.test(pv.was ?? '') ? `<button class="btn ${pv.cmp ? 'sel' : ''}" data-act="compare">${pv.cmp ? `Changes since ${esc(fname(pv.was))}` : 'Compare with previous'}</button>` : ''}${(pv.att ?? pv).doc ? '<button class="btn" data-act="layout">Exact layout</button>' : ''}${pv.download ? `<a class="btn" href="${pv.download}">Download</a>` : ''}${pv.signin ? `<button class="btn primary" data-act="signin-save"${pv.signinExpired || pv.saving ? ' disabled' : ''}>${pv.saving ? 'Saving…' : pv.vpn ? 'Connect' : 'Save login'}</button>` : ''}<button class="btn${pv.signin && !pv.signinExpired ? '' : ' primary'}" data-act="unpv"${pv.saving ? ' disabled' : ''}>${pv.signin && !pv.signinExpired ? 'Cancel' : 'Close'}</button></div>`;
   if (mine) h += `<div class="pvtabs">${account.map(([k, name]) => `<button class="tab ${pv.settings.kind === k ? 'sel' : ''}" data-act="${k}">${name}</button>`).join('')}</div>`;
   if (pv.att) h += `<div class="sub" style="padding:8px 14px"><a data-act="attachment-back">\u2190 ${esc(pv.title)}</a> \u00b7 ${esc(pv.att.title)}</div>` + previewBody(pv.att);
   else if (pv.browserAudit) h += `<div class="pvb">${browserAuditHtml(pv.browserAudit)}</div>`;
   else if (pv.path) h += previewBody(pv);
   else if (pv.guide) h += '<div class="pvb"><iframe src="/guide" title="User guide" style="width:100%;height:100%;border:0"></iframe></div>';
-  else if (pv.saving) h += '<div class="pvb"><div class="empty" role="status">Saving login…</div></div>';
+  else if (pv.saving && !pv.signin) h += '<div class="pvb"><div class="empty" role="status">Saving login…</div></div>';
   else if (pv.signinSaved) h += '<div class="pvb"><div class="empty" role="status">Login saved. Close this and open Logins again.</div></div>';
   else if (pv.signin) h += pv.signinExpired ? '<div class="pvb"><div class="empty" role="status">Sign-in expired. Close this and sign in again.</div></div>'
-    : `<div class="sub" style="padding:8px 14px">Sign in as you always do, then ${pv.vpn ? 'Connect' : 'Save login'}. Only you see this browser. It closes in <b id="signin-clock"></b>.${!pv.vpn && me.can.includes('keepalive') ? `<label style="display:block;margin-top:6px"><input type="checkbox" id="keep"${pv.keep ? ' checked' : ''}> Keep the login alive until <input type="datetime-local" id="keep-until" value="${esc(pv.keepUntil ?? localInput(Date.now() + 7 * 864e5))}" max="${localInput(Date.now() + 7 * 864e5)}">, a week at most: the server opens the site every few minutes, so runs while you're away find you signed in.</label>` : ''}</div><div class="pvb"><iframe src="/signins/${pv.signin}/view?drive" title="${esc(pv.title)}" style="width:100%;height:100%;border:0"></iframe></div>`;
+    : `<div class="sub" style="padding:8px 14px">Sign in as you always do, then ${pv.vpn ? 'Connect' : 'Save login'}. Only you see this browser. It closes in <b id="signin-clock"></b>. <span id="signin-status" role="status">${pv.saving ? 'Saving login…' : ''}</span>${!pv.vpn && me.can.includes('keepalive') ? `<label style="display:block;margin-top:6px"><input type="checkbox" id="keep"${pv.keep ? ' checked' : ''}> Keep the login alive until <input type="datetime-local" id="keep-until" value="${esc(pv.keepUntil ?? keepMax)}" max="${keepMax}">, a week at most: the server opens the site every few minutes, so runs while you're away find you signed in.</label>` : ''}</div><div class="pvb"><iframe src="/signins/${pv.signin}/view?drive" title="${esc(pv.title)}" style="width:100%;height:100%;border:0"></iframe></div>`;
   else if (pv.settings?.kind === 'tokens') h += `<div class="pvb vl">${tokensHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'logins') h += `<div class="pvb vl">${loginsHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'wakes') h += `<div class="pvb vl">${wakesHtml(cur.i.id, cur.i.wakes, false)}</div>`;
@@ -1417,8 +1432,9 @@ function renderPv() {
   }
   // Drawn again as it is, as live updates redraw Waiting on you, the dialog stays scrolled where its reader left it.
   const key = `${pv.title}\n${pv.settings?.kind ?? ''}\n${pv.path ?? ''}`, scrolls = d.open && d.dataset.key === key ? [...d.querySelectorAll('.pvb')].map(b => [b.scrollTop, b.scrollLeft]) : [];
-  d.innerHTML = h + `<div class="pvn${pv.signin ? ' err' : ''}" id="pvn"${pv.signin ? ' role="alert"' : ''}></div>`;
+  d.innerHTML = h + `<div class="pvn${pv.signin ? ' err' : ''}" id="pvn"${pv.signin ? ' role="alert"' : ''}>${pv.signin && pv.signinError ? esc(pv.signinError) : ''}</div>`;
   d.dataset.key = key;
+  d.dataset.signin = pv.signin ?? '';
   d.querySelectorAll('.pvb').forEach((b, i) => { if (scrolls[i]) [b.scrollTop, b.scrollLeft] = scrolls[i]; });
   if (pv.settings?.kind === 'workspace' ? cur.w.archived : pv.settings?.kind === 'series' && archived()) {
     d.querySelector('.pvb').insertAdjacentHTML('afterbegin', '<div class="sub">Archived · read-only</div>');
@@ -1430,6 +1446,14 @@ function renderPv() {
   if ((pv.att ?? pv).pdf) watchPages(d, pv.att ?? pv);
 }
 
+function grantRowHtml(g) {
+  const w = tree.find(x => x.id === g.workspace), ws = g.workspaceName ?? w?.name ?? g.workspace, pending = g.state === 'pending', mine = g.person === me.email, manage = me.role === 'admin' || w?.manage;
+  const c = g.profile ?? g.check, why = g.adminWhy || (c?.category === 'general' ? 'This is a general-purpose website.' : c?.risk === 'high' ? 'The website is high risk.' : ''), adminOnly = g.adminOnly ?? !!why;
+  const approver = adminOnly || !w?.owners?.length ? 'an admin' : new Intl.ListFormat('en').format(w.owners.map(nameOf));
+  const status = pending ? `Waiting on ${esc(approver)}` : `Approved${g.use ? ` · ${plural(g.use.runs, 'run')}` : ''}`;
+  const btn = pending && mine ? `<button class="quiet" data-act="grant-revoke" data-id="${esc(g.id)}">Withdraw</button>` : !pending && (manage || mine) ? `<button class="quiet" data-act="grant-revoke" data-id="${esc(g.id)}">${mine ? 'Stop using' : 'Revoke'}</button>` : '';
+  return `<div class="lsub" data-grant="${esc(g.id)}" title="${esc(g.reason || '')}"><span class="sub"><a href="#/${esc(g.workspace)}">${esc(ws)}</a> · ${status}${pending && adminOnly ? ' · Only an admin can approve' : ''}</span>${btn}</div>`;
+}
 function grantHtml(g, cls = 'website', showCheckError = true) {
   const w = tree.find(w => w.id === g.workspace), ws = g.workspaceName ?? w?.name ?? g.workspace, pending = g.state === 'pending', mine = g.person === me.email, manage = me.role === 'admin' || w?.manage;
   const c = g.profile ?? g.check, flags = (g.flags ?? c?.flags ?? []).filter(f => !c?.error || ![c.error, `the website profile could not be checked: ${c.error}`, `The old check failed: ${c.error}`].includes(f)), what = c?.what ?? c?.summary;
@@ -1472,7 +1496,7 @@ function startsHtml(s) {
   const schedList = schedules.length ? `<div class="sub">Pending schedules that will run with autonomous on (${schedules.length}):<ul>${schedules.map(fmtSched).join('')}</ul></div>` : '';
   return ownershipHtml(cur.w, s) + `<div>Series owner: ${s.owner ? person(s.owner) : 'not selected'}. The owner's acts and answers to the agent's named asks start runs under the owner's current consent. Other collaborators' words are notes.</div>`
     + ((mine || cur.w.manage) ? '<div class="row2"><button class="btn" data-act="series-owner">Transfer whole series…</button></div>' : '')
-    + (mine ? `<h3>Series credentials</h3><div class="sub">Every instance may use the selected credentials. New logins are never added automatically. Saving an empty selection explicitly allows work with no credentials. Removing a credential stops live runs using it; schedules use the current selection when they fire.</div>${ticksHtml(s.logins, pv.on ?? s.consent?.logins ?? [], cur.w)}<label><input type="checkbox" id="autonomous" ${(pv.autonomous ?? s.consent?.autonomous) ? 'checked' : ''}> Allow scheduled and autonomous runs</label>${schedList}<div class="consent">Save explicitly consents to this series-wide selection. Scheduled and autonomous runs are opt-in.</div><button class="btn primary" data-act="series-credentials">Save series credentials</button>`
+    + (mine ? `<h3>Series credentials</h3><div class="sub">Every instance may use the selected credentials. New logins are never added automatically. Saving an empty selection explicitly allows work with no credentials. Removing a credential stops live runs using it; schedules use the current selection when they fire.</div>${ticksHtml(s.logins, pv.on ?? s.consent?.logins ?? [], cur.w, 'pv', true)}<label><input type="checkbox" id="autonomous" ${(pv.autonomous ?? s.consent?.autonomous) ? 'checked' : ''}> Allow scheduled and autonomous runs</label>${schedList}<div class="consent">Save explicitly consents to this series-wide selection. Scheduled and autonomous runs are opt-in.</div><button class="btn primary" data-act="series-credentials">Save series credentials</button>`
       : `<div class="sub">${s.consent ? `Series credentials: ${s.consent.logins.length} credentials; autonomous runs ${s.consent.autonomous ? 'allowed' : 'not allowed'}.` : 'No execution consent: the owner must explicitly select credentials, including none.'}</div>`);
 }
 
@@ -1648,21 +1672,39 @@ function loginsHtml(s) {
   if (sites.length && shown('web')) h += sites.map(([n, w]) => {
       const l = mine(`web:${n}`), gs = s.grants.filter(g => g.person === me.email && g.site === n && ['pending', 'approved'].includes(g.state));
       const free = tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id));
-      const key = `web:${n}`, c = w.profile, flags = [...c?.flags ?? [], ...gs.flatMap(g => g.flags ?? [])];
-      return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(n)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(new URL(w.url).hostname)} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}${w.checking ? ' · checking' : !c ? ' · not checked' : c.error ? ' · check failed' : flags.length || c.risk === 'high' || c.category === 'general' || gs.some(g => g.adminOnly) ? ' · warning' : ''}</span></summary><div class="website-body"><div class="sub">${esc(w.url)}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${l.keepalive > new Date().toISOString() ? `, kept alive until ${esc(when(l.keepalive))}` : ''}`}` : ''}</div>${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
-        + `<div data-site-profile="${esc(n)}"><div class="sub" data-site-check="${esc(n)}" role="status"${!w.checking && c && !c.error ? ' hidden' : ''}>${w.checking ? 'Checking website…' : c?.error ? `Website check failed: ${esc(c.error)}` : !c ? 'Website not checked.' : ''}</div>`
-        + (!gs.length ? (c && !c.error ? `<div class="sub">${esc(c.what)} · ${esc(c.category)} · ${esc(c.risk)} risk</div>` : '')
-          + (flags.length ? `<div class="sub">Flags: ${esc(flags.join('; '))}</div>` : '') : '') + '</div>'
+      const key = `web:${n}`, c = w.profile, rawFlags = [...c?.flags ?? [], ...gs.flatMap(g => g.flags ?? [])];
+      const checkErrs = [c?.error, ...gs.flatMap(g => [g.profile?.error, g.check?.error])].filter(Boolean);
+      const redunFlags = new Set(checkErrs.flatMap(er => [er, `the website profile could not be checked: ${er}`, `The old check failed: ${er}`]));
+      const flags = [...new Set(rawFlags.filter(f => !redunFlags.has(f)))];
+      const canKeep = me.can.includes('keepalive') && gs.some(g => g.state === 'approved');
+      const keepText = l && !l.expired && l.keepalive > new Date().toISOString() ? (canKeep ? `, kept alive until ${esc(when(l.keepalive))}` : me.can.includes('keepalive') ? ', keepalive paused until workspace access is approved' : ', keepalive paused (requires keepalive access)') : '';
+      const nonPass = Object.entries(w.checks ?? {}).filter(([h, ch]) => ['refused', 'high', 'internal'].includes(ch.verdict) && !w.hosts.includes(h));
+      const checkBadge = w.checking ? ' · checking' : c?.error ? ' · check failed' : !c ? (l ? ' · not checked' : '') : flags.length || c.risk === 'high' || c.category === 'general' || gs.some(g => g.adminOnly) ? ' · warning' : '';
+      return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(n)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(new URL(w.url).hostname)} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}${checkBadge}</span></summary><div class="website-body"><div class="sub">${esc(w.url)}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${keepText}`}` : ''}</div>${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
+        + (l && !l.expired && l.resigninHint ? `<div class="sub">${esc(l.resigninHint)}</div>` : '')
+        + `<div data-site-profile="${esc(n)}"><div class="sub" data-site-check="${esc(n)}" role="status"${!w.checking && (!c || !c.error) && (c || !l) ? ' hidden' : ''}${c?.error ? ` title="${esc(c.error)}"` : ''}>${w.checking ? 'Checking website…' : c?.error ? `Automatic safety check unavailable \u2014 an admin can still approve workspace access <details class="site-err-detail"><summary>Details</summary><span class="sub" title="${esc(c.error)}">${esc(c.error)}</span></details>` : l && !c ? 'Website not checked.' : ''}</div>`
+        + (c && !c.error ? `<div class="sub">${esc(c.what)} · ${esc(c.category)} · ${esc(c.risk)} risk</div>` : '')
+        + (flags.length ? `<div class="sub">Flags: ${esc(flags.join('; '))}</div>` : '') + '</div>'
         + `${w.header ? `<input type="password" id="hdr-${esc(n)}" placeholder="${l ? `New ${esc(w.header)}, if any` : `Your ${esc(w.header)}`}" autocomplete="off" style="display:block;width:100%;margin-top:6px">` : ''}<div class="row2">`
         + `<button class="btn" data-act="web-signin" data-id="${esc(n)}" data-name="${esc(n)}">${l ? 'Sign in again' : 'Sign in'}</button>${l ? signOut(l.id) : ''}`
         + `<button class="quiet" data-act="site-remove" data-id="${esc(n)}">Remove</button></div>`
-        + w.hosts.map(x => `<div class="lsub"><span class="sub">Reaches ${esc(x)}${w.checks?.[x]?.verdict === 'pass' ? `: ${esc(w.checks[x].why)}` : ''}</span><button class="quiet" data-act="host-remove" data-site="${esc(n)}" data-host="${esc(x)}">Remove</button></div>`).join('')
-        + gs.map(g => grantHtml(g, 'lsub', !c?.error || (g.profile ?? g.check)?.error !== c.error)).join('')
+        + `<details class="website-settings" data-shown="site-settings:${esc(n)}" ${shown(`site-settings:${n}`) ? 'open' : ''}><summary>Settings</summary><div class="opts" style="margin-top:6px">`
+        + `<label class="sub">Portal URL (same host) <input type="text" id="site-url-${esc(n)}" value="${esc(w.url)}"></label>`
+        + `<label class="sub">Keepalive page <input type="text" id="site-keep-${esc(n)}" value="${esc(w.keepalive ?? '')}" placeholder="${esc(w.url)} (optional)"></label>`
+        + `<label class="sub">Check every <input type="text" id="site-every-${esc(n)}" value="${esc(w.every ? `${w.every}m` : '')}" placeholder="10m or 1h (optional)"></label>`
+        + `<label class="sub">Sign-in header <input type="text" id="site-hdr-${esc(n)}" value="${esc(w.header ?? '')}" placeholder="Header, if any (e.g. x-bot-token)"></label>`
+        + `<div class="row2"><button class="btn" data-act="site-save" data-id="${esc(n)}">Save settings</button></div><div class="err" id="site-err-${esc(n)}" role="alert"></div></div></details>`
+        + (w.hosts.length || nonPass.length ? `<details class="site-hosts" data-shown="site-hosts:${esc(n)}" ${shown(`site-hosts:${n}`) ? 'open' : ''}><summary>Allowed hosts (${w.hosts.length})</summary>`
+          + w.hosts.map(x => `<div class="lsub"><span class="sub">Reaches ${esc(x)}${w.checks?.[x]?.verdict === 'pass' ? `: ${esc(w.checks[x].why)}` : ''}</span><button class="quiet" data-act="host-remove" data-site="${esc(n)}" data-host="${esc(x)}">Block host</button></div>`).join('')
+          + nonPass.map(([x, ch]) => `<div class="lsub"><span class="sub">${esc(ch.verdict === 'internal' ? 'Internal' : ch.verdict === 'high' ? 'High-risk' : 'Blocked')}: ${esc(x)} — ${esc(ch.why)}</span></div>`).join('')
+          + '</details>' : '')
+        + gs.map(g => grantRowHtml(g)).join('')
         + (l && !l.expired && free.length ? `<div class="row2"><select>${free.map(x => `<option value="${esc(x.id)}" ${pv.website === n && pv.workspace === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
           + `<input type="text" placeholder="What runs there use it for" style="flex:1"><button class="btn" data-act="grant-ask" data-id="${esc(n)}">Ask to use</button></div>` : '') + '</div></details>';
     }).join('');
-  if (me.browsers && shown('web')) h += `<details class="website" data-shown="site-add" ${shown('site-add') ? 'open' : ''}><summary>Add website <span class="info"><button type="button" class="quiet" data-act="info" aria-label="About adding a website" aria-describedby="site-add-info" popovertarget="site-add-info">ⓘ</button><span class="about" role="note" tabindex="0" id="site-add-info" popover>Give it a name, the https address where you sign in and, if its sign-in needs a header its pages never send, such as x-bot-token, that header's name, whose value you give as you sign in. Sign-in opens a browser briefly; the server checks which other hosts its pages need for runs.</span></span></summary><div class="website-body">`
-    + '<div class="row2"><input type="text" id="site-name" placeholder="Name" style="width:30%"><input type="text" id="site-url" placeholder="https://… where you sign in" style="flex:1"><input type="text" id="site-header" placeholder="Header, if any" style="width:20%"><button class="btn" data-act="site-add">Add</button></div></div></details>';
+  if (me.browsers && shown('web')) h += `<details class="website" data-shown="site-add" ${shown('site-add') ? 'open' : ''}><summary>Add website <span class="info"><button type="button" class="quiet" data-act="info" aria-label="About adding a website" aria-describedby="site-add-info" popovertarget="site-add-info">ⓘ</button><span class="about" role="note" tabindex="0" id="site-add-info" popover>Give it a name, the https address where you sign in and, under Advanced if its sign-in needs a header its pages never send, such as x-bot-token, that header's name, whose value you give as you sign in. Sign-in opens a browser briefly; the server checks which other hosts its pages need for runs.</span></span></summary><div class="website-body">`
+    + `<div class="row2"><input type="text" id="site-name" placeholder="Name" style="width:30%"><input type="text" id="site-url" placeholder="https://… portal address (not a logout link)" style="flex:1"><button class="btn" data-act="site-add">Add</button></div>`
+    + `<details class="sub" data-shown="site-add-adv" ${shown('site-add-adv') ? 'open' : ''} style="margin-top:6px"><summary>Advanced</summary><div class="row2" style="margin-top:6px"><input type="text" id="site-header" placeholder="Header, if any (e.g. x-bot-token)" style="flex:1"></div></details></div></details>`;
   if (me.can.includes('vpn')) {
     h += `<section class="vpn" aria-label="VPN trial"><h3>VPN · Trial</h3><div class="sub">Connect to reach websites on the client's network. Only your websites set to use that VPN go through it.</div>`;
     if (s.vpn.error === undefined) h += s.vpn.rows.map(v => `<div class="vpn-row" data-vpn="${esc(v.name)}"><span><b>${esc(v.name)}</b><span class="sub">${esc(v.gateway)}</span><span class="sub">${v.connected ? `Connected since ${esc(when(v.since))}` : 'Disconnected'}${v.error ? ` · ${esc(v.error)}` : ''}</span></span>`
@@ -1680,21 +1722,25 @@ function loginsHtml(s) {
 // The owner's explicitly selected series credentials, by kind:
 // Microsoft 365's sources fold under a tick of its own, unless some are ticked and some not, and an expired login is flagged, its
 // ticks off. Website ticks need an approved grant in workspace w; asking belongs under Logins, Websites.
-function ticksHtml(logins, on = [], w, scope = 'pv') {
+function ticksHtml(logins, on = [], w, scope = 'pv', preserveExpired = false) {
   const n = l => l.expired ? 0 : l.offers.filter(o => on.includes(o.id)).length, tick = (l, o) => {
     if (l.kind !== 'website') return `<label><input type="checkbox" class="tick" value="${esc(o.id)}" ${on.includes(o.id) && !l.expired ? 'checked' : ''}> ${esc(o.name)}${l.expired ? ' <span class="q">expired</span>' : ''}</label>`;
     const gs = w.grants.filter(g => g.person === me.email && g.site === l.id.slice(4)), g = gs.find(g => g.state === 'approved') ?? gs.find(g => g.state === 'pending') ?? gs.at(-1);
-    const blocked = g?.state !== 'approved', disabled = l.expired || blocked, state = blocked ? `grant ${g?.state ?? 'required'}` : '';
+    const blocked = g?.state !== 'approved', keptExpired = preserveExpired && !blocked && l.expired && on.includes(o.id), disabled = blocked || (l.expired && !keptExpired), state = blocked ? `grant ${g?.state ?? 'required'}` : '';
     const why = l.expired ? 'Login expired. Sign in again under Logins → Websites.' : blocked ? `Runs in ${w.name} need an approved grant to use ${o.name}.` : '';
     const next = g?.state === 'pending' ? ` You asked ${when(g.at)}; it waits on ${g.adminOnly || !w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}`}.` : blocked ? ` Ask in setup. Approval: ${g?.adminOnly || !w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}, or an admin if required`}.` : '';
-    const info = `tick-info-${scope}-${o.id}`;
+    const info = `tick-info-${scope}-${o.id}`, site = l.id.slice(4);
+    const setupLink = `<a href="#/${esc(w.id)}" data-act="website-setup" data-id="${esc(site)}" data-ws="${esc(w.id)}">`;
     return `<div class="tickrow"><label><input type="checkbox" class="tick" value="${esc(o.id)}" ${disabled ? `disabled aria-describedby="${esc(info)}"` : on.includes(o.id) ? 'checked' : ''}> ${esc(o.name)}</label>`
-      + (disabled ? `<span class="sub">${l.expired ? 'expired' : ''}${l.expired && state ? ' · ' : ''}${esc(state)}</span> <span class="info"><button type="button" class="quiet" data-act="info" aria-label="About ${esc(o.name)} access in ${esc(w.name)}" aria-describedby="${esc(info)}" popovertarget="${esc(info)}">ⓘ</button><span class="about" role="note" tabindex="0" id="${esc(info)}" popover>${esc(why + (blocked ? ` ${state[0].toUpperCase() + state.slice(1)}.` : '') + next)} <a href="#/${esc(w.id)}" data-act="website-setup" data-id="${esc(l.id.slice(4))}" data-ws="${esc(w.id)}">Logins → Websites</a></span></span>` : '') + '</div>';
+      + (blocked || l.expired ? `<span class="sub">${l.expired ? 'expired' : ''}${l.expired && state ? ' · ' : ''}${esc(state)}</span> `
+        + (blocked ? `${setupLink}Set up \u2192</a> ` : `<button type="button" class="quiet inline-cta" data-act="web-signin" data-id="${esc(site)}" data-name="${esc(o.name)}" data-return="series">Sign in again</button> `)
+        + `<span class="info"><button type="button" class="quiet" data-act="info" aria-label="About ${esc(o.name)} access in ${esc(w.name)}" aria-describedby="${esc(info)}" popovertarget="${esc(info)}">ⓘ</button><span class="about" role="note" tabindex="0" id="${esc(info)}" popover>${esc(why + (blocked ? ` ${state[0].toUpperCase() + state.slice(1)}.` : '') + next)}${blocked ? ' Set up under Logins \u2192 Websites.' : ` ${setupLink}Logins \u2192 Websites</a>`}</span></span>` : '') + '</div>';
   };
   const h = [['m365', ''], ['databricks', 'Databricks'], ['service', 'Services'], ['website', 'Websites']].map(([kind, name]) => logins.filter(l => l.kind === kind && l.offers.length).map(l => kind === 'm365'
     ? `<details class="tgroup" ${n(l) && n(l) < l.offers.length ? 'open' : ''}><summary><label><input type="checkbox" class="tickall" ${n(l) === l.offers.length ? 'checked' : ''}> ${esc(l.name)}${l.expired ? ' <span class="q">expired</span>' : ''}</label><span class="sub">${l.offers.length} source${l.offers.length === 1 ? '' : 's'}</span></summary>${l.offers.map(o => tick(l, o)).join('')}</details>`
     : `<div class="tkind"><span class="sub">${name}</span>${l.offers.map(o => tick(l, o)).join('')}</div>`).join('')).join('');
-  return h || '<div class="sub">You have no logins yet; add them under <a data-act="logins">Logins</a>. The agent can still work with the files people bring.</div>';
+  return (h ? `${h}<div class="sub"><a data-act="logins">Manage logins &amp; websites \u2192</a></div>`
+    : '<div class="sub">You have no logins yet; add them under <a data-act="logins">Manage logins &amp; websites \u2192</a>. The agent can still work with the files people bring.</div>');
 }
 const ticked = () => [...document.querySelectorAll('#pv input.tick:checked:enabled')].map(i => i.value);
 
@@ -1706,10 +1752,10 @@ function startHtml(s) {
 }
 
 // Signing in again, from wherever a login is said to have expired: Microsoft's own page, or a website's live browser.
-const signInHtml = (id, name) => id === 'openrouter' ? '<button class="btn" data-act="logins">Your model key</button>'
+const signInHtml = (id, name, returnTo = '') => id === 'openrouter' ? '<button class="btn" data-act="logins">Your model key</button>'
   : id === 'entra' ? '<a class="btn" href="/auth/login">Sign in again</a>'
   : !id.startsWith('web:') ? `<a class="btn" href="/logins/${enc(id)}/connect">Sign in again</a>`
-  : `<button class="btn" data-act="web-signin" data-id="${esc(id.slice(4))}" data-name="${esc(name)}">Sign in again</button>`;
+  : `<button class="btn" data-act="web-signin" data-id="${esc(id.slice(4))}" data-name="${esc(name)}"${returnTo ? ` data-return="${esc(returnTo)}"` : ''}>Sign in again</button>`;
 
 function ownershipHtml(w, s) {
   if (!s.ownerUnavailable || archived(w, s)) return '';
@@ -1747,10 +1793,12 @@ function waiting() {
     const i = s?.instances.find(i => i.id === r.inst);
     const loc = w && s && i ? at(w, s, i) : `<a href="#/${esc(r.inst)}">${esc(r.path ?? r.inst)}</a>`;
     out.push(`<div class="wt">${loc}: run ${r.run}'s browser on ${r.login === me.email ? '' : `${person(r.login)}'s `}${esc(r.site)} was refused`
-      + ` <span class="creds">${esc(r.host)}${r.count > 1 ? ` <span class="sub">${r.count}\u00D7</span>` : ''}${r.why ? ` <span class="sub">${esc(r.why)}</span>` : ''} <a data-act="allow-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Allow</a> \u00b7 <a data-act="refuse-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Keep blocked</a></span></div>`);
+      + ` <code>${esc(r.host)}</code>${r.count > 1 ? ` <span class="sub">${r.count}\u00D7</span>` : ''}${r.why ? ` <span class="sub">${esc(r.why)}</span>` : ''}`
+      + ` <div class="row2"><button class="btn" data-act="allow-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.verdict ? ` data-verdict="${esc(r.verdict)}"` : ''}${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Allow host</button>`
+      + `<button class="quiet" data-act="refuse-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Keep blocked</button></div></div>`);
   }
   for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) out.push(grantHtml(g, 'wt'));
-  out.push(...expired.map(l => `<div class="wt">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}. ${signInHtml(l.id, l.name)}</div>`));
+  out.push(...expired.map(l => `<div class="wt">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}. ${signInHtml(l.id, l.name, 'waiting')}</div>`));
   const actionable = out.length, fyi = openNotices.length + settledNotices.length;
   const settledHtml = settledNotices.length ? `<div class="wt-head"><span class="sub">Settled notes (${settledNotices.length})</span><button class="quiet" data-act="note-dismiss-all">Dismiss all</button></div>` + settledNotices.join('') : '';
   return { html: out.join('') + openNotices.join('') + settledHtml, count: actionable + fyi, actionable, fyi };
@@ -1773,7 +1821,8 @@ async function openLogins(savedSignIn, website) {
     me.can.includes('vpn') ? api('/vpns').then(rows => ({ rows }), e => ({ error: e.message })) : null]);
   if (n !== accountOpens || pv !== before || pv?.saving && pv !== savedSignIn || website && !sites[website]) return;
   const logins = applyLogins(mine);
-  pv = { title: 'Logins', shown: pv?.shown ?? [], back: pv?.back, website: pv?.website, workspace: pv?.workspace, settings: { kind: 'logins', logins, connections, grants, sites, vpn } };
+  const shown = pv?.shown ?? ((me.browsers || Object.keys(sites).length) ? ['web'] : []);
+  pv = { title: 'Logins', shown, back: pv?.back, website: pv?.website, workspace: pv?.workspace, settings: { kind: 'logins', logins, connections, grants, sites, vpn } };
   if (pv.back) pv.back.settings.logins = logins;
   renderPv();
   return pv;
@@ -1968,7 +2017,7 @@ document.addEventListener('pointerover', ev => { const button = ev.target.closes
 document.addEventListener('focusin', ev => { const button = ev.target.closest('[data-act=info]'); if (button) showInfo(button); });
 
 document.addEventListener('click', async ev => {
-  if (ev.target.closest('.info')) ev.preventDefault();
+  if (ev.target.closest('.info, [data-act=website-setup]')) ev.preventDefault();
   if (!ev.target.closest('#sorter')) $('#sorter').open = false;
   if (!ev.target.closest('#user') && $('#user')) $('#user').open = false;
   if (!ev.target.closest('#side, [data-act=menu]') || ev.target.closest('#side a')) $('#side').classList.remove('open');
@@ -2522,6 +2571,11 @@ async function onAct(act, el) {
   }
   if (act === 'web-signin' || act === 'vpn-signin' && me.can.includes('vpn')) {
     const before = pv, vpn = act === 'vpn-signin', header = document.getElementById(`hdr-${el.dataset.id}`)?.value ?? '';
+    const returnTo = el.dataset.return || (before?.settings?.kind === 'waiting' ? 'waiting' : undefined);
+    if (!vpn && returnTo === 'series' && before?.settings) {
+      if (before.settings.kind === 'start') Object.assign(before.settings, { label: $('#slabel')?.value, on: ticked(), autonomous: $('#autonomous').checked });
+      if (before.settings.kind === 'series') Object.assign(before, { on: ticked(), autonomous: $('#autonomous').checked });
+    }
     let r;
     try {
       r = await api(vpn ? `/vpns/${enc(el.dataset.id)}/signins` : `/logins/web/${enc(el.dataset.id)}`, { method: 'POST', body: vpn ? undefined : JSON.stringify({ header }) });
@@ -2535,7 +2589,9 @@ async function onAct(act, el) {
       return;
     }
     if (before?.back && before.settings?.kind === 'logins') before.back.settings.logins = before.settings.logins;
-    const p = pv = { title: `Sign in to ${vpn ? `${el.dataset.id} VPN` : el.dataset.name}`, signin: r.id, expires: r.expires, vpn, back: before?.back, website: before?.website, workspace: before?.workspace, shown: before?.shown ?? [] };
+    const prevLogin = !vpn && (before?.settings?.logins ?? myLogins).find(l => l.id === `web:${el.dataset.id}`);
+    const back = returnTo === 'series' && !before?.back && ['series', 'start'].includes(before?.settings?.kind) ? before : before?.back;
+    const p = pv = { title: `Sign in to ${vpn ? `${el.dataset.id} VPN` : el.dataset.name}`, signin: r.id, expires: r.expires, vpn, keep: !vpn && Boolean(prevLogin?.keepalive), returnTo, back, website: before?.website, workspace: before?.workspace, shown: before?.shown ?? [] };
     renderPv();
     while (pv === p && p.signin) {
       if (p.saving) {
@@ -2553,7 +2609,20 @@ async function onAct(act, el) {
     }
   }
   if (act === 'allow-host') {
-    await api(`/logins/web/${enc(el.dataset.site)}/hosts?person=${enc(el.dataset.person)}`, { method: 'POST', body: JSON.stringify({ host: el.dataset.host, ...(el.dataset.rev && { siteRev: el.dataset.rev }) }) });
+    const matched = refused.find(r => r.site === el.dataset.site && r.host === el.dataset.host && r.login === el.dataset.person);
+    const isInternal = el.dataset.verdict === 'internal' || matched?.verdict === 'internal' || /internal address/i.test(matched?.why ?? '');
+    const postAllow = () => api(`/logins/web/${enc(el.dataset.site)}/hosts?person=${enc(el.dataset.person)}`, { method: 'POST', body: JSON.stringify({ host: el.dataset.host, ...(el.dataset.rev && { siteRev: el.dataset.rev }) }) });
+    if (isInternal) {
+      if (!await ask({
+        title: `Allow internal host ${el.dataset.host}?`,
+        text: `Allows this exact internal host (${el.dataset.host}) for all users' websites in .rf/internal.json (any user's portal will be able to reach ${el.dataset.host}, not only ${el.dataset.site}).`,
+        ok: 'Allow for all users',
+        kind: 'danger',
+        act: postAllow,
+      })) return;
+    } else {
+      await postAllow();
+    }
     await refresh();
     renderPv();
   }
@@ -2563,9 +2632,29 @@ async function onAct(act, el) {
     renderPv();
   }
   if (act === 'site-add') {
-    await api('/logins/sites', { method: 'POST', body: JSON.stringify({ name: $('#site-name').value.trim(), url: $('#site-url').value.trim(), header: $('#site-header').value.trim() || undefined }) });
+    const name = $('#site-name').value.trim();
+    await api('/logins/sites', { method: 'POST', body: JSON.stringify({ name, url: $('#site-url').value.trim(), header: $('#site-header')?.value.trim() || undefined }) });
     pv.settings.sites = await api('/logins/sites');
+    pv.shown = [...new Set([...(pv.shown ?? []).filter(x => x !== 'site-add' && x !== 'site-add-adv'), 'web', `web:${name}`])];
     renderPv();
+  }
+  if (act === 'site-save') {
+    const id = el.dataset.id, p = pv, errEl = document.getElementById(`site-err-${id}`);
+    if (errEl) errEl.textContent = '';
+    const url = document.getElementById(`site-url-${id}`).value.trim();
+    const keepalive = document.getElementById(`site-keep-${id}`).value.trim();
+    const every = document.getElementById(`site-every-${id}`).value.trim();
+    const header = document.getElementById(`site-hdr-${id}`).value.trim();
+    try {
+      await api(`/logins/sites/${enc(id)}`, { method: 'PATCH', body: JSON.stringify({ url, keepalive, every, header }) });
+      if (pv !== p) return;
+      p.settings.sites = await api('/logins/sites');
+      renderPv();
+      saved();
+    } catch (e) {
+      if (pv !== p || !errEl) throw e;
+      errEl.textContent = e.message;
+    }
   }
   // Asked only from the Logins page, in the workspace chosen.
   if (act === 'grant-ask') {
@@ -2584,7 +2673,24 @@ async function onAct(act, el) {
     else renderPv();
   }
   if (act === 'grant-revoke') {
-    await api(`/grants/${el.dataset.id}`, { method: 'DELETE' });
+    const allGrants = pv?.settings?.kind === 'logins' ? pv.settings.grants : tree.flatMap(w => w.grants);
+    const g = allGrants.find(x => x.id === el.dataset.id);
+    const liveMine = g ? allGrants.filter(x => x.person === me.email && x.site === g.site && (x.state === 'pending' || x.state === 'approved')) : [];
+    const signedIn = pv?.settings?.kind === 'logins' ? pv.settings.logins.some(l => l.id === `web:${g?.site}`) : true;
+    const isLastMine = g && g.person === me.email && liveMine.length === 1 && liveMine[0].id === g.id && signedIn;
+    const doRevoke = () => api(`/grants/${el.dataset.id}`, { method: 'DELETE' });
+    if (isLastMine) {
+      const action = g.state === 'pending' ? 'Withdraw' : 'Stop using';
+      if (!await ask({
+        title: `${action} ${g.site} access?`,
+        text: 'This is your last live grant for this website, so removing it also signs you out of it.',
+        ok: action,
+        kind: 'danger',
+        act: doRevoke,
+      })) return;
+    } else {
+      await doRevoke();
+    }
     await refresh();
     if (pv.settings.kind === 'workspace') openWorkspaceSettings();
     else if (pv.settings.kind === 'logins') await openLogins();
@@ -2600,24 +2706,61 @@ async function onAct(act, el) {
     Object.assign(p.settings, { sites, grants });
     renderPv();
   }
-  if (act === 'host-remove' && await ask({ title: `Remove ${el.dataset.host}?`, text: `${el.dataset.site}'s runs no longer reach it, and the server's check won't let them again. Only an admin can allow it again.`, ok: 'Remove', kind: 'danger',
+  if (act === 'host-remove' && await ask({ title: `Block ${el.dataset.host}?`, text: `${el.dataset.site}'s runs no longer reach it, and the server's check won't let them again. Only an admin can allow it again.`, ok: 'Block host', kind: 'danger',
     act: () => api(`/logins/web/${enc(el.dataset.site)}/hosts/${enc(el.dataset.host)}`, { method: 'DELETE' }) })) {
     pv.settings.sites = await api('/logins/sites');
     renderPv();
   }
   if (act === 'signin-save') {
     const p = pv, keep = $('#keep')?.checked, keepUntil = $('#keep-until')?.value, body = p.vpn ? undefined : JSON.stringify({ keepalive: keep ? new Date(keepUntil) : undefined });
-    if (!p.vpn) { Object.assign(p, { saving: true, keep, keepUntil }); renderPv(); }
+    if (!p.vpn) { Object.assign(p, { saving: true, keep, keepUntil, signinError: '' }); renderPv(); }
     try {
       await api(`/signins/${p.signin}`, { method: 'POST', body });
-      if (!p.vpn) { p.signinSaved = true; delete p.signin; toast('Login saved', 'ok'); }
-      if (pv === p) await openLogins(p);
+      if (!p.vpn) { p.signinSaved = true; delete p.signin; delete p.signinError; toast('Login saved', 'ok'); }
     } catch (e) {
-      if (!p.vpn || pv !== p) throw e;
+      if (!p.vpn) {
+        p.saving = false;
+        p.signinError = e.message;
+        if (pv === p) renderPv();
+        return;
+      }
+      if (pv !== p) throw e;
       $('#pvn').textContent = e.message;
+      return;
+    }
+    try {
+      if (pv !== p) return;
+      if (p.returnTo === 'waiting') {
+        await refresh();
+        if (pv === p) {
+          pv = { title: 'Waiting on you', settings: { kind: 'waiting' } };
+          renderPv();
+        }
+        return;
+      }
+      if (p.returnTo === 'needs') {
+        await refresh();
+        if (pv === p) {
+          const auto = cur?.i && data?.owner?.consent?.autonomous;
+          toast(`Login saved${auto ? ' — instance resumes automatically' : ' — comment or wake the instance to resume'}`, 'ok');
+          pv = null;
+          renderPv();
+        }
+        return;
+      }
+      if (p.returnTo === 'series' && p.back) {
+        await refresh();
+        if (pv === p) {
+          p.back.settings.logins = myLogins;
+          pv = p.back;
+          renderPv();
+        }
+        return;
+      }
+      await openLogins(p);
     } finally {
       p.saving = false;
-      if (!p.vpn && pv === p) renderPv();
+      if (!p.vpn && pv === p && p.signinSaved) renderPv();
     }
   }
   if (act === 'vpn-disconnect' && me.can.includes('vpn')) {

@@ -87,8 +87,8 @@ rf sites [--json]                 your websites, each with its address and the o
 rf site add NAME URL [--header NAME]   a website of your own, by a NAME you choose, whose sign-in starts at URL, which you
                                   sign in to on the page; --header names a header its sign-in needs that its pages never
                                   send, such as x-bot-token, whose value you give as you sign in
-rf site set NAME [--header NAME] [--keepalive PAGE] [--every 10m] [--writeback false]${vpn ? ' [--via VPN]' : ''}
-                                  your website NAME: a header its sign-in needs that its pages never send, such as
+rf site set NAME [--url URL] [--header NAME] [--keepalive PAGE] [--every 10m] [--writeback false]${vpn ? ' [--via VPN]' : ''}
+                                  your website NAME: a same-host https start URL, a header its sign-in needs that its pages never send, such as
                                   x-bot-token, or '' to clear, whose value you give as you sign in, the page a login kept alive loads, by
                                   address or path, else its address, and how often, 10m unless given, and whether a run's
                                   browser writes its state back; admins set --internal true|false, with --person EMAIL for
@@ -1004,10 +1004,23 @@ else if (cmd === 'comment' && args.length < 2) {
 } else if (cmd === 'logins' && !args.length) {
   const all = await get('/logins');
   if (flags.json) console.log(JSON.stringify(all, null, 1));
-  else for (const l of all) {
-    console.log(`${l.id}  ${l.name}  ${l.expired ? `expired: sign in again at ${url}/#logins` : `${l.kind === 'key' ? 'saved' : l.kind === 'service' ? 'connected' : 'signed in'} since ${when(l.since)}`}${l.kind === 'key' ? (l.enabled ? ', in use' : ', not in use') : ''}${l.keepalive > new Date().toISOString() ? `, kept alive until ${when(l.keepalive)}` : ''}${l.missing.length ? `, missing ${l.missing.join(', ')}` : ''}`);
-    // A website's login offers itself alone.
-    for (const o of l.offers.filter(o => o.id !== l.id)) console.log(`  offers ${o.id}  ${o.name}`);
+  else {
+    const nowIso = new Date().toISOString();
+    const needKeep = all.some((l: any) => l.keepalive > nowIso);
+    const [me, grantsList] = needKeep ? await Promise.all([get('/me'), get('/grants')]) : [null, []];
+    for (const l of all) {
+      let keepNote = '';
+      if (l.keepalive > nowIso) {
+        const canKeep = Boolean(me?.can?.includes('keepalive'));
+        const hasApproved = l.kind === 'website' && grantsList.some((g: any) => g.person === me.email && g.site === l.id.slice(4) && g.state === 'approved');
+        keepNote = canKeep && hasApproved ? `, kept alive until ${when(l.keepalive)}`
+          : canKeep ? ', keepalive paused until workspace access is approved'
+          : ', keepalive paused (requires keepalive access)';
+      }
+      console.log(`${l.id}  ${l.name}  ${l.expired ? `expired: sign in again at ${url}/#logins` : `${l.kind === 'key' ? 'saved' : l.kind === 'service' ? 'connected' : 'signed in'} since ${when(l.since)}`}${l.kind === 'key' ? (l.enabled ? ', in use' : ', not in use') : ''}${keepNote}${l.missing.length ? `, missing ${l.missing.join(', ')}` : ''}`);
+      // A website's login offers itself alone.
+      for (const o of l.offers.filter(o => o.id !== l.id)) console.log(`  offers ${o.id}  ${o.name}`);
+    }
   }
 } else if (cmd === 'logins' && ['offer', 'unoffer', 'allow', 'refuse', 'disallow'].includes(args[0]) && args.length === 3) {
   const [what, login, x] = args, at = `/logins/${encodeURIComponent(login)}`;

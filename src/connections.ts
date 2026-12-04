@@ -18,7 +18,7 @@ import { createDecider } from './decide.ts';
 import { scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
 import { token } from './entra.ts';
-import { lender, loginGeneration, logins, saveLogin, secret, use, type Offer } from './logins.ts';
+import { lender, loginGeneration, logins, resumeCopy, saveLogin, secret, use, type Offer } from './logins.ts';
 import graph from './connections/graph.ts';
 import databricks from './connections/databricks.ts';
 import service, { normalizeServiceUpstreamBase } from './connections/service.ts';
@@ -906,7 +906,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     if (url.origin !== `https://${host}`) throw new HttpError(403, `${host} takes requests for https://${host}, not ${url.origin}`);
     if (method === 'TRACE') throw new HttpError(403, 'a TRACE would echo the credential put in');
     if (link) use(a.inst, a.n, link.offer);
-    if (mine?.expired) throw Object.assign(new HttpError(409, `${runner}'s own OpenRouter key is out of credits: they save another, or stop using it, on the Logins page, and the instance carries on`), { login: 'openrouter', since: loginGeneration(mine) ?? '' });
+    if (mine?.expired) throw Object.assign(new HttpError(409, `${runner}'s own OpenRouter key is out of credits: they save another, or stop using it, on the Logins page${resumeCopy(a.inst, a.n)}`), { login: 'openrouter', since: loginGeneration(mine) ?? '' });
     if (!link && !c && !s) throw new HttpError(403, `${url.origin + sanitizePath(url.pathname)} is no link a connection's answer gave this run`);
     const parsedMethods = parseSemanticMethods(method, req.headers);
     // Gate granted links before policy: allow GET/HEAD on any link, and PUT/DELETE only on upload_session links.

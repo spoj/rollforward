@@ -187,7 +187,7 @@ test("the agent says a website signed it out: its runner's login is marked expir
   saveLogin(alice, erp, '{}');
   const inst = running('2026-12', ['web:erp']), browsers = new Browsers(inst, 1);
   browsers.bySite.set('erp', { id: 'b1', rec: { inst: inst.id, run: 1, site: 'erp', email: alice, since: '', writeback: true, file: 'browser/run 1 erp.jsonl', generation: 0, openIndex: 1, auditV2: true, phase: 'open' }, hasShots: false, conns: 0, internal: [], allowed: [], shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 } });
-  assert.equal(await browsers.expire('erp'), `recorded: erp signed ${alice} out; they sign in to it again on the Logins page, and the instance carries on`);
+  assert.equal(await browsers.expire('erp'), `recorded: erp signed ${alice} out; they sign in to it again on the Logins page; once they do, the owner comments or wakes the instance to resume`);
   assert.equal(logins(alice).find(l => l.id === 'web:erp')!.expired, true);
   assert.deepEqual(inst.log.filter(e => e.op === 'expired').map(e => [e.by, e.run, e.login, e.name, e.runner]), [['server', 1, 'web:erp', 'erp', alice]], 'logged, so the instance carries on once they sign in again');
   assert.equal(browsers.bySite.size, 0);
@@ -395,8 +395,8 @@ test('saving trims to settled hosts before background profiling, keeps reduced e
   assert.equal(w.checks!['cdn.crm.example.com'].verdict, 'pass');
   assert.equal(w.checks!['blocked.example.com'].verdict, 'refused', 'a blocklist beats the own-domain rule and a model pass');
   assert.equal(w.checks!['10.77.88.99'].verdict, 'internal');
-  assert.deepEqual(kept.cookies.map((c: { domain: string }) => c.domain), ['crm.example.com']);
-  assert.deepEqual(kept.origins.map((o: { origin: string }) => o.origin), ['https://crm.example.com']);
+  assert.deepEqual(kept.cookies.map((c: { domain: string }) => c.domain), ['crm.example.com', 'cdn.crm.example.com']);
+  assert.deepEqual(kept.origins.map((o: { origin: string }) => o.origin), ['https://crm.example.com', 'https://cdn.crm.example.com']);
   assert.deepEqual(trace.kinds!['sso.idp.test'], { dest: ['document'], from: ['crm.example.com'] });
   assert.doesNotMatch(JSON.stringify(trace), /private-|secret|https:\/\//);
   assert.doesNotMatch(JSON.stringify(evidence), /private-|secret-cookie|secret-storage|token=|code=/);

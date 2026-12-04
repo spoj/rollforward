@@ -101,11 +101,10 @@ test('website lists use native collapsed disclosures, keep drafts through refres
       ...Object.fromEntries(['wiki', 'payroll', 'expenses', 'archive'].map(name => [name, { url: `https://${name}.example.test/signin/long-path?account=finance`, hosts: [] }])),
     };
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     const ledger = page.locator('details[data-shown="web:ledger"]'), bank = page.locator('details[data-shown="web:bank"]'), add = page.locator('details[data-shown=site-add]');
     assert.equal(await page.locator('#pv details[open]').count(), 0);
-    assert.match(await ledger.locator('summary').innerText(), /ledger ledger\.client\.test · signed in · 1 approved/);
-    assert.match(await bank.locator('summary').innerText(), /bank bank\.test · not signed in · 1 pending · check failed/);
+    assert.match(await ledger.locator('> summary').innerText(), /ledger ledger\.client\.test · signed in · 1 approved/);
+    assert.match(await bank.locator('> summary').innerText(), /bank bank\.test · not signed in · 1 pending · check failed/);
     assert.doesNotMatch((await page.locator('#pv').innerText()), /https:\/\/|Sign in yourself|try again later|What runs there use/);
     assert.equal(await page.locator('#site-name').isVisible(), false);
     const info = page.getByRole('button', { name: 'About website logins', exact: true }), explanation = page.locator('#websites-info');
@@ -130,7 +129,7 @@ test('website lists use native collapsed disclosures, keep drafts through refres
     await info.click();
     await page.click('#pv .pvh b');
     assert.equal(await explanation.isVisible(), false, 'a click outside dismisses');
-    await ledger.locator('summary').focus();
+    await ledger.locator('> summary').focus();
     await page.keyboard.press('Enter');
     assert.equal(await ledger.getAttribute('open'), '');
     const ax = await page.context().newCDPSession(page);
@@ -141,14 +140,15 @@ test('website lists use native collapsed disclosures, keep drafts through refres
     await page.fill('#hdr-ledger', 'private token');
     await page.evaluate(() => refresh());
     assert.equal(await page.inputValue('#hdr-ledger'), 'private token');
-    await bank.locator('summary').click();
-    assert.equal((await bank.innerText()).split(error).length - 1, 1, 'not repeated in Flags or admin-only reasons');
+    await bank.locator('> summary').click();
+    assert.doesNotMatch(await bank.innerText(), new RegExp(error));
+    assert.match(await bank.innerText(), /Automatic safety check unavailable — an admin can still approve workspace access/);
     assert.match(await bank.innerText(), /Owner concern/);
     Object.assign(grants[1], { profile: { error: 'timeout' }, flags: ['the website profile could not be checked: timeout', 'Payment may still be submitted after timeout'], adminWhy: 'the website profile could not be checked: timeout: an admin decides' });
     await page.evaluate(() => openLogins());
     assert.match(await bank.innerText(), /Payment may still be submitted after timeout/, 'distinct warnings mentioning the error survive');
     assert.doesNotMatch(await bank.innerText(), /Flags: the website profile could not be checked/);
-    await bank.locator('summary').click();
+    await bank.locator('> summary').click();
     await page.evaluate(() => renderPv());
     assert.equal(await ledger.getAttribute('open'), '');
     assert.equal(await bank.getAttribute('open'), null);
@@ -159,7 +159,7 @@ test('website lists use native collapsed disclosures, keep drafts through refres
     await page.locator('#site-add-info').click();
     assert.equal(await add.getAttribute('open'), null, 'reading the explanation does not toggle Add website either');
     await page.keyboard.press('Escape');
-    await add.locator('summary').focus();
+    await add.locator('> summary').focus();
     await page.keyboard.press('Space');
     await page.fill('#site-name', 'new bank');
     await page.evaluate(() => refresh());
@@ -176,6 +176,8 @@ test('website lists use native collapsed disclosures, keep drafts through refres
     await page.setViewportSize({ width: 930, height: 559 });
     await page.route('**/grants/g1', r => { grants.splice(0, 1); return r.fulfill({ json: {} }); });
     await ledger.locator('[data-act=grant-revoke]').click();
+    assert.match(await page.locator('#ask').innerText(), /last live grant[\s\S]*signs you out/);
+    await page.click('#ask button:text-is("Stop using")');
     await ledger.locator('[data-act=grant-revoke]').waitFor({ state: 'detached' });
     assert.equal(await ledger.getAttribute('open'), '', 'Stop using leaves the website open');
     await page.route('**/logins/web%3Aledger', r => { responses['/logins'] = []; return r.fulfill({ json: {} }); });
@@ -208,7 +210,6 @@ test('info popovers fit an empty website list, remain hoverable, and Escape dism
   try {
     responses['/logins/sites'] = {};
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     for (const width of [930, 320]) {
       await page.setViewportSize({ width, height: 559 });
       await page.getByRole('button', { name: 'Close', exact: true }).focus();
@@ -234,7 +235,6 @@ test('users and admins without explicit vpn capability neither fetch VPN routes 
     try {
       await page.click('#sidefoot [data-act=logins]');
       await page.waitForSelector('#pv .lline');
-      await page.click('[data-act=logins-show][data-id=web]');
       assert.equal(await page.locator('.vpn, [data-act^="vpn-"], .website-via').count(), 0);
       assert.doesNotMatch(await page.innerText('#pv'), /VPN/);
       await page.click('#pv [data-act=tokens]');
@@ -256,8 +256,6 @@ test('explicitly opted-in users get the trial box only under Logins and a read-o
     assert.match(await page.innerText('.vpn'), /VPN · Trial[\s\S]*client[\s\S]*vpn\.client\.test:10443[\s\S]*Disconnected/);
     assert.equal(await page.locator('[data-act=vpn-signin]').count(), 2);
     assert.equal(await page.locator('[data-act=vpn-disconnect]').count(), 0);
-    assert.equal(await page.locator('.website-via').count(), 0);
-    await page.click('[data-act=logins-show][data-id=web]');
     assert.equal(await page.locator('.website-via').isVisible(), false);
     await page.click('#pv details[data-shown="web:ledger"] > summary');
     assert.equal(await page.textContent('.website-via'), 'Via client VPN');
@@ -522,7 +520,6 @@ test('VPN controls, website via disclosure, and sign-in fit a narrow phone witho
     state.vpns[0].connected = true;
     state.vpns[0].since = since;
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('#pv details[data-shown="web:ledger"] > summary');
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 844 });
@@ -546,7 +543,6 @@ test('regular website sign-in keeps Save login, keepalive, countdown and its ori
   const { page, requests } = await open(['keepalive']);
   try {
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('#pv details[data-shown="web:ledger"] > summary');
     await page.click('[data-act=web-signin]');
     assert.equal(await page.textContent('[data-act=signin-save]'), 'Save login');
@@ -555,7 +551,8 @@ test('regular website sign-in keeps Save login, keepalive, countdown and its ori
     await page.click('[data-act=signin-save]');
     await page.waitForSelector('#pv .lline');
     const saved = requests.find(r => r.path === '/signins/web1' && r.method === 'POST')!.body as { keepalive: string };
-    assert.ok(Math.abs(Date.parse(saved.keepalive) - Date.now() - 7 * 86_400_000) < 120_000);
+    const delta = Date.parse(saved.keepalive) - Date.now() - 7 * 86_400_000;
+    assert.ok(delta <= 0 && delta > -240_000, `keepalive clamped within 4m of 7d: ${delta}`);
     assert.equal(await page.locator('#pv details[data-shown="web:ledger"]').getAttribute('open'), '');
     await page.click('[data-act=web-signin]');
     await page.click('#pv [data-act=unpv]');

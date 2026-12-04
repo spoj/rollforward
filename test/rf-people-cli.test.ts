@@ -1172,6 +1172,62 @@ test('people CLI hardening: --az --resource, --flag=value, login URL/stdin, and 
   }
 });
 
+test('rf site set --url sends same-host URL update and rf logins shows honest keepalive status', async t => {
+  const patches: { url: string; body: any }[] = [];
+  let can: string[] = ['keepalive'];
+  let grants: any[] = [];
+  const srv = createHttpServer(async (req, res) => {
+    const body = await new Promise<string>(ok => {
+      let s = '';
+      req.on('data', d => { s += d; });
+      req.on('end', () => ok(s));
+    });
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/me') return void res.end(JSON.stringify({ email: 'alice@demo.test', name: 'Alice', role: 'user', can, brand: {} }));
+    if (req.url === '/grants') return void res.end(JSON.stringify(grants));
+    if (req.url === '/logins') return void res.end(JSON.stringify([{
+      id: 'web:portal', kind: 'website', name: 'portal', since: '2026-12-01T00:00:00Z',
+      keepalive: '2099-01-01T00:00:00Z', offers: [{ id: 'web:portal', name: 'portal' }], missing: [],
+    }]));
+    if (req.method === 'PATCH' && req.url === '/logins/sites/portal') {
+      patches.push({ url: req.url, body: JSON.parse(body) });
+      return void res.end('"ok"');
+    }
+    res.statusCode = 404; res.end('not found');
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  const home = join(tmp, 'home-site-url-cli');
+  mkdirSync(join(home, '.config'), { recursive: true });
+  const port = (srv.address() as { port: number }).port;
+  writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({ url: `http://127.0.0.1:${port}`, token: 'tok' }));
+
+  const s = await runRf(home, ['site', 'set', 'portal', '--url', 'https://portal.test/jde/E1Menu.maf']);
+  assert.equal(s.code, 0, s.stderr);
+  assert.deepEqual(patches, [{ url: '/logins/sites/portal', body: { url: 'https://portal.test/jde/E1Menu.maf' } }]);
+
+  // keepalive cap present, NO approved grant -> paused
+  const lPaused = await runRf(home, ['logins']);
+  assert.equal(lPaused.code, 0, lPaused.stderr);
+  assert.match(lPaused.stdout, /keepalive paused until workspace access is approved/);
+  assert.doesNotMatch(lPaused.stdout, /kept alive until/);
+
+  // grant for someone else doesn't unlock keepalive for me
+  grants = [{ id: 'g0', person: 'bob@demo.test', site: 'portal', state: 'approved' }];
+  const lOther = await runRf(home, ['logins']);
+  assert.match(lOther.stdout, /keepalive paused until workspace access is approved/);
+
+  // approved grant for me -> active keepalive shown
+  grants = [{ id: 'g1', person: 'alice@demo.test', site: 'portal', state: 'approved' }];
+  const lActive = await runRf(home, ['logins']);
+  assert.match(lActive.stdout, /kept alive until/);
+
+  // no keepalive cap even with approved grant -> paused (requires keepalive access)
+  can = [];
+  const lNoCap = await runRf(home, ['logins']);
+  assert.match(lNoCap.stdout, /keepalive paused \(requires keepalive access\)/);
+});
+
 
 
 

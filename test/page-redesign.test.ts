@@ -139,7 +139,6 @@ test('saving a website sign-in keeps its expanded setup row', async () => {
   const { page } = await open('user');
   try {
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.click('[data-act=web-signin]');
     await page.click('[data-act=signin-save]');
@@ -156,10 +155,9 @@ test('collapsed website rows warn about legacy grant concerns despite a low-risk
   try {
     await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { url: grant.url, hosts: [], profile: grant.profile } } }));
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     const row = page.locator('details[data-shown="web:portal"]');
-    assert.match(await row.locator('summary').innerText(), /warning/);
-    await row.locator('summary').click();
+    assert.match(await row.locator('> summary').innerText(), /warning/);
+    await row.locator('> summary').click();
     assert.match(await row.innerText(), /Can approve payments/);
     assert.match(await row.innerText(), /Only an admin can approve/);
   } finally { await page.close(); }
@@ -172,12 +170,12 @@ test('one website check error is shared by its workspace grants without hiding o
   try {
     await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { url: grant.url, hosts: [], profile: { error } } } }));
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     const row = page.locator('details[data-shown="web:portal"]');
-    await row.locator('summary').click();
-    assert.equal((await row.innerText()).split(error).length - 1, 1);
+    await row.locator('> summary').click();
+    assert.doesNotMatch(await row.innerText(), new RegExp(error));
+    assert.match(await row.innerText(), /Automatic safety check unavailable — an admin can still approve workspace access/);
     assert.match(await row.innerText(), /Can approve payments/);
-    assert.match(await row.innerText(), /Only an admin can approve/);
+    assert.match(await row.innerText(), /Waiting on an admin|Only an admin can approve/);
   } finally { await page.close(); }
 });
 
@@ -188,7 +186,6 @@ test('a sign-in counts down from the server expiry, never asks to allow hosts, a
     await page.clock.install({ time: new Date(now) });
     await page.route('**/logins/web/portal', r => r.fulfill({ json: { id: 's1', expires: new Date(now + 600_000).toISOString() } }));
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     assert.equal(await page.locator('[data-act=host-remove]').count(), 1);
     assert.equal(await page.locator('[data-act=allow-host]').count(), 0);
@@ -218,14 +215,14 @@ test('saving a live sign-in preserves the keepalive choice', async () => {
   const { page, requests } = await open('user');
   try {
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.click('[data-act=web-signin]');
     await page.check('#keep');
     await page.click('[data-act=signin-save]');
     await page.waitForSelector('#pv .lline');
     const saved = requests.find(r => r.path === '/signins/s1' && r.method === 'POST')!.body as { keepalive: string };
-    assert.ok(Math.abs(Date.parse(saved.keepalive) - Date.now() - 7 * 86_400_000) < 120_000);
+    const delta = Date.parse(saved.keepalive) - Date.now() - 7 * 86_400_000;
+    assert.ok(delta <= 0 && delta > -240_000, `keepalive clamped within 4m of 7d: ${delta}`);
   } finally {
     await page.close();
   }
@@ -251,7 +248,6 @@ for (const attempt of ['Cancel', 'Escape', 'backdrop', 'navigation', 'duplicate 
       await r.fulfill({ json: {} });
     });
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.click('[data-act=web-signin]');
     const oldLogins = Promise.withResolvers<void>(), oldSeen = Promise.withResolvers<void>();
@@ -313,7 +309,6 @@ for (const fails of [false, true]) test(`a saved login stays usable while backgr
   try {
     await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { url: 'https://portal.test/start', hosts: [], ...assessment } } }));
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.click('[data-act=web-signin]');
     await page.click('[data-act=signin-save]');
@@ -326,7 +321,7 @@ for (const fails of [false, true]) test(`a saved login stays usable while backgr
     assessment = { checking: false, profile: fails ? { error: 'OpenRouter answered 500' } : grant.profile };
     await page.evaluate(() => refresh());
     assert.equal(await page.getByText('Checking website…', { exact: true }).count(), 0);
-    assert.equal(await page.getByText('Website check failed: OpenRouter answered 500', { exact: true }).count(), fails ? 1 : 0);
+    assert.equal(await page.getByText('Automatic safety check unavailable — an admin can still approve workspace access').count(), fails ? 1 : 0);
     assert.equal(await page.locator('[data-act=signout-login][data-id="web:portal"]').count(), 1);
     await page.keyboard.press('Escape');
     await page.waitForSelector('#pv:not([open])', { state: 'attached' });
@@ -342,7 +337,6 @@ test('assessment refreshes preserve Logins drafts and cannot restore an older Ch
   try {
     await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { ...portal, checking: true } } }));
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.fill('#hdr-portal', 'fake-token-draft');
     await page.click('details[data-shown="site-add"] > summary');
@@ -377,14 +371,14 @@ test('a saved login with a failed model profile shows a website-check warning, n
   try {
     await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { url: 'https://portal.test/start', hosts: [], profile: { error: 'OpenRouter answered 500' } } } }));
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.click('[data-act=web-signin]');
     await page.click('[data-act=signin-save]');
     await page.waitForSelector('#pv .lline');
     assert.match(await page.innerText('#pv'), /1 of 1 signed in/);
     assert.equal(await page.locator('[data-act=signout-login][data-id="web:portal"]').count(), 1);
-    await page.getByText('Website check failed: OpenRouter answered 500', { exact: true }).waitFor({ timeout: 1000 });
+    await page.getByText('Automatic safety check unavailable — an admin can still approve workspace access').waitFor({ timeout: 1000 });
+    assert.equal(await page.getByText('OpenRouter answered 500', { exact: true }).isVisible(), false, 'raw error stays in collapsed detail');
   } finally {
     await page.close();
   }
@@ -398,12 +392,13 @@ test('a rejected website Save reports the error and restores Save and Cancel', a
       bodies.push(r.request().postDataJSON());
       seen.resolve();
       await gate.promise;
-      await r.fulfill(bodies.length === 1 ? { status: 409, body: 'Take control and sign in first, then Save login.' } : { json: {} });
+      await r.fulfill(bodies.length === 1 ? { status: 409, body: 'Sign in to the website first, then click Save login.' } : { json: {} });
     });
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.click('[data-act=web-signin]');
+    await page.waitForSelector('#pv iframe');
+    await page.evaluate(() => { document.querySelector('#pv iframe')!.dataset.liveToken = 'kept'; });
     await page.check('#keep');
     const until = new Date(Date.now() + 86_400_000).toISOString().slice(0, 16);
     await page.fill('#keep-until', until);
@@ -411,7 +406,8 @@ test('a rejected website Save reports the error and restores Save and Cancel', a
     await seen.promise;
     assert.equal(await page.isDisabled('[data-act=unpv]'), true);
     gate.resolve();
-    await page.getByText('Take control and sign in first, then Save login.', { exact: true }).waitFor();
+    await page.locator('#pvn', { hasText: 'Sign in to the website first, then click Save login.' }).waitFor();
+    assert.equal(await page.evaluate(() => document.querySelector('#pv iframe')?.dataset.liveToken), 'kept', 'inline error keeps live iframe mounted');
     assert.equal(await page.isDisabled('[data-act=signin-save]'), false);
     assert.equal(await page.isDisabled('[data-act=unpv]'), false);
     assert.equal(await page.textContent('[data-act=signin-save]'), 'Save login');
@@ -433,7 +429,6 @@ test('Save stays protected while its successful POST waits for Logins to load', 
   try {
     await page.clock.install();
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.click('[data-act=web-signin]');
     await page.route('**/connections', async r => {
@@ -466,7 +461,6 @@ test('a Logins refresh error after Save does not offer to save or cancel a consu
   let cancels = 0;
   try {
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.click('[data-act=web-signin]');
     await page.route('**/signins/s1', r => {
@@ -529,9 +523,8 @@ test('grant cards disclose scope, profile, flags, admin decisions, usage and leg
     await page.click('#pv [data-act=unpv]');
     await page.click('#bar [data-act=menu]');
     await page.click('#sidefoot [data-act=logins]');
-    await page.click('[data-act=logins-show][data-id=web]');
     await page.click('details[data-shown="web:portal"] > summary');
-    assert.match(await page.locator('[data-grant=approved]').innerText(), /Opened in 7 runs · 2 runs wrote · last used/);
+    assert.match(await page.locator('[data-grant=approved]').innerText(), /Finance · Approved · 7 runs/);
     assert.equal(await page.locator('[data-act=allow-host]').count(), 0);
   } finally {
     await page.close();
@@ -699,16 +692,18 @@ test('series credential drafts use the series workspace and filter disabled valu
       { logins: ['drop:AP/', 'web:approved'], autonomous: true, expectedEpoch: 1 });
     Object.assign(series, { consent: { ...series.consent, logins: ['web:missing', 'web:pending', 'web:denied', 'web:revoked', 'web:approved', 'web:expired'], autonomous: true } });
     await page.evaluate(async () => { await refresh(); await openSeriesSettings(); });
-    for (const site of ['missing', 'pending', 'denied', 'revoked', 'expired']) {
+    for (const site of ['missing', 'pending', 'denied', 'revoked']) {
       assert.equal(await page.isDisabled(`#pv input.tick[value="web:${site}"]`), true);
       assert.equal(await page.isChecked(`#pv input.tick[value="web:${site}"]`), false);
     }
+    assert.equal(await page.isDisabled('#pv input.tick[value="web:expired"]'), false, 'already-ticked approved+expired site is preserved in Series credentials');
+    assert.equal(await page.isChecked('#pv input.tick[value="web:expired"]'), true);
     await page.click('#pv .tgroup > summary .sub');
     await page.check('#pv input.tick[value="m365:mail"]');
     await page.click('#pv [data-act=series-credentials]');
     await page.waitForSelector('#pv .saved:text-is("Saved")');
     const saves = requests.filter(r => r.path === '/api/series/s1/credentials' && r.method === 'PUT');
-    assert.deepEqual(saves.at(-1)!.body, { logins: ['m365:mail', 'web:approved'], autonomous: true, expectedEpoch: 1 });
+    assert.deepEqual(saves.at(-1)!.body, { logins: ['m365:mail', 'web:approved', 'web:expired'], autonomous: true, expectedEpoch: 1 });
     Object.assign(series, { consent: { ...series.consent, logins: ['m365:mail', 'web:approved'], autonomous: true } });
     await page.evaluate(async () => { await refresh(); await openSeriesSettings(); });
     await missing.locator('[data-act=info]').click();
@@ -1377,5 +1372,131 @@ test('non-owner sees view-only strip and text-only Reply solely on qualified ans
     await page.evaluate(() => refresh());
     assert.equal(await page.locator('#conv .post[data-seq="2"] > .reply').count(), 0, 'withdrawn ask removes obsolete reply box once not drafting');
     assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa [data-act=reply]').count(), 0);
+  } finally { await page.close(); }
+});
+
+test('Sign in again preserves return context from #needs (with honest autonomous copy) and Waiting on you, and admin Allow confirms global internal hosts', async () => {
+  const { page, series, responses, requests } = await openWebsiteTicks(true);
+  try {
+    const at = series.since;
+    responses['/api/instances/i1/trace'] = [];
+    const detail = responses['/api/instances/i1'] as {
+      log: object[]; owner: { by: string; consent: { autonomous: boolean } }; held?: string[];
+    };
+    detail.owner.consent = { autonomous: false };
+    detail.log.push(
+      { seq: 2, at, by: 'server', op: 'run', run: 1, runner: person, authority: { version: 1, owner: person, epoch: 1, workspace: 'w1', logins: ['web:expired'], autonomous: false } },
+      { seq: 3, at, by: 'server', op: 'expired', run: 1, login: 'web:expired', name: 'expired', runner: person },
+    );
+    detail.held = ['web:expired'];
+    await page.route('**/logins/web/expired', r => r.fulfill({ json: { id: 's-ret', expires: new Date(Date.now() + 600_000).toISOString() } }));
+    await page.route('**/signins/s-ret', r => {
+      if (r.request().method() === 'POST') {
+        (responses['/logins'] as { id: string; expired: boolean }[]).find(l => l.id === 'web:expired')!.expired = false;
+        detail.held = [];
+      }
+      return r.fulfill({ json: {} });
+    });
+
+    await page.evaluate(() => refresh());
+    await page.waitForSelector('#needs:not([hidden])');
+    assert.match(await page.innerText('#needs'), /sign in again, then comment or wake this instance to resume/);
+    await page.click('#lh button:has-text("Audit")');
+    await page.waitForSelector('#audit .e');
+    assert.match(await page.innerText('#audit'), /Needs you to sign in to expired again; then the owner comments or wakes the instance to resume/);
+
+    await page.click('#needs [data-act=web-signin][data-id=expired]');
+    await page.click('#pv [data-act=signin-save]');
+    await page.waitForFunction(() => pv === null);
+    await page.getByText('Login saved — comment or wake the instance to resume').waitFor();
+
+    // Flip expired back on, test autonomous=true + Waiting on you return context
+    (responses['/logins'] as { id: string; expired: boolean }[]).find(l => l.id === 'web:expired')!.expired = true;
+    detail.owner.consent = { autonomous: true };
+    (detail.log[1] as { authority: { autonomous: boolean } }).authority.autonomous = true;
+    detail.held = ['web:expired'];
+    await page.evaluate(() => refresh());
+    assert.match(await page.innerText('#needs'), /this instance resumes automatically once you save a new one/);
+    await page.click('#needs [data-act=web-signin][data-id=expired]');
+    await page.click('#pv [data-act=signin-save]');
+    await page.waitForFunction(() => pv === null);
+    await page.getByText('Login saved — instance resumes automatically').waitFor();
+
+    // Waiting on you return context + global internal host Allow confirmation
+    (responses['/logins'] as { id: string; expired: boolean }[]).find(l => l.id === 'web:expired')!.expired = true;
+    (responses['/me'] as { role: string }).role = 'admin';
+    responses['/api/status'] = {
+      refused: [{ run: 1, login: 'bob@demo.test', site: 'portal', host: 'intra.corp.local', verdict: 'internal', count: 1, inst: 'i1', why: 'It is at an internal address.' }],
+    };
+    await page.route('**/logins/web/portal/hosts?*', r => {
+      responses['/api/status'] = { refused: [] };
+      return r.fulfill({ body: 'ok' });
+    });
+    await page.evaluate(() => refresh());
+    await page.click('[data-act=waiting]');
+    await page.click('#pv [data-act=web-signin][data-id=expired]');
+    await page.click('#pv [data-act=signin-save]');
+    await page.waitForFunction(() => pv?.settings?.kind === 'waiting');
+    assert.equal(await page.textContent('#pv .pvh b'), 'Waiting on you');
+
+    await page.click('[data-act=allow-host][data-host="intra.corp.local"]');
+    assert.match(await page.locator('#ask').innerText(), /Allow internal host intra\.corp\.local\?[\s\S]*all users' websites[\s\S]*\.rf\/internal\.json/);
+    const allowReq = page.waitForRequest(r => r.url().includes('/logins/web/portal/hosts?person=bob%40demo.test') && r.method() === 'POST');
+    await page.click('#ask button:text-is("Allow for all users")');
+    assert.deepEqual((await allowReq).postDataJSON(), { host: 'intra.corp.local' });
+  } finally { await page.close(); }
+});
+
+test('website Settings inline edit, Allowed hosts disclosure with Block host and non-pass checks, and ticksHtml inline setup links', async () => {
+  const { page, responses } = await openWebsiteTicks();
+  try {
+    responses['/logins/sites'] = {
+      portal: {
+        url: 'https://portal.test/login',
+        hosts: ['cdn.portal.test'],
+        keepalive: '/app',
+        every: 15,
+        checks: {
+          'cdn.portal.test': { verdict: 'pass', why: 'Its CDN.' },
+          'tracker.bad.test': { verdict: 'refused', why: 'Advertising tracker.' },
+          'share.risk.test': { verdict: 'high', why: 'Public file host.' },
+          '10.2.3.4': { verdict: 'internal', why: 'Internal subnet.' },
+        },
+        profile: { what: 'Portal.', category: 'company', risk: 'low', flags: [] },
+      },
+    };
+    await page.route('**/logins/sites/portal', async r => {
+      const body = r.request().postDataJSON() as { url?: string };
+      if (body.url?.includes('logout')) return r.fulfill({ status: 400, body: 'url: this looks like a sign-out link' });
+      (responses['/logins/sites'] as any).portal.url = body.url;
+      return r.fulfill({ json: 'ok' });
+    });
+
+    await page.click('#sidefoot [data-act=logins]');
+    await page.click('details[data-shown="web:portal"] > summary');
+    await page.click('details[data-shown="site-hosts:portal"] > summary');
+    const hostsText = await page.locator('details[data-shown="site-hosts:portal"]').innerText();
+    assert.match(hostsText, /Allowed hosts \(1\)/);
+    assert.match(hostsText, /Reaches cdn\.portal\.test: Its CDN\./);
+    assert.equal(await page.locator('details[data-shown="site-hosts:portal"] [data-act=host-remove]').innerText(), 'Block host');
+    assert.match(hostsText, /Blocked: tracker\.bad\.test — Advertising tracker\./);
+    assert.match(hostsText, /High-risk: share\.risk\.test — Public file host\./);
+    assert.match(hostsText, /Internal: 10\.2\.3\.4 — Internal subnet\./);
+
+    await page.click('details[data-shown="site-settings:portal"] > summary');
+    await page.fill('#site-url-portal', 'https://portal.test/logout');
+    await page.click('[data-act=site-save][data-id=portal]');
+    await page.locator('#site-err-portal', { hasText: 'sign-out link' }).waitFor();
+
+    await page.fill('#site-url-portal', 'https://portal.test/jde/E1Menu.maf');
+    await page.click('[data-act=site-save][data-id=portal]');
+    await page.waitForSelector('#pv .saved:text-is("Saved")');
+    assert.match(await page.locator('details[data-shown="web:portal"]').innerText(), /https:\/\/portal\.test\/jde\/E1Menu\.maf/);
+    await page.click('#pv [data-act=unpv]');
+
+    await page.evaluate(() => onAct('new-task', document.createElement('button')));
+    const missingRow = page.locator('#pv .tickrow:has(input[value="web:missing"])');
+    assert.equal(await missingRow.locator('[data-act=website-setup]').innerText(), 'Set up →');
+    assert.equal(await page.locator('#pv a[data-act=logins]').innerText(), 'Manage logins & websites →');
   } finally { await page.close(); }
 });

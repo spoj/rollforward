@@ -626,3 +626,65 @@ test('enrolFlagged streams log.jsonl and skips malformed or torn lines safely', 
     writeJson('users.json', {});
   }
 });
+
+test('addSite and setSite reject sign-out links while setSite allows same-host URL updates without clearing checks or grants', async () => {
+  for (const bad of [
+    'https://portal.vendor.test/logout',
+    'https://portal.vendor.test/auth/signout',
+    'https://portal.vendor.test/app/sign-out',
+    'https://portal.vendor.test/app?jdeowpAction=LOGOUT',
+    'https://portal.vendor.test/app?action=log_out',
+    'https://portal.vendor.test/logoff',
+  ]) {
+    await assert.rejects(addSite(email, 'logoutsite', bad), { status: 400, message: /sign-out link/ });
+  }
+  await addSite(email, 'catalog', 'https://portal.vendor.test/catalog?action=logarithm');
+  assert.equal(websitesOf(email).catalog.url, 'https://portal.vendor.test/catalog?action=logarithm');
+
+  writeJson('users.json', { [email]: { role: 'admin', name: 'Alice' } });
+  const me = { email, name: 'Alice', role: 'admin' as const, groups: [] };
+  changeWebsite(email, 'catalog', {
+    hosts: ['cdn.portal.vendor.test'],
+    profile: { what: 'A catalog.', category: 'vendor', risk: 'low', flags: [] },
+    checks: { 'cdn.portal.vendor.test': { verdict: 'pass', why: 'CDN' } },
+  });
+  await assert.rejects(setSite(me, 'catalog', { url: 'https://portal.vendor.test/logout' }), { status: 400, message: /sign-out link/ });
+  await assert.rejects(setSite(me, 'catalog', { url: 'https://evil.vendor.test/home' }), { status: 400, message: /hostname cannot change/ });
+  await setSite(me, 'catalog', { url: 'https://portal.vendor.test/jde/E1Menu.maf', keepalive: '', every: '' });
+  const updated = websitesOf(email).catalog;
+  assert.equal(updated.url, 'https://portal.vendor.test/jde/E1Menu.maf');
+  assert.deepEqual(updated.hosts, ['cdn.portal.vendor.test']);
+  assert.equal(updated.profile?.what, 'A catalog.');
+  assert.equal(updated.checks?.['cdn.portal.vendor.test']?.verdict, 'pass');
+});
+
+test('endSignIn runs deterministic own-host rules (strictly excluding siblings) before trimming cookies, and hints if background LLM passes extra hosts', async () => {
+  await addSite(email, 'saas', 'https://acme.saas.test/');
+  const id = await startSignIn(email, 'saas', '');
+  log = [
+    { method: 'GET', url: 'https://acme.saas.test/', status: 200, dest: 'document', live: true },
+    { method: 'GET', url: 'https://app.acme.saas.test/home', status: 200, dest: 'document', from: 'https://acme.saas.test/' },
+    { method: 'GET', url: 'https://evil.saas.test/collect', status: 403, blocked: 'host not on the list', from: 'https://acme.saas.test/' },
+    { method: 'GET', url: 'https://partner.other.test/sso', status: 403, blocked: 'host not on the list', from: 'https://acme.saas.test/' },
+  ];
+  state = {
+    cookies: ['acme.saas.test', 'app.acme.saas.test', 'evil.saas.test', 'partner.other.test'].map(domain => ({ domain, name: 's', value: 'v' })),
+    origins: ['acme.saas.test', 'app.acme.saas.test', 'evil.saas.test', 'partner.other.test'].map(h => ({ origin: `https://${h}`, localStorage: [{ name: 'k', value: '1' }] })),
+  };
+  await endSignIn(email, id, true);
+  const keptFirst = JSON.parse(secret(email, 'web:saas'));
+  assert.deepEqual(keptFirst.cookies.map((c: { domain: string }) => c.domain), ['acme.saas.test', 'app.acme.saas.test'], 'first sign-in keeps own-subdomain cookies via deterministic rules');
+  assert.deepEqual(keptFirst.origins.map((o: { origin: string }) => o.origin), ['https://acme.saas.test', 'https://app.acme.saas.test'], 'first sign-in strictly excludes sibling & third-party hosts');
+  assert.equal(websitesOf(email).saas.checks?.['app.acme.saas.test']?.verdict, 'pass');
+  assert.equal(websitesOf(email).saas.checks?.['evil.saas.test'], undefined, 'PSL sibling is not auto-passed in endSignIn');
+
+  for (let i = 0; i < 60 && isCheckingWebsite(email, 'saas'); i++) await new Promise(ok => setTimeout(ok, 10));
+  await new Promise(ok => setTimeout(ok, 20));
+  const loginAfter = logins(email).find(l => l.id === 'web:saas')!;
+  assert.match(loginAfter.resigninHint ?? '', /Additional hosts? allowed after sign-in.*partner\.other\.test/);
+
+  // Re-signing in clears resigninHint once saved again.
+  const id2 = await startSignIn(email, 'saas', '');
+  await endSignIn(email, id2, true);
+  assert.equal(logins(email).find(l => l.id === 'web:saas')!.resigninHint, undefined);
+});

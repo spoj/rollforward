@@ -55,8 +55,8 @@ rf comment --mine [--json]
   Records that you delivered the output ITEM outside: where to, such as "E1, batch 4471" or the mail's recipients, and what
   proves it, such as the document number a website gave, or the Message-ID or the file's id and eTag Microsoft 365 gave.`,
   expired: `rf expired NAME
-  Says the website NAME signed your series owner out, as when it shows its sign-in page: its browser closes, your series owner is asked to
-  sign in again, and the instance carries on once they do.`,
+  Says the website NAME signed your series owner out, as when it shows its sign-in page: its browser closes and your series owner is asked to
+  sign in again; once they do, the instance resumes automatically if autonomous runs are enabled, or waits for the owner to comment or wake it.`,
 };
 const USAGE = `${Object.values(HELP).map(h => h.split('\n  ')[0]).join('\n')}\nrf help COMMAND`;
 const [cmd, ...args] = process.argv.slice(2);

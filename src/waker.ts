@@ -1495,22 +1495,32 @@ export function recover(after?: ReapWait) {
 }
 
 // Whether a login of `who`'s that expired holds an instance's runs: the instance is open and theirs, a run of theirs met it since
-// the last assign, they haven't unticked or stopped using it since, and no sign-in woke it since.
-export function held(inst: Instance, login: string, who: string, ticked = true, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): boolean {
+// the last assign, they haven't unticked or stopped using it since, no sign-in woke it since, and (when checking current state)
+// the login in logins(who) is still expired or missing its ticked offers.
+export function held(inst: Instance, login: string, who: string, ticked = true, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>, checkCurrentLogin = true): boolean {
   if (inst.doc.status !== 'open') return false;
   const r = ownerOf(inst, t, settings);
   if (r.by !== who) return false;
   if (ticked && !['entra', 'openrouter'].includes(login) && !r.logins.some(t => t === login || t.startsWith(`${login}:`))) return false;
-  if (ticked && login === 'openrouter' && !logins(who).find(l => l.id === 'openrouter')?.enabled) return false;
   const hit = inst.log.findLast(e => e.op === 'expired' && !e.left && e.login === login && e.runner === who);
   const run = hit?.run && inst.log.find(e => e.op === 'run' && e.run === hit.run), lease = (hit?.authority ?? (run && run.authority)) as Authority | undefined;
-  return !!hit && !!lease && sameAuthority(inst, lease, t, settings, us) && !inst.log.some(e => e.seq > hit.seq && ((e.op === 'wake' && e.login === login) || standing(inst, e, inst.log.length, t, settings, us)?.starts));
+  if (!hit || !lease || !sameAuthority(inst, lease, t, settings, us) || inst.log.some(e => e.seq > hit.seq && ((e.op === 'wake' && e.login === login) || standing(inst, e, inst.log.length, t, settings, us)?.starts))) return false;
+  if (ticked && login === 'openrouter' && !logins(who).find(l => l.id === 'openrouter')?.enabled) return false;
+  if (checkCurrentLogin && login !== 'entra') {
+    const l = logins(who).find(x => x.id === login);
+    if (login === 'openrouter') {
+      if (!l?.enabled || !l.expired) return false;
+    } else if (l && !l.expired && !r.logins.some(t => (t === login || t.startsWith(`${login}:`)) && !l.offers.some(o => o.id === t))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // An open instance whose run met its runner's expired login carries on when they sign in to it again, or stop using an expired key.
 changes.on('login', (email: string, id: string, name: string) => {
   for (const sid of Object.keys(treeView().series)) for (const inst of instances(sid).filter(i => i.doc.status === 'open' && ownerOf(i).by === email)) {
-    if (!held(inst, id, email, id !== 'openrouter')) continue;
+    if (!held(inst, id, email, id !== 'openrouter', undefined, undefined, undefined, false)) continue;
     const hit = inst.log.findLast(e => e.op === 'expired' && !e.left && e.login === id && e.runner === email)!, run = inst.log.find(e => e.op === 'run' && e.run === hit.run);
     const lease = (hit.authority ?? run?.authority) as Authority;
     const autonomous = !!lease.autonomous && !!ownerOf(inst).consent?.autonomous;

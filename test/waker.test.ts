@@ -1111,3 +1111,42 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   tEnd.series.scap.archived = true;
   saveTree(tEnd);
 });
+
+test('held verifies current login state in logins(who) so re-signed-in logins do not leave stale holds', () => {
+  saveTree({ ...tree(), series: { ...tree().series, sheld: { name: 'HeldCheck', workspace: 'w' } } });
+  mkdirSync(join(tmp, 'series', 'sheld'), { recursive: true });
+  writeJson('grants.json', { erp: { state: 'approved', site: 'erp', person: alice, workspace: 'w' } });
+  saveLogin(alice, { id: 'web:erp', kind: 'website', name: 'erp', since: new Date().toISOString(), offers: [{ id: 'web:erp', name: 'erp' }], expired: true }, '{}');
+  ownSeries('sheld', alice, ['web:erp'], true);
+  const inst = createInstance('sheld', '2026-12', alice);
+  const lease = authority(inst);
+  inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: lease });
+  inst.append('server', 'expired', { run: 1, login: 'web:erp', name: 'erp', runner: alice, authority: lease });
+
+  // Historically held & login still expired -> held is true
+  assert.equal(held(inst, 'web:erp', alice, true), true);
+
+  // If logins.json already reflects a renewed login (without a wake entry yet), current held is false while historical checkCurrentLogin=false is true
+  writeFileSync(join(personDir(alice), 'logins.json'), JSON.stringify([
+    { id: 'web:erp', kind: 'website', name: 'erp', since: new Date().toISOString(), offers: [{ id: 'web:erp', name: 'erp' }], expired: false },
+  ]));
+  assert.equal(held(inst, 'web:erp', alice, true), false, 'current check clears stale hold when login is renewed');
+  assert.equal(held(inst, 'web:erp', alice, true, undefined, undefined, undefined, false), true, 'historical check retains hold when checkCurrentLogin=false');
+
+  // If renewed login lacks the ticked offer, held remains true
+  writeFileSync(join(personDir(alice), 'logins.json'), JSON.stringify([
+    { id: 'web:erp', kind: 'website', name: 'erp', since: new Date().toISOString(), offers: [], expired: false },
+  ]));
+  assert.equal(held(inst, 'web:erp', alice, true), true, 'missing ticked offer keeps hold active');
+
+  // OpenRouter requires enabled && expired for held(openrouter)
+  inst.append('server', 'expired', { run: 1, login: 'openrouter', name: 'OpenRouter', runner: alice, authority: lease });
+  writeFileSync(join(personDir(alice), 'logins.json'), JSON.stringify([
+    { id: 'openrouter', kind: 'key', name: 'OpenRouter', since: new Date().toISOString(), offers: [], enabled: true, expired: true },
+  ]));
+  assert.equal(held(inst, 'openrouter', alice, true), true);
+  writeFileSync(join(personDir(alice), 'logins.json'), JSON.stringify([
+    { id: 'openrouter', kind: 'key', name: 'OpenRouter', since: new Date().toISOString(), offers: [], enabled: true, expired: false },
+  ]));
+  assert.equal(held(inst, 'openrouter', alice, true), false);
+});

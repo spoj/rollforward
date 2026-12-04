@@ -1352,7 +1352,7 @@ test("personal websites are checked after Save, grants reuse the profile without
   assert.deepEqual(await said(await allow('*.co.uk', admin, `?person=${BOB}`)), [400, '*.co.uk: a wildcard stays within one registrable domain, such as *.example.com']);
   assert.deepEqual(await said(await allow('graph.microsoft.com', admin, `?person=${BOB}`)), [400, "graph.microsoft.com is graph's: no website reaches it"]);
   assert.equal((await allow('assets.bobs.example.com', admin, `?person=${BOB}`)).status, 200);
-  assert.deepEqual(told.slice(-2), [`PUT /sessions/${signIn}/hosts {"hosts":[]}`, `POST /sessions/${signIn}/reload `], 'public allowances never enter the open sign-in internal list');
+  assert.equal(told.some(t => t.includes(`/sessions/${signIn}/hosts`) || t.includes(`/sessions/${signIn}/reload`)), false, 'allowHost no longer pushes hosts/reload to open sign-in sessions');
 
   const portalProfile = { what: 'Bobco operates a business portal for its suppliers.', category: 'company', risk: 'low', flags: [] };
   const beforeSave = checks.length;

@@ -385,7 +385,7 @@ function refusedHosts(me: Me) {
     if (!s) siteCache.set(login, s = websitesOf(login));
     return s;
   };
-  const byHost = new Map<string, { login: string; site: string; host: string; count: number; at: string; t: number; run: number; inst: string; path: string; why: string; rev: string }>();
+  const byHost = new Map<string, { login: string; site: string; host: string; verdict: 'high' | 'internal'; count: number; at: string; t: number; run: number; inst: string; path: string; why: string; rev: string }>();
   for (const [wid, w] of Object.entries(t.workspaces)) {
     if (w.archived || !canSee(me, w)) continue;
     for (const [sid, s] of Object.entries(t.series)) {
@@ -400,14 +400,15 @@ function refusedHosts(me: Me) {
           const checks = siteObj.checks ?? {};
           const hosts = unreached(login, site, Object.keys(e.hosts as Record<string, number>)).filter(h => Object.hasOwn(checks, h) && ['high', 'internal'].includes(checks[h].verdict));
           for (const h of hosts) {
-            const n = Math.max(1, Number((e.hosts as Record<string, number>)[h]) || 1), rev = siteIdentity(siteObj);
+            const n = Math.max(1, Number((e.hosts as Record<string, number>)[h]) || 1), rev = siteIdentity(siteObj), verdict = checks[h].verdict as 'high' | 'internal';
             const key = `${login}\0${site}\0${h}`, prev = byHost.get(key);
-            if (!prev) byHost.set(key, { login, site, host: h, count: n, at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}`, why: checks[h].why, rev });
+            if (!prev) byHost.set(key, { login, site, host: h, verdict, count: n, at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}`, why: checks[h].why, rev });
             else {
               prev.count += n;
               if (ts > prev.t || (ts === prev.t && (e.run as number) >= prev.run)) {
                 Object.assign(prev, { at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}` });
               }
+              prev.verdict = verdict;
               prev.why = checks[h].why;
               prev.rev = rev;
             }

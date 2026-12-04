@@ -8,7 +8,7 @@ import { request as httpsRequest } from 'node:https';
 import type { Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { HttpError, instance, openFile, replaceReadOnly, type Instance } from './store.ts';
-import { lender, loginGeneration, logins, personDir, saveLogin, seal, secret, signOut, use, type Trace } from './logins.ts';
+import { lender, loginGeneration, logins, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Trace } from './logins.ts';
 import { getDomain } from 'tldts';
 import { checkHost, covers, except, instanceAuthorityContext, letIn, reached, resolvesInternal, serverCall, setLetIn } from './connections.ts';
 import { answer, model } from './connections/openrouter.ts';
@@ -484,10 +484,30 @@ export async function endUnpermittedSignIns() {
   }
 }
 
+const LOGOUT_URL_RE = /\b(logout|logoff|signout|sign[-_]?out|log[-_]?out)\b/i;
+function assertNotLogoutUrl(raw: string) {
+  const u = URL.parse(raw);
+  if (!u) return;
+  for (const seg of u.pathname.split('/')) {
+    if (!seg) continue;
+    let decoded = seg;
+    try { decoded = decodeURIComponent(seg); } catch {}
+    if (LOGOUT_URL_RE.test(seg) || LOGOUT_URL_RE.test(decoded)) {
+      throw new HttpError(400, 'url: this looks like a sign-out link, which would immediately sign runs out; use the portal address instead');
+    }
+  }
+  for (const [k, v] of u.searchParams) {
+    if (LOGOUT_URL_RE.test(k) || LOGOUT_URL_RE.test(v)) {
+      throw new HttpError(400, 'url: this looks like a sign-out link, which would immediately sign runs out; use the portal address instead');
+    }
+  }
+}
+
 // A website's hosts are checked from its sign-in evidence. An internal address still needs an admin's permission.
 export async function addSite(email: string, name: string, url: string, header = '') {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name === PRINT) throw new HttpError(400, `a website's name is lowercase letters, digits and dashes, and not ${PRINT}, the runs' own print browser`);
   if (!/^https:\/\/[^/]/.test(url) || !URL.canParse(url)) throw new HttpError(400, 'url: an https address, where its sign-in starts');
+  assertNotLogoutUrl(url);
   if (header && !/^[a-z0-9-]+$/i.test(header)) throw new HttpError(400, 'header: the name of a header its sign-in needs, such as x-bot-token');
   await checkHost(new URL(url).hostname, true);
   if (websitesOf(email)[name]) throw new HttpError(409, `you have a website ${name} already: name this one otherwise`);
@@ -495,11 +515,11 @@ export async function addSite(email: string, name: string, url: string, header =
   return { site: name };
 }
 
-// Its person changes the header its sign-in needs, its keepalive page and how often, and whether runs write its state back; admins
+// Its person changes the start URL (same hostname only), the header its sign-in needs, its keepalive page and how often, and whether runs write its state back; admins
 // alone let it reach internal addresses, by exact hosts, as an intranet's need, anyone's: its hosts at internal addresses, its
 // address's among them, every person's websites reach from then on, with no admin again, until an admin sets one at them false.
 export async function setSite(by: Me, name: string, change: Record<string, unknown>, person = by.email, recheck?: () => void, onMutated?: () => void) {
-  const keys = ['header', 'keepalive', 'every', 'writeback', 'internal', 'via'], other = Object.keys(change).filter(k => !keys.includes(k));
+  const keys = ['url', 'header', 'keepalive', 'every', 'writeback', 'internal', 'via'], other = Object.keys(change).filter(k => !keys.includes(k));
   if (other.length) throw new HttpError(400, `${other.join(', ')}: a website's settings are ${keys.join(', ')}; its hosts are allowed one by one`);
   // Taking a VPN off a website, as one left with it once the VPN is gone, needs no capability, and an admin may on anyone's.
   if (person !== by.email && (by.role !== 'admin' || Object.entries(change).some(([k, v]) => k !== 'internal' && !(k === 'via' && v === ''))))
@@ -508,17 +528,33 @@ export async function setSite(by: Me, name: string, change: Record<string, unkno
   if (change.via && !can(by, 'vpn')) throw new HttpError(403, 'via: requires the explicit vpn capability');
   if (change.via !== undefined && typeof change.via !== 'string') throw new HttpError(400, 'via: a VPN name, or empty to clear');
   if (change.via && !vpnDefinitions()[String(change.via)]) throw new HttpError(404, `no VPN ${change.via}`);
-  const w = website(person, name), x = { ...w, every: w.every && `${w.every}m`, ...change }, every = /^(\d+)([mh])$/.exec(String(x.every ?? ''));
+  let w = website(person, name);
+  let targetUrl = w.url;
+  if (change.url !== undefined) {
+    const nextUrl = typeof change.url === 'string' ? change.url.trim() : '';
+    if (!/^https:\/\/[^/]/.test(nextUrl) || !URL.canParse(nextUrl)) throw new HttpError(400, 'url: an https address, where its sign-in starts');
+    assertNotLogoutUrl(nextUrl);
+    if (new URL(nextUrl).hostname !== new URL(w.url).hostname) throw new HttpError(400, 'url: hostname cannot change; add a new website for a different host');
+    const urlEpoch = websiteEpoch(person, name);
+    await checkHost(new URL(nextUrl).hostname, true);
+    recheck?.();
+    w = website(person, name);
+    if (websiteEpoch(person, name) !== urlEpoch) throw new HttpError(409, `${name} changed while updating URL; retry`);
+    targetUrl = nextUrl;
+  }
+  const x = { ...w, every: w.every && `${w.every}m`, ...change };
+  const rawEvery = x.every === '' ? undefined : x.every;
+  const every = rawEvery !== undefined ? /^(\d+)([mh])$/.exec(String(rawEvery)) : null;
   const viaChanged = change.via !== undefined && change.via !== (w.via ?? '');
   if (![undefined, true, false, 'true', 'false'].includes(x.writeback as never)) throw new HttpError(400, 'writeback: true or false');
   if (x.header !== undefined && x.header !== '' && !/^[a-z0-9-]+$/i.test(String(x.header))) throw new HttpError(400, 'header: the name of a header its sign-in needs, such as x-bot-token');
-  if (x.keepalive !== undefined && URL.parse(String(x.keepalive), w.url)?.host !== new URL(w.url).host) throw new HttpError(400, 'keepalive: a page of the website, by its address or path, such as https://portal.example.com/app/');
-  if (x.every !== undefined && !(every && Number(every[1]) > 0)) throw new HttpError(400, 'every: minutes or hours, such as 10m or 1h');
+  if (x.keepalive !== undefined && x.keepalive !== '' && URL.parse(String(x.keepalive), targetUrl)?.host !== new URL(targetUrl).host) throw new HttpError(400, 'keepalive: a page of the website, by its address or path, such as https://portal.example.com/app/');
+  if (rawEvery !== undefined && !(every && Number(every[1]) > 0)) throw new HttpError(400, 'every: minutes or hours, such as 10m or 1h');
   if (change.header === '') rmSync(join(personDir(person), `web:${name}.header.sealed`), { force: true });
-  saveWebsites(person, { ...websitesOf(person), [name]: { url: w.url, hosts: w.hosts, writeback: x.writeback !== false && x.writeback !== 'false', added: w.added, generation: viaChanged ? (w.generation ?? 0) + 1 : w.generation,
+  saveWebsites(person, { ...websitesOf(person), [name]: { url: targetUrl, hosts: w.hosts, writeback: x.writeback !== false && x.writeback !== 'false', added: w.added, generation: viaChanged ? (w.generation ?? 0) + 1 : w.generation,
     ...(x.header && { header: String(x.header) }), ...(x.via && { via: String(x.via) }),
-    ...(x.keepalive !== undefined && { keepalive: String(x.keepalive) }), ...(every && { every: Number(every[1]) * (every[2] === 'h' ? 60 : 1) }),
-    ...(w.profile && { profile: w.profile }), ...(w.checks && { checks: viaChanged ? Object.fromEntries(Object.entries(w.checks).filter(([h, c]) => c.verdict === 'refused' || !vpnHosts(w.url).some(p => covers(p, h)))) : w.checks }) } });
+    ...(x.keepalive !== undefined && x.keepalive !== '' && { keepalive: String(x.keepalive) }), ...(every && { every: Number(every[1]) * (every[2] === 'h' ? 60 : 1) }),
+    ...(w.profile && { profile: w.profile }), ...(w.checks && { checks: viaChanged ? Object.fromEntries(Object.entries(w.checks).filter(([h, c]) => c.verdict === 'refused' || !vpnHosts(targetUrl).some(p => covers(p, h)))) : w.checks }) } });
   if (viaChanged) {
     const key = `${person} ${name}`;
     websiteGenerations.set(key, (websiteGenerations.get(key) ?? 0) + 1);
@@ -674,12 +710,6 @@ export async function allowHost(by: Me, site: string, host: string, email = by.e
     act(by.email, { op: 'internal', person: email, site, hosts: [h], let: true });
   }
   changes.emit('change', 'tree');
-  const id = [...signIns].find(([, s]) => s.email === email && s.site === site)?.[0];
-  if (!id) return;
-  const cur = websitesOf(email)[site];
-  if (!cur) return;
-  await browserJson('PUT', `/sessions/${id}/hosts`, { hosts: internalHosts(cur) });
-  if (signIns.has(id)) await browserJson('POST', `/sessions/${id}/reload`);
 }
 
 // Admins may keep a high-risk or internal host blocked so it stays refused and leaves Waiting on you.
@@ -748,7 +778,7 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
     }
     if (!log.some((e: Entry) => e.live)) {
       signing.saving = false;
-      throw new HttpError(409, 'Take control and sign in first, then Save login.');
+      throw new HttpError(409, 'Sign in to the website first, then click Save login.');
     }
   }
   if (!save && signInGenerations.get(key) === generation) signInGenerations.set(key, generation + 1);
@@ -782,7 +812,27 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
     if (save && expired) throw new HttpError(410, 'This sign-in expired; sign in again.');
     if (!save) return;
     recheck?.();
-    const w = currentSignIn(signing), allowed = allowedHosts(w), hosts = Object.keys(requests).filter(h => allowed.some(p => covers(p, h))), s = state as { cookies: { domain: string }[]; origins: { origin: string }[] };
+    let w = currentSignIn(signing);
+    // Run fast deterministic own-host rules (preserving PSL sibling-subdomain exclusion!) before trimming saved cookies/storage.
+    const candidates = websiteCandidates(w, trace), address = new URL(w.url).hostname;
+    const undecided = candidates.filter(h => !w.checks?.[h] || (w.checks[h].verdict === 'internal' && (!!letIn()[h] || throughVpn(w, h))));
+    const ownCandidate = (h: string) => throughVpn(w, h) || isOwnAddressHost(address, h);
+    const todo = [...undecided.filter(ownCandidate), ...undecided.filter(h => !ownCandidate(h))].slice(0, 25);
+    if (todo.length) {
+      try {
+        const rules = await evaluateDeterministicHostRules(w, todo, () => {
+          recheck?.();
+          currentSignIn(signing);
+        });
+        recheck?.();
+        settleWebsiteChecks(email, site, () => Boolean(currentSignIn(signing)), rules);
+        w = currentSignIn(signing);
+      } catch (e) {
+        if (e instanceof HttpError && [401, 403, 404, 409].includes(e.status)) throw e;
+        console.error(`checking deterministic hosts for ${site} on sign-in:`, e);
+      }
+    }
+    const allowed = allowedHosts(w), hosts = Object.keys(requests).filter(h => allowed.some(p => covers(p, h))), s = state as { cookies: { domain: string }[]; origins: { origin: string }[] };
     const trimmed = s && { ...s, cookies: s.cookies.filter(c => hosts.some(h => c.domain === h || (c.domain.startsWith('.') && (h === c.domain.slice(1) || h.endsWith(c.domain))))),
       origins: s.origins.filter(o => hosts.includes(new URL(o.origin).hostname)) };
     saveLogin(email, { id: `web:${site}`, kind: 'website', name, since: new Date().toISOString(), offers: [{ id: `web:${site}`, name }], ...(until && { keepalive: new Date(until).toISOString() }), trace }, JSON.stringify(trimmed));
@@ -2051,6 +2101,60 @@ export async function drainWebsiteChecks(ms: number) {
   }
 }
 
+// Only the address itself, a name under it or one it is under (neither being a public suffix): a sibling, as another
+// tenant's name under a shared SaaS domain such as atlassian.net or sharepoint.com, is the model's to check.
+function isOwnAddressHost(address: string, h: string): boolean {
+  return h === address
+    || (h.endsWith(`.${address}`) && getDomain(address, { allowPrivateDomains: true }) !== null)
+    || (address.endsWith(`.${h}`) && getDomain(h, { allowPrivateDomains: true }) !== null);
+}
+
+function websiteCandidates(w: Website, trace?: Trace): string[] {
+  const address = new URL(w.url).hostname;
+  return [...new Set([address, ...w.hosts.filter(h => !h.startsWith('*.')), ...Object.keys(trace?.requests ?? {}), ...trace?.blocked ?? []])];
+}
+
+function settleWebsiteChecks(
+  email: string,
+  site: string,
+  isCurrent: () => boolean,
+  decisions: NonNullable<Website['checks']>,
+  result?: Profile,
+): { fresh: NonNullable<Website['checks']>; newlyAllowed: string[] } {
+  const now = websitesOf(email)[site];
+  if (!now || !isCurrent()) throw new HttpError(409, `${site} was removed, replaced or signed out while it was checked`);
+  const fresh = Object.fromEntries(Object.entries(decisions).filter(([h]) => !now.checks?.[h] || (now.checks[h].verdict === 'internal' && (!!letIn()[h] || throughVpn(now, h)))));
+  const hosts = now.hosts.filter(p => p.startsWith('*.') || (fresh[p]?.verdict ?? 'pass') === 'pass'), all = { ...now.checks, ...fresh };
+  const allowed = Object.keys(all).filter(h => all[h].verdict === 'pass' && !reached({ ...now, hosts }).some(p => covers(p, h)));
+  if (Object.keys(fresh).length || result) changeWebsite(email, site, { hosts: [...new Set([...hosts, ...allowed])], checks: all, ...(result && { profile: result }) });
+  return { fresh, newlyAllowed: allowed };
+}
+
+async function evaluateDeterministicHostRules(
+  w: Website,
+  todo: string[],
+  onRulePhase?: (rules: NonNullable<Website['checks']>) => void,
+): Promise<NonNullable<Website['checks']>> {
+  const address = new URL(w.url).hostname, rules: NonNullable<Website['checks']> = {};
+  await Promise.all(todo.map(async h => {
+    try { await checkHost(h, true); } catch (e) { rules[h] = { verdict: 'refused', why: (e as Error).message }; }
+  }));
+  onRulePhase?.(rules);
+  const validHosts = todo.filter(h => !rules[h]);
+  if (validHosts.length) {
+    const blocked = await browserJson('GET', `/blocked?${new URLSearchParams(validHosts.map(h => ['host', h]))}`);
+    onRulePhase?.({});
+    await Promise.all(validHosts.map(async h => {
+      if (blocked[h]) rules[h] = { verdict: 'refused', why: 'It is on a browser blocklist.' };
+      else if (throughVpn(w, h)) rules[h] = { verdict: 'pass', why: `It is within the website's own domain, through client VPN ${w.via}.` };
+      else if (!letIn()[h] && await resolvesInternal(h)) rules[h] = { verdict: 'internal', why: 'It is at an internal address.' };
+      else if (letIn()[h]) rules[h] = { verdict: 'pass', why: 'An admin allowed this internal host.' };
+      else if (isOwnAddressHost(address, h)) rules[h] = { verdict: 'pass', why: `It is within or above ${address}, the website's own address.` };
+    }));
+  }
+  return rules;
+}
+
 export async function checkWebsite(email: string, site: string, given?: Trace, source?: () => boolean): Promise<Profile> {
   if (source && !source()) throw new HttpError(409, `${site}'s browser source is no longer authorized`);
   const w = website(email, site), login = logins(email).find(l => l.id === `web:${site}`), trace = given ?? login?.trace, address = new URL(w.url).hostname, epoch = loginEpoch(email, site, login), key = `${rfDir()} ${email} ${site}`, evidence = JSON.stringify(trace) ?? '';
@@ -2066,47 +2170,21 @@ export async function checkWebsite(email: string, site: string, given?: Trace, s
     return queued;
   }
   const pending = (async () => {
-  const candidates = [...new Set([address, ...w.hosts.filter(h => !h.startsWith('*.')), ...Object.keys(trace?.requests ?? {}), ...trace?.blocked ?? []])];
+  const candidates = websiteCandidates(w, trace);
   // At most 25 hosts a check, the rest left unchecked, and so refused, until the next.
   const todo = candidates.filter(h => !w.checks?.[h] || (w.checks[h].verdict === 'internal' && (!!letIn()[h] || throughVpn(w, h)))).slice(0, 25);
   const checks: NonNullable<Website['checks']> = {}, queries: string[] = [];
   let profile = w.profile && !('curated' in w.profile) ? w.profile : undefined, failed: string | undefined, checkCost = 0, checkEstimated = false;
   const settle = (decisions: NonNullable<Website['checks']>, result?: Profile) => {
-    const now = websitesOf(email)[site];
-    if (!now || !current()) throw new HttpError(409, `${site} was removed, replaced or signed out while it was checked`);
-    const fresh = Object.fromEntries(Object.entries(decisions).filter(([h]) => !now.checks?.[h] || (now.checks[h].verdict === 'internal' && (!!letIn()[h] || throughVpn(now, h)))));
-    const hosts = now.hosts.filter(p => p.startsWith('*.') || (fresh[p]?.verdict ?? 'pass') === 'pass'), all = { ...now.checks, ...fresh };
-    const allowed = Object.keys(all).filter(h => all[h].verdict === 'pass' && !reached({ ...now, hosts }).some(p => covers(p, h)));
-    if (Object.keys(fresh).length || result) changeWebsite(email, site, { hosts: [...new Set([...hosts, ...allowed])], checks: all, ...(result && { profile: result }) });
-    Object.assign(checks, fresh);
+    const settled = settleWebsiteChecks(email, site, current, decisions, result);
+    Object.assign(checks, settled.fresh);
     if (result) profile = result;
+    return settled;
   };
   try {
-    const rules: NonNullable<Website['checks']> = {};
-    await Promise.all(todo.map(async h => {
-      try { await checkHost(h, true); } catch (e) { rules[h] = { verdict: 'refused', why: (e as Error).message }; }
-    }));
+    const rules = await evaluateDeterministicHostRules(w, todo, phase => settle(phase));
     settle(rules);
-    const validHosts = todo.filter(h => !rules[h]);
-    if (validHosts.length) {
-      const blocked = await browserJson('GET', `/blocked?${new URLSearchParams(validHosts.map(h => ['host', h]))}`);
-      if (!current()) throw new HttpError(409, `${site} was removed, replaced or signed out while it was checked`);
-      await Promise.all(validHosts.map(async h => {
-        if (blocked[h]) rules[h] = { verdict: 'refused', why: 'It is on a browser blocklist.' };
-        else if (throughVpn(w, h)) rules[h] = { verdict: 'pass', why: `It is within the website's own domain, through client VPN ${w.via}.` };
-        else if (!letIn()[h] && await resolvesInternal(h)) rules[h] = { verdict: 'internal', why: 'It is at an internal address.' };
-        else if (letIn()[h]) rules[h] = { verdict: 'pass', why: 'An admin allowed this internal host.' };
-        // Only the address itself, a name under it or one it is under (neither being a public suffix): a sibling, as another
-        // tenant's name under a shared SaaS domain such as atlassian.net or sharepoint.com, is the model's to check.
-        else if (
-          h === address
-          || (h.endsWith(`.${address}`) && getDomain(address, { allowPrivateDomains: true }) !== null)
-          || (address.endsWith(`.${h}`) && getDomain(h, { allowPrivateDomains: true }) !== null)
-        ) rules[h] = { verdict: 'pass', why: `It is within or above ${address}, the website's own address.` };
-      }));
-      settle(rules);
-    }
-    const rest = validHosts.filter(h => !rules[h]), internal = candidates.filter(h => letIn()[h] || (rules[h] ?? w.checks?.[h])?.verdict === 'internal');
+    const rest = todo.filter(h => !rules[h]), internal = candidates.filter(h => letIn()[h] || (rules[h] ?? w.checks?.[h])?.verdict === 'internal');
     // A curated classification is not a host verdict, including for redirects seen at sign-in.
     const curated = profiles()[address], decided = website(email, site).checks;
     const seen = [...candidates, ...Object.keys(login?.trace?.requests ?? {}), ...login?.trace?.blocked ?? []];
@@ -2166,7 +2244,20 @@ export async function checkWebsite(email: string, site: string, given?: Trace, s
         if (!c || !['pass', 'refused', 'high'].includes(c.verdict) || typeof c.why !== 'string') throw new Error(`The website check gave no valid verdict for ${h}.`);
         decisions[h] = { verdict: c.verdict, why: c.why };
       }
-      settle(decisions, { what: p.what, category: p.category, risk: p.risk, flags: p.flags });
+      const settled = settle(decisions, { what: p.what, category: p.category, risk: p.risk, flags: p.flags });
+      if (!source) {
+        const llmPassed = settled.newlyAllowed.filter(h => settled.fresh[h]?.verdict === 'pass');
+        const curLogin = llmPassed.length ? logins(email).find(l => l.id === `web:${site}`) : undefined;
+        if (curLogin && !curLogin.expired && loginEpoch(email, site, curLogin) === epoch) {
+          const seenAtSignIn = llmPassed.filter(h => h in (curLogin.trace?.requests ?? {}) || (curLogin.trace?.blocked ?? []).includes(h));
+          if (seenAtSignIn.length) {
+            saveLogin(email, {
+              ...curLogin,
+              resigninHint: `Additional host${seenAtSignIn.length > 1 ? 's' : ''} allowed after sign-in (${seenAtSignIn.join(', ')}) — sign in again if runs appear signed out.`,
+            });
+          }
+        }
+      }
       break;
     }
   } catch (e) {
@@ -2549,7 +2640,7 @@ export class Browsers {
       // A try's stand-in instance (cli.ts) is in no workspace: any approved grant of its runner's does.
       const { email, login } = use(this.inst, this.run, `web:${site}`), had = this.bySite.get(site), ws = tree().series[this.inst.seriesId]?.workspace;
       if (!approved(site, email, ws)) throw Object.assign(new HttpError(403, unapproved(email, site, ws)), { refused: true });
-      if (login.expired) throw Object.assign(new HttpError(409, `${email}'s login to ${site} has expired: they sign in to it again on the Logins page, and the instance carries on`), { login: login.id, since: loginGeneration(login) ?? '' });
+      if (login.expired) throw Object.assign(new HttpError(409, `${email}'s login to ${site} has expired: they sign in to it again on the Logins page${resumeCopy(this.inst, this.run)}`), { login: login.id, since: loginGeneration(login) ?? '' });
       const w = website(email, site), epoch = sessionEpoch(email, site, login, w);
       if (had && (had.rec.email !== email || had.epoch !== epoch)) throw new HttpError(409, `this run's browser on ${site} has a superseded login`);
       const via = await vpnVia(email, w), current = use(this.inst, this.run, `web:${site}`), latest = website(email, site);
@@ -2769,7 +2860,7 @@ export class Browsers {
     } catch (e) {
       this.inst.append('server', 'browsers', { run: this.run, error: (e as Error).message });
     }
-    return `recorded: ${site} signed ${email} out; they sign in to it again on the Logins page, and the instance carries on`;
+    return `recorded: ${site} signed ${email} out; they sign in to it again on the Logins page${resumeCopy(this.inst, this.run)}`;
   }
 
   // A file in the machine of the run's browser on `site`, such as a download where Playwright says it is, streamed, and logged as a

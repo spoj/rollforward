@@ -1221,29 +1221,30 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   assert.deepEqual((await page.$$eval('#pv h3', hs => hs.map(h => h.textContent))), ['Needs you', 'All']);
   const all = await lines();
   assert.equal(all[0], 'Databricks adb | expired | Sign in again', 'first, what needs you');
-  assert.match(all.slice(1).join('\n'), /^Microsoft 365 \| Demo Admin · since .+ · 2 sources \| Show ▸\nDatabricks adb \| expired · 1 warehouse \| Show ▸\nWebsites\s+ⓘ \| 1 of 2 signed in \| Show ▸\nModel key \| the server's \| Add mine$/);
+  assert.match(all.slice(1).join('\n'), /^Microsoft 365 \| Demo Admin · since .+ · 2 sources \| Show ▸\nDatabricks adb \| expired · 1 warehouse \| Show ▸\nWebsites\s+ⓘ \| 1 of 2 signed in \| Hide ▾/);
   await page.click('#pv [data-act=logins-show][data-id=m365]');
-  assert.deepEqual(await page.$$eval('#pv .lsub', rs => rs.map(r => (r as HTMLElement).innerText.replace(/\s+/g, ' ').trim())), ['OneDrive Remove', 'SharePoint Reports Remove']);
+  assert.deepEqual(await page.locator('#pv .lsub:visible').evaluateAll(rs => rs.map(r => (r as HTMLElement).innerText.replace(/\s+/g, ' ').trim())), ['OneDrive Remove', 'SharePoint Reports Remove']);
   await page.click('#pv [data-act=logins-show][data-id=adb]');
-  assert.deepEqual((await page.$$eval('#pv .lsub', rs => rs.map(r => (r as HTMLElement).innerText.replace(/\s+/g, ' ').trim()))).slice(2), ['Warehouse Finance, adb-1.azuredatabricks.net Remove'], "Databricks' warehouses, as Microsoft 365's sources");
+  assert.deepEqual((await page.locator('#pv .lsub:visible').evaluateAll(rs => rs.map(r => (r as HTMLElement).innerText.replace(/\s+/g, ' ').trim()))).slice(2), ['Warehouse Finance, adb-1.azuredatabricks.net Remove'], "Databricks' warehouses, as Microsoft 365's sources");
   await page.click('#pv [data-act=logins-show][data-id=adb]');
-  await page.click('#pv [data-act=logins-show][data-id=web]');
-  assert.deepEqual(await page.locator('#pv details.website > summary').allTextContents(), ['portal portal.test · signed in · no workspace access · not checked', 'wiki wiki.test · not signed in · no workspace access · not checked']);
+  assert.deepEqual(await page.locator('#pv details.website > summary').allTextContents(), ['portal portal.test · signed in · no workspace access · not checked', 'wiki wiki.test · not signed in · no workspace access']);
   assert.equal(await page.locator('#pv details.website[open]').count(), 0);
   assert.equal(await page.locator('#pv details[data-shown=site-add], #site-name').count(), 0, 'no Add website without a browser service');
   await page.click('#pv details[data-shown="web:portal"] > summary');
-  assert.match(await page.locator('#pv details[data-shown="web:portal"]').innerText(), /https:\/\/portal\.test\/ · since .+, kept alive until .+[\s\S]*Sign in again[\s\S]*Sign out[\s\S]*Reaches cdn\.portal\.test: Its CDN\./);
-  // Signing in, those granted keepalive may tick it, a week ahead unless they set less, and Save login sends it.
+  assert.match(await page.locator('#pv details[data-shown="web:portal"]').innerText(), /https:\/\/portal\.test\/ · since .+, keepalive paused until workspace access is approved[\s\S]*Sign in again[\s\S]*Sign out/);
+  await page.click('#pv details[data-shown="site-hosts:portal"] > summary');
+  assert.match(await page.locator('#pv details[data-shown="site-hosts:portal"]').innerText(), /Reaches cdn\.portal\.test: Its CDN\.[\s\S]*Block host/);
+  // Signing in, those granted keepalive may tick it (defaulted checked if already kept alive), a week ahead clamped by 120s.
   const saved: unknown[] = [], routes = ['**/logins/web/portal', '**/signins/s1/view?drive', '**/signins/s1'];
   await page.route(routes[0], r => r.fulfill({ json: { id: 's1', expires: new Date(Date.now() + 600_000).toISOString() } }));
   await page.route(routes[1], r => r.fulfill({ contentType: 'text/html', body: 'live' }));
   await page.route(routes[2], r => (r.request().method() === 'POST' && saved.push(r.request().postDataJSON()), r.fulfill({ body: 'ok' })));
   await page.click('#pv [data-act=web-signin][data-id=portal]');
-  assert.equal(await page.isChecked('#pv #keep'), false, 'off unless ticked');
-  await page.check('#pv #keep');
+  assert.equal(await page.isChecked('#pv #keep'), true, 're-signing in defaults keepalive checked when already set');
   await page.click('#pv [data-act=signin-save]');
   await page.waitForSelector('#pv .lline');
-  assert.ok(Math.abs(Date.parse((saved[0] as { keepalive: string }).keepalive) - Date.now() - 7 * 86_400_000) < 120_000, JSON.stringify(saved));
+  const d = Date.parse((saved[0] as { keepalive: string }).keepalive) - Date.now() - 7 * 86_400_000;
+  assert.ok(d <= 0 && d > -240_000, JSON.stringify(saved));
   for (const url of routes) await page.unroute(url);
   await page.mouse.click(5, 5);
   // A website of your own, by a name you choose, with the header its sign-in needs; removing one takes only your login to it and
@@ -1251,15 +1252,21 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   const meBrowsers = (u: URL) => u.pathname === '/me';
   await page.route(meBrowsers, async r => r.fulfill({ json: { ...await (await r.fetch()).json(), browsers: true } }));
   await page.evaluate(() => { me.browsers = true; return openLogins(); });
-  await page.click('#pv [data-act=logins-show][data-id=web]');
   await page.click('#pv details[data-shown=site-add] > summary');
-  await page.route('**/logins/sites', r => r.request().method() === 'POST' ? r.fulfill({ json: { site: 'bank' } }) : r.continue());
+  assert.equal(await page.getAttribute('#pv #site-url', 'placeholder'), 'https://… portal address (not a logout link)');
+  await page.route('**/logins/sites', async r => {
+    if (r.request().method() === 'POST') return r.fulfill({ json: { site: 'bank' } });
+    const res = await r.fetch();
+    return r.fulfill({ json: { ...await res.json(), bank: { url: 'https://bank.test/login', hosts: [], header: 'x-bot-token' } } });
+  });
   await page.fill('#pv #site-name', 'bank');
   await page.fill('#pv #site-url', 'https://bank.test/login');
+  await page.click('#pv details[data-shown=site-add-adv] > summary');
   await page.fill('#pv #site-header', 'x-bot-token');
   const added = page.waitForRequest(r => r.url().endsWith('/logins/sites') && r.method() === 'POST');
   await page.click('#pv [data-act=site-add]');
   assert.deepEqual((await added).postDataJSON(), { name: 'bank', url: 'https://bank.test/login', header: 'x-bot-token' });
+  assert.equal(await page.locator('#pv details[data-shown="web:bank"]').getAttribute('open'), '', 'newly added website auto-expands');
   await page.unroute('**/logins/sites');
   await page.unroute(meBrowsers);
   await page.click('#pv details[data-shown="web:wiki"] > summary');
@@ -1267,11 +1274,12 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   assert.equal(await page.textContent('#ask p'), 'Your login to it and your grants for it go too.');
   await page.click('#ask button:text-is("Remove")');
   await page.waitForSelector('#pv [data-act=site-remove][data-id=wiki]', { state: 'detached' });
-  // Each of its other hosts, with what the server's check said of one it let it reach, its person removes, and it stays refused.
+  // Each of its other hosts, with what the server's check said of one it let it reach, its person blocks, and it stays refused.
   await page.click('#pv details[data-shown="web:portal"] > summary');
+  await page.click('#pv details[data-shown="site-hosts:portal"] > summary');
   await page.click('#pv [data-act=host-remove][data-host="cdn.portal.test"]');
   assert.equal(await page.textContent('#ask p'), "portal's runs no longer reach it, and the server's check won't let them again. Only an admin can allow it again.");
-  await page.click('#ask button:text-is("Remove")');
+  await page.click('#ask button:text-is("Block host")');
   await page.waitForSelector('#pv [data-act=host-remove][data-host="cdn.portal.test"]', { state: 'detached' });
   const portal = JSON.parse(readFileSync(join(mine, 'websites.json'), 'utf8')).portal;
   assert.deepEqual([portal.hosts, portal.checks['cdn.portal.test'].verdict], [['sso.idp.test'], 'refused']);
@@ -1437,13 +1445,13 @@ test('only admins see Allow and Keep blocked for deduplicated refused hosts in W
   await page.evaluate(() => { me.role = 'admin'; renderPv(); });
   assert.equal(await lines.count(), 3, 'server-deduped refused hosts render one row per host');
   const texts = await lines.allInnerTexts();
-  assert.ok(texts.some(t => /: run 5's browser on Bob( <bob@demo\.test>)?'s gg was refused files\.example\.net 5× A file-sharing site\. Allow · Keep blocked$/.test(t)), `unexpected rows: ${texts.join(' | ')}`);
-  assert.ok(texts.some(t => /: run 1's browser on Bob( <bob@demo\.test>)?'s gg was refused late\.example\.net Late host\. Allow · Keep blocked$/.test(t)), `unexpected rows: ${texts.join(' | ')}`);
-  assert.ok(texts.some(t => /: run 2's browser on portal was refused sso\.other\.test Allow · Keep blocked$/.test(t)), `unexpected rows: ${texts.join(' | ')}`);
+  assert.ok(texts.some(t => /: run 5's browser on Bob( <bob@demo\.test>)?'s gg was refused files\.example\.net 5× A file-sharing site\. Allow host Keep blocked$/.test(t.replace(/\s+/g, ' '))), `unexpected rows: ${texts.join(' | ')}`);
+  assert.ok(texts.some(t => /: run 1's browser on Bob( <bob@demo\.test>)?'s gg was refused late\.example\.net Late host\. Allow host Keep blocked$/.test(t.replace(/\s+/g, ' '))), `unexpected rows: ${texts.join(' | ')}`);
+  assert.ok(texts.some(t => /: run 2's browser on portal was refused sso\.other\.test Allow host Keep blocked$/.test(t.replace(/\s+/g, ' '))), `unexpected rows: ${texts.join(' | ')}`);
   await page.locator('#pv [data-act=refuse-host][data-host="files.example.net"]').click();
-  await page.waitForSelector('#pv .creds:has-text("files.example.net")', { state: 'detached' });
+  await page.waitForSelector('#pv [data-act=refuse-host][data-host="files.example.net"]', { state: 'detached' });
   await page.locator('#pv [data-act=allow-host][data-host="sso.other.test"]').click();
-  await page.waitForSelector('#pv .creds:has-text("sso.other.test")', { state: 'detached' });
+  await page.waitForSelector('#pv [data-act=allow-host][data-host="sso.other.test"]', { state: 'detached' });
   assert.deepEqual(decisions, [
     ['/logins/web/gg/hosts?person=bob%40demo.test', { host: 'files.example.net', allow: false, siteRev: 'rev-gg-1' }],
     ['/logins/web/portal/hosts?person=admin%40demo.test', { host: 'sso.other.test', siteRev: 'rev-portal-1' }],
@@ -2090,7 +2098,7 @@ test('a service connects with one click and no sign-in, then offers the admin\'s
   await page.click('#pv [data-act=service-connect][data-id=drop]');
   await page.waitForSelector('#pv [data-act=logins-show][data-id=drop]');
   await page.click('#pv [data-act=logins-show][data-id=drop]');
-  assert.deepEqual(await page.locator('#pv .lsub').allTextContents(), ['AP/ at https://drop.rf.internal/', 'GL/2026/ at https://drop.rf.internal/']);
+  assert.deepEqual(await page.locator('#pv .lsub:not(.site-hosts .lsub)').allTextContents(), ['AP/ at https://drop.rf.internal/', 'GL/2026/ at https://drop.rf.internal/']);
   assert.equal(await page.locator('#pv [data-act=unoffer][data-login=drop]').count(), 0);
   await page.mouse.click(5, 5);
   await page.evaluate(() => openStart('New task: series credentials', 'Start', () => {}, '', ['drop:AP/']));
@@ -2138,7 +2146,7 @@ test("website permissions are asked only in Logins, linked from series ticks wit
   assert.equal(existsSync(join(rf, 'grants.json')), false, 'opening setup never requests permission');
   await ask.locator('input').fill('Month-end ledger pulls');
   await ask.locator('[data-act=grant-ask]').click();
-  await page.locator('#pv .grant', { hasText: 'Month-end ledger pulls' }).waitFor();
+  await page.locator('#pv [data-grant]', { hasText: 'Approved' }).waitFor();
   assert.equal(await page.locator('#toasts .toast').last().textContent(), "Approved at once, as you're an admin.");
   const [granted] = Object.values(JSON.parse(readFileSync(join(rf, 'grants.json'), 'utf8'))) as any[];
   assert.deepEqual([granted.site, granted.workspace, granted.reason, granted.state, granted.by], ['ledger', '1b3031035ff6', 'Month-end ledger pulls', 'approved', 'admin@demo.test']);
@@ -2167,13 +2175,12 @@ test("website permissions are asked only in Logins, linked from series ticks wit
   await page.fill('#newcomment', '');
 
   await page.evaluate(async () => { await api('/api/workspaces', { method: 'POST', body: JSON.stringify({ name: 'Ledgers' }) }); await refresh(); await openLogins(); });
-  await page.click('#pv [data-act=logins-show][data-id=web]');
   await page.click('#pv details[data-shown="web:ledger"] > summary');
   const other = page.locator('#pv .row2:has([data-act=grant-ask][data-id=ledger])');
   await other.locator('select').selectOption({ label: 'Ledgers' });
   await other.locator('input').fill('Ledger pulls there too');
   await other.locator('[data-act=grant-ask]').click();
-  await page.locator('#pv .grant', { hasText: 'Ledger pulls there too' }).waitFor();
+  await page.locator('#pv [data-grant]', { hasText: 'Ledgers · Approved' }).waitFor();
   assert.equal(await page.locator('#toasts .toast').last().textContent(), "Approved at once, as you're an owner of Ledgers.");
   assert.equal(Object.values(JSON.parse(readFileSync(join(rf, 'grants.json'), 'utf8'))).filter((g: any) => g.site === 'ledger' && g.state === 'approved').length, 2);
 });

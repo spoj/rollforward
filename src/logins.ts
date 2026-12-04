@@ -17,7 +17,7 @@ import { lastUpTo, logIndex } from './messages.ts';
 export type Offer = { id: string; name: string };
 // Sign-in evidence contains hosts, never URLs. Older saved traces have no request kinds.
 export type Trace = { requests: Record<string, Record<number, number>>; blocked: string[]; seconds: number; kinds?: Record<string, { dest: string[]; from: string[] }> };
-export type Login = { id: string; kind: string; name: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string; trace?: Trace };
+export type Login = { id: string; kind: string; name: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string; resigninHint?: string; trace?: Trace };
 
 export const loginGeneration = (l?: Login) => l?.generation ?? l?.since;
 export const personDir = (email: string) => join(rfDir(), 'people', createHash('sha256').update(email).digest('hex').slice(0, 16));
@@ -175,11 +175,26 @@ changes.on('change', (id: string) => {
   } finally { checkingConsent = false; }
 });
 
+// Honest post-recovery copy matching waker.ts: only autonomous runs auto-resume after re-sign-in.
+export function resumeCopy(inst: Instance, run?: number): string {
+  let autonomous = false;
+  if (inst.id !== 'try' && run !== undefined) {
+    const started = inst.log.find(e => e.op === 'run' && e.run === run);
+    const lease = started?.authority as Authority | undefined;
+    if (lease?.autonomous) {
+      try { autonomous = Boolean(ownerOf(inst).consent?.autonomous); } catch {}
+    }
+  }
+  return autonomous
+    ? ', and the instance resumes automatically once they do'
+    : '; once they do, the owner comments or wakes the instance to resume';
+}
+
 // The login a run may use for an offer: its lender's, if selected for the run and still offered.
 export function use(inst: Instance, run: number, offer: string): { email: string; login: Login } {
   const { by, logins: ticked } = lender(inst, run);
   if (!ticked.includes(offer)) throw new HttpError(403, `${offer} is outside this run's selected series credentials; only its owner, ${by}, changes series credentials for future runs`);
   const login = logins(by).find(l => l.offers.some(o => o.id === offer));
-  if (!login) throw Object.assign(new HttpError(409, `${by} no longer has a login offering ${offer}: they sign in again on the Logins page, and the instance carries on`), { login: offer.startsWith('web:') ? offer : offer.split(':')[0] });
+  if (!login) throw Object.assign(new HttpError(409, `${by} no longer has a login offering ${offer}: they sign in again on the Logins page${resumeCopy(inst, run)}`), { login: offer.startsWith('web:') ? offer : offer.split(':')[0] });
   return { email: by, login };
 }
