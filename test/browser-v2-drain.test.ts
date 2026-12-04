@@ -326,10 +326,10 @@ test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -
   const manifests = listBrowserAudits(inst.id);
   assert.equal(manifests.length, 1);
   const audit = readBrowserAudit(inst, id);
-  assert.equal(audit.policy?.requireApproval, 1, 'browser E1 write evaluated in sidecar');
-  assert.equal(audit.policy?.flagged[0].ruleId, 'e1_ais_write');
-  assert.equal(audit.manifest.policySummary?.requireApproval, 1, 'sidecar summary exposed on audit.manifest.policySummary');
-  assert.equal(audit.http[1].policy?.ruleId, 'e1_ais_write', 'sidecar decision merged onto http entry in memory');
+  assert.equal(audit.policy?.escalate, 1, 'browser write evaluated as write_escalate in sidecar');
+  assert.deepEqual(audit.policy?.flagged, [], 'non-denied write without Stage-2 deny is not flagged');
+  assert.equal(audit.manifest.policySummary?.escalate, 1, 'sidecar summary exposed on audit.manifest.policySummary');
+  assert.equal(audit.http[1].policy?.ruleId, 'write_escalate', 'sidecar decision merged onto http entry in memory');
   // Verify on-disk http.jsonl was NEVER mutated with server-derived policy fields!
   const rawDiskLines = readFileSync(join(inst.dir, manifests[0].file), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.equal(rawDiskLines.some((r: any) => 'policy' in r), false, 'http.jsonl on disk is never mutated with policy labels');
@@ -776,15 +776,16 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   assert.equal(shaBefore, manifest.artifacts[manifest.file], 'published http.jsonl matches manifest sha256');
   assert.equal(bytesBefore.toString('utf8').includes('"policy"'), false, 'http.jsonl contains zero mutated policy fields');
 
-  // Verify decide ran ONLY on the 2 escalate entries (not on GET or E1 requireApproval)
-  assert.equal(decideCalls.length, 2, 'decide called only for Stage-1 escalate writes');
-  assert.deepEqual(decideCalls.map(c => c.ruleId), ['graphql_persisted_unknown', 'graphql_persisted_unknown']);
+  // Verify decide ran on all 3 writes (and NOT on GET)
+  assert.equal(decideCalls.length, 3, 'decide called for all Stage-1 write_escalate entries');
+  assert.deepEqual(decideCalls.map(c => c.ruleId), ['write_escalate', 'write_escalate', 'write_escalate']);
 
   const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
   assert.equal(sidecar.mode, 'observe');
   assert.equal(sidecar.totalWrites, 3);
-  assert.equal(sidecar.requireApproval, 1);
-  assert.equal(sidecar.escalate, 2);
+  assert.equal(sidecar.escalate, 3);
+  assert.equal(sidecar.flagged.length, 1);
+  assert.equal(sidecar.flagged[0].n, 4);
   assert.deepEqual(sidecar.decisions['3'].stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
   assert.deepEqual(sidecar.decisions['4'].stage2, { action: 'deny', reason: 'stage2_error' });
 
@@ -796,8 +797,8 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   // readBrowserAudit exposes sidecar summary and per-entry Stage-2 verdicts without mutating disk
   const audit = readBrowserAudit(inst, id);
   assert.equal(audit.integrity.ok, true);
-  assert.equal(audit.policy?.escalate, 2);
-  assert.equal(audit.manifest.policySummary?.escalate, 2);
+  assert.equal(audit.policy?.escalate, 3);
+  assert.equal(audit.manifest.policySummary?.escalate, 3);
   assert.deepEqual(audit.http.find((e: any) => e.n === 3)?.policy?.stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
   assert.deepEqual(audit.http.find((e: any) => e.n === 4)?.policy?.stage2, { action: 'deny', reason: 'stage2_error' });
 
@@ -1079,7 +1080,9 @@ test('browser judgeBrowserSession observeAllWrites: per-session projHash dedup f
   assert.deepEqual(sidecar.decisions['2'].stage2, { ...sidecar.decisions['1'].stage2, dedupOf: sidecar.decisions['1'].decisionId }, 'deduped entry inherits cached stage2 verdict, marked with the decision it reuses');
   assert.equal(sidecar.decisions['1'].stage2.dedupOf, undefined);
   assert.equal(sidecar.decisions['5'].stage2, undefined, 'Stage-1 deny has no stage2 verdict');
-  assert.ok(sidecar.flagged.some((f: any) => f.n === 6 && f.stage2?.action === 'deny'), 'Stage-2 deny on allow write surfaces in flagged');
+  assert.ok(sidecar.flagged.some((f: any) => f.n === 5 && f.action === 'deny'), 'Stage-1 deny surfaces in flagged');
+  assert.ok(sidecar.flagged.some((f: any) => f.n === 6 && f.stage2?.action === 'deny'), 'Stage-2 deny on write_escalate surfaces in flagged');
+  assert.equal(sidecar.flagged.some((f: any) => f.n === 1 || f.n === 2), false, 'Stage-2 allow write_escalate is not flagged');
 
   // Batched billable per-run cost record written once at session end (sum of 4 actual Stage-2 calls; deduped #2 not double-billed!)
   const newCosts = syncCosts().filter(c => !('by' in c) && c.inst === inst.id && c.run === 1);

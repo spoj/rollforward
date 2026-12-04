@@ -3,37 +3,12 @@ import { graphScopes, needs } from '../auth.ts';
 import { token } from '../entra.ts';
 import { logins, saveLogin, type Offer } from '../logins.ts';
 import { redactAuditTarget, sanitizePath } from '../shared/redact.ts';
-import type { MailRecipients, Request, Type } from '../connections.ts';
+import type { Request, Type } from '../connections.ts';
 
 export function encodeGraphPathPart(s: string): string {
   return encodeURIComponent(s).replace(/%(?:24|26|2B|2C|3A|3B|3D|40)/gi, m => decodeURIComponent(m));
 }
 const encodePart = encodeGraphPathPart;
-
-export function isValidEmailDomain(s: string): boolean {
-  if (!s.length || s.length > 253 || s.startsWith('.') || s.endsWith('.')) return false;
-  const lastDot = s.lastIndexOf('.');
-  if (lastDot <= 0 || s.length - lastDot - 1 < 2) return false;
-  for (let i = lastDot + 1; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) return false;
-  }
-  let labelLen = 0;
-  let labelStart = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c === 46) {
-      if (labelLen === 0 || labelLen > 63 || s.charCodeAt(labelStart) === 45 || s.charCodeAt(i - 1) === 45) return false;
-      labelLen = 0;
-      labelStart = i + 1;
-      continue;
-    }
-    const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45;
-    if (!ok) return false;
-    labelLen++;
-  }
-  return labelLen > 0 && labelLen <= 63 && s.charCodeAt(labelStart) !== 45 && s.charCodeAt(s.length - 1) !== 45;
-}
 
 // Microsoft Graph, as the runner, as far as the instance's ticks reach: /me/… or /users/ADDRESS/… for a mailbox's messages and
 // folders, and its sendMail; /drives/ID/…, /shares/ID/…, /me/drive/… or /users/ADDRESS/drive/… for files, within a ticked folder,
@@ -61,145 +36,8 @@ export async function graph(email: string, path: string, checkpoint?: () => void
 const ATOM = "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+", ADDRESS = `${ATOM}(?:\\.${ATOM})*@${ATOM}(?:\\.${ATOM})*`;
 const WORD = '(?:"(?:[^"\\\\\\r\\n]|\\\\[^\\r\\n])*"|[A-Za-z0-9!#$%&\'*+/=?^_`{|}~\\x80-\\xff.-]+)';
 const FROM = new RegExp(`^(?:(${ADDRESS})|(?:${WORD}(?:[ \\t]+${WORD})*[ \\t]*)?<(${ADDRESS})>)$`);
-const PLAIN_LOCAL_RE = /^[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*$/;
-const PLAIN_DISPLAY_RE = /^[A-Za-z0-9 \t._'-]*$/;
-const MAX_RECIPIENT_DOMAINS = 32;
 
-function parsePlainEmailDomain(raw: string): string | null {
-  const s = raw.trim();
-  if (!s || s.length > 512) return null;
-  const at = s.indexOf('@');
-  if (at <= 0 || at !== s.lastIndexOf('@') || at >= s.length - 1) return null;
-  const local = s.slice(0, at), dom = s.slice(at + 1).toLowerCase();
-  if (!PLAIN_LOCAL_RE.test(local) || !isValidEmailDomain(dom)) return null;
-  return dom;
-}
-
-function addRecipientItems(
-  items: unknown[],
-  domains: Set<string>,
-  state: { count: number; resolved: number; complete: boolean },
-  excludeAddr?: string,
-) {
-  for (const item of items) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      state.count++;
-      state.complete = false;
-      continue;
-    }
-    const eaVals = keyed(item, 'emailaddress');
-    if (eaVals.length !== 1 || !eaVals[0] || typeof eaVals[0] !== 'object' || Array.isArray(eaVals[0])) {
-      state.count++;
-      state.complete = false;
-      continue;
-    }
-    const addrVals = keyed(eaVals[0], 'address');
-    if (addrVals.length !== 1 || typeof addrVals[0] !== 'string' || !addrVals[0].trim()) {
-      state.count++;
-      state.complete = false;
-      continue;
-    }
-    const addr = addrVals[0].trim();
-    if (excludeAddr && addr.toLowerCase() === excludeAddr) continue;
-    state.count++;
-    const dom = parsePlainEmailDomain(addr);
-    if (!dom) {
-      state.complete = false;
-      continue;
-    }
-    state.resolved++;
-    if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(dom)) state.complete = false;
-    else domains.add(dom);
-  }
-}
-
-export function extractJsonMailRecipients(
-  obj: unknown,
-  opts?: { allowTopLevelWithMessage?: boolean; allowEmpty?: boolean },
-): MailRecipients {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { domains: [], count: 0, complete: false };
-  const rec = obj as Record<string, unknown>;
-  const msgVals = keyed(rec, 'message');
-  const domains = new Set<string>();
-  const state = { count: 0, resolved: 0, complete: true };
-  const containers: Record<string, unknown>[] = [];
-  if (msgVals.length > 1) {
-    state.complete = false;
-    const firstObj = msgVals.find(v => v && typeof v === 'object' && !Array.isArray(v));
-    if (firstObj) containers.push(firstObj as Record<string, unknown>);
-  } else if (msgVals.length === 1) {
-    if (!msgVals[0] || typeof msgVals[0] !== 'object' || Array.isArray(msgVals[0])) {
-      return { domains: [], count: 0, complete: false };
-    }
-    containers.push(msgVals[0] as Record<string, unknown>);
-    const hasTopRecips = keyed(rec, 'torecipients').length > 0 || keyed(rec, 'ccrecipients').length > 0 || keyed(rec, 'bccrecipients').length > 0;
-    if (hasTopRecips) {
-      if (opts?.allowTopLevelWithMessage) containers.push(rec);
-      else state.complete = false;
-    }
-  } else {
-    containers.push(rec);
-  }
-
-  let attachmentCount = 0;
-  for (const c of containers) {
-    for (const field of ['torecipients', 'ccrecipients', 'bccrecipients'] as const) {
-      for (const arr of keyed(c, field)) {
-        if (arr === undefined || arr === null) continue;
-        if (!Array.isArray(arr)) { state.complete = false; continue; }
-        addRecipientItems(arr, domains, state);
-      }
-    }
-    for (const att of keyed(c, 'attachments')) {
-      if (Array.isArray(att)) attachmentCount += att.length;
-    }
-  }
-  return {
-    domains: [...domains].sort(),
-    count: state.count,
-    complete: state.complete && (Boolean(opts?.allowEmpty) || state.count > 0) && state.count === state.resolved,
-    attachmentCount,
-  };
-}
-
-function extractMimeRecipients(headers: [string, string][], terminated: boolean): MailRecipients {
-  let complete = terminated;
-  const domains = new Set<string>();
-  let parsedCount = 0;
-  let resolvedCount = 0;
-  for (const [hdrName, val] of headers) {
-    if (hdrName === 'resent-to' || hdrName === 'resent-cc' || hdrName === 'resent-bcc') {
-      complete = false;
-      continue;
-    }
-    if (hdrName !== 'to' && hdrName !== 'cc' && hdrName !== 'bcc') continue;
-    if (/["():;\\]|=\?|[^\x09\x20-\x7e]/.test(val)) complete = false;
-    for (const rawPart of val.split(',')) {
-      const part = rawPart.trim();
-      if (!part) { complete = false; continue; }
-      parsedCount++;
-      let candidate: string | null = null;
-      const lt = part.indexOf('<'), gt = part.indexOf('>');
-      if (lt < 0 && gt < 0) candidate = part;
-      else if (lt >= 0 && gt > lt && gt === part.length - 1 && part.indexOf('<', lt + 1) < 0 && part.indexOf('>', gt + 1) < 0) {
-        const display = part.slice(0, lt).trim();
-        if (!display || PLAIN_DISPLAY_RE.test(display)) candidate = part.slice(lt + 1, gt).trim();
-      }
-      const dom = candidate ? parsePlainEmailDomain(candidate) : null;
-      if (!dom) { complete = false; continue; }
-      resolvedCount++;
-      if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(dom)) complete = false;
-      else domains.add(dom);
-    }
-  }
-  return {
-    domains: [...domains].sort(),
-    count: resolvedCount,
-    complete: complete && parsedCount > 0 && parsedCount === resolvedCount,
-  };
-}
-
-function mime(body: Buffer | undefined, box: string, bare: string): MailRecipients {
+function mime(body: Buffer | undefined, box: string, bare: string): void {
   const refuse = (why: string) => new HttpError(403, `${bare}: ${why}`);
   const b64 = body?.toString('latin1').replace(/[ \t\r\n]/g, '') ?? '';
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4) throw refuse('mail is a JSON object, or MIME in base64 as text/plain');
@@ -219,12 +57,11 @@ function mime(body: Buffer | undefined, box: string, bare: string): MailRecipien
   const m = FROM.exec(from[0].trim()), address = m?.[1] ?? m?.[2];
   if (!address || address.includes('=?')) throw refuse('its From is one plain address, with a display name if any');
   if (address.toLowerCase() !== box) throw refuse("its From must match the runner's mailbox");
-  return extractMimeRecipients(headers, blankIdx >= 0);
 }
 
 // The offer that lets a request through, or why not; and, for files, the origin allowed for Location, or any Graph-issued
 // Location for a validated file's content without a SharePoint site. Each redirect grants only the exact URL.
-async function check(runner: string, ticks: string[], { method, url, headers, json, body: raw }: Request, checkpoint: () => void): Promise<{ offer: string; redirect?: string | true; pathname: string; mailRecipients?: MailRecipients; fileExists?: boolean }> {
+async function check(runner: string, ticks: string[], { method, url, headers, json, body: raw }: Request, checkpoint: () => void): Promise<{ offer: string; redirect?: string | true; pathname: string }> {
   const [, ver] = /^\/(v1\.0|beta)\//.exec(url.pathname) ?? [];
   if (!ver) throw new HttpError(403, `${sanitizePath(url.pathname)}: Microsoft Graph, under /v1.0/ or /beta/`);
   // Neither another method in a header, nor a Prefer that redeems a sharing link, which grants the runner access.
@@ -252,8 +89,6 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
   const body = headers['transfer-encoding'] !== undefined || Number(headers['content-length'] ?? 0) > 0, object = typeof json === 'object' && json !== null;
   if (write && body && !object && !mailbox && !(method === 'PUT' && action === 'content')) throw new HttpError(403, `${safeBare}: a write's body is a JSON object, but a file's content, with PUT …/content, or mail as MIME`);
   let offer: string | undefined, mail = false, redirect: string | true | undefined;
-  let mailRecipients: MailRecipients | undefined;
-  let fileExists: boolean | undefined;
   if (mailbox) {
     const scope = !write ? 'Mail.Read' : ['sendmail', 'send', 'reply', 'replyall', 'forward', 'unsubscribe'].includes(action!) ? 'Mail.Send' : 'Mail.ReadWrite';
     const what = { 'Mail.Read': ['read mail', 'read shared mailboxes'], 'Mail.Send': ['send mail', 'send from shared mailboxes'], 'Mail.ReadWrite': ['write mail', 'write to shared mailboxes'] }[scope];
@@ -261,57 +96,9 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     if (id.toLowerCase() !== runner) needs(`${scope}.Shared`, what[1]);
     offer = `m365:mail:${id.toLowerCase()}`;
     mail = true;
-    let mimeRecips: MailRecipients | undefined;
-    if (write && body && !object) mimeRecips = mime(String(headers['content-type']).toLowerCase().startsWith('text/plain') ? raw : undefined, id.toLowerCase(), safeBare);
+    if (write && body && !object) mime(String(headers['content-type']).toLowerCase().startsWith('text/plain') ? raw : undefined, id.toLowerCase(), safeBare);
     const said = [json, ...keyed(json, 'message')].flatMap(m => [...keyed(m, 'from'), ...keyed(m, 'sender')]), at = (x: unknown) => keyed(x, 'emailaddress').flatMap(e => keyed(e, 'address'));
     if (said.some(x => !at(x).length || at(x).some(a => String(a).toLowerCase() !== id.toLowerCase()))) throw new HttpError(403, `${safeBare}: mail from ${sanitizePath(id)} goes out as ${sanitizePath(id)}`);
-    if (write && (action === 'sendmail' || action === 'forward')) {
-      mailRecipients = mimeRecips ?? (object ? extractJsonMailRecipients(json, { allowTopLevelWithMessage: action === 'forward' }) : { domains: [], count: 0, complete: false });
-    } else if (write && action === 'send') {
-      // Draft recipients can change via a concurrent PATCH between check() and dispatch; keep complete: false.
-      mailRecipients = { domains: [], count: 0, complete: false };
-    } else if (write && (action === 'reply' || action === 'replyall')) {
-      const msgPath = '/' + segs.slice(0, -1).map(encodePart).join('/');
-      const select = 'from,sender,replyTo,toRecipients,ccRecipients';
-      try {
-        const orig = await graph(runner, `${msgPath}?$select=${select}`, checkpoint);
-        const domains = new Set<string>();
-        const state = { count: 0, resolved: 0, complete: true };
-        const primary = Array.isArray(orig?.replyTo) && orig.replyTo.length ? orig.replyTo : orig?.from ? [orig.from] : orig?.sender ? [orig.sender] : [];
-        if (action === 'replyall') {
-          const selfAddr = id.toLowerCase();
-          const others = [
-            ...primary,
-            ...(Array.isArray(orig?.toRecipients) ? orig.toRecipients : []),
-            ...(Array.isArray(orig?.ccRecipients) ? orig.ccRecipients : []),
-          ];
-          addRecipientItems(others, domains, state, selfAddr);
-          if (state.count === 0 && primary.length > 0) addRecipientItems(primary, domains, state);
-        } else {
-          addRecipientItems(primary, domains, state);
-        }
-        const extra = object
-          ? extractJsonMailRecipients(json, { allowTopLevelWithMessage: true, allowEmpty: true })
-          : mimeRecips;
-        if (extra) {
-          for (const d of extra.domains) {
-            if (domains.size >= MAX_RECIPIENT_DOMAINS && !domains.has(d)) state.complete = false;
-            else domains.add(d);
-          }
-          state.count += extra.count;
-          if (extra.complete) state.resolved += extra.count;
-          else state.complete = false;
-        }
-        mailRecipients = {
-          domains: [...domains].sort(),
-          count: state.count,
-          complete: state.complete && state.count > 0 && state.count === state.resolved,
-        };
-      } catch {
-        checkpoint();
-        mailRecipients = { domains: [], count: 0, complete: false };
-      }
-    }
   } else if (top === 'drives' || top === 'shares' || (['users', 'sites'].includes(top) && part === 'drive') || (top === 'sites' && part === 'drives' && segs[3])) {
     needs(write ? 'Files.ReadWrite.All' : 'Files.Read.All', `${write ? 'save' : 'read'} OneDrive or SharePoint files`);
     // A share's site and list are the whole site and library its item is in, past what is ticked.
@@ -322,8 +109,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     if (actions.some((a, k) => a === 'children' && k < actions.length - 1) || segs.some(s => /(^|\.)children\(./i.test(s))) throw new HttpError(403, `${safeBare}: name an item by its own id, as /drives/ID/items/ITEM, not under another's children`);
     if (actions[idx] === 'items' && !segs[idx + 1]) throw new HttpError(403, `${safeBare}: name an item by its own id, as /drives/ID/items/ITEM`);
     if (top === 'shares' && !['', 'driveitem', 'root', 'items', 'listitem'].includes(part)) throw new HttpError(403, `${safeBare}: a share is read through its driveItem, root or items, not its ${sanitizePath(rawPart)}, which reaches past what is ticked`);
-    const { item, exists } = await located(runner, addressed(`/${segs.map(encodePart).join('/')}`), checkpoint);
-    if (write && method === 'PUT' && action === 'content') fileExists = exists;
+    const item = await located(runner, addressed(`/${segs.map(encodePart).join('/')}`), checkpoint);
     offer = await covering(runner, ticks, item.parentReference.driveId, item.id, item.parentReference.id, checkpoint);
     if (!offer) throw new HttpError(403, `${safeBare} is in no folder, file or SharePoint site ticked for this instance`);
     const site = (await siteOf(runner, item.parentReference.driveId, checkpoint)).split(',')[0];
@@ -346,7 +132,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
       if (!await covering(runner, ticks, folder.parentReference.driveId, folder.id, folder.parentReference.id, checkpoint)) throw new HttpError(403, `${safeBare} would put it in a folder no tick covers`);
     }
   }
-  return { offer, redirect, pathname: `/${ver}${bare}`, ...(mailRecipients && { mailRecipients }), ...(fileExists !== undefined && { fileExists }) };
+  return { offer, redirect, pathname: `/${ver}${bare}` };
 }
 
 // Links an answer gives, which the run may then use as they are, read from the path as check() reads it: an upload session's, from
@@ -404,16 +190,13 @@ export default {
 const keyed = (o: unknown, k: string): any[] => o && typeof o === 'object' ? Object.entries(o).filter(([n]) => n.toLowerCase() === k).map(([, v]) => v) : [];
 
 // The item a path names or, for one a write is to make, the nearest folder above it.
-async function located(email: string, at: string, checkpoint: () => void, isFallback = false): Promise<{ item: any; exists: boolean }> {
-  return graph(email, `${at}?$select=id,parentReference`, checkpoint).then(
-    item => ({ item, exists: !isFallback }),
-    e => {
-      const m = /^(.*?):(\/.*):$/.exec(at);
-      if ((e as HttpError).status !== 404 || !m) throw e;
-      const up = m[2].replace(/\/[^/]*$/, '');
-      return located(email, up ? `${m[1]}:${up}:` : m[1], checkpoint, true);
-    },
-  );
+async function located(email: string, at: string, checkpoint: () => void): Promise<any> {
+  return graph(email, `${at}?$select=id,parentReference`, checkpoint).catch(e => {
+    const m = /^(.*?):(\/.*):$/.exec(at);
+    if ((e as HttpError).status !== 404 || !m) throw e;
+    const up = m[2].replace(/\/[^/]*$/, '');
+    return located(email, up ? `${m[1]}:${up}:` : m[1], checkpoint);
+  });
 }
 
 // The item a files path is about: one in a drive, by id or by path, the item a share names, or the root of a drive, for anything

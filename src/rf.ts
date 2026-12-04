@@ -11,7 +11,7 @@ const HELP: Record<string, string> = {
   uploaded): run rf show and merge. It fails, with the reasons, unless every item has a unique id, a name and a kind (input,
   step or output); from names items, never in a circle; file is null or an existing file under upload/ or working/; and status
   is left out or as it is.`,
-  comment: `rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose [--scope JSON]] [--to EMAIL] [--request] TEXT|-
+  comment: `rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose] [--to EMAIL] [--request] TEXT|-
 rf comment SERIES [--json]
 rf comment --mine [--json]
   TARGET is . for your own instance, or a series path such as .. for your series or ../../<series> for another series in your workspace (runs cannot comment inside another instance).
@@ -19,16 +19,7 @@ rf comment --mine [--json]
   In TEXT, [name](PATH) links a file and ![name](PATH) shows an image. Link a comment with cN, [name](#cN), or
   [name](../<label>#cN) for another instance. - reads TEXT from stdin.
   In your own instance, --ask asks for information and --propose asks for approval to act. Either waits on --to EMAIL,
-  else the series owner. --scope JSON attaches a structured execpolicy approval scope to a proposal (owner-only signoff;
-  omit --to or pass the series owner). Supported actions and required fields:
-    graph:sendMail: { "action", "domains": ["example.com"] } (1..16 exact ASCII domains, no wildcards; optional "connection"; no "host"/"port"/"site")
-    databricks:sql: { "action", "sql": "..." } (optional "parameters", "warehouseId", "catalog", "schema", "connection"; no "host"/"port"/"site")
-    e1_ais_write:   { "action", "target": "<E1 form name>" } (optional "host", "port" [requires "host"], "site" or "connection")
-    graph:file_delete: { "action", "target": "<exact URL path>" } (optional "connection", "host": "graph.microsoft.com", "port"; omit "site")
-    graph:excel_write: { "action", "target": "<exact /workbook/ URL path>" } (optional "connection", "host": "graph.microsoft.com", "port"; omit "site")
-    sharepoint_destructive_write: { "action", "host": "<sharepoint host>", "target": "<exact /_api/ or /_vti_bin/ path>" } ("host" required; "ids" required for /deletebyids; optional "port", "site" or "connection")
-    http_delete:    { "action", "target": "<exact URL path>", ... } (requires "connection" or "site"+"host"; optional "host", "port" [requires "host"])
-  All scopes accept optional "maxUses" (1..20, default 1) and never both "site" and "connection"; the server sets workspace.
+  else the series owner. Propose actions in plain language, linking the exact files or items you will use.
   Before acting on an approval, use git diff
   against the signoff commit to check that what you use is unchanged. Comments are not proposal decisions.
   --request marks a series-level note as a request for the series owner to consider, not authority to act.
@@ -96,7 +87,6 @@ async function comment() {
   try {
     parsed = parseArgs({ args, allowPositionals: true, options: {
       in: { type: 'string' }, on: { type: 'string' }, ask: { type: 'boolean' }, propose: { type: 'boolean' },
-      scope: { type: 'string' },
       to: { type: 'string' }, request: { type: 'boolean' }, for: { type: 'string' }, mine: { type: 'boolean' }, json: { type: 'boolean' },
     } });
   } catch (e) { return { ok: false, text: (e as Error).message }; }
@@ -112,7 +102,7 @@ async function comment() {
   } else {
     if (!target?.trim() || /^(?:[-/]|[a-z][a-z\d+.-]*:)|[\\\x00-\x1f\x7f\x85\u2028\u2029]/i.test(target))
       return { ok: false, text: 'rf comment needs a relative target path (such as . or ..), or --mine' };
-    const { in: thread, on, ask, propose, scope, to, request, for: source } = flags;
+    const { in: thread, on, ask, propose, to, request, for: source } = flags;
     const at = on?.indexOf('@') ?? -1, item = at < 0 ? on : on!.slice(0, at), ref = at < 0 ? undefined : on!.slice(at + 1);
     if (thread !== undefined && (on !== undefined || !/^c[1-9]\d*$/.test(thread))) return { ok: false, text: 'Use --in cN or --on ITEM[@REF], not both' };
     if (on !== undefined && (!item?.trim() || (ref !== undefined && !ref.trim()))) return { ok: false, text: 'Use --on ITEM[@REF]' };
@@ -121,11 +111,6 @@ async function comment() {
     if (source !== undefined) {
       if (/^n[1-9]\d*$/.test(source)) return { ok: false, text: 'Series notes (nN) are a chronological log and cannot be linked to proposals; use ordinary rf comment . --propose TEXT' };
       if (!propose || !/^c[1-9]\d*$/.test(source)) return { ok: false, text: '--for cN requires --propose' };
-    }
-    let execpolicy: unknown;
-    if (scope !== undefined) {
-      if (!propose) return { ok: false, text: '--scope JSON requires --propose' };
-      try { execpolicy = JSON.parse(scope); } catch { return { ok: false, text: '--scope must be valid JSON' }; }
     }
     const wordsText = words.join(' '), text = wordsText === '-' ? readFileSync(0, 'utf8') : wordsText;
     if (writing && !text.trim()) return usage('comment');
@@ -142,7 +127,6 @@ async function comment() {
     if (writing) return send('POST', 'api/messages', JSON.stringify({
       ...(kind === 'series' ? { series: id } : { instance: id }), text, thread, item, ref,
       ask: ask ? 'question' : propose ? 'proposal' : undefined, to, request, for: source,
-      ...(execpolicy !== undefined && { execpolicy }),
     }));
     if (kind !== 'series') return { ok: false, text: `${target} is an instance: name its series to list notes` };
     listed = await send('GET', `api/series/${id}/notes`);

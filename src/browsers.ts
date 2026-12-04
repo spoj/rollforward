@@ -17,7 +17,7 @@ import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, forgetGrants, unapproved } from './grants.ts';
 import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, computeProjectionHash, queryOf, resolveExecPolicyMode, shouldObserveAllWrites, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
+import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, queryOf, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { REDACT_V, scrubText } from './redact.ts';
 
@@ -1400,14 +1400,14 @@ export async function drainBrowserJudgments(ms = 5_000): Promise<void> {
 }
 
 // Post-publish observe-only policy evaluation: reads the verified published http.jsonl (never mutating it,
-// never comparing container vs server clocks), runs Stage 1 + optional Stage-2 `decide` on `escalate` entries
-// (and, when `observeAllWrites` is enabled in observe mode, on non-denied writes, deduplicating Stage-1 `allow`
-// writes per session by `projHash` strictly when `typeof payloadSensitive === 'number' && payloadSensitive < 0.5`),
-// and writes `<id>.policy.json` sidecar beside `<manifestsDir>/<inst>/<id>.json`.
+// never comparing container vs server clocks), runs Stage 1 + Stage 1.5 + optional Stage-2 `decide` on `escalate` entries
+// (deduplicating `write_escalate` writes per session by `projHash` strictly when `verdict.action === 'allow'` and
+// `typeof payloadSensitive === 'number' && payloadSensitive < 0.5`), and writes `<id>.policy.json` sidecar beside
+// `<manifestsDir>/<inst>/<id>.json`.
 export async function judgeBrowserSession(
   inst: Instance,
   manifest: BrowserAuditManifest,
-  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string; observeAllWrites?: boolean } = {},
+  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string } = {},
 ): Promise<BrowserPolicySidecar | undefined> {
   if (isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
@@ -1441,10 +1441,6 @@ export async function judgeBrowserSession(
         autonomous: runAuth?.autonomous,
       })
     : undefined;
-  const observeAll = opts.observeAllWrites ?? (
-    shouldObserveAllWrites()
-    && resolveExecPolicyMode({ workspaceId: runAuth?.workspace ?? seriesObj?.workspace, seriesId: inst.seriesId || undefined }) === 'observe'
-  );
 
   const sidecar: BrowserPolicySidecar = {
     version: 1,
@@ -1464,7 +1460,6 @@ export async function judgeBrowserSession(
   };
   let anyEvaluated = false;
   let escalateCalls = 0;
-  let observeAllCalls = 0;
   let exactCostTotal = 0;
   let estCostTotal = 0;
   let hasExactCost = false;
@@ -1514,20 +1509,27 @@ export async function judgeBrowserSession(
 
       const safe = entry as unknown as SafeRequestProjection;
       const projHash = computeProjectionHash(safe);
-      const decision = stage1(safe, undefined, { mode: 'observe' });
+      let decision = stage1(safe, { mode: 'observe' });
+      if (decision.action === 'escalate') {
+        const express = getExpressRuleEvaluator()?.(safe, {
+          workspaceId: runAuth?.workspace ?? seriesObj?.workspace,
+          seriesId: inst.seriesId || undefined,
+        });
+        if (express) {
+          decision = { ...express, decisionId: express.decisionId || decision.decisionId, mode: 'observe' };
+        }
+      }
       const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision({ ...decision, projHash });
 
       const isEscalate = decision.action === 'escalate';
-      const isObserveAllWrite = observeAll && !isEscalate && decision.action !== 'deny';
       // A query's string values never reach the server, so a write carrying one, as ?op=save or ?op=delete, is never deduplicated.
-      const canDedup = isObserveAllWrite && decision.action === 'allow' && !/<str>|<key>|\[REDACTED/.test(queryOf(safe.url));
-      if (decide && (isEscalate || isObserveAllWrite)) {
+      const canDedup = isEscalate && !/<str>|<key>|\[REDACTED/.test(queryOf(safe.url));
+      if (decide && isEscalate) {
         if (canDedup && seenByProjHash.has(projHash)) {
           compact.stage2 = seenByProjHash.get(projHash)!;
-        } else if (isEscalate ? escalateCalls < MAX_STAGE2_JUDGMENTS_PER_SESSION : observeAllCalls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
+        } else if (escalateCalls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
           if (isInstanceDeleted(inst)) return undefined;
-          if (isEscalate) escalateCalls++;
-          else observeAllCalls++;
+          escalateCalls++;
           let failed = false;
           const verdict = await decide(
             {
@@ -1555,7 +1557,7 @@ export async function judgeBrowserSession(
               exactCostTotal += cost;
               hasExactCost = true;
             }
-            if (canDedup && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
+            if (canDedup && verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
               seenByProjHash.set(projHash, { ...verdict, dedupOf: decision.decisionId });
             }
           }
@@ -1571,7 +1573,7 @@ export async function judgeBrowserSession(
 
       if (typeof entry.n === 'number') sidecar.decisions[String(entry.n)] = compact;
 
-      if ((compact.action !== 'allow' || compact.stage2?.action === 'deny') && sidecar.flagged.length < 32) {
+      if ((compact.action === 'deny' || compact.stage2?.action === 'deny') && sidecar.flagged.length < 32) {
         const op = Array.isArray(entry.actions) && (entry.actions as any[])[0]?.op
           ? String((entry.actions as any[])[0].op)
           : String(entry.effectiveMethod ?? entry.method);

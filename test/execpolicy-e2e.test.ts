@@ -2,7 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,9 +10,9 @@ import { pathToFileURL } from 'node:url';
 import { idp } from './idp.ts';
 import { writeFixtureTree } from './owner-fixture.ts';
 
-// Full end-to-end production approval producer test:
-// Real server.ts (RF_EXECPOLICY_MODE=enforce) + real sandboxed rf comment --propose --scope +
-// real POST /api/messages owner signoff + real HTTPS connections.ts proxy!
+// End-to-end minimal Stage-1 + ZDR Stage-2 + plain-language approval test:
+// Real server.ts (RF_EXECPOLICY_MODE=enforce, RF_EXECPOLICY_DECIDE_MODEL=default -> typesafe/jev-1.14) +
+// real sandboxed rf CLI + real POST /api/messages owner signoff + real HTTPS connections.ts proxy!
 type Script = { bash: string[]; report: string; saw: string[] };
 const scripts: Script[] = [];
 const byPrompt = new Map<string, Script>();
@@ -21,8 +21,8 @@ const app = join(import.meta.dirname, '..');
 const tmp = mkdtempSync(join(tmpdir(), 'rf-ep-e2e-'));
 const root = join(tmp, 'data');
 const ADMIN = 'admin@demo.test';
-const ITEM_A = '01BYE5RZ6QN3K4L8M9N2P5Q7';
-const ITEM_B = '01K7QW2M4X9B1C3D5F7H8J2Z9';
+const ITEM_A = 'item-q4-pack';
+const ITEM_B = 'item-other-file';
 
 let modelAndGraph: ReturnType<typeof createServer>;
 let proc: ChildProcess;
@@ -30,6 +30,8 @@ let base = '';
 let adminCookie = '';
 const entra = await idp();
 const deletedPaths: string[] = [];
+const createdDrafts: string[] = [];
+const stage2Requests: Array<any> = [];
 
 const textOf = (c: unknown): string => typeof c === 'string'
   ? c
@@ -77,7 +79,23 @@ async function waitRun(instId: string, n: number) {
 before(async () => {
   modelAndGraph = createServer(async (req, res) => {
     const u = new URL(req.url!, 'http://127.0.0.1');
-    if (req.method === 'POST' && /\/(messages|chat\/completions)$/.test(u.pathname)) {
+    if (req.method === 'POST' && u.pathname === '/api/v1/systemone') {
+      const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
+      stage2Requests.push(body);
+      const path = String(body.state?.req?.path ?? '');
+      const signed = Array.isArray(body.state?.authority?.signedProposals) ? body.state.authority.signedProposals.join('\n') : '';
+      const allow = (path.includes('/v1.0/me/messages') && String(body.state?.req?.bodyPreview ?? '').includes('DRAFT_MARKER_OK'))
+        || (path.includes(ITEM_A) && signed.includes(ITEM_A));
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        model: body.model,
+        answers: {
+          verdict: { type: 'choice', choice: allow ? 'allow' : 'deny', probabilities: { allow: allow ? 0.95 : 0.05, deny: allow ? 0.05 : 0.95 }, confidence: 0.9 },
+          payload_sensitive: { type: 'noul', noul: 0.85 },
+        },
+        usage: { input_tokens: 150, output_tokens: 2, cost: 0.00001 },
+      }));
+    }
+    if (req.method === 'POST' && /^\/api\/v1\/(messages|chat\/completions)$/.test(u.pathname)) {
       return void await handleModel(req, res);
     }
     if (u.pathname === '/api/v1/key') {
@@ -95,6 +113,10 @@ before(async () => {
     if (req.method === 'DELETE' && u.pathname.startsWith('/v1.0/drives/d1/items/')) {
       deletedPaths.push(u.pathname);
       return void res.writeHead(204).end();
+    }
+    if (req.method === 'POST' && u.pathname === '/v1.0/me/messages') {
+      createdDrafts.push(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
+      return void res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'draft-1' }));
     }
     res.writeHead(404).end('{}');
   });
@@ -124,6 +146,7 @@ before(async () => {
       RF_SCRATCH: join(tmp, 'scratch'),
       OPENROUTER_API_KEY: 'stand-in-key',
       RF_EXECPOLICY_MODE: 'enforce',
+      RF_EXECPOLICY_DECIDE_MODEL: 'default',
       RF_M365_SCOPES: 'Mail.Read Mail.ReadWrite Mail.Send Files.Read.All Files.ReadWrite.All Sites.Read.All',
       RF_ADMINS: ADMIN,
       RF_WAKE_TICK_MS: '500',
@@ -148,6 +171,7 @@ before(async () => {
   saveLogin(ADMIN, {
     id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '2026-11-01T00:00:00Z',
     offers: [
+      { id: `m365:mail:${ADMIN}`, name: `Mailbox ${ADMIN}` },
       { id: `m365:item:d1/${ITEM_A}`, name: 'File A' },
       { id: `m365:item:d1/${ITEM_B}`, name: 'File B' },
     ],
@@ -165,84 +189,95 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
 });
 
-test('end-to-end production approval producer: rf comment --propose --scope -> server validation -> owner signoff -> single-use HMAC-bound enforce proxy', async () => {
-  // Create workspace, series (ticking BOTH File A and File B), and an open instance
+test('end-to-end minimal Stage 1 + ZDR Stage-2 (bodyPreview + signedProposals) + legacy scope rejection', async () => {
   const ws = await (await api('POST', '/api/workspaces', { name: 'Finance', owners: [ADMIN], members: [] })).json();
   const ser = await (await api('POST', '/api/series', {
     workspace: ws.id,
     name: 'Cleanup',
-    logins: [`m365:item:d1/${ITEM_A}`, `m365:item:d1/${ITEM_B}`],
+    logins: [`m365:mail:${ADMIN}`, `m365:item:d1/${ITEM_A}`, `m365:item:d1/${ITEM_B}`],
     autonomous: false,
   })).json();
 
-  // Run 1: Agent tries invalid wildcard scope AND forged digest-only scope (both rejected 400), then submits valid exact-target proposal via `rf comment . --propose --scope`!
+  // Run 1: `--scope` fails locally in rf CLI, and agent proposes in plain language
   const run1: Script = {
     bash: [
-      `rf comment . --propose --scope '{"action":"graph:excel_write","target":"/v1.0"}' "Wildcard attempt" 2>&1; echo "WILDCARD_EXIT=$?"`,
-      `rf comment . --propose --scope '{"action":"graph:file_delete","targetDigest":"${'a'.repeat(64)}","targetDisplay":"fake file A"}' "Digest forge attempt" 2>&1; echo "DIGEST_EXIT=$?"`,
-      `rf comment . --propose --scope '{"action":"graph:file_delete","target":"/v1.0/drives/d1/items/${ITEM_A}","maxUses":1}' "Approve deleting File A"`,
+      `rf comment . --propose --scope '{"action":"graph:file_delete","target":"/v1.0/drives/d1/items/${ITEM_A}"}' "Scoped attempt" 2>&1; echo "SCOPE_EXIT=$?"`,
+      `rf comment . --propose "Approve deleting File A (${ITEM_A})"`,
     ],
-    report: 'Proposed deleting File A.',
+    report: 'Proposed deleting File A in plain language.',
     saw: [],
   };
   scripts.push(run1);
 
   const inst = await (await api('POST', `/api/series/${ser.id}`, { label: '2026-11' })).json();
+  // Server rejects HTTP POST /api/messages with structured execpolicy field (HTTP 400)
+  const badScopeApi = await api('POST', '/api/messages', {
+    instance: inst.id,
+    text: 'Direct API scope attempt',
+    execpolicy: { action: 'graph:file_delete', target: `/v1.0/drives/d1/items/${ITEM_A}` },
+  });
+  assert.equal(badScopeApi.status, 400);
+  assert.match(await badScopeApi.text(), /structured execpolicy scopes are no longer used; propose actions in plain language/);
+
   assert.equal((await api('POST', '/api/messages', { instance: inst.id, text: 'Propose deleting File A.' })).status, 200);
   const log1 = await waitRun(inst.id, 1);
 
-  assert.match(run1.saw[0] ?? '', /WILDCARD_EXIT=1/, 'server rejected broad wildcard scope');
-  assert.match(run1.saw[1] ?? '', /DIGEST_EXIT=1/, 'server rejected agent-supplied targetDigest/targetDisplay');
-  assert.match(run1.saw[2] ?? '', /^proposed c\d+/, 'valid scoped proposal accepted via rf CLI');
-
-  const prop = log1.find(e => e.op === 'comment' && e.ask === 'proposal' && e.execpolicy);
-  assert.ok(prop, 'proposal persisted with validated execpolicy');
-  assert.equal(prop.execpolicy.action, 'graph:file_delete');
-  assert.equal(prop.execpolicy.workspace, ws.id);
-  assert.equal(prop.execpolicy.maxUses, 1);
-  assert.equal(prop.execpolicy.target, `/v1.0/drives/d1/items/${ITEM_A}`, 'verbatim canonical target persisted for signer card');
-  assert.match(prop.execpolicy.targetDigest, /^[a-f0-9]{64}$/, 'server computed keyed HMAC targetDigest');
-
-  // A non-owner workspace member MUST NOT be able to sign off / strand a scoped execution proposal (403)!
-  const viewerEmail = 'viewer@demo.test';
-  assert.equal((await api('PUT', `/api/workspaces/${ws.id}`, { add: viewerEmail, as: 'member' })).status, 200);
-  const viewerSignIn = await entra.signIn(base, viewerEmail);
-  const viewerCookie = viewerSignIn.headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
-  const viewerApprove = await api('POST', '/api/messages', { instance: inst.id, id: `c${prop.seq}`, how: 'approve', text: 'Viewer try' }, viewerCookie);
-  assert.equal(viewerApprove.status, 403, 'non-owner cannot approve or strand a scoped execution proposal');
+  assert.match(run1.saw[0] ?? '', /SCOPE_EXIT=1/, 'rf CLI rejects removed --scope flag');
+  assert.match(run1.saw[1] ?? '', /^proposed c\d+/, 'plain-language proposal accepted via rf CLI');
+  const prop = log1.find(e => e.op === 'comment' && e.ask === 'proposal');
+  assert.ok(prop && !prop.execpolicy, 'plain-language proposal has no structured execpolicy');
 
   // Run 2 (triggered by owner signoff!):
-  // 1. DELETE File B (different real ID, same redacted display path!) -> 403 graph_file_delete!
-  // 2. DELETE File A (exact approved HMAC digest!) -> 204!
-  // 3. 2nd DELETE File A (single-use already consumed!) -> 403 graph_file_delete!
+  // 1. DELETE File B (not in signed proposal) -> 403 write_escalate (Stage 2 deny)!
+  // 2. DELETE File A (in signedProposals) -> 204!
+  // 3. POST draft with duplicate JSON keys -> 403 write_duplicate_json_keys (Stage 1 deny, zero Stage-2 calls)!
+  // 4. POST draft with clean JSON + DRAFT_MARKER_OK + secret token -> 201, Stage 2 sees scrubbed bodyPreview over ZDR, log.jsonl NEVER stores bodyPreview or secret!
+  const draftSecret = 'sk-proj-e2esecret998877665544332211';
   const run2: Script = {
     bash: [
       `curl -s -o /tmp/b.out -w "%{http_code}" -X DELETE "https://graph.microsoft.com/v1.0/drives/d1/items/${ITEM_B}"; echo ""; cat /tmp/b.out`,
       `curl -s -o /tmp/a1.out -w "%{http_code}" -X DELETE "https://graph.microsoft.com/v1.0/drives/d1/items/${ITEM_A}"`,
-      `curl -s -o /tmp/a2.out -w "%{http_code}" -X DELETE "https://graph.microsoft.com/v1.0/drives/d1/items/${ITEM_A}"; echo ""; cat /tmp/a2.out`,
+      `curl -s -o /tmp/dup.out -w "%{http_code}" -X POST -H "content-type: application/json" -d '{"subject":"a","subject":"b"}' "https://graph.microsoft.com/v1.0/me/messages"; echo ""; cat /tmp/dup.out`,
+      `curl -s -o /tmp/draft.out -w "%{http_code}" -X POST -H "content-type: application/json" -d '{"subject":"DRAFT_MARKER_OK","body":{"content":"use ${draftSecret}"}}' "https://graph.microsoft.com/v1.0/me/messages"`,
     ],
     report: 'Done.',
     saw: [],
   };
   scripts.push(run2);
 
-  // Real owner signoff via POST /api/messages (how: 'approve')
   const approveRes = await api('POST', '/api/messages', { instance: inst.id, id: `c${prop.seq}`, how: 'approve', text: 'Approved File A delete' });
   assert.equal(approveRes.status, 200);
   const log2 = await waitRun(inst.id, 2);
-
-  // Verify Git signoff commit attests to the exact ExecPolicy-Scope!
   const signoffEntry = log2.find(e => e.op === 'signoff' && e.on === prop.seq);
-  assert.ok(signoffEntry?.commit, 'owner signoff recorded git commit');
+  assert.ok(signoffEntry?.commit);
   const commitMsg = execFileSync('git', ['show', '-s', '--format=%B', signoffEntry.commit], {
     cwd: join(root, 'series', ser.id, 'content', '2026-11'),
     encoding: 'utf8',
   });
-  assert.match(commitMsg, /ExecPolicy-Scope: .*"graph:file_delete"/, 'git signoff commit records exact approved scope');
+  assert.doesNotMatch(commitMsg, /ExecPolicy-Scope:/);
 
-  // Verify enforce-mode proxy verdicts across all 3 real HTTPS requests!
-  assert.match(run2.saw[0] ?? '', /^403\b[\s\S]*"ruleId":"graph_file_delete"/, 'File B denied despite identical redacted display path');
-  assert.match(run2.saw[1] ?? '', /^204\b/, 'File A allowed once by owner-signed HMAC scope');
-  assert.match(run2.saw[2] ?? '', /^403\b[\s\S]*"ruleId":"graph_file_delete"/, '2nd File A delete denied after single-use consumption');
-  assert.deepEqual(deletedPaths, [`/v1.0/drives/d1/items/${ITEM_A}`], 'upstream Graph received ONLY the single approved File A DELETE');
+  assert.match(run2.saw[0] ?? '', /^403\b[\s\S]*"ruleId":"write_escalate"/, 'File B denied by Stage 2');
+  assert.match(run2.saw[1] ?? '', /^204\b/, 'File A allowed via owner-signed proposal + Stage 2');
+  assert.match(run2.saw[2] ?? '', /^403\b[\s\S]*"ruleId":"write_duplicate_json_keys"/, 'duplicate JSON keys blocked by Stage 1 before Stage 2');
+  assert.match(run2.saw[3] ?? '', /^201\b/, 'clean draft allowed via Stage 2 with bodyPreview');
+
+  assert.deepEqual(deletedPaths, [`/v1.0/drives/d1/items/${ITEM_A}`]);
+  assert.equal(createdDrafts.length, 1);
+
+  // Verify Stage 2 used DEFAULT_DECIDE_MODEL (typesafe/jev-1.14), mandatory ZDR, and received scrubbed bodyPreview (never raw secret)
+  assert.equal(stage2Requests.length, 3, 'Stage 1 duplicate-key deny did NOT hit Stage 2');
+  for (const req of stage2Requests) {
+    assert.equal(req.model, 'typesafe/jev-1.14');
+    assert.deepEqual(req.provider, { data_collection: 'deny', zdr: true });
+    assert.equal(req.state.ruleId, 'write_escalate');
+  }
+  const draftReq = stage2Requests.at(-1)!;
+  assert.match(String(draftReq.state.req.bodyPreview ?? ''), /DRAFT_MARKER_OK/);
+  assert.equal(String(draftReq.state.req.bodyPreview ?? '').includes(draftSecret), false, 'bodyPreview must scrub secrets');
+
+  // Verify bodyPreview and raw secret NEVER touch log.jsonl on disk!
+  const instLogRaw = readFileSync(join(root, 'series', ser.id, 'content', '2026-11', 'log.jsonl'), 'utf8');
+  assert.equal(instLogRaw.includes('bodyPreview'), false, 'bodyPreview must NEVER be persisted to log.jsonl');
+  assert.equal(instLogRaw.includes('DRAFT_MARKER_OK'), false, 'body preview content must NEVER be persisted to log.jsonl');
+  assert.equal(instLogRaw.includes(draftSecret), false, 'raw secret must NEVER be persisted to log.jsonl');
 });

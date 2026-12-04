@@ -10,9 +10,9 @@ import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson }
 import { seriesSettings } from './series.ts';
 import { isPerson } from './messages.ts';
 import { recordCost } from './costs.ts';
-import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, normalizeServiceUpstreamBase, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
+import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
-import { compactDecision, computeProjectionHash, findCurrentEpochApproval, loadExecPolicyConfig, resolveExecPolicyMode, shouldObserveAllWrites, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
+import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
 import { scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -20,7 +20,7 @@ import { token } from './entra.ts';
 import { lender, loginGeneration, logins, saveLogin, secret, use, type Offer } from './logins.ts';
 import graph from './connections/graph.ts';
 import databricks from './connections/databricks.ts';
-import service from './connections/service.ts';
+import service, { normalizeServiceUpstreamBase } from './connections/service.ts';
 import * as openrouter from './connections/openrouter.ts';
 import * as exa from './connections/exa.ts';
 
@@ -39,7 +39,6 @@ import * as exa from './connections/exa.ts';
 // its key, which no person lends: a request is checked against its policy and has the key put in for the run's stand-in, and what
 // its answer cost adds to the run's.
 
-export type MailRecipients = { domains: string[]; count: number; complete: boolean; attachmentCount?: number };
 export type Connection = { name: string; type: string; [setting: string]: any };
 export type Request = { method: string; url: URL; headers: Record<string, string | string[] | undefined>; json?: any; body?: Buffer; target?: string };
 export type Type = {
@@ -49,9 +48,8 @@ export type Type = {
   hosts?(c: Connection): string[];
   // The offer a request needs ticked, its JSON body as it goes on, if the type rewrote it, and the origin where its answer's
   // Location is a link (true accepts any Location, still granting only its exact URL); or a refusal.
-  // A request that sends mail also reads, on asking, what goes, its recipients and its attachments' sha256s, or why that can't be read.
   // Async policy and link work checkpoints before each new outbound request, including after awaiting credentials.
-  check?(c: Connection, runner: string, ticks: string[], r: Request, checkpoint: () => void): Promise<{ offer: string; json?: unknown; redirect?: string | true; pathname?: string; mailRecipients?: MailRecipients; fileExists?: boolean }> | { offer: string; json?: unknown; redirect?: string | true; pathname?: string; mailRecipients?: MailRecipients; fileExists?: boolean };
+  check?(c: Connection, runner: string, ticks: string[], r: Request, checkpoint: () => void): Promise<{ offer: string; json?: unknown; redirect?: string | true; pathname?: string }> | { offer: string; json?: unknown; redirect?: string | true; pathname?: string };
   links?(answer: any, path: string, email: string, ticks: string[], checkpoint: () => void, method?: string, status?: number): Array<string | { url: string; kind: 'upload_session' | 'download' | 'redirect' }> | Promise<Array<string | { url: string; kind: 'upload_session' | 'download' | 'redirect' }>>;
   // What a run's environment holds for it, given the instance's ticks.
   env?(c: Connection, ticks: string[]): Record<string, string>;
@@ -543,7 +541,6 @@ export async function serverCall(
   const url = new URL(path, `https://${s.host}`), raw = Buffer.from(JSON.stringify(json));
   const out = s.check({ method: 'POST', url, headers: { 'content-type': 'application/json' }, json, body: raw }) ?? json;
   const target = `${upstreams[s.host] ?? `https://${s.host}`}${url.pathname}${url.search}`;
-  const redact = (msg: string) => apiKey ? msg.replaceAll(apiKey, '[redacted]') : msg;
   let r: Response | undefined, text = '', failed: Error | undefined, abortedBetweenAttempts = false;
   const signal = AbortSignal.timeout(timeoutMs);
   try {
@@ -571,7 +568,7 @@ export async function serverCall(
     text = await providerText(r);
   } catch (e) {
     if (e instanceof HttpError) throw e;
-    failed = new Error(redact((e as Error).message));
+    failed = new Error(redactApiKeys((e as Error).message, apiKey));
   }
   const type = r?.headers.get('content-type') ?? '', events = parseEvents(text);
   const headers: Record<string, string> = {};
@@ -617,6 +614,12 @@ const keyStates = new Map<string, KeyState>(), spent = new Set<string>();
 let using: 'primary' | 'fallback' = 'primary', creditError: CreditError | null = null;
 const switchUsd = () => Number(process.env.RF_KEY_SWITCH_USD ?? 50);
 export const serverKeys = () => [process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_FALLBACK_KEY].filter((k): k is string => !!k);
+function redactApiKeys(msg: string, ...extraKeys: Array<string | undefined>): string {
+  const keys = new Set<string>([...serverKeys(), process.env.EXA_API_KEY ?? '', ...extraKeys.map(k => k ?? '')]);
+  let out = msg;
+  for (const k of keys) if (k) out = out.replaceAll(k, '[redacted]');
+  return out;
+}
 export const openrouterCreditError = (): CreditError | null => creditError;
 
 // Every key checked again now, as just after OpenRouter's daily limits reset at UTC midnight.
@@ -661,7 +664,7 @@ export function keyOut(key: string, status = 403, body?: any, method = 'POST') {
   if (status === 402) {
     if (!creditError) {
       const raw = typeof body?.error?.message === 'string' ? body.error.message.replace(/\s+/g, ' ').trim() : '';
-      const cleaned = serverKeys().reduce((m, k) => m.replaceAll(k, '[redacted]'), raw).slice(0, 200);
+      const cleaned = redactApiKeys(raw, key).slice(0, 200);
       const message = cleaned || 'OpenRouter account credits exhausted (402)';
       creditError = { at: new Date().toISOString(), message };
       const which = key === process.env.OPENROUTER_FALLBACK_KEY ? 'fallback' : 'primary';
@@ -844,7 +847,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     bodyShape?: Record<string, string>;
     completeness?: { transport: string; decode: string; extract: string; reasons?: string[] };
     dupKeys?: true;
-    graphqlOp?: string;
     policy?: CompactPolicyDecision;
   } | undefined;
   const log = (status: number, bytes: number, more?: object) => {
@@ -858,6 +860,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     sending.delete(req);
   };
   let jsonApi = false;
+  let apiKey = '';
   try {
     const url = URL.parse(req.url!, `https://${host}`);
     if (!url) throw new HttpError(403, `invalid request target: ${redactAuditTarget(req.url ?? '')}`);
@@ -893,13 +896,12 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     // most any of their hosts takes; a JSON body goes on as the JSON it read, as it rewrote
     // it, never as bytes another parser might read otherwise, such as a key twice. A deployment's service streams through a bounded
     // 64 KiB prefix read first (keeping large binary and non-JSON streams flowing with backpressure), and continues buffering up to
-    // 32 MB (forwarded verbatim) for JSON writes on structured routes or carrying a JSON/whitespace prefix or Content-Encoding.
+    // 32 MB (forwarded verbatim) for JSON writes carrying a JSON/whitespace prefix or Content-Encoding.
     const isJson = /json/i.test(String(req.headers['content-type']));
     // A file's content, PUT …/content, streams on as its bytes, a JSON file's too.
     let raw: Buffer | undefined, lastSeg = '';
     try { lastSeg = decodeURIComponent(url.pathname.split('/').pop() ?? '').toLowerCase(); } catch {}
     const serviceUpstreamBase = c?.type === 'service' ? normalizeServiceUpstreamBase(c.url) : undefined;
-    const serviceBasePath = serviceUpstreamBase ? (URL.parse(serviceUpstreamBase)?.pathname ?? '').replace(/\/+$/, '') : '';
     const serviceSnapshot = c?.type === 'service'
       ? { url: serviceUpstreamBase, key: c.key ?? '', updatedAt: c.updated_at ?? '' }
       : undefined;
@@ -964,16 +966,12 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     const r = { method, url, headers: req.headers, json, body: raw, target: req.url! };
     let out = json, auth: Record<string, string> = {}, as = '', ticks: string[] = [], redirect: string | true | undefined, targetPath = url.pathname;
-    let mailRecipients: MailRecipients | undefined;
-    let fileExists: boolean | undefined;
     const lent = checkpoint();
     if (c) {
       const { by, logins } = lent, checked = await types[c.type].check!(c, by, ticks = logins, r, checkpoint), login = loginOf(c) as EntraLogin;
       out = checked.json ?? json;
       redirect = checked.redirect;
       targetPath = checked.pathname ?? url.pathname;
-      mailRecipients = checked.mailRecipients;
-      fileExists = checked.fileExists;
       as = use(a.inst, a.n, offer = checked.offer).email;
       if (c.type === 'service') {
         let k = process.env[`RF_SERVICE_KEY_${c.name.toUpperCase().replaceAll('-', '_')}`];
@@ -986,7 +984,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         auth = { authorization: `Bearer ${k}`, 'x-rf-runner': as, 'x-rf-instance': a.inst.id, 'x-rf-run': String(a.n), 'x-rf-series': a.inst.seriesId, 'x-rf-workspace': a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace ?? '' : '' };
       } else auth = { authorization: `Bearer ${await token(as, login.id, login.scope, checkpoint)}` };
     }
-    let apiKey = '';
     if (s) {
       // The key goes in both headers SDKs send one in: Authorization, and x-api-key, as Anthropic's, Pi's among them, and Exa's do.
       out = s.check(r);
@@ -1006,8 +1003,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     if (offer) use(a.inst, a.n, offer);
     if (link) use(a.inst, a.n, link.offer);
 
-    // Unified RequestDescriptor + semantic extraction + execpolicy admission for non-LLM, non-link API connections.
-    const connectionType = c?.type as 'graph' | 'databricks' | 'service' | undefined;
+    // Unified RequestDescriptor + pure transport projection + execpolicy admission for non-LLM, non-link API connections.
     const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
     const isWrite =
       !SAFE_METHODS.has(parsedMethods.wireMethod) ||
@@ -1016,7 +1012,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       (body !== undefined ? body.length > 0 : bodyExpected);
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
-    let deferredJudge: { input: DecideInput; decide: Decide; deadlineMs: number; maxInFlight: number; priority: 'escalate' | 'observeAll' } | undefined;
+    let deferredJudge: { input: DecideInput; decide: Decide; deadlineMs: number; maxInFlight: number } | undefined;
     if (!s && !link) {
       const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
       // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
@@ -1039,12 +1035,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           transport = 'not-read';
           transportReasons = ['prefix-timeout'];
         } else {
-          const rawUpstreamPath = serviceBasePath ? `${serviceBasePath}${targetPath}` : targetPath;
-          let upstreamLower = rawUpstreamPath.toLowerCase();
-          try { upstreamLower = decodeURIComponent(rawUpstreamPath).toLowerCase(); } catch {}
-          const isStructuredServiceRoute =
-            c?.type === 'service' &&
-            (/(?:^|\/)jderest(?:;[^/]*)?\//i.test(upstreamLower) || upstreamLower.includes('/_api/') || upstreamLower.includes('/_vti_bin/') || /(?:^|\/)graphql(?:\/|$)/i.test(upstreamLower));
           const reqEncHeader = Array.isArray(req.headers['content-encoding'])
             ? req.headers['content-encoding'].join(',')
             : typeof req.headers['content-encoding'] === 'string'
@@ -1055,7 +1045,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             !pr.eof &&
             c?.type === 'service' &&
             isJson &&
-            (isStructuredServiceRoute || hasDeclaredJsonValuePrefix(pr.prefix) || hasNonIdentityEnc);
+            (hasDeclaredJsonValuePrefix(pr.prefix) || hasNonIdentityEnc);
           if (shouldBufferServiceJson) {
             const chunks: Buffer[] = [...pr.replayChunks];
             let size = chunks.reduce((n, b) => n + b.length, 0);
@@ -1084,18 +1074,12 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         verifyServiceConnection();
       }
 
-      const upstreamPathname = serviceBasePath ? `${serviceBasePath}${targetPath}` : undefined;
       const descHeaders = rewroteEncodedBody
         ? Object.fromEntries(Object.entries(req.headers).filter(([k]) => k !== 'content-encoding'))
         : req.headers;
-      const { descriptor, methods } = buildApiRequestDescriptor({
+      const { descriptor, methods, bodyPreview } = buildApiRequestDescriptor({
         connection: name,
-        connectionType,
-        upstreamBase: serviceUpstreamBase,
-        upstreamPathname,
         rawDupKeys: rawDupKeys || undefined,
-        mailRecipients,
-        fileExists,
         method,
         methods: parsedMethods,
         url: descUrl,
@@ -1120,25 +1104,21 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const admissionAtSeq = a.inst.log.at(-1)?.seq ?? 0;
       const projHash = computeProjectionHash(descriptor.safe);
 
-      const decision: Decision = cfg.configError
+      let decision: Decision = cfg.configError
         ? { decisionId: randomUUID(), mode: 'enforce', action: 'deny', ruleId: 'policy_config_error', projHash }
         : {
-            ...stage1(
-              descriptor.safe,
-              () => {
-                const ap = findCurrentEpochApproval(a.inst.log, {
-                  uptoSeq: admissionAtSeq,
-                  epoch: runAuth?.epoch,
-                  owner: instOwner,
-                  workspace: instWorkspace,
-                  safe: descriptor.safe,
-                });
-                return ap.approved && ap.approvalRef ? { approvalRef: ap.approvalRef } : undefined;
-              },
-              { mode: effectiveMode },
-            ),
+            ...stage1(descriptor.safe, { mode: effectiveMode }),
             projHash,
           };
+      if (!cfg.configError && decision.action === 'escalate') {
+        const express = getExpressRuleEvaluator()?.(descriptor.safe, {
+          workspaceId: instWorkspace,
+          seriesId: a.inst.seriesId || undefined,
+        });
+        if (express) {
+          decision = { ...express, decisionId: express.decisionId || decision.decisionId, mode: effectiveMode, projHash };
+        }
+      }
 
       const setAudit = () => {
         auditMeta = Object.fromEntries(Object.entries({
@@ -1150,7 +1130,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           bodyShape: descriptor.safe.bodyShape,
           completeness: descriptor.safe.completeness,
           dupKeys: descriptor.safe.dupKeys,
-          graphqlOp: descriptor.safe.graphqlOp,
           policy: { ...compactDecision(decision), atSeq: admissionAtSeq },
         }).filter(([, v]) => v !== undefined)) as typeof auditMeta;
       };
@@ -1169,26 +1148,17 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         return;
       }
 
-      const shouldJudgeObserveWrite =
-        effectiveMode === 'observe' &&
-        shouldObserveAllWrites() &&
-        descriptor.safe.isWrite &&
-        decision.action !== 'deny' &&
-        decision.action !== 'escalate';
-
-      if (decision.action === 'escalate' || shouldJudgeObserveWrite) {
+      if (decision.action === 'escalate') {
         const decide = resolveDecider(cfg);
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
         const maxInFlight = cfg.decide?.maxInFlight ?? 4;
-        // An observed write's verdict is skipped, unlogged, while Stage 2 is full, before its authority is read; an escalation's skip is logged.
-        const priority = decision.action === 'escalate' ? 'escalate' : 'observeAll';
-        if (decision.action === 'escalate' && effectiveMode === 'enforce') {
+        const buildDecideInput = (): DecideInput => {
           const authority = instanceAuthorityContext(a.inst, instOwner, {
             uptoSeq: admissionAtSeq,
             epoch: runAuth?.epoch,
             autonomous: runAuth?.autonomous,
           });
-          const decideInput: DecideInput = {
+          return {
             decisionId: decision.decisionId,
             ruleId: decision.ruleId,
             stage1Action: decision.action,
@@ -1196,9 +1166,12 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             task: instanceTaskSummary(a.inst, authority),
             authority,
             req: descriptor.safe,
+            ...(bodyPreview !== undefined && { bodyPreview }),
           };
+        };
+        if (effectiveMode === 'enforce') {
           decision.stage2 = decide
-            ? await decide(decideInput, AbortSignal.timeout(deadlineMs)).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }))
+            ? await decide(buildDecideInput(), AbortSignal.timeout(deadlineMs)).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }))
             : { action: 'deny', reason: 'no_decider' };
           recordStage2Cost(a.inst, decision.stage2, {
             run: a.n,
@@ -1218,27 +1191,12 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           checkpoint();
           if (offer) use(a.inst, a.n, offer);
           verifyServiceConnection();
-        } else if (decide && (priority === 'escalate' || !stage2Full(maxInFlight, priority))) {
-          const authority = instanceAuthorityContext(a.inst, instOwner, {
-            uptoSeq: admissionAtSeq,
-            epoch: runAuth?.epoch,
-            autonomous: runAuth?.autonomous,
-          });
-          const decideInput: DecideInput = {
-            decisionId: decision.decisionId,
-            ruleId: decision.ruleId,
-            stage1Action: decision.action,
-            projHash,
-            task: instanceTaskSummary(a.inst, authority),
-            authority,
-            req: descriptor.safe,
-          };
+        } else if (decide) {
           deferredJudge = {
-            input: decideInput,
+            input: buildDecideInput(),
             decide,
             deadlineMs,
             maxInFlight,
-            priority,
           };
         }
       }
@@ -1248,16 +1206,10 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
 
     if (!s && isWrite) {
       if (c?.type === 'service') digest = { hash: createHash('sha256'), size: 0 };
-      const hasApproval = Boolean(auditMeta?.policy?.approvalRef);
-      // Durably fsync approval-bearing `send` records BEFORE dialing upstream so host crashes cannot restore spent uses.
       sent = a.inst.append('agent', 'send', {
         run: a.n, name, method, path,
         ...(auditMeta?.effectiveMethod && { effectiveMethod: auditMeta.effectiveMethod }),
-        ...(hasApproval && {
-          approvalRef: auditMeta!.policy!.approvalRef,
-          decisionId: auditMeta!.policy!.decisionId,
-        }),
-      }, hasApproval ? { sync: true } : undefined).seq;
+      }).seq;
       sending.add(req);
     } else if (s) {
       sending.add(req);
@@ -1318,7 +1270,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           recordCost({ at, service: svc, inst: a.inst.id, run: a.n, person: runner, cost, ...(estimated && { estimated: true }), ...(mine && { own: true }) });
         }
       }
-      const failed = answer.failed && [process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_FALLBACK_KEY, process.env.EXA_API_KEY, apiKey].reduce((m, k) => k ? m.replaceAll(k, '[redacted]') : m, answer.failed);
+      const failed = answer.failed && redactApiKeys(answer.failed, apiKey);
       log(failed ? 502 : answer.status, failed ? 0 : answer.bytes, s ? { ...(typeof json?.model === 'string' && json.model && { model: json.model }), cost, ...(estimated && { estimated: true }), ...(failed && { failed }) } : answer.incomplete ? { incomplete: true } : undefined);
       if (s === openrouter && !mine && !answer.failed) keyOut(apiKey, answer.status, answer.events.at(-1), method);
       if (mine && answer.status === 402) {
@@ -1339,7 +1291,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           decide: deferredJudge.decide,
           deadlineMs: deferredJudge.deadlineMs,
           maxInFlight: deferredJudge.maxInFlight,
-          priority: deferredJudge.priority,
           run: a.n,
           person: a.runner,
           onCost: (c, est) => {
@@ -1352,8 +1303,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   } catch (e) {
     // A refusal, or an expired login, is the server's answer; anything else, a failure to reach the host.
     const err = e as Error & { status?: number; login?: string; since?: string }, status = e instanceof HttpError ? err.status! : 502;
-    let msg = [process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_FALLBACK_KEY, process.env.EXA_API_KEY].reduce((m, k) => k ? m.replaceAll(k, '[redacted]') : m, err.message);
-    msg = scrubText(msg).text;
+    const msg = scrubText(redactApiKeys(err.message, apiKey)).text;
     if (err.login && current()) logExpired(a, err.login, err.since ?? '', byLogin(err.login) ? loginOf(byLogin(err.login)!).name : err.login, a.runner);
     log(status, 0, e instanceof HttpError ? { refused: msg } : { failed: msg });
     if (res.headersSent) return void res.destroy();

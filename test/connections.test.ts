@@ -326,8 +326,8 @@ test("a run reads a ticked SharePoint library at Graph's own address, as Graph a
   const { isWrite: graphIsWrite, actions: graphActions, completeness: graphComp, policy: graphPolicy, ...graphCall } = calls().at(-1)!;
   assert.deepEqual(graphCall, { run: 1, name: 'graph', method: 'GET', path: '/v1.0/drives/b!d1/items/a/content', status: 200, bytes: content.a.length });
   assert.equal(graphIsWrite, false);
-  assert.equal(graphActions?.[0]?.op, 'graph:GET');
-  assert.equal(graphComp?.extract, 'complete');
+  assert.equal(graphActions, undefined);
+  assert.equal(graphComp?.extract, 'none');
   assert.deepEqual([graphPolicy?.mode, graphPolicy?.action, graphPolicy?.ruleId], ['observe', 'allow', 'allow_read']);
   assert.ok(methods.length && methods.every(m => m === 'GET'));
   assert.equal(logins.secret(ALICE, 'm365'), 'r1', 'the refresh token turned over and was sealed again');
@@ -1093,7 +1093,7 @@ test('a deployment service gets streamed requests only under the runner\'s ticke
       const { isWrite: svcIsWrite, actions: svcActions, bodyShape: svcShape, completeness: svcComp, dupKeys: svcDupKeys, policy: svcPolicy, ...svcCall } = calls().at(-1)!;
       assert.deepEqual(svcCall, { run: 1, name: 'drop', method: 'PATCH', path: '/AP/file%20name?overwrite=1&x=%2F', status: 201, bytes: r.text.length, sent: log.length - 1, sha256: createHash('sha256').update(body).digest('hex'), size: Buffer.byteLength(body) });
       assert.equal(svcIsWrite, true);
-      assert.equal(svcActions?.[0]?.op, 'service:PATCH');
+      assert.equal(svcActions?.[0]?.op, 'api:PATCH');
       assert.deepEqual(svcShape, { n: 'number' });
       assert.equal(svcComp?.transport, 'complete');
       assert.equal(svcDupKeys, true);

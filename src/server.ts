@@ -20,7 +20,7 @@ import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } fr
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
 import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
-import { getExecPolicyScopes, reloadExecPolicyConfig, validateAndNormalizeApprovalScope, type ApprovalScope } from './execpolicy.ts';
+import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
 import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, hasPendingBrowserAudit, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
@@ -1455,7 +1455,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     } else {
       if (payload.id !== undefined) throw new HttpError(400, 'a new message has no id yet');
       if (payload.ask !== undefined && !run) throw new HttpError(403, 'only a run asks or proposes');
-      if (kind === 'series' && [payload.ask, payload.to, payload.item, payload.ref, payload.thread, payload.for, payload.execpolicy].some(v => v !== undefined))
+      if (payload.execpolicy !== undefined && !(!run && kind === 'instances'))
+        throw new HttpError(400, 'structured execpolicy scopes are no longer used; propose actions in plain language');
+      if (kind === 'series' && [payload.ask, payload.to, payload.item, payload.ref, payload.thread, payload.for].some(v => v !== undefined))
         throw new HttpError(400, 'a series comment is not an ask, proposal, or reply on an item');
       action = kind === 'series' ? 'notes' : 'comment';
     }
@@ -2133,18 +2135,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const who = typeof to === 'string' ? to.toLowerCase() : undefined, p = who && asPerson(who);
     if (who && !(p && canSee(p, t.workspaces[t.series[inst.seriesId].workspace])))
       throw new HttpError(400, `${to} can't see this instance; ask its series owner, ${ownerOf(inst).by}, or someone in its workspace`);
-    let validatedScope: ApprovalScope | undefined;
     if (execpolicy !== undefined) {
-      if (!run || ask !== 'proposal') {
-        throw new HttpError(400, 'execpolicy scope is allowed only on an agent proposal in its own instance');
-      }
-      if (who && who !== run.runner) {
-        throw new HttpError(400, 'scoped execution proposals must wait on the series owner');
-      }
-      validatedScope = validateAndNormalizeApprovalScope(execpolicy, {
-        workspace: t.series[inst.seriesId].workspace,
-        connections: connections(),
-      });
+      throw new HttpError(400, 'structured execpolicy scopes are no longer used; propose actions in plain language');
     }
     const seq = inst.log.length + 1;
     const fields = { ...(under ? { thread: under.thread, parent: under.seq } : { thread: `c${seq}`, item: item ?? null, ref: ref ?? null }),
@@ -2163,7 +2155,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       linked = seriesConversation(inst.seriesId).notes.find(n => n.id === noteFor && n.anchor?.inst === inst.id);
       if (!linked || linked.settled || linked.proposal) throw new HttpError(409, `${noteFor} is not an open note without a pending proposal`);
     }
-    const said = post({ op: 'comment', inst, by, text, under, item, ref, files, quiet, ask, to: who, run, word: word || undefined, noteFor: linked?.id, execpolicy: validatedScope });
+    const said = post({ op: 'comment', inst, by, text, under, item, ref, files, quiet, ask, to: who, run, word: word || undefined, noteFor: linked?.id });
     if (run) return send(res, 200, `${{ question: 'asked', proposal: 'proposed' }[ask as string] ?? 'said'} c${said.seq}${under ? `, under ${thread}` : ''}`);
     res.setHeader('X-RF-Comment-Seq', said.seq);
     // Until a task is renamed, its owner's first root prompt's opening words name it.
