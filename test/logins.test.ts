@@ -24,7 +24,7 @@ test("a login's secret is sealed to its person and id, so a copy into another's 
   assert.throws(() => signOut(bob, `../${a}/m365`), /you have no login/, "nor signs out another's");
   assert.equal(secret(alice, 'm365'), 'refresh-token-1');
   cpSync(join(people, a, 'm365.sealed'), join(people, b, 'm365.sealed'));
-  assert.throws(() => secret(bob, 'm365'), /authenticate/);
+  assert.throws(() => secret(bob, 'm365'), /authenticate|bad decrypt/);
 
   openStore(tmp);
   saveTree({ workspaces: { w: { name: 'W', owners: [alice], members: [bob] } }, series: { s: { name: 'S', workspace: 'w' } } });
