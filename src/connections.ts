@@ -1260,7 +1260,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         }
       }
 
-      setAudit();
+      if (descriptor.safe.isWrite || decision.action !== 'allow' || methods.hdr || methods.hdrConflict || descriptor.safe.dupKeys) {
+        setAudit();
+      }
     }
 
     if (!s && isWrite) {

@@ -2,6 +2,21 @@ import { HttpError } from '../store.ts';
 import { sanitizePath } from '../shared/redact.ts';
 import type { Type } from '../connections.ts';
 
+export function safeDecodedPath(raw: string, onError: (why: string) => Error): string {
+  let decoded: string;
+  try { decoded = decodeURIComponent(raw); } catch { throw onError('invalid path encoding'); }
+  if (
+    !raw.startsWith('/') ||
+    raw.startsWith('//') ||
+    /[%\\?#\x00-\x1f\x7f]/.test(decoded) ||
+    /%(?:2f|5c)/i.test(raw) ||
+    decoded.slice(1).split('/').some((s, i, parts) => /^[. ]+(;|$)/.test(s) || (!s && i < parts.length - 1))
+  ) {
+    throw onError('a path has no empty part, no part of dots and spaces alone or before ;, as .. or ..;, no encoded separator, backslash or nested encoding');
+  }
+  return decoded;
+}
+
 export function normalizeServiceUpstreamBase(rawUrl: unknown): string | undefined {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined;
   const u = URL.parse(rawUrl);
@@ -25,10 +40,7 @@ export default {
   check: async (c, _runner, ticks, r) => {
     const prefixes = c.paths.filter((p: string) => ticks.includes(`${c.name}:${p}`)), target = r.target!.split('?')[0];
     const refuse = (why: string) => new HttpError(403, `${why}; ${c.name}'s ticked prefixes: ${prefixes.join(', ') || 'none'}`);
-    let path: string;
-    try { path = decodeURIComponent(target); } catch { throw refuse('invalid path encoding'); }
-    if (!target.startsWith('/') || target.startsWith('//') || /[%\\?#\x00-\x1f\x7f]/.test(path) || path.slice(1).split('/').some((s, i, parts) => /^[. ]+(;|$)/.test(s) || (!s && i < parts.length - 1)) || /%2f/i.test(target))
-      throw refuse('a path has no empty part, no part of dots and spaces alone or before ;, as .. or ..;, no encoded separator, backslash or nested encoding');
+    const path = safeDecodedPath(target, refuse);
     const prefix = prefixes.find((p: string) => path.startsWith(`/${p}`));
     if (!prefix) throw refuse(`${sanitizePath(path)} is under no prefix ticked for this instance`);
     return { offer: `${c.name}:${prefix}` };

@@ -1344,8 +1344,6 @@ function browserAuditRowsHtml(ba) {
     const warns = [];
     if (e.reqTrunc) warns.push('truncated');
     if (e.dupKeys) warns.push('dupKeys');
-    if (e.logCapped) warns.push('logCapped');
-    if (e.vaultRedactions >= 5) warns.push(`vault:${e.vaultRedactions}`);
     if (e.reqOmitted && e.reqOmitted !== 'policy-profile') warns.push(`omitted:${e.reqOmitted}`);
     if (e.blocked) warns.push(`blocked:${e.blocked}`);
     if (e.error) warns.push(`error:${e.error}`);
@@ -1371,7 +1369,7 @@ function browserAuditHtml(ba) {
   const mismatchMsg = [...(integ.tampered ?? []).map(f => `tampered ${f}`), ...(integ.missing ?? []).map(f => `missing ${f}`)].join(', ');
   return `<div class="ba-wrap"><div class="ba-meta">`
     + `<div class="ba-integ ${integ.ok ? 'ok' : 'bad'}">${integ.ok ? esc(`Host manifest verified (${integ.checked} files)`) : esc(`Integrity mismatch: ${mismatchMsg}`)}</div>`
-    + `<div class="ba-links">${m.file ? `<a href="${fileUrl(m.file)}">Download HTTP log</a>` : ''}${m.cdpFile ? ` · <a href="${fileUrl(m.cdpFile)}">Download CDP log</a>` : ''}${m.policySummary ? ` · Policy: ${esc(String(m.policySummary.totalWrites))} writes (${esc(String(m.policySummary.flagged?.length ?? 0))} flagged)` : ''}</div>`
+    + `<div class="ba-links">${m.file ? `<a href="${fileUrl(m.file)}">Download HTTP log</a>` : ''}${m.cdpFile ? ` · <a href="${fileUrl(m.cdpFile)}">Download CDP log</a>` : ''}${ba.policy ? ` · Policy: ${esc(String(ba.policy.totalWrites))} writes (${esc(String(ba.policy.flagged?.length ?? 0))} flagged)` : ''}</div>`
     + `<div class="ba-bar"><span class="seg">${filters.map(([k, lbl]) => `<button class="${filter === k ? 'sel' : ''}" data-act="ba-filter" data-filter="${k}">${lbl}</button>`).join('')}</span><input type="text" id="ba-q" placeholder="Filter URL, action, method…" value="${esc(ba.q ?? '')}"></div>`
     + `</div><div class="ba-list" id="ba-list">${browserAuditRowsHtml(ba)}</div>`
     + (ba.hasMore ? `<div class="sub" style="padding:8px 0"><button class="btn" data-act="ba-more">Load more</button></div>` : '')

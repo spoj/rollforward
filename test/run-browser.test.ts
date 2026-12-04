@@ -179,6 +179,13 @@ test("after each tool call, offline print browsers are shot unless their page lo
   assert.deepEqual(shots.map(e => [e.by, e.run, e.site, e.file]), [['server', 2, 'print', 'browser/run 2 print 1.png'], ['server', 2, 'print', 'browser/run 2 print 2.png']]);
   assert.equal(readFileSync(join(inst.dir, 'browser/run 2 print 2.png'), 'utf8'), 'page 2');
   assert.equal(statSync(join(inst.dir, 'browser/run 2 print 1.png')).mode & 0o222, 0, 'the agent reads it but cannot change it');
+
+  for (let i = 3; i <= 125; i++) {
+    page = Buffer.from(`page ${i}`);
+    await browsers.shoot({ printOnly: true });
+  }
+  assert.equal(browsers.shots, 120, 'print shots cap at MAX_SHOTS (120)');
+  assert.equal(inst.log.filter(e => e.op === 'shot').length, 120);
 });
 
 test("the agent says a website signed it out: its runner's login is marked expired and its browser closes, keeping its request log", async () => {
@@ -927,27 +934,6 @@ test('old website internal flags do not let browsers reach hosts absent from the
   } finally {
     await browsers.close();
   }
-});
-
-test("a website set --internal true before 0.3.12 keeps its reach: at the server's start its hosts at internal addresses join the shared record and its flag goes, but for a host an admin took out since, and one that resolves nowhere yet waits for the next start", async () => {
-  const { enrolFlagged } = await import('../src/browsers.ts'), { letIn, setLetIn } = await import('../src/connections.ts');
-  // 10.1.2.3 an admin took out above.
-  sites({ crm: { url: 'https://crm.example.com/', hosts: ['10.4.5.6', '10.1.2.3'], writeback: false, internal: true }, later: { url: 'https://later.invalid/', hosts: [], writeback: false, internal: true } });
-  await enrolFlagged();
-  assert.deepEqual(Object.entries(letIn()).map(([h, { by }]) => [h, by]), [['10.4.5.6', 'server']]);
-  assert.deepEqual({ ...websitesOf(alice) }, { crm: { url: 'https://crm.example.com/', hosts: ['10.4.5.6', '10.1.2.3'], writeback: false }, later: { url: 'https://later.invalid/', hosts: [], writeback: false, internal: true } });
-  const act = readFileSync(join(tmp, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).findLast(a => a.person === alice);
-  assert.deepEqual([act.by, act.op, act.site, act.hosts, act.let], ['server', 'internal', 'crm', ['10.4.5.6'], true]);
-  saveLogin(alice, website('crm', 'CRM'), '{}');
-  const browsers = new Browsers(running('internal-kept', ['web:crm']), 1);
-  try {
-    await browsers.browser('crm');
-    assert.equal(publics.at(-1), false);
-  } finally {
-    await browsers.close();
-  }
-  setLetIn(['10.4.5.6'], alice, false);
-  sites({});
 });
 
 test('a host that gets a verdict while the model answers keeps it, including one its person removed', async t => {

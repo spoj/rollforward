@@ -74,7 +74,7 @@ const service = createServer(async (req, res) => {
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'browser-key', RF_PUBLIC_URL: 'https://rf.company.test' });
-const { Browsers, addSite, allowHost, changeWebsite, checkWebsite, endSignIn, isSignIn, isCheckingWebsite, keepAlive, passAllowed, removeHost, setSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { Browsers, addSite, allowHost, changeWebsite, checkWebsite, endSignIn, isSignIn, isCheckingWebsite, keepAlive, removeHost, setSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
 const { checkHost, setLetIn, upstreams } = await import('../src/connections.ts');
 const { logins, saveLogin, secret } = await import('../src/logins.ts');
 Object.assign(upstreams, { 'openrouter.ai': base, 'api.exa.ai': base });
@@ -386,23 +386,6 @@ test('a blocklisted starting host is not relisted implicitly for a restricted br
   writeJson('users.json', {});
 });
 
-test("at the start, a website from before checks has its exact hosts pass, as they were allowed, once; a check never takes off a wildcard someone put there", async () => {
-  await site('legacy', { hosts: ['files.share.test', 'cdn.other.test', 'sso.idp.test', '*.vendor.test'], checks: { 'files.share.test': { verdict: 'high', why: 'May take data elsewhere.' }, 'cdn.other.test': { verdict: 'refused', why: 'Optional.' } } });
-  writeJson('users.json', { [email]: { role: 'user', name: 'Alice' } });
-  passAllowed();
-  const verdicts = () => Object.fromEntries(Object.entries(websitesOf(email).legacy.checks!).map(([h, c]) => [h, `${c.verdict}: ${c.why}`]));
-  const before = 'pass: Allowed before checks.';
-  assert.deepEqual(verdicts(), { 'files.share.test': before, 'cdn.other.test': before, 'sso.idp.test': before });
-  await checkWebsite(email, 'legacy', trace('sso.idp.test', 'metrics.vendor.test', 'static.vendor.test', 'upload.vendor.test'));
-  assert.deepEqual(models.at(-1).messages[1].content.match(/"unchecked":(\[.*?\])/)[1], JSON.stringify(['metrics.vendor.test', 'static.vendor.test', 'upload.vendor.test']), 'what was allowed before is not judged again');
-  assert.deepEqual(websitesOf(email).legacy.hosts, ['files.share.test', 'cdn.other.test', 'sso.idp.test', '*.vendor.test']);
-  assert.deepEqual([websitesOf(email).legacy.checks!['metrics.vendor.test'].verdict, websitesOf(email).legacy.checks!['upload.vendor.test'].verdict], ['refused', 'high']);
-  changeWebsite(email, 'legacy', { checks: { ...websitesOf(email).legacy.checks, 'sso.idp.test': { verdict: 'high', why: 'Refused since.' } } });
-  passAllowed();
-  assert.equal(verdicts()['sso.idp.test'], 'high: Refused since.', 'checked, its website has a profile, and nothing passes again');
-  writeJson('users.json', {});
-});
-
 test('a concurrent admin verdict or personal removal wins over an in-flight model answer', async t => {
   await site('race');
   gate = new Promise<void>(ok => { release = ok; });
@@ -445,20 +428,11 @@ test('refused run checks share the checker and retry unchecked hosts on the foll
   assert.equal(JSON.stringify(input).includes('do-not-log'), false);
 });
 
-test("a website named as an object's own property, such as constructor, is none until its person adds it; and one malformed record at the start is left as it is, logged, not the server's end", async () => {
-  const { enrolFlagged } = await import('../src/browsers.ts'), { personDir } = await import('../src/logins.ts');
+test("a website named as an object's own property, such as constructor, is none until its person adds it", async () => {
   await assert.rejects(setSite({ email, role: 'user' } as never, 'constructor', {}), (e: any) => e.status === 404);
   assert.equal(websitesOf(email).constructor, undefined);
   await addSite(email, 'constructor', 'https://erp.company.test/');
   assert.equal(websitesOf(email).constructor.url, 'https://erp.company.test/');
-  writeJson('users.json', { [email]: { role: 'user', name: 'Alice' } });
-  const file = join(personDir(email), 'websites.json'), all = JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ broken: { writeback: true, internal: true }, ...all, older: { url: 'https://old.company.test/', hosts: ['sso.old.test'], writeback: true, added: '' } }));
-  passAllowed();
-  await enrolFlagged();
-  assert.equal(websitesOf(email).older.checks!['sso.old.test'].verdict, 'pass', 'the next record goes on');
-  assert.deepEqual(websitesOf(email).broken, { writeback: true, internal: true });
-  writeJson('users.json', {});
 });
 
 test('website checks record OpenRouter and Exa costs against server naming website and person, or estimate when omitted', async () => {
@@ -600,31 +574,6 @@ test('public-suffix parents and children do not auto-pass (e.g. bucket.s3.amazon
   await addSite(email, 's3root', 'https://s3.amazonaws.com/');
   await checkWebsite(email, 's3root', trace('other.s3.amazonaws.com'));
   assert.deepEqual(JSON.parse(models[1].messages[1].content).unchecked, ['other.s3.amazonaws.com']);
-});
-
-test('enrolFlagged streams log.jsonl and skips malformed or torn lines safely', async () => {
-  const { enrolFlagged } = await import('../src/browsers.ts');
-  const { personDir } = await import('../src/logins.ts');
-  const { letIn } = await import('../src/connections.ts');
-  const { appendFileSync } = await import('node:fs');
-  const logFile = join(rfDir(), 'log.jsonl');
-  const prevLog = readFileSync(logFile, 'utf8');
-  writeJson('users.json', { [email]: { role: 'user', name: 'Alice' } });
-  const file = join(personDir(email), 'websites.json');
-  const prevSites = readFileSync(file, 'utf8');
-  try {
-    writeFileSync(file, JSON.stringify({
-      ...JSON.parse(prevSites),
-      flagged: { url: 'https://erp.company.test/', hosts: ['10.9.9.9'], writeback: true, internal: true },
-    }));
-    appendFileSync(logFile, '{"op":"internal","let":false,"hosts":["10.9.9.9"]}\n{torn json line\n{"op":"internal","let":false,"hosts":');
-    await enrolFlagged();
-    assert.equal(letIn()['10.9.9.9'], undefined, 'valid internal removal before malformed lines still respected');
-  } finally {
-    writeFileSync(logFile, prevLog);
-    writeFileSync(file, prevSites);
-    writeJson('users.json', {});
-  }
 });
 
 test('addSite and setSite reject sign-out links while setSite allows same-host URL updates without clearing checks or grants', async () => {

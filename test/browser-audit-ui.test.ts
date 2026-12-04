@@ -42,8 +42,8 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
       email: me,
       file: 'browser/run 1 erp.jsonl',
       cdpFile: 'browser/run 1 erp.cdp.jsonl',
-      policySummary: { mode: 'observe', totalWrites: 1, allow: 0, deny: 0, escalate: 0, requireApproval: 1, flagged: [{ n: 2, op: 'formservice:W', ruleId: 'e1_ais_write', action: 'requireApproval' }] },
     },
+    policy: { mode: 'observe', totalWrites: 1, allow: 0, deny: 0, escalate: 0, requireApproval: 1, flagged: [{ n: 2, op: 'formservice:W', ruleId: 'e1_ais_write', action: 'requireApproval' }] },
     integrity: { ok: true, checked: 3, tampered: [], missing: [] },
     http: [
       {

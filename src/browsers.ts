@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { connect, isIP } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
-import { appendFileSync, chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request as httpRequest, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -196,7 +196,6 @@ const openSession = async (
   state?: unknown,
   via?: Via,
   audit = false,
-  intent?: { run: number; series?: string },
 ): Promise<{ id: string; shots?: string; seal?: string; logV2?: string; cdpLog?: string; activity?: string }> => {
   const hosts = allowedHosts(w);
   const internal = exactInternalHosts(w);
@@ -209,10 +208,8 @@ const openSession = async (
       audit: true,
       auditV2: {
         v: 2,
-        projection: 'semantic',
         cdp: true,
         hud: true,
-        ...(intent && { intent }),
       },
     }),
   });
@@ -236,7 +233,6 @@ type Entry = {
   live?: boolean;
   liveAtEnd?: boolean;
   policy?: CompactPolicyDecision;
-  collapsedGets?: Record<string, { count: number; bytes: number }>;
   [k: string]: unknown;
 };
 const close = (id: string): Promise<{ state: unknown; log: Entry[] }> => browserJson('DELETE', `/sessions/${id}`);
@@ -623,63 +619,6 @@ export async function revokeInternalHosts(hosts: string[]) {
   if (firstError) throw firstError;
 }
 
-// A website set --internal true before 0.3.12 carries that as a flag of its own, which grants nothing now. At the server's start
-// its exact hosts at internal addresses join those admins let websites reach, as setting it again would, but for one an admin took
-// out since, and the flag goes; one none of whose hosts resolves so yet, as before its network is up, keeps it for the next start.
-export async function enrolFlagged() {
-  const flagged = Object.keys(users()).flatMap(email => Object.entries(websitesOf(email) as Record<string, Website & { internal?: true }>).filter(([, w]) => w.internal).map(([name, w]) => [email, name, w] as const));
-  if (!flagged.length) return;
-  const out = new Set<string>(), log = join(rfDir(), 'log.jsonl');
-  if (existsSync(log)) {
-    const parse = (line: string) => {
-      if (!line) return;
-      try {
-        const a = JSON.parse(line) as { op?: unknown; let?: unknown; hosts?: unknown };
-        if (a?.op === 'internal' && a.let === false && Array.isArray(a.hosts)) {
-          for (const h of a.hosts) if (typeof h === 'string') out.add(h);
-        }
-      } catch (e) { console.error(`${log}: skipping malformed line`, e); }
-    };
-    const maxLine = 8 << 20;
-    let rest = '', drop = false;
-    const stream = createReadStream(log, { encoding: 'utf8', highWaterMark: 64 * 1024 });
-    for await (const chunk of stream) {
-      let from = 0;
-      for (let nl; (nl = chunk.indexOf('\n', from)) !== -1; from = nl + 1) {
-        if (!drop && rest.length + nl - from <= maxLine) parse(rest + chunk.slice(from, nl));
-        rest = '';
-        drop = false;
-      }
-      if (from < chunk.length && !drop) {
-        if (rest.length + chunk.length - from > maxLine) { rest = ''; drop = true; }
-        else rest += chunk.slice(from);
-      }
-    }
-    if (!drop) parse(rest);
-  }
-  for (const [email, name, { internal: _, ...w }] of flagged) try {
-    const hosts = (await Promise.all(reached(w).filter(h => !throughVpn(w, h) && !h.startsWith('*.') && !out.has(h)).map(async h => await resolvesInternal(h) && h))).filter(h => h) as string[];
-    if (!hosts.length) continue;
-    setLetIn(hosts, 'server', true);
-    act('server', { op: 'internal', person: email, site: name, hosts, let: true });
-    saveWebsites(email, { ...websitesOf(email), [name]: w });
-  } catch (e) {
-    console.error(`${email}'s website ${name} is malformed, left as it is:`, e);
-  }
-}
-
-// The exact hosts a website reached before the server checked websites, its person's, an old grant's or an admin's over the check's
-// verdict, pass, at the server's start, as they were allowed: only on a website with no profile, which every one from before checks
-// is, and none once checked, so a host a later check or an admin refuses stays refused.
-export function passAllowed() {
-  for (const email of Object.keys(users())) for (const [name, w] of Object.entries(websitesOf(email))) try {
-    const allowed = w.profile ? [] : w.hosts.filter(h => !h.startsWith('*.') && w.checks?.[h]?.verdict !== 'pass');
-    if (allowed.length) changeWebsite(email, name, { checks: { ...w.checks, ...Object.fromEntries(allowed.map(h => [h, { verdict: 'pass' as const, why: 'Allowed before checks.' }])) } });
-  } catch (e) {
-    console.error(`${email}'s website ${name} is malformed, left as it is:`, e);
-  }
-}
-
 // A website goes with its person's login to it and their grants for it, no one else's.
 export function removeSite(email: string, name: string): Promise<void> {
   website(email, name);
@@ -739,11 +678,9 @@ export async function removeHost(email: string, site: string, host: string, onMu
   if (id) await endSignIn(email, id, false).catch(() => {});
 }
 
-// The hosts a person's website doesn't reach, of those asked for.
-export const unreached = (email: string, site: string, hosts: string[]) => {
-  const w = websitesOf(email)[site];
-  return !w ? [] : hosts.filter(h => !reached(w).some(p => covers(p, h)));
-};
+// The hosts a website doesn't reach, of those asked for.
+export const unreached = (w: Website | undefined, hosts: string[]) =>
+  !w ? [] : hosts.filter(h => !reached(w).some(p => covers(p, h)));
 
 export const viewPage = async (id: string) => (await call('GET', `/sessions/${id}/view`)).toString();
 
@@ -1005,7 +942,6 @@ export type BrowserAuditManifest = {
   sealedAt: string;
   finalCursors: { log: number; cdp: number; shot: number };
   gaps: SealGaps;
-  policySummary?: BrowserPolicySummary;
   artifacts: Record<string, string>;
   shots: ShotManifestItem[];
 };
@@ -1027,61 +963,13 @@ const manifestPathOf = (instId: string, openId: string) => join(instManifestDir(
 const policySidecarPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.policy.json`);
 const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
-function purgeFlatManifestsInDir(manifestsDir: string, instId: string) {
-  if (!existsSync(manifestsDir)) return;
-  for (const entry of readdirSync(manifestsDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-    const p = join(manifestsDir, entry.name);
-    const raw = readFileSync(p, 'utf8');
-    let m: { inst?: unknown } | undefined;
-    try { m = JSON.parse(raw) as { inst?: unknown }; } catch { continue; }
-    if (m?.inst === instId) {
-      try { rmSync(p, { force: true }); }
-      catch (e) { throw new Error(`failed to purge browser manifest ${p}: ${(e as Error).message}`, { cause: e }); }
-    }
-  }
-}
-
-// One-shot startup migration (delete in 0.13): move legacy flat browser-manifests/<id>.json to browser-manifests/<inst>/<id>.json.
-export function migrateBrowserManifests(): number {
-  const root = manifestRoot();
-  if (!existsSync(root)) return 0;
-  let moved = 0;
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-    const src = join(root, entry.name);
-    try {
-      const m = JSON.parse(readFileSync(src, 'utf8')) as { inst?: unknown };
-      const instId = typeof m?.inst === 'string' ? m.inst : '';
-      if (!SAFE_OPEN_ID_RE.test(instId)) continue;
-      let deleted = false;
-      try { deleted = isInstanceDeleted(instance(instId)); }
-      catch (e) { if (e instanceof HttpError && e.status === 404) deleted = true; else throw e; }
-      if (deleted) {
-        rmSync(src, { force: true });
-        continue;
-      }
-      const dstDir = instManifestDir(instId);
-      mkdirSync(dstDir, { recursive: true, mode: 0o700 });
-      renameSync(src, join(dstDir, entry.name));
-      moved++;
-    } catch (e) {
-      console.error(`migrating browser manifest ${entry.name}:`, e);
-    }
-  }
-  return moved;
-}
-
 export function purgeBrowserManifests(instId: string) {
   if (!SAFE_OPEN_ID_RE.test(instId)) return;
   rmSync(instManifestDir(instId), { recursive: true, force: true });
-  purgeFlatManifestsInDir(manifestRoot(), instId);
   const backupsRoot = join(rfDir(), '..', '.rf-backups');
   if (existsSync(backupsRoot)) {
     for (const snap of readdirSync(backupsRoot)) {
-      const snapManifests = join(backupsRoot, snap, 'browser-manifests');
-      rmSync(join(snapManifests, instId), { recursive: true, force: true });
-      purgeFlatManifestsInDir(snapManifests, instId);
+      rmSync(join(backupsRoot, snap, 'browser-manifests', instId), { recursive: true, force: true });
     }
   }
   const j = journal();
@@ -2046,27 +1934,13 @@ export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offs
     return { ...s, ...(fd === undefined ? { integrity: 'missing' as const } : { imageUrl: `${shotBase}${s.seq}` }) };
   });
 
-  const policySummary: BrowserPolicySummary | undefined = sidecar
-    ? {
-        mode: sidecar.mode,
-        totalWrites: sidecar.totalWrites,
-        allow: sidecar.allow,
-        deny: sidecar.deny,
-        escalate: sidecar.escalate,
-        requireApproval: sidecar.requireApproval,
-        flagged: sidecar.flagged,
-      }
-    : manifest.policySummary;
-  const manifestOut: BrowserAuditManifest = policySummary && !manifest.policySummary
-    ? { ...manifest, policySummary }
-    : manifest;
   const httpPage = httpEntries.slice(offset, offset + limit).map(e => {
     const dec = sidecar?.decisions && typeof e?.n === 'number' ? sidecar.decisions[String(e.n)] : undefined;
     return dec && !e.policy ? { ...e, policy: dec } : e;
   });
 
   return {
-    manifest: manifestOut,
+    manifest,
     ...(sidecar && { policy: sidecar }),
     integrity: {
       ok: tampered.length === 0 && missing.length === 0,
@@ -2306,7 +2180,6 @@ async function checkRefused(inst: Instance, run: number, email: string, site: st
 // .rf/browsers.json, .rf/browser-spool/, and remote GET /sessions, resuming v2 sessions idempotently from phase ('open' | 'sealed' | 'published')
 // and closing leftover sign-in sessions cleanly.
 export async function reap(opts?: { skipLive?: boolean }) {
-  migrateBrowserManifests();
   // Reserve pending writeback keys synchronously from the local journal BEFORE the first network await,
   // keeping them pinned across transient probe/reap retries so new runs cannot refresh and get rolled back.
   const preLeft = journal();
@@ -2363,23 +2236,9 @@ export async function reap(opts?: { skipLive?: boolean }) {
 
   let hadFailure = false;
 
-  // One-shot migration (delete in 0.13): close and drop pre-v2 journal entries lacking `auditV2`, retrying on transient remote errors.
-  for (const [id, b] of Object.entries(left)) {
-    if (!b.auditV2) {
-      try {
-        await ackRemoteAndForget(id, remoteIds.has(id) ? 'live' : 'gone', false);
-      } catch (e) {
-        hadFailure = true;
-        console.error(`the browser service: legacy browser ${id} did not close cleanly`, e);
-      }
-      delete left[id];
-      remoteIds.delete(id);
-    }
-  }
-
   // Clean up orphaned spool directories that have neither a journal entry nor a remote session.
-  const postLegacyJournal = journal();
-  const journalIds = new Set(Object.keys(postLegacyJournal));
+  const currentJournal = journal();
+  const journalIds = new Set(Object.keys(currentJournal));
   for (const sp of spoolIds) {
     if (opts?.skipLive && liveSessions.has(sp)) continue;
     if (!journalIds.has(sp) && !remoteIds.has(sp)) rmSync(spoolDirOf(sp), { recursive: true, force: true });
@@ -2401,7 +2260,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
   }
 
   const stillHeldKeys = new Set<string>(byKey.keys());
-  for (const b of Object.values(postLegacyJournal)) {
+  for (const b of Object.values(currentJournal)) {
     if (needsWritebackHold(b)) stillHeldKeys.add(`${b.email} ${b.site}`);
   }
   for (const lease of [...leases.values()]) {
@@ -2706,7 +2565,7 @@ export class Browsers {
         if (!lease) continue;
       }
       const generation = w?.generation ?? 0;
-      const opening = w ? openSession(w, 7200, state, via, this.run > 0, { run: this.run, series: this.inst.seriesId }) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined }));
+      const opening = w ? openSession(w, 7200, state, via, this.run > 0) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined }));
       const ready = opening.then(async ({ id, shots: shotsPath, cdpLog }) => {
         const n = (this.opens.get(site) ?? 0) + 1;
         const suffix = n > 1 ? ` ${n}` : '';
@@ -2946,10 +2805,11 @@ export class Browsers {
   }
 
   // Audit screenshots for each open browser: drains event-triggered JPEGs from the browser service for audited website runs;
-  // offline print browsers capture via /screenshot.
-  async shoot() {
+  // offline print browsers capture via /screenshot, capped at MAX_SHOTS.
+  async shoot(opts?: { printOnly?: boolean }) {
     await Promise.all([...this.bySite].map(async ([site, b]) => {
       if (site === PRINT) {
+        if (this.shots >= MAX_SHOTS) return;
         let png: Buffer;
         try {
           png = await call('GET', `/sessions/${b.id}/screenshot`);
@@ -2957,14 +2817,14 @@ export class Browsers {
           if (sessionGone(e)) this.evictGone(site, b.id);
           throw e;
         }
-        if (this.ended || this.inst.hole || b.shot?.equals(png)) return;
+        if (this.ended || this.inst.hole || this.shots >= MAX_SHOTS || b.shot?.equals(png)) return;
         b.shot = png;
         const file = `browser/run ${this.run} ${site} ${++this.shots}.png`;
         writeBrowserArtifact(this.inst.dir, file, png);
         this.inst.append('server', 'shot', { run: this.run, site, file });
         return;
       }
-      if (b.hasShots) await this.drain(b);
+      if (!opts?.printOnly && b.hasShots) await this.drain(b);
     }));
   }
 

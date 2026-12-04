@@ -8,7 +8,7 @@ import { changes, initSystem, saveTree, tree, writeJson } from '../src/system.ts
 import { createInstance, openStore, seriesDir } from '../src/store.ts';
 import { authority, lender, ownerOf, runnerAt, saveLogin, signOut, unoffer, use } from '../src/logins.ts';
 import { saveSeriesSettings, seriesSettings, type Authority } from '../src/series.ts';
-import { fire, held, migrateWakes, pending, recover, retireSeries, setWake, standing, wakes } from '../src/waker.ts';
+import { fire, held, pending, recover, retireSeries, setWake, standing, wakes } from '../src/waker.ts';
 
 const alice = 'alice@example.test', bob = 'bob@example.test', admin = 'admin@example.test';
 
@@ -492,53 +492,4 @@ test('colleague-set request wake stays a request even after the colleague become
   fire();
   assert.equal(wakes().requests[reqWake.id].target, inst.id);
   assert.equal(inst.log.some(e => e.op === 'wake'), false);
-});
-
-test('migrateWakes conservatively converts stale snapshots and legacy requests to request:true while keeping current owner wakes', t => {
-  const inst = fixture(t);
-  consent(['m365:x'], true);
-  const currentAuth = authority(inst);
-  const staleAuth = { ...currentAuth, owner: bob, epoch: 0 };
-  writeJson('wakes.json', {
-    pending: {
-      current: { target: inst.id, at: '2099-01-01T08:00:00.000Z', from: alice, authority: currentAuth, initiator: alice },
-      stale: { target: inst.id, at: '2099-01-02T08:00:00.000Z', from: bob, authority: staleAuth, initiator: bob },
-      legacyReq: { target: inst.id, at: '2099-01-03T08:00:00.000Z', from: bob },
-    },
-    fired: {},
-    requests: {},
-  });
-  migrateWakes();
-  const after = wakes();
-  assert.equal(after.version, 2);
-  assert.equal(after.pending.current.request, false);
-  assert.equal('authority' in after.pending.current, false);
-  assert.equal('initiator' in after.pending.current, false);
-  assert.equal(after.pending.stale.request, true);
-  assert.equal('authority' in after.pending.stale, false);
-  assert.equal('initiator' in after.pending.stale, false);
-  assert.equal(after.pending.legacyReq.request, true);
-});
-
-test('migrateWakes fails closed on unmarked v2 rollback wakes (P1-1/F1) and credential-broadening legacy wakes (P1-2)', t => {
-  const inst = fixture(t);
-  consent(['m365:x', 'm365:y'], true);
-  const currentAuth = authority(inst);
-  const narrowerAuth = { ...currentAuth, logins: ['m365:x'] };
-  writeJson('wakes.json', {
-    version: 2,
-    pending: {
-      rollbackColleague: { target: inst.id, at: '2099-01-01T08:00:00.000Z', from: bob, text: 'colleague wake written on v0.8.13' },
-      narrowerLegacy: { target: inst.id, at: '2099-01-02T08:00:00.000Z', from: alice, authority: narrowerAuth, initiator: alice },
-      validOwner: { target: inst.id, at: '2099-01-03T08:00:00.000Z', from: alice, request: false },
-    },
-    fired: {},
-    requests: {},
-  });
-  migrateWakes();
-  const after = wakes();
-  assert.equal(after.pending.rollbackColleague.request, true);
-  assert.equal(after.pending.narrowerLegacy.request, true);
-  assert.equal('authority' in after.pending.narrowerLegacy, false);
-  assert.equal(after.pending.validOwner.request, false);
 });

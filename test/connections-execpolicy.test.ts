@@ -198,13 +198,14 @@ test('observe mode logs generic actions, bodyShape, and minimal Stage-1 policy w
   assert.equal((dupCall.policy as any).action, 'deny');
   assert.equal((dupCall.policy as any).ruleId, 'write_duplicate_json_keys');
 
-  // 3. Service GET read -> allow_read, actions undefined
+  // 3. Pure allowed Service GET read -> omits redundant auditMeta (isWrite/actions/completeness/policy)
   const readRes = await sendViaProxy(run, 'erp.rf.internal', 'GET', '/AP/vouchers', {});
   assert.equal(readRes.status, 200);
   const readCall = entries.findLast(e => e.op === 'call')!;
-  assert.equal(readCall.isWrite, false);
+  assert.equal(readCall.isWrite, undefined);
   assert.equal(readCall.actions, undefined);
-  assert.deepEqual([(readCall.policy as any).action, (readCall.policy as any).ruleId], ['allow', 'allow_read']);
+  assert.equal(readCall.completeness, undefined);
+  assert.equal(readCall.policy, undefined);
 
   // 4. Service method-override escalation (GET + X-HTTP-Method-Override: DELETE -> isWrite = true, write_escalate, logs send & preserves raw path)
   const beforeSend = entries.filter(e => e.op === 'send').length;
@@ -500,12 +501,12 @@ test('Stage-1.5 express-rules seam: runs ONLY after Stage-1 escalate, never over
     const { run, entries } = makeRun([`m365:mail:${ALICE}`, 'erp:AP/']);
     const hits0 = writeUpstreamHits;
 
-    // 1. Stage-1 allow_read (GET) NEVER invokes express evaluator
+    // 1. Stage-1 allow_read (GET) NEVER invokes express evaluator and omits redundant auditMeta
     nextExpressAction = 'deny';
     const rRead = await sendViaProxy(run, 'erp.rf.internal', 'GET', '/AP/read', {});
     assert.equal(rRead.status, 200);
     assert.equal(seenExpress.length, 0, 'allow_read must never invoke Stage-1.5 evaluator');
-    assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'allow_read');
+    assert.equal(entries.findLast(e => e.op === 'call')!.policy, undefined);
 
     // 2. Stage-1 deny (write_duplicate_json_keys & write_incomplete_body) NEVER invokes express evaluator (cannot override Stage-1 deny to allow!)
     nextExpressAction = 'allow';

@@ -4,13 +4,13 @@ import { closeSync, existsSync, fstatSync, mkdirSync, readdirSync, readFileSync,
 import { createHash, randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
 import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, seriesDir, type Entry, type Instance } from './store.ts';
-import { OOM_ERROR, pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts';
+import { pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, prune, type Snapshot } from './indexes.ts';
 import { act, canSee, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
 import { asPerson, can, usersView, type User } from './auth.ts';
-import { hasPendingBrowserAudit, pendingBrowserAuditInsts, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, websitesOf, type Browsers } from './browsers.ts';
-import { saveSeriesSettings, seriesSettings, type Authority, type SeriesSettings } from './series.ts';
+import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, websitesOf, type Browsers } from './browsers.ts';
+import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
 import { authority, logins, ownerOf, runnerAt, sameAuthority } from './logins.ts';
@@ -20,6 +20,7 @@ import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from '.
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
+import { scrubText } from './redact.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
 const LIMIT_MS = Number(process.env.RF_LIMIT_MIN ?? 120) * 60_000;
@@ -451,7 +452,7 @@ async function begin(inst: Instance, tried: Set<Instance>) {
 // What its Pi says as a run goes, the run now its token's.
 function heard(a: Active, e: JsonAgentSessionEvent) {
   if (e.type === 'message_end' || e.type === 'tool_execution_end') changes.emit('change', a.inst.id); // the audit shows the run as it goes
-  if (e.type === 'tool_execution_end') a.browsers?.shoot().catch(err => console.error(`run ${a.n} of ${a.inst.id}: no screenshot`, err));
+  if (e.type === 'tool_execution_end' && a.browsers?.bySite.has(PRINT)) a.browsers.shoot({ printOnly: true }).catch(err => console.error(`run ${a.n} of ${a.inst.id}: no screenshot`, err));
   if (e.type === 'message_end' && e.message.role === 'assistant') {
     a.failed = e.message.stopReason === 'error' ? e.message.errorMessage ?? 'the model failed' : undefined; // a later success clears it
     if (!['error', 'aborted'].includes(e.message.stopReason ?? '')) a.seen = Math.max(a.seen, a.delivered);
@@ -503,12 +504,11 @@ async function finishRun(a: Active, aborted: boolean, error?: string, oom = fals
 
 export function commitSubject(n: number, error?: string): string {
   if (!error) return `Run ${n}`;
-  const clean = error
+  const line = error
     .replace(/\r?\n[\s\S]*/, '')
-    .replace(/https?:\/\/\S+/gi, '[url]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g, '[redacted]')
-    .replace(/\b(?:api[_-]?key|access[_-]?token|secret)\s*[=:]\s*\S+/gi, '[redacted]')
+    .replace(/https?:\/\/\S+/gi, '[url]');
+  const clean = scrubText(line).text
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\b(?:api[_-]?key|access[_-]?token|secret)\s*[=:]\s*\S+/gi, '[redacted]')
     .replace(/\s+/g, ' ')
     .trim();
   if (!clean) return `Run ${n}: failed`;
@@ -1390,52 +1390,6 @@ export const CUT = { restart: 'a restart cut the run', authority: 'its series au
 // Legacy cut reasons no longer emitted, retained so `cachedRunsOf()` still classifies historical log.jsonl `done` entries as `'cut'`.
 export const LEGACY_CUT: readonly string[] = ['its reach narrowed', 'an instance in its reach was deleted'];
 
-// Conservative migration for legacy or rollback-written wakes.json entries:
-// every v2 wake carries an explicit boolean `request` marker; unmarked, stale,
-// unauthorized, or credential-broadening legacy wakes become `request: true`.
-export function migrateWakes() {
-  const w = wakes(), t = treeView();
-  let changed = false;
-  const legacy = w.version !== 2;
-  for (const [id, raw] of Object.entries(w.pending)) {
-    const k = raw as Wake & { authority?: Authority; initiator?: string };
-    const hasLegacyKeys = 'authority' in k || 'initiator' in k;
-    const unmarked = typeof k.request !== 'boolean';
-    if (!legacy && !hasLegacyKeys && !unmarked) continue;
-    const target = k.deadlineTarget ?? k.target;
-    let sid: string | undefined;
-    try { sid = t.series[target] ? target : instance(target).seriesId; } catch {}
-    const ws = sid ? t.series[sid]?.workspace : undefined;
-    const s = sid ? seriesSettings(seriesDir(sid)) : undefined;
-    const legacyLogins = Array.isArray(k.authority?.logins) ? k.authority.logins : [];
-    const currentLogins = s?.consent?.logins ?? [];
-    const noBroadening = !!s?.consent && s.consent.by === s.owner && s.consent.workspace === ws
-      && currentLogins.every(l => legacyLogins.includes(l))
-      && (!s.consent.autonomous || k.authority?.autonomous === true);
-    const valid = !!(k.authority && s && ws && k.authority.owner === s.owner && k.authority.epoch === s.epoch && k.authority.workspace === ws && noBroadening);
-    if (unmarked || hasLegacyKeys || legacy) {
-      const nextRequest = k.request === true ? true : !valid;
-      if (k.request !== nextRequest) {
-        k.request = nextRequest;
-        if (nextRequest && k.authority) {
-          console.log(`migrated stale or narrower wake ${id} on ${sid ? named(t, sid) : target} (was ${k.authority.owner}, epoch ${k.authority.epoch}) to a request`);
-        }
-        changed = true;
-      }
-    }
-    if (hasLegacyKeys) {
-      delete k.authority;
-      delete k.initiator;
-      changed = true;
-    }
-  }
-  if (legacy && Object.keys(w.pending).length) {
-    w.version = 2;
-    changed = true;
-  }
-  if (changed) saveWakes(w);
-}
-
 // Recovery accounts for the captured executor and resumes only a still-valid captured authority.
 // No git runs at startup, so interrupted commit locks can be removed.
 export type ReapWait = Promise<unknown> | {
@@ -1445,7 +1399,6 @@ export type ReapWait = Promise<unknown> | {
 };
 
 export function recover(after?: ReapWait) {
-  migrateWakes();
   // A deletion a restart cut is done: what's left of its folder goes.
   const t = treeView();
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => i.hole)) inst.clear();

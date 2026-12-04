@@ -323,12 +323,7 @@ test("a run reads a ticked SharePoint library at Graph's own address, as Graph a
   assert.deepEqual(JSON.parse((await via('GET', `${G}/drives/b!d1/items/y2026/children`)).text).value.map((i: any) => i.name), ['AGING_A_1.csv', 'AGING_B_2.csv', 'AGING_A_0.csv']);
   assert.equal((await via('GET', `${G}/drives/b!d1/items/a/content`)).text, content.a);
   assert.ok(seen.length && seen.every(a => a === 'Bearer tok'), "Graph saw the runner's token, never the run's stand-in");
-  const { isWrite: graphIsWrite, actions: graphActions, completeness: graphComp, policy: graphPolicy, ...graphCall } = calls().at(-1)!;
-  assert.deepEqual(graphCall, { run: 1, name: 'graph', method: 'GET', path: '/v1.0/drives/b!d1/items/a/content', status: 200, bytes: content.a.length });
-  assert.equal(graphIsWrite, false);
-  assert.equal(graphActions, undefined);
-  assert.equal(graphComp?.extract, 'none');
-  assert.deepEqual([graphPolicy?.mode, graphPolicy?.action, graphPolicy?.ruleId], ['observe', 'allow', 'allow_read']);
+  assert.deepEqual(calls().at(-1)!, { run: 1, name: 'graph', method: 'GET', path: '/v1.0/drives/b!d1/items/a/content', status: 200, bytes: content.a.length });
   assert.ok(methods.length && methods.every(m => m === 'GET'));
   assert.equal(logins.secret(ALICE, 'm365'), 'r1', 'the refresh token turned over and was sealed again');
 });

@@ -3,6 +3,7 @@ import { token } from '../entra.ts';
 import { logins, saveLogin } from '../logins.ts';
 import { sanitizePath } from '../shared/redact.ts';
 import { upstreams, type Connection, type Request, type Type } from '../connections.ts';
+import { safeDecodedPath } from './service.ts';
 
 // Azure Databricks, as the runner, on the SQL warehouses ticked for the instance: each an offer its person adds by its link,
 // `NAME:HOST/ID`, its workspace's host and its id, checked by reading it as them. A statement, POST /api/2.0/sql/statements, runs on
@@ -16,11 +17,7 @@ const encodePart = (s: string) => encodeURIComponent(s).replace(/%(?:24|26|2B|2C
 
 function check(c: Connection, ticks: string[], { method, url, json, target }: Request): { offer: string; pathname: string } {
   const raw = target ? target.replace(/^https:\/\/[^/]+/i, '').split(/[?#]/, 1)[0] : url.pathname;
-  let decoded: string;
-  try { decoded = decodeURIComponent(raw); } catch { throw new HttpError(403, `${method} ${sanitizePath(raw)}: invalid path encoding`); }
-  if (!raw.startsWith('/') || raw.startsWith('//') || /[%\\?#\x00-\x1f\x7f]/.test(decoded) || /%(?:2f|5c)/i.test(raw)
-    || decoded.slice(1).split('/').some((s, i, parts) => /^[. ]+(;|$)/.test(s) || (!s && i < parts.length - 1)))
-    throw new HttpError(403, `${method} ${sanitizePath(raw)}: a path has no empty part, no part of dots and spaces alone or before ;, as .. or ..;, no encoded separator, backslash or nested encoding`);
+  const decoded = safeDecodedPath(raw, why => new HttpError(403, `${method} ${sanitizePath(raw)}: ${why}`));
   const pathname = `/${decoded.slice(1).split('/').map(s => s && encodePart(s)).join('/')}`, p = decoded.replace(/\/$/, ''), at = `${c.name}:${url.host}`;
   if (method === 'POST' && p === STATEMENTS && !json?.warehouse_id)
     throw new HttpError(403, `a statement names its warehouse_id, one ticked for the instance: ${ticks.filter(t => t.startsWith(`${at}/`)).map(t => t.split('/')[1]).join(', ') || 'none is'}`);
