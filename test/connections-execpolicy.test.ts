@@ -507,11 +507,14 @@ test('Stage-1.5 express-rules seam: runs ONLY after Stage-1 escalate, never over
     assert.equal(seenExpress.length, 0, 'allow_read must never invoke Stage-1.5 evaluator');
     assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'allow_read');
 
-    // 2. Stage-1 deny (write_duplicate_json_keys) NEVER invokes express evaluator (cannot override Stage-1 deny to allow!)
+    // 2. Stage-1 deny (write_duplicate_json_keys & write_incomplete_body) NEVER invokes express evaluator (cannot override Stage-1 deny to allow!)
     nextExpressAction = 'allow';
     const rDup = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/write', { 'content-type': 'application/json' }, '{"a":1,"a":2}');
     assert.equal(rDup.status, 403);
     assert.match(rDup.text, /write_duplicate_json_keys/);
+    const rInc = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/write', { 'content-type': 'application/json', 'content-encoding': 'gzip' }, Buffer.from('corrupt-gzip'));
+    assert.equal(rInc.status, 403);
+    assert.match(rInc.text, /write_incomplete_body/);
     assert.equal(seenExpress.length, 0, 'Stage-1 deny must never invoke Stage-1.5 evaluator');
     assert.equal(stage2Calls, 0);
 
@@ -1280,7 +1283,7 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     orCalls.length = 0;
     orMode = 'allow_high';
 
-    // Text/JSON write carrying readable intent + embedded secret -> Stage 2 receives scrubbed bodyPreview over ZDR, NOTHING persists to log!
+    // Text/JSON write carrying readable intent + embedded secret + cookie -> Stage 2 receives scrubbed bodyPreview over ZDR, NOTHING persists to log!
     const rawBodySecret = 'sk-proj-zdrsecret998877665544332211';
     const rAllowJson = await sendViaProxy(
       enfRun,
@@ -1288,7 +1291,7 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
       'POST',
       '/AP/invoices',
       { 'content-type': 'application/json' },
-      JSON.stringify({ invoice: 'INV-42', password: 'pw-value-1', note: `Approve with ${rawBodySecret}` }),
+      JSON.stringify({ invoice: 'INV-42', recipient: 'cfo@partner.test', password: 'pw-value-1', cookie: 'sid=cookie-val-1', note: `Approve with ${rawBodySecret}` }),
     );
     assert.equal(rAllowJson.status, 200, rAllowJson.text);
     assert.equal(writeUpstreamHits, hits0 + 1);
@@ -1305,14 +1308,43 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.equal(String(orCalls[0].body.state.task).includes('OLD PRE-BOUNDARY'), false);
     const previewSent = String(orCalls[0].body.state.req?.bodyPreview ?? '');
     assert.match(previewSent, /INV-42/, 'Stage 2 receives scrubbed bodyPreview inside state.req');
+    assert.match(previewSent, /cfo@partner\.test/, 'bodyPreview preserves non-secret recipients for Stage 2');
     assert.equal(previewSent.includes('pw-value-1'), false, 'bodyPreview scrubs sensitive JSON field values');
+    assert.equal(previewSent.includes('cookie-val-1'), false, 'bodyPreview scrubs cookie field values');
     assert.equal(previewSent.includes(rawBodySecret), false, 'bodyPreview scrubs embedded bearer/secret tokens');
+
+    // SQL payload preserves non-secret SQL for Stage 2 while scrubbing cookies/tokens, and RF_EXECPOLICY_DECIDE_MODEL='default'/'1' overrides chat model
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: { model: 'google/gemini-2.5-flash', deadlineMs: 2000, maxInFlight: 4 } }));
+    process.env.RF_EXECPOLICY_DECIDE_MODEL = '1';
+    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+    const rAllowSql = await sendViaProxy(
+      enfRun,
+      'adb-1.azuredatabricks.net',
+      'POST',
+      '/api/2.0/sql/statements',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ warehouse_id: 'wh1', statement: 'SELECT id, amount FROM ap_invoices', cookie: 'sid=dbx-cookie-secret', token: 'tok-sql-secret' }),
+    );
+    assert.equal(rAllowSql.status, 200, rAllowSql.text);
+    const sqlCall = orCalls.at(-1)!;
+    assert.equal(sqlCall.path, '/api/v1/systemone');
+    assert.equal(sqlCall.body.model, 'typesafe/jev-1.14');
+    const sqlPreview = String(sqlCall.body.state.req?.bodyPreview ?? '');
+    assert.match(sqlPreview, /SELECT id, amount FROM ap_invoices/, 'bodyPreview preserves non-secret SQL for Stage 2');
+    assert.equal(sqlPreview.includes('dbx-cookie-secret'), false);
+    assert.equal(sqlPreview.includes('tok-sql-secret'), false);
+    delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: { deadlineMs: 2000, maxInFlight: 4 } }));
+    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
 
     const logDump = JSON.stringify(prov.entries);
     assert.equal(logDump.includes('bodyPreview'), false, 'bodyPreview must NEVER appear in inst.log');
     assert.equal(logDump.includes('INV-42'), false, 'raw request body content must NEVER appear in inst.log');
+    assert.equal(logDump.includes('cfo@partner.test'), false, 'recipient email must NEVER appear in inst.log');
+    assert.equal(logDump.includes('ap_invoices'), false, 'SQL body must NEVER appear in inst.log');
     assert.equal(logDump.includes(rawBodySecret), false, 'raw body secret must NEVER appear in inst.log');
     assert.equal(logDump.includes('pw-value-1'), false, 'raw password must NEVER appear in inst.log');
+    assert.equal(logDump.includes('cookie-val-1'), false, 'raw cookie must NEVER appear in inst.log');
 
     const allowCall = prov.entries.findLast(e => e.op === 'call')!;
     assert.match(String((allowCall.policy as any).projHash), /^[0-9a-f]{16}$/);
@@ -1320,11 +1352,11 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.equal((allowCall.policy as any).stage2.pAllow, 0.93);
     assert.equal((allowCall.policy as any).stage2.payloadSensitive, 0.1234);
     assert.equal((allowCall.policy as any).stage2.cost, 0.000012);
-    assert.equal(enfRun.cost, 0.000012);
+    assert.equal(enfRun.cost, 0.000024);
     assert.equal(enfRun.estimated, undefined);
 
     const costsAfterAllow = syncCosts();
-    assert.equal(costsAfterAllow.length, costsBefore + 1);
+    assert.equal(costsAfterAllow.length, costsBefore + 2);
     assert.deepEqual(
       { ...costsAfterAllow.at(-1), at: 'T' },
       { at: 'T', service: 'openrouter', inst: prov.inst.id, run: 2, person: ALICE, cost: 0.000012 },
@@ -1334,10 +1366,10 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     orMode = 'allow_low';
     const rLow = await sendViaProxy(enfRun, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1/content', { 'content-type': 'application/octet-stream' }, 's1-blocked');
     assert.equal(rLow.status, 403);
-    assert.equal(writeUpstreamHits, hits0 + 1, 'below-threshold System One deny must not dial upstream');
+    assert.equal(writeUpstreamHits, hits0 + 2, 'below-threshold System One deny must not dial upstream');
     assert.equal((prov.entries.findLast(e => e.op === 'call')!.policy as any).stage2.action, 'deny');
-    assert.ok(Math.abs(enfRun.cost - 0.000024) < 1e-12);
-    assert.equal(syncCosts().length, costsBefore + 2);
+    assert.ok(Math.abs(enfRun.cost - 0.000036) < 1e-12);
+    assert.equal(syncCosts().length, costsBefore + 3);
 
     // Missing inline usage.cost -> records estimated cost to run & costs.jsonl
     orMode = 'no_cost';
@@ -1357,6 +1389,9 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.equal(writeUpstreamHits, hitsBefore404);
     assert.equal((prov.entries.findLast(e => e.op === 'call')!.policy as any).stage2.reason, 'stage2_error');
     assert.equal(syncCosts().length, costsBefore404);
+
+    // Clear env override cleanup if needed
+    delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
 
     // Fallback OpenRouter key works automatically via serverKey()
     orMode = 'allow_high';

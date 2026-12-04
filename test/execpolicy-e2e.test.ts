@@ -2,7 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,6 +28,8 @@ let modelAndGraph: ReturnType<typeof createServer>;
 let proc: ChildProcess;
 let base = '';
 let adminCookie = '';
+let histInstId = '';
+const histScope = { action: 'graph:sendMail', domains: ['partner.test'], workspace: 'w_hist', maxUses: 1 };
 const entra = await idp();
 const deletedPaths: string[] = [];
 const createdDrafts: string[] = [];
@@ -130,7 +132,48 @@ before(async () => {
 
   mkdirSync(join(tmp, 'home'), { recursive: true });
   mkdirSync(join(root, '.rf'), { recursive: true });
-  writeFixtureTree(root, { workspaces: {}, series: {} });
+  writeFixtureTree(root, {
+    workspaces: { w_hist: { name: 'Hist', owners: [ADMIN], members: [] } },
+    series: { s_hist: { name: 'Legacy', workspace: 'w_hist' } },
+  });
+  // Legacy .rf/execpolicy-scopes.json with observeAllWrites loads cleanly on server startup
+  writeFileSync(join(root, '.rf', 'execpolicy-scopes.json'), JSON.stringify({ observeAllWrites: true }));
+
+  // Seed historical messages.jsonl execpolicy proposal before server starts
+  const { initSystem } = await import('../src/system.ts');
+  const { createInstance, openStore } = await import('../src/store.ts');
+  const { jsonLines, messagesFile, startMessageStore, storedMessage } = await import('../src/message-store.ts');
+  const { saveSeriesSettings } = await import('../src/series.ts');
+  initSystem(root);
+  const histSeriesDir = join(root, 'series', 's_hist');
+  mkdirSync(histSeriesDir, { recursive: true });
+  saveSeriesSettings(histSeriesDir, {
+    version: 1, owner: ADMIN, epoch: 1, since: '2026-11-01T00:00:00Z',
+    consent: { by: ADMIN, at: '2026-11-01T00:00:00Z', workspace: 'w_hist', logins: [], autonomous: false },
+  });
+  startMessageStore(histSeriesDir);
+  openStore(root);
+  const histInst = createInstance('s_hist', '2026-10', ADMIN);
+  histInstId = histInst.id;
+  histInst.append('server', 'run', {
+    run: 1, runner: ADMIN, initiator: ADMIN,
+    authority: { version: 1, owner: ADMIN, epoch: 1, workspace: 'w_hist', logins: [] },
+  });
+  writeFileSync(messagesFile(histSeriesDir), jsonLines([
+    storedMessage(1, { instance: histInstId }, {
+      seq: histInst.log.length + 1,
+      at: '2026-11-01T00:01:00Z',
+      by: 'agent',
+      op: 'comment',
+      thread: `c${histInst.log.length + 1}`,
+      item: null,
+      ref: null,
+      ask: 'proposal',
+      run: 1,
+      text: 'Legacy scoped proposal',
+      execpolicy: histScope,
+    }),
+  ]));
 
   // Point both OpenRouter and Graph upstreams (including graph.ts metadata lookups) at our local stand-in!
   const preload = [
@@ -163,10 +206,8 @@ before(async () => {
   adminCookie = signIn.headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
 
   // Configure graph connection + m365 login offers directly in the server's data root
-  const { initSystem } = await import('../src/system.ts');
   const { saveLogin } = await import('../src/logins.ts');
   const { keepSignIn } = await import('../src/entra.ts');
-  initSystem(root);
   keepSignIn(ADMIN, entra.refresh(ADMIN));
   saveLogin(ADMIN, {
     id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '2026-11-01T00:00:00Z',
@@ -231,14 +272,21 @@ test('end-to-end minimal Stage 1 + ZDR Stage-2 (bodyPreview + signedProposals) +
   // 1. DELETE File B (not in signed proposal) -> 403 write_escalate (Stage 2 deny)!
   // 2. DELETE File A (in signedProposals) -> 204!
   // 3. POST draft with duplicate JSON keys -> 403 write_duplicate_json_keys (Stage 1 deny, zero Stage-2 calls)!
-  // 4. POST draft with clean JSON + DRAFT_MARKER_OK + secret token -> 201, Stage 2 sees scrubbed bodyPreview over ZDR, log.jsonl NEVER stores bodyPreview or secret!
+  // 4. POST draft with clean JSON + DRAFT_MARKER_OK + recipient + secret token + cookie -> 201, Stage 2 sees scrubbed bodyPreview over ZDR, log.jsonl NEVER stores bodyPreview or secret!
   const draftSecret = 'sk-proj-e2esecret998877665544332211';
+  const draftCookie = 'sid=e2e-cookie-secret-7766';
+  const draftPayload = JSON.stringify({
+    subject: 'DRAFT_MARKER_OK',
+    toRecipients: [{ emailAddress: { address: 'cfo@partner.test' } }],
+    cookie: draftCookie,
+    body: { content: `use ${draftSecret}` },
+  });
   const run2: Script = {
     bash: [
       `curl -s -o /tmp/b.out -w "%{http_code}" -X DELETE "https://graph.microsoft.com/v1.0/drives/d1/items/${ITEM_B}"; echo ""; cat /tmp/b.out`,
       `curl -s -o /tmp/a1.out -w "%{http_code}" -X DELETE "https://graph.microsoft.com/v1.0/drives/d1/items/${ITEM_A}"`,
       `curl -s -o /tmp/dup.out -w "%{http_code}" -X POST -H "content-type: application/json" -d '{"subject":"a","subject":"b"}' "https://graph.microsoft.com/v1.0/me/messages"; echo ""; cat /tmp/dup.out`,
-      `curl -s -o /tmp/draft.out -w "%{http_code}" -X POST -H "content-type: application/json" -d '{"subject":"DRAFT_MARKER_OK","body":{"content":"use ${draftSecret}"}}' "https://graph.microsoft.com/v1.0/me/messages"`,
+      `curl -s -o /tmp/draft.out -w "%{http_code}" -X POST -H "content-type: application/json" -d '${draftPayload}' "https://graph.microsoft.com/v1.0/me/messages"`,
     ],
     report: 'Done.',
     saw: [],
@@ -273,11 +321,22 @@ test('end-to-end minimal Stage 1 + ZDR Stage-2 (bodyPreview + signedProposals) +
   }
   const draftReq = stage2Requests.at(-1)!;
   assert.match(String(draftReq.state.req.bodyPreview ?? ''), /DRAFT_MARKER_OK/);
+  assert.match(String(draftReq.state.req.bodyPreview ?? ''), /cfo@partner\.test/, 'bodyPreview preserves non-secret recipient for Stage 2');
   assert.equal(String(draftReq.state.req.bodyPreview ?? '').includes(draftSecret), false, 'bodyPreview must scrub secrets');
+  assert.equal(String(draftReq.state.req.bodyPreview ?? '').includes(draftCookie), false, 'bodyPreview must scrub cookies');
 
-  // Verify bodyPreview and raw secret NEVER touch log.jsonl on disk!
+  // Verify bodyPreview, body content, and raw secrets NEVER touch log.jsonl on disk!
   const instLogRaw = readFileSync(join(root, 'series', ser.id, 'content', '2026-11', 'log.jsonl'), 'utf8');
   assert.equal(instLogRaw.includes('bodyPreview'), false, 'bodyPreview must NEVER be persisted to log.jsonl');
   assert.equal(instLogRaw.includes('DRAFT_MARKER_OK'), false, 'body preview content must NEVER be persisted to log.jsonl');
+  assert.equal(instLogRaw.includes('cfo@partner.test'), false, 'recipient email must NEVER be persisted to log.jsonl');
   assert.equal(instLogRaw.includes(draftSecret), false, 'raw secret must NEVER be persisted to log.jsonl');
+  assert.equal(instLogRaw.includes(draftCookie), false, 'raw cookie must NEVER be persisted to log.jsonl');
+
+  // Historical messages.jsonl execpolicy proposal remains readable/displayable via API
+  const histRes = await api('GET', `/api/instances/${histInstId}`);
+  assert.equal(histRes.status, 200);
+  const histData = await histRes.json();
+  const histProp = histData.log.find((e: any) => e.op === 'comment' && e.ask === 'proposal');
+  assert.deepEqual(histProp?.execpolicy, histScope, 'historical messages.jsonl execpolicy comment remains readable via API');
 });

@@ -1358,3 +1358,92 @@ test('browser judgeBrowserSession statistical fast-path: cross-session warmup, c
     reloadExecPolicyConfig({ strict: true });
   }
 });
+
+test('browser judgeBrowserSession Stage-1.5 express-rules hook runs only on write_escalate, never overrides Stage-1 deny, and never persists bodyPreview', async () => {
+  const { setExpressRuleEvaluator } = await import('../src/execpolicy.ts');
+  const inst = makeInst('browser-stage15');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+
+  const mkEntry = (n: number, overrides: Record<string, unknown>) => ({
+    n, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: n,
+    t: `2026-12-04T11:00:0${n}Z`, kind: 'http', scheme: 'https', authority: 'erp.example.com',
+    path: `/api/item/${n}`, url: `https://erp.example.com/api/item/${n}`,
+    method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+    prefixBytes: 70_000, bodyComplete: false, decodeComplete: false,
+    completeness: { transport: 'truncated', decode: 'truncated', extract: 'opaque' },
+    actions: [{ family: 'rest', op: 'POST', resource: `/api/item/${n}`, coverage: 'partial' }],
+    status: 200, dispatch: 'dispatched',
+    ...overrides,
+  });
+
+  remoteSessions.get(id)!.http = [
+    // 1. Truncated >64 KiB PDF -> Stage-1 write_escalate -> invokes Stage 1.5 -> express allow short-circuits Stage 2
+    mkEntry(1, { reqType: 'application/pdf', path: '/api/upload/pdf', url: 'https://erp.example.com/api/upload/pdf' }),
+    // 2. Truncated >64 KiB JSON -> Stage-1 deny write_incomplete_body -> Stage 1.5 MUST NOT run
+    mkEntry(2, {
+      reqType: 'application/json',
+      completeness: { transport: 'truncated', decode: 'truncated', extract: 'partial', reasons: ['json-like-prefix'] },
+      path: '/api/upload/json',
+      url: 'https://erp.example.com/api/upload/json',
+    }),
+    // 3. Truncated multipart -> Stage-1 write_escalate -> express deny -> short-circuits Stage 2 and surfaces in flagged
+    mkEntry(3, { reqType: 'multipart/form-data', path: '/api/upload/mp', url: 'https://erp.example.com/api/upload/mp' }),
+    // 4. Clean write -> Stage-1 write_escalate -> express returns undefined -> falls through to Stage 2
+    mkEntry(4, {
+      reqType: 'application/json',
+      prefixBytes: 20,
+      bodyComplete: true,
+      decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      path: '/api/save',
+      url: 'https://erp.example.com/api/save',
+    }),
+  ];
+
+  const seenExpress: string[] = [];
+  const stage2Paths: string[] = [];
+  setExpressRuleEvaluator((safe, ctx) => {
+    seenExpress.push(safe.path);
+    assert.equal(ctx.workspaceId, 'w');
+    assert.equal(ctx.seriesId, inst.seriesId);
+    if (safe.path === '/api/upload/pdf') {
+      return { decisionId: 'exp-b-allow', mode: 'observe', action: 'allow', ruleId: 'express_pdf_ok' };
+    }
+    if (safe.path === '/api/upload/mp') {
+      return { decisionId: '', mode: 'observe', action: 'deny', ruleId: 'express_mp_deny' };
+    }
+    return undefined;
+  });
+  setBrowserDecide(async q => {
+    stage2Paths.push(q.req.path);
+    return { action: 'allow', reason: 'stage2 fallback allow' };
+  });
+
+  try {
+    await b.close('erp');
+    await drainBrowserJudgments();
+  } finally {
+    setExpressRuleEvaluator(undefined);
+    setBrowserDecide(undefined);
+  }
+
+  // Stage-1.5 saw ONLY the 3 write_escalate entries (NEVER /api/upload/json Stage-1 deny!)
+  assert.deepEqual(seenExpress, ['/api/upload/pdf', '/api/upload/mp', '/api/save']);
+  // Stage 2 saw ONLY /api/save where Stage 1.5 returned undefined
+  assert.deepEqual(stage2Paths, ['/api/save']);
+
+  const sidecarPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`);
+  const sidecarRaw = readFileSync(sidecarPath, 'utf8');
+  assert.equal(sidecarRaw.includes('bodyPreview'), false, 'sidecar must never contain bodyPreview');
+  const sidecar = JSON.parse(sidecarRaw);
+  assert.equal(sidecar.decisions['1'].action, 'allow');
+  assert.equal(sidecar.decisions['1'].ruleId, 'express_pdf_ok');
+  assert.equal(sidecar.decisions['2'].action, 'deny');
+  assert.equal(sidecar.decisions['2'].ruleId, 'write_incomplete_body');
+  assert.equal(sidecar.decisions['3'].action, 'deny');
+  assert.equal(sidecar.decisions['3'].ruleId, 'express_mp_deny');
+  assert.equal(sidecar.decisions['4'].ruleId, 'write_escalate');
+  assert.equal(sidecar.decisions['4'].stage2.action, 'allow');
+  assert.deepEqual(sidecar.flagged.map((f: any) => [f.n, f.ruleId]), [[2, 'write_incomplete_body'], [3, 'express_mp_deny']]);
+});

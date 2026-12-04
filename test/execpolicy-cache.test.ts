@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import {
   FAST_PATH_HALF_LIFE_MS,
   FAST_PATH_MAX_ENTRIES,
+  FAST_PATH_PERSIST_DEBOUNCE_MS,
   buildFastPathKey,
   evictSeriesExecPolicyCache,
   execPolicyCacheSize,
@@ -18,6 +19,7 @@ import {
   lookupFastPath,
   recordFastPathVerdict,
   resetExecPolicyCacheForTests,
+  withCacheModel,
 } from '../src/execpolicy-cache.ts'
 import type { SafeRequestProjection } from '../src/extract.ts'
 import { changes, initSystem } from '../src/system.ts'
@@ -86,9 +88,66 @@ test('buildFastPathKey normalizes authority and fails closed on missing series/e
     'https://erp.example.com/AP/items?op=<str>',
     'https://erp.example.com/AP/items?token=<key>',
     'https://erp.example.com/AP/items?sig=[REDACTED]',
+    'https://erp.example.com/AP/items?k=<key>&page=1',
+    'https://erp.example.com/AP/items?sig=[REDACTED:seg]',
   ]) {
-    assert.equal(buildFastPathKey({ seriesId: 's1', authorityEpoch: 1, safe: makeSafe({ url }), projHash: 'abc' }), undefined)
+    const qSafe = makeSafe({ url })
+    const qKey = buildFastPathKey({ seriesId: 's1', authorityEpoch: 1, safe: qSafe, projHash: '0123456789abcdef' })
+    assert.equal(qKey, undefined)
+    for (let i = 0; i < 6; i++) {
+      recordFastPathVerdict(qKey, { action: 'allow', reason: 'ok', model: 'typesafe/jev-1.14', payloadSensitive: 0.05 }, `q-${i}`)
+    }
+    assert.equal(lookupFastPath(qKey, 'typesafe/jev-1.14', '00000001-q'), undefined)
   }
+  assert.equal(execPolicyCacheSize(), 0, 'query-value bypass disables cache writes')
+})
+
+test('key isolation across seriesId, authorityEpoch, surface, target, authority, effectiveMethod, projHash, and model, plus query bypass on warmed hash', () => {
+  const model = 'typesafe/jev-1.14'
+  const t0 = 1_700_000_000_000
+  const baseSafe = makeSafe()
+  const baseArgs = { seriesId: 's1', authorityEpoch: 1, safe: baseSafe, projHash: '0123456789abcdef' }
+  const baseKey = buildFastPathKey(baseArgs)!
+
+  for (let i = 0; i < 5; i++) {
+    recordFastPathVerdict(baseKey, { action: 'allow', reason: 'ok', model, payloadSensitive: 0.1 }, `iso-${i}`, t0)
+  }
+  assert.equal(lookupFastPath(baseKey, model, '00000001-hit', t0)?.verdict.action, 'allow')
+
+  // Case-insensitive authority maps to the exact same key and hits
+  const upperAuthKey = buildFastPathKey({ ...baseArgs, safe: makeSafe({ authority: 'erp.example.com' }) })!
+  assert.equal(upperAuthKey, baseKey)
+  assert.equal(lookupFastPath(upperAuthKey, model, '00000001-case', t0)?.verdict.action, 'allow')
+
+  // Differing along ANY single key dimension must miss
+  const isolatedKeys: Array<[string, string | undefined]> = [
+    ['seriesId', buildFastPathKey({ ...baseArgs, seriesId: 's2' })],
+    ['authorityEpoch', buildFastPathKey({ ...baseArgs, authorityEpoch: 2 })],
+    ['surface', buildFastPathKey({ ...baseArgs, surface: 'browser', target: 'erp' })],
+    ['target', buildFastPathKey({ ...baseArgs, safe: makeSafe({ target: { connection: 'erp2' } }) })],
+    ['authority', buildFastPathKey({ ...baseArgs, safe: makeSafe({ authority: 'other.example.com' }) })],
+    ['effectiveMethod', buildFastPathKey({ ...baseArgs, safe: makeSafe({ effectiveMethod: 'PUT' }) })],
+    ['projHash', buildFastPathKey({ ...baseArgs, projHash: '0123456789abcde0' })],
+  ]
+  for (const [dim, k] of isolatedKeys) {
+    assert.ok(k && k !== baseKey, `${dim} must produce distinct key`)
+    assert.equal(lookupFastPath(k, model, '00000001-miss', t0), undefined, `${dim} isolation must miss`)
+  }
+  assert.equal(lookupFastPath(baseKey, 'microsoft/microsoft-decision-1.1', '00000001-model', t0), undefined, 'model isolation must miss')
+
+  // Query-value bypass fails closed for BOTH reads and writes even when sharing the same projHash
+  for (const qUrl of [
+    'https://erp.example.com/AP/items?op=<str>',
+    'https://erp.example.com/AP/items?<key>=1',
+    'https://erp.example.com/AP/items?sig=[REDACTED]',
+  ]) {
+    const bypassKey = buildFastPathKey({ ...baseArgs, safe: makeSafe({ url: qUrl }) })
+    assert.equal(bypassKey, undefined)
+    assert.equal(lookupFastPath(bypassKey, model, '00000001-bypass', t0), undefined)
+    recordFastPathVerdict(bypassKey, { action: 'deny', reason: 'deny', model }, 'bypass-deny', t0)
+  }
+  // Baseline key remains unpoisoned
+  assert.equal(lookupFastPath(baseKey, model, '00000001-still', t0)?.verdict.action, 'allow')
 })
 
 test('lookupFastPath requires effAllow >= 5, effDeny < 0.01, matching model, and applies 7-day decay + 5% audit', () => {
@@ -119,11 +178,24 @@ test('lookupFastPath requires effAllow >= 5, effDeny < 0.01, matching model, and
     audit: false,
   })
 
-  // Deterministic 5% audit hits (0x00000000 % 20 === 0, 0x00000014 % 20 === 0) and NaN fallback stays false
-  assert.equal(lookupFastPath(key, model, '00000000-audit', t0)?.audit, true)
+  // Deterministic 5% audit hits (0x00000000 % 20 === 0, 0x00000014 % 20 === 0) return fast-allow AND audit=true; NaN fallback stays false
+  const auditHit1 = lookupFastPath(key, model, '00000000-audit', t0)
+  assert.equal(auditHit1?.audit, true)
+  assert.equal(auditHit1?.verdict.action, 'allow')
+  assert.equal(auditHit1?.verdict.cached, true)
   assert.equal(lookupFastPath(key, model, '00000014-audit', t0)?.audit, true)
   assert.equal(lookupFastPath(key, model, 'not-hex-id', t0)?.audit, false)
   assert.equal(lookupFastPath(key, model, '', t0)?.audit, false)
+
+  let auditCount = 0
+  for (let i = 0; i < 200; i++) {
+    const id = `${i.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`
+    if (lookupFastPath(key, model, id, t0)?.audit) auditCount++
+  }
+  assert.equal(auditCount, 10, 'deterministic drift-audit sampling is exact 5% (10/200)')
+
+  // Tiny decay just past t0 drops effAllow=5.0 -> <5 (miss); 1 more allow restores hit
+  assert.equal(lookupFastPath(key, model, '00000001-check', t0 + 1000), undefined)
 
   // 7-day half-life decay drops effAllow from 5.0 -> 2.5 (miss), then 3 more allows bring it to 5.5 (hit)
   const t7d = t0 + FAST_PATH_HALF_LIFE_MS
@@ -133,6 +205,13 @@ test('lookupFastPath requires effAllow >= 5, effDeny < 0.01, matching model, and
   }
   const hitAfterDecay = lookupFastPath(key, model, '00000001-check', t7d)
   assert.equal(hitAfterDecay?.verdict.reason, 'fastpath:allow eff=5.5')
+
+  // Feeding drifted async verdict after a 5% audit hit immediately poisons the entry
+  const driftAudit = lookupFastPath(key, model, '00000000-drift', t7d)
+  assert.equal(driftAudit?.audit, true)
+  assert.equal(driftAudit?.verdict.action, 'allow')
+  recordFastPathVerdict(key, { action: 'deny', reason: 'systemone:deny drift', model, payloadSensitive: 0.9 }, '00000000-drift', t7d)
+  assert.equal(lookupFastPath(key, model, '00000001-post-drift', t7d), undefined)
 })
 
 test('poisoning, chat-model exclusion, model reset, and error/cached non-mutation invariants', () => {
@@ -148,9 +227,13 @@ test('poisoning, chat-model exclusion, model reset, and error/cached non-mutatio
   }
   assert.equal(execPolicyCacheSize(), 0)
 
-  // Warm key to effAllow = 5
+  // Transport error on empty key must NOT insert an entry
+  recordFastPathVerdict(key, { action: 'deny', reason: 'stage2_error', model }, 'e0', t0)
+  assert.equal(execPolicyCacheSize(), 0)
+
+  // Boundary: payloadSensitive = 0.49 (< 0.5) credits allow across 5 calls
   for (let i = 0; i < 5; i++) {
-    recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model, payloadSensitive: 0.1 }, `w${i}`, t0)
+    recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model, payloadSensitive: 0.49 }, `w${i}`, t0)
   }
   assert.ok(lookupFastPath(key, model, '00000001-x', t0))
 
@@ -158,9 +241,11 @@ test('poisoning, chat-model exclusion, model reset, and error/cached non-mutatio
   recordFastPathVerdict(key, { action: 'deny', reason: 'stage2_error', model }, 'e1', t0)
   recordFastPathVerdict(key, { action: 'deny', reason: 'no_decider' }, 'e2', t0)
   recordFastPathVerdict(key, { action: 'allow', reason: 'fastpath:allow eff=5.0', model, cached: true, dedupOf: 'w4' }, 'c-hit', t0)
-  assert.equal(lookupFastPath(key, model, '00000001-x', t0)?.verdict.reason, 'fastpath:allow eff=5.0')
+  const afterErr = lookupFastPath(key, model, '00000001-x', t0)
+  assert.equal(afterErr?.verdict.reason, 'fastpath:allow eff=5.0')
+  assert.equal(afterErr?.verdict.dedupOf, 'w4')
 
-  // Immediate poison on payloadSensitive >= 0.5
+  // Immediate poison on payloadSensitive >= 0.5 (zeroes effAllow and sets effDeny = 1)
   recordFastPathVerdict(key, { action: 'allow', reason: 'sensitive', model, payloadSensitive: 0.5 }, 'p1', t0)
   assert.equal(lookupFastPath(key, model, '00000001-x', t0), undefined)
 
@@ -171,24 +256,90 @@ test('poisoning, chat-model exclusion, model reset, and error/cached non-mutatio
   }
   assert.equal(lookupFastPath(key, model, '00000001-x', t1d), undefined)
 
-  // After 50 days (>7 half-lives), effDeny decays < 0.01; 5 fresh allows re-enable fast-path
-  const t50d = t0 + 50 * 86_400_000
-  for (let i = 0; i < 5; i++) {
-    recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model, payloadSensitive: 0.05 }, `rec${i}`, t50d)
+  // At 46 days after lastDenyAt (on a freshly poisoned key), effDeny = 2^(-46/7) ~ 0.0105 >= 0.01 -> still suppressed even with 6 allows!
+  const tPoison = t0 + 2 * 86_400_000
+  recordFastPathVerdict(key, { action: 'deny', reason: 'deny', model }, 'p2', tPoison)
+  const t46d = tPoison + 46 * 86_400_000
+  for (let i = 0; i < 6; i++) {
+    recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model, payloadSensitive: 0.05 }, `d46-${i}`, t46d)
   }
-  assert.ok(lookupFastPath(key, model, '00000001-x', t50d))
+  assert.equal(lookupFastPath(key, model, '00000001-x', t46d), undefined, 'effDeny >= 0.01 blocks fast-allow')
+
+  // After >47 days (>6.65 half-lives) from last poison, effDeny < 0.01; verify effAllow had been zeroed on poison (4 allows < 5, 5th hits at eff=5.0)
+  const tFresh = tPoison + 100 * 86_400_000
+  for (let i = 0; i < 4; i++) {
+    recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model, payloadSensitive: 0.05 }, `rec-${i}`, tFresh)
+    assert.equal(lookupFastPath(key, model, '00000001-x', tFresh), undefined)
+  }
+  recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model, payloadSensitive: 0.05 }, 'rec-4', tFresh)
+  assert.equal(lookupFastPath(key, model, '00000001-x', tFresh)?.verdict.reason, 'fastpath:allow eff=5.0')
+
+  // withCacheModel normalizes dated System One models and attaches configured model on deny/sensitive
+  assert.equal(withCacheModel({ action: 'allow', reason: 'ok', model: 'typesafe/jev-1.14-20261117', payloadSensitive: 0.1 }, model).model, model)
+  assert.equal(withCacheModel({ action: 'deny', reason: 'no' }, model).model, model)
+  assert.equal(withCacheModel({ action: 'allow', reason: 'ok', payloadSensitive: 0.1 }, model).model, undefined)
+  assert.equal(withCacheModel({ action: 'allow', reason: 'ok', model: 'm1' }, undefined).model, 'm1')
 
   // Immediate poison on deny (even without model field)
-  recordFastPathVerdict(key, { action: 'deny', reason: 'model deny' }, 'd-now', t50d)
-  assert.equal(lookupFastPath(key, model, '00000001-x', t50d), undefined)
+  recordFastPathVerdict(key, { action: 'deny', reason: 'model deny' }, 'd-now', tFresh)
+  assert.equal(lookupFastPath(key, model, '00000001-x', tFresh), undefined)
 
   // Model change resets old model stats cleanly
   const otherModel = 'microsoft/microsoft-decision-1.1'
   for (let i = 0; i < 5; i++) {
-    recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model: otherModel, payloadSensitive: 0.05 }, `m${i}`, t50d)
+    recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model: otherModel, payloadSensitive: 0.05 }, `m${i}`, tFresh)
   }
-  assert.ok(lookupFastPath(key, otherModel, '00000001-x', t50d))
-  assert.equal(lookupFastPath(key, model, '00000001-x', t50d), undefined)
+  assert.ok(lookupFastPath(key, otherModel, '00000001-x', tFresh))
+  assert.equal(lookupFastPath(key, model, '00000001-x', tFresh), undefined)
+})
+
+test('debounced async persistence to .rf/execpolicy-cache.json batches writes, emits zero tree events, and leaves no temp files', async () => {
+  const dir = makeTmp('rf-ep-debounce-')
+  initSystem(dir)
+  let treeEvents = 0
+  const onChange = (id: string) => { if (id === 'tree') treeEvents++ }
+  changes.on('change', onChange)
+
+  const origSetTimeout = globalThis.setTimeout
+  let debounceTimers = 0
+  let unrefCalled = false
+  globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+    const delay = ms === FAST_PATH_PERSIST_DEBOUNCE_MS ? (debounceTimers++, 25) : ms
+    const handle = origSetTimeout(fn, delay, ...args)
+    const origUnref = handle.unref.bind(handle)
+    handle.unref = () => {
+      if (ms === FAST_PATH_PERSIST_DEBOUNCE_MS) unrefCalled = true
+      return origUnref()
+    }
+    return handle
+  }) as typeof setTimeout
+
+  try {
+    loadExecPolicyCache(dir)
+    const key = buildFastPathKey({ seriesId: 's-deb', authorityEpoch: 1, safe: makeSafe(), projHash: '1234567890abcdef' })!
+    const model = 'typesafe/jev-1.14'
+    const now = Date.now()
+    const cacheFile = join(dir, '.rf', 'execpolicy-cache.json')
+
+    for (let i = 0; i < 5; i++) {
+      recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model, payloadSensitive: 0.1 }, `deb-${i}`, now)
+    }
+    assert.equal(existsSync(cacheFile), false, 'write is debounced, not synchronous per verdict')
+    assert.equal(debounceTimers, 1, 'burst of 5 verdicts schedules only 1 debounced timer')
+    assert.equal(unrefCalled, true, 'debounce timer calls .unref()')
+
+    await new Promise(ok => origSetTimeout(ok, 80))
+    assert.equal(existsSync(cacheFile), true, 'debounced persistAsync wrote .rf/execpolicy-cache.json')
+    assert.equal(treeEvents, 0, 'debounced persistAsync must NEVER emit tree change events')
+    assert.equal(readdirSync(join(dir, '.rf')).some(f => f.startsWith('execpolicy-cache.json.tmp-')), false, 'no leftover tmp files')
+
+    resetExecPolicyCacheForTests()
+    loadExecPolicyCache(dir)
+    assert.equal(lookupFastPath(key, model, '00000001-reloaded', now)?.verdict.action, 'allow')
+  } finally {
+    globalThis.setTimeout = origSetTimeout
+    changes.off('change', onChange)
+  }
 })
 
 test('LRU cap at 4096 entries, stale pruning, persistence, verifyOnly isolation, and series eviction', () => {
@@ -257,8 +408,11 @@ test('LRU cap at 4096 entries, stale pruning, persistence, verifyOnly isolation,
     flushExecPolicyCacheSync()
     assert.equal(readFileSync(cacheFile, 'utf8'), rawAfter, 'verifyOnly must not write execpolicy-cache.json')
 
-    // Missing or corrupt file starts empty without throwing
+    // Missing, wrong-version, or corrupt file starts empty without throwing
     writeFileSync(cacheFile, '{not-valid-json')
+    loadExecPolicyCache(dir)
+    assert.equal(execPolicyCacheSize(), 0)
+    writeFileSync(cacheFile, JSON.stringify({ version: 2, entries: [] }))
     loadExecPolicyCache(dir)
     assert.equal(execPolicyCacheSize(), 0)
     rmSync(cacheFile)
@@ -371,4 +525,44 @@ test('server.ts loads cache, excludes it from .rf-backups, evicts on authority b
   const persisted = JSON.parse(readFileSync(cachePath, 'utf8')) as { version: number; entries: Array<[string, unknown]> }
   assert.equal(persisted.version, 1)
   assert.deepEqual(persisted.entries.map(([k]) => k), [k2], 's1 evicted on authority boundary, s2 preserved on SIGTERM flush')
+
+  // --verify-only boots against existing cache without touching or rewriting execpolicy-cache.json
+  const beforeVerifyRaw = readFileSync(cachePath, 'utf8')
+  const probeVo = createServer()
+  await new Promise<void>(ok => probeVo.listen(0, '127.0.0.1', ok))
+  const portVo = (probeVo.address() as { port: number }).port
+  await new Promise<void>(ok => probeVo.close(() => ok()))
+  const appVo = spawn(process.execPath, ['src/server.ts', root, String(portVo), '--verify-only'], {
+    cwd: new URL('..', import.meta.url),
+    env: {
+      ...process.env,
+      HOME: root,
+      RF_SCRATCH: join(root, 'scratch'),
+      RF_OIDC_ISSUER: 'http://127.0.0.1:1',
+      RF_OIDC_CLIENT_ID: 'local',
+      RF_PUBLIC_URL: 'http://127.0.0.1',
+      RF_OIDC_REDIRECT_URI: 'http://127.0.0.1/auth/callback',
+      RF_MIN_FREE_GB: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  t.after(async () => {
+    if (appVo.exitCode === null) {
+      appVo.kill('SIGTERM')
+      await once(appVo, 'exit')
+    }
+  })
+  let outVo = '', errVo = ''
+  appVo.stderr.on('data', b => { errVo += b })
+  await new Promise<void>((ok, fail) => {
+    appVo.once('exit', n => fail(new Error(`verify-only exited ${n}: ${errVo}`)))
+    appVo.stdout.on('data', b => {
+      outVo += b
+      if (/^rollforward on http:\/\/127\.0\.0\.1:\d+/m.test(outVo)) ok()
+    })
+  })
+  appVo.kill('SIGTERM')
+  const [codeVo] = await once(appVo, 'exit')
+  assert.equal(codeVo, 0)
+  assert.equal(readFileSync(cachePath, 'utf8'), beforeVerifyRaw, '--verify-only must not mutate execpolicy-cache.json')
 })

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -36,6 +36,10 @@ import {
 } from '../src/execpolicy.ts';
 import { DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD, createDecider, isSystemOneModel } from '../src/decide.ts';
 import { initSystem, saveTree } from '../src/system.ts';
+import { createInstance, instance, openStore, seriesDir } from '../src/store.ts';
+import { jsonLines, messagesFile, readMessages, startMessageStore, storedMessage } from '../src/message-store.ts';
+import { askWaitsOn, decidable, namedTo } from '../src/messages.ts';
+import { saveSeriesSettings } from '../src/series.ts';
 import { types as connectionTypes } from '../src/connections.ts';
 
 test('shared redaction: preserves business identifiers, redacts credential keys (incl. NFKC), builds body/form shapes, and templates query values', () => {
@@ -81,7 +85,30 @@ test('no-secret-in-output table: secrets and PII never appear in scrubbed text, 
   });
   assert.equal('bodyPreview' in builtMail.descriptor.safe, false, 'bodyPreview must NEVER be on SafeRequestProjection');
   assert.ok(builtMail.bodyPreview && builtMail.bodyPreview.includes('Confidential payroll Q4'));
+  assert.ok(builtMail.bodyPreview!.includes('cfo@acme.test'), 'bodyPreview preserves non-secret recipients for Stage 2');
   assert.equal(builtMail.bodyPreview!.includes('sk-proj-secret1234567890abcdef'), false, 'bodyPreview must scrub embedded tokens');
+
+  // SQL & cookie scrubbing: preserves non-secret SQL while scrubbing passwords, tokens, and cookies
+  const builtSql = buildApiRequestDescriptor({
+    connection: 'dbx', method: 'POST',
+    url: new URL('https://adb-1.azuredatabricks.net/api/2.0/sql/statements'),
+    headers: { 'content-type': 'application/json' },
+    rawBody: Buffer.from(JSON.stringify({
+      warehouse_id: 'wh1',
+      statement: "SELECT invoice_id, total FROM ap_invoices WHERE status = 'open'",
+      password: 'db-password-secret-999',
+      cookie: 'session=cookie-secret-999',
+      cookies: { sid: 'cookie-nested-999' },
+      headersText: 'Cookie: session=header-cookie-secret-999\r\nSet-Cookie: sid=set-cookie-secret-999',
+    })),
+    bodyComplete: true,
+  });
+  assert.equal('bodyPreview' in builtSql.descriptor.safe, false, 'bodyPreview must NEVER be on SafeRequestProjection');
+  assert.ok(builtSql.bodyPreview?.includes("SELECT invoice_id, total FROM ap_invoices WHERE status = 'open'"), 'bodyPreview preserves non-secret SQL for Stage 2');
+  assert.ok(builtSql.bodyPreview?.includes('wh1'));
+  for (const leaked of ['db-password-secret-999', 'cookie-secret-999', 'cookie-nested-999', 'header-cookie-secret-999', 'set-cookie-secret-999']) {
+    assert.equal(builtSql.bodyPreview!.includes(leaked), false, `bodyPreview must scrub ${leaked}`);
+  }
 
   const cases: Array<{ name: string; secret: string; output: string }> = [
     { name: 'JWT in scrubText', secret: jwt, output: scrubText(`Authorization: Bearer ${jwt}`).text },
@@ -91,26 +118,34 @@ test('no-secret-in-output table: secrets and PII never appear in scrubbed text, 
     { name: 'URL query credential value', secret: 'super-secret-otp-999', output: sanitizeUrl('https://portal.example.com/x?verification_code=super-secret-otp-999&sig=AbCdEfGhIjKlMnOpQrStUvWxYz').url },
     { name: 'SafeRequestProjection excludes body content and recipient email', secret: 'cfo@acme.test', output: JSON.stringify(builtMail.descriptor.safe) },
     { name: 'SafeRequestProjection excludes mail subject', secret: 'Confidential payroll Q4', output: JSON.stringify(builtMail.descriptor.safe) },
+    { name: 'SafeRequestProjection excludes SQL statement text', secret: 'ap_invoices', output: JSON.stringify(builtSql.descriptor.safe) },
     {
-      name: 'bodyPreview scrubs JSON credential keys, form values, XML tags, and embedded URLs',
+      name: 'bodyPreview scrubs JSON credential keys, form values, XML tags, cookies, and embedded URLs',
       secret: 'top-secret-password-999',
       output: [
-        buildScrubbedBodyPreview(Buffer.from(JSON.stringify({ password: 'top-secret-password-999', next: 'https://u:top-secret-password-999@ex.test/?code=top-secret-password-999' })), 'application/json') ?? '',
-        buildScrubbedBodyPreview(Buffer.from('apiKey=top-secret-password-999&item=ok'), 'application/x-www-form-urlencoded') ?? '',
-        buildScrubbedBodyPreview(Buffer.from('<auth><password>top-secret-password-999</password><item>ok</item></auth>'), 'application/xml') ?? '',
+        buildScrubbedBodyPreview(Buffer.from(JSON.stringify({ password: 'top-secret-password-999', cookie: 'top-secret-password-999', next: 'https://u:top-secret-password-999@ex.test/?code=top-secret-password-999' })), 'application/json') ?? '',
+        buildScrubbedBodyPreview(Buffer.from('apiKey=top-secret-password-999&cookie=top-secret-password-999&item=ok'), 'application/x-www-form-urlencoded') ?? '',
+        buildScrubbedBodyPreview(Buffer.from('<auth><password>top-secret-password-999</password><cookie>top-secret-password-999</cookie><item>ok</item></auth>'), 'application/xml') ?? '',
+        buildScrubbedBodyPreview(Buffer.from('Cookie: sid=top-secret-password-999\r\nSet-Cookie: tok=top-secret-password-999\r\nSELECT 1'), 'text/plain') ?? '',
       ].join('\n'),
     },
   ];
+  const rawPreviewText = buildScrubbedBodyPreview(Buffer.from('Cookie: sid=cookie-tok-1\r\nSet-Cookie: s=cookie-tok-2\r\nSELECT id FROM invoices'), 'text/plain') ?? '';
+  assert.ok(rawPreviewText.includes('SELECT id FROM invoices'), 'text/plain preview preserves non-secret SQL');
+  assert.equal(rawPreviewText.includes('cookie-tok-1'), false);
+  assert.equal(rawPreviewText.includes('cookie-tok-2'), false);
   for (const c of cases) {
     assert.equal(c.output.includes(c.secret), false, `secret must not leak in: ${c.name}`);
   }
 });
 
 test('pure transport Stage-1 kernel: 6 transport invariants + write_escalate with zero connector knowledge', () => {
-  // Verify src/execpolicy.ts kernel contains zero connector/app knowledge
+  // Verify src/execpolicy.ts and src/shared/classify.ts contain zero connector/app knowledge
   const epSource = readFileSync(new URL('../src/execpolicy.ts', import.meta.url), 'utf8');
-  for (const forbidden of ['jderest', 'sharepoint', 'databricks', 'graphql', 'sendMail', '_vti_bin', '_api/', 'e1_ais']) {
+  const classifySource = readFileSync(new URL('../src/shared/classify.ts', import.meta.url), 'utf8');
+  for (const forbidden of ['jderest', 'sharepoint', 'databricks', 'graphql', 'sendMail', '_vti_bin', '_api/', 'e1_ais', 'soap', 'odata', 'workbook', 'sql/statements']) {
     assert.equal(epSource.toLowerCase().includes(forbidden.toLowerCase()), false, `execpolicy.ts must not mention ${forbidden}`);
+    assert.equal(classifySource.toLowerCase().includes(forbidden.toLowerCase()), false, `shared/classify.ts must not mention ${forbidden}`);
   }
 
   // 1. method_override_conflict -> deny
@@ -243,10 +278,10 @@ test('pure transport Stage-1 kernel: 6 transport invariants + write_escalate wit
   assert.equal(stage1(structuredReasonSafe, { mode: 'enforce' }).action, 'deny');
   assert.equal(stage1(structuredReasonSafe, { mode: 'enforce' }).ruleId, 'write_incomplete_body');
 
-  // 6c. Opaque binary and multipart truncated uploads MUST pass through to write_escalate!
+  // 6c. Opaque binary and multipart truncated uploads (>64 KiB) MUST pass through to write_escalate!
   for (const [label, ct, raw] of [
-    ['truncated PDF upload', 'application/pdf', Buffer.from('%PDF-1.4\n' + 'x'.repeat(1024))],
-    ['truncated multipart upload', 'multipart/form-data; boundary=----b1', Buffer.from('------b1\r\nContent-Disposition: form-data; name="file"\r\n\r\n' + 'x'.repeat(1024))],
+    ['truncated >64 KiB PDF upload', 'application/pdf', Buffer.from('%PDF-1.4\n' + 'x'.repeat(70 * 1024))],
+    ['truncated >64 KiB multipart upload', 'multipart/form-data; boundary=----b1', Buffer.from('------b1\r\nContent-Disposition: form-data; name="file"\r\n\r\n' + 'x'.repeat(70 * 1024))],
     ['truncated octet-stream binary', 'application/octet-stream', Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe])],
     ['truncated image/png', 'image/png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])],
   ] as const) {
@@ -1150,6 +1185,70 @@ test('execpolicy-scopes.json names workspaces and series the tree lacks: each is
   } finally {
     console.warn = warn;
     if (prevMode !== undefined) process.env.RF_EXECPOLICY_MODE = prevMode;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('historical messages.jsonl execpolicy comments remain readable/displayable and strictly owner-only', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-ep-hist-msg-'));
+  try {
+    initSystem(tmp);
+    openStore(tmp);
+    const alice = 'alice@demo.test';
+    const bob = 'bob@demo.test';
+    saveTree({
+      workspaces: { w1: { name: 'Work', owners: [alice], members: [bob] } },
+      series: { s1: { name: 'Historical', workspace: 'w1' } },
+    });
+    const sDir = seriesDir('s1');
+    mkdirSync(sDir, { recursive: true });
+    const at = '2026-11-10T00:00:00.000Z';
+    saveSeriesSettings(sDir, {
+      version: 1, owner: alice, epoch: 1, since: at,
+      consent: { by: alice, at, workspace: 'w1', logins: [], autonomous: false },
+    });
+    startMessageStore(sDir);
+    const inst = createInstance('s1', '2026-11', alice);
+    const lease = { version: 1, owner: alice, epoch: 1, workspace: 'w1', logins: [] };
+    inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: lease });
+
+    const scope = { action: 'graph:sendMail', domains: ['partner.test'], workspace: 'w1', maxUses: 1 };
+    const scopedComment = {
+      seq: inst.log.length + 1,
+      at,
+      by: 'agent',
+      op: 'comment',
+      thread: `c${inst.log.length + 1}`,
+      item: null,
+      ref: null,
+      ask: 'proposal',
+      to: bob,
+      run: 1,
+      text: 'Send quarterly pack to partner.test',
+      execpolicy: scope,
+    };
+    writeFileSync(messagesFile(sDir), jsonLines([
+      storedMessage(1, { instance: inst.id }, scopedComment),
+    ]));
+
+    // Reopen store from disk -> reads historical messages.jsonl cleanly and preserves execpolicy on log entry
+    const msgs = readMessages(sDir);
+    assert.equal(msgs.length, 1);
+    assert.deepEqual(msgs[0].entry.execpolicy, scope);
+
+    openStore(tmp);
+    const loaded = instance(inst.id);
+    const entry = loaded.log.find(e => e.op === 'comment' && e.seq === scopedComment.seq);
+    assert.ok(entry);
+    assert.deepEqual(entry.execpolicy, scope);
+
+    // Historical scoped execpolicy proposal stays strictly owner-only (namedTo=false for non-owner bob, waits on alice)
+    const current = { by: alice, epoch: 1, workspace: 'w1' };
+    assert.equal(namedTo(loaded.log, loaded.copied, bob, entry, current, 'proposal'), false);
+    assert.equal(askWaitsOn(loaded.log, loaded.copied, entry, current), alice);
+    assert.equal(decidable(loaded, entry, bob, current, []), false);
+    assert.equal(decidable(loaded, entry, alice, current, []), true);
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
