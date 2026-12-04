@@ -59,8 +59,17 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
         dupKeys: true,
         policy: { decisionId: 'd1', mode: 'observe', action: 'requireApproval', ruleId: 'e1_ais_write', policyVersion: 'v1' },
       },
+      {
+        n: 3, t: '2026-11-27T10:00:03.500Z', method: 'POST', effectiveMethod: 'POST', isWrite: true, status: 204,
+        url: 'https://erp.example.com/api/telemetry',
+        actions: [{ family: 'rest', op: 'POST', resource: '/api/telemetry', coverage: 'complete' }],
+        policy: {
+          decisionId: 'd2', mode: 'observe', action: 'escalate', ruleId: 'write_escalate',
+          stage2: { action: 'allow', reason: 'fastpath:allow eff=6.0', model: 'typesafe/jev-1.14', cached: true, dedupOf: 'd0' },
+        },
+      },
     ],
-    httpTotal: 2,
+    httpTotal: 3,
     cdp: [
       { n: 1, t: '2026-11-27T10:00:02Z', conn: 1, method: 'Runtime.callFunctionOn', severity: 'high', summary: { exprLen: 256 } },
     ],
@@ -162,6 +171,14 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
               seq: 10, at: '2026-11-27T10:00:12Z', by: 'server', op: 'verdict', run: 1,
               decisionId: 'dec-async', ruleId: 'graph_unknown_write', verdict: { action: 'allow', reason: 'Copy matches monthly close' }, elapsedMs: 120,
             },
+            {
+              seq: 11, at: '2026-11-27T10:00:13Z', by: 'agent', op: 'call', run: 1, name: 'erp', method: 'POST',
+              path: '/AP/telemetry', status: 200, bytes: 12,
+              policy: {
+                decisionId: 'dec-cached', mode: 'enforce', action: 'escalate', ruleId: 'write_escalate',
+                stage2: { action: 'allow', reason: 'fastpath:allow eff=7.0', model: 'typesafe/jev-1.14', cached: true, dedupOf: 'dec-prev' },
+              },
+            },
           ],
           standing: {},
           starts: true,
@@ -203,6 +220,8 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   assert.match(auditFeedText, /Overwrite lacks ETag/);
   assert.match(auditFeedText, /stage2: allow/);
   assert.match(auditFeedText, /Copy matches monthly close/);
+  assert.match(auditFeedText, /fastpath:allow eff=7\.0/);
+  assert.ok(await page.locator('#audit .ba-pill', { hasText: 'cached' }).count() >= 1, 'instance call row shows cached pill');
   assert.equal(await page.locator('#log img[src*="/files/"]').count(), 0, 'v2 shot event in instance feed must NOT load unverified /files/ image');
   await btn.click();
 
@@ -213,7 +232,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
 
   // Chronological order: 10:00:01 HTTP GET (merged http_end error) -> 10:00:02 CDP -> 10:00:03 HTTP POST->DELETE -> 10:00:04 Shot 1 -> 10:00:04.2 Shot 2
   const kinds = await page.locator('#ba-list .ba-card').evaluateAll(els => els.map(e => e.getAttribute('data-kind')));
-  assert.deepEqual(kinds, ['http', 'cdp', 'http', 'shot', 'shot']);
+  assert.deepEqual(kinds, ['http', 'cdp', 'http', 'http', 'shot', 'shot']);
 
   // Verified shot uses verified browser-audit shot URL (never /files/... and never inline base64 dataUrl) and tampered shot renders ZERO <img> with withheld warning
   const imgSrcs = await page.locator('#ba-list .ba-shot img').evaluateAll(els => els.map(e => e.getAttribute('src')));
@@ -235,6 +254,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   assert.match(listText, /formservice:W/);
   assert.match(listText, /dupKeys/);
   assert.match(listText, /e1_ais_write/);
+  assert.ok(await page.locator('#ba-list .ba-pill', { hasText: 'cached' }).count() >= 1, 'browser audit row shows cached pill');
   assert.match(listText, /high severity/);
   assert.match(listText, /error:upstream_reset/);
   assert.match(listText, /incomplete/);
@@ -242,14 +262,14 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
 
   // Filter chips: Writes | Blocked / Errors | Key | Shots | CDP | All
   await page.locator('[data-act="ba-filter"][data-filter="writes"]').click();
-  assert.equal(await page.locator('#ba-list .ba-card').count(), 1);
+  assert.equal(await page.locator('#ba-list .ba-card').count(), 2);
   assert.equal(await page.locator('#ba-list .ba-card').first().getAttribute('data-write'), '1');
 
   await page.locator('[data-act="ba-filter"][data-filter="blocked"]').click();
   assert.equal(await page.locator('#ba-list .ba-card').count(), 1, 'late http_end error matches Blocked / Errors');
 
   await page.locator('[data-act="ba-filter"][data-filter="key"]').click();
-  assert.equal(await page.locator('#ba-list .ba-card').count(), 5, 'Key shows error GET, high-sev CDP, write, and shots');
+  assert.equal(await page.locator('#ba-list .ba-card').count(), 6, 'Key shows error GET, high-sev CDP, writes, and shots');
 
   await page.locator('[data-act="ba-filter"][data-filter="shots"]').click();
   assert.equal(await page.locator('#ba-list .ba-card').count(), 2);
@@ -260,7 +280,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   assert.equal(await page.locator('#ba-list .ba-card').first().getAttribute('data-kind'), 'cdp');
 
   await page.locator('[data-act="ba-filter"][data-filter="all"]').click();
-  assert.equal(await page.locator('#ba-list .ba-card').count(), 5);
+  assert.equal(await page.locator('#ba-list .ba-card').count(), 6);
 
   // Text filter narrows results live
   await page.locator('#ba-q').fill('P0411_W0411A');

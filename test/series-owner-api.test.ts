@@ -41,6 +41,7 @@ before(async () => {
   writeFileSync(join(root, '.rf', 'users.json'), JSON.stringify({ [alice]: { role: 'user' } }));
   writeFileSync(join(root, '.rf', 'session.key'), randomBytes(32), { mode: 0o600 });
   writeFileSync(join(root, '.rf', 'seal.key'), randomBytes(32), { mode: 0o600 });
+  writeFileSync(join(root, '.rf', 'execpolicy-cache.json'), JSON.stringify({ version: 1, entries: [] }));
   mkdirSync(join(root, '.rf', 'browser-spool'), { recursive: true });
   writeFileSync(join(root, '.rf', 'browser-spool', 'ephemeral.json'), '{}');
   mkdirSync(join(root, '.rf', 'browser-manifests', 'historical'), { recursive: true });
@@ -168,7 +169,7 @@ test('startup .rf-backups excludes master keys, ca.key, browser-spool, runs, and
   const aliceHash = createHash('sha256').update(alice).digest('hex').slice(0, 16);
   assert.equal(existsSync(join(snap, 'tree.json')), true);
   assert.equal(existsSync(join(snap, 'ca', 'ca.crt')), true);
-  for (const excluded of ['session.key', 'seal.key', 'browser-spool', 'browser-manifests', 'index', 'runs', join('ca', 'ca.key'), join('people', aliceHash, 'index')]) {
+  for (const excluded of ['session.key', 'seal.key', 'execpolicy-cache.json', 'browser-spool', 'browser-manifests', 'index', 'runs', join('ca', 'ca.key'), join('people', aliceHash, 'index')]) {
     assert.equal(existsSync(join(snap, excluded)), false, `.rf-backups must not copy ${excluded}`);
   }
 });

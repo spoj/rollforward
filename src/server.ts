@@ -21,6 +21,7 @@ import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
 import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
+import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
 import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, enrolFlagged, hasPendingBrowserAudit, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passAllowed, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
@@ -55,6 +56,7 @@ initSystem(root, verifyOnly);
 const initExecCfg = reloadExecPolicyConfig({ strict: true });
 configureExecPolicy(initExecCfg);
 setBrowserDecide(getExecPolicyDecider(), initExecCfg.decide?.deadlineMs);
+loadExecPolicyCache(root, { verifyOnly });
 openStore(root, verifyOnly ? undefined : () => {
   // Back up .rf/ after canonical validation but before repairs, keeping the newest five without disposable caches or master keys.
   const rfDir = join(root, '.rf'), backups = join(root, '.rf-backups');
@@ -63,7 +65,8 @@ openStore(root, verifyOnly ? undefined : () => {
     recursive: true,
     filter: p => {
       const parts = relative(rfDir, p).split(sep);
-      return !['index', 'runs', 'session.key', 'seal.key', 'browser-spool', 'browser-manifests'].includes(parts[0])
+      return !['index', 'runs', 'session.key', 'seal.key', 'browser-spool', 'browser-manifests', 'execpolicy-cache.json'].includes(parts[0])
+        && !parts[0].startsWith('execpolicy-cache.json.')
         && !(parts[0] === 'people' && parts[2] === 'index')
         && !(parts[0] === 'ca' && parts[1] === 'ca.key');
     },
@@ -75,11 +78,20 @@ const authorityBoundaries = new Map(Object.entries(tree().series).map(([sid, s])
 changes.on('change', (id: string, actor?: string) => {
   if (id !== 'tree') return;
   const t = treeView();
+  for (const sid of [...authorityBoundaries.keys()]) {
+    if (!t.series[sid]) {
+      authorityBoundaries.delete(sid);
+      evictSeriesExecPolicyCache(sid);
+    }
+  }
   for (const [sid, s] of Object.entries(t.series)) {
     const settings = seriesSettings(seriesDir(sid)), next = authorityKey(settings.epoch, s.workspace), previous = authorityBoundaries.get(sid);
     authorityBoundaries.set(sid, next);
-    if (previous !== undefined && previous !== next) for (const i of instances(sid)) if (i.doc.status === 'open')
-      i.append(actor ?? 'server', 'authority', { owner: settings.owner, epoch: settings.epoch, workspace: s.workspace });
+    if (previous !== undefined && previous !== next) {
+      evictSeriesExecPolicyCache(sid);
+      for (const i of instances(sid)) if (i.doc.status === 'open')
+        i.append(actor ?? 'server', 'authority', { owner: settings.owner, epoch: settings.epoch, workspace: s.workspace });
+    }
   }
 });
 // A new data root starts with one connection, Microsoft 365's, graph.
@@ -2842,6 +2854,7 @@ process.on('SIGTERM', async () => {
   if (verifyOnly) process.exit();
   stop();
   await Promise.all([callsAnswered(10_000), drainWebsiteChecks(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000)]);
+  flushExecPolicyCacheSync();
   process.exit();
 });
 server.listen(port, host, () => {

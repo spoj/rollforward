@@ -13,6 +13,7 @@ import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
+import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { createDecider } from './decide.ts';
 import { scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -164,6 +165,7 @@ function addLink(a: CallRun, url: URL, link: Link) {
 }
 
 let customDecider: Decide | undefined;
+let customDeciderModel: string | undefined;
 let configDeciderModel: string | undefined;
 let configDecider: Decide | undefined;
 let stage2InFlight = 0;
@@ -172,6 +174,24 @@ const runEntries = new WeakMap<CallRun, Entry>();
 
 export function setExecPolicyDecider(fn: Decide | undefined) {
   customDecider = fn;
+  customDeciderModel = undefined;
+}
+
+function activeDeciderModel(cfg: ExecPolicyConfig): string {
+  if (customDecider) return cfg.decide?.model ?? customDeciderModel ?? '';
+  return cfg.decide?.model ?? '';
+}
+
+function recordVerdictForCache(
+  cacheKey: string | undefined,
+  verdict: Verdict,
+  decisionId: string,
+  cfgModel: string | undefined,
+  isCustom: boolean,
+): void {
+  if (isCustom && verdict.model && !cfgModel) customDeciderModel = verdict.model;
+  if (!cacheKey) return;
+  recordFastPathVerdict(cacheKey, withCacheModel(verdict, cfgModel), decisionId);
 }
 
 export function getExecPolicyDecider(): Decide | undefined {
@@ -359,6 +379,7 @@ export function judgeLater(
     run?: number;
     person?: string;
     onCost?: (cost: number, estimated?: boolean) => void;
+    onVerdict?: (verdict: Verdict) => void;
   },
 ): Promise<void> {
   const isDeleted = () => Boolean(inst.hole || inst.doc?.status === 'deleted');
@@ -396,6 +417,11 @@ export function judgeLater(
       verdict => {
         if (isDeleted()) return;
         recordStage2Cost(inst, verdict, { run: opts?.run, person: opts?.person, onCost: opts?.onCost });
+        try {
+          opts?.onVerdict?.(verdict);
+        } catch (e) {
+          console.error('stage2 cache:', e);
+        }
         inst.append('server', 'verdict', {
           ...common,
           verdict,
@@ -1012,7 +1038,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       (body !== undefined ? body.length > 0 : bodyExpected);
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
-    let deferredJudge: { input: DecideInput; decide: Decide; deadlineMs: number; maxInFlight: number } | undefined;
+    let deferredJudge: { input: DecideInput; decide: Decide; deadlineMs: number; maxInFlight: number; onVerdict?: (verdict: Verdict) => void } | undefined;
     if (!s && !link) {
       const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
       // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
@@ -1149,7 +1175,18 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       }
 
       if (decision.action === 'escalate') {
+        const isCustom = Boolean(customDecider);
         const decide = resolveDecider(cfg);
+        const cfgModel = cfg.decide?.model;
+        const activeModel = activeDeciderModel(cfg);
+        const cacheKey = decide
+          ? buildFastPathKey({
+              seriesId: a.inst.seriesId || undefined,
+              authorityEpoch: runAuth?.epoch,
+              safe: descriptor.safe,
+              projHash,
+            })
+          : undefined;
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
         const maxInFlight = cfg.decide?.maxInFlight ?? 4;
         const buildDecideInput = (): DecideInput => {
@@ -1169,9 +1206,27 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             ...(bodyPreview !== undefined && { bodyPreview }),
           };
         };
-        if (effectiveMode === 'enforce') {
+        const hit = decide && cacheKey && activeModel
+          ? lookupFastPath(cacheKey, activeModel, decision.decisionId)
+          : undefined;
+        if (hit) {
+          decision.stage2 = hit.verdict;
+          if (hit.audit && decide) {
+            deferredJudge = {
+              input: buildDecideInput(),
+              decide,
+              deadlineMs,
+              maxInFlight,
+              onVerdict: v => recordVerdictForCache(cacheKey, v, decision.decisionId, cfgModel, isCustom),
+            };
+          }
+        } else if (effectiveMode === 'enforce') {
+          let stage2Failed = false;
           decision.stage2 = decide
-            ? await decide(buildDecideInput(), AbortSignal.timeout(deadlineMs)).catch(() => ({ action: 'deny' as const, reason: 'stage2_error' }))
+            ? await decide(buildDecideInput(), AbortSignal.timeout(deadlineMs)).catch(() => {
+                stage2Failed = true;
+                return { action: 'deny' as const, reason: 'stage2_error' };
+              })
             : { action: 'deny', reason: 'no_decider' };
           recordStage2Cost(a.inst, decision.stage2, {
             run: a.n,
@@ -1181,6 +1236,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
               if (est) a.estimated = true;
             },
           });
+          if (decide && !stage2Failed) {
+            recordVerdictForCache(cacheKey, decision.stage2, decision.decisionId, cfgModel, isCustom);
+          }
           if (decision.stage2.action === 'deny') {
             refusePolicy();
             return;
@@ -1197,6 +1255,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             decide,
             deadlineMs,
             maxInFlight,
+            onVerdict: v => recordVerdictForCache(cacheKey, v, decision.decisionId, cfgModel, isCustom),
           };
         }
       }
@@ -1293,6 +1352,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           maxInFlight: deferredJudge.maxInFlight,
           run: a.n,
           person: a.runner,
+          onVerdict: deferredJudge.onVerdict,
           onCost: (c, est) => {
             a.cost += c;
             if (est) a.estimated = true;

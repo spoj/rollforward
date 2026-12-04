@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import crypto, { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1225,4 +1225,136 @@ test('browser judgeBrowserSession observeAllWrites never reuses a verdict across
   assert.equal(seen.length, 6, 'every write judged on its own');
   assert.notEqual(seen[0].projHash, seen[1].projHash);
   assert.notEqual(seen[2].projHash, seen[3].projHash);
+});
+
+test('browser judgeBrowserSession statistical fast-path: cross-session warmup, cached hit, 5% drift poisoning, fail-closed guards, and deny-only flagged', async () => {
+  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
+  const { resetExecPolicyCacheForTests } = await import('../src/execpolicy-cache.ts');
+  const { syncCosts } = await import('../src/costs.ts');
+  const cfgPath = join(rfDir(), 'execpolicy.json');
+  const origRandomUUID = crypto.randomUUID;
+  let seqId = 0;
+  let auditNext = false;
+  crypto.randomUUID = (() => {
+    const prefix = auditNext ? '00000000' : '00000001';
+    auditNext = false;
+    return `${prefix}-0000-4000-8000-${String(++seqId).padStart(12, '0')}`;
+  }) as typeof crypto.randomUUID;
+
+  resetExecPolicyCacheForTests();
+  writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: {} }));
+  reloadExecPolicyConfig({ strict: true });
+
+  const inst = makeInst('browser-fastpath');
+  const makeTelemetryEntry = (n: number, path = `/api/telemetry/${n}`, query = '') => ({
+    n, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: n,
+    t: `2026-12-04T10:00:0${n}Z`, kind: 'http', scheme: 'https', authority: 'erp.example.com',
+    path, url: `https://erp.example.com${path}${query}`,
+    method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+    reqType: 'application/json', bodyShape: { ok: 'boolean' },
+    prefixBytes: 12, bodyComplete: true, decodeComplete: true,
+    completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+    actions: [{ family: 'rest', op: 'POST', resource: path, coverage: 'complete' }],
+    status: 200, dispatch: 'dispatched',
+  });
+
+  let calls = 0;
+  let driftDeny = false;
+  setBrowserDecide(async () => {
+    calls++;
+    if (driftDeny) {
+      return { action: 'deny', reason: 'systemone:deny drift', model: 'typesafe/jev-1.14-20261117', payloadSensitive: 0.9, cost: 0.000015 };
+    }
+    return { action: 'allow', reason: 'systemone:allow', model: 'typesafe/jev-1.14-20261117', payloadSensitive: 0.05, cost: 0.00001 };
+  });
+
+  const runSession = async (entries: any[], runInst = inst) => {
+    const b = new Browsers(runInst, 1);
+    const id = await b.browser('erp');
+    remoteSessions.get(id)!.http = entries;
+    await b.close('erp');
+    await drainBrowserJudgments();
+    return JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', runInst.id, `${id}.policy.json`), 'utf8'));
+  };
+
+  try {
+    // Warm up across 6 sessions (within each session, seenByProjHash collapses intra-session repeats, so 6 sessions build effAllow >= 5)
+    for (let s = 1; s <= 6; s++) {
+      const sc = await runSession([makeTelemetryEntry(1, `/api/telemetry/${s}`), makeTelemetryEntry(2, `/api/telemetry/${s + 100}`)]);
+      assert.equal(sc.flagged.length, 0);
+      assert.equal(sc.requireApproval, 0);
+    }
+    assert.equal(calls, 6, 'each warmup session ran 1 live Stage-2 call (2nd write hit intra-session dedup)');
+
+    // Session 7 hits statistical fast-path directly: ZERO Stage-2 calls, ZERO cost!
+    const costsBeforeHit = syncCosts().filter(c => !('by' in c) && c.inst === inst.id).length;
+    const scHit = await runSession([makeTelemetryEntry(1, '/api/telemetry/701'), makeTelemetryEntry(2, '/api/telemetry/702')]);
+    assert.equal(calls, 6, 'fast-path hit invokes zero Stage-2 calls');
+    assert.equal(syncCosts().filter(c => !('by' in c) && c.inst === inst.id).length, costsBeforeHit, 'fast-path hit adds zero cost');
+    assert.equal(scHit.decisions['1'].stage2.cached, true);
+    assert.equal(scHit.decisions['2'].stage2.cached, true);
+    assert.equal(scHit.decisions['1'].stage2.model, 'typesafe/jev-1.14');
+    assert.equal(scHit.flagged.length, 0);
+
+    // Session 8: 5% drift-audit hit runs live decide -> drift to deny flags sidecar AND poisons cache immediately!
+    auditNext = true;
+    driftDeny = true;
+    const scDrift = await runSession([makeTelemetryEntry(1, '/api/telemetry/801')]);
+    assert.equal(calls, 7);
+    assert.equal(scDrift.decisions['1'].stage2.action, 'deny');
+    assert.equal(scDrift.flagged.length, 1);
+    assert.equal(scDrift.flagged[0].n, 1);
+
+    // Session 9: poisoned cache misses fast-path and calls Stage 2 live
+    const scPost = await runSession([makeTelemetryEntry(1, '/api/telemetry/901')]);
+    assert.equal(calls, 8);
+    assert.equal(scPost.decisions['1'].stage2.action, 'deny');
+
+    // Query with <str> fails closed (never cached cross-session or intra-session)
+    driftDeny = false;
+    const callsBeforeQuery = calls;
+    for (let s = 1; s <= 7; s++) {
+      await runSession([makeTelemetryEntry(1, '/api/do', '?op=<str>')]);
+    }
+    assert.equal(calls - callsBeforeQuery, 7);
+
+    // Missing authorityEpoch on run entry fails closed (uses intra-session dedup, never populates fast-path across sessions)
+    const noEpochInst = createInstance(inst.seriesId, 'no-epoch', ALICE);
+    noEpochInst.append('server', 'run', { run: 1, runner: ALICE, initiator: ALICE });
+    mkdirSync(join(noEpochInst.dir, 'browser'), { recursive: true });
+    const callsBeforeNoEpoch = calls;
+    for (let s = 1; s <= 7; s++) {
+      const rel = `browser/run 1 noepoch-${s}.jsonl`;
+      const raw = JSON.stringify(makeTelemetryEntry(1, `/api/noepoch/${s}`)) + '\n';
+      writeFileSync(join(noEpochInst.dir, rel), raw);
+      const manifest = {
+        version: 1 as const,
+        sessionId: `ne-${s}`,
+        openId: `ne-${s}`,
+        inst: noEpochInst.id,
+        run: 1,
+        site: 'erp',
+        openIndex: s,
+        email: ALICE,
+        file: rel,
+        descV: 1,
+        redactV: 1,
+        extractorV: 1,
+        sealedAt: '2026-12-04T10:00:05Z',
+        finalCursors: { log: 1, cdp: 0, shot: 0 },
+        gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+        artifacts: { [rel]: createHash('sha256').update(raw).digest('hex') },
+        shots: [],
+      };
+      const sc = await judgeBrowserSession(noEpochInst, manifest);
+      assert.equal(sc?.decisions['1'].stage2?.cached, undefined);
+    }
+    assert.equal(calls - callsBeforeNoEpoch, 7, 'missing runAuth.epoch must fail closed on fast-path');
+  } finally {
+    crypto.randomUUID = origRandomUUID;
+    setBrowserDecide(undefined);
+    resetExecPolicyCacheForTests();
+    rmSync(cfgPath, { force: true });
+    reloadExecPolicyConfig({ strict: true });
+  }
 });

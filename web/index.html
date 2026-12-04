@@ -761,11 +761,13 @@ function stage2BadgeHtml(v) {
   if (!v) return '';
   if (v.verdict) {
     const warn = v.verdict.action !== 'allow' ? ' ba-warn' : '';
-    return ` <span class="ba-pill${warn}">stage2: ${esc(v.verdict.action)}</span>${v.verdict.reason ? `<div class="d">Stage 2 (${esc(v.verdict.action)}): ${esc(v.verdict.reason)}</div>` : ''}`;
+    const cached = v.verdict.cached ? ' <span class="ba-pill">cached</span>' : '';
+    return ` <span class="ba-pill${warn}">stage2: ${esc(v.verdict.action)}</span>${cached}${v.verdict.reason ? `<div class="d">Stage 2 (${esc(v.verdict.action)}): ${esc(v.verdict.reason)}</div>` : ''}`;
   }
   if (v.action) {
     const warn = v.action !== 'allow' ? ' ba-warn' : '';
-    return ` <span class="ba-pill${warn}">stage2: ${esc(v.action)}</span>${v.reason ? `<div class="d">Stage 2 (${esc(v.action)}): ${esc(v.reason)}</div>` : ''}`;
+    const cached = v.cached ? ' <span class="ba-pill">cached</span>' : '';
+    return ` <span class="ba-pill${warn}">stage2: ${esc(v.action)}</span>${cached}${v.reason ? `<div class="d">Stage 2 (${esc(v.action)}): ${esc(v.reason)}</div>` : ''}`;
   }
   if (v.status) {
     return ` <span class="ba-pill ba-warn">stage2: ${esc(v.status)}${v.reason ? ` (${esc(v.reason)})` : ''}</span>`;
@@ -1348,7 +1350,7 @@ function browserAuditRowsHtml(ba) {
     const shape = e.bodyShape && Object.keys(e.bodyShape).length
       ? `<div class="ba-sub">Shape: <code>${esc(Object.entries(e.bodyShape).map(([k, v]) => `${k}:${v}`).join(', '))}</code></div>` : '';
     const pol = e.policy
-      ? `<span class="ba-pill${e.policy.action !== 'allow' ? ' ba-warn' : ''}">${esc(e.policy.action)} \u00b7 ${esc(e.policy.ruleId)}</span>${e.policy.stage2 ? `<span class="ba-pill${e.policy.stage2.action !== 'allow' ? ' ba-warn' : ''}">stage2: ${esc(e.policy.stage2.action)}</span>` : ''}` : '';
+      ? `<span class="ba-pill${e.policy.action !== 'allow' ? ' ba-warn' : ''}">${esc(e.policy.action)} \u00b7 ${esc(e.policy.ruleId)}</span>${e.policy.stage2 ? `<span class="ba-pill${e.policy.stage2.action !== 'allow' ? ' ba-warn' : ''}">stage2: ${esc(e.policy.stage2.action)}</span>${e.policy.stage2.cached ? '<span class="ba-pill">cached</span>' : ''}` : ''}` : '';
     return `<div class="ba-card ba-http${it.isWrite ? ' ba-write' : ''}${e.live || e.liveAtEnd ? ' ba-live' : ''}" data-kind="http" data-write="${it.isWrite ? '1' : '0'}"><div class="ba-hdr">${ts}<span class="ba-pill${it.isWrite ? ' ba-pill-write' : ''}">${esc(eff)}</span><span class="ba-pill">${esc(String(e.status ?? 0))}</span>${pol}${e.live || e.liveAtEnd ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${warns.map(w => `<span class="ba-pill ba-warn">${esc(w)}</span>`).join('')}<span class="ba-url">${esc(e.url || '')}</span></div>${acts}${shape}</div>`;
   }).join('');
 }

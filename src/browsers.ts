@@ -17,7 +17,8 @@ import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, forgetGrants, unapproved } from './grants.ts';
 import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, queryOf, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
+import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, queryOf, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
+import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { REDACT_V, scrubText } from './redact.ts';
 
@@ -901,9 +902,11 @@ export type BrowserDecide = Decide;
 
 let defaultBrowserDecide: BrowserDecide | undefined;
 let defaultBrowserDecideDeadlineMs = 8_000;
+let defaultBrowserDecideModel: string | undefined;
 export function setBrowserDecide(fn?: BrowserDecide, deadlineMs?: number) {
   defaultBrowserDecide = fn;
   defaultBrowserDecideDeadlineMs = deadlineMs && deadlineMs > 0 ? deadlineMs : 8_000;
+  defaultBrowserDecideModel = undefined;
 }
 
 export type BrowserPolicyFlagged = {
@@ -1407,7 +1410,7 @@ export async function drainBrowserJudgments(ms = 5_000): Promise<void> {
 export async function judgeBrowserSession(
   inst: Instance,
   manifest: BrowserAuditManifest,
-  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string } = {},
+  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string; model?: string } = {},
 ): Promise<BrowserPolicySidecar | undefined> {
   if (isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
@@ -1416,6 +1419,9 @@ export async function judgeBrowserSession(
 
   const decide = opts.decide ?? defaultBrowserDecide;
   const deadlineMs = opts.deadlineMs ?? defaultBrowserDecideDeadlineMs;
+  const cfgModel = loadExecPolicyConfig().decide?.model;
+  const pinnedModel = opts.model ?? cfgModel;
+  let activeModel: string | undefined = pinnedModel ?? (!opts.decide ? defaultBrowserDecideModel : undefined);
   const t = treeView();
   const seriesObj = inst.seriesId ? t.series[inst.seriesId] : undefined;
   const rawTask = opts.task ?? `${seriesObj?.name ?? inst.seriesId}/${inst.label} run ${manifest.run} (${manifest.site})`;
@@ -1525,40 +1531,63 @@ export async function judgeBrowserSession(
       // A query's string values never reach the server, so a write carrying one, as ?op=save or ?op=delete, is never deduplicated.
       const canDedup = isEscalate && !/<str>|<key>|\[REDACTED/.test(queryOf(safe.url));
       if (decide && isEscalate) {
-        if (canDedup && seenByProjHash.has(projHash)) {
+        const cacheKey = buildFastPathKey({
+          seriesId: inst.seriesId || undefined,
+          authorityEpoch: runAuth?.epoch,
+          surface: 'browser',
+          target: manifest.site,
+          safe,
+          projHash,
+        });
+        const hit = cacheKey && activeModel ? lookupFastPath(cacheKey, activeModel, decision.decisionId) : undefined;
+        if (hit && !hit.audit) {
+          compact.stage2 = hit.verdict;
+        } else if (!hit && canDedup && seenByProjHash.has(projHash)) {
           compact.stage2 = seenByProjHash.get(projHash)!;
-        } else if (escalateCalls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
-          if (isInstanceDeleted(inst)) return undefined;
-          escalateCalls++;
-          let failed = false;
-          const verdict = await decide(
-            {
-              decisionId: decision.decisionId,
-              ruleId: decision.ruleId,
-              stage1Action: decision.action,
-              projHash,
-              task,
-              authority,
-              req: safe,
-            },
-            AbortSignal.timeout(deadlineMs),
-          ).catch(() => {
-            failed = true;
-            return { action: 'deny' as const, reason: 'stage2_error' };
-          });
-          if (isInstanceDeleted(inst)) return undefined;
-          compact.stage2 = verdict;
-          if (!failed) {
-            const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
-            if (verdict.estimated === true) {
-              estCostTotal += cost;
-              hasEstCost = true;
-            } else if (cost > 0) {
-              exactCostTotal += cost;
-              hasExactCost = true;
+        } else {
+          if (hit) compact.stage2 = hit.verdict;
+          if (escalateCalls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
+            if (isInstanceDeleted(inst)) return undefined;
+            escalateCalls++;
+            let failed = false;
+            const verdict = await decide(
+              {
+                decisionId: decision.decisionId,
+                ruleId: decision.ruleId,
+                stage1Action: decision.action,
+                projHash,
+                task,
+                authority,
+                req: safe,
+              },
+              AbortSignal.timeout(deadlineMs),
+            ).catch(() => {
+              failed = true;
+              return { action: 'deny' as const, reason: 'stage2_error' };
+            });
+            if (isInstanceDeleted(inst)) return undefined;
+            if (!hit || (!failed && verdict.action === 'deny')) {
+              compact.stage2 = verdict;
             }
-            if (canDedup && verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
-              seenByProjHash.set(projHash, { ...verdict, dedupOf: decision.decisionId });
+            if (!failed) {
+              const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
+              if (verdict.estimated === true) {
+                estCostTotal += cost;
+                hasEstCost = true;
+              } else if (cost > 0) {
+                exactCostTotal += cost;
+                hasExactCost = true;
+              }
+              if (!pinnedModel && verdict.model) {
+                activeModel = verdict.model;
+                if (!opts.decide) defaultBrowserDecideModel = verdict.model;
+              }
+              recordFastPathVerdict(cacheKey, withCacheModel(verdict, pinnedModel), decision.decisionId);
+              if (verdict.action === 'deny' || (typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive >= 0.5)) {
+                seenByProjHash.delete(projHash);
+              } else if (canDedup && verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
+                seenByProjHash.set(projHash, { ...verdict, dedupOf: decision.decisionId });
+              }
             }
           }
         }

@@ -97,7 +97,21 @@ Blocked calls return HTTP 403 with `Connection: close` and only `{ error: { code
 - `ExpressRuleEvaluator = (safe: SafeRequestProjection, ctx: { workspaceId?: string; seriesId?: string }) => Decision | undefined`
 - `setExpressRuleEvaluator(fn)` / `getExpressRuleEvaluator()`
 
-When registered, the evaluator is invoked **only** after Stage 1 returns `escalate` (never overriding Stage-1 `deny` or `allow_read`). Returning a `Decision` short-circuits Stage 2 with that decision; returning `undefined` (or `escalate`) proceeds to Stage 2.
+When registered, the evaluator is invoked **only** after Stage 1 returns `escalate` (never overriding Stage-1 `deny` or `allow_read`). Returning a `Decision` short-circuits Stage 2 with that decision; returning `undefined` (or `escalate`) proceeds to the statistical fast-path and Stage 2.
+
+## Statistical fast-path cache (`src/execpolicy-cache.ts`)
+
+Pipeline order on every API write is `stage1(safe)` → Stage 1.5 `getExpressRuleEvaluator()` (when `escalate`) → `lookupFastPath()` (when `decide` is configured and `escalate`) → Stage-2 `decide()`:
+
+- **Key & fail-closed guards:** Keyed by `${seriesId}\0${authorityEpoch}\0${surface}\0${target}\0${authority}\0${effectiveMethod}\0${projHash}` (with lowercase `authority`). Both reads and writes fail closed (skip fast-path) whenever `seriesId` is empty, `authorityEpoch` is missing, or `queryOf(safe.url)` contains `<str>`, `<key>`, or `[REDACTED`.
+- **Exponential decay & gating:** `HALF_LIFE_MS = 7 days` (`d = 0.5 ** (max(0, now - updatedAt) / HALF_LIFE_MS)`). Hits only when `entry.model === activeModel && effAllow >= 5 && effDeny < 0.01`, returning `{ action: 'allow', reason: 'fastpath:allow eff=...', model: activeModel, cached: true, dedupOf }` with zero Stage-2 latency or cost.
+- **Safety & poisoning invariants:**
+  - Only `verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5 && verdict.model` credits `effAllow += 1` (resets on model change). Chat-completion models omitting `payloadSensitive` never populate fast-allow.
+  - Any Stage-2 `deny` or `payloadSensitive >= 0.5` immediately poisons the entry (`effAllow = 0`, `effDeny += 1`, `lastDenyAt = now`).
+  - Transport/decider errors (`stage2_error`, `no_decider`) and cached verdicts (`verdict.cached === true`) never mutate stats.
+- **5% drift audit:** Deterministic `(parseInt(decisionId.slice(0, 8), 16) % 20) === 0` runs background Stage 2 (`judgeLater` on API calls; live `decide` in `judgeBrowserSession`) and feeds the verdict back into `recordFastPathVerdict` (poisoning immediately on drift).
+- **Persistence & eviction:** Bounded 4096-entry in-memory LRU `Map` (pruning stale entries `effAllow < 0.1 && effDeny < 0.01` on flush/overflow), debounced async atomic writes (`>= 10 s`, `.unref()`) to `.rf/execpolicy-cache.json` (skipped in `--verify-only`, excluded from `.rf-backups`, never via `writeJson()`), synchronous atomic flush via `replaceFile()` on `SIGTERM` after drains, and `evictSeriesExecPolicyCache(seriesId)` on `authorityBoundaries` transitions.
+- **UI:** Instance call rows and browser audit timelines show a `cached` badge alongside `stage2: allow` when `verdict.cached` is `true`.
 
 ## Stage 2 (semantic decider & ZDR `bodyPreview`)
 
@@ -125,4 +139,4 @@ Structured `--scope` / `execpolicy` scopes are no longer accepted on new proposa
 
 ## Browser sessions
 
-Browser sessions (`rollforward-browser`) carry no inline policy hook. Policy evaluation (`judgeBrowserSession`) runs on the RollForward host after session drain/publish (observe-only), never mutating `http.jsonl`. Every evaluated browser write runs Stage 1 + Stage 1.5, records `projHash` in `<id>.policy.json`, passes scrubbed `task` and run-bounded owner-only `authority` context to Stage 2 (`MAX_STAGE2_JUDGMENTS_PER_SESSION = 32`, deduplicating `write_escalate` writes per session by `projHash` strictly when `verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5` and the query contains no `<str>`, `<key>`, or `[REDACTED`), flags Stage-1 `deny` and Stage-2 `deny` in `sidecar.flagged`, and batches billable Stage-2 costs onto the run in `.rf/costs.jsonl`.
+Browser sessions (`rollforward-browser`) carry no inline policy hook. Policy evaluation (`judgeBrowserSession`) runs on the RollForward host after session drain/publish (observe-only), never mutating `http.jsonl`. Every evaluated browser write runs Stage 1 + Stage 1.5, records `projHash` in `<id>.policy.json`, checks `lookupFastPath` first on `write_escalate` (and falls back to per-session `projHash` dedup strictly when `verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5` and the query contains no `<str>`, `<key>`, or `[REDACTED`), feeds live Stage-2 verdicts into `recordFastPathVerdict`, passes scrubbed `task` and run-bounded owner-only `authority` context to Stage 2 (`MAX_STAGE2_JUDGMENTS_PER_SESSION = 32`), flags only Stage-1 `deny` or Stage-2 `deny` in `sidecar.flagged`, and batches billable Stage-2 costs onto the run in `.rf/costs.jsonl`.
