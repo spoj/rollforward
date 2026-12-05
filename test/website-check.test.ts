@@ -91,7 +91,7 @@ beforeEach(() => {
   writeJson('profiles.json', {});
 });
 const site = async (name: string, change: object = {}) => {
-  await addSite(email, name, 'https://erp.company.test/sign-in?code=private');
+  await addSite(email, name, 'https://erp.company.test/sign-in?app=erp');
   changeWebsite(email, name, change);
 };
 const trace = (...hosts: string[]): Trace => ({ requests: Object.fromEntries(hosts.map(h => [h, { 200: 1 }])), blocked: [], seconds: 20 });
@@ -340,6 +340,7 @@ for (const fails of [false, true]) test(`a slow ${fails ? 'failed' : 'successful
 test('a failed sealed-state write cannot report a saved login or start its assessment', async () => {
   await site('write-error');
   log = [{ method: 'GET', url: 'https://erp.company.test/', status: 200, live: true }];
+  state = { cookies: [{ name: 'sid', domain: 'erp.company.test', value: 'ok' }], origins: [] };
   const id = await startSignIn(email, 'write-error', '');
   const { personDir } = await import('../src/logins.ts');
   const temporary = join(personDir(email), 'web:write-error.sealed.tmp');
@@ -505,6 +506,7 @@ test('abandoned sign-ins are swept after TTL + grace, sessionGone maps 404/410 t
 
   // Concurrent save is rejected with 409 rather than double-closing into 410.
   await site('concurrent-save');
+  state = { cookies: [{ name: 'sid', domain: 'erp.company.test', value: 'ok' }], origins: [] };
   const cid = await startSignIn(email, 'concurrent-save', '');
   let releaseLog!: () => void;
   logGate = new Promise<void>(ok => { releaseLog = ok; });
@@ -598,13 +600,97 @@ test('addSite and setSite reject sign-out links while setSite allows same-host U
     checks: { 'cdn.portal.vendor.test': { verdict: 'pass', why: 'CDN' } },
   });
   await assert.rejects(setSite(me, 'catalog', { url: 'https://portal.vendor.test/logout' }), { status: 400, message: /sign-out link/ });
-  await assert.rejects(setSite(me, 'catalog', { url: 'https://evil.vendor.test/home' }), { status: 400, message: /hostname cannot change/ });
+  await assert.rejects(setSite(me, 'catalog', { url: 'https://evil.vendor.test/home' }), { status: 400, message: /origin \(hostname and port\) cannot change/ });
   await setSite(me, 'catalog', { url: 'https://portal.vendor.test/jde/E1Menu.maf', keepalive: '', every: '' });
   const updated = websitesOf(email).catalog;
   assert.equal(updated.url, 'https://portal.vendor.test/jde/E1Menu.maf');
   assert.deepEqual(updated.hosts, ['cdn.portal.vendor.test']);
   assert.equal(updated.profile?.what, 'A catalog.');
   assert.equal(updated.checks?.['cdn.portal.vendor.test']?.verdict, 'pass');
+});
+
+test('security hardening: logout guard (fragment/SSO/keepalive), origin port lock, credential URL rejection & redaction, empty-jar preservation, transient /log, and /blocked sign-out race', async () => {
+  const { setSite, siteIdentity, endSignIn, startSignIn, isSignIn, keepAlive } = await import('../src/browsers.ts');
+  const { visible } = await import('../src/grants.ts');
+  const { signOut } = await import('../src/logins.ts');
+  const { saveTree } = await import('../src/system.ts');
+  writeJson('users.json', { [email]: { role: 'admin', name: 'Alice' } });
+  const me = { email, name: 'Alice', role: 'admin' as const, groups: [] };
+
+  // S2-07: fragment logout rejected; benign SSO state=after-logout and logout=false allowed
+  await assert.rejects(addSite(email, 'fraglog', 'https://portal.vendor.test/#/logout'), { status: 400, message: /sign-out link/ });
+  await addSite(email, 'sso-ok', 'https://portal.vendor.test/oauth?state=after-logout&logout=false');
+  assert.equal(websitesOf(email)['sso-ok'].url, 'https://portal.vendor.test/oauth?state=after-logout&logout=false');
+
+  // S2-04: reject userinfo & credential query params on addSite and setSite
+  await assert.rejects(addSite(email, 'cred1', 'https://alice:pw123@portal.vendor.test/app'), { status: 400, message: /username or password/ });
+  await assert.rejects(addSite(email, 'cred2', 'https://portal.vendor.test/app?token=SecretTok99'), { status: 400, message: /credential or token/ });
+  await assert.rejects(setSite(me, 'sso-ok', { url: 'https://portal.vendor.test/app?code=SecretCode99' }), { status: 400, message: /credential or token/ });
+
+  // S2-05: port change rejected on setSite (origin lock); same-origin path edit preserves siteIdentity (Sol S2-09)
+  const idBefore = siteIdentity(websitesOf(email)['sso-ok']);
+  await assert.rejects(setSite(me, 'sso-ok', { url: 'https://portal.vendor.test:8443/app' }), { status: 400, message: /origin \(hostname and port\) cannot change/ });
+  await setSite(me, 'sso-ok', { url: 'https://portal.vendor.test/new-path' });
+  assert.equal(siteIdentity(websitesOf(email)['sso-ok']), idBefore, 'same-origin path edit preserves siteIdentity for pending host decisions');
+
+  // S2-03: keepalive rejects logout URL and credential URL on save
+  await assert.rejects(setSite(me, 'sso-ok', { keepalive: '/logout' }), { status: 400, message: /sign-out link/ });
+  await assert.rejects(setSite(me, 'sso-ok', { keepalive: '/#/signout' }), { status: 400, message: /sign-out link/ });
+  await assert.rejects(setSite(me, 'sso-ok', { keepalive: '/home?token=abc' }), { status: 400, message: /credential or token/ });
+
+  // S2-04: legacy stored credential URL is sanitized in /grants visible()
+  changeWebsite(email, 'sso-ok', { url: 'https://alice:LegacyPw@portal.vendor.test/app?token=LegacyTok' });
+  saveTree({ workspaces: { w1: { name: 'W1', owners: [email], members: [] } }, series: {} });
+  writeJson('grants.json', { g1: { workspace: 'w1', person: email, site: 'sso-ok', reason: 'work', at: new Date().toISOString(), state: 'approved' } });
+  const grantsOut = visible(me as any);
+  assert.equal(JSON.stringify(grantsOut).includes('LegacyPw'), false);
+  assert.equal(JSON.stringify(grantsOut).includes('LegacyTok'), false);
+
+  // S2-02: failed interactive sign-in (empty filtered jar) returns 422 and preserves existing working login
+  await addSite(email, 'keepgood', 'https://erp.company.test/app');
+  saveLogin(email, { id: 'web:keepgood', kind: 'website', name: 'keepgood', since: '2026-01-01T00:00:00Z', offers: [{ id: 'web:keepgood', name: 'keepgood' }] }, JSON.stringify({ cookies: [{ domain: 'erp.company.test', name: 'sid', value: 'good-cookie' }], origins: [] }));
+  log = [{ method: 'POST', url: 'https://erp.company.test/login', status: 401, live: true }];
+  state = { cookies: [], origins: [] };
+  const badId = await startSignIn(email, 'keepgood', '');
+  await assert.rejects(endSignIn(email, badId, true), (e: any) => e.status === 422);
+  assert.equal(JSON.parse(secret(email, 'web:keepgood')).cookies[0].value, 'good-cookie', 'empty sign-in must not overwrite working cookies');
+
+  // S2-14: transient /log 500 error keeps sign-in mapping alive for retry
+  logStatus = 500;
+  const retryId = await startSignIn(email, 'keepgood', '');
+  await assert.rejects(endSignIn(email, retryId, true), (e: any) => e.status === 502);
+  assert.equal(isSignIn(email, retryId), true, 'transient /log failure must not drop sign-in mapping');
+  logStatus = 200;
+  await endSignIn(email, retryId, false);
+
+  // S2-01: failed /blocked check (502) after sign-out does NOT resurrect signed-out login
+  await addSite(email, 'revoked', 'https://erp.company.test/app');
+  saveLogin(email, { id: 'web:revoked', kind: 'website', name: 'revoked', since: '2026-01-01T00:00:00Z', offers: [{ id: 'web:revoked', name: 'revoked' }] }, JSON.stringify({ cookies: [{ domain: 'erp.company.test', name: 'sid', value: 'old' }], origins: [] }));
+  log = [
+    { method: 'GET', url: 'https://erp.company.test/app', status: 200, live: true },
+    { method: 'GET', url: 'https://sub.erp.company.test/api', status: 200 },
+  ];
+  state = { cookies: [{ domain: 'erp.company.test', name: 'sid', value: 'resurrected' }], origins: [] };
+  const revId = await startSignIn(email, 'revoked', '');
+  blockFailure = true;
+  let signedOutDuringCheck = false;
+  await assert.rejects(endSignIn(email, revId, true, undefined, () => {
+    if (!signedOutDuringCheck) {
+      signedOutDuringCheck = true;
+      signOut(email, 'web:revoked');
+    }
+  }), { status: 409 });
+  blockFailure = false;
+  assert.equal(logins(email).some(l => l.id === 'web:revoked'), false, 'signed-out login must not be resurrected after /blocked failure');
+
+  // S2-03: legacy stored keepalive logout URL is skipped safely at runtime
+  changeWebsite(email, 'keepgood', { keepalive: '/logout' });
+  saveLogin(email, { id: 'web:keepgood', kind: 'website', name: 'keepgood', since: '2026-01-01T00:00:00Z', keepalive: '2030-01-01T00:00:00Z', offers: [{ id: 'web:keepgood', name: 'keepgood' }] }, JSON.stringify({ cookies: [{ domain: 'erp.company.test', name: 'sid', value: 'good-cookie' }], origins: [] }));
+  writeJson('grants.json', { g2: { workspace: 'w1', person: email, site: 'keepgood', reason: 'work', at: new Date().toISOString(), state: 'approved' } });
+  const opensBefore = openings.length;
+  await keepAlive(new Date('2027-01-01T00:00:00Z'));
+  assert.equal(openings.length, opensBefore, 'keepAlive must skip legacy stored logout URL');
+  assert.equal(JSON.parse(secret(email, 'web:keepgood')).cookies[0].value, 'good-cookie');
 });
 
 test('endSignIn runs deterministic own-host rules (strictly excluding siblings) before trimming cookies, and hints if background LLM passes extra hosts', async () => {

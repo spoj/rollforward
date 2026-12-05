@@ -23,9 +23,9 @@ import { answered as callsAnswered, byLogin, call, configureExecPolicy, connecti
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
-import { ask, decide, forgetGrants, forgetWorkspace, lapse, pruneGrants, revoke, visible } from './grants.ts';
+import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
 import { addWarehouse } from './connections/databricks.ts';
 import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
@@ -800,7 +800,7 @@ async function status(me: Me) {
     ],
     expired: (me.role === 'admin' ? Object.keys(us) : [me.email]).flatMap(who => logins(who).filter(l => l.expired).map(l => ({
       who, login: l.name,
-      holding: (openByOwner.get(who) ?? []).filter(i => held(i, l.id, who, true, t, settingsOf(i.seriesId), us)).map(path),
+      holding: (openByOwner.get(who) ?? []).filter(i => held(i, l.id, who, true, t, settingsOf(i.seriesId), us, true, l)).map(path),
     }))),
     requests: Object.values(w8.requests).filter(r => seenIds.has(r.series)).map(r => ({
       who: settingsOf(r.series).owner ?? null, path: named(t, r.series), label: requestLabel(r), from: r.from, at: r.at, ...(r.target && { target: r.target }),
@@ -1952,7 +1952,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id);
     return send(res, 200, { doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
-      run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], yours: mine.browsers?.yours(by) ?? [] } : null,
+      run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], browserIds: Object.fromEntries(mine.browsers?.watchable() ?? []), yours: mine.browsers?.yours(by) ?? [] } : null,
       queued: !!queued(inst), owner: who, previous: prev, sums: itemSums,
       waiting: waits(inst, s.workspace).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
       decidableProposals: openNow && who.by
@@ -2633,7 +2633,22 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       const { name, days } = await json(req);
       if (!session(req)) throw new HttpError(401, 'sign in first');
       send(res, 200, { token: newToken(own.email, String(name ?? '').trim(), Number(days)) });
-    } else if (url.pathname === '/logins' && req.method === 'GET') send(res, 200, logins(me.email).map(l => ({ ...l, missing: ungranted(l) })));
+    } else if (url.pathname === '/logins' && req.method === 'GET') {
+      const canKeep = can(me, 'keepalive');
+      const approvedSites = new Set<string>();
+      for (const g of Object.values(grantsView())) {
+        if (g.state === 'approved' && g.person === me.email) approvedSites.add(g.site);
+      }
+      const nowIso = new Date().toISOString();
+      send(res, 200, logins(me.email).map(l => {
+        const keepActive = Boolean(l.keepalive && l.keepalive > nowIso);
+        const keepaliveState = !keepActive ? undefined
+          : !canKeep ? 'no-capability'
+          : l.kind === 'website' && approvedSites.has(l.id.slice(4)) ? 'active'
+          : 'no-grant';
+        return { ...l, missing: ungranted(l), ...(keepaliveState && { keepaliveState }) };
+      }));
+    }
     else if (/^\/logins\/[^/]+\/connect$/.test(url.pathname) && req.method === 'POST') {
       const c = byLogin(decodeURIComponent(url.pathname.split('/')[2]));
       if (c?.type !== 'service') throw new HttpError(404, 'no service connection with that login');
@@ -2845,6 +2860,7 @@ process.on('SIGHUP', () => {
 let browserReap: Awaited<ReturnType<typeof startBrowserReap>> | undefined;
 if (!verifyOnly) {
   dropTornLine(join(rfDir(), 'log.jsonl'));
+  migrateBrowserManifests();
   if (process.env.RF_BROWSER_URL) browserReap = await startBrowserReap();
   await reapVpns().catch(e => console.error('the tunnel service: tunnels a restart left may still be open, and VPNs fail until it answers', e));
 }

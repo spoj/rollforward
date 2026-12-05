@@ -42,14 +42,18 @@ let refused: string[] = [], holdCdp = false, holdView = false, cdpOpened = 0, cd
 let browserLog: { method: string; url: string; status: number; dest?: string; from?: string }[] = [];
 let browserState: { cookies: { domain: string; name: string; value: string }[]; origins: { origin: string; localStorage: { name: string; value: string }[] }[] } = { cookies: [], origins: [] };
 const told: string[] = [], openings: { site: { hosts: string[]; open?: boolean; public?: boolean; except?: string[]; start_url?: string }; state?: unknown; ttl_s: number }[] = [];
+const sessionStartHosts = new Map<string, string>();
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser');
   const blocked = refused.map(url => ({ method: 'GET', url, status: 403, blocked: 'host not on the list' })), log = [...browserLog, ...blocked];
   if (req.method === 'GET' && u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
   if (req.method === 'GET' && u.pathname === '/blocked') return void res.end('{}');
   if (req.method === 'POST' && u.pathname === '/sessions') {
-    openings.push(JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString()));
+    const opened = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+    openings.push(opened);
     const id = `b${++sessions}`;
+    const startHost = URL.parse(opened.site?.start_url ?? '')?.hostname;
+    if (startHost) sessionStartHosts.set(id, startHost);
     return void res.writeHead(201).end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
   }
   if (req.method === 'POST' && u.pathname.endsWith('/seal')) {
@@ -59,7 +63,12 @@ const service = createServer(async (req, res) => {
   if (req.method === 'PUT' || req.method === 'POST') return void res.end((told.push(`${req.method} ${req.url} ${Buffer.concat(await Array.fromAsync(req)).toString()}`), '{}'));
   if (req.method === 'DELETE') {
     if (closeDelayMs && u.searchParams.get('sealed') !== '1') await new Promise(r => setTimeout(r, closeDelayMs));
-    return void res.end(u.searchParams.get('sealed') === '1' ? JSON.stringify({ deleted: true }) : JSON.stringify({ state: browserState, log }));
+    if (u.searchParams.get('sealed') === '1') return void res.end(JSON.stringify({ deleted: true }));
+    const id = u.pathname.split('/')[2], startHost = sessionStartHosts.get(id);
+    const hasCustom = browserState.cookies.length > 0 || browserState.origins.length > 0;
+    const retState = hasCustom || !startHost ? browserState : { cookies: [{ domain: startHost, name: 'sid', value: 'mock-session' }], origins: [] };
+    const retLog = log.length || !startHost ? log : [{ method: 'GET', url: `https://${startHost}/`, status: 200, live: true }];
+    return void res.end(JSON.stringify({ state: retState, log: retLog }));
   }
   if (u.pathname.endsWith('/log')) {
     if (u.searchParams.has('after')) {

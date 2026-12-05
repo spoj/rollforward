@@ -544,14 +544,18 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
   for (const [id, state] of replayed) cache.set(id, new Instance(id, state.dir, state));
   const backupsRoot = join(root, '.rf-backups');
   const backupDirs = existsSync(backupsRoot) ? readdirSync(backupsRoot).map(snap => join(backupsRoot, snap)) : [];
+  const deletedIds = new Set<string>();
   for (const inst of cache.values()) {
     if (inst.hole) {
+      deletedIds.add(inst.id);
       inst.clear(Object.hasOwn(series, inst.seriesId) && !!series[inst.seriesId].single, backupDirs);
     } else {
       inst.syncLog();
       if (readScreen(inst.dir).status !== inst.doc.status) inst.save();
     }
   }
+  purgeFlatManifestsForInsts(join(root, '.rf', 'browser-manifests'), deletedIds);
+  for (const snap of backupDirs) purgeFlatManifestsForInsts(join(snap, 'browser-manifests'), deletedIds);
   // Reconcile tombstoned/missing instances and unowned orphan spools against the pre-validated browser journal once per writable startup:
   // purge local audit spools before any remote browser probe (even when RF_BROWSER_URL is unset), propagate cleanup errors loudly,
   // and leave .rf/browsers.json entries intact so reap() can still retry remote DELETE.
@@ -626,6 +630,21 @@ function validateBrowserJournal(dataRoot: string): Map<string, string> {
     out.set(openId, e.inst as string);
   }
   return out;
+}
+
+function purgeFlatManifestsForInsts(manifestsDir: string, deletedIds: ReadonlySet<string>) {
+  if (!deletedIds.size || !existsSync(manifestsDir)) return;
+  for (const entry of readdirSync(manifestsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const p = join(manifestsDir, entry.name);
+    const raw = readFileSync(p, 'utf8');
+    let m: { inst?: unknown } | undefined;
+    try { m = JSON.parse(raw) as { inst?: unknown }; } catch { continue; }
+    if (typeof m?.inst === 'string' && deletedIds.has(m.inst)) {
+      try { rmSync(p, { force: true }); }
+      catch (e) { throw new Error(`failed to purge browser manifest ${p}: ${(e as Error).message}`, { cause: e }); }
+    }
+  }
 }
 
 export const newId = () => randomBytes(6).toString('hex');
@@ -1034,6 +1053,11 @@ export class Instance {
       rmSync(join(liveManifests, this.id), { recursive: true, force: true });
       const snaps = backupDirs ?? (existsSync(join(root, '.rf-backups')) ? readdirSync(join(root, '.rf-backups')).map(s => join(root, '.rf-backups', s)) : []);
       for (const snap of snaps) rmSync(join(snap, 'browser-manifests', this.id), { recursive: true, force: true });
+      if (backupDirs === undefined) {
+        const one = new Set([this.id]);
+        purgeFlatManifestsForInsts(liveManifests, one);
+        for (const snap of snaps) purgeFlatManifestsForInsts(join(snap, 'browser-manifests'), one);
+      }
     }
   }
 

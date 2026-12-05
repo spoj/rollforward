@@ -13,7 +13,7 @@ import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserMa
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
-import { authority, logins, ownerOf, runnerAt, sameAuthority } from './logins.ts';
+import { authority, logins, ownerOf, runnerAt, sameAuthority, type Login } from './logins.ts';
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
@@ -1450,7 +1450,7 @@ export function recover(after?: ReapWait) {
 // Whether a login of `who`'s that expired holds an instance's runs: the instance is open and theirs, a run of theirs met it since
 // the last assign, they haven't unticked or stopped using it since, no sign-in woke it since, and (when checking current state)
 // the login in logins(who) is still expired or missing its ticked offers.
-export function held(inst: Instance, login: string, who: string, ticked = true, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>, checkCurrentLogin = true): boolean {
+export function held(inst: Instance, login: string, who: string, ticked = true, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>, checkCurrentLogin = true, currentLogin?: Login | null): boolean {
   if (inst.doc.status !== 'open') return false;
   const r = ownerOf(inst, t, settings);
   if (r.by !== who) return false;
@@ -1458,9 +1458,15 @@ export function held(inst: Instance, login: string, who: string, ticked = true, 
   const hit = inst.log.findLast(e => e.op === 'expired' && !e.left && e.login === login && e.runner === who);
   const run = hit?.run && inst.log.find(e => e.op === 'run' && e.run === hit.run), lease = (hit?.authority ?? (run && run.authority)) as Authority | undefined;
   if (!hit || !lease || !sameAuthority(inst, lease, t, settings, us) || inst.log.some(e => e.seq > hit.seq && ((e.op === 'wake' && e.login === login) || standing(inst, e, inst.log.length, t, settings, us)?.starts))) return false;
-  if (ticked && login === 'openrouter' && !logins(who).find(l => l.id === 'openrouter')?.enabled) return false;
+  let loadedLogin: Login | undefined;
+  const resolveLogin = () => {
+    if (currentLogin !== undefined) return currentLogin ?? undefined;
+    if (loadedLogin === undefined) loadedLogin = logins(who).find(x => x.id === login);
+    return loadedLogin;
+  };
+  if (ticked && login === 'openrouter' && !resolveLogin()?.enabled) return false;
   if (checkCurrentLogin && login !== 'entra') {
-    const l = logins(who).find(x => x.id === login);
+    const l = resolveLogin();
     if (login === 'openrouter') {
       if (!l?.enabled || !l.expired) return false;
     } else if (l && !l.expired && !r.logins.some(t => (t === login || t.startsWith(`${login}:`)) && !l.offers.some(o => o.id === t))) {

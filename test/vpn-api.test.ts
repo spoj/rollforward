@@ -334,6 +334,7 @@ test('website via settings require explicit capability to set, not to clear, whi
   assert.equal(via.url, 'http://proxy.test:8799');
   assert.match(via.token, new RegExp(`^${TOKEN}`));
   assert.equal(via.hosts.includes('sso.other.test'), false, 'an open sign-in does not widen proxy routing to SSO');
+  sessions.get(id)!.cookies.push(cookie('accounts.client.example.org', 'SID', 'portal-session'));
   assert.equal((await call('POST', `/signins/${id}`, {}, bob)).status, 200);
   const { id: workspace } = await (await call('POST', '/api/workspaces', { name: 'VPN invoices' })).json();
   assert.equal((await call('PUT', `/api/workspaces/${workspace}`, { owners: [OWNER], members: [BOB] })).status, 200);

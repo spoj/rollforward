@@ -190,10 +190,10 @@ const mockService = createServer(async (req, res) => {
   }
 
   if (rest === '' && req.method === 'DELETE') {
+    if (deleteFailStatus > 0) {
+      return void res.writeHead(deleteFailStatus, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'delete failed' }));
+    }
     if (u.searchParams.get('sealed') === '1') {
-      if (deleteFailStatus > 0) {
-        return void res.writeHead(deleteFailStatus, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'delete failed' }));
-      }
       remoteSessions.delete(id);
       sealedDeleteCalls.push(id);
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ deleted: true }));
@@ -1409,4 +1409,100 @@ test('browser judgeBrowserSession Stage-1.5 express-rules hook runs only on writ
   assert.equal(sidecar.decisions['4'].ruleId, 'write_escalate');
   assert.equal(sidecar.decisions['4'].stage2.action, 'allow');
   assert.deepEqual(sidecar.flagged.map((f: any) => [f.n, f.ruleId]), [[2, 'write_incomplete_body'], [3, 'express_mp_deny']]);
+});
+
+test('S4-01 + S4-04 + Sol S1-09: legacy non-v2 journal survives failed ack without blocking openStore, flat manifests migrate & purge, and browser Stage 2 respects shared maxInFlight', async () => {
+  const { openStore, replaceReadOnly } = await import('../src/store.ts');
+  const { migrateBrowserManifests, purgeBrowserManifests } = await import('../src/browsers.ts');
+  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
+  const inst = makeInst('legacy-reap-survives');
+
+  // S4-01: legacy non-auditV2 row for surviving instance whose remote DELETE fails stays valid (no phase written) and passes next openStore()
+  const legacyId = 'legacy-surv-1';
+  remoteSessions.set(legacyId, {
+    sealed: false,
+    http: [],
+    cdp: [],
+    shots: [],
+    state: { cookies: [] },
+  });
+  replaceReadOnly(join(rfDir(), 'browsers.json'), JSON.stringify({
+    [legacyId]: {
+      inst: inst.id,
+      run: 1,
+      site: 'erp',
+      email: ALICE,
+      file: 'browser/run 1 erp.jsonl',
+      writeback: false,
+      since: '2026-10-01T00:00:00Z',
+    },
+  }));
+  deleteFailStatus = 500;
+  try {
+    await reap();
+  } finally {
+    deleteFailStatus = 0;
+  }
+  const afterReap = JSON.parse(readFileSync(join(rfDir(), 'browsers.json'), 'utf8'));
+  assert.ok(afterReap[legacyId], 'legacy row retained on transient delete failure');
+  assert.equal(afterReap[legacyId].phase, undefined, 'legacy row must not gain v2 phase without auditV2');
+  assert.doesNotThrow(() => openStore(tmp), 'openStore() must succeed after failed legacy reap');
+  await reap();
+  assert.equal(JSON.parse(readFileSync(join(rfDir(), 'browsers.json'), 'utf8'))[legacyId], undefined, 'legacy row cleaned up once remote ack succeeds');
+
+  // S4-04: flat manifests relocate on startup and purge from live + backups on deletion
+  const flatRoot = join(rfDir(), 'browser-manifests');
+  mkdirSync(flatRoot, { recursive: true });
+  const flatLive = join(flatRoot, 'flat-sess.json');
+  writeFileSync(flatLive, JSON.stringify({ version: 1, sessionId: 'flat-sess', openId: 'flat-sess', inst: inst.id, run: 1, site: 'erp', openIndex: 1, email: ALICE, file: 'browser/run 1 erp.jsonl', descV: 1, redactV: 1, extractorV: 1, sealedAt: '2026-10-01T00:00:00Z', finalCursors: { log: 0, cdp: 0, shot: 0 }, gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 }, artifacts: {}, shots: [] }));
+  assert.equal(migrateBrowserManifests(), 1);
+  assert.equal(existsSync(flatLive), false);
+  assert.equal(existsSync(join(flatRoot, inst.id, 'flat-sess.json')), true);
+
+  const backupSnap = join(tmp, '.rf-backups', 'snap1', 'browser-manifests');
+  mkdirSync(backupSnap, { recursive: true });
+  writeFileSync(join(backupSnap, 'flat-bak.json'), JSON.stringify({ inst: inst.id }));
+  purgeBrowserManifests(inst.id);
+  assert.equal(existsSync(join(backupSnap, 'flat-bak.json')), false, 'flat backup manifest purged');
+
+  // Sol S1-09: concurrent browser judgeBrowserSession calls respect shared maxInFlight cap
+  const cfgPath = join(rfDir(), 'execpolicy.json');
+  writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'typesafe/jev-1.14', deadlineMs: 5000, maxInFlight: 2 } }));
+  reloadExecPolicyConfig({ strict: true });
+  let inFlight = 0, maxSeen = 0;
+  try {
+    mkdirSync(join(inst.dir, 'browser'), { recursive: true });
+    const makeManifest = (idx: number) => {
+      const rel = `browser/run 1 conc-${idx}.jsonl`;
+      const raw = JSON.stringify({
+        n: 1, t: '2026-12-04T10:00:01Z', descV: 1, redactV: 1, extractorV: 1, surface: 'browser',
+        target: { site: 'erp' }, seq: 1, kind: 'http', scheme: 'https', authority: 'erp.test',
+        path: `/api/item/${idx}`, url: `https://erp.test/api/item/${idx}?op=<str>`,
+        method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+        prefixBytes: 10, bodyComplete: true, decodeComplete: true,
+        completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+        actions: [{ family: 'rest', op: 'rest:POST', resource: `/api/item/${idx}`, coverage: 'complete' }],
+      }) + '\n';
+      writeFileSync(join(inst.dir, rel), raw);
+      return {
+        version: 1 as const, sessionId: `conc-${idx}`, openId: `conc-${idx}`, inst: inst.id, run: 1,
+        site: 'erp', openIndex: idx, email: ALICE, file: rel, descV: 1, redactV: 1, extractorV: 1,
+        sealedAt: '2026-12-04T10:00:05Z', finalCursors: { log: 1, cdp: 0, shot: 0 },
+        gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+        artifacts: { [rel]: createHash('sha256').update(raw).digest('hex') }, shots: [],
+      };
+    };
+    const decide = async () => {
+      inFlight++;
+      if (inFlight > maxSeen) maxSeen = inFlight;
+      await new Promise(ok => setTimeout(ok, 30));
+      inFlight--;
+      return { action: 'allow' as const, reason: 'ok', model: 'typesafe/jev-1.14', payloadSensitive: 0.9 };
+    };
+    await Promise.all([1, 2, 3, 4, 5].map(i => judgeBrowserSession(inst, makeManifest(i), { decide })));
+    assert.ok(maxSeen <= 2, `expected browser Stage 2 max concurrency <= 2, got ${maxSeen}`);
+  } finally {
+    rmSync(cfgPath, { force: true });
+    reloadExecPolicyConfig({ strict: true });
+  }
 });

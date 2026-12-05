@@ -1006,16 +1006,22 @@ else if (cmd === 'comment' && args.length < 2) {
   if (flags.json) console.log(JSON.stringify(all, null, 1));
   else {
     const nowIso = new Date().toISOString();
-    const needKeep = all.some((l: any) => l.keepalive > nowIso);
-    const [me, grantsList] = needKeep ? await Promise.all([get('/me'), get('/grants')]) : [null, []];
+    const needFallback = all.some((l: any) => l.keepalive > nowIso && l.keepaliveState === undefined);
+    const [me, grantsList] = needFallback ? await Promise.all([get('/me'), get('/grants')]) : [null, []];
     for (const l of all) {
       let keepNote = '';
       if (l.keepalive > nowIso) {
-        const canKeep = Boolean(me?.can?.includes('keepalive'));
-        const hasApproved = l.kind === 'website' && grantsList.some((g: any) => g.person === me.email && g.site === l.id.slice(4) && g.state === 'approved');
-        keepNote = canKeep && hasApproved ? `, kept alive until ${when(l.keepalive)}`
-          : canKeep ? ', keepalive paused until workspace access is approved'
-          : ', keepalive paused (requires keepalive access)';
+        if (l.keepaliveState !== undefined) {
+          keepNote = l.keepaliveState === 'active' ? `, kept alive until ${when(l.keepalive)}`
+            : l.keepaliveState === 'no-grant' ? ', keepalive paused until workspace access is approved'
+            : ', keepalive paused (requires keepalive access)';
+        } else {
+          const canKeep = Boolean(me?.can?.includes('keepalive'));
+          const hasApproved = l.kind === 'website' && grantsList.some((g: any) => g.person === me.email && g.site === l.id.slice(4) && g.state === 'approved');
+          keepNote = canKeep && hasApproved ? `, kept alive until ${when(l.keepalive)}`
+            : canKeep ? ', keepalive paused until workspace access is approved'
+            : ', keepalive paused (requires keepalive access)';
+        }
       }
       console.log(`${l.id}  ${l.name}  ${l.expired ? `expired: sign in again at ${url}/#logins` : `${l.kind === 'key' ? 'saved' : l.kind === 'service' ? 'connected' : 'signed in'} since ${when(l.since)}`}${l.kind === 'key' ? (l.enabled ? ', in use' : ', not in use') : ''}${keepNote}${l.missing.length ? `, missing ${l.missing.join(', ')}` : ''}`);
       // A website's login offers itself alone.

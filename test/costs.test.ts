@@ -60,8 +60,11 @@ const providers = createHttpServer(async (req, res) => {
   }
   if (req.method === 'DELETE' && url.pathname === '/sessions/s1') {
     return void res.end(JSON.stringify({
-      state: { cookies: [], origins: [] },
-      log: [{ method: 'GET', url: 'https://auth.other-example.com/login', status: 200, dest: 'document', from: 'https://portal.example.com/', live: true }],
+      state: { cookies: [{ name: 'sid', domain: 'portal.example.com', value: 'ok' }], origins: [] },
+      log: [
+        { method: 'GET', url: 'https://portal.example.com/', status: 200, dest: 'document', live: true },
+        { method: 'GET', url: 'https://auth.other-example.com/login', status: 200, dest: 'document', from: 'https://portal.example.com/', live: true },
+      ],
     }));
   }
   if (req.method === 'DELETE' && url.pathname.startsWith('/sessions')) {

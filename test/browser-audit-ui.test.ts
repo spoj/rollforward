@@ -327,8 +327,9 @@ test('Browser Audit Timeline renders all CdpEntry fields and Key filter keeps no
       { n: 7, t: '2026-11-27T10:00:07Z', conn: 1, cdpSession: 'beef01', method: 'Target.sendMessageToTarget', depthLimited: true },
       { n: 8, t: '2026-11-27T10:00:08Z', conn: 2, cdpSession: 'drv1', method: 'Input.insertText', live: true },
       { n: 9, t: '2026-11-27T10:00:09Z', conn: 1, cdpSession: 'a1', method: 'Input.dispatchMouseEvent' },
+      { n: 10, t: '2026-11-27T10:00:09.5Z', conn: 1, cdpSession: 'a1', method: 'DOM.setAttributeValue', severity: 'high', summary: 'attr=href', count: 3, ambiguous: true },
     ],
-    cdpTotal: 9,
+    cdpTotal: 10,
     cdpSummary: { n: 10, rec: '_tap.summary', t: '2026-11-27T10:00:10Z', methodCounts: { 'Runtime.evaluate': 1, 'Input.dispatchMouseEvent': 1 }, depthLimited: 1, droppedCdp: 0 },
     offset: 0,
     limit: 500,
@@ -390,8 +391,8 @@ test('Browser Audit Timeline renders all CdpEntry fields and Key filter keeps no
   await page.locator('button[data-act="browser-audit"]').last().click();
   await page.locator('#ba-list').waitFor({ state: 'visible' });
 
-  // All shows all 9 CDP entries with top-level CdpEntry fields rendered
-  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 9);
+  // All shows all 10 CDP entries with top-level CdpEntry and legacy v0.3.7 fields rendered
+  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 10);
   const allText = await page.locator('#ba-list').textContent() ?? '';
   assert.match(allText, /bytes=0/);
   assert.match(allText, new RegExp(`sha256=${'e'.repeat(64)}`));
@@ -409,19 +410,22 @@ test('Browser Audit Timeline renders all CdpEntry fields and Key filter keeps no
   assert.match(allText, /depth limited/);
   assert.match(allText, /session:drv1/);
   assert.match(allText, /live control/);
+  assert.match(allText, /attr=href/);
+  assert.match(allText, /×3/);
+  assert.match(allText, /ambiguous/);
 
-  // Key filter keeps all 8 key CDP commands (7 non-live + 1 live) and excludes routine Input.dispatchMouseEvent
+  // Key filter keeps all 9 key CDP commands (7 non-live + 1 live + 1 legacy high-severity) and excludes routine Input.dispatchMouseEvent
   await page.locator('[data-act="ba-filter"][data-filter="key"]').click();
-  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 8);
+  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 9);
   const keyMethods = await page.locator('#ba-list .ba-card[data-kind="cdp"] code').allTextContents();
   assert.ok(!keyMethods.includes('Input.dispatchMouseEvent'), 'routine non-live CDP command filtered out by Key');
-  for (const m of ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Page.navigate', 'DOM.setFileInputFiles', '_tap.oversized', '_tap.unparsed', 'Target.sendMessageToTarget', 'Input.insertText']) {
+  for (const m of ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Page.navigate', 'DOM.setFileInputFiles', '_tap.oversized', '_tap.unparsed', 'Target.sendMessageToTarget', 'Input.insertText', 'DOM.setAttributeValue']) {
     assert.ok(keyMethods.some(t => t === m), `Key filter must keep ${m}`);
   }
 
-  // CDP filter shows all 9 again
+  // CDP filter shows all 10 again
   await page.locator('[data-act="ba-filter"][data-filter="cdp"]').click();
-  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 9);
+  assert.equal(await page.locator('#ba-list .ba-card[data-kind="cdp"]').count(), 10);
 
   await page.close();
 });

@@ -1149,4 +1149,11 @@ test('held verifies current login state in logins(who) so re-signed-in logins do
     { id: 'openrouter', kind: 'key', name: 'OpenRouter', since: new Date().toISOString(), offers: [], enabled: true, expired: false },
   ]));
   assert.equal(held(inst, 'openrouter', alice, true), false);
+
+  // S4-06: passing a pre-loaded login snapshot avoids re-reading logins.json
+  const snapExpired = { id: 'web:erp', kind: 'website' as const, name: 'erp', since: new Date().toISOString(), offers: [{ id: 'web:erp', name: 'erp' }], expired: true };
+  const snapFresh = { ...snapExpired, expired: false };
+  writeFileSync(join(personDir(alice), 'logins.json'), 'CORRUPT-IF-READ');
+  assert.equal(held(inst, 'web:erp', alice, true, undefined, undefined, undefined, true, snapExpired), true);
+  assert.equal(held(inst, 'web:erp', alice, true, undefined, undefined, undefined, true, snapFresh), false);
 });

@@ -1228,6 +1228,44 @@ test('rf site set --url sends same-host URL update and rf logins shows honest ke
   assert.match(lNoCap.stdout, /keepalive paused \(requires keepalive access\)/);
 });
 
+test('rf logins uses server-provided keepaliveState without calling /grants or /me (S4-05)', async t => {
+  let grantHits = 0;
+  let state: 'active' | 'no-grant' | 'no-capability' = 'active';
+  const srv = createHttpServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/grants' || req.url === '/me') {
+      grantHits++;
+      res.statusCode = 503;
+      return void res.end('verification only');
+    }
+    if (req.url === '/logins') {
+      return void res.end(JSON.stringify([{
+        id: 'web:portal', kind: 'website', name: 'portal', since: '2026-12-01T00:00:00Z',
+        keepalive: '2099-01-01T00:00:00Z', keepaliveState: state, offers: [{ id: 'web:portal', name: 'portal' }], missing: [],
+      }]));
+    }
+    res.statusCode = 404; res.end('not found');
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  const home = join(tmp, 'home-logins-nographs');
+  mkdirSync(join(home, '.config'), { recursive: true });
+  writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({ url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, token: 'tok' }));
+
+  const r1 = await runRf(home, ['logins']);
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.match(r1.stdout, /kept alive until/);
+  state = 'no-grant';
+  const r2 = await runRf(home, ['logins']);
+  assert.equal(r2.code, 0, r2.stderr);
+  assert.match(r2.stdout, /keepalive paused until workspace access is approved/);
+  state = 'no-capability';
+  const r3 = await runRf(home, ['logins']);
+  assert.equal(r3.code, 0, r3.stderr);
+  assert.match(r3.stdout, /keepalive paused \(requires keepalive access\)/);
+  assert.equal(grantHits, 0, 'rf logins must not hit /grants or /me when keepaliveState is supplied');
+});
+
 
 
 

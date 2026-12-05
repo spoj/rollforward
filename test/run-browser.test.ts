@@ -343,8 +343,11 @@ test('a sign-in is short and open, with protected hosts excepted and only approv
   }
 });
 
-test("a website's header goes, with its person's value, to their sign-in's browser alone: sealed as they save the login, used again when they sign in again with none, replaced by a new one, and gone as they sign out", async () => {
+test("a website's header goes, with its person's value, to their sign-in's browser alone: sealed as they save the login, used again when they sign in again with none, replaced by a new one, and gone as they sign out", async t => {
   sites({ rl: { url: 'https://rl.example.com/login', hosts: [], writeback: true, header: 'x-bot-token' } });
+  back = state('signed-in', 'rl.example.com');
+  requested = [{ method: 'GET', url: 'https://rl.example.com/login', status: 200, live: true }];
+  t.after(() => { back = { cookies: [], origins: [] }; requested = plain; });
   headers.length = 0;
   await assert.rejects(startSignIn(alice, 'rl', ''), /rl needs your x-bot-token to sign in/);
   await assert.rejects(startSignIn(alice, 'rl', 'jwt\r\nx: 1'), /x-bot-token: letters, digits and punctuation/);
@@ -425,7 +428,9 @@ test("a sign-in that ends, saved or not, leaves a line in the server's output of
     { method: 'GET', url: 'https://sso.example.com/magic/secret;jsessionid=secret', status: 404 },
   ];
   await endSignIn(alice, await startSignIn(alice, 'pa', ''), false);
-  requested = plain;
+  requested = [{ method: 'GET', url: 'https://pa.example.com/', status: 200, live: true }];
+  back = state('signed-in', 'pa.example.com');
+  t.after(() => { back = { cookies: [], origins: [] }; requested = plain; });
   await endSignIn(alice, await startSignIn(alice, 'pa', ''), true);
   const lines = said.mock.calls.map(c => String(c.arguments[0]));
   assert.equal(lines[0], `sign-in ended ${JSON.stringify({

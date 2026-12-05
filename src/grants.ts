@@ -3,6 +3,7 @@ import { act, canManage, canSee, isIn, readJson, readView, tree, treeView, write
 import { asPerson, users, usersView, type Me } from './auth.ts';
 import { logins, signOut } from './logins.ts';
 import { checkWebsite, isCheckingWebsite, profiles, websitesOf, type Profile, type Website } from './browsers.ts';
+import { redactAuditTarget } from './redact.ts';
 
 // Grants, in .rf/grants.json: a person's use of their login to their website in one workspace, (workspace, person, site). The person
 // asks, with a reason, once they've signed in to it; one of the workspace's owners, or an admin, approves or denies it, and may
@@ -52,10 +53,11 @@ export function visible(me: Me) {
     const why = reserved(g.site, website, g.check), flags = [...profile && 'flags' in profile ? profile.flags : [],
       ...g.check && 'risk' in g.check ? g.check.flags : g.check ? [`The old check failed: ${g.check.error}`] : []];
     const u = used.get(`${g.workspace} ${g.person} ${g.site}`), use = g.state === 'approved' ? { runs: u?.runs.size ?? 0, wrote: u?.wrote.size ?? 0, last: u?.last ?? null } : null;
+    const safeUrl = redactAuditTarget(website.url);
     const host = new URL(website.url).hostname;
     const what = profile && 'what' in profile ? `${profile.what} (${profile.category} system, ${host})`
-      : g.check && 'summary' in g.check ? `${g.check.summary} (${g.check.risk} risk, ${host})` : website.url;
-    return { id, ...g, url: website.url, ...(website.via && { via: website.via }), profile, personName, workspaceName,
+      : g.check && 'summary' in g.check ? `${g.check.summary} (${g.check.risk} risk, ${host})` : safeUrl;
+    return { id, ...g, url: safeUrl, ...(website.via && { via: website.via }), profile, personName, workspaceName,
       description: `${personName} asks that runs in ${workspaceName} use their login to ${g.site} — ${what}${website.via ? ` through client VPN ${website.via}` : ''}. Runs there can do whatever ${personName} can, including submitting and approving. Their reason: ${g.reason}. The reason is not an enforced limit.`,
       flags: [...new Set([...flags, ...why])], adminOnly: why.length > 0, adminWhy: why.length ? `${why.join('; ')}: an admin decides` : '', use };
   });

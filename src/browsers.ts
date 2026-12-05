@@ -10,7 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import { HttpError, instance, openFile, replaceReadOnly, type Instance } from './store.ts';
 import { lender, loginGeneration, logins, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Trace } from './logins.ts';
 import { getDomain } from 'tldts';
-import { checkHost, covers, except, instanceAuthorityContext, letIn, reached, resolvesInternal, serverCall, setLetIn } from './connections.ts';
+import { checkHost, covers, except, instanceAuthorityContext, letIn, reached, resolvesInternal, serverCall, setLetIn, withStage2Slot } from './connections.ts';
 import { answer, model } from './connections/openrouter.ts';
 import { recordCost } from './costs.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
@@ -20,7 +20,7 @@ import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, queryOf, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
-import { REDACT_V, scrubText } from './redact.ts';
+import { isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, scrubText, tokenizeKey } from './redact.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
 // throwaway container per session, driven over CDP, whose proxy keeps to a website's hosts and logs every request. A website login is
@@ -351,8 +351,10 @@ export type Profile = (Classification & { flags: string[]; curated?: true }) | {
 export const profiles = () => readJson<Record<string, Classification & { by: string; at: string }>>('profiles.json', {});
 export type Website = { url: string; hosts: string[]; writeback: boolean; via?: string; header?: string; keepalive?: string; every?: number; profile?: Profile; checks?: Record<string, { verdict: 'pass' | 'refused' | 'high' | 'internal'; why: string }>; added: string; generation?: number };
 const websiteGenerations = new Map<string, number>();
-export const siteIdentity = (w: Pick<Website, 'url' | 'added'>) =>
-  createHash('sha256').update(JSON.stringify([w.url, w.added])).digest('hex').slice(0, 16);
+export const siteIdentity = (w: Pick<Website, 'url' | 'added'>) => {
+  const origin = URL.parse(w.url)?.origin ?? w.url;
+  return createHash('sha256').update(JSON.stringify([origin, w.added])).digest('hex').slice(0, 16);
+};
 function assertWaitingDecision(site: string, w: Website, h: string, expectedRev: string) {
   if (siteIdentity(w) !== expectedRev) throw new HttpError(409, `${site} was replaced or changed; refresh and retry`);
   if (reached(w).some(p => covers(p, h)) || !Object.hasOwn(w.checks ?? {}, h) || !['high', 'internal'].includes(w.checks![h].verdict))
@@ -492,30 +494,85 @@ export async function endUnpermittedSignIns() {
   }
 }
 
-const LOGOUT_URL_RE = /\b(logout|logoff|signout|sign[-_]?out|log[-_]?out)\b/i;
-function assertNotLogoutUrl(raw: string) {
+const LOGOUT_WORD_RE = /\b(logout|logoff|signout|sign[-_]?out|log[-_]?out)\b/i;
+const LOGOUT_ACTION_KEYS = new Set([
+  'action', 'act', 'cmd', 'command', 'do', 'op', 'operation', 'method', 'mode',
+  'event', 'eventid', 'task', 'page', 'view', 'route', 'step', 'func', 'function', 'fn',
+]);
+const LOGOUT_BOOL_KEYS = new Set(['logout', 'logoff', 'signout', 'sign_out', 'log_out']);
+const FALSY_VAL_RE = /^(?:0|false|no|off|none|)$/i;
+
+function isLogoutUrl(raw: string): boolean {
+  const u = URL.parse(raw);
+  if (!u) return false;
+  const checkPathSegs = (path: string) => {
+    for (const seg of path.split('/')) {
+      if (!seg) continue;
+      let decoded = seg;
+      try { decoded = decodeURIComponent(seg); } catch {}
+      if (LOGOUT_WORD_RE.test(seg) || LOGOUT_WORD_RE.test(decoded)) return true;
+    }
+    return false;
+  };
+  const checkParams = (params: URLSearchParams) => {
+    for (const [k, v] of params) {
+      const tokens = tokenizeKey(k);
+      const joined = tokens.join('_');
+      const last = tokens[tokens.length - 1] ?? '';
+      if (LOGOUT_BOOL_KEYS.has(joined) || (tokens.length === 1 && LOGOUT_WORD_RE.test(k))) {
+        if (!FALSY_VAL_RE.test(v.trim())) return true;
+        continue;
+      }
+      if (LOGOUT_ACTION_KEYS.has(last) && LOGOUT_WORD_RE.test(v)) return true;
+    }
+    return false;
+  };
+  if (checkPathSegs(u.pathname)) return true;
+  if (checkParams(u.searchParams)) return true;
+  if (u.hash && u.hash.length > 1) {
+    const rawHash = u.hash.slice(1);
+    const qIdx = rawHash.indexOf('?');
+    const hashPath = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
+    const hashQuery = qIdx >= 0 ? rawHash.slice(qIdx + 1) : '';
+    if (checkPathSegs(hashPath)) return true;
+    if (hashQuery && checkParams(new URLSearchParams(hashQuery))) return true;
+  }
+  return false;
+}
+
+function assertNotLogoutUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
+  if (isLogoutUrl(raw)) {
+    throw new HttpError(400, `${field}: this looks like a sign-out link, which would immediately sign runs out; use the portal address instead`);
+  }
+}
+
+function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
   const u = URL.parse(raw);
   if (!u) return;
-  for (const seg of u.pathname.split('/')) {
-    if (!seg) continue;
-    let decoded = seg;
-    try { decoded = decodeURIComponent(seg); } catch {}
-    if (LOGOUT_URL_RE.test(seg) || LOGOUT_URL_RE.test(decoded)) {
-      throw new HttpError(400, 'url: this looks like a sign-out link, which would immediately sign runs out; use the portal address instead');
-    }
+  if (u.username || u.password) {
+    throw new HttpError(400, `${field}: remove embedded username or password from the URL`);
   }
   for (const [k, v] of u.searchParams) {
-    if (LOGOUT_URL_RE.test(k) || LOGOUT_URL_RE.test(v)) {
-      throw new HttpError(400, 'url: this looks like a sign-out link, which would immediately sign runs out; use the portal address instead');
+    if (isSensitiveKey(k) || isSensitiveValue(k) || isSensitiveValue(v)) {
+      throw new HttpError(400, `${field}: remove credential or token query parameters from the URL`);
     }
   }
+}
+
+function hasUsableBrowserState(state: unknown): boolean {
+  if (!state || typeof state !== 'object') return false;
+  const s = state as { cookies?: unknown[]; origins?: Array<{ localStorage?: unknown[] }> };
+  if (Array.isArray(s.cookies) && s.cookies.length > 0) return true;
+  if (Array.isArray(s.origins) && s.origins.some(o => o && (!Array.isArray(o.localStorage) || o.localStorage.length > 0))) return true;
+  return false;
 }
 
 // A website's hosts are checked from its sign-in evidence. An internal address still needs an admin's permission.
 export async function addSite(email: string, name: string, url: string, header = '') {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name === PRINT) throw new HttpError(400, `a website's name is lowercase letters, digits and dashes, and not ${PRINT}, the runs' own print browser`);
   if (!/^https:\/\/[^/]/.test(url) || !URL.canParse(url)) throw new HttpError(400, 'url: an https address, where its sign-in starts');
-  assertNotLogoutUrl(url);
+  assertSafeWebsiteUrl(url, 'url');
+  assertNotLogoutUrl(url, 'url');
   if (header && !/^[a-z0-9-]+$/i.test(header)) throw new HttpError(400, 'header: the name of a header its sign-in needs, such as x-bot-token');
   await checkHost(new URL(url).hostname, true);
   if (websitesOf(email)[name]) throw new HttpError(409, `you have a website ${name} already: name this one otherwise`);
@@ -523,7 +580,7 @@ export async function addSite(email: string, name: string, url: string, header =
   return { site: name };
 }
 
-// Its person changes the start URL (same hostname only), the header its sign-in needs, its keepalive page and how often, and whether runs write its state back; admins
+// Its person changes the start URL (same origin only), the header its sign-in needs, its keepalive page and how often, and whether runs write its state back; admins
 // alone let it reach internal addresses, by exact hosts, as an intranet's need, anyone's: its hosts at internal addresses, its
 // address's among them, every person's websites reach from then on, with no admin again, until an admin sets one at them false.
 export async function setSite(by: Me, name: string, change: Record<string, unknown>, person = by.email, recheck?: () => void, onMutated?: () => void) {
@@ -541,8 +598,9 @@ export async function setSite(by: Me, name: string, change: Record<string, unkno
   if (change.url !== undefined) {
     const nextUrl = typeof change.url === 'string' ? change.url.trim() : '';
     if (!/^https:\/\/[^/]/.test(nextUrl) || !URL.canParse(nextUrl)) throw new HttpError(400, 'url: an https address, where its sign-in starts');
-    assertNotLogoutUrl(nextUrl);
-    if (new URL(nextUrl).hostname !== new URL(w.url).hostname) throw new HttpError(400, 'url: hostname cannot change; add a new website for a different host');
+    assertSafeWebsiteUrl(nextUrl, 'url');
+    assertNotLogoutUrl(nextUrl, 'url');
+    if (new URL(nextUrl).origin !== new URL(w.url).origin) throw new HttpError(400, 'url: origin (hostname and port) cannot change; add a new website for a different host or port');
     const urlEpoch = websiteEpoch(person, name);
     await checkHost(new URL(nextUrl).hostname, true);
     recheck?.();
@@ -556,7 +614,14 @@ export async function setSite(by: Me, name: string, change: Record<string, unkno
   const viaChanged = change.via !== undefined && change.via !== (w.via ?? '');
   if (![undefined, true, false, 'true', 'false'].includes(x.writeback as never)) throw new HttpError(400, 'writeback: true or false');
   if (x.header !== undefined && x.header !== '' && !/^[a-z0-9-]+$/i.test(String(x.header))) throw new HttpError(400, 'header: the name of a header its sign-in needs, such as x-bot-token');
-  if (x.keepalive !== undefined && x.keepalive !== '' && URL.parse(String(x.keepalive), targetUrl)?.host !== new URL(targetUrl).host) throw new HttpError(400, 'keepalive: a page of the website, by its address or path, such as https://portal.example.com/app/');
+  if (x.keepalive !== undefined && x.keepalive !== '') {
+    const parsedKeepalive = URL.parse(String(x.keepalive), targetUrl);
+    if (!parsedKeepalive || parsedKeepalive.origin !== new URL(targetUrl).origin) {
+      throw new HttpError(400, 'keepalive: a page of the website, by its address or path, such as https://portal.example.com/app/');
+    }
+    assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive');
+    assertNotLogoutUrl(parsedKeepalive.href, 'keepalive');
+  }
   if (rawEvery !== undefined && !(every && Number(every[1]) > 0)) throw new HttpError(400, 'every: minutes or hours, such as 10m or 1h');
   if (change.header === '') rmSync(join(personDir(person), `web:${name}.header.sealed`), { force: true });
   saveWebsites(person, { ...websitesOf(person), [name]: { url: targetUrl, hosts: w.hosts, writeback: x.writeback !== false && x.writeback !== 'false', added: w.added, generation: viaChanged ? (w.generation ?? 0) + 1 : w.generation,
@@ -711,9 +776,11 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
     signing.saving = true;
     const log = await browserJson('GET', `/sessions/${id}/log`).catch(e => {
       signing.saving = false;
-      dropSignIn(id);
-      changes.emit('change', 'tree');
-      if (sessionGone(e)) throw new HttpError(410, 'This sign-in expired; sign in again.');
+      if (sessionGone(e)) {
+        dropSignIn(id);
+        changes.emit('change', 'tree');
+        throw new HttpError(410, 'This sign-in expired; sign in again.');
+      }
       throw e;
     });
     try { currentSignIn(signing); } catch (e) {
@@ -781,9 +848,30 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
         console.error(`checking deterministic hosts for ${site} on sign-in:`, e);
       }
     }
-    const allowed = allowedHosts(w), hosts = Object.keys(requests).filter(h => allowed.some(p => covers(p, h))), s = state as { cookies: { domain: string }[]; origins: { origin: string }[] };
-    const trimmed = s && { ...s, cookies: s.cookies.filter(c => hosts.some(h => c.domain === h || (c.domain.startsWith('.') && (h === c.domain.slice(1) || h.endsWith(c.domain))))),
-      origins: s.origins.filter(o => hosts.includes(new URL(o.origin).hostname)) };
+    recheck?.();
+    w = currentSignIn(signing);
+    const allowed = allowedHosts(w), hosts = Object.keys(requests).filter(h => allowed.some(p => covers(p, h))), s = state as { cookies?: { domain: string }[]; origins?: { origin: string; localStorage?: unknown[] }[] };
+    const trimmed = s && {
+      ...s,
+      cookies: (s.cookies ?? []).filter(c => hosts.some(h => c.domain === h || (c.domain.startsWith('.') && (h === c.domain.slice(1) || h.endsWith(c.domain))))),
+      origins: (s.origins ?? []).filter(o => { const h = URL.parse(o.origin)?.hostname; return Boolean(h && hosts.includes(h)); }),
+    };
+    const rawUsable = hasUsableBrowserState(s);
+    const trimmedUsable = hasUsableBrowserState(trimmed);
+    if (!rawUsable) {
+      throw new HttpError(422, 'No usable sign-in session was captured (no cookies or site storage were retained); existing login left unchanged. Sign in again.');
+    }
+    if (!trimmedUsable) {
+      const existingLogin = logins(email).find(l => l.id === `web:${site}`);
+      let hasWorkingLogin = false;
+      if (existingLogin && !existingLogin.expired) {
+        try { hasWorkingLogin = hasUsableBrowserState(JSON.parse(secret(email, `web:${site}`))); } catch {}
+      }
+      const hasPendingSsoHosts = websiteCandidates(w, trace).some(h => !w.checks?.[h]);
+      if (hasWorkingLogin || !hasPendingSsoHosts) {
+        throw new HttpError(422, 'No usable sign-in session was captured (no cookies or site storage were retained for allowed hosts); existing login left unchanged. Sign in again.');
+      }
+    }
     saveLogin(email, { id: `web:${site}`, kind: 'website', name, since: new Date().toISOString(), offers: [{ id: `web:${site}`, name }], ...(until && { keepalive: new Date(until).toISOString() }), trace }, JSON.stringify(trimmed));
     if (token) seal(email, `web:${site}.header`, token);
     saved = true;
@@ -975,13 +1063,60 @@ const manifestPathOf = (instId: string, openId: string) => join(instManifestDir(
 const policySidecarPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.policy.json`);
 const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
+function purgeFlatManifestsInDir(manifestsDir: string, instId: string) {
+  if (!existsSync(manifestsDir)) return;
+  for (const entry of readdirSync(manifestsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const p = join(manifestsDir, entry.name);
+    const raw = readFileSync(p, 'utf8');
+    let m: { inst?: unknown } | undefined;
+    try { m = JSON.parse(raw) as { inst?: unknown }; } catch { continue; }
+    if (m?.inst === instId) {
+      try { rmSync(p, { force: true }); }
+      catch (e) { throw new Error(`failed to purge browser manifest ${p}: ${(e as Error).message}`, { cause: e }); }
+    }
+  }
+}
+
+export function migrateBrowserManifests(): number {
+  const root = manifestRoot();
+  if (!existsSync(root)) return 0;
+  let moved = 0;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const src = join(root, entry.name);
+    try {
+      const m = JSON.parse(readFileSync(src, 'utf8')) as { inst?: unknown };
+      const instId = typeof m?.inst === 'string' ? m.inst : '';
+      if (!SAFE_OPEN_ID_RE.test(instId)) continue;
+      let deleted = false;
+      try { deleted = isInstanceDeleted(instance(instId)); }
+      catch (e) { if (e instanceof HttpError && e.status === 404) deleted = true; else throw e; }
+      if (deleted) {
+        rmSync(src, { force: true });
+        continue;
+      }
+      const dstDir = instManifestDir(instId);
+      mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+      renameSync(src, join(dstDir, entry.name));
+      moved++;
+    } catch (e) {
+      console.error(`migrating browser manifest ${entry.name}:`, e);
+    }
+  }
+  return moved;
+}
+
 export function purgeBrowserManifests(instId: string) {
   if (!SAFE_OPEN_ID_RE.test(instId)) return;
   rmSync(instManifestDir(instId), { recursive: true, force: true });
+  purgeFlatManifestsInDir(manifestRoot(), instId);
   const backupsRoot = join(rfDir(), '..', '.rf-backups');
   if (existsSync(backupsRoot)) {
     for (const snap of readdirSync(backupsRoot)) {
-      rmSync(join(backupsRoot, snap, 'browser-manifests', instId), { recursive: true, force: true });
+      const snapManifests = join(backupsRoot, snap, 'browser-manifests');
+      rmSync(join(snapManifests, instId), { recursive: true, force: true });
+      purgeFlatManifestsInDir(snapManifests, instId);
     }
   }
   const j = journal();
@@ -1500,22 +1635,25 @@ export async function judgeBrowserSession(
             if (isInstanceDeleted(inst)) return undefined;
             escalateCalls++;
             let failed = false;
-            const verdict = await decide(
-              {
-                decisionId: decision.decisionId,
-                ruleId: decision.ruleId,
-                stage1Action: decision.action,
-                projHash,
-                task,
-                authority,
-                req: safe,
-              },
-              AbortSignal.timeout(deadlineMs),
-            ).catch(() => {
+            const verdict = await withStage2Slot(async () => {
+              if (isInstanceDeleted(inst)) return undefined;
+              return decide(
+                {
+                  decisionId: decision.decisionId,
+                  ruleId: decision.ruleId,
+                  stage1Action: decision.action,
+                  projHash,
+                  task,
+                  authority,
+                  req: safe,
+                },
+                AbortSignal.timeout(deadlineMs),
+              );
+            }).catch(() => {
               failed = true;
               return { action: 'deny' as const, reason: 'stage2_error' };
             });
-            if (isInstanceDeleted(inst)) return undefined;
+            if (!verdict || isInstanceDeleted(inst)) return undefined;
             if (!hit || (!failed && verdict.action === 'deny')) {
               compact.stage2 = verdict;
             }
@@ -2247,6 +2385,21 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const spoolIds = new Set<string>(existsSync(spoolRoot()) ? readdirSync(spoolRoot()).filter(n => SAFE_OPEN_ID_RE.test(n)) : []);
 
   let hadFailure = false;
+  migrateBrowserManifests();
+
+  // Close and drop pre-v2 journal entries lacking `auditV2` without writing v2 phase fields that openStore() rejects.
+  for (const [id, b] of Object.entries(left)) {
+    if (!b.auditV2) {
+      try {
+        await ackRemoteAndForget(id, remoteIds.has(id) ? 'live' : 'gone', false);
+      } catch (e) {
+        hadFailure = true;
+        console.error(`the browser service: legacy browser ${id} did not close cleanly`, e);
+      }
+      delete left[id];
+      remoteIds.delete(id);
+    }
+  }
 
   // Clean up orphaned spool directories that have neither a journal entry nor a remote session.
   const currentJournal = journal();
@@ -2932,7 +3085,12 @@ export async function keepAlive(now?: Date) {
         }
         const via = await vpnVia(email, w);
         if (!current()) return;
-        const page = new URL(w.keepalive ?? w.url, w.url), id = await open({ ...w, url: page.href, hosts: [] }, 300, JSON.parse(secret(email, login.id)), via);
+        const page = new URL(w.keepalive ?? w.url, w.url);
+        if (isLogoutUrl(page.href)) {
+          console.error(`keeping ${email}'s login to ${site} alive: skipped sign-out URL ${redactAuditTarget(page.href)}`);
+          return;
+        }
+        const id = await open({ ...w, url: page.href, hosts: [] }, 300, JSON.parse(secret(email, login.id)), via);
         let shown: { url: string; password: boolean }, state: unknown;
         try {
           if (!current()) return;
@@ -2945,10 +3103,10 @@ export async function keepAlive(now?: Date) {
         }
         if (!current()) return;
         const after = logins(email).find(l => l.id === login.id)!, at = new URL(shown.url);
-        const over = shown.password || at.origin !== page.origin;
+        const over = shown.password || at.origin !== page.origin || isLogoutUrl(shown.url) || !hasUsableBrowserState(state);
         if (!over && !state) return;
         saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(state));
-        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : 'a page elsewhere'} showed, at ${at.origin}${at.pathname}`);
+        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : isLogoutUrl(shown.url) ? 'a sign-out page' : !hasUsableBrowserState(state) ? 'an empty session' : 'a page elsewhere'} showed, at ${at.origin}${at.pathname}`);
       } catch (e) {
         nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
         console.error(`keeping ${email}'s login to ${site} alive:`, e);
@@ -2978,7 +3136,7 @@ Ticked for this run:`;
 export async function serveBrowsers(b: Browsers, base: string, [site, what, ...path]: string[], req: IncomingMessage, res: ServerResponse) {
   if (req.method === 'GET' && !site) {
     const { by, logins: ticked } = lender(b.inst, b.run), sites = websitesOf(by), mine = ticked.filter(l => l.startsWith('web:') && sites[l.slice(4)]).map(l => l.slice(4));
-    return void res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(`${BROWSERS}\n${mine.map(s => `  ${s}  ${sites[s].url}`).join('\n') || '  no website'}\n`);
+    return void res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(`${BROWSERS}\n${mine.map(s => `  ${s}  ${redactAuditTarget(sites[s].url)}`).join('\n') || '  no website'}\n`);
   }
   if (req.method === 'GET' && what === 'json' && path.join('/').replace(/\/$/, '') === 'version') {
     if (site !== PRINT) await b.lent(site);
