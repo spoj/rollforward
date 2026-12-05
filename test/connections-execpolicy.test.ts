@@ -1623,21 +1623,26 @@ test('statistical fast-path cache: warmup, zero-latency enforce hit, 5% drift-au
     const { run, entries } = makeRun(['erp:AP/', 'm365:item:d1/i1']);
     const body = JSON.stringify({ event: 'ping', count: 1 });
 
-    // 6 warmup calls (wall-clock decay leaves 5th call ~4.999999 < 5, 6th call reaches ~5.999999 >= 5)
+    // 6 warmup calls in observe mode (wall-clock decay leaves 5th call ~4.999999 < 5, 6th call reaches ~5.999999 >= 5)
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: {} }));
+    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+    setExecPolicyDecider(mainDecider);
     for (let i = 0; i < 6; i++) {
       const r = await sendViaProxy(run, 'erp.rf.internal', 'POST', `/AP/telemetry/${100 + i}`, { 'content-type': 'application/json' }, body);
       assert.equal(r.status, 200, r.text);
     }
+    await drainVerdicts();
     assert.equal(calls, 6);
 
-    // Next enforce call hits fast-path with ZERO Stage-2 latency & ZERO Stage-2 cost!
+    // Next observe/shadow call hits fast-path with ZERO Stage-2 latency & ZERO Stage-2 cost!
     mode = 'slow_allow';
     const costBefore = run.cost;
     const t0 = performance.now();
     const rHit = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/999', { 'content-type': 'application/json' }, body);
+    await drainVerdicts();
     const elapsed = performance.now() - t0;
     assert.equal(rHit.status, 200);
-    assert.equal(calls, 6, 'fast-path hit must not invoke Stage 2');
+    assert.equal(calls, 6, 'fast-path hit in observe must not invoke Stage 2');
     assert.equal(run.cost, costBefore, 'fast-path hit must incur zero Stage-2 cost');
     assert.ok(elapsed < 150, `fast-path hit should skip 250ms Stage-2 delay (took ${elapsed}ms)`);
     const hitStage2 = (entries.findLast(e => e.op === 'call')!.policy as any).stage2;
@@ -1645,6 +1650,16 @@ test('statistical fast-path cache: warmup, zero-latency enforce hit, 5% drift-au
     assert.equal(hitStage2.cached, true);
     assert.equal(hitStage2.model, 'typesafe/jev-1.14');
     assert.match(hitStage2.reason, /^fastpath:allow eff=\d+\.\d$/);
+
+    // Enforce mode ALWAYS evaluates live Stage 2 (fast-path cache admission disabled in enforce)
+    mode = 'allow';
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: {} }));
+    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+    setExecPolicyDecider(mainDecider);
+    const rEnforceLive = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/998', { 'content-type': 'application/json' }, body);
+    assert.equal(rEnforceLive.status, 200);
+    assert.equal(calls, 7, 'enforce mode must evaluate live Stage 2 even on a warmed key');
+    assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).stage2.cached, undefined);
 
     // Stage-1 deny (dupKeys) is NEVER bypassed even on warmed key
     const rDup = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1000', { 'content-type': 'application/json' }, '{"a":1,"a":2}');
@@ -1669,45 +1684,57 @@ test('statistical fast-path cache: warmup, zero-latency enforce hit, 5% drift-au
     assert.deepEqual((entries.findLast(e => e.op === 'call')!.policy as any).stage2, { action: 'deny', reason: 'no_decider' });
     delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
 
-    // observe mode also attaches cached verdict on hit without calling Stage 2
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: {} }));
+    // shadow mode also attaches cached verdict on hit without calling Stage 2
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'shadow', decide: {} }));
     configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
     setExecPolicyDecider(mainDecider);
     const rObsHit = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1004', { 'content-type': 'application/json' }, body);
     assert.equal(rObsHit.status, 200);
     await drainVerdicts();
-    assert.equal(calls, 6, 'observe mode non-audit fast-path hit skips Stage 2');
+    assert.equal(calls, 7, 'shadow mode non-audit fast-path hit skips Stage 2');
     assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).stage2.cached, true);
 
-    // 5% drift-audit hit runs async judgeLater; drift to deny IMMEDIATELY poisons cache for subsequent enforce call!
+    // 5% drift-audit hit runs async judgeLater; drift to deny IMMEDIATELY poisons cache!
     auditNext = true;
     mode = 'deny';
     const rAudit = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1005', { 'content-type': 'application/json' }, body);
     assert.equal(rAudit.status, 200);
     assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).stage2.cached, true, 'call itself used cached fast-path verdict');
     await drainVerdicts();
-    assert.equal(calls, 7, '5% audit ran async Stage 2');
+    assert.equal(calls, 8, '5% audit ran async Stage 2');
     assert.equal((entries.findLast(e => e.op === 'verdict')!.verdict as any).action, 'deny');
+
+    // Subsequent shadow call misses poisoned cache and runs live Stage 2; enforce blocks live deny
+    const rShadowPostDrift = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1005b', { 'content-type': 'application/json' }, body);
+    assert.equal(rShadowPostDrift.status, 200);
+    await drainVerdicts();
+    assert.equal(calls, 9, 'poisoned cache misses fast-path in shadow');
 
     writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: {} }));
     configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
     const rPostDrift = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1006', { 'content-type': 'application/json' }, body);
-    assert.equal(rPostDrift.status, 403, 'poisoned cache misses fast-path and enforces live Stage-2 deny');
-    assert.equal(calls, 8);
+    assert.equal(rPostDrift.status, 403, 'enforce evaluates live Stage-2 deny');
+    assert.equal(calls, 10);
 
     // Switching model misses warmed fast-path on a separately warmed endpoint
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: {} }));
+    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+    setExecPolicyDecider(mainDecider);
     mode = 'allow';
     for (let i = 0; i < 6; i++) {
       assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', `/AP/model-switch/${i}`, { 'content-type': 'application/json' }, body)).status, 200);
     }
-    assert.equal(calls, 14);
+    await drainVerdicts();
+    assert.equal(calls, 16);
     assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/model-switch/6', { 'content-type': 'application/json' }, body)).status, 200);
-    assert.equal(calls, 14);
+    await drainVerdicts();
+    assert.equal(calls, 16);
     process.env.RF_EXECPOLICY_DECIDE_MODEL = 'microsoft/microsoft-decision-1.1';
     mode = 'other_model';
     const rOtherModel = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/model-switch/7', { 'content-type': 'application/json' }, body);
     assert.equal(rOtherModel.status, 200);
-    assert.equal(calls, 15, 'model switch must miss fast-path');
+    await drainVerdicts();
+    assert.equal(calls, 17, 'model switch must miss fast-path');
     delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
 
     // Query containing string value (<str> in sanitized url) fails closed (never populates/hits fast-path)
@@ -1737,6 +1764,121 @@ test('statistical fast-path cache: warmup, zero-latency enforce hit, 5% drift-au
     else process.env.RF_EXECPOLICY_MODE = prevMode;
     if (prevDecideEnv === undefined) delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
     else process.env.RF_EXECPOLICY_DECIDE_MODEL = prevDecideEnv;
+    configureExecPolicy(reloadExecPolicyConfig());
+  }
+});
+
+test('Stage-2 403 openrouter_key_limit triggers shared-key failover and retries once; ordinary 403 does not switch keys (S1-15)', async () => {
+  const { createDecider } = await import('../src/decide.ts');
+  const { keyOut, resetKeyCache, serverKey } = await import('../src/connections.ts');
+  const prevPrimary = process.env.OPENROUTER_API_KEY;
+  const prevFallback = process.env.OPENROUTER_FALLBACK_KEY;
+  const seenKeys: string[] = [];
+  let mode: 'limit' | 'policy403' = 'limit';
+  const srv = createServer(async (req, res) => {
+    const auth = String(req.headers.authorization ?? '');
+    seenKeys.push(auth);
+    for await (const _ of req) {}
+    if (auth === 'Bearer primary-key') {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        error: {
+          message: 'key limit reached',
+          metadata: mode === 'limit' ? { limit_source: 'openrouter_key_limit' } : { limit_source: 'moderation' },
+        },
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      model: 'typesafe/jev-1.14',
+      answers: {
+        verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.95, deny: 0.05 }, confidence: 0.95 },
+        payload_sensitive: { type: 'noul', noul: 0.1 },
+      },
+      usage: { cost: 0.0001 },
+    }));
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  const port = (srv.address() as { port: number }).port;
+  try {
+    process.env.OPENROUTER_API_KEY = 'primary-key';
+    process.env.OPENROUTER_FALLBACK_KEY = 'fallback-key';
+    resetKeyCache();
+    const decider = createDecider(
+      { model: 'typesafe/jev-1.14', deadlineMs: 5000, maxInFlight: 4 },
+      {
+        apiKey: () => serverKey() || process.env.OPENROUTER_FALLBACK_KEY || '',
+        baseUrl: () => `http://127.0.0.1:${port}`,
+        onResponse: (k, status, body) => keyOut(k, status, body, 'POST'),
+      },
+    );
+    const reqSafe = { descV: 1, redactV: 1, extractorV: 1, surface: 'api', target: { connection: 'erp' }, seq: 1, t: '', kind: 'http', scheme: 'https', authority: 'erp.rf.internal', path: '/AP/x', url: 'https://erp.rf.internal/AP/x', method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true, prefixBytes: 2, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [] } as any;
+
+    // Ordinary policy 403 does NOT switch shared keys
+    mode = 'policy403';
+    await assert.rejects(decider({ decisionId: 'd1', ruleId: 'write_escalate', task: 't', req: reqSafe }), /stage2 HTTP 403/);
+    assert.equal(serverKey(), 'primary-key');
+    assert.deepEqual(seenKeys, ['Bearer primary-key']);
+
+    // 403 openrouter_key_limit switches to fallback and retries once within deadline
+    seenKeys.length = 0;
+    mode = 'limit';
+    const v = await decider({ decisionId: 'd2', ruleId: 'write_escalate', task: 't', req: reqSafe });
+    assert.equal(v.action, 'allow');
+    assert.equal(serverKey(), 'fallback-key');
+    assert.deepEqual(seenKeys, ['Bearer primary-key', 'Bearer fallback-key']);
+  } finally {
+    srv.close();
+    resetKeyCache();
+    if (prevPrimary === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevPrimary;
+    if (prevFallback === undefined) delete process.env.OPENROUTER_FALLBACK_KEY;
+    else process.env.OPENROUTER_FALLBACK_KEY = prevFallback;
+  }
+});
+
+test('instanceAuthorityContext preserves owner signoff note on long proposals and excludes legacy scoped proposals (S1-05)', () => {
+  const at = new Date().toISOString();
+  const longProp = 'A'.repeat(2000);
+  const inst = {
+    seriesId: '',
+    log: [
+      { seq: 1, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'legacy scoped send', execpolicy: { action: 'graph:sendMail', maxUses: 1 } },
+      { seq: 2, at, by: ALICE, op: 'signoff', on: 1, text: 'ok once' },
+      { seq: 3, at, by: 'agent', op: 'comment', ask: 'proposal', text: longProp },
+      { seq: 4, at, by: ALICE, op: 'signoff', on: 3, text: 'ONLY for Q4 invoices under $5000' },
+    ],
+  } as unknown as Instance;
+  const ctx = instanceAuthorityContext(inst, ALICE, { autonomous: false });
+  assert.equal(ctx.signedProposals.length, 1, 'legacy execpolicy-scoped proposal excluded from prose authority');
+  assert.ok(ctx.signedProposals[0].endsWith('[owner signoff: ONLY for Q4 invoices under $5000]'), 'owner signoff note must not be clipped off the end');
+  assert.ok(ctx.signedProposals[0].length <= 1500);
+});
+
+test('Graph PUT .../content >64 KiB JSON upload and service >64 KiB text/csv upload escalate instead of write_incomplete_body (S1-09 / Sol S1-05)', async () => {
+  const cfgPath = join(tmp, '.rf', 'execpolicy.json');
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  delete process.env.RF_EXECPOLICY_MODE;
+  writeFileSync(cfgPath, JSON.stringify({ mode: 'shadow' }));
+  configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+  try {
+    const { run, entries } = makeRun(['erp:AP/', 'm365:item:d1/i1']);
+    const bigCsv = 'invoice_id,amount\n' + 'INV-0001,123.45\n'.repeat(5000);
+    assert.ok(Buffer.byteLength(bigCsv) > 65_536);
+    const rCsv = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/import.csv', { 'content-type': 'text/csv' }, bigCsv);
+    assert.equal(rCsv.status, 200, rCsv.text);
+    assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'write_escalate');
+
+    const bigJsonFile = JSON.stringify({ rows: Array.from({ length: 4000 }, (_, i) => ({ id: i, v: 'item' })) });
+    assert.ok(Buffer.byteLength(bigJsonFile) > 65_536);
+    const rGraphFile = await sendViaProxy(run, 'graph.microsoft.com', 'PUT', '/v1.0/drives/d1/items/i1:/export.json:/content', { 'content-type': 'application/json' }, bigJsonFile);
+    assert.equal(rGraphFile.status, 200, rGraphFile.text);
+    assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'write_escalate');
+  } finally {
+    rmSync(cfgPath, { force: true });
+    if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
+    else process.env.RF_EXECPOLICY_MODE = prevMode;
     configureExecPolicy(reloadExecPolicyConfig());
   }
 });

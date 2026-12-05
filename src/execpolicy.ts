@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { isStructuredBody, type SafeRequestProjection } from './extract.ts'
+import { isBinaryContentType, isStructuredBody, type SafeRequestProjection } from './extract.ts'
 import { rfDir, treeView } from './system.ts'
 
 export const POLICY_VERSION = 'v1'
@@ -364,11 +364,17 @@ export function stage1(
   if (safe.completeness.transport === 'not-read' && safe.declaredBytes !== 0) {
     return make('deny', 'write_body_not_inspected')
   }
-  // 6. Write decode error, or truncated structured/JSON payload (opaque binary/multipart streams pass through to write_escalate)
+  // 6. Write decode error, or truncated structured/JSON payload (opaque binary/multipart/file-content streams pass through to write_escalate)
+  const isFileContentStream = Boolean(safe.completeness.reasons?.includes('file-content-stream'))
+  const isEncodedNonBinaryTruncated =
+    Boolean(safe.completeness.reasons?.includes('encoded-prefix-limit')) &&
+    !isFileContentStream &&
+    !isBinaryContentType(safe.reqType)
   const isStructuredTruncated =
-    safe.completeness.transport === 'truncated' &&
+    (safe.completeness.transport === 'truncated' || safe.completeness.decode === 'truncated') &&
+    !isFileContentStream &&
     (Boolean(safe.completeness.reasons?.some(r => STRUCTURED_TRUNCATED_REASONS.has(r))) || isStructuredBody(undefined, safe.reqType))
-  if (safe.completeness.decode === 'error' || isStructuredTruncated) {
+  if (safe.completeness.decode === 'error' || isEncodedNonBinaryTruncated || isStructuredTruncated) {
     return make('deny', 'write_incomplete_body')
   }
   // 7. All remaining writes escalate for Stage-1.5 express rules / Stage-2 semantic judgment

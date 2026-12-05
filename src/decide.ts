@@ -62,9 +62,81 @@ const VERDICT_SCHEMA = {
   },
 } as const
 
+const MAX_ERROR_BODY_BYTES = 16_384
+
+async function readBoundedErrorJson(res: Response): Promise<unknown> {
+  const reader = res.body?.getReader()
+  if (!reader) return undefined
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (total < MAX_ERROR_BODY_BYTES) {
+      const { value, done } = await reader.read()
+      if (done || !value) break
+      const remain = MAX_ERROR_BODY_BYTES - total
+      const slice = value.byteLength > remain ? value.subarray(0, remain) : value
+      chunks.push(slice)
+      total += slice.byteLength
+      if (value.byteLength > remain) {
+        await reader.cancel().catch(() => {})
+        break
+      }
+    }
+  } catch {
+    return undefined
+  } finally {
+    reader.releaseLock()
+  }
+  if (!total) return undefined
+  try {
+    return JSON.parse(Buffer.concat(chunks, total).toString('utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+async function postStage2Json(
+  url: string,
+  body: string,
+  signal: AbortSignal | undefined,
+  opts?: { apiKey?: () => string; onResponse?: (apiKey: string, status: number, body?: unknown) => void },
+): Promise<Response> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
+    if (!apiKey) throw new Error('missing OpenRouter API key')
+    const res = await fetch(url, {
+      method: 'POST',
+      signal,
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        'content-type': 'application/json',
+      },
+      body,
+    })
+    if (res.ok) {
+      opts?.onResponse?.(apiKey, res.status)
+      return res
+    }
+    const errBody = await readBoundedErrorJson(res)
+    opts?.onResponse?.(apiKey, res.status, errBody)
+    if (attempt === 0 && opts?.apiKey && !signal?.aborted) {
+      const nextKey = opts.apiKey()
+      if (nextKey && nextKey !== apiKey) continue
+    }
+    throw new Error(`stage2 HTTP ${res.status}`)
+  }
+  throw new Error('stage2 HTTP retry exhausted')
+}
+
 export function createDecider(
   cfg: DecideConfig,
-  opts?: { apiKey?: () => string; baseUrl?: () => string; prompt?: string; allowThreshold?: number },
+  opts?: {
+    apiKey?: () => string
+    baseUrl?: () => string
+    prompt?: string
+    allowThreshold?: number
+    onResponse?: (apiKey: string, status: number, body?: unknown) => void
+  },
 ): Decide {
   const modelSlug = cfg.model.trim()
   const systemOneBaseSlug = canonicalSystemOneSlug(modelSlug)
@@ -73,8 +145,6 @@ export function createDecider(
   if (systemOneBaseSlug) {
     const verdictInstructions = opts?.prompt ?? SYSTEM_ONE_VERDICT_INSTRUCTIONS
     return async (q, signal): Promise<Verdict> => {
-      const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
-      if (!apiKey) throw new Error('missing OpenRouter API key')
       const base = (opts?.baseUrl?.() ?? 'https://openrouter.ai').replace(/\/$/, '')
       const reqForJudge = q.bodyPreview ? { ...q.req, bodyPreview: q.bodyPreview } : q.req
       const payload = {
@@ -100,19 +170,7 @@ export function createDecider(
           },
         },
       }
-      const res = await fetch(`${base}/api/v1/systemone`, {
-        method: 'POST',
-        signal,
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      })
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {})
-        throw new Error(`stage2 HTTP ${res.status}`)
-      }
+      const res = await postStage2Json(`${base}/api/v1/systemone`, JSON.stringify(payload), signal, opts)
       const rawText = await res.text()
       const data = JSON.parse(rawText) as Record<string, unknown>
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
@@ -182,18 +240,11 @@ export function createDecider(
 
   const systemPrompt = opts?.prompt ?? defaultSystemPrompt()
   return async (q, signal): Promise<Verdict> => {
-    const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
-    if (!apiKey) throw new Error('missing OpenRouter API key')
     const base = (opts?.baseUrl?.() ?? 'https://openrouter.ai').replace(/\/$/, '')
     const reqForJudge = q.bodyPreview ? { ...q.req, bodyPreview: q.bodyPreview } : q.req
-    const res = await fetch(`${base}/api/v1/chat/completions`, {
-      method: 'POST',
-      signal,
-      headers: {
-        authorization: `Bearer ${apiKey}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
+    const res = await postStage2Json(
+      `${base}/api/v1/chat/completions`,
+      JSON.stringify({
         model: modelSlug,
         temperature: 0,
         max_tokens: 256,
@@ -213,11 +264,9 @@ export function createDecider(
           },
         ],
       }),
-    })
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {})
-      throw new Error(`stage2 HTTP ${res.status}`)
-    }
+      signal,
+      opts,
+    )
     const data = await res.json() as {
       model?: unknown
       choices?: Array<{ message?: { content?: unknown } }>

@@ -101,9 +101,9 @@ When registered, the evaluator is invoked **only** after Stage 1 returns `escala
 
 ## Statistical fast-path cache (`src/execpolicy-cache.ts`)
 
-Pipeline order on every API write is `stage1(safe)` → Stage 1.5 `getExpressRuleEvaluator()` (when `escalate`) → `lookupFastPath()` (when `decide` is configured and `escalate`) → Stage-2 `decide()`:
+Pipeline order on every API write is `stage1(safe)` → Stage 1.5 `getExpressRuleEvaluator()` (when `escalate`) → `lookupFastPath()` (when `decide` is configured, `escalate`, and effective mode is `observe` or `shadow`; `enforce` always evaluates live Stage 2 until cache admission is instance+payload keyed) → Stage-2 `decide()`:
 
-- **Key & fail-closed guards:** Keyed by `${seriesId}\0${authorityEpoch}\0${surface}\0${target}\0${authority}\0${effectiveMethod}\0${projHash}` (with lowercase `authority`). Both reads and writes fail closed (skip fast-path) whenever `seriesId` is empty, `authorityEpoch` is missing, or `queryOf(safe.url)` contains `<str>`, `<key>`, or `[REDACTED`.
+- **Key & fail-closed guards:** Keyed by `${seriesId}\0${authorityEpoch}\0${surface}\0${target}\0${authority}\0${effectiveMethod}\0${projHash}` (with lowercase `authority`). Both reads and writes fail closed (skip fast-path) whenever `seriesId` is empty, `authorityEpoch` is missing, `completeness.transport !== 'complete'` (including prefix-only `file-content-stream` uploads), or `queryOf(safe.url)` contains `<str>`, `<key>`, or `[REDACTED`.
 - **Exponential decay & gating:** `HALF_LIFE_MS = 7 days` (`d = 0.5 ** (max(0, now - updatedAt) / HALF_LIFE_MS)`). Hits only when `entry.model === activeModel && effAllow >= 5 && effDeny < 0.01`, returning `{ action: 'allow', reason: 'fastpath:allow eff=...', model: activeModel, cached: true, dedupOf }` with zero Stage-2 latency or cost.
 - **Safety & poisoning invariants:**
   - Only `verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5 && verdict.model` credits `effAllow += 1` (resets on model change). Chat-completion models omitting `payloadSensitive` never populate fast-allow.

@@ -31,7 +31,8 @@ export type FastPathHit = {
 const entries = new Map<string, FastPathEntry>()
 let cachePath: string | undefined
 let verifyOnlyMode = false
-let dirty = false
+let dirtyGen = 0
+let persistedGen = 0
 let persistTimer: ReturnType<typeof setTimeout> | undefined
 let persistInFlight = false
 let persistEpoch = 0
@@ -52,6 +53,7 @@ export function buildFastPathKey(opts: {
   const { seriesId, authorityEpoch, safe, projHash } = opts
   if (!seriesId || seriesId.includes('\0')) return undefined
   if (authorityEpoch === undefined || typeof authorityEpoch !== 'number' || !Number.isFinite(authorityEpoch)) return undefined
+  if (safe.completeness.transport !== 'complete' || safe.completeness.reasons?.includes('file-content-stream')) return undefined
   if (REDACTED_QUERY_RE.test(queryOf(safe.url))) return undefined
   const surface = opts.surface ?? safe.surface
   const target = opts.target ?? ('connection' in safe.target ? safe.target.connection : safe.target.site)
@@ -86,12 +88,12 @@ function schedulePersist(): void {
 }
 
 async function persistAsync(): Promise<void> {
-  if (persistInFlight || !cachePath || verifyOnlyMode || !dirty) return
+  if (persistInFlight || !cachePath || verifyOnlyMode || persistedGen >= dirtyGen) return
   persistInFlight = true
   const target = cachePath
   const epoch = persistEpoch
+  const snapGen = dirtyGen
   const payload = serializeCache(Date.now())
-  dirty = false
   const tmp = `${target}.tmp-${process.pid}-${++tmpSeq}`
   try {
     await mkdir(dirname(target), { recursive: true, mode: 0o700 })
@@ -102,12 +104,14 @@ async function persistAsync(): Promise<void> {
       return
     }
     await rename(tmp, target)
+    if (epoch === persistEpoch && cachePath === target) {
+      persistedGen = Math.max(persistedGen, snapGen)
+    }
   } catch {
-    dirty = true
     await rm(tmp, { force: true }).catch(() => {})
   } finally {
     persistInFlight = false
-    if (dirty && !verifyOnlyMode && cachePath) schedulePersist()
+    if (persistedGen < dirtyGen && !verifyOnlyMode && cachePath) schedulePersist()
   }
 }
 
@@ -123,7 +127,7 @@ function setEntry(key: string, entry: FastPathEntry, now: number): void {
     }
   }
   entries.set(key, entry)
-  dirty = true
+  dirtyGen++
   schedulePersist()
 }
 
@@ -216,7 +220,8 @@ function cancelPendingPersist(): void {
 export function loadExecPolicyCache(dataDir: string, opts?: { verifyOnly?: boolean }): void {
   cancelPendingPersist()
   entries.clear()
-  dirty = false
+  dirtyGen = 0
+  persistedGen = 0
   verifyOnlyMode = Boolean(opts?.verifyOnly)
   cachePath = dataDir ? join(dataDir, '.rf', 'execpolicy-cache.json') : undefined
   if (!cachePath || !existsSync(cachePath)) return
@@ -261,10 +266,10 @@ export function loadExecPolicyCache(dataDir: string, opts?: { verifyOnly?: boole
 
 export function flushExecPolicyCacheSync(): void {
   cancelPendingPersist()
-  if (!cachePath || verifyOnlyMode || !dirty) return
+  if (!cachePath || verifyOnlyMode || persistedGen >= dirtyGen) return
   mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 })
   replaceFile(cachePath, serializeCache(Date.now()))
-  dirty = false
+  persistedGen = dirtyGen
 }
 
 export function evictSeriesExecPolicyCache(seriesId: string): number {
@@ -279,7 +284,7 @@ export function evictSeriesExecPolicyCache(seriesId: string): number {
   }
   if (removed > 0) {
     persistEpoch++
-    dirty = true
+    dirtyGen++
     schedulePersist()
   }
   return removed
@@ -288,7 +293,8 @@ export function evictSeriesExecPolicyCache(seriesId: string): number {
 export function resetExecPolicyCacheForTests(): void {
   cancelPendingPersist()
   entries.clear()
-  dirty = false
+  dirtyGen = 0
+  persistedGen = 0
   cachePath = undefined
   verifyOnlyMode = false
 }

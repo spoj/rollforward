@@ -169,8 +169,33 @@ let customDeciderModel: string | undefined;
 let configDeciderModel: string | undefined;
 let configDecider: Decide | undefined;
 let stage2InFlight = 0;
+const stage2Waiters: Array<{ maxInFlight: number; wake: () => void }> = [];
 const pendingVerdicts = new Set<Promise<void>>();
 const runEntries = new WeakMap<CallRun, Entry>();
+
+function releaseStage2Slot() {
+  stage2InFlight--;
+  for (let i = 0; i < stage2Waiters.length; i++) {
+    if (stage2InFlight < stage2Waiters[i].maxInFlight) {
+      const [w] = stage2Waiters.splice(i, 1);
+      w.wake();
+      return;
+    }
+  }
+}
+
+export async function withStage2Slot<T>(fn: () => Promise<T>, maxInFlight?: number): Promise<T> {
+  const cap = Math.max(1, maxInFlight ?? loadExecPolicyConfig().decide?.maxInFlight ?? 4);
+  while (stage2InFlight >= cap) {
+    await new Promise<void>(wake => stage2Waiters.push({ maxInFlight: cap, wake }));
+  }
+  stage2InFlight++;
+  try {
+    return await fn();
+  } finally {
+    releaseStage2Slot();
+  }
+}
 
 export function setExecPolicyDecider(fn: Decide | undefined) {
   customDecider = fn;
@@ -204,6 +229,7 @@ export function configureExecPolicy(cfg: ExecPolicyConfig) {
     configDecider = createDecider(cfg.decide, {
       apiKey: () => serverKey() || process.env.OPENROUTER_FALLBACK_KEY || '',
       baseUrl: () => upstreams['openrouter.ai'] ?? 'https://openrouter.ai',
+      onResponse: (k, status, body) => keyOut(k, status, body, 'POST'),
     });
   } else {
     configDeciderModel = undefined;
@@ -218,18 +244,21 @@ function resolveDecider(cfg: ExecPolicyConfig): Decide | undefined {
   return configDecider;
 }
 
+function scrubForCap(item: string, budget: number): string {
+  let raw = item;
+  if (item.length > 65536) {
+    const ws = item.slice(budget + 512).search(/\s/);
+    raw = ws >= 0 ? item.slice(0, budget + 512 + ws) : item;
+  }
+  return scrubText(raw).text.trim();
+}
+
 function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): string[] {
   const recent = items.slice(-maxItems);
   const keptRev: string[] = [];
   let remaining = maxTotalChars;
   for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
-    const item = recent[i];
-    let raw = item;
-    if (item.length > 65536) {
-      const ws = item.slice(remaining + 512).search(/\s/);
-      raw = ws >= 0 ? item.slice(0, remaining + 512 + ws) : item;
-    }
-    const cleaned = scrubText(raw).text.trim();
+    const cleaned = scrubForCap(recent[i], remaining);
     if (!cleaned) continue;
     const clipped = cleaned.length > remaining ? cleaned.slice(0, remaining) : cleaned;
     keptRev.push(clipped);
@@ -238,12 +267,36 @@ function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): 
   return keptRev.reverse();
 }
 
+type SignedProposalItem = { proposal: string; note?: string };
+
+// Reserve space for the owner's qualifying signoff note before clipping a long proposal; omit rather than drop the owner's condition.
+function capSignedProposals(items: SignedProposalItem[], maxItems = 5, maxTotalChars = 1500): string[] {
+  const recent = items.slice(-maxItems);
+  const keptRev: string[] = [];
+  let remaining = maxTotalChars;
+  for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
+    const { proposal, note } = recent[i];
+    const cleanNote = note ? scrubForCap(note, remaining) : '';
+    const suffix = cleanNote ? ` [owner signoff: ${cleanNote}]` : '';
+    if (suffix.length >= remaining) continue;
+    const propBudget = remaining - suffix.length;
+    const cleanProp = scrubForCap(proposal, propBudget);
+    if (!cleanProp) continue;
+    const clippedProp = cleanProp.length > propBudget ? cleanProp.slice(0, propBudget) : cleanProp;
+    const combined = `${clippedProp}${suffix}`;
+    keptRev.push(combined);
+    remaining -= combined.length;
+  }
+  return keptRev.reverse();
+}
+
 // Strict owner-only provenance for Stage-2 judgment: reads seriesSettings() view (or run-captured autonomous)
 // and scans inst.log (bounded by uptoSeq), resetting at duplicate/authority boundaries. Never includes agent
 // comments, non-owner comments, owner notes (`note`/`informs`), pre-consent comments (missing `authorityEpoch`
-// when server-stamped with `authorityOwner`), mismatched-epoch entries, unapproved proposals, or working/process.md.
+// when server-stamped with `authorityOwner`), mismatched-epoch entries, unapproved proposals, legacy scoped
+// proposals (`execpolicy` field), or working/process.md.
 // The scan is kept per log, owner and epoch, and goes on from where it stopped, so each write reads only the entries since.
-type AuthorityScan = { idx: number; epoch?: number; proposals: Map<number, string>; ownerComments: string[]; signed: string[] };
+type AuthorityScan = { idx: number; epoch?: number; proposals: Map<number, string>; ownerComments: string[]; signed: SignedProposalItem[] };
 const authorityScans = new WeakMap<readonly Entry[], Map<string, AuthorityScan>>();
 export function instanceAuthorityContext(
   inst: Instance,
@@ -291,7 +344,7 @@ export function instanceAuthorityContext(
       if (!text) continue;
       if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
         st.ownerComments.push(text);
-      } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && matchesActiveEpoch(e)) {
+      } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && e.execpolicy === undefined && matchesActiveEpoch(e)) {
         st.proposals.set(e.seq, text);
       }
     } else if (
@@ -307,7 +360,7 @@ export function instanceAuthorityContext(
         const propText = st.proposals.get(e.on);
         if (propText) {
           const note = typeof e.text === 'string' ? e.text.trim() : '';
-          st.signed.push(note ? `${propText} [owner signoff: ${note}]` : propText);
+          st.signed.push(note ? { proposal: propText, note } : { proposal: propText });
         }
       }
     }
@@ -316,7 +369,7 @@ export function instanceAuthorityContext(
   return {
     autonomous,
     ownerInstructions: capScrubbedItems(st.ownerComments, 5, 1500),
-    signedProposals: capScrubbedItems(st.signed, 5, 1500),
+    signedProposals: capSignedProposals(st.signed, 5, 1500),
   };
 }
 
@@ -442,7 +495,7 @@ export function judgeLater(
       console.error('stage2 verdict:', e);
     })
     .finally(() => {
-      stage2InFlight--;
+      releaseStage2Slot();
       pendingVerdicts.delete(p);
     });
   pendingVerdicts.add(p);
@@ -1091,7 +1144,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             effectiveRaw = pr.prefix;
             bodyComplete = pr.eof;
             transport = pr.eof ? 'complete' : 'truncated';
-            if (!pr.eof) transportReasons = ['prefix-only'];
+            if (!pr.eof) {
+              transportReasons = c?.type === 'graph' && method === 'PUT' && lastSeg === 'content'
+                ? ['prefix-only', 'file-content-stream']
+                : ['prefix-only'];
+            }
           }
         }
         // Recheck run/authority/offer and service connection settings after awaiting streamed prefix/buffered body bytes.
@@ -1206,7 +1263,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             ...(bodyPreview !== undefined && { bodyPreview }),
           };
         };
-        const hit = decide && cacheKey && activeModel
+        // Enforce mode always evaluates live Stage 2 (fast-path cache is observe/shadow telemetry until instance+payload keyed).
+        const hit = effectiveMode !== 'enforce' && decide && cacheKey && activeModel
           ? lookupFastPath(cacheKey, activeModel, decision.decisionId)
           : undefined;
         if (hit) {

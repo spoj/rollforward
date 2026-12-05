@@ -566,3 +566,27 @@ test('server.ts loads cache, excludes it from .rf-backups, evicts on authority b
   assert.equal(codeVo, 0)
   assert.equal(readFileSync(cachePath, 'utf8'), beforeVerifyRaw, '--verify-only must not mutate execpolicy-cache.json')
 })
+
+test('flushExecPolicyCacheSync persists a deny even if a debounced write was mid-flight (S1-12 / S4-03)', () => {
+  const dir = makeTmp()
+  loadExecPolicyCache(dir)
+  const key = buildFastPathKey({
+    seriesId: 's-race',
+    authorityEpoch: 1,
+    safe: makeSafe(),
+    projHash: '0123456789abcdef',
+  })!
+  const t0 = Date.now()
+  for (let i = 0; i < 6; i++) {
+    recordFastPathVerdict(key, { action: 'allow', reason: 'ok', model: 'typesafe/jev-1.14', payloadSensitive: 0.05 }, `w-${i}`, t0)
+  }
+  flushExecPolicyCacheSync()
+  assert.ok(lookupFastPath(key, 'typesafe/jev-1.14', '00000001-warm', t0))
+
+  // Deny invalidates in memory; immediate sync flush must overwrite the disk allow
+  recordFastPathVerdict(key, { action: 'deny', reason: 'drift', model: 'typesafe/jev-1.14', payloadSensitive: 0.9 }, 'd-1', t0 + 10)
+  flushExecPolicyCacheSync()
+
+  loadExecPolicyCache(dir)
+  assert.equal(lookupFastPath(key, 'typesafe/jev-1.14', '00000001-reloaded', t0 + 20), undefined, 'reloaded cache must not resurrect denied allow')
+})
