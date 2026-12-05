@@ -20,7 +20,7 @@ import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, isVerdictReuseEligible, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
-import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, scrubFreeTextSecrets, scrubText } from './redact.ts';
+import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubFreeTextSecrets, scrubText } from './redact.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
 // throwaway container per session, driven over CDP, whose proxy keeps to a website's hosts and logs every request. A website login is
@@ -1820,7 +1820,7 @@ export async function judgeBrowserSession(
                   if (!explicitDecide) defaultBrowserDecideModel = verdict.model;
                 }
                 const liveNowModel = resolvePinnedModel();
-                if (!callModel || !liveNowModel || callModel === liveNowModel) {
+                if (!callModel || callModel === liveNowModel) {
                   recordFastPathVerdict(cacheKey, recordedVerdict, decision.decisionId);
                 }
                 const usedModel = recordedVerdict.model ?? callModel ?? activeModel;
@@ -1955,7 +1955,12 @@ function pumpBrowserJudgeQueue() {
         return;
       }
       await judgeBrowserSession(inst, manifest, { decide: job.decide });
-      browserJudgeFailedThisPass.delete(key);
+      if (existsSync(policyPendingPathOf(inst.id, job.sessionId))) {
+        // Missing/tampered audit left marker unresolved; defer for this refill pass so healthy overflow jobs still run.
+        browserJudgeFailedThisPass.add(key);
+      } else {
+        browserJudgeFailedThisPass.delete(key);
+      }
     })()
       .catch(e => {
         browserJudgeFailedThisPass.add(key);
@@ -2359,7 +2364,8 @@ export function readBrowserAuditShot(inst: Instance, sessionId: string, seq: num
   if (!shot) throw new HttpError(404, 'no such browser audit screenshot');
   const expected = manifest.artifacts[shot.file] ?? shot.sha256;
   const res = readVerifiedWorkspaceFile(inst.dir, shot.file, expected, MAX_AUDIT_SHOT_BYTES);
-  if (res.status === 'missing' || res.status === 'io_error') throw new HttpError(404, 'screenshot file missing');
+  if (res.status === 'io_error') throw new HttpError(500, 'failed reading browser audit screenshot');
+  if (res.status === 'missing') throw new HttpError(404, 'screenshot file missing');
   if (res.status === 'tampered' || !res.buf) throw new HttpError(409, 'screenshot integrity check failed');
   return res.buf;
 }
@@ -3458,10 +3464,18 @@ export async function keepAlive(now?: Date) {
         }
         if (!current()) return;
         const after = logins(email).find(l => l.id === login.id)!, at = new URL(shown.url);
-        const hitLogoutNav = closeLog.some(e => e && !e.blocked && e.dispatch !== 'not_dispatched' && (
+        const hitLogoutNav = closeLog.some(e => e && !e.blocked && e.dispatch !== 'not_dispatched' && e.dispatch !== 'unknown' && (
           e.logoutNav === true ||
-          (typeof e.url === 'string' && (!e.dest || e.dest === 'document') && isLogoutPath(e.url))
+          (!(typeof e.extractorV === 'number' && e.extractorV >= 2) && typeof e.url === 'string' && (!e.dest || e.dest === 'document') && isLogoutPath(e.url))
         ));
+        const shownSan = isLogoutUrl(shown.url) ? sanitizeUrl(shown.url).url : '';
+        const shownWasProxyBlocked = Boolean(shownSan) && at.origin === page.origin && !shown.password && !hitLogoutNav &&
+          closeLog.some(e => e && Boolean(e.blocked) && e.dispatch === 'not_dispatched' && (!e.dest || e.dest === 'document') && typeof e.url === 'string' && e.url === shownSan) &&
+          !closeLog.some(e => e && !e.blocked && e.dispatch !== 'not_dispatched' && typeof e.url === 'string' && e.url === shownSan);
+        if (shownWasProxyBlocked) {
+          nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
+          return;
+        }
         const pageOver = shown.password || at.origin !== page.origin || isLogoutUrl(shown.url) || hitLogoutNav;
         if (!pageOver && state == null) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));

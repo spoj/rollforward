@@ -27,22 +27,32 @@ export function replaceReadOnly(path: string, data: string | Buffer) {
 export function openFileDetailed(base: string, rel: string): { fd?: number; retryableError?: NodeJS.ErrnoException } {
   if (!rel || rel.startsWith('/') || rel.includes('\\') || normalize(rel) !== rel || rel.split('/').includes('..')) return {};
   const path = join(base, rel);
+  let fd: number | undefined;
   try {
     if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return {};
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    if (fstatSync(fd).isFile() && readlinkSync(`/proc/self/fd/${fd}`) === join(realpathSync(base), rel)) return { fd };
-    closeSync(fd);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (fstatSync(fd).isFile() && readlinkSync(`/proc/self/fd/${fd}`) === join(realpathSync(base), rel)) {
+      const out = fd;
+      fd = undefined;
+      return { fd: out };
+    }
     return {};
   } catch (e) {
     const err = e as NodeJS.ErrnoException;
     if (err.code === 'EACCES' || err.code === 'EIO' || err.code === 'EMFILE' || err.code === 'ENFILE') return { retryableError: err };
     if (!['ELOOP', 'ENAMETOOLONG', 'ENOENT', 'ENOTDIR'].includes(err.code!)) throw e;
     return {};
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
   }
 }
 
 export function openFile(base: string, rel: string): number | undefined {
-  return openFileDetailed(base, rel).fd;
+  const res = openFileDetailed(base, rel);
+  if (res.retryableError && res.retryableError.code !== 'EACCES') throw res.retryableError;
+  return res.fd;
 }
 
 export function readFile(base: string, rel: string): string | undefined {

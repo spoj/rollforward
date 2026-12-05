@@ -839,4 +839,10 @@ test('Round 3 website hardening: raw/fragment/nested URL validation, omitted all
   } finally {
     deleteStatus = 200;
   }
+
+  // Round 5: Salesforce frontdoor.jsp?sid=... session link is rejected as credential-bearing
+  await assert.rejects(
+    addSite(email, 'sf-sid', 'https://acme.my.salesforce.com/secur/frontdoor.jsp?sid=00D000000000001!AQ0AQSecretSidToken'),
+    { status: 400, message: /credential or token/ },
+  );
 });

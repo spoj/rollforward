@@ -1788,6 +1788,85 @@ test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overfl
         }
       }
     }
+
+    // 11. Round 5: 66 missing-artifact markers in overflow do NOT starve a healthy marker (zzz-healthy)
+    const missingIds: string[] = [];
+    for (let i = 0; i < 66; i++) {
+      const sid = `aa-missing-${String(i).padStart(2, '0')}`;
+      missingIds.push(sid);
+      const m = writeSessionManifest(inst, sid, [makeEntry(1, `/api/miss/${i}`)]);
+      rmSync(join(inst.dir, m.file), { force: true });
+      writeFileSync(join(mDir, `${sid}.policy.pending`), '');
+    }
+    const healthyOverflowSid = 'zz-healthy-overflow';
+    writeSessionManifest(inst, healthyOverflowSid, [makeEntry(1, '/api/healthy-overflow/1')]);
+    writeFileSync(join(mDir, `${healthyOverflowSid}.policy.pending`), '');
+    try {
+      resumePendingBrowserJudgments();
+      await drainBrowserJudgments(5_000);
+      assert.equal(existsSync(join(mDir, `${healthyOverflowSid}.policy.json`)), true, 'healthy overflow marker must complete despite 66 missing-artifact markers');
+      assert.equal(existsSync(join(mDir, `${healthyOverflowSid}.policy.pending`)), false);
+    } finally {
+      for (const sid of [...missingIds, healthyOverflowSid]) {
+        rmSync(join(mDir, `${sid}.json`), { force: true });
+        rmSync(join(mDir, `${sid}.policy.pending`), { force: true });
+        rmSync(join(mDir, `${sid}.policy.json`), { force: true });
+      }
+    }
+
+    // 12. Round 5: late Model-A completion after Stage-2 is DISABLED mid-call does NOT erase Model-B's deny
+    resetExecPolicyCacheForTests();
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-a', deadlineMs: 5000, maxInFlight: 2 } }));
+    reloadExecPolicyConfig({ strict: true });
+    const eDis = makeEntry(1, '/api/late-disable/1');
+    const disProjHash = computeProjectionHash(eDis as any);
+    const disCk = buildFastPathKey({ seriesId: inst.seriesId, authorityEpoch: runAuth?.epoch, surface: 'browser', target: 'erp', safe: eDis as any, projHash: disProjHash })!;
+    let releaseDisA!: () => void;
+    const gateDisA = new Promise<void>(ok => { releaseDisA = ok; });
+    const disManifest = writeSessionManifest(inst, 'late-disable-a', [eDis]);
+    const disRun = judgeBrowserSession(inst, disManifest, {
+      decide: async () => { await gateDisA; return { action: 'allow', reason: 'late-a', payloadSensitive: 0.05 }; },
+    });
+    await new Promise(ok => setTimeout(ok, 20));
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-b', deadlineMs: 5000, maxInFlight: 2 } }));
+    reloadExecPolicyConfig({ strict: true });
+    recordFastPathVerdict(disCk, { action: 'deny', reason: 'b-deny', model: 'model-b', payloadSensitive: 0.9 }, 'b-deny-dis');
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe' })); // disable Stage 2 before Model-A settles
+    reloadExecPolicyConfig({ strict: true });
+    releaseDisA();
+    await disRun;
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-b', deadlineMs: 5000, maxInFlight: 2 } }));
+    reloadExecPolicyConfig({ strict: true });
+    for (let i = 0; i < 6; i++) {
+      recordFastPathVerdict(disCk, { action: 'allow', reason: 'b-ok', model: 'model-b', payloadSensitive: 0.05 }, `b-ok-dis-${i}`);
+    }
+    assert.equal(lookupFastPath(disCk, 'model-b', '00000001-0000-4000-8000-000000000199'), undefined, 'late Model-A allow after Stage-2 disable must not erase Model-B deny');
+
+    // 13. Round 5: readBrowserAuditShot returns 500 (not 404) on io_error (unreadable file)
+    if (process.getuid?.() !== 0) {
+      const shotRel = 'browser/r5-ioerr-shot.png';
+      const shotAbs = join(inst.dir, shotRel);
+      mkdirSync(join(inst.dir, 'browser'), { recursive: true });
+      const shotBuf = Buffer.from('fake-png-bytes');
+      writeFileSync(shotAbs, shotBuf);
+      const shotSha = createHash('sha256').update(shotBuf).digest('hex');
+      const shotManifest = writeSessionManifest(inst, 'r5-shot-ioerr', [makeEntry(1, '/api/shot-io/1')]);
+      shotManifest.shots = [{ seq: 1, file: shotRel, sha256: shotSha, bytes: shotBuf.length, t: '2026-12-05T00:00:00Z' }];
+      shotManifest.artifacts[shotRel] = shotSha;
+      writeFileSync(join(mDir, `${shotManifest.sessionId}.json`), JSON.stringify(shotManifest));
+      chmodSync(shotAbs, 0o000);
+      try {
+        assert.throws(
+          () => readBrowserAuditShot(inst, shotManifest.sessionId, 1),
+          (e: any) => e?.status === 500,
+          'unreadable screenshot must throw HTTP 500, not 404',
+        );
+      } finally {
+        chmodSync(shotAbs, 0o600);
+        rmSync(shotAbs, { force: true });
+        rmSync(join(mDir, `${shotManifest.sessionId}.json`), { force: true });
+      }
+    }
   } finally {
     setBrowserDecide(undefined);
     rmSync(cfgPath, { force: true });

@@ -2025,6 +2025,36 @@ test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified si
       await sendViaProxy(runCap, 'erp.rf.internal', 'POST', '/AP/cap/3', { 'content-type': 'application/json' }, '{"x":3}');
       await drainVerdicts();
       assert.equal(liveCalls, callsBeforeDisable, 'disabled decider makes zero provider calls');
+
+      // 4. Round 5: owner authority scrubs JSON-in-array & XML body secrets, and omits escaped-quote / inner-brace / unterminated-PEM signoff ambiguity
+      const r5AuthInst = {
+        id: 'r5-auth',
+        seriesId: 's-r5',
+        log: [
+          { seq: 1, at, by: ALICE, op: 'comment', text: 'Array ["{\\"password\\":\\"ArrOwnerPw99\\"}"] and <entry key="password">XmlOwnerPw99</entry>' },
+          { seq: 2, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Wire funds.' },
+          { seq: 3, at, by: ALICE, op: 'signoff', on: 2, text: 'Approved. password="abc\\" only after CFO review.' },
+          { seq: 4, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Post ledger.' },
+          { seq: 5, at, by: ALICE, op: 'signoff', on: 4, text: 'Approved. {"password": {"inner": {"a": 1} only after CFO review.' },
+          { seq: 6, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Close period.' },
+          { seq: 7, at, by: ALICE, op: 'signoff', on: 6, text: 'Approved. -----BEGIN PRIVATE KEY-----\nMIIE_ONLY_AFTER_CFO' },
+          { seq: 8, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Send receipt.' },
+          { seq: 9, at, by: ALICE, op: 'signoff', on: 8, text: 'Approved for Q4.' },
+        ],
+      } as unknown as Instance;
+      const r5Ctx = instanceAuthorityContext(r5AuthInst, ALICE, { autonomous: false });
+      assert.equal(JSON.stringify(r5Ctx).includes('ArrOwnerPw99'), false);
+      assert.equal(JSON.stringify(r5Ctx).includes('XmlOwnerPw99'), false);
+      assert.equal(JSON.stringify(r5Ctx).includes('MIIE_ONLY_AFTER_CFO'), false);
+      assert.deepEqual(r5Ctx.signedProposals, ['Send receipt. [owner signoff: Approved for Q4.]'], 'all three ambiguous unterminated redactions must omit their signed proposals while keeping clean signoffs');
+
+      // 5. Round 5: quoted JSON query containing '?' and Salesforce ?sid=... are redacted in API call logs
+      const { run: runQ, entries: qEntries } = makeRun(['erp:AP/']);
+      const quotedJsonQ = encodeURIComponent(JSON.stringify(JSON.stringify({ password: 'QuotedQueryPw99', q: 'ok?' })));
+      await sendViaProxy(runQ, 'erp.rf.internal', 'GET', `/AP/items?payload=${quotedJsonQ}&sid=00D000000000001!SecretSid99`, {});
+      const qCall = qEntries.findLast(e => e.op === 'call')!;
+      assert.equal(String(qCall.path).includes('QuotedQueryPw99'), false);
+      assert.equal(String(qCall.path).includes('SecretSid99'), false);
     } finally {
       mockSrv.close();
       if (origOpenRouter === undefined) delete upstreams['openrouter.ai']; else upstreams['openrouter.ai'] = origOpenRouter;

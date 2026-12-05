@@ -206,4 +206,27 @@ test('Round 3 keepAlive hardening: state:null schedules 2m failure retry, logout
   shown = { url: 'https://e1.synthetic.test/jde/home', password: false };
   await keepAlive(new Date(at));
   assert.equal(logins(pBlocked).find(l => l.id === 'web:e1')!.expired, undefined, 'blocked/not_dispatched logout must not expire healthy login');
+
+  // 6. Round 5: v2 missing-dest non-navigation logout (no logoutNav), dispatch:'unknown', and proxy-blocked final logout page all preserve healthy login
+  const [pCors, pUnknown, pBlockedFinal] = people('r5ka', 3);
+  keeping([pCors, pUnknown, pBlockedFinal], at);
+  closeStateOverride = { cookies: [{ domain: 'e1.synthetic.test', name: 'sid', value: 'ok' }], origins: [] };
+
+  closeLogOverride = [{ method: 'GET', url: 'https://e1.synthetic.test/logout', status: 200, extractorV: 2 }];
+  shown = { url: 'https://e1.synthetic.test/jde/home', password: false };
+  await keepAlive(new Date(at));
+  assert.equal(logins(pCors).find(l => l.id === 'web:e1')!.expired, undefined, 'v2 entry without logoutNav must not expire via missing-dest fallback');
+
+  // Re-arm pUnknown & pBlockedFinal at future time so each gets its own closeLogOverride
+  const at2 = '2027-01-01T00:20:00Z';
+  closeLogOverride = [{ method: 'GET', url: 'https://e1.synthetic.test/logout', status: 0, dest: 'document', dispatch: 'unknown', logoutNav: true }];
+  shown = { url: 'https://e1.synthetic.test/jde/home', password: false };
+  await keepAlive(new Date(at2));
+  assert.equal(logins(pUnknown).find(l => l.id === 'web:e1')!.expired, undefined, 'dispatch:unknown must not expire healthy login');
+
+  const at3 = '2027-01-01T00:40:00Z';
+  closeLogOverride = [{ method: 'GET', url: 'https://e1.synthetic.test/logout', status: 403, dest: 'document', blocked: 'blocked by policy', dispatch: 'not_dispatched' }];
+  shown = { url: 'https://e1.synthetic.test/logout', password: false };
+  await keepAlive(new Date(at3));
+  assert.equal(logins(pBlockedFinal).find(l => l.id === 'web:e1')!.expired, undefined, 'proxy-blocked same-origin final logout page must not expire healthy login');
 });
