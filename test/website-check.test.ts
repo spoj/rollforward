@@ -369,7 +369,7 @@ test('expired sign-ins cannot save, and every manual host allowance requires an 
   await assert.rejects(endSignIn(email, gone, true), (e: any) => e.status === 410);
   assert.equal(logins(email).some(l => l.id === 'web:expired'), false);
   await assert.rejects(allowHost({ email, role: 'user' } as never, 'expired', 'cdn.company.test'), (e: any) => e.status === 403);
-  await allowHost({ email: 'admin@company.test', role: 'admin' } as never, 'expired', '10.3.4.5', email);
+  await allowHost({ email: 'admin@company.test', role: 'admin' } as never, 'expired', '10.3.4.5', email, undefined, undefined, { confirmInternal: true });
   assert.equal(websitesOf(email).expired.checks!['10.3.4.5'].verdict, 'pass');
   assert.deepEqual(websitesOf(email).expired.hosts, ['10.3.4.5']);
 });
@@ -763,4 +763,79 @@ test('Round 2 browser hardening: matrix/fragment URL creds, JDE jdeLogout & /doc
     allowHost(me, 'docguide', '10.9.8.7', email, undefined, siteIdentity(websitesOf(email).docguide), { confirmInternal: false }),
     { status: 409, message: /internal address/ },
   );
+});
+
+test('Round 3 website hardening: raw/fragment/nested URL validation, omitted allowInternal refusal, raw-empty undecided check, post-expiry /log, and terminal close error 410', async () => {
+  const { siteIdentity } = await import('../src/browsers.ts');
+  const { letIn } = await import('../src/connections.ts');
+  const me: Me = { email, name: 'Alice', role: 'admin', groups: [] };
+
+  // 1. Stored URL validation rejects fragment matrix params, dot-segment obfuscation, nested callback tokens, PHPSESSID, and cookieless session paths — while preserving benign hash routes
+  await assert.rejects(addSite(email, 'r3frag', 'https://erp.company.test/app#/view;jsessionid=FIXTURE?tab=home'), { status: 400 });
+  await assert.rejects(addSite(email, 'r3dot', 'https://erp.company.test/app;jsessionid=FIXTURE/../home'), { status: 400 });
+  await assert.rejects(addSite(email, 'r3nest', 'https://erp.company.test/app?returnTo=%2Fcallback%3Fcode%3DFIXTURE'), { status: 400 });
+  await assert.rejects(addSite(email, 'r3php', 'https://erp.company.test/app?PHPSESSID=abc123def456ghi789jkl012mn'), { status: 400 });
+  await assert.rejects(addSite(email, 'r3cook', 'https://erp.company.test/(S(lit3py55t21z5v55vlm25s55))/login.aspx'), { status: 400 });
+  await addSite(email, 'r3ok', 'https://erp.company.test/app#/dashboard?tab=home');
+  await assert.rejects(setSite(me, 'r3ok', { keepalive: '/app;jsessionid=FIXTURE/../home' }), { status: 400 });
+  await assert.rejects(setSite(me, 'r3ok', { keepalive: '/app#/view;jsessionid=FIXTURE?tab=home' }), { status: 400 });
+  await assert.rejects(setSite(me, 'r3ok', { keepalive: '/logout.xhtml' }), { status: 400 });
+  await assert.rejects(setSite(me, 'r3ok', { keepalive: '/app#/account%2Flogout' }), { status: 400 });
+  await setSite(me, 'r3ok', { keepalive: '/home?view=aboutLogout' });
+
+  // 2. Omitting allowInternal (confirmInternal undefined) MUST reject new internal host with 409 and write neither websites.json nor internal.json
+  changeWebsite(email, 'r3ok', { checks: { '10.9.8.55': { verdict: 'high', why: 'High risk' } } });
+  await assert.rejects(
+    allowHost(me, 'r3ok', '10.9.8.55', email, undefined, siteIdentity(websitesOf(email).r3ok)),
+    { status: 409, message: /resolves to an internal address/ },
+  );
+  assert.equal(websitesOf(email).r3ok.hosts.includes('10.9.8.55'), false);
+  assert.equal(Boolean(letIn()['10.9.8.55']), false);
+
+  // 3. Raw-empty jar { cookies: [], origins: [] } with undecided SSO host still kicks off checkWebsite before throwing 422
+  await addSite(email, 'r3rawempty', 'https://erp.company.test/login');
+  log = [
+    { method: 'GET', url: 'https://erp.company.test/login', status: 302, dest: 'document', live: true },
+    { method: 'GET', url: 'https://idp.partner.test/oauth', status: 200, dest: 'document', live: true },
+  ];
+  state = { cookies: [], origins: [] };
+  const rawEmptyId = await startSignIn(email, 'r3rawempty', '');
+  await assert.rejects(endSignIn(email, rawEmptyId, true), (e: any) => e.status === 422 && /host checks have started/.test(e.message));
+  assert.equal(logins(email).some(l => l.id === 'web:r3rawempty'), false);
+  for (let i = 0; i < 60 && isCheckingWebsite(email, 'r3rawempty'); i++) await new Promise(ok => setTimeout(ok, 10));
+  assert.ok(websitesOf(email).r3rawempty.checks?.['idp.partner.test'], 'raw-empty capture still checked undecided SSO host');
+
+  // 4. Slow /log settling AFTER expiry with empty non-live log returns 410 and drops sign-in mapping
+  const prevS = process.env.RF_SIGNIN_S, prevGrace = process.env.RF_SIGNIN_SWEEP_GRACE_MS;
+  process.env.RF_SIGNIN_S = '0.03';
+  process.env.RF_SIGNIN_SWEEP_GRACE_MS = '10';
+  try {
+    await addSite(email, 'r3slowlog', 'https://erp.company.test/login');
+    log = [{ method: 'GET', url: 'https://erp.company.test/login', status: 200, dest: 'document' }]; // no live:true
+    let releaseLog!: () => void;
+    logGate = new Promise<void>(ok => { releaseLog = ok; });
+    const slowId = await startSignIn(email, 'r3slowlog', '');
+    const saving = endSignIn(email, slowId, true);
+    await new Promise(ok => setTimeout(ok, 80)); // past both expires and grace sweep
+    releaseLog();
+    await assert.rejects(saving, { status: 410 });
+    assert.equal(isSignIn(email, slowId), false, 'expired slow /log must drop sign-in mapping');
+  } finally {
+    logGate = undefined;
+    if (prevS === undefined) delete process.env.RF_SIGNIN_S; else process.env.RF_SIGNIN_S = prevS;
+    if (prevGrace === undefined) delete process.env.RF_SIGNIN_SWEEP_GRACE_MS; else process.env.RF_SIGNIN_SWEEP_GRACE_MS = prevGrace;
+  }
+
+  // 5. Close error after sign-in consumption returns terminal 410 (not retryable 502)
+  await addSite(email, 'r3closeerr', 'https://erp.company.test/login');
+  log = [{ method: 'GET', url: 'https://erp.company.test/login', status: 200, dest: 'document', live: true }];
+  state = { cookies: [{ domain: 'erp.company.test', name: 'sid', value: 'ok' }], origins: [] };
+  const closeErrId = await startSignIn(email, 'r3closeerr', '');
+  deleteStatus = 502;
+  try {
+    await assert.rejects(endSignIn(email, closeErrId, true), (e: any) => e.status === 410 && /could not be closed cleanly/.test(e.message));
+    assert.equal(isSignIn(email, closeErrId), false);
+  } finally {
+    deleteStatus = 200;
+  }
 });

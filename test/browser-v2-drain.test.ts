@@ -1523,3 +1523,192 @@ test('S4-01 + S4-04 + Sol S1-09: legacy non-v2 journal survives failed ack witho
     reloadExecPolicyConfig({ strict: true });
   }
 });
+
+test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overflow drain, EACCES/EIO preservation, legacy published marker, and unregistered try instance', async () => {
+  const { chmodSync } = await import('node:fs');
+  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
+  const { lookupFastPath, buildFastPathKey, recordFastPathVerdict, resetExecPolicyCacheForTests } = await import('../src/execpolicy-cache.ts');
+  const { hasPendingBrowserRecovery, resumePendingBrowserJudgments } = await import('../src/browsers.ts');
+  const cfgPath = join(rfDir(), 'execpolicy.json');
+  const inst = makeInst('r3-recovery');
+  mkdirSync(join(inst.dir, 'browser'), { recursive: true });
+  const mDir = join(rfDir(), 'browser-manifests', inst.id);
+  mkdirSync(mDir, { recursive: true });
+
+  const makeEntry = (n: number, path: string) => ({
+    n, t: `2026-12-05T00:00:0${n % 10}Z`, descV: 1, redactV: 1, extractorV: 1, surface: 'browser' as const,
+    target: { site: 'erp' }, seq: n, kind: 'http' as const, scheme: 'https' as const, authority: 'erp.test',
+    path, url: `https://erp.test${path}`, method: 'POST', effectiveMethod: 'POST', methodSource: 'wire' as const,
+    isWrite: true, reqType: 'application/json', bodyShape: { ok: 'boolean' },
+    prefixBytes: 11, bodyComplete: true, decodeComplete: true,
+    completeness: { transport: 'complete' as const, decode: 'complete' as const, extract: 'complete' as const },
+    actions: [{ family: 'rest', op: 'rest:POST', resource: path, coverage: 'complete' as const }],
+    status: 200, dispatch: 'dispatched',
+  });
+
+  const writeSessionManifest = (targetInst: any, sessionId: string, entries: any[]) => {
+    const rel = `browser/run 1 ${sessionId}.jsonl`;
+    const raw = entries.map(e => JSON.stringify(e) + '\n').join('');
+    mkdirSync(join(targetInst.dir, 'browser'), { recursive: true });
+    writeFileSync(join(targetInst.dir, rel), raw);
+    const manifest = {
+      version: 1 as const, sessionId, openId: sessionId, inst: targetInst.id, run: 1, site: 'erp', openIndex: 1,
+      email: ALICE, file: rel, descV: 1, redactV: 1, extractorV: 1, sealedAt: '2026-12-05T00:00:10Z',
+      finalCursors: { log: entries.length, cdp: 0, shot: 0 },
+      gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
+      artifacts: { [rel]: createHash('sha256').update(raw).digest('hex') }, shots: [],
+    };
+    const dir = join(rfDir(), 'browser-manifests', targetInst.id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${sessionId}.json`), JSON.stringify(manifest));
+    return manifest;
+  };
+
+  try {
+    // 1. Model reload during in-flight browser Stage-2 call does NOT credit Model B or reuse Model A via seenByProjHash
+    resetExecPolicyCacheForTests();
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-a', deadlineMs: 5000, maxInFlight: 2 } }));
+    reloadExecPolicyConfig({ strict: true });
+    const e1 = makeEntry(1, '/api/reload/1');
+    const e2 = makeEntry(2, '/api/reload/2');
+    const { computeProjectionHash } = await import('../src/execpolicy.ts');
+    const projHash = computeProjectionHash(e1 as any);
+    const runAuth = inst.log.findLast(e => e.op === 'run' && e.run === 1)?.authority as { epoch?: number } | undefined;
+    const ck = buildFastPathKey({ seriesId: inst.seriesId, authorityEpoch: runAuth?.epoch, surface: 'browser', target: 'erp', safe: e1 as any, projHash });
+    assert.ok(ck);
+    for (let i = 0; i < 5; i++) {
+      recordFastPathVerdict(ck, { action: 'allow', reason: 'pre-b', model: 'model-b', payloadSensitive: 0.05 }, `pre-b-${i}`);
+    }
+    const reloadManifest = writeSessionManifest(inst, 'reload-iso', [e1, e2]);
+    let callCount = 0;
+    let releaseA!: () => void;
+    const gateA = new Promise<void>(ok => { releaseA = ok; });
+    const seenModels: string[] = [];
+    const dec = async () => {
+      callCount++;
+      if (callCount === 1) {
+        seenModels.push('model-a');
+        await gateA;
+        return { action: 'allow' as const, reason: 'from-a', payloadSensitive: 0.05 };
+      }
+      seenModels.push('model-b');
+      return { action: 'allow' as const, reason: 'from-b', payloadSensitive: 0.9 };
+    };
+    const running = judgeBrowserSession(inst, reloadManifest, { decide: dec });
+    await new Promise(ok => setTimeout(ok, 20));
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-b', deadlineMs: 5000, maxInFlight: 2 } }));
+    reloadExecPolicyConfig({ strict: true });
+    releaseA();
+    await running;
+    assert.deepEqual(seenModels, ['model-a', 'model-b'], 'second write must call model-b live instead of reusing model-a');
+    assert.equal(lookupFastPath(ck, 'model-b', '00000001-0000-4000-8000-000000000001'), undefined, 'model-a allow must not have pushed model-b over fast-path threshold');
+
+    // 2. Queue overflow (>64 pending markers): returns 66 admitted, then drains ALL 67 to completion once workers finish
+    let releaseWorkers!: () => void;
+    const workerGate = new Promise<void>(ok => { releaseWorkers = ok; });
+    let holdFirstTwo = 0;
+    setBrowserDecide(async () => {
+      if (holdFirstTwo < 2) { holdFirstTwo++; await workerGate; }
+      return { action: 'allow', reason: 'ok', model: 'model-b', payloadSensitive: 0.9 };
+    });
+    for (let i = 0; i < 67; i++) {
+      writeSessionManifest(inst, `ovf-${i}`, [makeEntry(1, `/api/ovf/${i}`)]);
+      writeFileSync(join(mDir, `ovf-${i}.policy.pending`), '');
+    }
+    const admitted = resumePendingBrowserJudgments();
+    assert.equal(admitted, 66, 'only 2 running + 64 queued admitted initially');
+    releaseWorkers();
+    await drainBrowserJudgments(10_000);
+    for (let i = 0; i < 67; i++) {
+      assert.equal(existsSync(join(mDir, `ovf-${i}.policy.json`)), true, `ovf-${i} sidecar written`);
+      assert.equal(existsSync(join(mDir, `ovf-${i}.policy.pending`)), false, `ovf-${i} pending cleared`);
+    }
+
+    // 3. Unreadable manifest file retains .policy.pending and sets hasPendingBrowserRecovery; restoring recovers cleanly
+    const ioManifest = writeSessionManifest(inst, 'io-err', [makeEntry(1, '/api/io/1')]);
+    const ioFile = join(mDir, `${ioManifest.sessionId}.json`);
+    const ioPending = join(mDir, `${ioManifest.sessionId}.policy.pending`);
+    writeFileSync(ioPending, '');
+    chmodSync(ioFile, 0o000);
+    try {
+      resumePendingBrowserJudgments();
+      await drainBrowserJudgments(5_000);
+      if (process.getuid?.() !== 0) {
+        assert.equal(existsSync(ioPending), true, 'unreadable manifest must retain .policy.pending');
+        assert.equal(hasPendingBrowserRecovery(), true);
+      }
+    } finally {
+      chmodSync(ioFile, 0o600);
+    }
+    resumePendingBrowserJudgments();
+    await drainBrowserJudgments(5_000);
+    assert.equal(existsSync(join(mDir, `${ioManifest.sessionId}.policy.json`)), true);
+    assert.equal(existsSync(ioPending), false);
+
+    // 4. Unreadable per-instance manifest directory does NOT crash startup recovery and still recovers sibling instance
+    const blockedInst = makeInst('r3-blocked-dir');
+    const blockedDir = join(rfDir(), 'browser-manifests', blockedInst.id);
+    mkdirSync(blockedDir, { recursive: true });
+    writeSessionManifest(inst, 'sib-ok', [makeEntry(1, '/api/sib/1')]);
+    writeFileSync(join(mDir, 'sib-ok.policy.pending'), '');
+    chmodSync(blockedDir, 0o000);
+    try {
+      const n = resumePendingBrowserJudgments();
+      assert.ok(n >= 1, 'sibling instance recovered despite unreadable directory');
+      if (process.getuid?.() !== 0) assert.equal(hasPendingBrowserRecovery(), true);
+      await drainBrowserJudgments(5_000);
+      assert.equal(existsSync(join(mDir, 'sib-ok.policy.json')), true);
+    } finally {
+      chmodSync(blockedDir, 0o700);
+    }
+    resumePendingBrowserJudgments();
+    assert.equal(hasPendingBrowserRecovery(), false);
+
+    // 5. Legacy v0.13.14 phase:'published' journal entry without .policy.pending creates marker BEFORE forgetting journal
+    const legManifest = writeSessionManifest(inst, 'leg-pub-1', [makeEntry(1, '/api/leg/1')]);
+    rmSync(join(rfDir(), 'browsers.json'), { force: true });
+    writeFileSync(join(rfDir(), 'browsers.json'), JSON.stringify({
+      'leg-pub-1': {
+        inst: inst.id, run: 1, site: 'erp', email: ALICE, since: '', writeback: false,
+        file: legManifest.file, generation: 0, auditV2: true, phase: 'published',
+      },
+    }));
+    let sawPendingBeforeSidecar = false;
+    setBrowserDecide(async () => {
+      sawPendingBeforeSidecar = existsSync(join(mDir, 'leg-pub-1.policy.pending'));
+      return { action: 'allow', reason: 'leg', model: 'model-b', payloadSensitive: 0.9 };
+    });
+    const r = await reap();
+    await r.closed;
+    await drainBrowserJudgments(5_000);
+    assert.equal(sawPendingBeforeSidecar, true, 'legacy published session created .policy.pending before sidecar evaluation');
+    assert.equal(existsSync(join(mDir, 'leg-pub-1.policy.json')), true);
+    assert.equal(existsSync(join(mDir, 'leg-pub-1.policy.pending')), false);
+
+    // 6. Unregistered stand-in instance (cli.ts try) still evaluates sidecar via instRef and drains cleanly
+    const tryDir = mkdtempSync(join(tmpdir(), 'rf-try-inst-'));
+    try {
+      const tryInst: any = {
+        id: 'try', seriesId: '', label: 'try', dir: tryDir,
+        log: [
+          { seq: 1, op: 'create', by: ALICE },
+          { seq: 2, op: 'run', run: 0, runner: ALICE, initiator: ALICE, authority: { version: 1, owner: ALICE, epoch: 1, workspace: '', logins: ['web:erp'] } },
+        ],
+        append: (by: string, op: string, e: any) => tryInst.log.push({ seq: tryInst.log.length + 1, by, op, ...e }),
+      };
+      const bTry = new Browsers(tryInst, 0);
+      const tryId = await bTry.browser('erp');
+      remoteSessions.get(tryId)!.http = [makeEntry(1, '/api/try/1')];
+      await bTry.close('erp');
+      await drainBrowserJudgments(5_000);
+      assert.equal(existsSync(join(rfDir(), 'browser-manifests', 'try', `${tryId}.policy.json`)), true, 'unregistered try stand-in wrote policy sidecar');
+    } finally {
+      rmSync(tryDir, { recursive: true, force: true });
+      rmSync(join(rfDir(), 'browser-manifests', 'try'), { recursive: true, force: true });
+    }
+  } finally {
+    setBrowserDecide(undefined);
+    rmSync(cfgPath, { force: true });
+    reloadExecPolicyConfig({ strict: true });
+  }
+});

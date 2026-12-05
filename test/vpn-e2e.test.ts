@@ -140,7 +140,7 @@ test('rollforward signs in, connects, and routes only its website through the re
   assert.equal(direct.status, 400);
   assert.match(await direct.text(), /internal address/);
   assert.equal((await call('PATCH', '/logins/sites/portal', { via: 'test' })).status, 200);
-  assert.equal((await call('POST', '/logins/web/portal/hosts', { host: here })).status, 200);
+  assert.equal((await call('POST', '/logins/web/portal/hosts', { host: here, allowInternal: true })).status, 200);
   const websiteOpening = await call('POST', '/logins/web/portal', {});
   assert.equal(websiteOpening.status, 200, await websiteOpening.clone().text());
   const { id: websiteId } = await websiteOpening.json();

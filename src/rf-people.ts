@@ -76,8 +76,9 @@ rf logins [--json]                your logins, each with its state, keepalive an
 rf logins offer|unoffer LOGIN SOURCE|OFFER   what a login offers runs: Microsoft 365's (m365) mailboxes, sites, folders and
                                   files, by address or link, a Databricks login's SQL warehouses, by link; unoffer takes the
                                   OFFER rf logins lists
-rf logins allow SITE HOST --person EMAIL [--rev REV]   admins alone allow a host the server left refused; one at an internal address
-                                  is allowed once for everyone's websites
+rf logins allow SITE HOST --person EMAIL [--rev REV] [--allow-internal]
+                                  admins alone allow a host the server left refused; --allow-internal confirms
+                                  allowing an internal address once for everyone's websites
 rf logins refuse SITE HOST [--person EMAIL] [--rev REV]   admins alone keep a refused host blocked so it leaves Waiting on you
 rf logins disallow SITE HOST      a host your website SITE reaches no more, which stays refused, the server's check letting
                                   it no more
@@ -295,7 +296,7 @@ if (cmd === 'comment' || cmd === 'settle') {
   const [, long, inline] = /^--([^=]+)(?:=([\s\S]*))?$/.exec(argv[i]) ?? [];
   const flag = argv[i] === '-n' ? 'dry-run' : argv[i] === '-d' ? 'delay' : long;
   if (!flag) args.push(argv[i]);
-  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled'].includes(flag)) {
+  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled', 'allow-internal'].includes(flag)) {
     if (inline !== undefined) throw new Error(`--${flag} takes no value`);
     flags[flag] = true;
   } else {
@@ -1036,7 +1037,7 @@ else if (cmd === 'comment' && args.length < 2) {
   else if (what === 'refuse' || what === 'allow') {
     if (flags.rev !== undefined && !String(flags.rev).trim()) throw new Error('--rev: site revision cannot be empty');
     const rev = flags.rev !== undefined ? { siteRev: String(flags.rev) } : {};
-    await post(`/logins/web/${encodeURIComponent(login)}/hosts${flags.person ? `?person=${encodeURIComponent(String(flags.person))}` : ''}`, { host: x, ...(what === 'refuse' && { allow: false }), ...rev });
+    await post(`/logins/web/${encodeURIComponent(login)}/hosts${flags.person ? `?person=${encodeURIComponent(String(flags.person))}` : ''}`, { host: x, ...(what === 'refuse' && { allow: false }), ...(what === 'allow' && flags['allow-internal'] && { allowInternal: true }), ...rev });
   }
   console.log(what === 'refuse' ? `${login} keeps ${x} blocked` : `${login} ${{ offer: 'offers', unoffer: 'no longer offers', allow: 'reaches', disallow: 'no longer reaches' }[what]} ${x}`);
 } else if (cmd === 'vpns' && !args.length) {

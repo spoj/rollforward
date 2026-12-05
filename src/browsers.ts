@@ -20,7 +20,7 @@ import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, isVerdictReuseEligible, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
-import { isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, scrubFreeTextSecrets, scrubText, tokenizeKey } from './redact.ts';
+import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, scrubFreeTextSecrets, scrubText } from './redact.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
 // throwaway container per session, driven over CDP, whose proxy keeps to a website's hosts and logs every request. A website login is
@@ -239,6 +239,7 @@ type Entry = {
   url: string;
   status: number;
   dest?: string;
+  logoutNav?: boolean;
   from?: string;
   blocked?: string;
   error?: string;
@@ -506,66 +507,38 @@ export async function endUnpermittedSignIns() {
   }
 }
 
-const LOGOUT_PATH_SEG_RE = /^(?:logout|logoff|signout|sign[-_]?out|log[-_]?out)(?:\.(?:do|jsp|html?|aspx?|php|cfm|action|cgi|pl))?$/i;
-const LOGOUT_ACTION_VAL_RE = /(?:^|[^a-z])(?:logout|logoff|signout|sign[-_]?out|log[-_]?out)(?:$|[^a-z])|(?:logout|logoff|signout)$/i;
-const LOGOUT_ACTION_KEYS = new Set([
-  'action', 'act', 'cmd', 'command', 'do', 'op', 'operation', 'method', 'mode',
-  'event', 'eventid', 'task', 'page', 'view', 'route', 'step', 'func', 'function', 'fn',
-]);
-const LOGOUT_BOOL_KEYS = new Set(['logout', 'logoff', 'signout', 'sign_out', 'log_out']);
-const FALSY_VAL_RE = /^(?:0|false|no|off|none|)$/i;
-
-function isLogoutUrl(raw: string): boolean {
-  const u = URL.parse(raw);
-  if (!u) return false;
-  const checkPathSegs = (path: string) => {
-    for (const rawSeg of path.split('/')) {
-      if (!rawSeg) continue;
-      let decoded = rawSeg;
-      try { decoded = decodeURIComponent(rawSeg); } catch {}
-      const rawBase = rawSeg.split(/;|%3b/i)[0] ?? '';
-      const decBase = decoded.split(';')[0] ?? '';
-      if (LOGOUT_PATH_SEG_RE.test(rawBase) || LOGOUT_PATH_SEG_RE.test(decBase)) return true;
-    }
-    return false;
-  };
-  const checkParams = (params: URLSearchParams) => {
-    for (const [k, v] of params) {
-      const tokens = tokenizeKey(k);
-      const joined = tokens.join('_');
-      const last = tokens[tokens.length - 1] ?? '';
-      if (LOGOUT_BOOL_KEYS.has(joined) || (tokens.length === 1 && LOGOUT_PATH_SEG_RE.test(k))) {
-        if (!FALSY_VAL_RE.test(v.trim())) return true;
-        continue;
-      }
-      if (LOGOUT_ACTION_KEYS.has(last) && LOGOUT_ACTION_VAL_RE.test(v.trim())) return true;
-    }
-    return false;
-  };
-  if (checkPathSegs(u.pathname)) return true;
-  if (checkParams(u.searchParams)) return true;
-  if (u.hash && u.hash.length > 1) {
-    const rawHash = u.hash.slice(1);
-    const qIdx = rawHash.indexOf('?');
-    const hashPath = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
-    const hashQuery = qIdx >= 0 ? rawHash.slice(qIdx + 1) : '';
-    if (checkPathSegs(hashPath)) return true;
-    if (hashQuery && checkParams(new URLSearchParams(hashQuery))) return true;
-  }
-  return false;
-}
-
 function assertNotLogoutUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
   if (isLogoutUrl(raw)) {
     throw new HttpError(400, `${field}: this looks like a sign-out link, which would immediately sign runs out; use the portal address instead`);
   }
 }
 
-function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
-  const u = URL.parse(raw);
+function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url', resolved?: URL) {
+  const u = resolved ?? URL.parse(raw);
   if (!u) return;
   if (u.username || u.password) {
     throw new HttpError(400, `${field}: remove embedded username or password from the URL`);
+  }
+  const rawNoFrag = raw.split('#')[0];
+  const rawNoQuery = rawNoFrag.split('?')[0];
+  const schemeEnd = rawNoQuery.indexOf('://');
+  const rawPath = schemeEnd >= 0
+    ? (() => {
+        const slash = rawNoQuery.indexOf('/', schemeEnd + 3);
+        return slash >= 0 ? rawNoQuery.slice(slash) : '';
+      })()
+    : rawNoQuery;
+  if (rawPath) {
+    for (const rawSeg of rawPath.split('/')) {
+      if (!rawSeg) continue;
+      let dec = rawSeg;
+      try { dec = decodeURIComponent(rawSeg); } catch {}
+      const baseRaw = rawSeg.split(/;|%3b/i)[0] ?? '';
+      const baseDec = dec.split(';')[0] ?? '';
+      if (baseRaw === '.' || baseRaw === '..' || baseDec === '.' || baseDec === '..') {
+        throw new HttpError(400, `${field}: use a normalized URL path without . or .. segments`);
+      }
+    }
   }
   for (const seg of u.pathname.split('/')) {
     if (!seg) continue;
@@ -594,6 +567,9 @@ function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
       throw new HttpError(400, `${field}: remove credential or token query parameters from the URL`);
     }
   }
+  if (rawNoFrag && redactAuditTarget(rawNoFrag) !== rawNoFrag) {
+    throw new HttpError(400, `${field}: remove credential or token parameters from the URL`);
+  }
   if (u.hash && u.hash.length > 1) {
     const rawFrag = u.hash.slice(1);
     let decFrag = rawFrag;
@@ -602,8 +578,16 @@ function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
       throw new HttpError(400, `${field}: remove credential tokens from the URL fragment`);
     }
     const qIdx = rawFrag.indexOf('?');
-    const paramCandidate = qIdx >= 0 ? rawFrag.slice(qIdx + 1) : (rawFrag.includes('=') ? rawFrag : '');
+    const hashPath = qIdx >= 0 ? rawFrag.slice(0, qIdx) : rawFrag;
+    const hashQuery = qIdx >= 0 ? rawFrag.slice(qIdx + 1) : '';
+    if (hashPath && sanitizePath(hashPath) !== hashPath) {
+      throw new HttpError(400, `${field}: remove credential or session tokens from the URL fragment`);
+    }
+    const paramCandidate = qIdx >= 0 ? hashQuery : (rawFrag.includes('=') ? rawFrag : '');
     if (paramCandidate) {
+      if (redactAuditTarget(`?${paramCandidate}`) !== `?${paramCandidate}`) {
+        throw new HttpError(400, `${field}: remove credential or token parameters from the URL fragment`);
+      }
       for (const [k, v] of new URLSearchParams(paramCandidate)) {
         if (isSensitiveKey(k) || isSensitiveContainerKey(k) || isSensitiveValue(k) || isSensitiveValue(v)) {
           throw new HttpError(400, `${field}: remove credential or token parameters from the URL fragment`);
@@ -669,10 +653,12 @@ export async function setSite(by: Me, name: string, change: Record<string, unkno
   if (![undefined, true, false, 'true', 'false'].includes(x.writeback as never)) throw new HttpError(400, 'writeback: true or false');
   if (x.header !== undefined && x.header !== '' && !/^[a-z0-9-]+$/i.test(String(x.header))) throw new HttpError(400, 'header: the name of a header its sign-in needs, such as x-bot-token');
   if (x.keepalive !== undefined && x.keepalive !== '') {
-    const parsedKeepalive = URL.parse(String(x.keepalive), targetUrl);
+    const rawKeepalive = String(x.keepalive);
+    const parsedKeepalive = URL.parse(rawKeepalive, targetUrl);
     if (!parsedKeepalive || parsedKeepalive.origin !== new URL(targetUrl).origin) {
       throw new HttpError(400, 'keepalive: a page of the website, by its address or path, such as https://portal.example.com/app/');
     }
+    assertSafeWebsiteUrl(rawKeepalive, 'keepalive', parsedKeepalive);
     assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive');
     assertNotLogoutUrl(parsedKeepalive.href, 'keepalive');
   }
@@ -770,8 +756,8 @@ export async function allowHost(by: Me, site: string, host: string, email = by.e
   const before = website(email, site), h = host.trim().toLowerCase(), beforeEpoch = websiteEpoch(email, site);
   if (expectedRev !== undefined) assertWaitingDecision(site, before, h, expectedRev);
   const routed = throughVpn(before, h), inside = !routed && await resolvesInternal(h);
-  if (inside && !letIn()[h] && opts?.confirmInternal === false) {
-    throw new HttpError(409, `${h} now resolves to an internal address; refresh and confirm global internal access to allow it for all users`);
+  if (inside && !letIn()[h] && opts?.confirmInternal !== true) {
+    throw new HttpError(409, `${h} resolves to an internal address; confirm global internal access (--allow-internal or UI confirmation) to allow it for all users`);
   }
   await checkHost(h, routed || inside);
   recheck?.();
@@ -779,6 +765,9 @@ export async function allowHost(by: Me, site: string, host: string, email = by.e
   if (websiteEpoch(email, site) !== beforeEpoch)
     throw new HttpError(409, `${site} was replaced or changed while deciding ${h}; retry`);
   if (expectedRev !== undefined) assertWaitingDecision(site, w, h, expectedRev);
+  if (inside && !letIn()[h] && opts?.confirmInternal !== true) {
+    throw new HttpError(409, `${h} resolves to an internal address; confirm global internal access (--allow-internal or UI confirmation) to allow it for all users`);
+  }
   changeWebsite(email, site, { hosts: [...new Set([...w.hosts, h])], checks: { ...w.checks, [h]: { verdict: 'pass', why: 'An admin allowed it.' } } });
   if (inside && !letIn()[h]) {
     setLetIn([h], by.email, true);
@@ -840,7 +829,7 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
         changes.emit('change', 'tree');
         throw new HttpError(410, 'This sign-in expired; sign in again.');
       }
-      if (Date.now() >= signing.expires + signInGraceMs()) {
+      if (Date.now() >= signing.expires) {
         if (signIns.get(id) === signing) {
           dropSignIn(id);
           changes.emit('change', 'tree');
@@ -858,13 +847,25 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
       if (signIns.get(id) === signing) {
         dropSignIn(id);
         changes.emit('change', 'tree');
-        await close(id).catch(err => { if (!sessionGone(err)) throw err; });
+        await close(id).catch(() => {});
       }
       if (e instanceof HttpError && e.status === 409) throw new HttpError(410, e.message);
       throw e;
     }
+    if (Date.now() >= signing.expires) {
+      signing.saving = false;
+      if (signIns.get(id) === signing) {
+        dropSignIn(id);
+        changes.emit('change', 'tree');
+        await close(id).catch(() => {});
+      }
+      throw new HttpError(410, 'This sign-in expired; sign in again.');
+    }
     if (!log.some((e: Entry) => e.live)) {
       signing.saving = false;
+      if (signIns.get(id) === signing && !signInTimers.has(id)) {
+        trackSignIn(id, signing);
+      }
       throw new HttpError(409, 'Sign in to the website first, then click Save login.');
     }
   }
@@ -873,6 +874,11 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
   changes.emit('change', 'tree');
   const { state, log } = await close(id).catch(e => {
     if ((save || expired) && sessionGone(e)) return { state: null, log: [] as Entry[] };
+    if (save) {
+      if (Date.now() >= expires) throw new HttpError(410, 'This sign-in expired; sign in again.');
+      currentConsumedSignIn(signing);
+      throw new HttpError(410, `Sign-in browser could not be closed cleanly (${(e as Error).message}); sign in again.`);
+    }
     throw e;
   });
   expired ||= Date.now() >= expires || state === null;
@@ -929,16 +935,17 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
     };
     const rawUsable = hasUsableBrowserState(s);
     const trimmedUsable = hasUsableBrowserState(trimmed);
-    if (!rawUsable) {
-      throw new HttpError(422, 'No usable sign-in session was captured (no cookies or site storage were retained); existing login left unchanged. Sign in again.');
-    }
-    if (!trimmedUsable) {
-      const hasPendingSsoHosts = websiteCandidates(w, trace).some(h => !w.checks?.[h]);
-      if (hasPendingSsoHosts) {
+    if (!rawUsable || !trimmedUsable) {
+      const hasPendingHosts = websiteCandidates(w, trace).some(h => !w.checks?.[h]);
+      if (hasPendingHosts) {
         checkWebsite(email, site, trace).catch(e => console.error(`checking ${site} after sign-in:`, e));
-        throw new HttpError(422, 'Sign-in cookies landed on hosts still being checked; host checks have started and existing login was left unchanged. Sign in again once hosts are allowed.');
+        throw new HttpError(422, !rawUsable
+          ? 'No usable sign-in session was captured (no cookies or site storage were retained); host checks have started and existing login was left unchanged. Sign in again once hosts are allowed.'
+          : 'Sign-in cookies landed on hosts still being checked; host checks have started and existing login was left unchanged. Sign in again once hosts are allowed.');
       }
-      throw new HttpError(422, 'No usable sign-in session was captured (no cookies or site storage were retained for allowed hosts); existing login left unchanged. Sign in again.');
+      throw new HttpError(422, !rawUsable
+        ? 'No usable sign-in session was captured (no cookies or site storage were retained); existing login left unchanged. Sign in again.'
+        : 'No usable sign-in session was captured (no cookies or site storage were retained for allowed hosts); existing login left unchanged. Sign in again.');
     }
     saveLogin(email, { id: `web:${site}`, kind: 'website', name, since: new Date().toISOString(), offers: [{ id: `web:${site}`, name }], ...(until && { keepalive: new Date(until).toISOString() }), trace }, JSON.stringify(trimmed));
     if (token) seal(email, `web:${site}.header`, token);
@@ -1133,7 +1140,10 @@ const policyPendingPathOf = (instId: string, openId: string) => join(instManifes
 const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
 let pendingManifestMigration = false;
+let pendingResumeOverflow = false;
+let pendingResumeError = false;
 export const hasPendingManifestMigration = () => pendingManifestMigration;
+export const hasPendingBrowserRecovery = () => pendingManifestMigration || pendingResumeOverflow || pendingResumeError;
 
 function purgeFlatManifestsInDir(manifestsDir: string, instId: string) {
   if (!existsSync(manifestsDir)) return;
@@ -1152,13 +1162,21 @@ function purgeFlatManifestsInDir(manifestsDir: string, instId: string) {
 
 export function migrateBrowserManifests(): number {
   const root = manifestRoot();
-  if (!existsSync(root)) {
-    pendingManifestMigration = false;
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      pendingManifestMigration = false;
+      return 0;
+    }
+    pendingManifestMigration = true;
+    console.error(`migrating browser manifests in ${root}:`, e);
     return 0;
   }
   let moved = 0;
   let retryableFailures = 0;
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
+  for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const src = join(root, entry.name);
     let raw: string;
@@ -1569,7 +1587,7 @@ const BROWSER_DECIDE_DEADLINE_MS = 8_000;
 const MAX_STAGE2_JUDGMENTS_PER_SESSION = 32;
 const MAX_BROWSER_JUDGE_WORKERS = 2;
 const MAX_BROWSER_JUDGE_QUEUE = 64;
-type BrowserJudgeJob = { instId: string; sessionId: string; decide?: BrowserDecide };
+type BrowserJudgeJob = { instId: string; sessionId: string; instRef?: Instance; decide?: BrowserDecide };
 const browserJudgeQueue: BrowserJudgeJob[] = [];
 const browserJudgeQueuedKeys = new Set<string>();
 const pendingBrowserJudgments = new Set<Promise<void>>();
@@ -1718,7 +1736,8 @@ export async function judgeBrowserSession(
       const canDedup = isEscalate && isVerdictReuseEligible(safe);
       if (resolveBrowserDecide() && isEscalate) {
         const pinnedModel = resolvePinnedModel();
-        if (pinnedModel) activeModel = pinnedModel;
+        activeModel = pinnedModel ?? (!explicitDecide ? defaultBrowserDecideModel : activeModel);
+        const dedupKey = `${activeModel ?? ''}\0${projHash}`;
         const cacheKey = buildFastPathKey({
           seriesId: inst.seriesId || undefined,
           authorityEpoch: runAuth?.epoch,
@@ -1730,18 +1749,20 @@ export async function judgeBrowserSession(
         const hit = cacheKey && activeModel ? lookupFastPath(cacheKey, activeModel, decision.decisionId) : undefined;
         if (hit && !hit.audit) {
           compact.stage2 = hit.verdict;
-        } else if (!hit && canDedup && seenByProjHash.has(projHash)) {
-          compact.stage2 = seenByProjHash.get(projHash)!;
+        } else if (!hit && canDedup && seenByProjHash.has(dedupKey)) {
+          compact.stage2 = seenByProjHash.get(dedupKey)!;
         } else {
           if (hit) compact.stage2 = hit.verdict;
           if (escalateCalls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
             if (isInstanceDeleted(inst)) return undefined;
             escalateCalls++;
             let failed = false;
+            let callModel: string | undefined;
             const verdict = await withStage2Slot(async () => {
               if (isInstanceDeleted(inst)) return undefined;
               const liveDecide = resolveBrowserDecide();
               if (!liveDecide) return undefined;
+              callModel = resolvePinnedModel();
               return liveDecide(
                 {
                   decisionId: decision.decisionId,
@@ -1772,16 +1793,19 @@ export async function judgeBrowserSession(
                   exactCostTotal += cost;
                   hasExactCost = true;
                 }
-                const livePinnedModel = resolvePinnedModel();
-                if (!livePinnedModel && verdict.model) {
+                const recordedVerdict = withCacheModel(verdict, callModel);
+                if (!callModel && !resolvePinnedModel() && verdict.model) {
                   activeModel = verdict.model;
                   if (!explicitDecide) defaultBrowserDecideModel = verdict.model;
                 }
-                recordFastPathVerdict(cacheKey, withCacheModel(verdict, livePinnedModel), decision.decisionId);
+                recordFastPathVerdict(cacheKey, recordedVerdict, decision.decisionId);
+                const usedModel = recordedVerdict.model ?? callModel ?? activeModel;
+                const usedDedupKey = `${usedModel ?? ''}\0${projHash}`;
                 if (verdict.action === 'deny' || (typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive >= 0.5)) {
-                  seenByProjHash.delete(projHash);
+                  seenByProjHash.delete(usedDedupKey);
+                  seenByProjHash.delete(dedupKey);
                 } else if (canDedup && verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
-                  seenByProjHash.set(projHash, { ...verdict, dedupOf: decision.decisionId });
+                  seenByProjHash.set(usedDedupKey, { ...recordedVerdict, dedupOf: decision.decisionId });
                 }
               }
             }
@@ -1854,69 +1878,145 @@ function pumpBrowserJudgeQueue() {
     const jp = (async () => {
       let inst: Instance;
       try { inst = instance(job.instId); }
-      catch { return; }
-      if (isInstanceDeleted(inst)) return;
+      catch (e) {
+        if (e instanceof HttpError && e.status === 404 && job.instRef) inst = job.instRef;
+        else {
+          if (!(e instanceof HttpError && e.status === 404)) {
+            pendingResumeError = true;
+            scheduleReapRetry?.();
+            console.error(`resolving instance ${job.instId} for browser session ${job.sessionId}:`, e);
+          }
+          return;
+        }
+      }
+      if (isInstanceDeleted(inst)) {
+        try { rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true }); } catch {}
+        return;
+      }
       if (readPolicySidecar(inst.id, job.sessionId)) {
-        rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true });
+        try { rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true }); } catch {}
         return;
       }
       let manifest: BrowserAuditManifest | undefined;
-      try { manifest = loadAuditManifest(inst, job.sessionId); } catch {}
-      if (!manifest) {
-        rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true });
+      try {
+        manifest = loadAuditManifest(inst, job.sessionId);
+      } catch (e) {
+        if (e instanceof HttpError && (e.status === 404 || e.status === 400)) {
+          try { rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true }); } catch {}
+        } else {
+          pendingResumeError = true;
+          scheduleReapRetry?.();
+          console.error(`loading browser audit manifest ${job.sessionId} for ${inst.id}:`, e);
+        }
         return;
       }
       await judgeBrowserSession(inst, manifest, { decide: job.decide });
     })()
-      .catch(e => console.error(`judging browser session ${job.sessionId}:`, e))
+      .catch(e => {
+        pendingResumeError = true;
+        scheduleReapRetry?.();
+        console.error(`judging browser session ${job.sessionId}:`, e);
+      })
       .finally(() => {
         browserJudgeQueuedKeys.delete(key);
         pendingBrowserJudgments.delete(jp);
         pumpBrowserJudgeQueue();
+        if (pendingResumeOverflow && (browserJudgeQueue.length <= Math.floor(MAX_BROWSER_JUDGE_QUEUE / 2) || pendingBrowserJudgments.size === 0)) {
+          pendingResumeOverflow = false;
+          try { resumePendingBrowserJudgments(); } catch (e) {
+            pendingResumeError = true;
+            scheduleReapRetry?.();
+            console.error('resuming overflowed browser judgments:', e);
+          }
+        }
       });
     pendingBrowserJudgments.add(jp);
   }
 }
 
-function ensurePolicySidecar(inst: Instance, id: string, _manifest?: BrowserAuditManifest, decide?: BrowserDecide) {
-  if (isInstanceDeleted(inst)) return;
-  if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(id)) return;
+function ensurePolicySidecar(inst: Instance, id: string, _manifest?: BrowserAuditManifest, decide?: BrowserDecide): boolean {
+  if (isInstanceDeleted(inst)) return false;
+  if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(id)) return false;
   if (readPolicySidecar(inst.id, id)) {
-    rmSync(policyPendingPathOf(inst.id, id), { force: true });
-    return;
+    try { rmSync(policyPendingPathOf(inst.id, id), { force: true }); } catch {}
+    return false;
   }
   const key = `${inst.id}\0${id}`;
-  if (browserJudgeQueuedKeys.has(key)) return;
-  if (browserJudgeQueue.length >= MAX_BROWSER_JUDGE_QUEUE) return;
+  if (browserJudgeQueuedKeys.has(key)) return false;
+  if (browserJudgeQueue.length >= MAX_BROWSER_JUDGE_QUEUE) {
+    pendingResumeOverflow = true;
+    return false;
+  }
+  let registered = false;
+  try { instance(inst.id); registered = true; } catch {}
   browserJudgeQueuedKeys.add(key);
-  browserJudgeQueue.push({ instId: inst.id, sessionId: id, decide });
+  browserJudgeQueue.push({ instId: inst.id, sessionId: id, ...(!registered && { instRef: inst }), decide });
   pumpBrowserJudgeQueue();
+  return true;
 }
 
 export function resumePendingBrowserJudgments(): number {
   const root = manifestRoot();
-  if (!existsSync(root)) return 0;
+  let dirEntries;
+  try {
+    dirEntries = readdirSync(root, { withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      pendingResumeError = false;
+      return 0;
+    }
+    pendingResumeError = true;
+    console.error(`scanning browser manifests in ${root}:`, e);
+    return 0;
+  }
   let resumed = 0;
-  for (const dirEntry of readdirSync(root, { withFileTypes: true })) {
+  let hadError = false;
+  let overflowed = false;
+  pendingResumeError = false;
+  for (const dirEntry of dirEntries) {
     if (!dirEntry.isDirectory() || !SAFE_OPEN_ID_RE.test(dirEntry.name)) continue;
     const instId = dirEntry.name;
     let inst: Instance;
     try { inst = instance(instId); }
-    catch { continue; }
+    catch (e) {
+      if (!(e instanceof HttpError && e.status === 404)) {
+        hadError = true;
+        console.error(`loading instance ${instId} for browser judgment recovery:`, e);
+      }
+      continue;
+    }
     if (isInstanceDeleted(inst)) continue;
     const dir = instManifestDir(instId);
-    for (const file of readdirSync(dir)) {
+    let files: string[];
+    try {
+      files = readdirSync(dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        hadError = true;
+        console.error(`listing browser manifests in ${dir}:`, e);
+      }
+      continue;
+    }
+    for (const file of files) {
       if (!file.endsWith('.policy.pending')) continue;
       const sessionId = file.slice(0, -'.policy.pending'.length);
       if (!SAFE_OPEN_ID_RE.test(sessionId)) continue;
       if (readPolicySidecar(instId, sessionId)) {
-        rmSync(join(dir, file), { force: true });
+        try { rmSync(join(dir, file), { force: true }); } catch (e) {
+          hadError = true;
+          console.error(`removing completed browser policy marker ${join(dir, file)}:`, e);
+        }
         continue;
       }
-      ensurePolicySidecar(inst, sessionId);
-      resumed++;
+      if (ensurePolicySidecar(inst, sessionId)) {
+        resumed++;
+      } else if (browserJudgeQueue.length >= MAX_BROWSER_JUDGE_QUEUE) {
+        overflowed = true;
+      }
     }
   }
+  if (hadError) pendingResumeError = true;
+  if (overflowed) pendingResumeOverflow = true;
   return resumed;
 }
 
@@ -2087,6 +2187,9 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
       return ackRemoteAndForget(id, remote, sealed);
     }
     publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source);
+  } else if (!isInstanceClosed(inst) && !readPolicySidecar(inst.id, id) && existsSync(manifestPathOf(inst.id, id))) {
+    mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
+    replaceFile(policyPendingPathOf(inst.id, id), '');
   }
 
   await ackRemoteAndForget(id, remote, sealed);
@@ -2147,8 +2250,14 @@ function readVerifiedWorkspaceFile(instDir: string, rel: string, expectedSha256:
 function loadAuditManifest(inst: Instance, sessionId: string): BrowserAuditManifest {
   if (!SAFE_OPEN_ID_RE.test(sessionId) || !SAFE_OPEN_ID_RE.test(inst.id)) throw new HttpError(400, 'invalid session id');
   const mp = manifestPathOf(inst.id, sessionId);
-  if (!existsSync(mp)) throw new HttpError(404, 'no browser audit manifest for that session');
-  const manifest = JSON.parse(readFileSync(mp, 'utf8')) as BrowserAuditManifest;
+  let raw: string;
+  try {
+    raw = readFileSync(mp, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') throw new HttpError(404, 'no browser audit manifest for that session');
+    throw e;
+  }
+  const manifest = JSON.parse(raw) as BrowserAuditManifest;
   if (manifest.inst !== inst.id) throw new HttpError(404, 'no browser audit manifest for that session');
   return manifest;
 }
@@ -2560,8 +2669,8 @@ export async function reap(opts?: { skipLive?: boolean }) {
 
   let hadFailure = false;
   migrateBrowserManifests();
-  if (pendingManifestMigration) hadFailure = true;
   resumePendingBrowserJudgments();
+  if (hasPendingBrowserRecovery()) hadFailure = true;
 
   // Close and drop pre-v2 journal entries lacking `auditV2` without writing v2 phase fields that openStore() rejects.
   for (const [id, b] of Object.entries(left)) {
@@ -3279,9 +3388,15 @@ export async function keepAlive(now?: Date) {
         }
         if (!current()) return;
         const after = logins(email).find(l => l.id === login.id)!, at = new URL(shown.url);
-        const hitLogoutNav = closeLog.some(e => typeof e?.url === 'string' && (!e.dest || e.dest === 'document') && isLogoutUrl(e.url));
+        const hitLogoutNav = closeLog.some(e => e && (
+          e.logoutNav === true ||
+          (typeof e.url === 'string' && (!e.dest || e.dest === 'document') && isLogoutPath(e.url))
+        ));
         const pageOver = shown.password || at.origin !== page.origin || isLogoutUrl(shown.url) || hitLogoutNav;
-        if (!pageOver && state == null) return;
+        if (!pageOver && state == null) {
+          nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
+          return;
+        }
         const emptyState = state != null && !hasUsableBrowserState(state);
         const over = pageOver || emptyState;
         saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(state));

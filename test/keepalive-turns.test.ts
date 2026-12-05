@@ -130,7 +130,7 @@ test('keepAlive treats null snapshot on healthy page as retryable, catches inter
   await keepAlive(new Date(at));
   assert.equal(logins(p2).find(l => l.id === 'web:e1')!.expired, true, 'intermediate logout navigation must expire login');
 
-  // 3. Matrix ;jsessionid= in redirect pathname is redacted in server expiry log
+  // 3. Matrix ;jsessionid= and ASP.NET cookieless /(S(...))/ in redirect pathname are redacted in server expiry log
   keeping([p3], at);
   closeLogOverride = [];
   shown = { url: 'https://e1.synthetic.test/login;jsessionid=MATRIX_SESS_999', password: true };
@@ -140,4 +140,59 @@ test('keepAlive treats null snapshot on healthy page as retryable, catches inter
   assert.ok(line);
   assert.doesNotMatch(line, /MATRIX_SESS_999/);
   assert.match(line, /;jsessionid=\[REDACTED\]/);
+});
+
+test('Round 3 keepAlive hardening: state:null schedules 2m failure retry, logout=<bool> never falsely expires, logoutNav:true expires, and cookieless session path is redacted', async t => {
+  const min = 60_000;
+  const at = Date.now() + 2 * 86_400_000;
+  const [pRetry, pSafeBool, pLogoutNav, pCookieless] = people('r3', 4);
+  const said: string[] = [];
+  t.mock.method(console, 'log', (...x: unknown[]) => { said.push(x.join(' ')); });
+  t.mock.method(console, 'error', (...x: unknown[]) => { said.push(x.join(' ')); });
+
+  // 1. Healthy page + state:null preserves login AND retries at +2m instead of waiting 10m
+  keeping([pRetry], at);
+  turns.length = 0;
+  closeStateOverride = null;
+  closeLogOverride = [];
+  shown = { url: 'https://e1.synthetic.test/jde/home', password: false };
+  await keepAlive(new Date(at));
+  assert.equal(turns.length, 1);
+  assert.equal(logins(pRetry).find(l => l.id === 'web:e1')!.expired, undefined);
+  await keepAlive(new Date(at + 1 * min));
+  assert.equal(turns.length, 1, 'not retried before 2m');
+  closeStateOverride = { cookies: [{ domain: 'e1.synthetic.test', name: 'sid', value: 'fresh' }], origins: [] };
+  await keepAlive(new Date(at + 2 * min));
+  assert.equal(turns.length, 2, 'retried after 2m failure retry window');
+  assert.equal(logins(pRetry).find(l => l.id === 'web:e1')!.expired, undefined);
+
+  // 2. Redacted query logout=<bool> in closeLog does NOT falsely expire login
+  keeping([pSafeBool], at);
+  closeStateOverride = { cookies: [{ domain: 'e1.synthetic.test', name: 'sid', value: 'ok' }], origins: [] };
+  closeLogOverride = [{ method: 'GET', url: 'https://e1.synthetic.test/home?logout=<bool>', status: 200, dest: 'document' }];
+  shown = { url: 'https://e1.synthetic.test/home?logout=false', password: false };
+  await keepAlive(new Date(at));
+  assert.equal(logins(pSafeBool).find(l => l.id === 'web:e1')!.expired, undefined, 'logout=<bool> must not trigger false expiry');
+
+  // 3. Intermediate query-based logout navigation flagged logoutNav:true DOES expire login even when URL is templated
+  keeping([pLogoutNav], at);
+  closeStateOverride = { cookies: [{ domain: 'e1.synthetic.test', name: 'lang', value: 'en' }], origins: [] };
+  closeLogOverride = [
+    { method: 'GET', url: 'https://e1.synthetic.test/jde/E1Menu.maf?jdeowpAction=<str>', status: 302, dest: 'document', logoutNav: true },
+    { method: 'GET', url: 'https://e1.synthetic.test/jde/home', status: 200, dest: 'document' },
+  ];
+  shown = { url: 'https://e1.synthetic.test/jde/home', password: false };
+  await keepAlive(new Date(at));
+  assert.equal(logins(pLogoutNav).find(l => l.id === 'web:e1')!.expired, true, 'logoutNav:true must expire login');
+
+  // 4. ASP.NET cookieless session ID in pathname is redacted in expiry log
+  keeping([pCookieless], at);
+  closeLogOverride = [];
+  shown = { url: 'https://e1.synthetic.test/(S(lit3py55t21z5v55vlm25s55))/login.aspx', password: true };
+  await keepAlive(new Date(at));
+  assert.equal(logins(pCookieless).find(l => l.id === 'web:e1')!.expired, true);
+  const cookielessLine = said.find(s => s.includes(`${pCookieless}'s login to e1`));
+  assert.ok(cookielessLine);
+  assert.doesNotMatch(cookielessLine, /lit3py55t21z5v55vlm25s55/);
+  assert.match(cookielessLine, /\[REDACTED:seg\]\/login\.aspx/);
 });

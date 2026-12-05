@@ -15,6 +15,7 @@ import { serveAgent } from './agent-api.ts';
 import { openSkills, skills } from './skills.ts';
 import { serveSandboxes, userland } from './sandbox.ts';
 import { bundle } from './ca.ts';
+import { drainBrowserJudgments } from './browsers.ts';
 import { call, intercepts, reachable, types, type CallRun } from './connections.ts';
 
 // An admin's shell into the skills, with no model, as EMAIL with only the explicitly selected offers:
@@ -72,6 +73,7 @@ async function tryIt(args: string[]) {
     '--ro-bind', here, here, '--bind', out, out, ...Object.entries(env).flatMap(([k, v]) => ['--setenv', k, v]), '--chdir', here, '--', ...args.slice(dash + 1),
   ], { stdio: 'inherit' }).on('exit', c => done(c ?? 1)).on('error', e => { console.error(e.message); done(1); }));
   await api.close();
+  await drainBrowserJudgments(5_000);
   proxy.close();
   rmSync(seriesDir, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });

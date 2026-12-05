@@ -1328,7 +1328,7 @@ test("personal websites are checked after Save, grants reuse the profile without
   t.after(() => { refused = []; browserLog = []; browserState = { cookies: [], origins: [] }; });
   const carol = await login('carol@demo.test'), add = (body: object, cookie = bob) => call('POST', '/logins/sites', { name: 'bobs', url: 'https://bobs.example.com/', ...body }, cookie);
   const said = async (res: Response) => [res.status, await res.text()];
-  const allow = (host: string, cookie = bob, whose = '') => call('POST', `/logins/web/bobs/hosts${whose}`, { host }, cookie);
+  const allow = (host: string, cookie = bob, whose = '', extra: Record<string, unknown> = {}) => call('POST', `/logins/web/bobs/hosts${whose}`, { host, ...extra }, cookie);
   const listed = async (cookie: string) => (await (await call('GET', '/logins/sites', undefined, cookie)).json()).bobs;
   assert.deepEqual(await said(await add({ url: 'http://bobs.example.com/' })), [400, 'url: an https address, where its sign-in starts']);
   assert.equal((await add({})).status, 200);
@@ -1444,7 +1444,9 @@ test("personal websites are checked after Save, grants reuse the profile without
   const waits = async (cookie = bob) => (await (await call('GET', '/api/status', undefined, cookie)).json()).refused.filter((r: { inst: string }) => r.inst === id).map((r: { login: string; host: string; why: string }) => [r.login, r.host, r.why]);
   assert.deepEqual([await waits(), await waits(admin)], [[], [[BOB, 'upload.elsewhere.test', 'File sharing.'], [BOB, '10.9.8.7', 'It is at an internal address.']]], 'only high and internal hosts wait, on admins alone');
   assert.deepEqual(await said(await allow('upload.elsewhere.test')), [403, 'admins allow website hosts']);
-  for (const host of ['upload.elsewhere.test', '10.9.8.7']) assert.equal((await allow(host, admin, `?person=${BOB}`)).status, 200);
+  assert.equal((await allow('upload.elsewhere.test', admin, `?person=${BOB}`)).status, 200);
+  assert.equal((await allow('10.9.8.7', admin, `?person=${BOB}`)).status, 409, 'new internal host requires explicit allowInternal confirmation');
+  assert.equal((await allow('10.9.8.7', admin, `?person=${BOB}`, { allowInternal: true })).status, 200);
   assert.deepEqual([await waits(admin), Object.keys(JSON.parse(readFileSync(join(root, '.rf', 'internal.json'), 'utf8')))], [[], ['10.9.8.7']], 'an internal host allowed is kept for every website');
   const remove = (host: string) => call('DELETE', `/logins/web/bobs/hosts/${host}`, undefined, bob);
   assert.equal((await remove('static.cdnhost.test')).status, 200);

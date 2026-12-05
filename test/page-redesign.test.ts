@@ -1444,6 +1444,32 @@ test('Sign in again preserves return context from #needs (with honest autonomous
     const allowReq = page.waitForRequest(r => r.url().includes('/logins/web/portal/hosts?person=bob%40demo.test') && r.method() === 'POST');
     await page.click('#ask button:text-is("Allow for all users")');
     assert.deepEqual((await allowReq).postDataJSON(), { host: 'intra.corp.local', allowInternal: true });
+
+    // Waiting high-verdict host whose DNS changed to internal: 409 opens global confirmation dialog, then retries with allowInternal:true
+    responses['/api/status'] = {
+      refused: [{ run: 1, login: 'bob@demo.test', site: 'portal', host: 'rebound.corp.local', verdict: 'high', count: 1, inst: 'i1', why: 'High risk.' }],
+    };
+    const reboundPayloads: any[] = [];
+    await page.unroute('**/logins/web/portal/hosts?*');
+    await page.route('**/logins/web/portal/hosts?*', r => {
+      const body = r.request().postDataJSON();
+      reboundPayloads.push(body);
+      if (!body.allowInternal) {
+        return r.fulfill({ status: 409, body: 'rebound.corp.local resolves to an internal address; confirm global internal access to allow it for all users' });
+      }
+      responses['/api/status'] = { refused: [] };
+      return r.fulfill({ body: 'ok' });
+    });
+    await page.evaluate(() => refresh().then(() => renderPv()));
+    await page.click('[data-act=allow-host][data-host="rebound.corp.local"]');
+    await page.locator('#ask[open]').getByText('rebound.corp.local', { exact: false }).first().waitFor();
+    assert.match(await page.locator('#ask').innerText(), /Allow internal host rebound\.corp\.local\?[\s\S]*all users' websites/);
+    await page.click('#ask button:text-is("Allow for all users")');
+    await page.waitForFunction(() => refused.length === 0);
+    assert.deepEqual(reboundPayloads, [
+      { host: 'rebound.corp.local', allowInternal: false },
+      { host: 'rebound.corp.local', allowInternal: true },
+    ]);
   } finally { await page.close(); }
 });
 

@@ -462,7 +462,7 @@ test('concurrent route change or website replacement rejects pending internal, a
   // Stale siteRev captured before a site replacement rejects Allow (even for internal host) and Keep blocked with 409
   const staleRev = siteIdentity(websitesOf(email).portal);
   replaceSite('https://fourth.review.test/');
-  await assert.rejects(allowHost(admin, 'portal', '10.9.8.9', email, undefined, staleRev), { status: 409 });
+  await assert.rejects(allowHost(admin, 'portal', '10.9.8.9', email, undefined, staleRev, { confirmInternal: true }), { status: 409 });
   assert.equal(Boolean(letIn()['10.9.8.9']), false, 'stale Allow must not enroll internal host in global internal.json');
   await assert.rejects(refuseHost(admin, 'portal', 'files.example.net', email, undefined, staleRev), { status: 409 });
   assert.equal(websitesOf(email).portal.checks?.['files.example.net'], undefined);
@@ -472,7 +472,7 @@ test('concurrent route change or website replacement rejects pending internal, a
   const waitingRev = siteIdentity(websitesOf(email).portal);
   await assert.rejects(allowHost(admin, 'portal', '10.9.8.10', email, () => {
     void refuseHost(admin, 'portal', '10.9.8.10', email, undefined, waitingRev);
-  }, waitingRev), { status: 409 });
+  }, waitingRev, { confirmInternal: true }), { status: 409 });
   assert.deepEqual(websitesOf(email).portal.checks?.['10.9.8.10'], { verdict: 'refused', why: 'An admin kept it blocked.' });
   assert.equal(Boolean(letIn()['10.9.8.10']), false, 'stale Waiting Allow must not undo Keep blocked or enroll internal host');
 
@@ -512,7 +512,7 @@ test('concurrent route change or website replacement rejects pending internal, a
   const liveId = await startSignIn(email, 'intralive', '');
   hostPuts.length = 0;
   sessionDeletes.length = 0;
-  await allowHost(admin, 'intralive', '10.9.8.18', email);
+  await allowHost(admin, 'intralive', '10.9.8.18', email, undefined, undefined, { confirmInternal: true });
   assert.equal(hostPuts.filter(p => p.path === `/sessions/${liveId}/hosts`).length, 0, 'allowHost does not push hosts to open sign-in sessions');
   const corruptDir = personDir('corrupt@company.test');
   mkdirSync(corruptDir, { recursive: true });

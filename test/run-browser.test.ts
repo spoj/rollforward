@@ -915,7 +915,7 @@ test("an admin's internal exception is exact and shared: anyone signs in there, 
 
   await setSite(admin, 'intra', { internal: 'true' }, bob);
 
-  await allowHost(admin, 'intra', '10.9.8.7');
+  await allowHost(admin, 'intra', '10.9.8.7', admin.email, undefined, undefined, { confirmInternal: true });
   await assert.rejects(allowHost(user(bob), 'intra', '10.9.8.7'), (e: { status: number }) => e.status === 403, 'shared internal reach is not permission for a person to allow hosts');
   await allowHost(admin, 'intra', '10.9.8.7', bob);
   assert.deepEqual(websitesOf(bob).intra.hosts, ['10.9.8.7']);
@@ -1222,7 +1222,7 @@ test('removing an internal host resets passing checks, drops it from website hos
   const admin = asPerson(alice)!;
   sites({ intra: { url: 'https://10.1.2.3/', hosts: [], writeback: false, checks: { '10.1.2.3': { verdict: 'pass', why: 'Allowed.' } } } });
   await setSite(admin, 'intra', { internal: true });
-  await allowHost(admin, 'intra', '10.9.8.7');
+  await allowHost(admin, 'intra', '10.9.8.7', admin.email, undefined, undefined, { confirmInternal: true });
   writeJson('grants.json', { ...everyone, gi: { person: alice, site: 'intra', workspace: 'w', reason: '', at: '', state: 'approved' } });
   saveLogin(alice, website('intra', 'Intra'), JSON.stringify(state('intra-cookie')));
 

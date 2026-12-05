@@ -2645,17 +2645,26 @@ async function onAct(act, el) {
   if (act === 'allow-host') {
     const matched = refused.find(r => r.site === el.dataset.site && r.host === el.dataset.host && r.login === el.dataset.person);
     const isInternal = el.dataset.verdict === 'internal' || matched?.verdict === 'internal' || /internal address/i.test(matched?.why ?? '');
-    const postAllow = () => api(`/logins/web/${enc(el.dataset.site)}/hosts?person=${enc(el.dataset.person)}`, { method: 'POST', body: JSON.stringify({ host: el.dataset.host, allowInternal: isInternal, ...(el.dataset.rev && { siteRev: el.dataset.rev }) }) });
+    const postAllow = allowInternal => api(`/logins/web/${enc(el.dataset.site)}/hosts?person=${enc(el.dataset.person)}`, { method: 'POST', body: JSON.stringify({ host: el.dataset.host, allowInternal, ...(el.dataset.rev && { siteRev: el.dataset.rev }) }) });
+    const confirmInternalAllow = () => ask({
+      title: `Allow internal host ${el.dataset.host}?`,
+      text: `Allows this exact internal host (${el.dataset.host}) for all users' websites in .rf/internal.json (any user's portal will be able to reach ${el.dataset.host}, not only ${el.dataset.site}).`,
+      ok: 'Allow for all users',
+      kind: 'danger',
+      act: () => postAllow(true),
+    });
     if (isInternal) {
-      if (!await ask({
-        title: `Allow internal host ${el.dataset.host}?`,
-        text: `Allows this exact internal host (${el.dataset.host}) for all users' websites in .rf/internal.json (any user's portal will be able to reach ${el.dataset.host}, not only ${el.dataset.site}).`,
-        ok: 'Allow for all users',
-        kind: 'danger',
-        act: postAllow,
-      })) return;
+      if (!await confirmInternalAllow()) return;
     } else {
-      await postAllow();
+      try {
+        await postAllow(false);
+      } catch (e) {
+        if (e.cause === 409 && /resolves to an internal address/i.test(e.message)) {
+          if (!await confirmInternalAllow()) return;
+        } else {
+          throw e;
+        }
+      }
     }
     await refresh();
     renderPv();
