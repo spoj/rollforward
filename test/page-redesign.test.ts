@@ -552,7 +552,7 @@ test('only admins see the server-filtered high and internal host decisions in Wa
         await page.click('[data-act=allow-host][data-host="files.other.test"]');
         await page.waitForSelector('[data-act=allow-host]', { state: 'detached' });
         assert.deepEqual(requests.find(r => r.path.startsWith('/logins/web/portal/hosts?')), {
-          path: '/logins/web/portal/hosts?person=bob%40demo.test', method: 'POST', body: { host: 'files.other.test' },
+          path: '/logins/web/portal/hosts?person=bob%40demo.test', method: 'POST', body: { host: 'files.other.test', allowInternal: false },
         });
       } else assert.doesNotMatch(await page.textContent('#pv') ?? '', /was refused|files\.other\.test|internal\.test/);
     } finally {
@@ -1443,7 +1443,7 @@ test('Sign in again preserves return context from #needs (with honest autonomous
     assert.match(await page.locator('#ask').innerText(), /Allow internal host intra\.corp\.local\?[\s\S]*all users' websites[\s\S]*\.rf\/internal\.json/);
     const allowReq = page.waitForRequest(r => r.url().includes('/logins/web/portal/hosts?person=bob%40demo.test') && r.method() === 'POST');
     await page.click('#ask button:text-is("Allow for all users")');
-    assert.deepEqual((await allowReq).postDataJSON(), { host: 'intra.corp.local' });
+    assert.deepEqual((await allowReq).postDataJSON(), { host: 'intra.corp.local', allowInternal: true });
   } finally { await page.close(); }
 });
 

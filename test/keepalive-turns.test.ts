@@ -10,6 +10,7 @@ import { logins, personDir, saveLogin } from '../src/logins.ts';
 // Keepalive turns against a stand-in browser service whose page takes `pageMs` to answer, fails for the hosts in `failing` as a page
 // that never finished loading does, and shows `shown` where set; it counts the browsers open at once.
 let pageMs = 0, open = 0, most = 0, n = 0, shown: { url: string; password: boolean } | undefined;
+let closeStateOverride: unknown = undefined, closeLogOverride: unknown[] = [];
 const failing = new Set<string>(), sessions = new Map<string, string>(), turns: string[] = [];
 const sleep = (ms: number) => new Promise(ok => setTimeout(ok, ms));
 const service = createServer(async (req, res) => {
@@ -25,7 +26,8 @@ const service = createServer(async (req, res) => {
   const id = req.url!.split('/')[2], url = sessions.get(id)!;
   if (req.method === 'DELETE') {
     open--;
-    return void res.end(JSON.stringify({ state: { cookies: [{ domain: new URL(url).hostname, value: 'refreshed' }], origins: [] }, log: [] }));
+    const st = closeStateOverride !== undefined ? closeStateOverride : { cookies: [{ domain: new URL(url).hostname, value: 'refreshed' }], origins: [] };
+    return void res.end(JSON.stringify({ state: st, log: closeLogOverride }));
   }
   await sleep(pageMs);
   if (failing.has(new URL(url).hostname)) return void res.writeHead(500).end(JSON.stringify({ error: 'page.waitForLoadState: Timeout 30000ms exceeded.' }));
@@ -42,6 +44,8 @@ beforeEach(t => {
   initSystem(root);
   saveTree({ workspaces: { w: { name: 'Work', owners: [], members: [] } }, series: {} });
   [pageMs, open, most, shown] = [0, 0, 0, undefined];
+  closeStateOverride = undefined;
+  closeLogOverride = [];
   failing.clear();
   turns.length = 0;
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -101,4 +105,39 @@ test('a keepalive turn that finds the login signed out says so in the server out
   assert.match(line, /expired/);
   assert.match(line, /https:\/\/e1\.synthetic\.test\/jde\/E1Menu\.maf/);
   assert.doesNotMatch(line, /RID|c22583454cc1f0c6/);
+});
+
+test('keepAlive treats null snapshot on healthy page as retryable, catches intermediate logout redirect, and redacts matrix jsessionid in expiry logs (R2-S3-03/06/07)', async t => {
+  const at = Date.now() + 2 * 86_400_000, [p1, p2, p3] = people('r2', 3), said: string[] = [];
+  t.mock.method(console, 'log', (...x: unknown[]) => { said.push(x.join(' ')); });
+  t.mock.method(console, 'error', (...x: unknown[]) => { said.push(x.join(' ')); });
+
+  // 1. Healthy page + state:null (snapshot timeout) must NOT expire login
+  keeping([p1], at);
+  closeStateOverride = null;
+  shown = { url: 'https://e1.synthetic.test/jde/home', password: false };
+  await keepAlive(new Date(at));
+  assert.equal(logins(p1).find(l => l.id === 'web:e1')!.expired, undefined, 'null snapshot on healthy page must not expire login');
+
+  // 2. Intermediate /logout redirect in close log expires login even if final page looks benign
+  keeping([p2], at);
+  closeStateOverride = { cookies: [{ domain: 'e1.synthetic.test', name: 'lang', value: 'en' }], origins: [] };
+  closeLogOverride = [
+    { method: 'GET', url: 'https://e1.synthetic.test/logout', status: 302, dest: 'document' },
+    { method: 'GET', url: 'https://e1.synthetic.test/welcome', status: 200, dest: 'document' },
+  ];
+  shown = { url: 'https://e1.synthetic.test/welcome', password: false };
+  await keepAlive(new Date(at));
+  assert.equal(logins(p2).find(l => l.id === 'web:e1')!.expired, true, 'intermediate logout navigation must expire login');
+
+  // 3. Matrix ;jsessionid= in redirect pathname is redacted in server expiry log
+  keeping([p3], at);
+  closeLogOverride = [];
+  shown = { url: 'https://e1.synthetic.test/login;jsessionid=MATRIX_SESS_999', password: true };
+  await keepAlive(new Date(at));
+  assert.equal(logins(p3).find(l => l.id === 'web:e1')!.expired, true);
+  const line = said.find(s => s.includes(`${p3}'s login to e1`));
+  assert.ok(line);
+  assert.doesNotMatch(line, /MATRIX_SESS_999/);
+  assert.match(line, /;jsessionid=\[REDACTED\]/);
 });

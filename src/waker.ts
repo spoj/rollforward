@@ -20,7 +20,7 @@ import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from '.
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
-import { scrubText } from './redact.ts';
+import { redactAuditTarget, scrubText } from './redact.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
 const LIMIT_MS = Number(process.env.RF_LIMIT_MIN ?? 120) * 60_000;
@@ -162,7 +162,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   const t = treeView(), us = usersView(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
   const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)], sites = websitesOf(by);
   const offers = new Map(logins(by).flatMap(l => l.offers.map(o => [o.id, o.name])));
-  const delegated = (l: string) => l.startsWith('web:') && sites[l.slice(4)] ? `${l} at ${sites[l.slice(4)].url}` : offers.has(l) ? `${l} (${offers.get(l)})` : l;
+  const delegated = (l: string) => l.startsWith('web:') && sites[l.slice(4)] ? `${l} at ${redactAuditTarget(sites[l.slice(4)].url)}` : offers.has(l) ? `${l} (${offers.get(l)})` : l;
   // Outcomes recorded on closed instances before it, so context isn't lost on roll-forward.
   const outcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => {
     const see = e.see;

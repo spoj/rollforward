@@ -1916,7 +1916,7 @@ function closePv(restore = false) {
   if (pv?.saving) return;
   accountOpens++;
   if (restore && pv?.back && pv.settings?.kind === 'logins') pv.back.settings.logins = pv.settings.logins;
-  if (pv?.signin) api(`/signins/${pv.signin}`, { method: 'DELETE' }).catch(e => toast(e.message));
+  if (pv?.signin && !pv.signinConsumed) api(`/signins/${pv.signin}`, { method: 'DELETE' }).catch(e => toast(e.message));
   pv = restore ? pv?.back ?? null : null;
   renderPv();
 }
@@ -2625,7 +2625,7 @@ async function onAct(act, el) {
     const back = returnTo === 'series' && !before?.back && ['series', 'start'].includes(before?.settings?.kind) ? before : before?.back;
     const p = pv = { title: `Sign in to ${vpn ? `${el.dataset.id} VPN` : el.dataset.name}`, signin: r.id, expires: r.expires, vpn, keep: !vpn && Boolean(prevLogin?.keepalive), returnTo, back, website: before?.website, workspace: before?.workspace, shown: before?.shown ?? [] };
     renderPv();
-    while (pv === p && p.signin) {
+    while (pv === p && p.signin && !p.signinExpired) {
       if (p.saving) {
         await new Promise(ok => setTimeout(ok, 1000));
         continue;
@@ -2636,14 +2636,16 @@ async function onAct(act, el) {
         renderPv();
         break;
       }
-      $('#signin-clock').textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+      const clock = $('#signin-clock');
+      if (!clock) break;
+      clock.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
       await new Promise(ok => setTimeout(ok, 1000));
     }
   }
   if (act === 'allow-host') {
     const matched = refused.find(r => r.site === el.dataset.site && r.host === el.dataset.host && r.login === el.dataset.person);
     const isInternal = el.dataset.verdict === 'internal' || matched?.verdict === 'internal' || /internal address/i.test(matched?.why ?? '');
-    const postAllow = () => api(`/logins/web/${enc(el.dataset.site)}/hosts?person=${enc(el.dataset.person)}`, { method: 'POST', body: JSON.stringify({ host: el.dataset.host, ...(el.dataset.rev && { siteRev: el.dataset.rev }) }) });
+    const postAllow = () => api(`/logins/web/${enc(el.dataset.site)}/hosts?person=${enc(el.dataset.person)}`, { method: 'POST', body: JSON.stringify({ host: el.dataset.host, allowInternal: isInternal, ...(el.dataset.rev && { siteRev: el.dataset.rev }) }) });
     if (isInternal) {
       if (!await ask({
         title: `Allow internal host ${el.dataset.host}?`,
@@ -2753,7 +2755,10 @@ async function onAct(act, el) {
       if (!p.vpn) {
         p.saving = false;
         p.signinError = e.message;
-        if (e.cause === 410 || e.cause === 404 || e.cause === 422) p.signinExpired = true;
+        if (e.cause === 410 || e.cause === 404 || e.cause === 422) {
+          p.signinExpired = true;
+          p.signinConsumed = true;
+        }
         if (pv === p) renderPv();
         return;
       }

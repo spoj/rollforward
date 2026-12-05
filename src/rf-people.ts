@@ -1006,11 +1006,11 @@ else if (cmd === 'comment' && args.length < 2) {
   if (flags.json) console.log(JSON.stringify(all, null, 1));
   else {
     const nowIso = new Date().toISOString();
-    const needFallback = all.some((l: any) => l.keepalive > nowIso && l.keepaliveState === undefined);
+    const needFallback = all.some((l: any) => !l.expired && l.keepalive > nowIso && l.keepaliveState === undefined);
     const [me, grantsList] = needFallback ? await Promise.all([get('/me'), get('/grants')]) : [null, []];
     for (const l of all) {
       let keepNote = '';
-      if (l.keepalive > nowIso) {
+      if (!l.expired && l.keepalive > nowIso) {
         if (l.keepaliveState !== undefined) {
           keepNote = l.keepaliveState === 'active' ? `, kept alive until ${when(l.keepalive)}`
             : l.keepaliveState === 'no-grant' ? ', keepalive paused until workspace access is approved'

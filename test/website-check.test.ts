@@ -679,7 +679,7 @@ test('security hardening: logout guard (fragment/SSO/keepalive), origin port loc
       signedOutDuringCheck = true;
       signOut(email, 'web:revoked');
     }
-  }), { status: 409 });
+  }), { status: 410 });
   blockFailure = false;
   assert.equal(logins(email).some(l => l.id === 'web:revoked'), false, 'signed-out login must not be resurrected after /blocked failure');
 
@@ -722,4 +722,45 @@ test('endSignIn runs deterministic own-host rules (strictly excluding siblings) 
   const id2 = await startSignIn(email, 'saas', '');
   await endSignIn(email, id2, true);
   assert.equal(logins(email).find(l => l.id === 'web:saas')!.resigninHint, undefined);
+});
+
+test('Round 2 browser hardening: matrix/fragment URL creds, JDE jdeLogout & /docs/logout-guide, legacy v0.13.14 siteIdentity compat, empty filtered jar starts checkWebsite without overwriting login, and confirmInternal guard', async () => {
+  const { legacySiteIdentity, setSite, siteIdentity, siteMatchesIdentity, allowHost } = await import('../src/browsers.ts');
+  const me = { email, name: 'Alice', role: 'admin' as const, groups: [] };
+
+  // Matrix & fragment credential params rejected; benign SPA fragment and /docs/logout-guide allowed; jdeLogout rejected
+  await assert.rejects(addSite(email, 'matcred', 'https://portal.vendor.test/app;jsessionid=MATRIX123'), { status: 400, message: /matrix parameters/ });
+  await assert.rejects(addSite(email, 'fragcred', 'https://portal.vendor.test/app#access_token=FRAG123'), { status: 400, message: /fragment/ });
+  await assert.rejects(addSite(email, 'jdelog', 'https://portal.vendor.test/jde?jdeowpAction=jdeLogout'), { status: 400, message: /sign-out link/ });
+  await addSite(email, 'docguide', 'https://portal.vendor.test/docs/logout-guide#/dashboard');
+
+  // Legacy v0.13.14 siteIdentity (hash of [url, added]) continues matching after v0.14.0 deploy and across a same-origin path edit
+  const beforeEdit = websitesOf(email).docguide;
+  const legacyHash = legacySiteIdentity(beforeEdit);
+  assert.notEqual(legacyHash, siteIdentity(beforeEdit));
+  assert.equal(siteMatchesIdentity(beforeEdit, legacyHash), true);
+  await setSite(me, 'docguide', { url: 'https://portal.vendor.test/home' });
+  const afterEdit = websitesOf(email).docguide;
+  assert.equal(siteMatchesIdentity(afterEdit, legacyHash), true, 'legacy v0.13.14 Waiting stamp stays valid across path edit');
+  assert.equal(siteMatchesIdentity(afterEdit, siteIdentity(beforeEdit)), true);
+
+  // Empty filtered jar on first sign-in with undecided third-party cookie does NOT publish empty login and DOES start checkWebsite
+  await addSite(email, 'idp-only', 'https://app.vendor.test/home');
+  log = [
+    { method: 'GET', url: 'https://app.vendor.test/home', status: 302, dest: 'document', live: true },
+    { method: 'GET', url: 'https://sso.partner.test/auth', status: 200, dest: 'document', from: 'https://app.vendor.test/home' },
+  ];
+  state = { cookies: [{ domain: 'sso.partner.test', name: 'sso', value: 'tok' }], origins: [] };
+  const idpId = await startSignIn(email, 'idp-only', '');
+  await assert.rejects(endSignIn(email, idpId, true), (e: any) => e.status === 422 && /host checks have started/.test(e.message));
+  assert.equal(logins(email).some(l => l.id === 'web:idp-only'), false, 'must not publish empty non-expired login');
+  for (let i = 0; i < 60 && isCheckingWebsite(email, 'idp-only'); i++) await new Promise(ok => setTimeout(ok, 10));
+  assert.ok(websitesOf(email)['idp-only'].checks?.['sso.partner.test'], 'checkWebsite ran for undecided SSO host despite 422');
+
+  // allowHost with confirmInternal:false refuses internal host without adding it to internal.json
+  changeWebsite(email, 'docguide', { checks: { '10.9.8.7': { verdict: 'high', why: 'High risk' } } });
+  await assert.rejects(
+    allowHost(me, 'docguide', '10.9.8.7', email, undefined, siteIdentity(websitesOf(email).docguide), { confirmInternal: false }),
+    { status: 409, message: /internal address/ },
+  );
 });

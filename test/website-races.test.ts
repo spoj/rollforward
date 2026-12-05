@@ -106,13 +106,13 @@ for (const saving of [false, true]) test(`clearing a header prevents an open sig
   oldLogin();
   const id = await startSignIn(email, 'portal', '');
   const pending = saving ? pause(t, `DELETE /sessions/${id}`) : undefined;
-  const saved = pending ? assert.rejects(endSignIn(email, id, true), { status: 409 }) : undefined;
+  const saved = pending ? assert.rejects(endSignIn(email, id, true), { status: 410 }) : undefined;
   if (pending) await pending.seen.promise;
   await setSite({ email, name: 'Alice', role: 'user', groups: [] }, 'portal', { header: '' });
   assert.equal(existsSync(join(personDir(email), 'web:portal.header.sealed')), false);
   pending?.release.resolve();
   if (saved) await saved;
-  else await assert.rejects(endSignIn(email, id, true), { status: 409 });
+  else await assert.rejects(endSignIn(email, id, true), { status: 410 });
   assert.equal(existsSync(join(personDir(email), 'web:portal.header.sealed')), false);
   assert.equal(JSON.parse(secret(email, 'web:portal')).cookies[0].value, 'original');
 });
@@ -337,7 +337,7 @@ test('Checking is memory-only and shutdown drains assessments only within its de
 test('canceling while the live log is pending prevents the same sign-in from saving', { timeout: 5000 }, async t => {
   await portal();
   const id = await startSignIn(email, 'portal', 'canceled-token'), pending = pause(t, `GET /sessions/${id}/log`);
-  const saving = assert.rejects(endSignIn(email, id, true), { status: 409 });
+  const saving = assert.rejects(endSignIn(email, id, true), { status: 410 });
   await pending.seen.promise;
   await endSignIn(email, id, false);
   pending.release.resolve();
@@ -350,7 +350,7 @@ test('canceling while the live log is pending prevents the same sign-in from sav
 test('a newer sign-in cancels a pending live-log save without invalidating itself', { timeout: 5000 }, async t => {
   await portal();
   const first = await startSignIn(email, 'portal', 'first-token'), pending = pause(t, `GET /sessions/${first}/log`);
-  const saving = assert.rejects(endSignIn(email, first, true), { status: 409 });
+  const saving = assert.rejects(endSignIn(email, first, true), { status: 410 });
   await pending.seen.promise;
   const second = await startSignIn(email, 'portal', 'second-token');
   await endSignIn(email, second, true);
@@ -376,7 +376,7 @@ test('an older browser opening cannot become current after a newer sign-in saves
 test('replacing a website during close prevents its old sign-in evidence from checking the replacement', { timeout: 5000 }, async t => {
   await portal();
   const id = await startSignIn(email, 'portal', 'old-token'), pending = pause(t, `DELETE /sessions/${id}`);
-  const saving = assert.rejects(endSignIn(email, id, true), { status: 409 });
+  const saving = assert.rejects(endSignIn(email, id, true), { status: 410 });
   await pending.seen.promise;
   removeSite(email, 'portal');
   await addSite(email, 'portal', 'https://general.review.test/');

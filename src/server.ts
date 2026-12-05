@@ -23,7 +23,7 @@ import { answered as callsAnswered, byLogin, call, configureExecPolicy, connecti
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, hasPendingManifestMigration, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, resumePendingBrowserJudgments, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, siteMatchesIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -396,7 +396,7 @@ function refusedHosts(me: Me) {
           const login = e.login as string, site = e.site as string, siteObj = sitesFor(login)[site];
           if (!siteObj) continue;
           const ts = Date.parse(e.at) || 0;
-          if (typeof e.siteId === 'string' ? siteIdentity(siteObj) !== e.siteId : (siteObj.added && ts < (Date.parse(siteObj.added) || 0))) continue;
+          if (typeof e.siteId === 'string' ? !siteMatchesIdentity(siteObj, e.siteId) : (siteObj.added && ts < (Date.parse(siteObj.added) || 0))) continue;
           const checks = siteObj.checks ?? {};
           const hosts = unreached(siteObj, Object.keys(e.hosts as Record<string, number>)).filter(h => Object.hasOwn(checks, h) && ['high', 'internal'].includes(checks[h].verdict));
           for (const h of hosts) {
@@ -2641,7 +2641,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       }
       const nowIso = new Date().toISOString();
       send(res, 200, logins(me.email).map(l => {
-        const keepActive = Boolean(l.keepalive && l.keepalive > nowIso);
+        const keepActive = Boolean(!l.expired && l.keepalive && l.keepalive > nowIso);
         const keepaliveState = !keepActive ? undefined
           : !canKeep ? 'no-capability'
           : l.kind === 'website' && approvedSites.has(l.id.slice(4)) ? 'active'
@@ -2728,8 +2728,9 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       const data = await json(req), site = decodeURIComponent(url.pathname.split('/')[3]), host = String(data.host ?? ''), person = url.searchParams.get('person') ?? me.email;
       if (data.allow !== undefined && typeof data.allow !== 'boolean') throw new HttpError(400, 'allow: true or false');
       if (data.siteRev !== undefined && typeof data.siteRev !== 'string') throw new HttpError(400, 'siteRev: string');
+      if (data.allowInternal !== undefined && typeof data.allowInternal !== 'boolean') throw new HttpError(400, 'allowInternal: true or false');
       if (data.allow === false) await refuseHost(me, site, host, person, () => recheckRequest(req), data.siteRev);
-      else await allowHost(me, site, host, person, () => recheckRequest(req), data.siteRev);
+      else await allowHost(me, site, host, person, () => recheckRequest(req), data.siteRev, data.allowInternal !== undefined ? { confirmInternal: data.allowInternal } : undefined);
       send(res, 200, 'ok');
     }
     else if (/^\/logins\/web\/[^/]+\/hosts\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
@@ -2861,7 +2862,17 @@ let browserReap: Awaited<ReturnType<typeof startBrowserReap>> | undefined;
 if (!verifyOnly) {
   dropTornLine(join(rfDir(), 'log.jsonl'));
   migrateBrowserManifests();
-  if (process.env.RF_BROWSER_URL) browserReap = await startBrowserReap();
+  resumePendingBrowserJudgments();
+  if (process.env.RF_BROWSER_URL) {
+    browserReap = await startBrowserReap();
+  } else if (hasPendingManifestMigration()) {
+    const retryMig = setInterval(() => {
+      migrateBrowserManifests();
+      resumePendingBrowserJudgments();
+      if (!hasPendingManifestMigration()) clearInterval(retryMig);
+    }, 30_000);
+    retryMig.unref();
+  }
   await reapVpns().catch(e => console.error('the tunnel service: tunnels a restart left may still be open, and VPNs fail until it answers', e));
 }
 // A stop, as an update's, cuts the runs (waker.ts stop()) and exits once what they had sent is answered and logged, within 10 s.

@@ -17,10 +17,10 @@ import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, forgetGrants, unapproved } from './grants.ts';
 import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, queryOf, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
+import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, isVerdictReuseEligible, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
 import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
-import { isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, scrubText, tokenizeKey } from './redact.ts';
+import { isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, scrubFreeTextSecrets, scrubText, tokenizeKey } from './redact.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
 // throwaway container per session, driven over CDP, whose proxy keeps to a website's hosts and logs every request. A website login is
@@ -349,14 +349,18 @@ export const categories = ['company', 'vendor', 'bank', 'government', 'general']
 type Classification = { what: string; category: typeof categories[number]; risk: typeof risks[number] };
 export type Profile = (Classification & { flags: string[]; curated?: true }) | { error: string };
 export const profiles = () => readJson<Record<string, Classification & { by: string; at: string }>>('profiles.json', {});
-export type Website = { url: string; hosts: string[]; writeback: boolean; via?: string; header?: string; keepalive?: string; every?: number; profile?: Profile; checks?: Record<string, { verdict: 'pass' | 'refused' | 'high' | 'internal'; why: string }>; added: string; generation?: number };
+export type Website = { url: string; hosts: string[]; writeback: boolean; via?: string; header?: string; keepalive?: string; every?: number; profile?: Profile; checks?: Record<string, { verdict: 'pass' | 'refused' | 'high' | 'internal'; why: string }>; added: string; generation?: number; legacyIdentity?: string };
 const websiteGenerations = new Map<string, number>();
+export const legacySiteIdentity = (w: Pick<Website, 'url' | 'added'>) =>
+  createHash('sha256').update(JSON.stringify([w.url, w.added])).digest('hex').slice(0, 16);
 export const siteIdentity = (w: Pick<Website, 'url' | 'added'>) => {
   const origin = URL.parse(w.url)?.origin ?? w.url;
   return createHash('sha256').update(JSON.stringify([origin, w.added])).digest('hex').slice(0, 16);
 };
+export const siteMatchesIdentity = (w: Pick<Website, 'url' | 'added' | 'legacyIdentity'>, stampedId: string): boolean =>
+  stampedId === siteIdentity(w) || stampedId === legacySiteIdentity(w) || (Boolean(w.legacyIdentity) && stampedId === w.legacyIdentity);
 function assertWaitingDecision(site: string, w: Website, h: string, expectedRev: string) {
-  if (siteIdentity(w) !== expectedRev) throw new HttpError(409, `${site} was replaced or changed; refresh and retry`);
+  if (!siteMatchesIdentity(w, expectedRev)) throw new HttpError(409, `${site} was replaced or changed; refresh and retry`);
   if (reached(w).some(p => covers(p, h)) || !Object.hasOwn(w.checks ?? {}, h) || !['high', 'internal'].includes(w.checks![h].verdict))
     throw new HttpError(409, `${h} is no longer waiting on a decision; refresh and retry`);
 }
@@ -443,6 +447,14 @@ function currentSignIn(s: SignIn) {
   return w;
 }
 
+function currentConsumedSignIn(s: SignIn) {
+  try { return currentSignIn(s); }
+  catch (e) {
+    if (e instanceof HttpError && e.status === 409) throw new HttpError(410, e.message);
+    throw e;
+  }
+}
+
 export async function startSignIn(email: string, site: string, given: string, caller?: Me, recheck?: () => void): Promise<string> {
   const w = website(email, site), kept = `web:${site}.header`, key = `${email} ${site}`;
   let token;
@@ -494,7 +506,8 @@ export async function endUnpermittedSignIns() {
   }
 }
 
-const LOGOUT_WORD_RE = /\b(logout|logoff|signout|sign[-_]?out|log[-_]?out)\b/i;
+const LOGOUT_PATH_SEG_RE = /^(?:logout|logoff|signout|sign[-_]?out|log[-_]?out)(?:\.(?:do|jsp|html?|aspx?|php|cfm|action|cgi|pl))?$/i;
+const LOGOUT_ACTION_VAL_RE = /(?:^|[^a-z])(?:logout|logoff|signout|sign[-_]?out|log[-_]?out)(?:$|[^a-z])|(?:logout|logoff|signout)$/i;
 const LOGOUT_ACTION_KEYS = new Set([
   'action', 'act', 'cmd', 'command', 'do', 'op', 'operation', 'method', 'mode',
   'event', 'eventid', 'task', 'page', 'view', 'route', 'step', 'func', 'function', 'fn',
@@ -506,11 +519,13 @@ function isLogoutUrl(raw: string): boolean {
   const u = URL.parse(raw);
   if (!u) return false;
   const checkPathSegs = (path: string) => {
-    for (const seg of path.split('/')) {
-      if (!seg) continue;
-      let decoded = seg;
-      try { decoded = decodeURIComponent(seg); } catch {}
-      if (LOGOUT_WORD_RE.test(seg) || LOGOUT_WORD_RE.test(decoded)) return true;
+    for (const rawSeg of path.split('/')) {
+      if (!rawSeg) continue;
+      let decoded = rawSeg;
+      try { decoded = decodeURIComponent(rawSeg); } catch {}
+      const rawBase = rawSeg.split(/;|%3b/i)[0] ?? '';
+      const decBase = decoded.split(';')[0] ?? '';
+      if (LOGOUT_PATH_SEG_RE.test(rawBase) || LOGOUT_PATH_SEG_RE.test(decBase)) return true;
     }
     return false;
   };
@@ -519,11 +534,11 @@ function isLogoutUrl(raw: string): boolean {
       const tokens = tokenizeKey(k);
       const joined = tokens.join('_');
       const last = tokens[tokens.length - 1] ?? '';
-      if (LOGOUT_BOOL_KEYS.has(joined) || (tokens.length === 1 && LOGOUT_WORD_RE.test(k))) {
+      if (LOGOUT_BOOL_KEYS.has(joined) || (tokens.length === 1 && LOGOUT_PATH_SEG_RE.test(k))) {
         if (!FALSY_VAL_RE.test(v.trim())) return true;
         continue;
       }
-      if (LOGOUT_ACTION_KEYS.has(last) && LOGOUT_WORD_RE.test(v)) return true;
+      if (LOGOUT_ACTION_KEYS.has(last) && LOGOUT_ACTION_VAL_RE.test(v.trim())) return true;
     }
     return false;
   };
@@ -552,9 +567,48 @@ function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
   if (u.username || u.password) {
     throw new HttpError(400, `${field}: remove embedded username or password from the URL`);
   }
+  for (const seg of u.pathname.split('/')) {
+    if (!seg) continue;
+    let decSeg = seg;
+    try { decSeg = decodeURIComponent(seg); } catch {}
+    if (decSeg.includes(';')) {
+      const parts = decSeg.split(';').slice(1);
+      for (const part of parts) {
+        const eq = part.indexOf('=');
+        if (eq < 0) {
+          if (isSensitiveValue(part)) throw new HttpError(400, `${field}: remove credential or session matrix parameters from the URL`);
+          continue;
+        }
+        const k = part.slice(0, eq), v = part.slice(eq + 1);
+        if (isSensitiveKey(k) || isSensitiveContainerKey(k) || isSensitiveValue(k) || isSensitiveValue(v)) {
+          throw new HttpError(400, `${field}: remove credential or session matrix parameters from the URL`);
+        }
+      }
+    }
+    if (isSensitiveValue(decSeg)) {
+      throw new HttpError(400, `${field}: remove embedded credential tokens from the URL path`);
+    }
+  }
   for (const [k, v] of u.searchParams) {
-    if (isSensitiveKey(k) || isSensitiveValue(k) || isSensitiveValue(v)) {
+    if (isSensitiveKey(k) || isSensitiveContainerKey(k) || isSensitiveValue(k) || isSensitiveValue(v)) {
       throw new HttpError(400, `${field}: remove credential or token query parameters from the URL`);
+    }
+  }
+  if (u.hash && u.hash.length > 1) {
+    const rawFrag = u.hash.slice(1);
+    let decFrag = rawFrag;
+    try { decFrag = decodeURIComponent(rawFrag); } catch {}
+    if (isSensitiveValue(rawFrag) || isSensitiveValue(decFrag)) {
+      throw new HttpError(400, `${field}: remove credential tokens from the URL fragment`);
+    }
+    const qIdx = rawFrag.indexOf('?');
+    const paramCandidate = qIdx >= 0 ? rawFrag.slice(qIdx + 1) : (rawFrag.includes('=') ? rawFrag : '');
+    if (paramCandidate) {
+      for (const [k, v] of new URLSearchParams(paramCandidate)) {
+        if (isSensitiveKey(k) || isSensitiveContainerKey(k) || isSensitiveValue(k) || isSensitiveValue(v)) {
+          throw new HttpError(400, `${field}: remove credential or token parameters from the URL fragment`);
+        }
+      }
     }
   }
 }
@@ -624,7 +678,9 @@ export async function setSite(by: Me, name: string, change: Record<string, unkno
   }
   if (rawEvery !== undefined && !(every && Number(every[1]) > 0)) throw new HttpError(400, 'every: minutes or hours, such as 10m or 1h');
   if (change.header === '') rmSync(join(personDir(person), `web:${name}.header.sealed`), { force: true });
+  const nextLegacyIdentity = targetUrl !== w.url ? (w.legacyIdentity ?? legacySiteIdentity(w)) : w.legacyIdentity;
   saveWebsites(person, { ...websitesOf(person), [name]: { url: targetUrl, hosts: w.hosts, writeback: x.writeback !== false && x.writeback !== 'false', added: w.added, generation: viaChanged ? (w.generation ?? 0) + 1 : w.generation,
+    ...(nextLegacyIdentity && { legacyIdentity: nextLegacyIdentity }),
     ...(x.header && { header: String(x.header) }), ...(x.via && { via: String(x.via) }),
     ...(x.keepalive !== undefined && x.keepalive !== '' && { keepalive: String(x.keepalive) }), ...(every && { every: Number(every[1]) * (every[2] === 'h' ? 60 : 1) }),
     ...(w.profile && { profile: w.profile }), ...(w.checks && { checks: viaChanged ? Object.fromEntries(Object.entries(w.checks).filter(([h, c]) => c.verdict === 'refused' || !vpnHosts(targetUrl).some(p => covers(p, h)))) : w.checks }) } });
@@ -709,11 +765,14 @@ export function removeSite(email: string, name: string): Promise<void> {
 }
 
 // Admins may override a host verdict, including an exact internal host for everyone's websites.
-export async function allowHost(by: Me, site: string, host: string, email = by.email, recheck?: () => void, expectedRev?: string) {
+export async function allowHost(by: Me, site: string, host: string, email = by.email, recheck?: () => void, expectedRev?: string, opts?: { confirmInternal?: boolean }) {
   if (by.role !== 'admin') throw new HttpError(403, 'admins allow website hosts');
   const before = website(email, site), h = host.trim().toLowerCase(), beforeEpoch = websiteEpoch(email, site);
   if (expectedRev !== undefined) assertWaitingDecision(site, before, h, expectedRev);
   const routed = throughVpn(before, h), inside = !routed && await resolvesInternal(h);
+  if (inside && !letIn()[h] && opts?.confirmInternal === false) {
+    throw new HttpError(409, `${h} now resolves to an internal address; refresh and confirm global internal access to allow it for all users`);
+  }
   await checkHost(h, routed || inside);
   recheck?.();
   const w = website(email, site);
@@ -781,6 +840,17 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
         changes.emit('change', 'tree');
         throw new HttpError(410, 'This sign-in expired; sign in again.');
       }
+      if (Date.now() >= signing.expires + signInGraceMs()) {
+        if (signIns.get(id) === signing) {
+          dropSignIn(id);
+          changes.emit('change', 'tree');
+          void close(id).catch(() => {});
+        }
+        throw new HttpError(410, 'This sign-in expired; sign in again.');
+      }
+      if (signIns.get(id) === signing && !signInTimers.has(id)) {
+        trackSignIn(id, signing);
+      }
       throw e;
     });
     try { currentSignIn(signing); } catch (e) {
@@ -790,6 +860,7 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
         changes.emit('change', 'tree');
         await close(id).catch(err => { if (!sessionGone(err)) throw err; });
       }
+      if (e instanceof HttpError && e.status === 409) throw new HttpError(410, e.message);
       throw e;
     }
     if (!log.some((e: Entry) => e.live)) {
@@ -828,7 +899,7 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
     if (save && expired) throw new HttpError(410, 'This sign-in expired; sign in again.');
     if (!save) return;
     recheck?.();
-    let w = currentSignIn(signing);
+    let w = currentConsumedSignIn(signing);
     // Run fast deterministic own-host rules (preserving PSL sibling-subdomain exclusion!) before trimming saved cookies/storage.
     const candidates = websiteCandidates(w, trace), address = new URL(w.url).hostname;
     const undecided = candidates.filter(h => !w.checks?.[h] || (w.checks[h].verdict === 'internal' && (!!letIn()[h] || throughVpn(w, h))));
@@ -838,18 +909,18 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
       try {
         const rules = await evaluateDeterministicHostRules(w, todo, () => {
           recheck?.();
-          currentSignIn(signing);
+          currentConsumedSignIn(signing);
         });
         recheck?.();
-        settleWebsiteChecks(email, site, () => Boolean(currentSignIn(signing)), rules);
-        w = currentSignIn(signing);
+        settleWebsiteChecks(email, site, () => Boolean(currentConsumedSignIn(signing)), rules);
+        w = currentConsumedSignIn(signing);
       } catch (e) {
-        if (e instanceof HttpError && [401, 403, 404, 409].includes(e.status)) throw e;
+        if (e instanceof HttpError && [401, 403, 404, 409, 410].includes(e.status)) throw e;
         console.error(`checking deterministic hosts for ${site} on sign-in:`, e);
       }
     }
     recheck?.();
-    w = currentSignIn(signing);
+    w = currentConsumedSignIn(signing);
     const allowed = allowedHosts(w), hosts = Object.keys(requests).filter(h => allowed.some(p => covers(p, h))), s = state as { cookies?: { domain: string }[]; origins?: { origin: string; localStorage?: unknown[] }[] };
     const trimmed = s && {
       ...s,
@@ -862,15 +933,12 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
       throw new HttpError(422, 'No usable sign-in session was captured (no cookies or site storage were retained); existing login left unchanged. Sign in again.');
     }
     if (!trimmedUsable) {
-      const existingLogin = logins(email).find(l => l.id === `web:${site}`);
-      let hasWorkingLogin = false;
-      if (existingLogin && !existingLogin.expired) {
-        try { hasWorkingLogin = hasUsableBrowserState(JSON.parse(secret(email, `web:${site}`))); } catch {}
-      }
       const hasPendingSsoHosts = websiteCandidates(w, trace).some(h => !w.checks?.[h]);
-      if (hasWorkingLogin || !hasPendingSsoHosts) {
-        throw new HttpError(422, 'No usable sign-in session was captured (no cookies or site storage were retained for allowed hosts); existing login left unchanged. Sign in again.');
+      if (hasPendingSsoHosts) {
+        checkWebsite(email, site, trace).catch(e => console.error(`checking ${site} after sign-in:`, e));
+        throw new HttpError(422, 'Sign-in cookies landed on hosts still being checked; host checks have started and existing login was left unchanged. Sign in again once hosts are allowed.');
       }
+      throw new HttpError(422, 'No usable sign-in session was captured (no cookies or site storage were retained for allowed hosts); existing login left unchanged. Sign in again.');
     }
     saveLogin(email, { id: `web:${site}`, kind: 'website', name, since: new Date().toISOString(), offers: [{ id: `web:${site}`, name }], ...(until && { keepalive: new Date(until).toISOString() }), trace }, JSON.stringify(trimmed));
     if (token) seal(email, `web:${site}.header`, token);
@@ -1061,7 +1129,11 @@ const manifestRoot = () => join(rfDir(), 'browser-manifests');
 const instManifestDir = (instId: string) => join(manifestRoot(), instId);
 const manifestPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.json`);
 const policySidecarPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.policy.json`);
+const policyPendingPathOf = (instId: string, openId: string) => join(instManifestDir(instId), `${openId}.policy.pending`);
 const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+
+let pendingManifestMigration = false;
+export const hasPendingManifestMigration = () => pendingManifestMigration;
 
 function purgeFlatManifestsInDir(manifestsDir: string, instId: string) {
   if (!existsSync(manifestsDir)) return;
@@ -1080,15 +1152,28 @@ function purgeFlatManifestsInDir(manifestsDir: string, instId: string) {
 
 export function migrateBrowserManifests(): number {
   const root = manifestRoot();
-  if (!existsSync(root)) return 0;
+  if (!existsSync(root)) {
+    pendingManifestMigration = false;
+    return 0;
+  }
   let moved = 0;
+  let retryableFailures = 0;
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const src = join(root, entry.name);
+    let raw: string;
+    let m: { inst?: unknown };
     try {
-      const m = JSON.parse(readFileSync(src, 'utf8')) as { inst?: unknown };
-      const instId = typeof m?.inst === 'string' ? m.inst : '';
-      if (!SAFE_OPEN_ID_RE.test(instId)) continue;
+      raw = readFileSync(src, 'utf8');
+      m = JSON.parse(raw) as { inst?: unknown };
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) retryableFailures++;
+      console.error(`migrating browser manifest ${entry.name}:`, e);
+      continue;
+    }
+    const instId = typeof m?.inst === 'string' ? m.inst : '';
+    if (!SAFE_OPEN_ID_RE.test(instId)) continue;
+    try {
       let deleted = false;
       try { deleted = isInstanceDeleted(instance(instId)); }
       catch (e) { if (e instanceof HttpError && e.status === 404) deleted = true; else throw e; }
@@ -1101,9 +1186,11 @@ export function migrateBrowserManifests(): number {
       renameSync(src, join(dstDir, entry.name));
       moved++;
     } catch (e) {
+      retryableFailures++;
       console.error(`migrating browser manifest ${entry.name}:`, e);
     }
   }
+  pendingManifestMigration = retryableFailures > 0;
   return moved;
 }
 
@@ -1480,11 +1567,24 @@ function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
 
 const BROWSER_DECIDE_DEADLINE_MS = 8_000;
 const MAX_STAGE2_JUDGMENTS_PER_SESSION = 32;
+const MAX_BROWSER_JUDGE_WORKERS = 2;
+const MAX_BROWSER_JUDGE_QUEUE = 64;
+type BrowserJudgeJob = { instId: string; sessionId: string; decide?: BrowserDecide };
+const browserJudgeQueue: BrowserJudgeJob[] = [];
+const browserJudgeQueuedKeys = new Set<string>();
 const pendingBrowserJudgments = new Set<Promise<void>>();
 
 export async function drainBrowserJudgments(ms = 5_000): Promise<void> {
-  if (!pendingBrowserJudgments.size) return;
-  await Promise.race([Promise.allSettled([...pendingBrowserJudgments]), new Promise(ok => setTimeout(ok, ms))]);
+  const deadline = Date.now() + ms;
+  while (pendingBrowserJudgments.size > 0 || browserJudgeQueue.length > 0) {
+    const rem = deadline - Date.now();
+    if (rem <= 0) return;
+    if (!pendingBrowserJudgments.size) {
+      pumpBrowserJudgeQueue();
+      if (!pendingBrowserJudgments.size) return;
+    }
+    await Promise.race([Promise.allSettled([...pendingBrowserJudgments]), new Promise(ok => setTimeout(ok, rem))]);
+  }
 }
 
 // Post-publish observe-only policy evaluation: reads the verified published http.jsonl (never mutating it,
@@ -1502,15 +1602,16 @@ export async function judgeBrowserSession(
   const res = readVerifiedWorkspaceFile(inst.dir, manifest.file, manifest.artifacts[manifest.file], MAX_AUDIT_LOG_BYTES);
   if (res.status !== 'ok' || !res.buf) return undefined;
 
-  const decide = opts.decide ?? defaultBrowserDecide;
-  const deadlineMs = opts.deadlineMs ?? defaultBrowserDecideDeadlineMs;
-  const cfgModel = loadExecPolicyConfig().decide?.model;
-  const pinnedModel = opts.model ?? cfgModel;
-  let activeModel: string | undefined = pinnedModel ?? (!opts.decide ? defaultBrowserDecideModel : undefined);
+  const explicitDecide = opts.decide;
+  const resolveBrowserDecide = () => explicitDecide ?? defaultBrowserDecide;
+  const deadlineMs = () => opts.deadlineMs ?? defaultBrowserDecideDeadlineMs;
+  const resolveCfgModel = () => loadExecPolicyConfig().decide?.model;
+  const resolvePinnedModel = () => opts.model ?? resolveCfgModel();
+  let activeModel: string | undefined = resolvePinnedModel() ?? (!explicitDecide ? defaultBrowserDecideModel : undefined);
   const t = treeView();
   const seriesObj = inst.seriesId ? t.series[inst.seriesId] : undefined;
   const rawTask = opts.task ?? `${seriesObj?.name ?? inst.seriesId}/${inst.label} run ${manifest.run} (${manifest.site})`;
-  const task = scrubText(rawTask).text.slice(0, 1500);
+  const task = scrubFreeTextSecrets(rawTask).slice(0, 1500);
 
   // Anchor authority context strictly to the run that opened this browser session, never crossing a later transfer/run.
   const runEntry = inst.log.findLast(e => e.op === 'run' && e.run === manifest.run);
@@ -1525,7 +1626,7 @@ export async function judgeBrowserSession(
       if (e.op === 'done' && e.run === manifest.run) break;
     }
   }
-  const authority = decide
+  const authority = resolveBrowserDecide()
     ? instanceAuthorityContext(inst, runAuth?.owner ?? manifest.email ?? '', {
         uptoSeq,
         epoch: runAuth?.epoch,
@@ -1613,9 +1714,11 @@ export async function judgeBrowserSession(
       const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision({ ...decision, projHash });
 
       const isEscalate = decision.action === 'escalate';
-      // A query's string values never reach the server, so a write carrying one, as ?op=save or ?op=delete, is never deduplicated.
-      const canDedup = isEscalate && !/<str>|<key>|\[REDACTED/.test(queryOf(safe.url));
-      if (decide && isEscalate) {
+      // Shared fail-closed reuse guard: rejects shortened URLs/paths, templated query values, and incomplete decode/extraction.
+      const canDedup = isEscalate && isVerdictReuseEligible(safe);
+      if (resolveBrowserDecide() && isEscalate) {
+        const pinnedModel = resolvePinnedModel();
+        if (pinnedModel) activeModel = pinnedModel;
         const cacheKey = buildFastPathKey({
           seriesId: inst.seriesId || undefined,
           authorityEpoch: runAuth?.epoch,
@@ -1637,7 +1740,9 @@ export async function judgeBrowserSession(
             let failed = false;
             const verdict = await withStage2Slot(async () => {
               if (isInstanceDeleted(inst)) return undefined;
-              return decide(
+              const liveDecide = resolveBrowserDecide();
+              if (!liveDecide) return undefined;
+              return liveDecide(
                 {
                   decisionId: decision.decisionId,
                   ruleId: decision.ruleId,
@@ -1647,34 +1752,37 @@ export async function judgeBrowserSession(
                   authority,
                   req: safe,
                 },
-                AbortSignal.timeout(deadlineMs),
+                AbortSignal.timeout(deadlineMs()),
               );
-            }).catch(() => {
+            }, 'browser').catch(() => {
               failed = true;
               return { action: 'deny' as const, reason: 'stage2_error' };
             });
-            if (!verdict || isInstanceDeleted(inst)) return undefined;
-            if (!hit || (!failed && verdict.action === 'deny')) {
-              compact.stage2 = verdict;
-            }
-            if (!failed) {
-              const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
-              if (verdict.estimated === true) {
-                estCostTotal += cost;
-                hasEstCost = true;
-              } else if (cost > 0) {
-                exactCostTotal += cost;
-                hasExactCost = true;
+            if (isInstanceDeleted(inst)) return undefined;
+            if (verdict) {
+              if (!hit || (!failed && verdict.action === 'deny')) {
+                compact.stage2 = verdict;
               }
-              if (!pinnedModel && verdict.model) {
-                activeModel = verdict.model;
-                if (!opts.decide) defaultBrowserDecideModel = verdict.model;
-              }
-              recordFastPathVerdict(cacheKey, withCacheModel(verdict, pinnedModel), decision.decisionId);
-              if (verdict.action === 'deny' || (typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive >= 0.5)) {
-                seenByProjHash.delete(projHash);
-              } else if (canDedup && verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
-                seenByProjHash.set(projHash, { ...verdict, dedupOf: decision.decisionId });
+              if (!failed) {
+                const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
+                if (verdict.estimated === true) {
+                  estCostTotal += cost;
+                  hasEstCost = true;
+                } else if (cost > 0) {
+                  exactCostTotal += cost;
+                  hasExactCost = true;
+                }
+                const livePinnedModel = resolvePinnedModel();
+                if (!livePinnedModel && verdict.model) {
+                  activeModel = verdict.model;
+                  if (!explicitDecide) defaultBrowserDecideModel = verdict.model;
+                }
+                recordFastPathVerdict(cacheKey, withCacheModel(verdict, livePinnedModel), decision.decisionId);
+                if (verdict.action === 'deny' || (typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive >= 0.5)) {
+                  seenByProjHash.delete(projHash);
+                } else if (canDedup && verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
+                  seenByProjHash.set(projHash, { ...verdict, dedupOf: decision.decisionId });
+                }
               }
             }
           }
@@ -1708,10 +1816,13 @@ export async function judgeBrowserSession(
     flushBrowserStage2Costs();
   }
 
-  if (!anyEvaluated || isInstanceDeleted(inst)) return undefined;
-  mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
-  replaceFile(policySidecarPathOf(inst.id, manifest.sessionId), JSON.stringify(sidecar, null, 1));
-  return sidecar;
+  if (isInstanceDeleted(inst)) return undefined;
+  if (anyEvaluated) {
+    mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
+    replaceFile(policySidecarPathOf(inst.id, manifest.sessionId), JSON.stringify(sidecar, null, 1));
+  }
+  rmSync(policyPendingPathOf(inst.id, manifest.sessionId), { force: true });
+  return anyEvaluated ? sidecar : undefined;
 }
 
 type RemoteDisposition = 'live' | 'gone' | 'reclaimed';
@@ -1736,15 +1847,77 @@ function forgetSession(id: string) {
   notifyAuditWaiters();
 }
 
-function ensurePolicySidecar(inst: Instance, id: string, manifest?: BrowserAuditManifest, decide?: BrowserDecide) {
+function pumpBrowserJudgeQueue() {
+  while (pendingBrowserJudgments.size < MAX_BROWSER_JUDGE_WORKERS && browserJudgeQueue.length > 0) {
+    const job = browserJudgeQueue.shift()!;
+    const key = `${job.instId}\0${job.sessionId}`;
+    const jp = (async () => {
+      let inst: Instance;
+      try { inst = instance(job.instId); }
+      catch { return; }
+      if (isInstanceDeleted(inst)) return;
+      if (readPolicySidecar(inst.id, job.sessionId)) {
+        rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true });
+        return;
+      }
+      let manifest: BrowserAuditManifest | undefined;
+      try { manifest = loadAuditManifest(inst, job.sessionId); } catch {}
+      if (!manifest) {
+        rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true });
+        return;
+      }
+      await judgeBrowserSession(inst, manifest, { decide: job.decide });
+    })()
+      .catch(e => console.error(`judging browser session ${job.sessionId}:`, e))
+      .finally(() => {
+        browserJudgeQueuedKeys.delete(key);
+        pendingBrowserJudgments.delete(jp);
+        pumpBrowserJudgeQueue();
+      });
+    pendingBrowserJudgments.add(jp);
+  }
+}
+
+function ensurePolicySidecar(inst: Instance, id: string, _manifest?: BrowserAuditManifest, decide?: BrowserDecide) {
   if (isInstanceDeleted(inst)) return;
-  if (!manifest && !readPolicySidecar(inst.id, id)) try { manifest = loadAuditManifest(inst, id); } catch {}
-  if (!manifest) return;
-  const jp = judgeBrowserSession(inst, manifest, { decide })
-    .then(() => {})
-    .catch(e => console.error(`judging browser session ${id}:`, e))
-    .finally(() => pendingBrowserJudgments.delete(jp));
-  pendingBrowserJudgments.add(jp);
+  if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(id)) return;
+  if (readPolicySidecar(inst.id, id)) {
+    rmSync(policyPendingPathOf(inst.id, id), { force: true });
+    return;
+  }
+  const key = `${inst.id}\0${id}`;
+  if (browserJudgeQueuedKeys.has(key)) return;
+  if (browserJudgeQueue.length >= MAX_BROWSER_JUDGE_QUEUE) return;
+  browserJudgeQueuedKeys.add(key);
+  browserJudgeQueue.push({ instId: inst.id, sessionId: id, decide });
+  pumpBrowserJudgeQueue();
+}
+
+export function resumePendingBrowserJudgments(): number {
+  const root = manifestRoot();
+  if (!existsSync(root)) return 0;
+  let resumed = 0;
+  for (const dirEntry of readdirSync(root, { withFileTypes: true })) {
+    if (!dirEntry.isDirectory() || !SAFE_OPEN_ID_RE.test(dirEntry.name)) continue;
+    const instId = dirEntry.name;
+    let inst: Instance;
+    try { inst = instance(instId); }
+    catch { continue; }
+    if (isInstanceDeleted(inst)) continue;
+    const dir = instManifestDir(instId);
+    for (const file of readdirSync(dir)) {
+      if (!file.endsWith('.policy.pending')) continue;
+      const sessionId = file.slice(0, -'.policy.pending'.length);
+      if (!SAFE_OPEN_ID_RE.test(sessionId)) continue;
+      if (readPolicySidecar(instId, sessionId)) {
+        rmSync(join(dir, file), { force: true });
+        continue;
+      }
+      ensurePolicySidecar(inst, sessionId);
+      resumed++;
+    }
+  }
+  return resumed;
 }
 
 function loadSpool(id: string): SpoolInit {
@@ -1842,6 +2015,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
   if (!instanceClosed) {
     mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
     replaceFile(manifestPathOf(inst.id, id), JSON.stringify(manifest, null, 1));
+    replaceFile(policyPendingPathOf(inst.id, id), '');
   }
 
   // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
@@ -2386,6 +2560,8 @@ export async function reap(opts?: { skipLive?: boolean }) {
 
   let hadFailure = false;
   migrateBrowserManifests();
+  if (pendingManifestMigration) hadFailure = true;
+  resumePendingBrowserJudgments();
 
   // Close and drop pre-v2 journal entries lacking `auditV2` without writing v2 phase fields that openStore() rejects.
   for (const [id, b] of Object.entries(left)) {
@@ -3091,22 +3267,25 @@ export async function keepAlive(now?: Date) {
           return;
         }
         const id = await open({ ...w, url: page.href, hosts: [] }, 300, JSON.parse(secret(email, login.id)), via);
-        let shown: { url: string; password: boolean }, state: unknown;
+        let shown: { url: string; password: boolean }, state: unknown, closeLog: Entry[] = [];
         try {
           if (!current()) return;
           shown = await browserJson('GET', `/sessions/${id}/page`);
         } finally {
-          ({ state } = await close(id).catch(e => {
+          ({ state, log: closeLog } = await close(id).catch(e => {
             if (sessionGone(e)) return { state: null, log: [] as Entry[] };
             throw e;
           }));
         }
         if (!current()) return;
         const after = logins(email).find(l => l.id === login.id)!, at = new URL(shown.url);
-        const over = shown.password || at.origin !== page.origin || isLogoutUrl(shown.url) || !hasUsableBrowserState(state);
-        if (!over && !state) return;
+        const hitLogoutNav = closeLog.some(e => typeof e?.url === 'string' && (!e.dest || e.dest === 'document') && isLogoutUrl(e.url));
+        const pageOver = shown.password || at.origin !== page.origin || isLogoutUrl(shown.url) || hitLogoutNav;
+        if (!pageOver && state == null) return;
+        const emptyState = state != null && !hasUsableBrowserState(state);
+        const over = pageOver || emptyState;
         saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(state));
-        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : isLogoutUrl(shown.url) ? 'a sign-out page' : !hasUsableBrowserState(state) ? 'an empty session' : 'a page elsewhere'} showed, at ${at.origin}${at.pathname}`);
+        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${redactAuditTarget(at.origin + at.pathname)}`);
       } catch (e) {
         nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
         console.error(`keeping ${email}'s login to ${site} alive:`, e);

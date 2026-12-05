@@ -1146,7 +1146,7 @@ test('ending a person\'s sign-ins invalidates an opening browser and a save alre
       release();
       const [result] = await outcome;
       assert.equal(result.status, 'rejected', mode);
-      if (result.status === 'rejected') assert.equal(result.reason.status, 409);
+      if (result.status === 'rejected') assert.equal(result.reason.status, mode === 'saving' ? 410 : 409);
       assert.equal(isSignIn(alice, 'b9'), false);
       assert.deepEqual(JSON.parse(secret(alice, 'web:crm')), state('initial'));
     } finally {

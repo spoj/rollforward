@@ -1454,7 +1454,7 @@ test('only admins see Allow and Keep blocked for deduplicated refused hosts in W
   await page.waitForSelector('#pv [data-act=allow-host][data-host="sso.other.test"]', { state: 'detached' });
   assert.deepEqual(decisions, [
     ['/logins/web/gg/hosts?person=bob%40demo.test', { host: 'files.example.net', allow: false, siteRev: 'rev-gg-1' }],
-    ['/logins/web/portal/hosts?person=admin%40demo.test', { host: 'sso.other.test', siteRev: 'rev-portal-1' }],
+    ['/logins/web/portal/hosts?person=admin%40demo.test', { host: 'sso.other.test', allowInternal: false, siteRev: 'rev-portal-1' }],
   ]);
   await page.unroute('**/api/status');
   await page.unroute('**/logins/web/*/hosts?*');

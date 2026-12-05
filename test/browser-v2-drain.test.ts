@@ -1501,6 +1501,23 @@ test('S4-01 + S4-04 + Sol S1-09: legacy non-v2 journal survives failed ack witho
     };
     await Promise.all([1, 2, 3, 4, 5].map(i => judgeBrowserSession(inst, makeManifest(i), { decide })));
     assert.ok(maxSeen <= 2, `expected browser Stage 2 max concurrency <= 2, got ${maxSeen}`);
+
+    // R2-S2-10: durable .policy.pending marker resumes missing sidecar after restart
+    const { resumePendingBrowserJudgments } = await import('../src/browsers.ts');
+    const pendingManifest = makeManifest(99);
+    const mDir = join(rfDir(), 'browser-manifests', inst.id);
+    mkdirSync(mDir, { recursive: true });
+    writeFileSync(join(mDir, `${pendingManifest.sessionId}.json`), JSON.stringify(pendingManifest));
+    writeFileSync(join(mDir, `${pendingManifest.sessionId}.policy.pending`), '');
+    setBrowserDecide(async () => ({ action: 'allow', reason: 'resumed', model: 'typesafe/jev-1.14', payloadSensitive: 0.9 }));
+    try {
+      assert.ok(resumePendingBrowserJudgments() >= 1);
+      await drainBrowserJudgments(2000);
+      assert.equal(existsSync(join(mDir, `${pendingManifest.sessionId}.policy.json`)), true, 'resumed pending manifest wrote sidecar');
+      assert.equal(existsSync(join(mDir, `${pendingManifest.sessionId}.policy.pending`)), false, 'pending marker cleared after sidecar write');
+    } finally {
+      setBrowserDecide(undefined);
+    }
   } finally {
     rmSync(cfgPath, { force: true });
     reloadExecPolicyConfig({ strict: true });

@@ -1266,6 +1266,29 @@ test('rf logins uses server-provided keepaliveState without calling /grants or /
   assert.equal(grantHits, 0, 'rf logins must not hit /grants or /me when keepaliveState is supplied');
 });
 
+test('rf logins omits kept alive note for expired logins even when keepalive deadline is in the future (R2-S3-P2)', async t => {
+  const srv = createHttpServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/logins') {
+      return void res.end(JSON.stringify([{
+        id: 'web:portal', kind: 'website', name: 'portal', since: '2026-12-01T00:00:00Z',
+        expired: true, keepalive: '2099-01-01T00:00:00Z', keepaliveState: 'active',
+        offers: [{ id: 'web:portal', name: 'portal' }], missing: [],
+      }]));
+    }
+    res.statusCode = 404; res.end('not found');
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  const home = join(tmp, 'home-logins-expired');
+  mkdirSync(join(home, '.config'), { recursive: true });
+  writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({ url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, token: 'tok' }));
+  const r = await runRf(home, ['logins']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /expired:/);
+  assert.doesNotMatch(r.stdout, /kept alive until/);
+});
+
 
 
 

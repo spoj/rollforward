@@ -22,6 +22,7 @@ let entra: Awaited<ReturnType<typeof idp>>, proc: ChildProcess, browser: Browser
 let adminCookie = '', bobCookie = '', adminHome = '', bobHome = '';
 let keyQueries = 0;
 let completionStatus = 200;
+let lastSessionHost = 'portal.example.com';
 let completionErrorBody: Record<string, unknown> | undefined;
 let keyPayload: Record<string, unknown> = {
   label: 'sk-or-v1-leaked...999',
@@ -50,20 +51,23 @@ const providers = createHttpServer(async (req, res) => {
     return void res.end('[]');
   }
   if (req.method === 'POST' && url.pathname === '/sessions') {
+    const raw = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString('utf8');
+    const sessBody = raw ? JSON.parse(raw) : undefined;
+    lastSessionHost = URL.parse(sessBody?.site?.start_url ?? '')?.hostname ?? 'portal.example.com';
     return void res.writeHead(201).end(JSON.stringify({ id: 's1' }));
   }
   if (url.pathname === '/sessions/s1/page') {
-    return void res.end(JSON.stringify({ url: 'https://portal.example.com/home', password: false }));
+    return void res.end(JSON.stringify({ url: `https://${lastSessionHost}/home`, password: false }));
   }
   if (url.pathname.endsWith('/log')) {
-    return void res.end(JSON.stringify([{ method: 'GET', url: 'https://auth.other-example.com/login', status: 200, dest: 'document', from: 'https://portal.example.com/', live: true }]));
+    return void res.end(JSON.stringify([{ method: 'GET', url: 'https://auth.other-example.com/login', status: 200, dest: 'document', from: `https://${lastSessionHost}/`, live: true }]));
   }
   if (req.method === 'DELETE' && url.pathname === '/sessions/s1') {
     return void res.end(JSON.stringify({
-      state: { cookies: [{ name: 'sid', domain: 'portal.example.com', value: 'ok' }], origins: [] },
+      state: { cookies: [{ name: 'sid', domain: lastSessionHost, value: 'ok' }], origins: [] },
       log: [
-        { method: 'GET', url: 'https://portal.example.com/', status: 200, dest: 'document', live: true },
-        { method: 'GET', url: 'https://auth.other-example.com/login', status: 200, dest: 'document', from: 'https://portal.example.com/', live: true },
+        { method: 'GET', url: `https://${lastSessionHost}/`, status: 200, dest: 'document', live: true },
+        { method: 'GET', url: 'https://auth.other-example.com/login', status: 200, dest: 'document', from: `https://${lastSessionHost}/`, live: true },
       ],
     }));
   }
