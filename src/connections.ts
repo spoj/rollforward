@@ -15,7 +15,7 @@ import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared
 import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { createDecider } from './decide.ts';
-import { scrubFreeTextSecrets, scrubText } from './redact.ts';
+import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
 import { token } from './entra.ts';
 import { lender, loginGeneration, logins, resumeCopy, saveLogin, secret, use, type Offer } from './logins.ts';
@@ -303,7 +303,8 @@ function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): 
 type SignedProposalItem = { proposal: string; note?: string };
 const MAX_SIGNED_PROPOSAL_RAW_CHARS = 16_384;
 
-// Include a signed proposal pair as positive authority only when both the complete scrubbed proposal and complete owner signoff note fit.
+// Include a signed proposal pair as positive authority only when both the complete scrubbed proposal and complete owner signoff note fit
+// without clipping and without ambiguous unquoted-span redaction that could strip a trailing qualification.
 function capSignedProposals(items: SignedProposalItem[], maxItems = 5, maxTotalChars = 1500): string[] {
   const recent = items.slice(-maxItems);
   const keptRev: string[] = [];
@@ -311,10 +312,17 @@ function capSignedProposals(items: SignedProposalItem[], maxItems = 5, maxTotalC
   for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
     const { proposal, note } = recent[i];
     if (proposal.length > MAX_SIGNED_PROPOSAL_RAW_CHARS || (note && note.length > MAX_SIGNED_PROPOSAL_RAW_CHARS)) continue;
-    const cleanProp = scrubFreeTextSecrets(proposal).trim();
+    const propRes = scrubFreeTextSecretsDetailed(proposal);
+    if (propRes.redactedUnquotedSpan) continue;
+    const cleanProp = propRes.text.trim();
     if (!cleanProp) continue;
-    const cleanNote = note ? scrubFreeTextSecrets(note).trim() : '';
-    const suffix = cleanNote ? ` [owner signoff: ${cleanNote}]` : '';
+    let suffix = '';
+    if (note) {
+      const noteRes = scrubFreeTextSecretsDetailed(note);
+      if (noteRes.redactedUnquotedSpan) continue;
+      const cleanNote = noteRes.text.trim();
+      if (cleanNote) suffix = ` [owner signoff: ${cleanNote}]`;
+    }
     const combined = `${cleanProp}${suffix}`;
     if (combined.length > remaining) continue;
     keptRev.push(combined);
@@ -465,14 +473,16 @@ export function judgeLater(
     run?: number;
     person?: string;
     onCost?: (cost: number, estimated?: boolean) => void;
-    onVerdict?: (verdict: Verdict) => void;
+    onVerdict?: (verdict: Verdict, cfgModel?: string, isCustom?: boolean) => void;
   },
 ): Promise<void> {
   const isDeleted = () => Boolean(inst.hole || inst.doc?.status === 'deleted');
   if (isDeleted()) return Promise.resolve();
   const cfg = loadExecPolicyConfig();
+  const isCustom = Boolean(opts?.decide || customDecider);
   const fn = opts?.decide ?? resolveDecider(cfg);
   if (!fn) return Promise.resolve();
+  const cfgModel = cfg.decide?.model;
   const maxInFlight = opts?.maxInFlight ?? cfg.decide?.maxInFlight ?? 4;
   const deadlineMs = opts?.deadlineMs ?? cfg.decide?.deadlineMs ?? 8000;
   const common = {
@@ -504,7 +514,7 @@ export function judgeLater(
         if (isDeleted()) return;
         recordStage2Cost(inst, verdict, { run: opts?.run, person: opts?.person, onCost: opts?.onCost });
         try {
-          opts?.onVerdict?.(verdict);
+          opts?.onVerdict?.(verdict, cfgModel, isCustom);
         } catch (e) {
           console.error('stage2 cache:', e);
         }
@@ -1124,7 +1134,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       (body !== undefined ? body.length > 0 : bodyExpected);
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
-    let deferredJudge: { input: DecideInput; decide: Decide; deadlineMs: number; maxInFlight: number; onVerdict?: (verdict: Verdict) => void } | undefined;
+    let deferredJudge: { input: DecideInput; cacheKey?: string; decisionId: string } | undefined;
     if (!s && !link) {
       const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
       // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
@@ -1305,10 +1315,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           if (hit.audit && decide) {
             deferredJudge = {
               input: buildDecideInput(),
-              decide,
-              deadlineMs,
-              maxInFlight,
-              onVerdict: v => recordVerdictForCache(cacheKey, v, decision.decisionId, cfgModel, isCustom),
+              cacheKey,
+              decisionId: decision.decisionId,
             };
           }
         } else if (effectiveMode === 'enforce') {
@@ -1343,10 +1351,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         } else if (decide) {
           deferredJudge = {
             input: buildDecideInput(),
-            decide,
-            deadlineMs,
-            maxInFlight,
-            onVerdict: v => recordVerdictForCache(cacheKey, v, decision.decisionId, cfgModel, isCustom),
+            cacheKey,
+            decisionId: decision.decisionId,
           };
         }
       }
@@ -1439,13 +1445,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       doneWork.resolve();
       // Judged whether or not the upstream answered: a reset write may still have reached it.
       if (deferredJudge) {
-        void judgeLater(a.inst, deferredJudge.input, {
-          decide: deferredJudge.decide,
-          deadlineMs: deferredJudge.deadlineMs,
-          maxInFlight: deferredJudge.maxInFlight,
+        const dj = deferredJudge;
+        void judgeLater(a.inst, dj.input, {
           run: a.n,
           person: a.runner,
-          onVerdict: deferredJudge.onVerdict,
+          onVerdict: (v, usedModel, usedCustom) => recordVerdictForCache(dj.cacheKey, v, dj.decisionId, usedModel, Boolean(usedCustom)),
           onCost: (c, est) => {
             a.cost += c;
             if (est) a.estimated = true;

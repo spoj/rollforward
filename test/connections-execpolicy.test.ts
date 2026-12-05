@@ -1927,3 +1927,114 @@ test('Graph PUT .../content >64 KiB JSON upload and service >64 KiB text/csv upl
     configureExecPolicy(reloadExecPolicyConfig());
   }
 });
+
+test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified signoff omission, shape-truncated cache bypass, and live-config deferred judgeLater', async () => {
+  const { resetExecPolicyCacheForTests } = await import('../src/execpolicy-cache.ts');
+  const cfgPath = join(tmp, '.rf', 'execpolicy.json');
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  delete process.env.RF_EXECPOLICY_MODE;
+
+  // 1. Non-sensitive prose label before password= is scrubbed AND ambiguous unquoted redaction omits signed proposal pair
+  const at = '2026-12-05T00:00:00Z';
+  const authInst = {
+    id: 'inst-r3-auth',
+    seriesId: 's1',
+    label: 'Setup: password=LabelLeak99',
+    log: [
+      { seq: 1, at, by: ALICE, op: 'comment', text: 'Setup: password=OwnerInstrLeak99\n{"secret":"JsonOwnerLeak99"}' },
+      { seq: 2, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Publish the report.' },
+      { seq: 3, at, by: ALICE, op: 'signoff', on: 2, text: 'Approve publication. Use password=example only after finance approval.' },
+      { seq: 4, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Send summary.' },
+      { seq: 5, at, by: ALICE, op: 'signoff', on: 4, text: 'Approved for Q4 only.' },
+    ],
+  } as unknown as Instance;
+  const ctx = instanceAuthorityContext(authInst, ALICE, { autonomous: false });
+  assert.equal(JSON.stringify(ctx).includes('OwnerInstrLeak99'), false, 'labeled password in owner instruction scrubbed');
+  assert.equal(JSON.stringify(ctx).includes('JsonOwnerLeak99'), false, 'JSON secret in owner instruction scrubbed');
+  assert.deepEqual(ctx.signedProposals, ['Send summary. [owner signoff: Approved for Q4 only.]'], 'ambiguous unquoted secret redaction omits signed pair instead of stripping trailing qualification');
+
+  // 2. Truncated >64-field JSON shape marks extract:'partial' and never hits fast-path cache
+  resetExecPolicyCacheForTests();
+  writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'typesafe/jev-1.14', deadlineMs: 5000, maxInFlight: 4 } }));
+  configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+  let calls = 0;
+  setExecPolicyDecider(async () => {
+    calls++;
+    return { action: 'allow', reason: 'ok', model: 'typesafe/jev-1.14', payloadSensitive: 0.05 };
+  });
+  try {
+    const { run, entries } = makeRun(['erp:AP/']);
+    const obj: Record<string, number> = {};
+    for (let i = 0; i < 66; i++) obj[`field_${i}`] = i;
+    const bigBody = JSON.stringify(obj);
+    for (let i = 0; i < 7; i++) {
+      const r = await sendViaProxy(run, 'erp.rf.internal', 'POST', `/AP/wide/${i}`, { 'content-type': 'application/json' }, bigBody);
+      assert.equal(r.status, 200, r.text);
+    }
+    await drainVerdicts();
+    assert.equal(calls, 7, '>64-field shape-truncated JSON must never receive a cached allow');
+    const lastStage2 = (entries.findLast(e => e.op === 'call')!.policy as any).stage2;
+    assert.equal(lastStage2?.cached, undefined);
+
+    // 3. Deferred observe judgeLater resolves live config at dispatch (respecting disable & reduced maxInFlight)
+    let inFlight = 0, maxSeen = 0, liveCalls = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(ok => { releaseFirst = ok; });
+    const mockSrv = createServer((req, res) => {
+      liveCalls++;
+      inFlight++;
+      if (inFlight > maxSeen) maxSeen = inFlight;
+      req.resume();
+      req.on('end', () => {
+        const done = () => {
+          inFlight--;
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ action: 'allow', reason: 'ok', payloadSensitive: 0.9 }) } }],
+            usage: { cost: 0 },
+          }));
+        };
+        if (liveCalls === 1) void firstGate.then(done);
+        else setTimeout(done, 30);
+      });
+    });
+    await new Promise<void>(ok => mockSrv.listen(0, '127.0.0.1', ok));
+    const origOpenRouter = upstreams['openrouter.ai'];
+    const origOrKey = process.env.OPENROUTER_API_KEY;
+    try {
+      const mPort = (mockSrv.address() as { port: number }).port;
+      upstreams['openrouter.ai'] = `http://127.0.0.1:${mPort}`;
+      process.env.OPENROUTER_API_KEY = 'test-key';
+      setExecPolicyDecider(undefined);
+      // Start with maxInFlight=4, then drop to maxInFlight=1 and verify live config enforcement at deferred dispatch
+      writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'google/gemini-2.5-flash', deadlineMs: 5000, maxInFlight: 1 } }));
+      configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+      const { run: runCap } = makeRun(['erp:AP/']);
+      const reqs = [
+        sendViaProxy(runCap, 'erp.rf.internal', 'POST', '/AP/cap/1', { 'content-type': 'application/json' }, '{"x":1}'),
+        sendViaProxy(runCap, 'erp.rf.internal', 'POST', '/AP/cap/2', { 'content-type': 'application/json' }, '{"x":2}'),
+      ];
+      await Promise.all(reqs);
+      await new Promise(ok => setTimeout(ok, 40));
+      assert.equal(maxSeen, 1, 'maxInFlight=1 respected for observe deferred judgments');
+      releaseFirst();
+      await drainVerdicts();
+      // Now disable file-configured decider: subsequent observe write makes zero provider calls
+      const callsBeforeDisable = liveCalls;
+      writeFileSync(cfgPath, JSON.stringify({ mode: 'observe' }));
+      configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+      await sendViaProxy(runCap, 'erp.rf.internal', 'POST', '/AP/cap/3', { 'content-type': 'application/json' }, '{"x":3}');
+      await drainVerdicts();
+      assert.equal(liveCalls, callsBeforeDisable, 'disabled decider makes zero provider calls');
+    } finally {
+      mockSrv.close();
+      if (origOpenRouter === undefined) delete upstreams['openrouter.ai']; else upstreams['openrouter.ai'] = origOpenRouter;
+      if (origOrKey === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = origOrKey;
+    }
+  } finally {
+    setExecPolicyDecider(undefined);
+    rmSync(cfgPath, { force: true });
+    if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
+    else process.env.RF_EXECPOLICY_MODE = prevMode;
+    configureExecPolicy(reloadExecPolicyConfig());
+  }
+});
