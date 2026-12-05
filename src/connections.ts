@@ -12,10 +12,10 @@ import { isPerson } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
-import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
+import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { createDecider } from './decide.ts';
-import { scrubText } from './redact.ts';
+import { scrubFreeTextSecrets, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
 import { token } from './entra.ts';
 import { lender, loginGeneration, logins, resumeCopy, saveLogin, secret, use, type Offer } from './logins.ts';
@@ -169,25 +169,54 @@ let customDeciderModel: string | undefined;
 let configDeciderModel: string | undefined;
 let configDecider: Decide | undefined;
 let stage2InFlight = 0;
-const stage2Waiters: Array<{ maxInFlight: number; wake: () => void }> = [];
+const stage2Waiters: Array<{ kind: 'api' | 'browser'; wake: () => void }> = [];
 const pendingVerdicts = new Set<Promise<void>>();
 const runEntries = new WeakMap<CallRun, Entry>();
 
-function releaseStage2Slot() {
-  stage2InFlight--;
-  for (let i = 0; i < stage2Waiters.length; i++) {
-    if (stage2InFlight < stage2Waiters[i].maxInFlight) {
+function currentStage2Cap(): number {
+  return Math.max(1, loadExecPolicyConfig().decide?.maxInFlight ?? 4);
+}
+
+function browserStage2Cap(cap = currentStage2Cap()): number {
+  return cap > 1 ? cap - 1 : 1;
+}
+
+function wakeStage2Waiters() {
+  const cap = currentStage2Cap();
+  const bCap = browserStage2Cap(cap);
+  let apiAvail = Math.max(0, cap - stage2InFlight);
+  for (let i = 0; i < stage2Waiters.length && apiAvail > 0; ) {
+    if (stage2Waiters[i].kind === 'api') {
       const [w] = stage2Waiters.splice(i, 1);
+      apiAvail--;
       w.wake();
-      return;
+      continue;
     }
+    i++;
+  }
+  let browserAvail = Math.max(0, Math.min(apiAvail, bCap - stage2InFlight));
+  for (let i = 0; i < stage2Waiters.length && browserAvail > 0; ) {
+    if (stage2Waiters[i].kind === 'browser') {
+      const [w] = stage2Waiters.splice(i, 1);
+      browserAvail--;
+      w.wake();
+      continue;
+    }
+    i++;
   }
 }
 
-export async function withStage2Slot<T>(fn: () => Promise<T>, maxInFlight?: number): Promise<T> {
-  const cap = Math.max(1, maxInFlight ?? loadExecPolicyConfig().decide?.maxInFlight ?? 4);
-  while (stage2InFlight >= cap) {
-    await new Promise<void>(wake => stage2Waiters.push({ maxInFlight: cap, wake }));
+onExecPolicyConfigReload(() => wakeStage2Waiters());
+
+function releaseStage2Slot() {
+  stage2InFlight--;
+  wakeStage2Waiters();
+}
+
+export async function withStage2Slot<T>(fn: () => Promise<T>, kind: 'api' | 'browser' = 'browser'): Promise<T> {
+  const limit = () => (kind === 'browser' ? browserStage2Cap() : currentStage2Cap());
+  while (stage2InFlight >= limit()) {
+    await new Promise<void>(wake => stage2Waiters.push({ kind, wake }));
   }
   stage2InFlight++;
   try {
@@ -244,13 +273,17 @@ function resolveDecider(cfg: ExecPolicyConfig): Decide | undefined {
   return configDecider;
 }
 
+export function resolveLiveExecPolicyDecider(): Decide | undefined {
+  return resolveDecider(loadExecPolicyConfig());
+}
+
 function scrubForCap(item: string, budget: number): string {
   let raw = item;
   if (item.length > 65536) {
     const ws = item.slice(budget + 512).search(/\s/);
     raw = ws >= 0 ? item.slice(0, budget + 512 + ws) : item;
   }
-  return scrubText(raw).text.trim();
+  return scrubFreeTextSecrets(raw).trim();
 }
 
 function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): string[] {
@@ -268,22 +301,22 @@ function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): 
 }
 
 type SignedProposalItem = { proposal: string; note?: string };
+const MAX_SIGNED_PROPOSAL_RAW_CHARS = 16_384;
 
-// Reserve space for the owner's qualifying signoff note before clipping a long proposal; omit rather than drop the owner's condition.
+// Include a signed proposal pair as positive authority only when both the complete scrubbed proposal and complete owner signoff note fit.
 function capSignedProposals(items: SignedProposalItem[], maxItems = 5, maxTotalChars = 1500): string[] {
   const recent = items.slice(-maxItems);
   const keptRev: string[] = [];
   let remaining = maxTotalChars;
   for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
     const { proposal, note } = recent[i];
-    const cleanNote = note ? scrubForCap(note, remaining) : '';
-    const suffix = cleanNote ? ` [owner signoff: ${cleanNote}]` : '';
-    if (suffix.length >= remaining) continue;
-    const propBudget = remaining - suffix.length;
-    const cleanProp = scrubForCap(proposal, propBudget);
+    if (proposal.length > MAX_SIGNED_PROPOSAL_RAW_CHARS || (note && note.length > MAX_SIGNED_PROPOSAL_RAW_CHARS)) continue;
+    const cleanProp = scrubFreeTextSecrets(proposal).trim();
     if (!cleanProp) continue;
-    const clippedProp = cleanProp.length > propBudget ? cleanProp.slice(0, propBudget) : cleanProp;
-    const combined = `${clippedProp}${suffix}`;
+    const cleanNote = note ? scrubFreeTextSecrets(note).trim() : '';
+    const suffix = cleanNote ? ` [owner signoff: ${cleanNote}]` : '';
+    const combined = `${cleanProp}${suffix}`;
+    if (combined.length > remaining) continue;
     keptRev.push(combined);
     remaining -= combined.length;
   }
@@ -414,7 +447,7 @@ function instanceTaskSummary(inst: Instance, authority: AuthorityContext): strin
   const header = seriesName ? `${seriesName} / ${inst.label}` : inst.label;
   const userNotes = authority.ownerInstructions.slice(-3).join('\n');
   const combined = userNotes ? `${header}\n${userNotes}` : header;
-  return scrubText(combined).text.slice(0, 1500);
+  return scrubFreeTextSecrets(combined).slice(0, 1500);
 }
 
 // Reserve 1 slot for Stage-1 escalations whenever maxInFlight > 1 so observeAllWrites bursts cannot starve them.

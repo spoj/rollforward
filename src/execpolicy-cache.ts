@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { queryOf, type Verdict } from './execpolicy.ts'
+import { isVerdictReuseEligible, type Verdict } from './execpolicy.ts'
 import type { SafeRequestProjection } from './extract.ts'
 import { replaceFile } from './system.ts'
 
@@ -11,8 +11,6 @@ export const FAST_PATH_MIN_EFF_ALLOW = 5
 export const FAST_PATH_MAX_EFF_DENY = 0.01
 export const FAST_PATH_PRUNE_EFF_ALLOW = 0.1
 export const FAST_PATH_PERSIST_DEBOUNCE_MS = 10_000
-
-const REDACTED_QUERY_RE = /<str>|<key>|\[REDACTED/
 
 export type FastPathEntry = {
   effAllow: number
@@ -53,8 +51,7 @@ export function buildFastPathKey(opts: {
   const { seriesId, authorityEpoch, safe, projHash } = opts
   if (!seriesId || seriesId.includes('\0')) return undefined
   if (authorityEpoch === undefined || typeof authorityEpoch !== 'number' || !Number.isFinite(authorityEpoch)) return undefined
-  if (safe.completeness.transport !== 'complete' || safe.completeness.reasons?.includes('file-content-stream')) return undefined
-  if (REDACTED_QUERY_RE.test(queryOf(safe.url))) return undefined
+  if (!isVerdictReuseEligible(safe)) return undefined
   const surface = opts.surface ?? safe.surface
   const target = opts.target ?? ('connection' in safe.target ? safe.target.connection : safe.target.site)
   const authority = (safe.authority ?? '').toLowerCase()
@@ -103,10 +100,8 @@ async function persistAsync(): Promise<void> {
       await rm(tmp, { force: true }).catch(() => {})
       return
     }
-    await rename(tmp, target)
-    if (epoch === persistEpoch && cachePath === target) {
-      persistedGen = Math.max(persistedGen, snapGen)
-    }
+    renameSync(tmp, target)
+    persistedGen = Math.max(persistedGen, snapGen)
   } catch {
     await rm(tmp, { force: true }).catch(() => {})
   } finally {

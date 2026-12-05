@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { isBinaryContentType, isStructuredBody, type SafeRequestProjection } from './extract.ts'
+import { isStructuredBody, type SafeRequestProjection } from './extract.ts'
 import { rfDir, treeView } from './system.ts'
 
 export const POLICY_VERSION = 'v1'
@@ -261,6 +261,13 @@ function parseExecPolicyScopes(baseDir: string): ExecPolicyScopes {
   return { workspaces, series, observeAllWrites }
 }
 
+const configReloadListeners = new Set<(cfg: ExecPolicyConfig) => void>()
+
+export function onExecPolicyConfigReload(cb: (cfg: ExecPolicyConfig) => void): () => void {
+  configReloadListeners.add(cb)
+  return () => { configReloadListeners.delete(cb) }
+}
+
 export function reloadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyConfig {
   const baseDir = rfDir()
   const envRaw = process.env.RF_EXECPOLICY_MODE
@@ -278,6 +285,9 @@ export function reloadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyC
     cachedConfigDecideEnv = envDecideRaw
     cachedConfig = cfg
     cachedScopes = scopes
+    for (const cb of configReloadListeners) {
+      try { cb(cfg) } catch {}
+    }
     return cfg
   } catch (e) {
     if (opts?.strict) throw e
@@ -287,6 +297,9 @@ export function reloadExecPolicyConfig(opts?: { strict?: boolean }): ExecPolicyC
     cachedConfigDecideEnv = envDecideRaw
     cachedConfig = cfg
     cachedScopes = EMPTY_SCOPES
+    for (const cb of configReloadListeners) {
+      try { cb(cfg) } catch {}
+    }
     return cfg
   }
 }
@@ -364,17 +377,18 @@ export function stage1(
   if (safe.completeness.transport === 'not-read' && safe.declaredBytes !== 0) {
     return make('deny', 'write_body_not_inspected')
   }
-  // 6. Write decode error, or truncated structured/JSON payload (opaque binary/multipart/file-content streams pass through to write_escalate)
-  const isFileContentStream = Boolean(safe.completeness.reasons?.includes('file-content-stream'))
-  const isEncodedNonBinaryTruncated =
-    Boolean(safe.completeness.reasons?.includes('encoded-prefix-limit')) &&
+  // 6. Write decode error, uninspected encoded overflow, or truncated structured/JSON payload (opaque binary/multipart/plain-text/file-content streams escalate)
+  const reasons = safe.completeness.reasons
+  const isFileContentStream = Boolean(reasons?.includes('file-content-stream'))
+  const isEncodedUninspected =
     !isFileContentStream &&
-    !isBinaryContentType(safe.reqType)
+    (Boolean(reasons?.includes('encoded-prefix-uninspected')) ||
+      (Boolean(reasons?.includes('encoded-prefix-limit')) && safe.completeness.extract === 'none'))
   const isStructuredTruncated =
     (safe.completeness.transport === 'truncated' || safe.completeness.decode === 'truncated') &&
     !isFileContentStream &&
-    (Boolean(safe.completeness.reasons?.some(r => STRUCTURED_TRUNCATED_REASONS.has(r))) || isStructuredBody(undefined, safe.reqType))
-  if (safe.completeness.decode === 'error' || isEncodedNonBinaryTruncated || isStructuredTruncated) {
+    (Boolean(reasons?.some(r => STRUCTURED_TRUNCATED_REASONS.has(r))) || isStructuredBody(undefined, safe.reqType))
+  if (safe.completeness.decode === 'error' || isEncodedUninspected || isStructuredTruncated) {
     return make('deny', 'write_incomplete_body')
   }
   // 7. All remaining writes escalate for Stage-1.5 express rules / Stage-2 semantic judgment
@@ -409,6 +423,21 @@ export function normalizePathForHash(p: string): string {
 export const queryOf = (url: string) => {
   const q = url.indexOf('?')
   return q >= 0 ? url.slice(q) : ''
+}
+
+const REDACTED_QUERY_RE = /<str>|<key>|\[REDACTED/
+
+// Shared fail-closed predicate for statistical fast-path and per-session browser verdict reuse:
+// rejects shortened URLs/paths, templated/redacted query values, prefix-only streams, and incomplete decode/extraction.
+export function isVerdictReuseEligible(safe: SafeRequestProjection): boolean {
+  if (!safe.url || !safe.path) return false
+  if (safe.url.includes('…') || safe.path.includes('…')) return false
+  if (REDACTED_QUERY_RE.test(queryOf(safe.url))) return false
+  if (safe.completeness.reasons?.includes('file-content-stream')) return false
+  if (safe.completeness.transport !== 'complete') return false
+  if (safe.completeness.extract !== 'complete') return false
+  if (safe.completeness.decode === 'complete') return true
+  return safe.completeness.decode === 'none' && safe.prefixBytes === 0 && (safe.declaredBytes === undefined || safe.declaredBytes === 0)
 }
 
 export function computeProjectionHash(safe: SafeRequestProjection): string {

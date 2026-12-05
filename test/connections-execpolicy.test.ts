@@ -1838,22 +1838,67 @@ test('Stage-2 403 openrouter_key_limit triggers shared-key failover and retries 
   }
 });
 
-test('instanceAuthorityContext preserves owner signoff note on long proposals and excludes legacy scoped proposals (S1-05)', () => {
+test('instanceAuthorityContext preserves complete owner signoffs, omits oversized clipped pairs, scrubs passwords/cookies, and excludes legacy scoped proposals (S1-05 / R2-S2-01/02)', async () => {
   const at = new Date().toISOString();
-  const longProp = 'A'.repeat(2000);
   const inst = {
     seriesId: '',
+    label: 'Q4 password=LabelPw99',
     log: [
       { seq: 1, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'legacy scoped send', execpolicy: { action: 'graph:sendMail', maxUses: 1 } },
       { seq: 2, at, by: ALICE, op: 'signoff', on: 1, text: 'ok once' },
-      { seq: 3, at, by: 'agent', op: 'comment', ask: 'proposal', text: longProp },
+      { seq: 3, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Send Q4 invoice summary to finance.' },
       { seq: 4, at, by: ALICE, op: 'signoff', on: 3, text: 'ONLY for Q4 invoices under $5000' },
+      // Oversized proposal or whitespace-padded signoff note must be OMITTED rather than clipped into unconditional approval
+      { seq: 5, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'A'.repeat(2000) + ' ONLY in sandbox' },
+      { seq: 6, at, by: ALICE, op: 'signoff', on: 5, text: 'Approved' },
+      { seq: 7, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Publish the report.' },
+      { seq: 8, at, by: ALICE, op: 'signoff', on: 7, text: 'Yes.' + ' '.repeat(70_000) + 'Only after approval.' },
+      // Owner comment containing plaintext password and cookie header must be scrubbed before Stage 2
+      { seq: 9, at, by: ALICE, op: 'comment', text: 'Use password=sample-placeholder and Cookie: JSESSIONID=DemoOnly42' },
     ],
   } as unknown as Instance;
   const ctx = instanceAuthorityContext(inst, ALICE, { autonomous: false });
-  assert.equal(ctx.signedProposals.length, 1, 'legacy execpolicy-scoped proposal excluded from prose authority');
-  assert.ok(ctx.signedProposals[0].endsWith('[owner signoff: ONLY for Q4 invoices under $5000]'), 'owner signoff note must not be clipped off the end');
-  assert.ok(ctx.signedProposals[0].length <= 1500);
+  assert.equal(ctx.signedProposals.length, 1, 'legacy scoped and oversized/padded pairs omitted; complete pair retained');
+  assert.equal(ctx.signedProposals[0], 'Send Q4 invoice summary to finance. [owner signoff: ONLY for Q4 invoices under $5000]');
+  assert.equal(JSON.stringify(ctx).includes('sample-placeholder'), false, 'owner comment password scrubbed');
+  assert.equal(JSON.stringify(ctx).includes('DemoOnly42'), false, 'owner comment cookie scrubbed');
+
+  // Verify createDecider only retries 403 openrouter_key_limit, NOT an ordinary policy 403 even when key selector rotates concurrently (R2-S2-07)
+  const { createDecider } = await import('../src/decide.ts');
+  let currentKey = 'primary-key';
+  let hits = 0;
+  let capturedBody = '';
+  const srv = createServer((req, res) => {
+    hits++;
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      capturedBody = Buffer.concat(chunks).toString('utf8');
+      currentKey = 'fallback-key'; // simulate concurrent rotation on another request
+      res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'policy forbidden' } }));
+    });
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  try {
+    const port = (srv.address() as { port: number }).port;
+    const dec = createDecider(
+      { model: 'typesafe/jev-1.14', deadlineMs: 5000, maxInFlight: 2 },
+      { apiKey: () => currentKey, baseUrl: () => `http://127.0.0.1:${port}` },
+    );
+    await assert.rejects(dec({
+      decisionId: 'd-403-no-retry',
+      ruleId: 'write_escalate',
+      stage1Action: 'escalate',
+      task: 'Q4',
+      authority: ctx,
+      req: { descV: 1, redactV: 1, extractorV: 1, surface: 'api', target: { connection: 'erp' }, seq: 1, t: at, kind: 'http', scheme: 'https', authority: 'erp.test', path: '/items', url: 'https://erp.test/items', method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true, prefixBytes: 2, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [{ family: 'api', op: 'api:POST', resource: '/items', coverage: 'complete' }] },
+    }), /stage2 HTTP 403/);
+    assert.equal(hits, 1, 'ordinary policy 403 must not retry even when key rotates concurrently');
+    assert.equal(capturedBody.includes('sample-placeholder'), false, 'outbound Stage-2 JSON contains no owner password');
+    assert.equal(capturedBody.includes('DemoOnly42'), false, 'outbound Stage-2 JSON contains no owner cookie');
+  } finally {
+    srv.close();
+  }
 });
 
 test('Graph PUT .../content >64 KiB JSON upload and service >64 KiB text/csv upload escalate instead of write_incomplete_body (S1-09 / Sol S1-05)', async () => {

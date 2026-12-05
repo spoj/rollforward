@@ -590,3 +590,37 @@ test('flushExecPolicyCacheSync persists a deny even if a debounced write was mid
   loadExecPolicyCache(dir)
   assert.equal(lookupFastPath(key, 'typesafe/jev-1.14', '00000001-reloaded', t0 + 20), undefined, 'reloaded cache must not resurrect denied allow')
 })
+
+test('buildFastPathKey rejects incomplete extraction/decode and shortened URLs/paths while keeping bodyless writes eligible (R2-S2-04/05)', () => {
+  const base = { seriesId: 's1', authorityEpoch: 1, projHash: '0123456789abcdef' }
+  // Malformed JSON (extract: opaque) -> ineligible
+  assert.equal(buildFastPathKey({
+    ...base,
+    safe: makeSafe({ completeness: { transport: 'complete', decode: 'complete', extract: 'opaque', reasons: ['json-parse-failed'] } }),
+  }), undefined)
+  // Decoded overflow -> ineligible
+  assert.equal(buildFastPathKey({
+    ...base,
+    safe: makeSafe({ completeness: { transport: 'complete', decode: 'truncated', extract: 'partial', reasons: ['encoded-prefix-limit'] } }),
+  }), undefined)
+  // Shortened URL or path (truncation ellipsis) -> ineligible
+  assert.equal(buildFastPathKey({
+    ...base,
+    safe: makeSafe({ url: 'https://erp.example.com/AP/items?a=1…z=2' }),
+  }), undefined)
+  assert.equal(buildFastPathKey({
+    ...base,
+    safe: makeSafe({ path: '/AP/very/long…/items' }),
+  }), undefined)
+  // Genuinely bodyless write (decode: none, prefixBytes: 0, extract: complete) -> eligible
+  assert.ok(buildFastPathKey({
+    ...base,
+    safe: makeSafe({
+      method: 'DELETE',
+      effectiveMethod: 'DELETE',
+      prefixBytes: 0,
+      declaredBytes: 0,
+      completeness: { transport: 'complete', decode: 'none', extract: 'complete' },
+    }),
+  }))
+})

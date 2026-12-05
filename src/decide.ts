@@ -69,19 +69,26 @@ async function readBoundedErrorJson(res: Response): Promise<unknown> {
   if (!reader) return undefined
   const chunks: Uint8Array[] = []
   let total = 0
+  let sawEof = false
   try {
     while (total < MAX_ERROR_BODY_BYTES) {
       const { value, done } = await reader.read()
-      if (done || !value) break
+      if (done) {
+        sawEof = true
+        break
+      }
+      if (!value) continue
       const remain = MAX_ERROR_BODY_BYTES - total
       const slice = value.byteLength > remain ? value.subarray(0, remain) : value
       chunks.push(slice)
       total += slice.byteLength
-      if (value.byteLength > remain) {
+      if (value.byteLength >= remain) {
         await reader.cancel().catch(() => {})
+        sawEof = true
         break
       }
     }
+    if (!sawEof) await reader.cancel().catch(() => {})
   } catch {
     return undefined
   } finally {
@@ -119,7 +126,10 @@ async function postStage2Json(
     }
     const errBody = await readBoundedErrorJson(res)
     opts?.onResponse?.(apiKey, res.status, errBody)
-    if (attempt === 0 && opts?.apiKey && !signal?.aborted) {
+    const isKeyLimit403 =
+      res.status === 403 &&
+      (errBody as { error?: { metadata?: { limit_source?: unknown } } } | undefined)?.error?.metadata?.limit_source === 'openrouter_key_limit'
+    if (attempt === 0 && isKeyLimit403 && opts?.apiKey && !signal?.aborted) {
       const nextKey = opts.apiKey()
       if (nextKey && nextKey !== apiKey) continue
     }
