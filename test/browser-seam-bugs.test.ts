@@ -97,7 +97,7 @@ const mockService = createServer(async (req, res) => {
       sealed: false,
       state: defaultBackState,
       http: [{
-        n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+        n: 1, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 1,
         t: '2026-11-30T10:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
         path: '/app', url: 'https://erp.example.com/app', method: 'GET', effectiveMethod: 'GET',
         methodSource: 'wire', isWrite: false, prefixBytes: 0, bodyComplete: true, decodeComplete: true,
@@ -878,7 +878,7 @@ test('A2-03: evictGone on TTL-sealed session (404 on /cdp) salvages login state,
   assert.ok(id1);
   const sess = remoteSessions.get(id1)!;
   sess.http.push({
-    n: 2, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 2,
+    n: 2, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 2,
     t: '2026-11-30T10:00:05Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
     path: '/api/post', url: 'https://erp.example.com/api/post', method: 'POST', effectiveMethod: 'POST',
     methodSource: 'wire', isWrite: true, prefixBytes: 32, bodyComplete: true, decodeComplete: true,
@@ -989,7 +989,7 @@ test('A2-12: unsealed DELETE fallback after /seal failure salvages BOTH state an
   assert.ok(id);
   const sess = remoteSessions.get(id)!;
   sess.http.push({
-    n: 2, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 2,
+    n: 2, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 2,
     t: '2026-11-30T10:00:02Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
     path: '/api/submit', url: 'https://erp.example.com/api/submit', method: 'POST', effectiveMethod: 'POST',
     methodSource: 'wire', isWrite: true, prefixBytes: 40, bodyComplete: true, decodeComplete: true,
@@ -1649,7 +1649,7 @@ test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /ses
       sealed: false,
       state: cookieState('r104-salvaged'),
       http: [{
-        n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+        n: 1, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 1,
         t: '2026-11-30T10:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
         path: '/r104', url: 'https://erp.example.com/r104', method: 'GET', effectiveMethod: 'GET',
         methodSource: 'wire', isWrite: false, prefixBytes: 0, bodyComplete: true, decodeComplete: true,
@@ -1706,7 +1706,7 @@ test('R10-3/R10-4: reap defers unknown remote orphans during in-flight POST /ses
     instGone.append('server', 'done', { run: 1, aborted: true, seen: 0, cost: 0, estimated: false, error: 'restart' });
     mkdirSync(join(rfDir(), 'browser-spool', 'r12-sess-gone'), { recursive: true });
     writeFileSync(join(rfDir(), 'browser-spool', 'r12-sess-gone', 'http.jsonl'), JSON.stringify({
-      n: 1, descV: 1, redactV: 1, extractorV: 1, surface: 'browser', target: { site: 'erp' }, seq: 1,
+      n: 1, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 1,
       t: '2026-11-30T10:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
       path: '/r12-gone', url: 'https://erp.example.com/r12-gone', method: 'GET', effectiveMethod: 'GET',
       methodSource: 'wire', isWrite: false, prefixBytes: 0, bodyComplete: true, decodeComplete: true,

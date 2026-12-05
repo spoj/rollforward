@@ -23,7 +23,7 @@ import { answered as callsAnswered, byLogin, call, configureExecPolicy, connecti
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, hasPendingBrowserRecovery, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, removeHost, removeSite, resumePendingBrowserJudgments, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, siteMatchesIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, hasPendingBrowserRecovery, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, registerLocalRecoveryRetry, removeHost, removeSite, resumePendingBrowserJudgments, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, siteMatchesIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -2861,17 +2861,26 @@ process.on('SIGHUP', () => {
 let browserReap: Awaited<ReturnType<typeof startBrowserReap>> | undefined;
 if (!verifyOnly) {
   dropTornLine(join(rfDir(), 'log.jsonl'));
+  let retryMig: ReturnType<typeof setInterval> | undefined;
+  const armLocalRecovery = () => {
+    if (process.env.RF_BROWSER_URL || retryMig) return;
+    retryMig = setInterval(() => {
+      try { migrateBrowserManifests(); } catch (e) { console.error('migrating browser manifests:', e); }
+      try { resumePendingBrowserJudgments(); } catch (e) { console.error('resuming pending browser judgments:', e); }
+      if (!hasPendingBrowserRecovery() && retryMig) {
+        clearInterval(retryMig);
+        retryMig = undefined;
+      }
+    }, 30_000);
+    retryMig.unref();
+  };
+  if (!process.env.RF_BROWSER_URL) registerLocalRecoveryRetry(armLocalRecovery);
   try { migrateBrowserManifests(); } catch (e) { console.error('migrating browser manifests:', e); }
   try { resumePendingBrowserJudgments(); } catch (e) { console.error('resuming pending browser judgments:', e); }
   if (process.env.RF_BROWSER_URL) {
     browserReap = await startBrowserReap();
   } else if (hasPendingBrowserRecovery()) {
-    const retryMig = setInterval(() => {
-      try { migrateBrowserManifests(); } catch (e) { console.error('migrating browser manifests:', e); }
-      try { resumePendingBrowserJudgments(); } catch (e) { console.error('resuming pending browser judgments:', e); }
-      if (!hasPendingBrowserRecovery()) clearInterval(retryMig);
-    }, 30_000);
-    retryMig.unref();
+    armLocalRecovery();
   }
   await reapVpns().catch(e => console.error('the tunnel service: tunnels a restart left may still be open, and VPNs fail until it answers', e));
 }

@@ -1,13 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { connect, isIP } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
-import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request as httpRequest, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { HttpError, instance, openFile, replaceReadOnly, type Instance } from './store.ts';
+import { HttpError, instance, openFile, openFileDetailed, replaceReadOnly, type Instance } from './store.ts';
 import { lender, loginGeneration, logins, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Trace } from './logins.ts';
 import { getDomain } from 'tldts';
 import { checkHost, covers, except, instanceAuthorityContext, letIn, reached, resolvesInternal, serverCall, setLetIn, withStage2Slot } from './connections.ts';
@@ -759,7 +759,14 @@ export async function allowHost(by: Me, site: string, host: string, email = by.e
   if (inside && !letIn()[h] && opts?.confirmInternal !== true) {
     throw new HttpError(409, `${h} resolves to an internal address; confirm global internal access (--allow-internal or UI confirmation) to allow it for all users`);
   }
-  await checkHost(h, routed || inside);
+  try {
+    await checkHost(h, routed || inside);
+  } catch (e) {
+    if (!routed && opts?.confirmInternal !== true && e instanceof HttpError && e.status === 400 && /internal address/i.test(e.message)) {
+      throw new HttpError(409, `${h} resolves to an internal address; confirm global internal access (--allow-internal or UI confirmation) to allow it for all users`);
+    }
+    throw e;
+  }
   recheck?.();
   const w = website(email, site);
   if (websiteEpoch(email, site) !== beforeEpoch)
@@ -938,7 +945,7 @@ export async function endSignIn(email: string, id: string, save: boolean, keepal
     if (!rawUsable || !trimmedUsable) {
       const hasPendingHosts = websiteCandidates(w, trace).some(h => !w.checks?.[h]);
       if (hasPendingHosts) {
-        checkWebsite(email, site, trace).catch(e => console.error(`checking ${site} after sign-in:`, e));
+        checkWebsite(email, site, trace, undefined, { updateLoginHint: false }).catch(e => console.error(`checking ${site} after sign-in:`, e));
         throw new HttpError(422, !rawUsable
           ? 'No usable sign-in session was captured (no cookies or site storage were retained); host checks have started and existing login was left unchanged. Sign in again once hosts are allowed.'
           : 'Sign-in cookies landed on hosts still being checked; host checks have started and existing login was left unchanged. Sign in again once hosts are allowed.');
@@ -1590,15 +1597,23 @@ const MAX_BROWSER_JUDGE_QUEUE = 64;
 type BrowserJudgeJob = { instId: string; sessionId: string; instRef?: Instance; decide?: BrowserDecide };
 const browserJudgeQueue: BrowserJudgeJob[] = [];
 const browserJudgeQueuedKeys = new Set<string>();
+const browserJudgeFailedThisPass = new Set<string>();
 const pendingBrowserJudgments = new Set<Promise<void>>();
+let overflowRefillScheduled = false;
 
 export async function drainBrowserJudgments(ms = 5_000): Promise<void> {
   const deadline = Date.now() + ms;
-  while (pendingBrowserJudgments.size > 0 || browserJudgeQueue.length > 0) {
+  while (pendingBrowserJudgments.size > 0 || browserJudgeQueue.length > 0 || overflowRefillScheduled || pendingResumeOverflow) {
     const rem = deadline - Date.now();
     if (rem <= 0) return;
     if (!pendingBrowserJudgments.size) {
-      pumpBrowserJudgeQueue();
+      if (browserJudgeQueue.length > 0) {
+        pumpBrowserJudgeQueue();
+      } else if (overflowRefillScheduled || pendingResumeOverflow) {
+        overflowRefillScheduled = false;
+        pendingResumeOverflow = false;
+        try { resumePendingBrowserJudgments({ skipBackedOff: true }); } catch {}
+      }
       if (!pendingBrowserJudgments.size) return;
     }
     await Promise.race([Promise.allSettled([...pendingBrowserJudgments]), new Promise(ok => setTimeout(ok, rem))]);
@@ -1618,6 +1633,7 @@ export async function judgeBrowserSession(
   if (isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
   const res = readVerifiedWorkspaceFile(inst.dir, manifest.file, manifest.artifacts[manifest.file], MAX_AUDIT_LOG_BYTES);
+  if (res.status === 'io_error') throw res.error ?? new Error(`failed reading browser audit log ${manifest.file}`);
   if (res.status !== 'ok' || !res.buf) return undefined;
 
   const explicitDecide = opts.decide;
@@ -1732,9 +1748,14 @@ export async function judgeBrowserSession(
       const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision({ ...decision, projHash });
 
       const isEscalate = decision.action === 'escalate';
+      // Only dispatch Stage-2 / populate fast-path cache for projections produced by the hardened v2 redactor+extractor;
+      // pre-upgrade v0.3.7 entries (redactV/extractorV < 2) still get local Stage-1 sidecars without external dispatch.
+      const hardenedProducer =
+        typeof entry.redactV === 'number' && entry.redactV >= REDACT_V &&
+        typeof entry.extractorV === 'number' && entry.extractorV >= EXTRACTOR_V;
       // Shared fail-closed reuse guard: rejects shortened URLs/paths, templated query values, and incomplete decode/extraction.
-      const canDedup = isEscalate && isVerdictReuseEligible(safe);
-      if (resolveBrowserDecide() && isEscalate) {
+      const canDedup = isEscalate && hardenedProducer && isVerdictReuseEligible(safe);
+      if (resolveBrowserDecide() && isEscalate && hardenedProducer) {
         const pinnedModel = resolvePinnedModel();
         activeModel = pinnedModel ?? (!explicitDecide ? defaultBrowserDecideModel : activeModel);
         const dedupKey = `${activeModel ?? ''}\0${projHash}`;
@@ -1798,7 +1819,10 @@ export async function judgeBrowserSession(
                   activeModel = verdict.model;
                   if (!explicitDecide) defaultBrowserDecideModel = verdict.model;
                 }
-                recordFastPathVerdict(cacheKey, recordedVerdict, decision.decisionId);
+                const liveNowModel = resolvePinnedModel();
+                if (!callModel || !liveNowModel || callModel === liveNowModel) {
+                  recordFastPathVerdict(cacheKey, recordedVerdict, decision.decisionId);
+                }
                 const usedModel = recordedVerdict.model ?? callModel ?? activeModel;
                 const usedDedupKey = `${usedModel ?? ''}\0${projHash}`;
                 if (verdict.action === 'deny' || (typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive >= 0.5)) {
@@ -1871,6 +1895,21 @@ function forgetSession(id: string) {
   notifyAuditWaiters();
 }
 
+function scheduleOverflowRefill() {
+  if (overflowRefillScheduled || !pendingResumeOverflow) return;
+  overflowRefillScheduled = true;
+  setImmediate(() => {
+    overflowRefillScheduled = false;
+    if (!pendingResumeOverflow) return;
+    pendingResumeOverflow = false;
+    try { resumePendingBrowserJudgments({ skipBackedOff: true }); } catch (e) {
+      pendingResumeError = true;
+      notifyRecoveryRetry();
+      console.error('resuming overflowed browser judgments:', e);
+    }
+  });
+}
+
 function pumpBrowserJudgeQueue() {
   while (pendingBrowserJudgments.size < MAX_BROWSER_JUDGE_WORKERS && browserJudgeQueue.length > 0) {
     const job = browserJudgeQueue.shift()!;
@@ -1882,18 +1921,21 @@ function pumpBrowserJudgeQueue() {
         if (e instanceof HttpError && e.status === 404 && job.instRef) inst = job.instRef;
         else {
           if (!(e instanceof HttpError && e.status === 404)) {
+            browserJudgeFailedThisPass.add(key);
             pendingResumeError = true;
-            scheduleReapRetry?.();
+            notifyRecoveryRetry();
             console.error(`resolving instance ${job.instId} for browser session ${job.sessionId}:`, e);
           }
           return;
         }
       }
       if (isInstanceDeleted(inst)) {
+        browserJudgeFailedThisPass.delete(key);
         try { rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true }); } catch {}
         return;
       }
       if (readPolicySidecar(inst.id, job.sessionId)) {
+        browserJudgeFailedThisPass.delete(key);
         try { rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true }); } catch {}
         return;
       }
@@ -1902,19 +1944,23 @@ function pumpBrowserJudgeQueue() {
         manifest = loadAuditManifest(inst, job.sessionId);
       } catch (e) {
         if (e instanceof HttpError && (e.status === 404 || e.status === 400)) {
+          browserJudgeFailedThisPass.delete(key);
           try { rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true }); } catch {}
         } else {
+          browserJudgeFailedThisPass.add(key);
           pendingResumeError = true;
-          scheduleReapRetry?.();
+          notifyRecoveryRetry();
           console.error(`loading browser audit manifest ${job.sessionId} for ${inst.id}:`, e);
         }
         return;
       }
       await judgeBrowserSession(inst, manifest, { decide: job.decide });
+      browserJudgeFailedThisPass.delete(key);
     })()
       .catch(e => {
+        browserJudgeFailedThisPass.add(key);
         pendingResumeError = true;
-        scheduleReapRetry?.();
+        notifyRecoveryRetry();
         console.error(`judging browser session ${job.sessionId}:`, e);
       })
       .finally(() => {
@@ -1922,19 +1968,14 @@ function pumpBrowserJudgeQueue() {
         pendingBrowserJudgments.delete(jp);
         pumpBrowserJudgeQueue();
         if (pendingResumeOverflow && (browserJudgeQueue.length <= Math.floor(MAX_BROWSER_JUDGE_QUEUE / 2) || pendingBrowserJudgments.size === 0)) {
-          pendingResumeOverflow = false;
-          try { resumePendingBrowserJudgments(); } catch (e) {
-            pendingResumeError = true;
-            scheduleReapRetry?.();
-            console.error('resuming overflowed browser judgments:', e);
-          }
+          scheduleOverflowRefill();
         }
       });
     pendingBrowserJudgments.add(jp);
   }
 }
 
-function ensurePolicySidecar(inst: Instance, id: string, _manifest?: BrowserAuditManifest, decide?: BrowserDecide): boolean {
+function ensurePolicySidecar(inst: Instance, id: string, _manifest?: BrowserAuditManifest, decide?: BrowserDecide, skipBackedOff = false): boolean {
   if (isInstanceDeleted(inst)) return false;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(id)) return false;
   if (readPolicySidecar(inst.id, id)) {
@@ -1943,6 +1984,7 @@ function ensurePolicySidecar(inst: Instance, id: string, _manifest?: BrowserAudi
   }
   const key = `${inst.id}\0${id}`;
   if (browserJudgeQueuedKeys.has(key)) return false;
+  if (skipBackedOff && browserJudgeFailedThisPass.has(key)) return false;
   if (browserJudgeQueue.length >= MAX_BROWSER_JUDGE_QUEUE) {
     pendingResumeOverflow = true;
     return false;
@@ -1955,24 +1997,27 @@ function ensurePolicySidecar(inst: Instance, id: string, _manifest?: BrowserAudi
   return true;
 }
 
-export function resumePendingBrowserJudgments(): number {
+export function resumePendingBrowserJudgments(opts?: { skipBackedOff?: boolean }): number {
+  const skipBackedOff = opts?.skipBackedOff === true;
+  if (!skipBackedOff) browserJudgeFailedThisPass.clear();
   const root = manifestRoot();
   let dirEntries;
   try {
     dirEntries = readdirSync(root, { withFileTypes: true });
   } catch (e) {
     if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      pendingResumeError = false;
+      if (!skipBackedOff) pendingResumeError = false;
       return 0;
     }
     pendingResumeError = true;
+    notifyRecoveryRetry();
     console.error(`scanning browser manifests in ${root}:`, e);
     return 0;
   }
   let resumed = 0;
   let hadError = false;
   let overflowed = false;
-  pendingResumeError = false;
+  if (!skipBackedOff) pendingResumeError = false;
   for (const dirEntry of dirEntries) {
     if (!dirEntry.isDirectory() || !SAFE_OPEN_ID_RE.test(dirEntry.name)) continue;
     const instId = dirEntry.name;
@@ -2008,14 +2053,20 @@ export function resumePendingBrowserJudgments(): number {
         }
         continue;
       }
-      if (ensurePolicySidecar(inst, sessionId)) {
+      if (ensurePolicySidecar(inst, sessionId, undefined, undefined, skipBackedOff)) {
         resumed++;
       } else if (browserJudgeQueue.length >= MAX_BROWSER_JUDGE_QUEUE) {
-        overflowed = true;
+        const key = `${inst.id}\0${sessionId}`;
+        if (!browserJudgeQueuedKeys.has(key) && !(skipBackedOff && browserJudgeFailedThisPass.has(key))) {
+          overflowed = true;
+        }
       }
     }
   }
-  if (hadError) pendingResumeError = true;
+  if (hadError) {
+    pendingResumeError = true;
+    notifyRecoveryRetry();
+  }
   if (overflowed) pendingResumeOverflow = true;
   return resumed;
 }
@@ -2187,9 +2238,18 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
       return ackRemoteAndForget(id, remote, sealed);
     }
     publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source);
-  } else if (!isInstanceClosed(inst) && !readPolicySidecar(inst.id, id) && existsSync(manifestPathOf(inst.id, id))) {
-    mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
-    replaceFile(policyPendingPathOf(inst.id, id), '');
+  } else if (!readPolicySidecar(inst.id, id)) {
+    let hasManifest = false;
+    try {
+      statSync(manifestPathOf(inst.id, id));
+      hasManifest = true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e;
+    }
+    if (hasManifest) {
+      mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
+      replaceFile(policyPendingPathOf(inst.id, id), '');
+    }
   }
 
   await ackRemoteAndForget(id, remote, sealed);
@@ -2216,8 +2276,9 @@ export function listBrowserAudits(instId: string): BrowserAuditManifest[] {
 const MAX_AUDIT_LOG_BYTES = 12 * 1024 * 1024;
 const MAX_AUDIT_SHOT_BYTES = 10 * 1024 * 1024;
 
-function readVerifiedWorkspaceFile(instDir: string, rel: string, expectedSha256: string, maxBytes: number, verifyOnly = false): { buf?: Buffer; status: 'ok' | 'missing' | 'tampered' } {
-  const fd = openFile(instDir, rel);
+function readVerifiedWorkspaceFile(instDir: string, rel: string, expectedSha256: string, maxBytes: number, verifyOnly = false): { buf?: Buffer; status: 'ok' | 'missing' | 'tampered' | 'io_error'; error?: NodeJS.ErrnoException } {
+  const { fd, retryableError } = openFileDetailed(instDir, rel);
+  if (retryableError) return { status: 'io_error', error: retryableError };
   if (fd === undefined) return { status: 'missing' };
   try {
     // Enforce byte limit both before AND during reading so a concurrently growing file can never exhaust server memory.
@@ -2298,7 +2359,7 @@ export function readBrowserAuditShot(inst: Instance, sessionId: string, seq: num
   if (!shot) throw new HttpError(404, 'no such browser audit screenshot');
   const expected = manifest.artifacts[shot.file] ?? shot.sha256;
   const res = readVerifiedWorkspaceFile(inst.dir, shot.file, expected, MAX_AUDIT_SHOT_BYTES);
-  if (res.status === 'missing') throw new HttpError(404, 'screenshot file missing');
+  if (res.status === 'missing' || res.status === 'io_error') throw new HttpError(404, 'screenshot file missing');
   if (res.status === 'tampered' || !res.buf) throw new HttpError(409, 'screenshot integrity check failed');
   return res.buf;
 }
@@ -2339,7 +2400,7 @@ export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offs
   if (manifest.file && manifest.artifacts[manifest.file]) {
     checked++;
     const res = readVerifiedWorkspaceFile(inst.dir, manifest.file, manifest.artifacts[manifest.file], MAX_AUDIT_LOG_BYTES);
-    if (res.status === 'missing') missing.push(manifest.file);
+    if (res.status === 'missing' || res.status === 'io_error') missing.push(manifest.file);
     else if (res.status === 'tampered') tampered.push(manifest.file);
     else httpEntries = mergeHttpEntries(parseNdjson(res.buf));
   }
@@ -2349,7 +2410,7 @@ export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offs
   if (manifest.cdpFile && manifest.artifacts[manifest.cdpFile]) {
     checked++;
     const res = readVerifiedWorkspaceFile(inst.dir, manifest.cdpFile, manifest.artifacts[manifest.cdpFile], MAX_AUDIT_LOG_BYTES);
-    if (res.status === 'missing') missing.push(manifest.cdpFile);
+    if (res.status === 'missing' || res.status === 'io_error') missing.push(manifest.cdpFile);
     else if (res.status === 'tampered') tampered.push(manifest.cdpFile);
     else {
       const rawCdp = parseNdjson(res.buf);
@@ -2462,8 +2523,9 @@ async function evaluateDeterministicHostRules(
   return rules;
 }
 
-export async function checkWebsite(email: string, site: string, given?: Trace, source?: () => boolean): Promise<Profile> {
+export async function checkWebsite(email: string, site: string, given?: Trace, source?: () => boolean, opts?: { updateLoginHint?: boolean }): Promise<Profile> {
   if (source && !source()) throw new HttpError(409, `${site}'s browser source is no longer authorized`);
+  const updateLoginHint = opts?.updateLoginHint !== false;
   const w = website(email, site), login = logins(email).find(l => l.id === `web:${site}`), trace = given ?? login?.trace, address = new URL(w.url).hostname, epoch = loginEpoch(email, site, login), key = `${rfDir()} ${email} ${site}`, evidence = JSON.stringify(trace) ?? '';
   const current = () => (!source || source()) && loginEpoch(email, site) === epoch;
   const before = websiteChecks.get(key);
@@ -2471,7 +2533,7 @@ export async function checkWebsite(email: string, site: string, given?: Trace, s
     if (before.trace === evidence && before.source === source) return before.promise;
     const queued = Promise.allSettled([before.promise]).then(() => {
       if (!current()) throw new HttpError(409, `${site} was removed, replaced or signed out while it was checked`);
-      return checkWebsite(email, site, given, source);
+      return checkWebsite(email, site, given, source, opts);
     }).finally(() => assessments.delete(queued));
     assessments.add(queued);
     return queued;
@@ -2552,7 +2614,7 @@ export async function checkWebsite(email: string, site: string, given?: Trace, s
         decisions[h] = { verdict: c.verdict, why: c.why };
       }
       const settled = settle(decisions, { what: p.what, category: p.category, risk: p.risk, flags: p.flags });
-      if (!source) {
+      if (!source && updateLoginHint) {
         const llmPassed = settled.newlyAllowed.filter(h => settled.fresh[h]?.verdict === 'pass');
         const curLogin = llmPassed.length ? logins(email).find(l => l.id === `web:${site}`) : undefined;
         if (curLogin && !curLogin.expired && loginEpoch(email, site, curLogin) === epoch) {
@@ -2798,6 +2860,14 @@ export async function reap(opts?: { skipLive?: boolean }) {
 }
 
 let scheduleReapRetry: (() => void) | undefined;
+let scheduleLocalRecoveryRetry: (() => void) | undefined;
+function notifyRecoveryRetry() {
+  scheduleReapRetry?.();
+  scheduleLocalRecoveryRetry?.();
+}
+export function registerLocalRecoveryRetry(fn?: () => void) {
+  scheduleLocalRecoveryRetry = fn;
+}
 
 export type BrowserReapHandle = {
   closed?: Promise<unknown>;
@@ -3388,7 +3458,7 @@ export async function keepAlive(now?: Date) {
         }
         if (!current()) return;
         const after = logins(email).find(l => l.id === login.id)!, at = new URL(shown.url);
-        const hitLogoutNav = closeLog.some(e => e && (
+        const hitLogoutNav = closeLog.some(e => e && !e.blocked && e.dispatch !== 'not_dispatched' && (
           e.logoutNav === true ||
           (typeof e.url === 'string' && (!e.dest || e.dest === 'document') && isLogoutPath(e.url))
         ));
@@ -3403,7 +3473,7 @@ export async function keepAlive(now?: Date) {
         if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${redactAuditTarget(at.origin + at.pathname)}`);
       } catch (e) {
         nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
-        console.error(`keeping ${email}'s login to ${site} alive:`, e);
+        console.error(`keeping ${email}'s login to ${site} alive: ${scrubFreeTextSecrets((e as Error)?.message ?? String(e))}`);
       } finally {
         keepAliveInFlight.delete(key);
         lease?.release();

@@ -24,17 +24,25 @@ export function replaceReadOnly(path: string, data: string | Buffer) {
 // Opens `rel` under `base` where a run may have put anything: only a regular file reached without a link, else undefined. A `rel`
 // that isn't normal or climbs with .. names nothing. The real path of what was opened is checked, so a folder swapped for a link
 // meanwhile is refused too; and what a run made unreadable, or changed as it was opened, is none either.
-export function openFile(base: string, rel: string): number | undefined {
-  if (!rel || rel.startsWith('/') || rel.includes('\\') || normalize(rel) !== rel || rel.split('/').includes('..')) return undefined;
+export function openFileDetailed(base: string, rel: string): { fd?: number; retryableError?: NodeJS.ErrnoException } {
+  if (!rel || rel.startsWith('/') || rel.includes('\\') || normalize(rel) !== rel || rel.split('/').includes('..')) return {};
   const path = join(base, rel);
   try {
-    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return undefined;
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return {};
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    if (fstatSync(fd).isFile() && readlinkSync(`/proc/self/fd/${fd}`) === join(realpathSync(base), rel)) return fd;
+    if (fstatSync(fd).isFile() && readlinkSync(`/proc/self/fd/${fd}`) === join(realpathSync(base), rel)) return { fd };
     closeSync(fd);
+    return {};
   } catch (e) {
-    if (!['EACCES', 'ELOOP', 'ENAMETOOLONG', 'ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code!)) throw e;
+    const err = e as NodeJS.ErrnoException;
+    if (err.code === 'EACCES' || err.code === 'EIO' || err.code === 'EMFILE' || err.code === 'ENFILE') return { retryableError: err };
+    if (!['ELOOP', 'ENAMETOOLONG', 'ENOENT', 'ENOTDIR'].includes(err.code!)) throw e;
+    return {};
   }
+}
+
+export function openFile(base: string, rel: string): number | undefined {
+  return openFileDetailed(base, rel).fd;
 }
 
 export function readFile(base: string, rel: string): string | undefined {
@@ -554,7 +562,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
       if (readScreen(inst.dir).status !== inst.doc.status) inst.save();
     }
   }
-  purgeFlatManifestsForInsts(join(root, '.rf', 'browser-manifests'), deletedIds);
+  purgeFlatManifestsForInsts(join(root, '.rf', 'browser-manifests'), deletedIds, { deferReadError: true });
   for (const snap of backupDirs) purgeFlatManifestsForInsts(join(snap, 'browser-manifests'), deletedIds);
   // Reconcile tombstoned/missing instances and unowned orphan spools against the pre-validated browser journal once per writable startup:
   // purge local audit spools before any remote browser probe (even when RF_BROWSER_URL is unset), propagate cleanup errors loudly,
@@ -632,9 +640,21 @@ function validateBrowserJournal(dataRoot: string): Map<string, string> {
   return out;
 }
 
-function purgeFlatManifestsForInsts(manifestsDir: string, deletedIds: ReadonlySet<string>) {
-  if (!deletedIds.size || !existsSync(manifestsDir)) return;
-  for (const entry of readdirSync(manifestsDir, { withFileTypes: true })) {
+function purgeFlatManifestsForInsts(manifestsDir: string, deletedIds: ReadonlySet<string>, opts?: { deferReadError?: boolean }) {
+  if (!deletedIds.size) return;
+  let entries;
+  try {
+    entries = readdirSync(manifestsDir, { withFileTypes: true });
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return;
+    if (opts?.deferReadError && (code === 'EACCES' || code === 'EIO' || code === 'EPERM')) {
+      console.error(`deferring flat manifest tombstone scan in ${manifestsDir}:`, e);
+      return;
+    }
+    throw e;
+  }
+  for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const p = join(manifestsDir, entry.name);
     const raw = readFileSync(p, 'utf8');

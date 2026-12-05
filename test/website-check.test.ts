@@ -776,6 +776,7 @@ test('Round 3 website hardening: raw/fragment/nested URL validation, omitted all
   await assert.rejects(addSite(email, 'r3nest', 'https://erp.company.test/app?returnTo=%2Fcallback%3Fcode%3DFIXTURE'), { status: 400 });
   await assert.rejects(addSite(email, 'r3php', 'https://erp.company.test/app?PHPSESSID=abc123def456ghi789jkl012mn'), { status: 400 });
   await assert.rejects(addSite(email, 'r3cook', 'https://erp.company.test/(S(lit3py55t21z5v55vlm25s55))/login.aspx'), { status: 400 });
+  await assert.rejects(addSite(email, 'r4cook2', 'https://erp.company.test/(X(1)S(lit3py55t21z5v55vlm25s55))/login.aspx'), { status: 400 });
   await addSite(email, 'r3ok', 'https://erp.company.test/app#/dashboard?tab=home');
   await assert.rejects(setSite(me, 'r3ok', { keepalive: '/app;jsessionid=FIXTURE/../home' }), { status: 400 });
   await assert.rejects(setSite(me, 'r3ok', { keepalive: '/app#/view;jsessionid=FIXTURE?tab=home' }), { status: 400 });

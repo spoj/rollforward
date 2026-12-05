@@ -185,14 +185,25 @@ test('Round 3 keepAlive hardening: state:null schedules 2m failure retry, logout
   await keepAlive(new Date(at));
   assert.equal(logins(pLogoutNav).find(l => l.id === 'web:e1')!.expired, true, 'logoutNav:true must expire login');
 
-  // 4. ASP.NET cookieless session ID in pathname is redacted in expiry log
+  // 4. ASP.NET cookieless session ID (single and compound) in pathname is redacted in expiry log
   keeping([pCookieless], at);
   closeLogOverride = [];
-  shown = { url: 'https://e1.synthetic.test/(S(lit3py55t21z5v55vlm25s55))/login.aspx', password: true };
+  shown = { url: 'https://e1.synthetic.test/(X(1)S(lit3py55t21z5v55vlm25s55))/login.aspx', password: true };
   await keepAlive(new Date(at));
   assert.equal(logins(pCookieless).find(l => l.id === 'web:e1')!.expired, true);
   const cookielessLine = said.find(s => s.includes(`${pCookieless}'s login to e1`));
   assert.ok(cookielessLine);
   assert.doesNotMatch(cookielessLine, /lit3py55t21z5v55vlm25s55/);
   assert.match(cookielessLine, /\[REDACTED:seg\]\/login\.aspx/);
+
+  // 5. Blocked/not_dispatched logout entry does NOT expire a healthy login
+  const [pBlocked] = people('r4blk', 1);
+  keeping([pBlocked], at);
+  closeStateOverride = { cookies: [{ domain: 'e1.synthetic.test', name: 'sid', value: 'ok' }], origins: [] };
+  closeLogOverride = [
+    { method: 'GET', url: 'https://other.test/logout', status: 403, dest: 'document', blocked: 'host not on the list', dispatch: 'not_dispatched', logoutNav: true },
+  ];
+  shown = { url: 'https://e1.synthetic.test/jde/home', password: false };
+  await keepAlive(new Date(at));
+  assert.equal(logins(pBlocked).find(l => l.id === 'web:e1')!.expired, undefined, 'blocked/not_dispatched logout must not expire healthy login');
 });
