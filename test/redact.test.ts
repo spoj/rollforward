@@ -58,3 +58,26 @@ test('consolidated redaction preserves identifiers, catches generic digest/token
   assert.equal(redactAuditTarget('https://alice:SuperPass@bad host/reset/aB3dE9fG2hJ5kL8mN1pQ4rS7tU0vW?next=https%3A%2F%2Fa.test%2F%3Fclient_secret%3Dxyz&page=1#frag'), 'https://bad host/reset/[REDACTED:seg]?next=[REDACTED]&page=1');
   assert.equal(sanitizeUrl('https://alice:SuperPass@bad host/reset/4f9a1c7b2e8d6035a1b9c4e7f2083d5a?page=1&verification_code=1234#frag').url, 'https://bad host/reset/[REDACTED:seg]?page=<num>&verification_code=[REDACTED]');
 });
+
+test('redacts JSESSIONID, __REQUESTDIGEST, matrix jsessionid, delimiter-prefixed JWTs in O(N), u! outside paths, and Bearer with ~', () => {
+  assert.equal(isSensitiveKey('JSESSIONID'), true);
+  assert.equal(isSensitiveKey('__REQUESTDIGEST'), true);
+  assert.equal(redactAuditTarget('/app/login;jsessionid=SESS1234?JSESSIONID=SESS5678&__REQUESTDIGEST=DIG999'), '/app/login;jsessionid=[REDACTED]?JSESSIONID=[REDACTED]&__REQUESTDIGEST=[REDACTED]');
+  assert.equal(redactAuditTarget('/app/login%3Bjsessionid%3DSESS1234'), '/app/login;jsessionid=[REDACTED]');
+  assert.equal(sanitizeUrl('https://portal.test/app/login;jsessionid=SESS1234').path, '/app/login;jsessionid=[REDACTED]');
+
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+  assert.equal(redactAuditTarget(`/files/report-${jwt}`).includes('dozjgNry'), false);
+  assert.equal(redactAuditTarget(`/files/report_${jwt}`).includes('dozjgNry'), false);
+  assert.equal(scrubText(`prefix-${jwt} prefix_${jwt}`).text.includes('dozjgNry'), false);
+  const t0 = performance.now();
+  scrubText('.eyJ'.repeat(16 * 1024));
+  assert.ok(performance.now() - t0 < 100);
+
+  const shareTok = 'u!' + Buffer.from('https://share.test/doc?sig=AbCdEfGhIjKlMnOpQrStUvWxYz').toString('base64url');
+  assert.equal(redactAuditTarget(`/api/open?ref=${shareTok}`).includes(shareTok), false);
+  assert.equal(scrubText(`link ${shareTok}`).text.includes(shareTok), false);
+
+  assert.equal(scrubText('Authorization: Bearer abc~syntheticExample').text.includes('syntheticExample'), false);
+  assert.equal(scrubText('Authorization: Bearer tok').text.includes('tok'), false);
+});
