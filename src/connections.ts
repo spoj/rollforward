@@ -245,6 +245,9 @@ function recordVerdictForCache(
 ): void {
   if (isCustom && verdict.model && !cfgModel) customDeciderModel = verdict.model;
   if (!cacheKey) return;
+  // Never let an obsolete pre-reload model's late completion overwrite the newly configured model's cache/deny history.
+  const liveModel = loadExecPolicyConfig().decide?.model;
+  if (cfgModel && liveModel && cfgModel !== liveModel) return;
   recordFastPathVerdict(cacheKey, withCacheModel(verdict, cfgModel), decisionId);
 }
 

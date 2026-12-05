@@ -830,7 +830,7 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     let releaseFirst!: () => void;
     const gate = new Promise<void>(ok => { releaseFirst = ok; });
     const slowDecide = async () => { await gate; return { action: 'allow' as const, reason: 'done' }; };
-    const dummyReq = { descV: 1, redactV: 1, extractorV: 1, surface: 'api', target: { connection: 'graph' }, seq: 1, t: '', kind: 'http', scheme: 'https', authority: 'graph.microsoft.com', path: '/', url: 'https://graph.microsoft.com/', method: 'PUT', effectiveMethod: 'PUT', methodSource: 'wire', isWrite: true, prefixBytes: 0, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'none', extract: 'complete' }, actions: [] } as any;
+    const dummyReq = { descV: 1, redactV: 2, extractorV: 2, surface: 'api', target: { connection: 'graph' }, seq: 1, t: '', kind: 'http', scheme: 'https', authority: 'graph.microsoft.com', path: '/', url: 'https://graph.microsoft.com/', method: 'PUT', effectiveMethod: 'PUT', methodSource: 'wire', isWrite: true, prefixBytes: 0, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'none', extract: 'complete' }, actions: [] } as any;
     const p1 = judgeLater(sh.inst, { decisionId: 'cap-1', ruleId: 'write_escalate', task: 't', req: dummyReq }, { decide: slowDecide, maxInFlight: 1, deadlineMs: 2000 });
     const p2 = judgeLater(sh.inst, { decisionId: 'cap-2', ruleId: 'write_escalate', task: 't', req: dummyReq }, { decide: slowDecide, maxInFlight: 1, deadlineMs: 2000 });
     await p2;
@@ -1813,7 +1813,7 @@ test('Stage-2 403 openrouter_key_limit triggers shared-key failover and retries 
         onResponse: (k, status, body) => keyOut(k, status, body, 'POST'),
       },
     );
-    const reqSafe = { descV: 1, redactV: 1, extractorV: 1, surface: 'api', target: { connection: 'erp' }, seq: 1, t: '', kind: 'http', scheme: 'https', authority: 'erp.rf.internal', path: '/AP/x', url: 'https://erp.rf.internal/AP/x', method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true, prefixBytes: 2, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [] } as any;
+    const reqSafe = { descV: 1, redactV: 2, extractorV: 2, surface: 'api', target: { connection: 'erp' }, seq: 1, t: '', kind: 'http', scheme: 'https', authority: 'erp.rf.internal', path: '/AP/x', url: 'https://erp.rf.internal/AP/x', method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true, prefixBytes: 2, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [] } as any;
 
     // Ordinary policy 403 does NOT switch shared keys
     mode = 'policy403';
@@ -1891,7 +1891,7 @@ test('instanceAuthorityContext preserves complete owner signoffs, omits oversize
       stage1Action: 'escalate',
       task: 'Q4',
       authority: ctx,
-      req: { descV: 1, redactV: 1, extractorV: 1, surface: 'api', target: { connection: 'erp' }, seq: 1, t: at, kind: 'http', scheme: 'https', authority: 'erp.test', path: '/items', url: 'https://erp.test/items', method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true, prefixBytes: 2, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [{ family: 'api', op: 'api:POST', resource: '/items', coverage: 'complete' }] },
+      req: { descV: 1, redactV: 2, extractorV: 2, surface: 'api', target: { connection: 'erp' }, seq: 1, t: at, kind: 'http', scheme: 'https', authority: 'erp.test', path: '/items', url: 'https://erp.test/items', method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true, prefixBytes: 2, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [{ family: 'api', op: 'api:POST', resource: '/items', coverage: 'complete' }] },
     }), /stage2 HTTP 403/);
     assert.equal(hits, 1, 'ordinary policy 403 must not retry even when key rotates concurrently');
     assert.equal(capturedBody.includes('sample-placeholder'), false, 'outbound Stage-2 JSON contains no owner password');

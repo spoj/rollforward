@@ -35,8 +35,8 @@ function makeTmp(prefix = 'rf-ep-cache-'): string {
 function makeSafe(overrides: Partial<SafeRequestProjection> = {}): SafeRequestProjection {
   return {
     descV: 1,
-    redactV: 1,
-    extractorV: 1,
+    redactV: 2,
+    extractorV: 2,
     surface: 'api',
     target: { connection: 'erp' },
     seq: 1,

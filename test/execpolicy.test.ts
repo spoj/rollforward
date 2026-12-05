@@ -255,6 +255,7 @@ test('pure transport Stage-1 kernel: 6 transport invariants + write_escalate wit
     ['truncated text/plain BOM + whitespace', 'text/plain', undefined, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(' \t\r\n'.repeat(256))])],
     ['truncated application/x-www-form-urlencoded', 'application/x-www-form-urlencoded', undefined, Buffer.from('a=1&b=2&pad=' + 'x'.repeat(1024))],
     ['truncated application/xml', 'application/xml', undefined, Buffer.from('<root><item>' + 'x'.repeat(1024))],
+    ['truncated vendor +xml', 'application/vnd.openxmlformats-officedocument.theme+xml', undefined, Buffer.from('<root><item>' + 'x'.repeat(1024))],
     ['truncated gzip stream', 'application/pdf', 'gzip', gzipSync(Buffer.from('%PDF-1.4\n' + 'x'.repeat(500))).subarray(0, 12)],
   ] as const) {
     const safe = buildApiRequestDescriptor({
