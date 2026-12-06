@@ -35,9 +35,9 @@ const browser = createServer(async (req, res) => {
   res.setHeader('content-type', 'application/json');
   if (req.headers.authorization !== 'Bearer browser-key') return void res.writeHead(401).end('{"error":"bad browser key"}');
   if (browserError) return void res.writeHead(503).end(JSON.stringify({ error: browserError }));
-  if (url.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+  if (url.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   if (url.pathname === '/blocked') return void res.end(JSON.stringify(Object.fromEntries(url.searchParams.getAll('host').map(h => [h, blocked.has(h)]))));
-  if (url.pathname === '/sessions' && req.method === 'POST') {
+  if (url.pathname === '/v4/sessions' && req.method === 'POST') {
     const id = `b${++serial}`;
     sessions.set(id, body);
     const gate = openGate;
@@ -107,7 +107,8 @@ const browserUrl = `http://127.0.0.1:${(browser.address() as { port: number }).p
 const tunnelUrl = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: browserUrl, RF_BROWSER_KEY: 'browser-key', RF_TUNNEL_URL: tunnelUrl, RF_TUNNEL_KEY: 'tunnel-key', RF_TUNNEL_PROXY: 'https://proxy.company.test:8799', RF_PUBLIC_URL: 'https://rf.company.test' });
 const { addVpn, cancelVpnSignIn, disconnectVpn, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpnHosts, vpns, vpnVia } = await import('../src/vpns.ts');
-const { Browsers, addCatalogHost, addCatalogSite, catalogSitesView, endSignIn, keepAlive, serveBrowsers, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const { Browsers, addCatalogHost, addCatalogSite, catalogSitesView, endSignIn, keepAlive, probeCapabilities, serveBrowsers, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+await probeCapabilities();
 const { CAPS, can } = await import('../src/auth.ts');
 const { logins, personDir, saveLogin, secret } = await import('../src/logins.ts');
 const { visible } = await import('../src/grants.ts');

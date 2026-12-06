@@ -29,7 +29,10 @@ const service = createServer(async (req, res) => {
     if (failPutPaths.has(u.pathname)) return void res.writeHead(500).end('transient host update error');
   }
   res.setHeader('content-type', 'application/json');
-  if (req.method === 'POST' && u.pathname === '/sessions') {
+  if (req.method === 'GET' && u.pathname === '/capabilities') {
+    return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
+  }
+  if (req.method === 'POST' && u.pathname === '/v4/sessions') {
     const id = `b${++serial}`;
     sessionPosts.push({ hosts: body.site.hosts, start_url: body.site.start_url });
     sessions.set(id, new URL(body.site.start_url).hostname);
@@ -47,7 +50,8 @@ const service = createServer(async (req, res) => {
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'browser-key', RF_PUBLIC_URL: 'https://rf.company.test' });
-const { addCatalogHost, addCatalogSite, catalogSitesView, endSignIn, removeCatalogHost, revokeInternalHosts, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const { addCatalogHost, addCatalogSite, catalogSitesView, endSignIn, probeCapabilities, removeCatalogHost, revokeInternalHosts, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+await probeCapabilities();
 const admin: Me = { email: 'admin@company.test', name: 'Admin', role: 'admin', groups: [] };
 const owner: Me = { email, name: 'Alice', role: 'user', groups: [] };
 const { letIn, setLetIn } = await import('../src/connections.ts');
@@ -122,7 +126,7 @@ test('a newer sign-in cancels a pending live-log save without invalidating itsel
 
 test('an older browser opening cannot become current after a newer sign-in saves', { timeout: 5000 }, async t => {
   await portal();
-  const pending = pause(t, 'POST /sessions');
+  const pending = pause(t, 'POST /v4/sessions');
   const opening = assert.rejects(startSignIn(email, 'portal', 'first-token'), { status: 409 });
   await pending.seen.promise;
   const second = await startSignIn(email, 'portal', 'second-token');
@@ -176,7 +180,7 @@ test('concurrent route change or website replacement rejects pending internal an
   // Internal revocation during in-flight startSignIn POST /sessions closes the session and rejects sign-in
   await addCatalogSite(admin, 'intrasign', { url: 'https://10.9.8.13/' });
   setLetIn(['10.9.8.13'], admin.email, true);
-  const opening = pause(t, 'POST /sessions');
+  const opening = pause(t, 'POST /v4/sessions');
   const starting = assert.rejects(startSignIn(email, 'intrasign', ''), { status: 409 });
   await opening.seen.promise;
   setLetIn(['10.9.8.13'], admin.email, false);

@@ -23,7 +23,10 @@ const browserService = createServer(async (req, res) => {
   const raw = req.method === 'POST' || req.method === 'PUT' ? Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString() : '';
   const body = raw ? JSON.parse(raw) : undefined;
   res.setHeader('content-type', 'application/json');
-  if (req.method === 'POST' && u.pathname === '/sessions') {
+  if (req.method === 'GET' && u.pathname === '/capabilities') {
+    return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
+  }
+  if (req.method === 'POST' && u.pathname === '/v4/sessions') {
     const id = `c${++serial}`;
     posts.push(body);
     logHost = URL.parse(body.site?.start_url ?? '')?.hostname ?? 'portal.example.com';
@@ -55,7 +58,8 @@ await new Promise<void>(ok => browserService.listen(0, '127.0.0.1', ok));
 const browserUrl = `http://127.0.0.1:${(browserService.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: browserUrl, RF_BROWSER_KEY: 'key', RF_PUBLIC_URL: 'https://rf.company.test' });
 
-const { Browsers, addCatalogHost, addCatalogSite, endAllSignIns, endSignIn, isSignIn, keepAlive, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const { Browsers, addCatalogHost, addCatalogSite, endAllSignIns, endSignIn, isSignIn, keepAlive, probeCapabilities, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+await probeCapabilities();
 const { addInternalHost, disallowed, isHostDisallowed, letIn, setDisallowed } = await import('../src/connections.ts');
 const { ask, decide, grants, visible } = await import('../src/grants.ts');
 const { logins, personDir, saveLogin, seal, secret } = await import('../src/logins.ts');
@@ -112,11 +116,11 @@ test('shared hosts matcher enforces longest-suffix specificity, deny-on-tie, IDN
 
 test('setDisallowed validates, deduplicates, suppresses no-op writes, and rejects PSL wildcards and non-ASCII rules', () => {
   assert.deepEqual(disallowed(), []);
-  assert.deepEqual(setDisallowed(['*.SharePoint.com.', '!lfshare-my.sharepoint.com', '*.sharepoint.com']), ['*.sharepoint.com', '!lfshare-my.sharepoint.com']);
+  assert.deepEqual(setDisallowed(['*.SharePoint.com.', '!lfshare-my.sharepoint.com', '*.sharepoint.com']), { rules: ['*.sharepoint.com', '!lfshare-my.sharepoint.com'], changed: true });
   assert.equal(isHostDisallowed('evil-my.sharepoint.com'), true);
   assert.equal(isHostDisallowed('lfshare-my.sharepoint.com'), false);
   const rawBefore = readFileSync(join(rfDir(), 'disallow.json'), 'utf8');
-  setDisallowed(['*.sharepoint.com', '!lfshare-my.sharepoint.com']);
+  assert.deepEqual(setDisallowed(['*.sharepoint.com', '!lfshare-my.sharepoint.com']), { rules: ['*.sharepoint.com', '!lfshare-my.sharepoint.com'], changed: false });
   assert.equal(readFileSync(join(rfDir(), 'disallow.json'), 'utf8'), rawBefore);
 
   assert.throws(() => setDisallowed(['*.co.uk']), { status: 400 });

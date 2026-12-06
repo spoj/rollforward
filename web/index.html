@@ -1680,11 +1680,18 @@ function loginsHtml(s) {
     h += line(c.login.name, `https://${esc(c.name)}.rf.internal/`, l ? show(l.id) : `<button class="btn primary" data-act="service-connect" data-id="${esc(c.login.id)}">Connect</button>`);
     if (l && shown(l.id)) h += l.offers.map(o => `<div class="lsub"><span>${esc(o.name)}</span></div>`).join('') + `<div class="row2">${signOut(l.id)}</div>`;
   }
-  const ids = new Set([...s.connections.map(c => c.login.id), ...sites.map(([n]) => `web:${n}`), 'openrouter']), signed = sites.filter(([n]) => mine(`web:${n}`) && !mine(`web:${n}`).expired).length;
+  const ids = new Set([...s.connections.map(c => c.login.id), ...sites.map(([n, w]) => `web:${w.handle ?? n}`), 'openrouter']);
+  const loginForSite = (n, w) => {
+    const h = w.handle ?? n, l = mine(`web:${h}`);
+    return l && (!l.site || l.site === (w.catalogSite ?? h)) ? l : undefined;
+  };
+  const signed = sites.filter(([n, w]) => { const l = loginForSite(n, w); return l && !l.expired; }).length;
   for (const l of s.logins.filter(l => !ids.has(l.id))) h += line(l.name, 'no longer a connection on this server, so no run uses it', signOut(l.id));
   h += line('Websites', sites.length ? `${signed} of ${sites.length} signed in` : me.browsers ? 'none configured yet — ask an admin to add a website' : 'not set up on this server: website logins need the browser service (docs/system.md, Websites)', sites.length || me.browsers ? show('web') : '', ` <span class="info"><button type="button" class="quiet" data-act="info" aria-label="About website logins" aria-describedby="websites-info" popovertarget="websites-info">ⓘ</button><span class="about" role="note" tabindex="0" id="websites-info" popover><span>Sign in yourself, in a browser shown here. Your login is what that browser keeps, its cookies, never your password; a run's browser starts from it and brings it back refreshed. Runs reach only its address's host and the others the server allows, but there they can do whatever you can, including submitting and approving. Each run's log counts its writes. Where a site's sign-in needs a token, give it in the box under its name: it goes only to that sign-in, never to a run's browser, and is kept, sealed, for the next.</span><span>A run uses your login only in a workspace whose owners approved it: once signed in, ask to use it there, saying what for. In a workspace you own, it's approved as you ask. Until one approves it, your login is signed out a week after you signed in.</span></span></span>`);
   if (sites.length && shown('web')) h += sites.map(([n, w]) => {
-      const l = mine(`web:${n}`), gs = s.grants.filter(g => g.person === me.email && g.site === n && ['pending', 'approved'].includes(g.state));
+      const handle = w.handle ?? n, l = loginForSite(n, w), siteCatalog = w.catalogSite ?? l?.site ?? handle;
+      const handleOccupied = !l && Boolean(mine(`web:${handle}`));
+      const gs = s.grants.filter(g => g.person === me.email && g.site === handle && (g.catalogSite ? g.catalogSite === siteCatalog : (!l?.site || l.site === g.site)) && ['pending', 'approved'].includes(g.state));
       const free = tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id));
       const key = `web:${n}`;
       const archived = w.status === 'archived';
@@ -1693,17 +1700,19 @@ function loginsHtml(s) {
       const keepText = l && !l.expired && l.keepalive > new Date().toISOString() ? (canKeep ? `, kept alive until ${esc(when(l.keepalive))}` : me.can.includes('keepalive') ? ', keepalive paused until workspace access is approved' : ', keepalive paused (requires keepalive access)') : '';
       const listedHosts = w.effectiveHosts ?? w.hosts ?? [];
       const isCanonical = !w.handle || w.handle === w.catalogSite;
-      return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(n)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(host)}${archived ? ' · archived' : ''} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}</span></summary><div class="website-body"><div class="sub">${esc(w.url || 'Archived deployment website')}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${keepText}`}` : ''}</div>${w.description ? `<div class="sub">${esc(w.description)}</div>` : ''}${w.catalogSite && w.catalogSite !== n ? `<div class="sub">Account on ${esc(w.catalogSite)}</div>` : ''}${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
+      return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(handle)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(host)}${archived ? ' · archived' : ''} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}</span></summary><div class="website-body"><div class="sub">${esc(w.url || 'Archived deployment website')}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${keepText}`}` : ''}</div>${w.description ? `<div class="sub">${esc(w.description)}</div>` : ''}${w.catalogSite && w.catalogSite !== handle ? `<div class="sub">Account on ${esc(w.catalogSite)}</div>` : ''}${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
         + (!archived && w.header ? `<input type="password" id="hdr-${esc(n)}" placeholder="${l ? `New ${esc(w.header)}, if any` : `Your ${esc(w.header)}`}" autocomplete="off" style="display:block;width:100%;margin-top:6px">` : '')
-        + `<div class="row2">${archived ? '' : `<button class="btn" data-act="web-signin" data-id="${esc(n)}" data-name="${esc(n)}">${l ? 'Sign in again' : 'Sign in'}</button>`}${l ? signOut(l.id) : ''}</div>`
+        + `<div class="row2">${archived || handleOccupied ? '' : (!l && w.handle && w.handle !== siteCatalog
+          ? `<button class="btn" data-act="web-signin" data-id="${esc(siteCatalog)}" data-restore-handle="${esc(handle)}" data-row="${esc(n)}" data-name="${esc(handle)}">Sign in</button>`
+          : `<button class="btn" data-act="web-signin" data-id="${esc(handle)}" data-row="${esc(n)}" data-name="${esc(handle)}">${l ? 'Sign in again' : 'Sign in'}</button>`)}${l ? signOut(l.id) : ''}</div>`
         + (listedHosts.length || w.packs?.length ? `<details class="site-hosts" data-shown="site-hosts:${esc(n)}" ${shown(`site-hosts:${n}`) ? 'open' : ''}><summary>Allowed hosts (${listedHosts.length})</summary>`
           + (w.packs?.length ? `<div class="lsub"><span class="sub">Packs: ${esc(w.packs.join(', '))}</span></div>` : '')
           + listedHosts.map(x => `<div class="lsub"><span class="sub">Reaches ${esc(x)}</span></div>`).join('')
           + '</details>' : '')
-        + (!archived && l && isCanonical ? `<details class="sub" data-shown="site-acct:${esc(n)}" ${shown(`site-acct:${n}`) ? 'open' : ''} style="margin-top:6px"><summary>Add another account</summary><div class="row2" style="margin-top:6px"><input type="text" id="acct-${esc(n)}" placeholder="${esc(n)}-2" style="flex:1"><button class="btn" data-act="web-signin" data-id="${esc(n)}" data-name="${esc(n)}" data-acct="1">Sign in</button></div></details>` : '')
+        + (!archived && (l || handleOccupied) && isCanonical ? `<details class="sub" data-shown="site-acct:${esc(n)}" ${shown(`site-acct:${n}`) ? 'open' : ''} style="margin-top:6px"><summary>${handleOccupied ? 'Sign in with account name' : 'Add another account'}</summary><div class="row2" style="margin-top:6px"><input type="text" id="acct-${esc(n)}" placeholder="${esc(handle)}-2" style="flex:1"><button class="btn" data-act="web-signin" data-id="${esc(siteCatalog)}" data-row="${esc(n)}" data-name="${esc(siteCatalog)}" data-acct="1">Sign in</button></div></details>` : '')
         + gs.map(g => grantRowHtml(g)).join('')
-        + (!archived && l && !l.expired && free.length ? `<div class="row2"><select>${free.map(x => `<option value="${esc(x.id)}" ${pv.website === n && pv.workspace === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
-          + `<input type="text" placeholder="What runs there use it for" style="flex:1"><button class="btn" data-act="grant-ask" data-id="${esc(n)}">Ask to use</button></div>` : '') + '</div></details>';
+        + (!archived && l && !l.expired && free.length ? `<div class="row2"><select>${free.map(x => `<option value="${esc(x.id)}" ${pv.website === handle && pv.workspace === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
+          + `<input type="text" placeholder="What runs there use it for" style="flex:1"><button class="btn" data-act="grant-ask" data-id="${esc(handle)}">Ask to use</button></div>` : '') + '</div></details>';
     }).join('');
   if (me.can.includes('vpn')) {
     h += `<section class="vpn" aria-label="VPN trial"><h3>VPN · Trial</h3><div class="sub">Connect to reach websites on the client's network. Only your websites set to use that VPN go through it.</div>`;
@@ -1726,15 +1735,26 @@ function ticksHtml(logins, on = [], w, scope = 'pv', preserveExpired = false) {
   const kept = (l, o) => on.includes(o.id) && (!l.expired || preserveExpired);
   const n = l => l.offers.filter(o => kept(l, o)).length, tick = (l, o) => {
     if (l.kind !== 'website') return `<label><input type="checkbox" class="tick" value="${esc(o.id)}" ${kept(l, o) ? 'checked' : ''}> ${esc(o.name)}${l.expired ? ' <span class="q">expired</span>' : ''}</label>`;
-    const gs = w.grants.filter(g => g.person === me.email && g.site === l.id.slice(4)), g = gs.find(g => g.state === 'approved') ?? gs.find(g => g.state === 'pending') ?? gs.at(-1);
-    const blocked = g?.state !== 'approved', keptExpired = !blocked && l.expired && kept(l, o), disabled = blocked || (l.expired && !keptExpired), state = blocked ? `grant ${g?.state ?? 'required'}` : '';
-    const why = l.expired ? 'Login expired. Sign in again under Logins → Websites.' : blocked ? `Runs in ${w.name} need an approved grant to use ${o.name}.` : '';
+    const siteCatalog = l.site ?? l.id.slice(4);
+    const gs = w.grants.filter(g => g.person === me.email && g.site === l.id.slice(4) && (g.catalogSite ? g.catalogSite === siteCatalog : (!l.site || l.site === g.site))), g = gs.find(g => g.state === 'approved') ?? gs.find(g => g.state === 'pending') ?? gs.at(-1);
+    const blocked = g?.state !== 'approved', archivedSite = Boolean(!blocked && g?.archived), disallowedSite = Boolean(!blocked && g?.disallowed), restricted = archivedSite || disallowedSite;
+    const alreadyOn = on.includes(o.id);
+    const keptExpired = !blocked && l.expired && kept(l, o);
+    const keptRestricted = !blocked && restricted && preserveExpired && alreadyOn;
+    const disabled = blocked || (l.expired && !keptExpired) || (restricted && !keptRestricted), state = blocked ? `grant ${g?.state ?? 'required'}` : '';
+    const badges = [l.expired && 'expired', archivedSite && 'archived', disallowedSite && 'disallowed', state].filter(Boolean).join(' · ');
+    const why = [
+      l.expired && 'Login expired. Sign in again under Logins → Websites.',
+      archivedSite && 'Website is archived by an admin; runs cannot use it until unarchived.',
+      disallowedSite && 'Website is disallowed by deployment policy; runs cannot use it while blocked.',
+      blocked && `Runs in ${w.name} need an approved grant to use ${o.name}.`,
+    ].filter(Boolean).join(' ');
     const next = g?.state === 'pending' ? ` You asked ${when(g.at)}; it waits on ${!w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}`}.` : blocked ? ` Ask in setup. Approval: ${!w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}`}.` : '';
     const info = `tick-info-${scope}-${o.id}`, site = l.id.slice(4);
     const setupLink = `<a href="#/${esc(w.id)}" data-act="website-setup" data-id="${esc(site)}" data-ws="${esc(w.id)}">`;
-    return `<div class="tickrow"><label><input type="checkbox" class="tick" value="${esc(o.id)}" ${disabled ? `disabled aria-describedby="${esc(info)}"` : on.includes(o.id) ? 'checked' : ''}> ${esc(o.name)}</label>`
-      + (blocked || l.expired ? `<span class="sub">${l.expired ? 'expired' : ''}${l.expired && state ? ' · ' : ''}${esc(state)}</span> `
-        + (blocked ? `${setupLink}Set up \u2192</a> ` : `<button type="button" class="quiet inline-cta" data-act="web-signin" data-id="${esc(site)}" data-name="${esc(o.name)}" data-return="series">Sign in again</button> `)
+    return `<div class="tickrow"><label><input type="checkbox" class="tick" value="${esc(o.id)}" ${disabled ? `disabled aria-describedby="${esc(info)}"` : alreadyOn ? 'checked' : ''}> ${esc(o.name)}</label>`
+      + (blocked || l.expired || restricted ? `<span class="sub">${esc(badges)}</span> `
+        + (blocked ? `${setupLink}Set up \u2192</a> ` : (!restricted && l.expired) ? `<button type="button" class="quiet inline-cta" data-act="web-signin" data-id="${esc(site)}" data-name="${esc(o.name)}" data-return="series">Sign in again</button> ` : '')
         + `<span class="info"><button type="button" class="quiet" data-act="info" aria-label="About ${esc(o.name)} access in ${esc(w.name)}" aria-describedby="${esc(info)}" popovertarget="${esc(info)}">ⓘ</button><span class="about" role="note" tabindex="0" id="${esc(info)}" popover>${esc(why + (blocked ? ` ${state[0].toUpperCase() + state.slice(1)}.` : '') + next)}${blocked ? ' Set up under Logins \u2192 Websites.' : ` ${setupLink}Logins \u2192 Websites</a>`}</span></span>` : '') + '</div>';
   };
   const h = [['m365', ''], ['databricks', 'Databricks'], ['service', 'Services'], ['website', 'Websites']].map(([kind, name]) => logins.filter(l => l.kind === kind && l.offers.length).map(l => kind === 'm365'
@@ -1810,7 +1830,7 @@ async function openLogins(savedSignIn, website) {
   const n = ++accountOpens, before = pv;
   const [mine, connections, grants, sites, vpn] = await Promise.all([readLogins(), api('/connections'), api('/grants'), api('/logins/sites'),
     me.can.includes('vpn') ? api('/vpns').then(rows => ({ rows }), e => ({ error: e.message })) : null]);
-  if (n !== accountOpens || pv !== before || pv?.saving && pv !== savedSignIn || website && !sites[website]) return;
+  if (n !== accountOpens || pv !== before || pv?.saving && pv !== savedSignIn || website && !sites[website] && !Object.values(sites).some(w => w.handle === website)) return;
   const logins = applyLogins(mine);
   const shown = pv?.shown ?? ((me.browsers || Object.keys(sites).length) ? ['web'] : []);
   pv = { title: 'Logins', shown, back: pv?.back, website: pv?.website, workspace: pv?.workspace, settings: { kind: 'logins', logins, connections, grants, sites, vpn } };
@@ -2566,9 +2586,10 @@ async function onAct(act, el) {
     renderPv();
   }
   if (act === 'web-signin' || act === 'vpn-signin' && me.can.includes('vpn')) {
-    const before = pv, vpn = act === 'vpn-signin', header = document.getElementById(`hdr-${el.dataset.id}`)?.value ?? '';
+    const before = pv, vpn = act === 'vpn-signin', rowId = el.dataset.row ?? el.dataset.id, header = document.getElementById(`hdr-${rowId}`)?.value ?? '';
     const isAcct = !vpn && el.dataset.acct === '1';
-    const handle = isAcct ? (document.getElementById(`acct-${el.dataset.id}`)?.value.trim() ?? '') : undefined;
+    const restoreHandle = !vpn && el.dataset.restoreHandle ? el.dataset.restoreHandle : undefined;
+    const handle = isAcct ? (document.getElementById(`acct-${rowId}`)?.value.trim() ?? '') : restoreHandle;
     if (isAcct && !handle) { toast('Enter an account name first', 'err'); return; }
     const returnTo = el.dataset.return || (before?.settings?.kind === 'waiting' ? 'waiting' : undefined);
     if (!vpn && returnTo === 'series' && before?.settings) {
@@ -2577,7 +2598,7 @@ async function onAct(act, el) {
     }
     let r;
     try {
-      r = await api(vpn ? `/vpns/${enc(el.dataset.id)}/signins` : `/logins/web/${enc(el.dataset.id)}`, { method: 'POST', body: vpn ? undefined : JSON.stringify({ header, ...(handle && { handle }) }) });
+      r = await api(vpn ? `/vpns/${enc(el.dataset.id)}/signins` : `/logins/web/${enc(el.dataset.id)}`, { method: 'POST', body: vpn ? undefined : JSON.stringify({ header, ...(handle && { handle }), ...(isAcct && { createOnly: true }), ...(restoreHandle && { createOnly: true }) }) });
     } catch (e) {
       if (!vpn || pv !== before) throw e;
       $('#vpn-error').textContent = e.message;

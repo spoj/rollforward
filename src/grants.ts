@@ -1,7 +1,7 @@
 import { HttpError, instancesBySeries, newId, type Entry, type Instance } from './store.ts';
 import { act, canManage, canSee, isIn, readJson, readView, tree, treeView, writeJson } from './system.ts';
 import { asPerson, users, usersView, type Me } from './auth.ts';
-import { logins, signOut, type Login } from './logins.ts';
+import { grantMatchesLogin, logins, loginSiteId, signOut, type Login } from './logins.ts';
 import { getCatalogSite } from './websites.ts';
 import { isHostDisallowed } from './connections.ts';
 import { redactAuditTarget } from './redact.ts';
@@ -13,7 +13,8 @@ import { redactAuditTarget } from './redact.ts';
 // instance's workspace is approved (browsers.ts). A request lapses a week after it was asked; a login to a website no approved grant
 // uses is signed out a week after its sign-in; and once a person has nothing pending or approved for a website, as after a denial
 // or a revocation, they're signed out of it.
-export type Grant = { workspace: string; person: string; site: string; reason: string; at: string; state: 'pending' | 'approved' | 'denied' | 'revoked' | 'lapsed'; by?: string; decided?: string; text?: string };
+export type Grant = { workspace: string; person: string; site: string; catalogSite?: string; reason: string; at: string; state: 'pending' | 'approved' | 'denied' | 'revoked' | 'lapsed'; by?: string; decided?: string; text?: string };
+export { grantMatchesLogin };
 export const grants = () => readJson<Record<string, Grant>>('grants.json', {});
 // For what only reads them, as each sidebar does (system.ts readView); grants() stays for what changes them.
 export const grantsView = (): Readonly<Record<string, Readonly<Grant>>> => readView('grants.json', {});
@@ -22,8 +23,8 @@ const WEEK = 7 * 86_400_000;
 const live = (g: Readonly<Grant>) => g.state === 'pending' || g.state === 'approved';
 
 // Whether a website's use is approved: for a person in a workspace, for a person anywhere, or for anyone.
-export const approved = (site: string, person?: string, workspace?: string) => Object.values(grantsView())
-  .some(g => g.state === 'approved' && g.site === site && (!person || g.person === person) && (!workspace || g.workspace === workspace));
+export const approved = (site: string, person?: string, workspace?: string, login?: Pick<Login, 'id' | 'site'>) => Object.values(grantsView())
+  .some(g => g.state === 'approved' && g.site === site && (!person || g.person === person) && (!workspace || g.workspace === workspace) && (!login || grantMatchesLogin(g, login)));
 
 // Each instance's browser closes since its latest duplication, read again only once its log grows.
 const closes = new WeakMap<Instance, { n: number; rows: Entry[] }>();
@@ -55,7 +56,7 @@ export function visible(me: Me) {
   };
   return shown.map(([id, g]) => {
     const login = getLogins(g.person).find(l => l.id === `web:${g.site}`);
-    const catalogSite = login?.site ?? g.site;
+    const catalogSite = g.catalogSite ?? (login && grantMatchesLogin(g, login) ? loginSiteId(login) : g.site);
     const website = getCatalogSite(catalogSite);
     const personName = people[g.person]?.name ?? g.person, workspaceName = t.workspaces[g.workspace].name;
     const u = used.get(`${g.workspace} ${g.person} ${g.site}`), use = g.state === 'approved' ? { runs: u?.runs.size ?? 0, wrote: u?.wrote.size ?? 0, last: u?.last ?? null } : null;
@@ -82,10 +83,11 @@ function approver(person: Me, workspace: string) {
 
 // A run's refusal of a website for want of an approved grant, naming the next step and whose it is. A try's stand-in instance
 // (cli.ts) is in no workspace.
-export function unapproved(email: string, site: string, workspace?: string) {
+export function unapproved(email: string, site: string, workspace?: string, login?: Pick<Login, 'id' | 'site'>) {
   if (!workspace) return `${email} has no approved grant to use ${site}: they ask for one on the Logins page, under ${site}; this run goes on without it`;
   const name = tree().workspaces[workspace].name, a = approver(asPerson(email)!, workspace);
-  const asked = Object.values(grants()).find(g => g.state === 'pending' && g.workspace === workspace && g.person === email && g.site === site);
+  const curLogin = login ?? logins(email).find(l => l.id === `web:${site}`);
+  const asked = Object.values(grants()).find(g => g.state === 'pending' && g.workspace === workspace && g.person === email && g.site === site && grantMatchesLogin(g, curLogin));
   return `${email} has no approved grant to use ${site} in ${name}, so this run goes on without it: ` + (asked
     ? `they asked for one on ${asked.at.slice(0, 10)}, which waits on ${a.self ? `them, as ${a.who}, to approve it under Waiting on you` : a.who}`
     : `they ask for one on the Logins page, under ${site}, choosing ${name}, ${a.self ? `and, as they're ${a.who}, it's approved at once` : `and it then waits on ${a.who}`}`);
@@ -97,18 +99,18 @@ export async function ask(me: Me, site: string, workspace: string, reason: strin
   if (!w || !canSee(me, w)) throw new HttpError(404, `no workspace ${workspace} of yours`);
   if (!login) throw new HttpError(409, `sign in to ${site} first, on the Logins page: you ask to use your login to it`);
   if (!reason.trim()) throw new HttpError(400, "a reason: what you'll use it for, for the workspace's owners");
-  const catalogId = login.site ?? site;
+  const catalogId = loginSiteId(login);
   const siteObj = getCatalogSite(catalogId);
   if (!siteObj) throw new HttpError(404, `no website ${catalogId} in this deployment`);
   if (siteObj.status !== 'active') throw new HttpError(409, `${catalogId} is archived; an admin must unarchive it before requesting access`);
   const host = new URL(siteObj.url).hostname;
   if (isHostDisallowed(host)) throw new HttpError(403, `${host} is disallowed by deployment policy`);
-  const had = () => Object.values(grants()).find(g => live(g) && g.workspace === workspace && g.person === me.email && g.site === site);
+  const had = () => Object.values(grants()).find(g => live(g) && g.workspace === workspace && g.person === me.email && g.site === site && grantMatchesLogin(g, login));
   const asked = (g: Grant) => new HttpError(409, `you've ${g.state === 'approved' ? 'been granted' : 'asked for'} ${site} in ${w.name} already`);
   if (had()) throw asked(had()!);
   recheck?.();
   const all = grants(), id = newId();
-  all[id] = { workspace, person: me.email, site, reason: reason.trim().slice(0, 500), at: new Date().toISOString(), state: 'pending' };
+  all[id] = { workspace, person: me.email, site, catalogSite: catalogId, reason: reason.trim().slice(0, 500), at: new Date().toISOString(), state: 'pending' };
   save(all);
   const a = approver(me, workspace);
   if (a.self) decide(me, id, true, '');
@@ -119,9 +121,19 @@ export function decide(me: Me, id: string, approve: boolean, text: string) {
   const all = grants(), g = all[id], w = g && tree().workspaces[g.workspace];
   if (g?.state !== 'pending' || !w || !canSee(me, w)) throw new HttpError(404, `no request ${id} waits`);
   if (!canManage(me, w)) throw new HttpError(403, `${w.name}'s owners decide it`);
-  all[id] = { ...g, state: approve ? 'approved' : 'denied', by: me.email, decided: new Date().toISOString(), ...(text.trim() && { text: text.trim() }) };
+  let catalogSite = g.catalogSite;
+  if (approve) {
+    const login = logins(g.person).find(l => l.id === `web:${g.site}`);
+    if (login) {
+      if (!grantMatchesLogin(g, login)) {
+        throw new HttpError(409, `${g.person}'s login ${g.site} now points to ${loginSiteId(login)}, not ${g.catalogSite ?? g.site}; ask anew for that website`);
+      }
+      catalogSite ??= loginSiteId(login);
+    }
+  }
+  all[id] = { ...g, ...(catalogSite !== undefined && { catalogSite }), state: approve ? 'approved' : 'denied', by: me.email, decided: new Date().toISOString(), ...(text.trim() && { text: text.trim() }) };
   save(all);
-  if (!approve) unused(g.person, g.site);
+  if (!approve) unused(g.person, g.site, g);
 }
 
 // Revoked by the workspace's owners or an admin, or withdrawn by its person, pending or approved.
@@ -131,7 +143,7 @@ export function revoke(me: Me, id: string): Grant {
   if (g.person !== me.email && !canManage(me, w)) throw new HttpError(403, `${w.name}'s owners revoke it, or ${g.person}`);
   all[id] = { ...g, state: 'revoked', by: me.email, decided: new Date().toISOString() };
   save(all);
-  unused(g.person, g.site);
+  unused(g.person, g.site, g);
   return g;
 }
 
@@ -150,7 +162,7 @@ export function pruneGrants() {
   }
   if (!next) return;
   save(next);
-  for (const g of dropped) unused(g.person, g.site);
+  for (const g of dropped) unused(g.person, g.site, g);
 }
 
 // A workspace merged into another takes its grants with it: its series' runs are the other's now, whose owners approve anew.
@@ -164,8 +176,11 @@ export function forgetGrants(person: string, site?: string) {
 }
 
 // Signed out of a website once nothing of theirs for it is pending or approved.
-function unused(person: string, site: string) {
-  if (!Object.values(grantsView()).some(g => live(g) && g.person === person && g.site === site) && logins(person).some(l => l.id === `web:${site}`)) signOut(person, `web:${site}`);
+function unused(person: string, site: string, retiredGrant?: Readonly<Grant>) {
+  const login = logins(person).find(l => l.id === `web:${site}`);
+  if (!login) return;
+  if (retiredGrant && !grantMatchesLogin(retiredGrant, login)) return;
+  if (!Object.values(grantsView()).some(g => live(g) && g.person === person && g.site === site && grantMatchesLogin(g, login))) signOut(person, `web:${site}`);
 }
 
 // Requests a week old lapse, and logins no approved grant uses are signed out a week after their sign-in, each an act of the
@@ -174,8 +189,8 @@ export function lapse(now = Date.now()) {
   const all = grants(), old = Object.entries(all).filter(([, g]) => g.state === 'pending' && now - Date.parse(g.at) > WEEK);
   for (const [id, g] of old) all[id] = { ...g, state: 'lapsed', decided: new Date(now).toISOString() };
   if (old.length) save(all);
-  for (const [, g] of old) unused(g.person, g.site);
-  const out = Object.keys(users()).flatMap(email => logins(email).filter(l => l.kind === 'website' && now - Date.parse(l.since) > WEEK && !approved(l.id.slice(4), email)).map(l => [email, l.id]));
+  for (const [, g] of old) unused(g.person, g.site, g);
+  const out = Object.keys(users()).flatMap(email => logins(email).filter(l => l.kind === 'website' && now - Date.parse(l.since) > WEEK && !approved(l.id.slice(4), email, undefined, l)).map(l => [email, l.id]));
   for (const [email, id] of out) signOut(email, id);
   if (old.length || out.length) act('server', { op: 'lapse', grants: old.map(([id]) => id), signed_out: out });
 }

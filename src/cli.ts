@@ -15,7 +15,7 @@ import { serveAgent } from './agent-api.ts';
 import { openSkills, skills } from './skills.ts';
 import { serveSandboxes, userland } from './sandbox.ts';
 import { bundle } from './ca.ts';
-import { drainBrowserJudgments } from './browsers.ts';
+import { drainBrowserJudgments, ensureCeilingVerified } from './browsers.ts';
 import { call, intercepts, reachable, types, type CallRun } from './connections.ts';
 
 // An admin's shell into the skills, with no model, as EMAIL with only the explicitly selected offers:
@@ -44,6 +44,10 @@ async function tryIt(args: string[]) {
   const selectedAt = args.indexOf('--logins');
   if (selectedAt < 0 || selectedAt + 1 >= dash) throw new Error('--logins JSON_ARRAY is required; use [] for no credentials');
   const selected = checkTicks(as, JSON.parse(args[selectedAt + 1]));
+  if (selected.some(t => t.startsWith('web:'))) {
+    // Probe browser ceiling capability directly (without starting the main server's session reaper).
+    await ensureCeilingVerified().catch(e => console.error(`browser capability check: ${(e as Error).message}`));
+  }
   const lease: Authority = { version: 1, owner: as, epoch: 1, workspace: '', logins: selected };
   const at = args.indexOf('--out'), out = resolve(at >= 0 && at < dash ? args[at + 1] : 'try-output');
   mkdirSync(join(out, 'working'), { recursive: true });

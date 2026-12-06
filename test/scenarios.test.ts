@@ -46,9 +46,9 @@ const sessionStartHosts = new Map<string, string>();
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser');
   const blocked = refused.map(url => ({ method: 'GET', url, status: 403, blocked: 'host not on the list' })), log = [...browserLog, ...blocked];
-  if (req.method === 'GET' && u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+  if (req.method === 'GET' && u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   if (req.method === 'GET' && u.pathname === '/blocked') return void res.end('{}');
-  if (req.method === 'POST' && u.pathname === '/sessions') {
+  if (req.method === 'POST' && (u.pathname === '/v4/sessions' || u.pathname === '/sessions')) {
     const opened = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
     openings.push(opened);
     const id = `b${++sessions}`;

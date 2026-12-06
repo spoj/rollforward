@@ -22,7 +22,10 @@ const browserService = createServer(async (req, res) => {
   const raw = req.method === 'POST' || req.method === 'PUT' ? Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString() : '';
   const body = raw ? JSON.parse(raw) : undefined;
   res.setHeader('content-type', 'application/json');
-  if (req.method === 'POST' && u.pathname === '/sessions') {
+  if (req.method === 'GET' && u.pathname === '/capabilities') {
+    return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
+  }
+  if (req.method === 'POST' && u.pathname === '/v4/sessions') {
     const id = `cat${++serial}`;
     posts.push(body);
     return void res.writeHead(201).end(JSON.stringify({ id }));
@@ -49,8 +52,9 @@ Object.assign(process.env, { RF_BROWSER_URL: browserUrl, RF_BROWSER_KEY: 'key', 
 
 const {
   Browsers, addCatalogHost, addCatalogSite, catalogView, endSignIn, finishProbe, getCatalogSite, hostPacksView,
-  isProbe, isSignIn, removeCatalogHost, removeHostPack, setCatalogSite, setHostPack, sitesForPerson, startProbe, startSignIn,
+  isProbe, isSignIn, probeCapabilities, removeCatalogHost, removeHostPack, setCatalogSite, setHostPack, sitesForPerson, startProbe, startSignIn,
 } = await import('../src/browsers.ts');
+await probeCapabilities();
 const { setDisallowed } = await import('../src/connections.ts');
 const { ask, grants, visible } = await import('../src/grants.ts');
 const { checkTicks, logins, personDir, saveLogin, seal, secret } = await import('../src/logins.ts');
@@ -224,7 +228,11 @@ test('offline migrate-websites script deduplicates origins, resolves collisions,
       'alice@co.test': { role: 'user' },
       'bob@co.test': { role: 'user' },
     }));
+    writeFileSync(join(rf, 'grants.json'), JSON.stringify({
+      g1: { workspace: 'ws1', person: 'alice@co.test', site: 'd365', reason: 'test', at: '2026-01-01T00:00:00Z', state: 'approved' },
+    }));
     initSystem(migRoot);
+    saveTree({ workspaces: { ws1: { name: 'WS1', owners: ['alice@co.test'], members: [] } }, series: { s1: { name: 'S1', workspace: 'ws1' } } });
     const aliceDir = personDir('alice@co.test');
     const bobDir = personDir('bob@co.test');
     mkdirSync(aliceDir, { recursive: true });
@@ -233,6 +241,7 @@ test('offline migrate-websites script deduplicates origins, resolves collisions,
     writeFileSync(join(aliceDir, 'websites.json'), JSON.stringify({
       d365: { url: 'https://fcsg.operations.dynamics.com/', hosts: ['login.microsoftonline.com', 'aadcdn.msftauth.net', 'api.fcsg.test'], writeback: true, added: '2026-01-01T00:00:00Z' },
       walmart: { url: 'https://retaillink.login.wal-mart.com/', hosts: [], header: 'x-bot-token', writeback: true, added: '2026-01-02T00:00:00Z' },
+      walmart1: { url: 'https://retaillink.login.wal-mart.com/', hosts: [], header: 'x-bot-token', writeback: true, added: '2026-01-02T01:00:00Z' },
       walmart2: { url: 'https://retaillink.login.wal-mart.com/', hosts: [], header: 'Homepage', writeback: true, added: '2026-01-03T00:00:00Z' },
     }));
     writeFileSync(join(bobDir, 'websites.json'), JSON.stringify({
@@ -240,18 +249,23 @@ test('offline migrate-websites script deduplicates origins, resolves collisions,
     }));
 
     saveLogin('alice@co.test', { id: 'web:d365', kind: 'website', name: 'd365', since: '2026-01-01T00:00:00Z', offers: [{ id: 'web:d365', name: 'd365' }] }, '{"cookies":[]}');
+    saveLogin('alice@co.test', { id: 'web:walmart1', kind: 'website', name: 'walmart1', since: '2026-01-01T00:00:00Z', offers: [{ id: 'web:walmart1', name: 'walmart1' }] }, '{"cookies":[]}');
     saveLogin('alice@co.test', { id: 'web:walmart2', kind: 'website', name: 'walmart2', since: '2026-01-01T00:00:00Z', offers: [{ id: 'web:walmart2', name: 'walmart2' }] }, '{"cookies":[]}');
     saveLogin('bob@co.test', { id: 'web:d365', kind: 'website', name: 'd365', since: '2026-01-01T00:00:00Z', offers: [{ id: 'web:d365', name: 'd365' }] }, '{"cookies":[]}');
-    writeFileSync(join(migRoot, 'series', 's1', 'series.json'), JSON.stringify({ owner: 'alice@co.test', consent: { logins: ['web:d365'] } }));
+    writeFileSync(join(migRoot, 'series', 's1', 'series.json'), JSON.stringify({ version: 1, epoch: 1, since: '2026-01-01T00:00:00Z', owner: 'alice@co.test', consent: { by: 'alice@co.test', at: '2026-01-01T00:00:00Z', workspace: 'ws1', logins: ['web:d365'], autonomous: false } }));
 
     const plan = planWebsiteMigration(migRoot);
+    assert.equal(plan.errors.length, 0);
     assert.equal(plan.collisions.length, 1);
     assert.equal(plan.multiAccountUsers.length, 1);
     assert.ok(plan.catalogSites['d365-fcsg']);
     assert.ok(plan.catalogSites['d365-cobalt']);
-    assert.deepEqual(plan.catalogSites['d365-fcsg'].packs, ['entra-sso']);
-    assert.deepEqual(plan.catalogSites['d365-fcsg'].hosts, ['api.fcsg.test']);
+    // Partial pack match (2 of 9 hosts) is suggested, NOT silently widened (S3-11)
+    assert.deepEqual(plan.catalogSites['d365-fcsg'].packs ?? [], []);
+    assert.deepEqual(plan.catalogSites['d365-fcsg'].hosts, ['aadcdn.msftauth.net', 'api.fcsg.test', 'login.microsoftonline.com']);
+    assert.ok(plan.suggestedPacks.some((s: any) => s.catalogId === 'd365-fcsg' && s.pack === 'entra-sso'));
     assert.equal(plan.catalogSites.walmart.header, 'x-bot-token');
+    assert.equal(plan.catalogSites.walmart2.header, undefined, 'headerless typo record split from x-bot-token site (S3-10)');
     assert.equal(plan.flaggedHeaders.find(h => h.header === 'Homepage')?.kept, false);
 
     // Dry run wrote nothing
@@ -261,10 +275,16 @@ test('offline migrate-websites script deduplicates origins, resolves collisions,
     assert.equal(existsSync(join(rf, 'websites.json')), true);
     assert.equal(existsSync(join(aliceDir, 'websites.json')), true, 'legacy websites.json preserved untouched for rollback');
     assert.equal(logins('alice@co.test').find(l => l.id === 'web:d365')?.site, 'd365-fcsg');
-    assert.equal(logins('alice@co.test').find(l => l.id === 'web:walmart2')?.site, 'walmart');
+    assert.equal(logins('alice@co.test').find(l => l.id === 'web:walmart1')?.site, 'walmart');
+    assert.equal(logins('alice@co.test').find(l => l.id === 'web:walmart2')?.site, 'walmart2');
     assert.equal(logins('bob@co.test').find(l => l.id === 'web:d365')?.site, 'd365-cobalt');
     assert.equal(secret('alice@co.test', 'web:d365'), '{"cookies":[]}', 'sealed state readable without re-sealing');
-    assert.throws(() => applyWebsiteMigration(plan), /already exists/);
+    // Idempotent retry succeeds cleanly (S3-09), while a divergent existing catalog refuses without --force
+    applyWebsiteMigration(plan);
+    const existing = JSON.parse(readFileSync(join(rf, 'websites.json'), 'utf8'));
+    existing.sites.extra = { url: 'https://other.example.test/', hosts: [], packs: [], readOnlyHosts: [], writeback: true, status: 'active', added: '2026-01-01T00:00:00Z', generation: 0 };
+    writeFileSync(join(rf, 'websites.json'), JSON.stringify(existing));
+    assert.throws(() => applyWebsiteMigration(plan), /diverges|already exists/i);
   } finally {
     rmSync(migRoot, { recursive: true, force: true });
     initSystem(root);

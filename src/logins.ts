@@ -17,9 +17,16 @@ import { isDisallowedHost } from './shared/hosts.ts';
 // token, a website's saved browser state) is sealed in <login id>.sealed with AES-256-GCM, its person and id as authenticated data,
 // so a record copied into another person's folder won't open. Runs use their captured owner's explicitly selected series credentials.
 export type Offer = { id: string; name: string };
-export type Login = { id: string; kind: string; name: string; site?: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string };
+export type Login = { id: string; kind: string; name: string; site?: string; legacyHeader?: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string };
 
 export const loginSiteId = (l: Pick<Login, 'id' | 'site'>) => l.site ?? (l.id.startsWith('web:') ? l.id.slice(4) : l.id);
+export function grantMatchesLogin(g: { site: string; catalogSite?: string }, login?: Pick<Login, 'id' | 'site'>): boolean {
+  const handle = g.site.startsWith('web:') ? g.site.slice(4) : g.site;
+  if (!login) return g.catalogSite === undefined || g.catalogSite === handle;
+  const resolved = loginSiteId(login);
+  if (g.catalogSite !== undefined) return resolved === g.catalogSite;
+  return login.site === undefined || login.site === handle;
+}
 export const loginGeneration = (l?: Login) => l?.generation ?? l?.since;
 export const personDir = (email: string) => join(rfDir(), 'people', createHash('sha256').update(email).digest('hex').slice(0, 16));
 const list = (email: string) => join(personDir(email), 'logins.json');
@@ -82,26 +89,32 @@ export function unoffer(email: string, id: string, offer: string) {
 }
 
 // Ticks name offers of the person's own logins.
-export function checkTicks(email: string, ticks: unknown, workspace?: string): string[] {
+export function checkTicks(email: string, ticks: unknown, workspace?: string, existingTicks?: readonly string[]): string[] {
   const myLogins = logins(email);
   const mine = new Set(myLogins.flatMap(l => l.offers.map(o => o.id)));
   if (!Array.isArray(ticks) || !ticks.every(t => typeof t === 'string' && mine.has(t))) throw new HttpError(400, `logins must be offers of your own logins: ${JSON.stringify(ticks)}`);
   if (workspace) {
-    const grants = Object.values(readJson<Record<string, { state: string; site: string; person: string; workspace: string }>>('grants.json', {}));
+    const grants = Object.values(readJson<Record<string, { state: string; site: string; catalogSite?: string; person: string; workspace: string }>>('grants.json', {}));
     const byId = new Map(myLogins.map(l => [l.id, l]));
     const disallow = readView<string[]>('disallow.json', []);
+    const retained = new Set(existingTicks ?? []);
     for (const o of ticks) {
       if (!o.startsWith('web:')) continue;
       const handle = o.slice(4);
-      if (!grants.some(g => g.state === 'approved' && g.site === handle && g.person === email && g.workspace === workspace))
+      const login = byId.get(o);
+      if (!grants.some(g => g.state === 'approved' && g.site === handle && g.person === email && g.workspace === workspace && grantMatchesLogin(g, login)))
         throw new HttpError(400, 'website credentials require your approved workspace grant; ask under Logins before selecting them');
-      const catalogId = byId.get(o)?.site ?? handle;
+      const catalogId = login ? loginSiteId(login) : handle;
       const site = getCatalogSite(catalogId);
-      if (!site || site.status !== 'active')
+      if (!site || site.status !== 'active') {
+        if (retained.has(o)) continue;
         throw new HttpError(400, `website ${handle} is archived or no longer configured in this deployment`);
+      }
       const startHost = URL.parse(site.url)?.hostname ?? '';
-      if (disallow.length > 0 && isDisallowedHost(disallow, startHost))
+      if (disallow.length > 0 && isDisallowedHost(disallow, startHost)) {
+        if (retained.has(o)) continue;
         throw new HttpError(403, `${startHost} is disallowed by deployment policy`);
+      }
     }
   }
   return ticks;
@@ -173,15 +186,24 @@ changes.on('change', (id: string) => {
   if (id !== 'tree' || checkingConsent) return;
   checkingConsent = true;
   try {
-    const t = treeView(), us = usersView(), grants = Object.values(readView<Readonly<Record<string, { state: string; site: string; person: string; workspace: string }>>>('grants.json', {}));
-    const offered = new Map<string, Set<string>>();
+    const t = treeView(), us = usersView(), grants = Object.values(readView<Readonly<Record<string, { state: string; site: string; catalogSite?: string; person: string; workspace: string }>>>('grants.json', {}));
+    const offered = new Map<string, Map<string, Login>>();
     for (const [sid, meta] of Object.entries(t.series)) {
       const s = seriesSettings(seriesDir(sid));
       if (!s.consent) continue;
       const owner = s.owner!, p = us[owner] ? asPerson(owner, us[owner]) : null;
-      let offers = offered.get(owner);
-      if (!offers) offered.set(owner, offers = new Set(logins(owner).flatMap(l => l.offers.map(o => o.id))));
-      const ticks = s.consent.logins.filter(o => offers.has(o) && (!o.startsWith('web:') || grants.some(g => g.state === 'approved' && g.site === o.slice(4) && g.person === s.owner && g.workspace === meta.workspace)));
+      let byOffer = offered.get(owner);
+      if (!byOffer) {
+        byOffer = new Map();
+        for (const l of logins(owner)) for (const o of l.offers) byOffer.set(o.id, l);
+        offered.set(owner, byOffer);
+      }
+      const ticks = s.consent.logins.filter(o => {
+        const login = byOffer!.get(o);
+        if (!login) return false;
+        if (!o.startsWith('web:')) return true;
+        return grants.some(g => g.state === 'approved' && g.site === o.slice(4) && g.person === s.owner && g.workspace === meta.workspace && grantMatchesLogin(g, login));
+      });
       const visible = !!p && canSee(p, t.workspaces[meta.workspace]) && s.consent.workspace === meta.workspace;
       if (visible && ticks.length === s.consent.logins.length) continue;
       const { consent, ...rest } = s;

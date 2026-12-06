@@ -14,7 +14,7 @@ import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
-import { authority, logins, ownerOf, runnerAt, sameAuthority, type Login } from './logins.ts';
+import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, sameAuthority, type Login } from './logins.ts';
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
@@ -253,7 +253,9 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
         Object.values(grantsView())
           .filter(g => {
             if (g.state !== 'approved' || g.person !== by || g.workspace !== lease.workspace || ticked.includes(`web:${g.site}`)) return false;
-            const cid = loginById.get(`web:${g.site}`)?.site ?? g.site;
+            const login = loginById.get(`web:${g.site}`);
+            if (!grantMatchesLogin(g, login)) return false;
+            const cid = g.catalogSite ?? (login ? loginSiteId(login) : g.site);
             const site = Object.hasOwn(catalog, cid) ? catalog[cid] : undefined;
             return Boolean(site && site.status === 'active' && !isHostDisallowed(new URL(site.url).hostname));
           })

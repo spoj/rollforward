@@ -17,9 +17,9 @@ const body = async (req: IncomingMessage) => JSON.parse(Buffer.concat(await Arra
 const browser = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test'), path = u.pathname, id = path.split('/')[2];
   const send = (data: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
-  if (path === '/capabilities' && req.method === 'GET') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true });
+  if (path === '/capabilities' && req.method === 'GET') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true });
   if (path === '/sessions' && req.method === 'GET') return void send([...sessions.keys()].map(id => ({ id })));
-  if (path === '/sessions' && req.method === 'POST') {
+  if ((path === '/v4/sessions' || path === '/sessions') && req.method === 'POST') {
     const id = `b${++serial}`;
     sessions.set(id, await body(req));
     return void send({ id, view: `/sessions/${id}/view`, cdp: `/sessions/${id}/cdp`, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` });

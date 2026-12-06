@@ -21,9 +21,9 @@ const closed: string[] = [], received: { auth: string | undefined; runner: strin
 const service = createServer(async (req, res) => {
   const body = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString();
   const u = new URL(req.url!, 'http://browser.test'), path = u.pathname;
-  if (req.method === 'GET' && path === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+  if (req.method === 'GET' && path === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   if (req.method === 'GET' && path === '/sessions') return res.end(JSON.stringify([...sessions].map(id => ({ id }))));
-  if (req.method === 'POST' && path === '/sessions') {
+  if (req.method === 'POST' && (path === '/v4/sessions' || path === '/sessions')) {
     const id = `synthetic-${++session}`;
     sessions.add(id);
     opened.resolve();
@@ -60,7 +60,8 @@ await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'synthetic-only', RF_BROWSER_IDLE_MS: '60000', RF_SERVICE_KEY_SVC: 'synthetic-service', OPENROUTER_API_KEY: 'synthetic-shared' });
 import { seedCatalogSites } from './catalog-fixture.ts';
-const { Browsers, serveBrowsers, reap, setCatalogSite } = await import('../src/browsers.ts');
+const { Browsers, probeCapabilities, serveBrowsers, reap, setCatalogSite } = await import('../src/browsers.ts');
+await probeCapabilities();
 const { agentCall } = await import('../src/agent-api.ts');
 const { call, reachable, types, upstreams, hasCalls, drainCalls } = await import('../src/connections.ts');
 const { sources, prepare, prune } = await import('../src/indexes.ts');

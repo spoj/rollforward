@@ -15,8 +15,8 @@ let serial = 0;
 const browserService = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test'), path = u.pathname, id = path.split('/')[2];
   res.setHeader('content-type', 'application/json');
-  if (path === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
-  if (path === '/sessions' && req.method === 'POST') {
+  if (path === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
+  if (path === '/v4/sessions' && req.method === 'POST') {
     const id = `b${++serial}`;
     sessions.set(id, JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString()));
     return res.end(JSON.stringify({ id, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }));
@@ -55,7 +55,8 @@ const { asPerson, can, users } = await import('../src/auth.ts');
 const { confirm, keepSignIn } = await import('../src/entra.ts');
 const { authority, lender, personDir, saveLogin } = await import('../src/logins.ts');
 const { saveSeriesSettings, seriesSettings } = await import('../src/series.ts');
-const { Browsers } = await import('../src/browsers.ts');
+const { Browsers, probeCapabilities } = await import('../src/browsers.ts');
+await probeCapabilities();
 const { dropUnpermittedVpns, saveVpnSignIn, startVpnSignIn } = await import('../src/vpns.ts');
 let root: string;
 const browsers: InstanceType<typeof Browsers>[] = [];

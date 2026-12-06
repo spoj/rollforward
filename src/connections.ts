@@ -79,6 +79,19 @@ export async function resolvesInternal(h: string) {
   }
 }
 
+// Monotonic ceiling revision counters:
+// - ceilingRev() advances on disallow, internal, or effective connector except() changes.
+// - globalCeilingRev() advances on disallow or effective connector except() changes (affecting all browsers globally).
+let _ceilingRev = 0;
+let _globalCeilingRev = 0;
+export const ceilingRev = (): number => _ceilingRev;
+export const globalCeilingRev = (): number => _globalCeilingRev;
+export function bumpCeilingRev(): number { return ++_ceilingRev; }
+export function bumpGlobalCeilingRev(): number {
+  _globalCeilingRev++;
+  return ++_ceilingRev;
+}
+
 // The exact hosts at internal addresses an admin let websites reach, as an intranet's ERP and its sign-on: once each, for everyone's,
 // so any website at one reaches it with no admin again; .rf/internal.json, by host, who let it and when.
 export const letIn = () => readView<Record<string, { by: string; at: string }>>('internal.json', {});
@@ -93,44 +106,127 @@ export function setLetIn(hosts: string[], by: string, let_: boolean) {
       changed = true;
     }
   }
-  if (changed) writeJson('internal.json', all);
+  if (changed) {
+    writeJson('internal.json', all);
+    bumpCeilingRev();
+  }
 }
 
 // Deployment-level disallow ceiling (.rf/disallow.json): ASCII exact hosts, *.domain wildcards, and ! allow-exceptions.
 // Longest-suffix specificity wins; deny wins on tie; hard invariants (except()) always outrank ! exceptions.
+const MAX_DISALLOW_RULES = 2000;
 export const disallowedView = (): readonly string[] => readView<string[]>('disallow.json', []);
 export const disallowed = (): string[] => readJson<string[]>('disallow.json', []);
+const sameRuleSet = (a: readonly string[], b: readonly string[]): boolean => {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== b.length) return false;
+  return b.every(r => setA.has(r));
+};
 export function normalizeDisallowRule(raw: string): string {
-  const parsed = parseHostPattern(String(raw ?? '').trim(), { allowNegated: true, allowIp: false, asciiOnly: true, requireDot: true });
+  const parsed = parseHostPattern(String(raw ?? ''), { allowNegated: true, allowIp: false, asciiOnly: true, requireDot: true });
   if (!parsed) throw new HttpError(400, `${raw}: a host rule such as outlook.office.com, *.dropbox.com, or !lfshare.sharepoint.com`);
   if (parsed.wildcard && !getDomain(parsed.base, { allowPrivateDomains: true })) {
     throw new HttpError(400, `${raw}: a wildcard stays within one registrable domain, such as *.example.com`);
   }
   return parsed.canonical;
 }
-export function setDisallowed(rawRules: unknown): string[] {
+export function setDisallowed(rawRules: unknown): { rules: string[]; changed: boolean } {
   if (!Array.isArray(rawRules)) throw new HttpError(400, 'rules: an array of host rules');
+  if (rawRules.length > MAX_DISALLOW_RULES) throw new HttpError(400, `rules: at most ${MAX_DISALLOW_RULES} disallow rules allowed`);
   const next: string[] = [];
   const seen = new Set<string>();
   for (const r of rawRules) {
     if (typeof r !== 'string') throw new HttpError(400, 'rules: each entry must be a string');
     const c = normalizeDisallowRule(r);
-    if (!seen.has(c)) { seen.add(c); next.push(c); }
+    if (!seen.has(c)) {
+      seen.add(c);
+      next.push(c);
+    }
   }
   const prev = disallowed();
-  if (prev.length !== next.length || prev.some((v, i) => v !== next[i])) writeJson('disallow.json', next);
-  return next;
+  const prevCanon: string[] = [];
+  const prevSeen = new Set<string>();
+  for (const r of prev) {
+    const c = parseHostPattern(String(r ?? ''), { allowNegated: true, allowIp: false, asciiOnly: true, requireDot: true })?.canonical ?? r;
+    if (!prevSeen.has(c)) {
+      prevSeen.add(c);
+      prevCanon.push(c);
+    }
+  }
+  const changed = prev.length !== prevCanon.length || !sameRuleSet(prevCanon, next);
+  if (!changed) return { rules: prev, changed: false };
+  writeJson('disallow.json', next);
+  bumpGlobalCeilingRev();
+  return { rules: next, changed: true };
+}
+export function patchDisallowed(patch: unknown): { rules: string[]; changed: boolean } {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new HttpError(400, 'patch: an object with add and/or remove arrays of host rules');
+  }
+  const obj = patch as Record<string, unknown>;
+  const unknownKeys = Object.keys(obj).filter(k => k !== 'add' && k !== 'remove');
+  if (unknownKeys.length) throw new HttpError(400, `unknown fields: ${unknownKeys.join(', ')}; use add and/or remove`);
+  if (obj.add === undefined && obj.remove === undefined) {
+    throw new HttpError(400, 'give add and/or remove arrays of host rules');
+  }
+  if (obj.add !== undefined && Array.isArray(obj.add) && obj.add.length > MAX_DISALLOW_RULES) {
+    throw new HttpError(400, `rules: at most ${MAX_DISALLOW_RULES} disallow rules allowed`);
+  }
+  const normList = (raw: unknown, field: string): string[] => {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw new HttpError(400, `${field}: an array of host rules`);
+    const out: string[] = [];
+    for (const r of raw) {
+      if (typeof r !== 'string') throw new HttpError(400, `${field}: each entry must be a string`);
+      out.push(normalizeDisallowRule(r));
+    }
+    return out;
+  };
+  const toAdd = normList(obj.add, 'add');
+  const toRemove = new Set(normList(obj.remove, 'remove'));
+  const prev = disallowed();
+  const prevCanon: string[] = [];
+  const prevSeen = new Set<string>();
+  for (const r of prev) {
+    const c = parseHostPattern(String(r ?? ''), { allowNegated: true, allowIp: false, asciiOnly: true, requireDot: true })?.canonical ?? r;
+    if (!prevSeen.has(c)) {
+      prevSeen.add(c);
+      prevCanon.push(c);
+    }
+  }
+  const next: string[] = [];
+  const seen = new Set<string>();
+  for (const c of prevCanon) {
+    if (toRemove.has(c) || seen.has(c)) continue;
+    seen.add(c);
+    next.push(c);
+  }
+  for (const c of toAdd) {
+    if (seen.has(c)) continue;
+    seen.add(c);
+    next.push(c);
+  }
+  if (next.length > MAX_DISALLOW_RULES) throw new HttpError(400, `rules: at most ${MAX_DISALLOW_RULES} disallow rules allowed`);
+  const changed = prev.length !== prevCanon.length || !sameRuleSet(prevCanon, next);
+  if (!changed) return { rules: prev, changed: false };
+  writeJson('disallow.json', next);
+  bumpGlobalCeilingRev();
+  return { rules: next, changed: true };
 }
 export function isHostDisallowed(host: string): boolean {
   const rules = disallowedView();
   return rules.length > 0 && isDisallowedHost(rules, host);
 }
-export function policyRevision(): string {
+export function policyRevision(packNames?: readonly string[]): string {
   const ex = except().map(h => h.toLowerCase()).sort();
-  const dis = disallowedView();
+  const dis = [...disallowedView()].sort();
   const internal = Object.keys(letIn()).sort();
   const packs = hostPacksView();
-  return JSON.stringify([ex, dis, internal, packs]);
+  const usedPacks = packNames === undefined
+    ? Object.entries(packs).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, v.hosts])
+    : [...new Set(packNames)].sort().map(k => [k, Object.hasOwn(packs, k) ? packs[k].hosts : []]);
+  return JSON.stringify([ex, dis, internal, usedPacks]);
 }
 
 // rollforward's own hosts, and its browser and tunnel services', which no website reaches, nor an open sign-in, as a connection's
@@ -169,6 +265,9 @@ export async function setConnection(name: string, input: Record<string, unknown>
   if (name === 'print') throw new HttpError(409, "print is the runs' own print browser, $RF_BROWSERS/print: name it otherwise");
   const type = types[String(input.type)];
   if (!type) throw new HttpError(400, `type: one of ${Object.keys(types).join(', ')}`);
+  if (input.type === 'service' && !normalizeHostname(`${name}.rf.internal`, { asciiOnly: true })) {
+    throw new HttpError(400, `${name}: a service connection name must form a valid DNS label (at most 63 characters, not ending in a dash)`);
+  }
   const settings = type.settings(input);
   const all = readJson<Record<string, any>>('connections.json', {});
   let sealed = input.type === 'service' ? all[name]?.key : undefined;
@@ -177,8 +276,11 @@ export async function setConnection(name: string, input: Record<string, unknown>
     const body = Buffer.concat([cipher.update(String(input.key), 'utf8'), cipher.final()]);
     sealed = Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64');
   }
+  const beforeEx = new Set(except().map(h => h.toLowerCase()));
   all[name] = { type: input.type, ...settings, ...(sealed && { key: sealed }), updated_by: by, updated_at: new Date().toISOString() };
   writeJson('connections.json', all);
+  const afterEx = new Set(except().map(h => h.toLowerCase()));
+  if (beforeEx.size !== afterEx.size || [...afterEx].some(h => !beforeEx.has(h))) bumpGlobalCeilingRev();
   const { key: _key, ...saved } = all[name];
   return { name, ...saved };
 }
@@ -187,8 +289,11 @@ export async function setConnection(name: string, input: Record<string, unknown>
 export function removeConnection(name: string) {
   const all = readJson<Record<string, any>>('connections.json', {});
   if (!all[name]) throw new HttpError(404, `no connection ${name}`);
+  const beforeEx = new Set(except().map(h => h.toLowerCase()));
   delete all[name];
   writeJson('connections.json', all);
+  const afterEx = new Set(except().map(h => h.toLowerCase()));
+  if (beforeEx.size !== afterEx.size || [...afterEx].some(h => !beforeEx.has(h))) bumpGlobalCeilingRev();
 }
 
 export const loginOf = (c: Connection) => types[c.type].login(c);

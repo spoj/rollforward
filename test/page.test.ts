@@ -1261,7 +1261,7 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   await page.route('**/signins/s2/view?drive', r => r.fulfill({ contentType: 'text/html', body: 'live' }));
   await page.route('**/signins/s2', r => r.fulfill({ body: 'ok' }));
   await page.click('#pv details[data-shown="site-acct:portal"] [data-act=web-signin][data-acct="1"]');
-  assert.deepEqual((await acctReq).postDataJSON(), { header: '', handle: 'portal-hk' });
+  assert.deepEqual((await acctReq).postDataJSON(), { header: '', handle: 'portal-hk', createOnly: true });
   await page.click('#pv [data-act=unpv]');
   for (const url of ['**/logins/web/portal', '**/signins/s2/view?drive', '**/signins/s2']) await page.unroute(url);
   await page.unroute(meBrowsers);

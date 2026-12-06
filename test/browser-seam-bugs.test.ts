@@ -73,14 +73,14 @@ const mockService = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://127.0.0.1');
   if (req.method === 'GET' && u.pathname === '/capabilities') {
     if (capFailStatus) return void res.writeHead(capFailStatus).end('{"error":"capabilities unavailable"}');
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   }
   if (req.method === 'GET' && u.pathname === '/sessions') {
     sessionsListSeen?.resolve();
     await sessionsListGate?.promise;
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...remoteSessions.keys()].map(id => ({ id }))));
   }
-  if (req.method === 'POST' && u.pathname === '/sessions') {
+  if (req.method === 'POST' && (u.pathname === '/v4/sessions' || u.pathname === '/sessions')) {
     openCount++;
     const raw = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString();
     const body = JSON.parse(raw);
@@ -234,7 +234,7 @@ Object.assign(process.env, {
   RF_MAX_RUNS: '0',
 });
 
-const { BrowserIncompatibleError, Browsers, keepAlive, passUpgrade, purgeBrowserManifests, readBrowserAudit, readBrowserAuditShot, reap, releaseReapHolds, upgradeBrowser } = await import('../src/browsers.ts');
+const { BrowserIncompatibleError, Browsers, keepAlive, passUpgrade, probeCapabilities, purgeBrowserManifests, readBrowserAudit, readBrowserAuditShot, reap, releaseReapHolds, upgradeBrowser } = await import('../src/browsers.ts');
 const { recover } = await import('../src/waker.ts');
 
 let root = '';
@@ -281,7 +281,7 @@ function makeRunningInstance(label: string) {
   return inst;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   if (root) rmSync(root, { recursive: true, force: true });
   root = mkdtempSync(join(tmpdir(), 'rf-browsers-seam-'));
   initSystem(root);
@@ -296,6 +296,7 @@ beforeEach(() => {
   sealFailStatus = 0;
   deleteFailStatus = 0;
   capFailStatus = 0;
+  await probeCapabilities();
   sealAbortMidBodyOnce = false;
   deleteFailIds.clear();
   ttlSealedIds.clear();
@@ -788,7 +789,7 @@ test('B-32: server.ts retries transient startup reap() failures with backoff and
     if (u.pathname === '/capabilities') {
       capAttempts++;
       if (capAttempts <= 2) return void res.writeHead(503).end('{"error":"starting up"}');
-      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
     }
     if (u.pathname === '/sessions' && req.method === 'GET') {
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(deletedLeftover ? [] : [{ id: 'leftover-b32' }]));
@@ -952,6 +953,7 @@ test('A2-04: reap() reserves writeback keys synchronously before network await a
   capFailStatus = 404;
   await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError);
   capFailStatus = 0;
+  await probeCapabilities();
   writeJson('browsers.json', {});
   const afterIncompat = new Browsers(makeRunningInstance('a204-after'), 1);
   const idAfter = await waitWithTimeout(afterIncompat.browser('erp'), 3_000, 'no leaked hold after BrowserIncompatibleError');
@@ -1794,7 +1796,7 @@ test('R13: POST /close returns 409 immediately without setting inst.closing when
   let deleted = false;
   const stalledService = createServer(async (req, res) => {
     const u = new URL(req.url!, 'http://127.0.0.1');
-    if (u.pathname === '/capabilities') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+    if (u.pathname === '/capabilities') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
     if (u.pathname === '/sessions' && req.method === 'GET') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(deleted ? [] : [{ id: 'stalled-r13' }]));
     if (u.pathname === '/sessions/stalled-r13/seal' && req.method === 'POST') {
       sealSeenP.resolve();

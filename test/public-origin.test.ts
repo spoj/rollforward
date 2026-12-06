@@ -75,10 +75,10 @@ function makeBrowserMock() {
   const srv = createServer(async (req, res) => {
     const u = new URL(req.url!, 'http://browser.test');
     const send = (d: unknown, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(d));
-    if (u.pathname === '/capabilities') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true });
+    if (u.pathname === '/capabilities') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true });
     if (u.pathname === '/blocked') return void send(Object.fromEntries(u.searchParams.getAll('host').map(h => [h, false])));
     if (u.pathname === '/sessions' && req.method === 'GET') return void send([...sessions].map(id => ({ id })));
-    if (u.pathname === '/sessions' && req.method === 'POST') {
+    if ((u.pathname === '/v4/sessions' || u.pathname === '/sessions') && req.method === 'POST') {
       const id = `s${++serial}`;
       sessions.add(id);
       return void send({ id, view: `/sessions/${id}/view`, cdp: `/sessions/${id}/cdp`, seal: `/sessions/${id}/seal`, logV2: `/sessions/${id}/log`, cdpLog: `/sessions/${id}/cdp-log` }, 201);

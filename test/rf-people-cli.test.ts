@@ -793,6 +793,12 @@ test('rf waiting shows owner outcomes and dismiss-settled; rf disallow, rf packs
     if (req.method === 'PUT' && req.url === '/host-packs/erp-sso') return void res.end(JSON.stringify({ hosts: ['sso.example.com'], description: 'ERP SSO' }));
     if (req.method === 'GET' && req.url === '/host-packs') return void res.end(JSON.stringify({ 'erp-sso': { hosts: ['sso.example.com'], description: 'ERP SSO' } }));
     if (req.url === '/disallow' && req.method === 'GET') return void res.end(JSON.stringify(disallowRules));
+    if (req.url === '/disallow' && req.method === 'PATCH') {
+      const patch = JSON.parse(raw);
+      if (Array.isArray(patch.remove)) disallowRules = disallowRules.filter(r => !patch.remove.includes(r));
+      if (Array.isArray(patch.add)) for (const r of patch.add) if (!disallowRules.includes(r)) disallowRules.push(r);
+      return void res.end(JSON.stringify(disallowRules));
+    }
     if (req.url === '/disallow' && req.method === 'PUT') {
       disallowRules = JSON.parse(raw).rules;
       return void res.end(JSON.stringify(disallowRules));

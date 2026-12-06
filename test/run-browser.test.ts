@@ -41,7 +41,7 @@ let nextId = 'b9', refuseClose = false, dropClose = false, hangClose = false, ov
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test'), path = u.pathname;
   if (req.method === 'GET' && path === '/capabilities') {
-    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   }
   if (req.method === 'PUT') {
     toldHosts.push({ path: req.url!, ...JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString()) });
@@ -135,7 +135,8 @@ const service = createServer(async (req, res) => {
 }).on('upgrade', (req, socket) => socket.end(`HTTP/1.1 101 Switching Protocols\r\n\r\nservice got ${req.url}`));
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 Object.assign(process.env, { RF_BROWSER_URL: `http://127.0.0.1:${(service.address() as { port: number }).port}`, RF_BROWSER_IDLE_MS: '300', RF_BROWSER_CLOSE_MS: '500' });
-const { Browsers, catalogSitesView, endSignIn, isSignIn, keepAlive, reap, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const { Browsers, catalogSitesView, endSignIn, isSignIn, keepAlive, probeCapabilities, reap, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+await probeCapabilities();
 const { seedCatalogSites } = await import('./catalog-fixture.ts');
 const { upstreams } = await import('../src/connections.ts');
 const { ask, decide, grants, lapse, revoke } = await import('../src/grants.ts');
@@ -760,7 +761,7 @@ test('the server takes requests once the browser service lists the browsers a re
     return { base, ready };
   };
   const { base, ready } = await start(async (req, res) => {
-    if (req.url === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+    if (req.url === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
     if (req.method !== 'GET') return sawClose();
     sawList();
     await listing;

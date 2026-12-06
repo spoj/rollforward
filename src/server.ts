@@ -16,15 +16,15 @@ import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
 import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
-import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
+import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
-import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, disallowedView, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
+import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, disallowedView, drainVerdicts, except, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addCatalogHost, addCatalogSite, Browsers, catalogView, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage } from './browsers.ts';
-import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
+import { addCatalogHost, addCatalogSite, Browsers, cancelUnpermittedKeepAlives, catalogView, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage } from './browsers.ts';
+import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, endAllVpnSignIns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
 import { addWarehouse } from './connections/databricks.ts';
@@ -266,8 +266,11 @@ async function closeUnlent() {
     }
   }
   for (const a of active.values()) prune(a.inst, a.n, a.token);
-  await Promise.all([...retiring, ...[...active.values()].map(a => a.browsers?.closeUnlent())]);
+  await Promise.all([...retiring, ...[...active.values()].map(a => a.browsers?.closeUnlent()), cancelUnpermittedKeepAlives()]);
 }
+// Attach rejection handling in the same synchronous turn as closeUnlent() so concurrent remote cleanup can never trigger an unhandled rejection.
+const settleClose = (p: Promise<unknown>): Promise<{ ok: true } | { ok: false; err: unknown }> =>
+  p.then(() => ({ ok: true as const }), err => ({ ok: false as const, err }));
 
 // A run's browser on a website, for whoever sees its instance to watch, if they may use the website: the run's browsers, and its
 // session on the browser service.
@@ -1686,7 +1689,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (payload.autonomous && payload.expectedSchedules !== undefined && payload.expectedSchedules !== scheduleRevision) {
           return send(res, 409, { error: 'pending schedules changed since you reviewed them; review updated schedules and save again', epoch: settings.epoch, schedules, scheduleRevision });
         }
-        const ticks = checkTicks(by, payload.logins, tree().series[id].workspace), was = settings.consent;
+        const was = settings.consent;
+        const existingTicks = was && was.by === by && was.workspace === tree().series[id].workspace ? was.logins : undefined;
+        const ticks = checkTicks(by, payload.logins, tree().series[id].workspace, existingTicks);
         const removed = !!was && (was.logins.some(l => !ticks.includes(l)) || (was.autonomous && !payload.autonomous));
         const next = { ...settings, epoch: settings.epoch + (removed ? 1 : 0), since: removed ? at : settings.since, consent: { by, at, workspace: tree().series[id].workspace, logins: ticks, autonomous: payload.autonomous } };
         if (removed) await changeAuthority(id, next, by);
@@ -2356,7 +2361,18 @@ async function connectionsRoute(me: Me, req: IncomingMessage, res: ServerRespons
   if (!name && req.method === 'GET') return send(res, 200, connections().map(({ key: _key, ...c }) => ({ ...c, login: loginOf(c) })));
   if (me.role !== 'admin') throw new HttpError(403, 'admins keep connections');
   const body = req.method === 'PUT' ? await json(req) : {};
-  if (req.method === 'PUT') return send(res, 200, await setConnection(name, body, me.email));
+  if (req.method === 'PUT') {
+    const beforeEx = new Set(except().map(h => h.toLowerCase()));
+    const saved = await setConnection(name, body, me.email);
+    const afterEx = except().map(h => h.toLowerCase());
+    if (afterEx.some(h => !beforeEx.has(h))) {
+      const closingRuns = settleClose(closeUnlent());
+      await Promise.allSettled([endAllSignIns(), endAllVpnSignIns()]);
+      const runRes = await closingRuns;
+      if (!runRes.ok) throw runRes.err;
+    }
+    return send(res, 200, saved);
+  }
   if (req.method === 'DELETE') return send(res, 200, (removeConnection(name), 'ok'));
   throw new HttpError(405, 'PUT or DELETE');
 }
@@ -2421,11 +2437,20 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     if (req.method === 'GET' && url.pathname === '/drained') return void res.writeHead(drained() ? 200 : 503).end();
     const me = await authenticate(req, res, url, !verifyOnly);
     if (me === 'signed-in') {
-      const retired = closeUnlent();
-      pruneGrants();
-      await endUnpermittedSignIns();
-      await dropUnpermittedVpns();
-      await retired;
+      const retired = settleClose(closeUnlent());
+      let firstErr: unknown;
+      let hasErr = false;
+      try {
+        pruneGrants();
+        await endUnpermittedSignIns();
+        await dropUnpermittedVpns();
+      } catch (e) {
+        firstErr = e;
+        hasErr = true;
+      }
+      const retRes = await retired;
+      if (hasErr) throw firstErr;
+      if (!retRes.ok) throw retRes.err;
       return;
     }
     if (!me) return;
@@ -2478,13 +2503,19 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       }
       send(res, 200, Object.fromEntries(CAPS.filter(c => c !== 'vpn' || can(me, c)).map(c => [c, capabilities()[c] ?? []])));
     } else if (url.pathname === '/disallow') {
-      // Deployment-level disallow ceiling (.rf/disallow.json): admins set rules, closing active sign-ins and affected run browsers.
-      if (req.method === 'PUT') {
+      // Deployment-level disallow ceiling (.rf/disallow.json): admins set or patch rules, closing active sign-ins and affected run browsers.
+      if (req.method === 'PUT' || req.method === 'PATCH') {
         if (me.role !== 'admin') throw new HttpError(403, 'admins keep the deployment disallow list');
         const body = await json(req);
-        const rules = setDisallowed(body?.rules);
-        try { await endAllSignIns(); } finally { await closeUnlent().finally(() => act(me.email, { op: 'disallow', rules })); }
-      } else if (req.method !== 'GET') throw new HttpError(405, 'GET lists them; admins PUT {rules}');
+        const { rules, changed } = req.method === 'PUT' ? setDisallowed(body?.rules) : patchDisallowed(body);
+        if (changed) {
+          const closingRuns = settleClose(closeUnlent());
+          await Promise.allSettled([endAllSignIns(), endAllVpnSignIns()]);
+          const runRes = await closingRuns;
+          act(me.email, { op: 'disallow', rules });
+          if (!runRes.ok) throw runRes.err;
+        }
+      } else if (req.method !== 'GET') throw new HttpError(405, 'GET lists them; admins PUT {rules} or PATCH {add, remove}');
       send(res, 200, [...disallowedView()]);
     } else if (url.pathname === '/egress') {
       // The hosts runs may reach beyond the sandbox's own list (sandbox.ts), which admins keep.
@@ -2506,7 +2537,14 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         const host = decodeURIComponent(url.pathname.split('/')[2]).toLowerCase();
         if (!letIn()[host]) throw new HttpError(404, `${host} isn't one admins let websites reach: they are ${Object.keys(letIn()).join(', ') || 'none'}`);
         setLetIn([host], me.email, false);
-        try { await revokeInternalHosts([host]); } finally { await closeUnlent().finally(() => act(me.email, { op: 'internal', hosts: [host], let: false })); }
+        const closingRuns = settleClose(closeUnlent());
+        let revokeErr: unknown;
+        let hasRevokeErr = false;
+        try { await revokeInternalHosts([host]); } catch (e) { revokeErr = e; hasRevokeErr = true; }
+        const runRes = await closingRuns;
+        act(me.email, { op: 'internal', hosts: [host], let: false });
+        if (hasRevokeErr) throw revokeErr;
+        if (!runRes.ok) throw runRes.err;
       } else if (req.method !== 'GET' || url.pathname !== '/internal') throw new HttpError(405, 'GET lists them, POST /internal adds one, DELETE /internal/HOST removes one');
       send(res, 200, letIn());
     } else if (url.pathname === '/brand' && req.method === 'PUT') {
@@ -2574,16 +2612,13 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       send(res, 200, { token: newToken(own.email, String(name ?? '').trim(), Number(days)) });
     } else if (url.pathname === '/logins' && req.method === 'GET') {
       const canKeep = can(me, 'keepalive');
-      const approvedSites = new Set<string>();
-      for (const g of Object.values(grantsView())) {
-        if (g.state === 'approved' && g.person === me.email) approvedSites.add(g.site);
-      }
+      const myGrants = Object.values(grantsView()).filter(g => g.state === 'approved' && g.person === me.email);
       const nowIso = new Date().toISOString();
       send(res, 200, logins(me.email).map(l => {
         const keepActive = Boolean(!l.expired && l.keepalive && l.keepalive > nowIso);
         const keepaliveState = !keepActive ? undefined
           : !canKeep ? 'no-capability'
-          : l.kind === 'website' && approvedSites.has(l.id.slice(4)) ? 'active'
+          : l.kind === 'website' && myGrants.some(g => g.site === l.id.slice(4) && grantMatchesLogin(g, l)) ? 'active'
           : 'no-grant';
         return { ...l, missing: ungranted(l), ...(keepaliveState && { keepaliveState }) };
       }));
@@ -2637,9 +2672,16 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/websites\/[^/]+$/.test(url.pathname) && req.method === 'PATCH') {
       const change = await json(req);
-      let mutated = false;
-      try { await setCatalogSite(me, decodeURIComponent(url.pathname.split('/')[2]), change, () => recheckRequest(req), () => { mutated = true; }); }
-      finally { if (mutated) await closeUnlent(); }
+      const closingRuns: Promise<{ ok: true } | { ok: false; err: unknown }>[] = [];
+      const startClose = () => { closingRuns.push(settleClose(closeUnlent())); };
+      let opErr: unknown;
+      let hasOpErr = false;
+      try { await setCatalogSite(me, decodeURIComponent(url.pathname.split('/')[2]), change, () => recheckRequest(req), startClose); }
+      catch (e) { opErr = e; hasOpErr = true; }
+      const runResults = await Promise.all(closingRuns);
+      if (hasOpErr) throw opErr;
+      const failedRun = runResults.find((r): r is { ok: false; err: unknown } => !r.ok);
+      if (failedRun) throw failedRun.err;
       send(res, 200, 'ok');
     }
     else if (/^\/websites\/[^/]+\/hosts$/.test(url.pathname) && req.method === 'POST') {
@@ -2653,8 +2695,16 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       send(res, 200, 'ok');
     }
     else if (/^\/websites\/[^/]+\/hosts\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
-      try { await removeCatalogHost(me, decodeURIComponent(url.pathname.split('/')[2]), decodeURIComponent(url.pathname.split('/')[4])); }
-      finally { await closeUnlent(); }
+      const closingRuns: Promise<{ ok: true } | { ok: false; err: unknown }>[] = [];
+      const startClose = () => { closingRuns.push(settleClose(closeUnlent())); };
+      let opErr: unknown;
+      let hasOpErr = false;
+      try { await removeCatalogHost(me, decodeURIComponent(url.pathname.split('/')[2]), decodeURIComponent(url.pathname.split('/')[4]), startClose); }
+      catch (e) { opErr = e; hasOpErr = true; }
+      const runResults = await Promise.all(closingRuns);
+      if (hasOpErr) throw opErr;
+      const failedRun = runResults.find((r): r is { ok: false; err: unknown } => !r.ok);
+      if (failedRun) throw failedRun.err;
       send(res, 200, 'ok');
     }
     else if (/^\/websites\/[^/]+\/probe$/.test(url.pathname) && req.method === 'POST') {
@@ -2679,10 +2729,17 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/host-packs\/[^/]+$/.test(url.pathname) && req.method === 'PUT') {
       const data = await json(req), name = decodeURIComponent(url.pathname.split('/')[2]);
-      let mutated = false;
+      const closingRuns: Promise<{ ok: true } | { ok: false; err: unknown }>[] = [];
+      const startClose = () => { closingRuns.push(settleClose(closeUnlent())); };
       let pack;
-      try { pack = await setHostPack(me, name, data, () => { mutated = true; }, () => recheckRequest(req)); }
-      finally { if (mutated) await closeUnlent(); }
+      let opErr: unknown;
+      let hasOpErr = false;
+      try { pack = await setHostPack(me, name, data, startClose, () => recheckRequest(req)); }
+      catch (e) { opErr = e; hasOpErr = true; }
+      const runResults = await Promise.all(closingRuns);
+      if (hasOpErr) throw opErr;
+      const failedRun = runResults.find((r): r is { ok: false; err: unknown } => !r.ok);
+      if (failedRun) throw failedRun.err;
       send(res, 200, pack);
     }
     else if (/^\/host-packs\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
@@ -2713,7 +2770,9 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/logins\/web\/[^/]+$/.test(url.pathname) && req.method === 'POST') {
       const site = decodeURIComponent(url.pathname.slice(12)), data = await json(req), header = String(data.header ?? ''), handle = typeof data.handle === 'string' ? data.handle : undefined, since = Date.now();
-      const id = await startSignIn(me.email, site, header, me, () => recheckRequest(req), handle !== undefined ? { handle } : undefined);
+      if (data.createOnly !== undefined && typeof data.createOnly !== 'boolean') throw new HttpError(400, 'createOnly: true or false');
+      const createOnly = data.createOnly === true;
+      const id = await startSignIn(me.email, site, header, me, () => recheckRequest(req), handle !== undefined || createOnly ? { ...(handle !== undefined && { handle }), ...(createOnly && { createOnly: true }) } : undefined);
       send(res, 200, { id, expires: new Date(since + Number(process.env.RF_SIGNIN_S ?? 600) * 1000).toISOString() });
     }
     // What a person's login offers that they add themselves: Microsoft 365's sources and Databricks' warehouses.

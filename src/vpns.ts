@@ -1,7 +1,7 @@
 import { getDomain } from 'tldts';
 import { asPerson, can, type Me } from './auth.ts';
 import { browserJson } from './browsers.ts';
-import { checkHost, disallowedView, except } from './connections.ts';
+import { ceilingRev, checkHost, disallowedView, except, globalCeilingRev } from './connections.ts';
 import { HttpError } from './store.ts';
 import { act, changes, readJson, writeJson } from './system.ts';
 
@@ -9,7 +9,7 @@ export type Vpn = { type: 'fortinet'; gateway: string; servercert?: string };
 export type VpnRow = Vpn & { name: string; connected: boolean; since?: string; error?: string };
 export type Via = { url: string; token: string; hosts: string[] };
 export const vpnDefinitions = () => readJson<Record<string, Vpn>>('vpns.json', {});
-type SignIn = { person: string; vpn: string; definitionGeneration?: number; generation: number; expires: number; saving?: boolean };
+type SignIn = { person: string; vpn: string; definitionGeneration?: number; generation: number; globalCeilingRev: number; expires: number; saving?: boolean };
 const signIns = new Map<string, SignIn>(), signInTimers = new Map<string, ReturnType<typeof setTimeout>>(), generations = new Map<string, number>(), definitionGenerations = new Map<string, number>();
 const MAX_TIMEOUT_MS = 0x7fffffff;
 function signInGraceMs() {
@@ -47,7 +47,7 @@ function requireVpn(me: Me) {
 function currentVpnSignIn(signing: SignIn) {
   const me = asPerson(signing.person), definition = vpnDefinitions()[signing.vpn];
   if (!me || !can(me, 'vpn')) throw new HttpError(403, 'VPN access requires an explicit vpn capability and an active person');
-  if (!definition || definitionGenerations.get(signing.vpn) !== signing.definitionGeneration || generations.get(`${signing.person} ${signing.vpn}`) !== signing.generation)
+  if (!definition || definitionGenerations.get(signing.vpn) !== signing.definitionGeneration || generations.get(`${signing.person} ${signing.vpn}`) !== signing.generation || globalCeilingRev() !== signing.globalCeilingRev)
     throw new HttpError(409, 'This VPN sign-in was superseded; sign in again.');
   return definition;
 }
@@ -81,7 +81,7 @@ export async function vpns(me: Me): Promise<VpnRow[]> {
 export function addVpn(me: Me, name: string, definition: Vpn) {
   requireVpn(me);
   if (me.role !== 'admin') throw new HttpError(403, 'admins define VPNs');
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) throw new HttpError(400, "a VPN's name is lowercase letters, digits and dashes");
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name.length > 120) throw new HttpError(400, "a VPN's name is lowercase letters, digits and dashes (at most 120 characters)");
   if (definition.type !== 'fortinet') throw new HttpError(400, 'type: fortinet');
   const gateway = String(definition.gateway).trim().toLowerCase(), match = /^([a-z0-9-]+(?:\.[a-z0-9-]+)+):(\d+)$/.exec(gateway);
   if (!match || !(Number(match[2]) > 0 && Number(match[2]) <= 65535)) throw new HttpError(400, 'gateway: host:port, such as vpn.example.com:10443');
@@ -119,7 +119,7 @@ export async function startVpnSignIn(me: Me, name: string): Promise<string> {
   const key = `${me.email} ${name}`, generation = (generations.get(key) ?? 0) + 1;
   generations.set(key, generation);
   const ttl_s = Number(process.env.RF_SIGNIN_S ?? 600);
-  const signing = { person: me.email, vpn: name, definitionGeneration: definitionGenerations.get(name), generation, expires: Date.now() + ttl_s * 1000 };
+  const signing: SignIn = { person: me.email, vpn: name, definitionGeneration: definitionGenerations.get(name), generation, globalCeilingRev: globalCeilingRev(), expires: Date.now() + ttl_s * 1000 };
   const start = new URL(`https://${definition.gateway}/remote/saml/start`);
   await checkHost(start.hostname, false);
   currentVpnSignIn(signing);
@@ -127,11 +127,24 @@ export async function startVpnSignIn(me: Me, name: string): Promise<string> {
     await cancelVpnSignIn(me, id);
     currentVpnSignIn(signing);
   }
+  const beforeCeilingRev = ceilingRev();
+  signing.globalCeilingRev = globalCeilingRev();
   const hardEx = except(), disallow = [...disallowedView()];
-  const { id } = await browserJson('POST', '/sessions', { site: { siteName: `vpn:${name}`, hosts: [], open: true, except: hardEx, hardExcept: hardEx, ...(disallow.length && { disallow }), httpsOnlyExternal: true, start_url: start.href }, ttl_s });
-  try { currentVpnSignIn(signing); } catch (e) { await browserJson('DELETE', `/sessions/${id}`); throw e; }
+  const { id } = await browserJson('POST', '/v4/sessions', { site: { siteName: `vpn:${name}`, hosts: [], open: true, except: hardEx, hardExcept: hardEx, ...(disallow.length && { disallow }), httpsOnlyExternal: true, start_url: start.href }, ttl_s });
+  try {
+    currentVpnSignIn(signing);
+    if (ceilingRev() !== beforeCeilingRev) throw new HttpError(409, 'This VPN sign-in was superseded; sign in again.');
+  } catch (e) { await browserJson('DELETE', `/sessions/${id}`).catch(() => {}); throw e; }
   trackSignIn(id, signing);
   return id;
+}
+
+export async function endAllVpnSignIns() {
+  for (const [key, generation] of generations) generations.set(key, generation + 1);
+  const active = [...signIns];
+  for (const [id] of active) dropSignIn(id);
+  if (active.length) changes.emit('change', 'tree');
+  await Promise.allSettled(active.filter(([, s]) => !s.saving).map(([id]) => browserJson('DELETE', `/sessions/${id}`)));
 }
 
 export function isVpnSignIn(email: string, id: string): boolean {

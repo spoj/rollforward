@@ -12,6 +12,10 @@ const admin = { email: 'admin@synthetic.test', name: 'Admin', role: 'admin' as c
 let gate: { path: string; seen: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined, password = false;
 const outbound: string[] = [], sessions = new Map<string, string>();
 const service = createServer(async (req, res) => {
+  if (req.method === 'GET' && req.url === '/capabilities') {
+    res.setHeader('content-type', 'application/json');
+    return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
+  }
   const path = `${req.method} ${req.url}`;
   outbound.push(path);
   const raw = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString(), body = raw ? JSON.parse(raw) : undefined;
@@ -29,7 +33,8 @@ const service = createServer(async (req, res) => {
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'fake-browser', RF_TUNNEL_URL: base });
-const { addCatalogSite, catalogSitesView, endSignIn, keepAlive, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const { addCatalogSite, catalogSitesView, endSignIn, keepAlive, probeCapabilities, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+await probeCapabilities();
 const { revoke } = await import('../src/grants.ts');
 after(() => new Promise<void>(ok => service.close(() => ok())));
 beforeEach(t => {
@@ -62,7 +67,7 @@ async function setup(queued = false) {
   turn += 11 * 60_000;
 }
 const invalidations = ['route', 'route ABA', 'grant', 'capability', 'disabled', 'replacement'] as const;
-for (const phase of ['before turn', 'POST /sessions', 'GET /sessions/portal/page', 'DELETE /sessions/portal']) {
+for (const phase of ['before turn', 'POST /v4/sessions', 'GET /sessions/portal/page', 'DELETE /sessions/portal']) {
   for (const kind of invalidations) test(`${kind} ${phase} prevents stale keepalive traffic and writeback`, { timeout: 5000 }, async t => {
     await setup(phase === 'before turn');
     gate = { path: phase === 'before turn' ? 'GET /sessions/first/page' : phase, seen: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
@@ -98,7 +103,7 @@ for (const expired of [false, true]) test(`valid keepalive ${expired ? 'marks a 
   password = expired;
   const file = join(personDir(email), 'web:portal.sealed'), before = readFileSync(file, 'utf8');
   await keepAlive(new Date(turn));
-  assert.deepEqual(outbound, ['POST /sessions', 'GET /sessions/portal/page', 'DELETE /sessions/portal']);
+  assert.deepEqual(outbound, ['POST /v4/sessions', 'GET /sessions/portal/page', 'DELETE /sessions/portal']);
   assert.equal(!!logins(email)[0].expired, expired);
   assert.equal(JSON.parse(secret(email, 'web:portal')).cookies[0].value, expired ? 'original' : 'refreshed');
   if (expired) assert.equal(readFileSync(file, 'utf8'), before);

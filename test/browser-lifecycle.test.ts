@@ -17,7 +17,7 @@ let opening = Promise.resolve(), closing = Promise.resolve(), screenshot = Promi
 let opened = Promise.withResolvers<void>(), closed = Promise.withResolvers<void>(), shot = Promise.withResolvers<void>();
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test');
-  if (u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+  if (u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   if (u.pathname === '/blocked') {
     const hosts = u.searchParams.getAll('host');
     return void res.end(JSON.stringify(Object.fromEntries(hosts.map(h => [h, false]))));
@@ -46,6 +46,7 @@ before(async () => {
   await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
   process.env.RF_BROWSER_URL = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
   ({ Browsers, addCatalogSite } = await import('../src/browsers.ts'));
+  await (await import('../src/browsers.ts')).probeCapabilities();
   ({ held, stop: stopWaker } = await import('../src/waker.ts'));
   initSystem(root);
   openStore(root);

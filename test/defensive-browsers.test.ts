@@ -25,13 +25,13 @@ let deleteEntered: PromiseWithResolvers<void> | undefined;
 const browserSvc = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://b.test');
   if (req.method === 'GET' && u.pathname === '/capabilities') {
-    return res.writeHead(200).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+    return res.writeHead(200).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   }
   if (req.method === 'PUT' && u.pathname.endsWith('/hosts')) {
     if (putHostsError) return res.writeHead(503).end('{"error":"hosts update failed"}');
     return res.writeHead(200).end('{}');
   }
-  if (req.method === 'POST' && u.pathname === '/sessions') {
+  if (req.method === 'POST' && (u.pathname === '/v4/sessions' || u.pathname === '/sessions')) {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
     openedBodies.push(body);
     return res.writeHead(201).end(JSON.stringify({ id: nextSessionId, seal: `/sessions/${nextSessionId}/seal`, logV2: `/sessions/${nextSessionId}/log`, cdpLog: `/sessions/${nextSessionId}/cdp-log` }));
@@ -86,7 +86,8 @@ upsertUser(USER, { role: 'admin' });
 const { personDir, saveLogin, secret } = await import('../src/logins.ts');
 const { setConnection, setLetIn } = await import('../src/connections.ts');
 const { ask, decide } = await import('../src/grants.ts');
-const { Browsers, catalogSitesView, endSignIn, isSignIn, revokeInternalHosts, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const { Browsers, catalogSitesView, endSignIn, isSignIn, probeCapabilities, revokeInternalHosts, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+await probeCapabilities();
 
 after(() => {
   browserSvc.close();

@@ -45,12 +45,12 @@ const pagesVisited: string[] = [];
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test');
   if (req.method === 'GET' && u.pathname === '/capabilities') {
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   }
   if (req.method === 'GET' && u.pathname === '/sessions') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...openSessions].map(id => ({ id }))));
   }
-  if (req.method === 'POST' && u.pathname === '/sessions') {
+  if (req.method === 'POST' && (u.pathname === '/v4/sessions' || u.pathname === '/sessions')) {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
     openedStates.push(body.state);
     openSeen?.resolve();
@@ -99,7 +99,8 @@ Object.assign(process.env, {
   RF_BROWSER_IDLE_MS: String(IDLE_MS),
 });
 
-const { Browsers, keepAlive, reap, removeCatalogHost, upgradeBrowser } = await import('../src/browsers.ts');
+const { Browsers, keepAlive, probeCapabilities, reap, removeCatalogHost, upgradeBrowser } = await import('../src/browsers.ts');
+await probeCapabilities();
 
 let root = '';
 let runCounter = 0;

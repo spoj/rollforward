@@ -17,6 +17,9 @@ const sleep = (ms: number) => new Promise(ok => setTimeout(ok, ms));
 const service = createServer(async (req, res) => {
   const raw = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString(), body = raw ? JSON.parse(raw) : undefined;
   res.setHeader('content-type', 'application/json');
+  if (req.method === 'GET' && req.url === '/capabilities') {
+    return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
+  }
   if (req.method === 'POST') {
     const id = `s${++n}`;
     sessions.set(id, body.site.start_url);
@@ -36,7 +39,8 @@ const service = createServer(async (req, res) => {
 });
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 Object.assign(process.env, { RF_BROWSER_URL: `http://127.0.0.1:${(service.address() as { port: number }).port}`, RF_BROWSER_KEY: 'fake-browser' });
-const { keepAlive } = await import('../src/browsers.ts');
+const { keepAlive, probeCapabilities } = await import('../src/browsers.ts');
+await probeCapabilities();
 after(() => new Promise<void>(ok => service.close(() => ok())));
 
 let root = '';

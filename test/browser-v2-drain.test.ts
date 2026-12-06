@@ -42,12 +42,12 @@ const mockService = createServer(async (req, res) => {
     if (capabilities404) return void res.writeHead(404).end('{"error":"no such route"}');
     if (malformedCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1' }));
     if (customCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(customCapabilities));
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   }
   if (u.pathname === '/sessions' && req.method === 'GET') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...remoteSessions.keys()].map(id => ({ id }))));
   }
-  if (u.pathname === '/sessions' && req.method === 'POST') {
+  if ((u.pathname === '/v4/sessions' || u.pathname === '/sessions') && req.method === 'POST') {
     const raw = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString();
     const body = JSON.parse(raw);
     openBodies.push(body);
@@ -278,7 +278,7 @@ after(() => {
 test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -> host SHA-256 manifest -> keep -> DELETE ?sealed=1, and manifest tamper detection', async () => {
   capabilities404 = false;
   const caps = await probeCapabilities();
-  assert.deepEqual(caps, { version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true });
+  assert.deepEqual(caps, { version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true });
 
   const inst = makeInst('v2full');
   const b = new Browsers(inst, 1);
@@ -554,14 +554,17 @@ test('S1 browser floor: reap() rejects 404, auditV2 < 2, or !seal; sends interna
   await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError);
   capabilities404 = false;
 
-  // 2. auditV2 < 2, !seal, or missing/false ceiling throws BrowserIncompatibleError
-  customCapabilities = { version: '0.3.0', auditV2: 1, seal: true, activity: true, ceiling: true };
+  // 2. auditV2 < 2, !seal, missing ceiling, or missing sessionsV4 throws BrowserIncompatibleError
+  customCapabilities = { version: '0.3.0', auditV2: 1, seal: true, activity: true, ceiling: true, sessionsV4: true };
   await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /auditV2=1/.test(e.message));
-  customCapabilities = { version: '0.3.0', auditV2: 2, seal: false, activity: true, ceiling: true };
+  customCapabilities = { version: '0.3.0', auditV2: 2, seal: false, activity: true, ceiling: true, sessionsV4: true };
   await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /seal=false/.test(e.message));
   customCapabilities = { version: '0.3.8', auditV2: 2, seal: true, activity: true };
   await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /ceiling=false/.test(e.message));
+  customCapabilities = { version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true };
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /sessionsV4=false/.test(e.message));
   customCapabilities = null;
+  await probeCapabilities();
 
   // 3. POST /sessions sends exact internalHosts (no wildcards) computed from admin letIn()
   const { setLetIn } = await import('../src/connections.ts');

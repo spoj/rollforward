@@ -1083,20 +1083,45 @@ else if (cmd === 'comment' && args.length < 2) {
   console.log(`Probe opened for ${slug} (expires ${when(started.expires)}).`);
   console.log(`Open in browser: ${url}${started.view}`);
   console.log('Sign in and click through the pages runs need, then press Enter to close and inspect contacted hosts (Ctrl+C to cancel)...');
-  await new Promise<void>(ok => {
+  const action = await new Promise<'finish' | 'cancel'>(resolve => {
+    let settled = false;
+    const done = (v: 'finish' | 'cancel') => {
+      if (settled) return;
+      settled = true;
+      process.off('SIGINT', onCancel);
+      process.stdin.off('data', onData);
+      process.stdin.off('end', onCancel);
+      process.stdin.off('close', onCancel);
+      process.stdin.pause();
+      resolve(v);
+    };
+    const onData = () => done('finish');
+    const onCancel = () => done('cancel');
+    process.once('SIGINT', onCancel);
+    process.stdin.once('data', onData);
+    process.stdin.once('end', onCancel);
+    process.stdin.once('close', onCancel);
     process.stdin.resume();
-    process.stdin.once('data', () => { process.stdin.pause(); ok(); });
   });
-  const result = await (await post(`/probes/${encodeURIComponent(started.id)}/finish`, {})).json();
-  if (flags.json) console.log(JSON.stringify(result, null, 1));
-  else {
-    if (!result.hosts?.length) console.log('No extra third-party hosts observed.');
-    else for (const h of result.hosts) {
-      const tags = [h.alreadyAllowed && 'allowed', h.disallowed && 'DISALLOWED', h.internal && (h.inInternalAllowlist ? 'internal:approved' : 'INTERNAL'), h.blocked && 'blocked'].filter(Boolean).join(', ');
-      console.log(`  ${h.host}  ${h.count} req  [${h.dests.join(',') || '-'}]${tags ? `  (${tags})` : ''}`);
+  if (action === 'cancel') {
+    await api(`/probes/${encodeURIComponent(started.id)}`, { method: 'DELETE' });
+    console.log(`Cancelled probe for ${slug}.`);
+    process.exitCode = 130;
+  } else {
+    const result = await (await post(`/probes/${encodeURIComponent(started.id)}/finish`, {})).json();
+    if (flags.json) console.log(JSON.stringify(result, null, 1));
+    else {
+      if (!result.hosts?.length) console.log('No extra third-party hosts observed.');
+      else for (const h of result.hosts) {
+        const tags = [h.alreadyAllowed && 'allowed', h.disallowed && 'DISALLOWED', h.internal && (h.inInternalAllowlist ? 'internal:approved' : 'INTERNAL'), h.blocked && 'blocked'].filter(Boolean).join(', ');
+        console.log(`  ${h.host}  ${h.count} req  [${h.dests.join(',') || '-'}]${tags ? `  (${tags})` : ''}`);
+      }
+      if (result.suggestedPacks?.length) {
+        const packsArg = (result.mergedPacks?.length ? result.mergedPacks : result.suggestedPacks).join(',');
+        console.log(`\nSuggested packs:\n  rf site set ${slug} --packs ${packsArg}`);
+      }
+      if (result.newHosts?.length) console.log(`\nAdditional new public hosts:\n${result.newHosts.map((h: string) => `  rf site hosts add ${slug} ${h}`).join('\n')}`);
     }
-    if (result.suggestedPacks?.length) console.log(`\nSuggested packs:\n  rf site set ${slug} --packs ${result.suggestedPacks.join(',')}`);
-    if (result.newHosts?.length) console.log(`\nAdditional new public hosts:\n${result.newHosts.map((h: string) => `  rf site hosts add ${slug} ${h}`).join('\n')}`);
   }
 } else if (cmd === 'packs' && (!args.length || (args[0] === 'set' && args.length >= 3) || (args[0] === 'remove' && args.length === 2))) {
   if (!args.length) {
@@ -1372,12 +1397,9 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
         : `${{ close: 'closes', abandon: 'abandons', delete: 'deletes' }[e.op] ?? e.op} it`}`}`));
   }
 } else if (cmd === 'disallow' && (!args.length || (args.length >= 2 && ['add', 'remove'].includes(args[0])))) {
-  let rules: string[] = await get('/disallow');
-  if (args.length) {
-    const items = args.slice(1);
-    const next = args[0] === 'add' ? [...rules, ...items] : rules.filter(r => !items.includes(r));
-    rules = await (await post('/disallow', { rules: next }, 'PUT')).json();
-  }
+  const rules: string[] = args.length
+    ? await (await post('/disallow', args[0] === 'add' ? { add: args.slice(1) } : { remove: args.slice(1) }, 'PATCH')).json()
+    : await get('/disallow');
   if (flags.json) console.log(JSON.stringify(rules, null, 1));
   else console.log(rules.join('\n') || 'none: deployment disallow list is empty');
 } else if (cmd === 'egress' && (!args.length || (args.length === 2 && ['add', 'remove'].includes(args[0])))) {

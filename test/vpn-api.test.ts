@@ -26,10 +26,10 @@ const browser = createServer(async (req, res) => {
   serviceAuth.push(`browser ${req.headers.authorization}`);
   const u = new URL(req.url!, 'http://browser.test'), parts = u.pathname.split('/'), id = parts[2];
   const send = (data: unknown, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
-  if (u.pathname === '/capabilities') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true });
+  if (u.pathname === '/capabilities') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true });
   if (u.pathname === '/blocked') return void send(Object.fromEntries(u.searchParams.getAll('host').map(h => [h, false])));
   if (u.pathname === '/sessions' && req.method === 'GET') return void send([...sessions.keys()].map(id => ({ id })));
-  if (u.pathname === '/sessions' && req.method === 'POST') {
+  if ((u.pathname === '/v4/sessions' || u.pathname === '/sessions') && req.method === 'POST') {
     const data = await body(req);
     opened.push(data);
     if (browserError) return void send({ error: browserError }, 503);

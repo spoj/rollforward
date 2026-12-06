@@ -42,7 +42,7 @@ const providers = createHttpServer(async (req, res) => {
     return void res.end(JSON.stringify({ data: keyPayload }));
   }
   if (url.pathname === '/capabilities') {
-    return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
+    return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true }));
   }
   if (url.pathname === '/blocked') {
     return void res.end(JSON.stringify(Object.fromEntries(url.searchParams.getAll('host').map(h => [h, false]))));
@@ -50,7 +50,7 @@ const providers = createHttpServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/sessions') {
     return void res.end('[]');
   }
-  if (req.method === 'POST' && url.pathname === '/sessions') {
+  if (req.method === 'POST' && (url.pathname === '/v4/sessions' || url.pathname === '/sessions')) {
     const raw = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString('utf8');
     const sessBody = raw ? JSON.parse(raw) : undefined;
     lastSessionHost = URL.parse(sessBody?.site?.start_url ?? '')?.hostname ?? 'portal.example.com';
