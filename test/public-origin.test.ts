@@ -75,7 +75,7 @@ function makeBrowserMock() {
   const srv = createServer(async (req, res) => {
     const u = new URL(req.url!, 'http://browser.test');
     const send = (d: unknown, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(d));
-    if (u.pathname === '/capabilities') return void send({ version: '0.3.1', auditV2: 2, seal: true, activity: true });
+    if (u.pathname === '/capabilities') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true });
     if (u.pathname === '/blocked') return void send(Object.fromEntries(u.searchParams.getAll('host').map(h => [h, false])));
     if (u.pathname === '/sessions' && req.method === 'GET') return void send([...sessions].map(id => ({ id })));
     if (u.pathname === '/sessions' && req.method === 'POST') {
@@ -307,7 +307,7 @@ test('PORT=0 end-to-end: slash-root OIDC redirect vs normalized WS origin, bare-
   assert.equal(new URL(logout.next).searchParams.get('post_logout_redirect_uri'), `${srv1.base}/`);
 
   // Add a site and open a sign-in session to test real WS upgrade origin enforcement
-  const addSiteRes = await fetch(`${srv1.base}/logins/sites`, {
+  const addSiteRes = await fetch(`${srv1.base}/websites`, {
     method: 'POST', headers: { cookie: s1.sessionCookie, 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'portal', url: 'https://portal.example.test' }),
   });

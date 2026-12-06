@@ -1,8 +1,8 @@
 import { HttpError, instancesBySeries, newId, type Entry, type Instance } from './store.ts';
 import { act, canManage, canSee, isIn, readJson, readView, tree, treeView, writeJson } from './system.ts';
 import { asPerson, users, usersView, type Me } from './auth.ts';
-import { logins, signOut } from './logins.ts';
-import { websitesOf } from './browsers.ts';
+import { logins, signOut, type Login } from './logins.ts';
+import { getCatalogSite } from './websites.ts';
 import { isHostDisallowed } from './connections.ts';
 import { redactAuditTarget } from './redact.ts';
 
@@ -47,17 +47,26 @@ export function visible(me: Me) {
       if (u.last === null || Date.parse(e.at) > Date.parse(u.last)) u.last = e.at;
     }
   }
+  const loginsByPerson = new Map<string, Login[]>();
+  const getLogins = (email: string) => {
+    let ls = loginsByPerson.get(email);
+    if (!ls) loginsByPerson.set(email, ls = logins(email));
+    return ls;
+  };
   return shown.map(([id, g]) => {
-    const website = websitesOf(g.person)[g.site];
+    const login = getLogins(g.person).find(l => l.id === `web:${g.site}`);
+    const catalogSite = login?.site ?? g.site;
+    const website = getCatalogSite(catalogSite);
     const personName = people[g.person]?.name ?? g.person, workspaceName = t.workspaces[g.workspace].name;
     const u = used.get(`${g.workspace} ${g.person} ${g.site}`), use = g.state === 'approved' ? { runs: u?.runs.size ?? 0, wrote: u?.wrote.size ?? 0, last: u?.last ?? null } : null;
     const safeUrl = website ? redactAuditTarget(website.url) : '';
     const host = website ? (URL.parse(website.url)?.hostname ?? safeUrl) : g.site;
     const disallowed = website ? isHostDisallowed(host) : false;
+    const archived = !website || website.status !== 'active';
     return {
-      id, ...g, url: safeUrl, ...(website?.via && { via: website.via }), personName, workspaceName,
+      id, ...g, catalogSite, url: safeUrl, ...(website?.via && { via: website.via }), ...(website?.description && { siteDescription: website.description }), personName, workspaceName,
       description: `${personName} asks that runs in ${workspaceName} use their login to ${g.site} — ${safeUrl || host}${website?.via ? ` through client VPN ${website.via}` : ''}. Runs there can do whatever ${personName} can, including submitting and approving. Their reason: ${g.reason}. The reason is not an enforced limit.`,
-      flags: [] as string[], adminOnly: false, adminWhy: '', ...(disallowed && { disallowed: true }), use,
+      flags: [] as string[], adminOnly: false, adminWhy: '', ...(disallowed && { disallowed: true }), ...(archived && { archived: true }), use,
     };
   });
 }
@@ -88,8 +97,10 @@ export async function ask(me: Me, site: string, workspace: string, reason: strin
   if (!w || !canSee(me, w)) throw new HttpError(404, `no workspace ${workspace} of yours`);
   if (!login) throw new HttpError(409, `sign in to ${site} first, on the Logins page: you ask to use your login to it`);
   if (!reason.trim()) throw new HttpError(400, "a reason: what you'll use it for, for the workspace's owners");
-  const siteObj = websitesOf(me.email)[site];
-  if (!siteObj) throw new HttpError(404, `you have no website ${site}`);
+  const catalogId = login.site ?? site;
+  const siteObj = getCatalogSite(catalogId);
+  if (!siteObj) throw new HttpError(404, `no website ${catalogId} in this deployment`);
+  if (siteObj.status !== 'active') throw new HttpError(409, `${catalogId} is archived; an admin must unarchive it before requesting access`);
   const host = new URL(siteObj.url).hostname;
   if (isHostDisallowed(host)) throw new HttpError(403, `${host} is disallowed by deployment policy`);
   const had = () => Object.values(grants()).find(g => live(g) && g.workspace === workspace && g.person === me.email && g.site === site);

@@ -8,6 +8,7 @@ import { initSystem, saveTree, writeJson } from '../src/system.ts';
 import { logins, personDir, saveLogin, secret } from '../src/logins.ts';
 
 const email = 'alice@synthetic.test', me = { email, name: 'Alice', role: 'user' as const, groups: [] };
+const admin = { email: 'admin@synthetic.test', name: 'Admin', role: 'admin' as const, groups: [] };
 let gate: { path: string; seen: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined, password = false;
 const outbound: string[] = [], sessions = new Map<string, string>();
 const service = createServer(async (req, res) => {
@@ -28,15 +29,15 @@ const service = createServer(async (req, res) => {
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'fake-browser', RF_TUNNEL_URL: base });
-const { addSite, endSignIn, keepAlive, removeSite, setSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { addCatalogSite, catalogSitesView, endSignIn, keepAlive, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
 const { revoke } = await import('../src/grants.ts');
 after(() => new Promise<void>(ok => service.close(() => ok())));
 beforeEach(t => {
   const root = mkdtempSync(join(tmpdir(), 'rf-keepalive-source-'));
   initSystem(root);
   saveTree({ workspaces: { w: { name: 'Work', owners: [email], members: [] }, other: { name: 'Other', owners: [email], members: [] } }, series: {} });
-  writeJson('users.json', { [email]: { role: 'user' } });
-  writeJson('capabilities.json', { keepalive: [email], vpn: [email] });
+  writeJson('users.json', { [email]: { role: 'user' }, [admin.email]: { role: 'admin' } });
+  writeJson('capabilities.json', { keepalive: [email], vpn: [email, admin.email] });
   writeJson('vpns.json', { corp: { type: 'fortinet', gateway: 'vpn.synthetic.test:443' } });
   writeJson('connections.json', {});
   outbound.length = 0;
@@ -51,7 +52,7 @@ async function setup(queued = false) {
   const sites = queued ? [...Array.from({ length: 8 }, (_, i) => `first-${i}`), 'portal'] : ['portal'];
   for (const site of sites) {
     const host = `${site.replace(/-\d+$/, '')}.review.test`;
-    await addSite(email, site, site === 'portal' ? `https://${host}/` : `https://${host}/${site}/`);
+    await addCatalogSite(admin, site, { url: site === 'portal' ? `https://${host}/` : `https://${host}/${site}/` });
     saveLogin(email, { id: `web:${site}`, kind: 'website', name: site, since: `original-${site}`, keepalive: new Date(Date.now() + 7 * 86_400_000).toISOString(), offers: [{ id: `web:${site}`, name: site }] }, JSON.stringify({ cookies: [{ domain: host, value: 'original' }], origins: [] }));
   }
   writeJson('grants.json', Object.fromEntries(sites.flatMap(site => [
@@ -70,23 +71,23 @@ for (const phase of ['before turn', 'POST /sessions', 'GET /sessions/portal/page
     await gate.seen.promise;
     if (phase === 'before turn') while (outbound.filter(p => p === gate!.path).length < 8) await new Promise(ok => setTimeout(ok, 5));
     switch (kind) {
-      case 'route': await setSite(me, 'portal', { via: 'corp' }); break;
+      case 'route': await setCatalogSite(admin, 'portal', { via: 'corp' }); break;
       case 'route ABA':
-        await setSite(me, 'portal', { via: 'corp' });
-        await setSite(me, 'portal', { via: '' });
+        await setCatalogSite(admin, 'portal', { via: 'corp' });
+        await setCatalogSite(admin, 'portal', { via: '' });
         break;
       case 'grant': revoke(me, 'portal'); break;
-      case 'capability': writeJson('capabilities.json', { vpn: [email] }); break;
-      case 'disabled': writeJson('users.json', { [email]: { role: 'user', disabled: true } }); break;
-      case 'replacement': removeSite(email, 'portal'); await addSite(email, 'portal', 'https://replacement.review.test/'); break;
+      case 'capability': writeJson('capabilities.json', { vpn: [email, admin.email] }); break;
+      case 'disabled': writeJson('users.json', { [email]: { role: 'user', disabled: true }, [admin.email]: { role: 'admin' } }); break;
+      case 'replacement': await setCatalogSite(admin, 'portal', { status: 'archived' }); break;
     }
     const file = join(personDir(email), 'web:portal.sealed'), sealed = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
-    const before = logins(email).find(l => l.id === 'web:portal'), sites = websitesOf(email), sent = outbound.filter(p => !p.startsWith('DELETE'));
+    const before = logins(email).find(l => l.id === 'web:portal'), sites = catalogSitesView(), sent = outbound.filter(p => !p.startsWith('DELETE'));
     gate.release.resolve();
     await keeping;
     assert.deepEqual(outbound.filter(p => !p.startsWith('DELETE')), sent, 'only cleanup DELETE may follow invalidation');
     assert.deepEqual(logins(email).find(l => l.id === 'web:portal'), before, 'no stale expiry or login metadata');
-    assert.deepEqual(websitesOf(email), sites);
+    assert.deepEqual(catalogSitesView(), sites);
     assert.equal(existsSync(file) ? readFileSync(file, 'utf8') : undefined, sealed, 'sealed state unchanged');
     if (phase === 'before turn') assert.equal(sessions.has('portal'), false);
     else assert.equal(outbound.includes('DELETE /sessions/portal'), true, 'opened browser always closes');
@@ -115,10 +116,8 @@ for (const kind of ['concurrent sign-in', 'same-url replacement'] as const) {
     if (kind === 'concurrent sign-in') {
       signInId = await startSignIn(email, 'portal', '');
     } else {
-      await removeSite(email, 'portal');
-      await addSite(email, 'portal', 'https://portal.review.test/');
-      saveLogin(email, { id: 'web:portal', kind: 'website', name: 'portal', since: 'original-portal', keepalive: new Date(Date.now() + 7 * 86_400_000).toISOString(), offers: [{ id: 'web:portal', name: 'portal' }] }, JSON.stringify({ cookies: [{ domain: 'portal.review.test', value: 'original' }], origins: [] }));
-      writeJson('grants.json', { portal: { workspace: 'w', person: email, site: 'portal', at: '', reason: 'work', state: 'approved' } });
+      await setCatalogSite(admin, 'portal', { status: 'archived' });
+      await setCatalogSite(admin, 'portal', { status: 'active' });
     }
     const file = join(personDir(email), 'web:portal.sealed'), before = readFileSync(file, 'utf8');
     gate.release.resolve();

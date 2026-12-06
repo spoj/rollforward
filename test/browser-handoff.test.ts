@@ -9,6 +9,7 @@ import { createInstance, openStore } from '../src/store.ts';
 import { startMessageStore } from '../src/message-store.ts';
 import { initSystem, readJson, saveTree, tree, writeJson } from '../src/system.ts';
 import { authority, logins, personDir, saveLogin, secret } from '../src/logins.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
 
 const sleep = (ms: number) => new Promise(ok => setTimeout(ok, ms));
 async function waitWithTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
@@ -44,7 +45,7 @@ const pagesVisited: string[] = [];
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test');
   if (req.method === 'GET' && u.pathname === '/capabilities') {
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   }
   if (req.method === 'GET' && u.pathname === '/sessions') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...openSessions].map(id => ({ id }))));
@@ -98,7 +99,7 @@ Object.assign(process.env, {
   RF_BROWSER_IDLE_MS: String(IDLE_MS),
 });
 
-const { Browsers, keepAlive, reap, removeHost, upgradeBrowser } = await import('../src/browsers.ts');
+const { Browsers, keepAlive, reap, removeCatalogHost, upgradeBrowser } = await import('../src/browsers.ts');
 
 let root = '';
 let runCounter = 0;
@@ -129,10 +130,9 @@ function running(label: string, loginIds = ['web:crm']) {
 }
 
 function setWebsite(extra: Record<string, unknown> = {}) {
-  mkdirSync(personDir(alice), { recursive: true });
-  writeFileSync(join(personDir(alice), 'websites.json'), JSON.stringify({
+  seedCatalogSites({
     crm: { url: 'https://crm.example.com/app', hosts: [], writeback: true, added: '2026-01-01T00:00:00.000Z', ...extra },
-  }));
+  });
 }
 
 function setLogin(value: string, keepalive?: string) {
@@ -645,15 +645,15 @@ test('keepAlive nudges an idle run browser and skips this turn without blocking,
   assert.equal(logins(alice).find(l => l.id === 'web:crm')?.expired, undefined);
 });
 
-test('removeHost invalidates open run browsers and destroys active CDP connections via closeUnlent', TEST_OPTS, async () => {
-  setWebsite({ hosts: ['extra.crm.example.com'], checks: { 'extra.crm.example.com': { verdict: 'pass', why: 'Allowed.' } } });
+test('removeCatalogHost invalidates open run browsers and destroys active CDP connections via closeUnlent', TEST_OPTS, async () => {
+  setWebsite({ hosts: ['extra.crm.example.com'] });
   const run = track(new Browsers(running('remove-host'), 1));
   const id = await run.browser('crm');
   assert.ok(id);
   const conn = new PassThrough();
   run.connected('crm', conn);
 
-  await removeHost(alice, 'crm', 'extra.crm.example.com');
+  await removeCatalogHost({ email: alice, name: 'Alice', role: 'admin', groups: [] }, 'crm', 'extra.crm.example.com');
   await run.closeUnlent();
 
   assert.equal(conn.destroyed, true, 'active CDP connection is cut when an allowed host is removed');

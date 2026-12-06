@@ -17,7 +17,7 @@ const body = async (req: IncomingMessage) => JSON.parse(Buffer.concat(await Arra
 const browser = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test'), path = u.pathname, id = path.split('/')[2];
   const send = (data: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
-  if (path === '/capabilities' && req.method === 'GET') return void send({ version: '0.3.1', auditV2: 2, seal: true, activity: true });
+  if (path === '/capabilities' && req.method === 'GET') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true });
   if (path === '/sessions' && req.method === 'GET') return void send([...sessions.keys()].map(id => ({ id })));
   if (path === '/sessions' && req.method === 'POST') {
     const id = `b${++serial}`;
@@ -149,8 +149,8 @@ test('an automatic Entra disable ends website and VPN sign-ins and tunnels, unli
   const email = 'leaver@demo.test';
   entra.who.groups[email] = [GROUP];
   const session = await login(email), own = await access(session);
-  await call('POST', '/logins/sites', { name: 'portal', url: 'https://portal.customer.test/' }, session);
-  await call('PATCH', '/logins/sites/portal', { via: 'client' }, session);
+  const adminSession = await login(ADMIN);
+  await call('POST', '/websites', { name: 'portal', url: 'https://portal.customer.test/', via: 'client' }, adminSession);
   const website = await (await call('POST', '/logins/web/portal', {}, session)).json();
   const unrelatedBrowsers = [...sessions.keys()].filter(id => id !== own.signin && id !== website.id);
   const unrelatedTunnels = [...tunnels.keys()].filter(id => id !== own.tunnel);

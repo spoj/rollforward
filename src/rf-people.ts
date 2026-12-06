@@ -18,8 +18,7 @@ const usage = (c?: string, vpn = false, admin = false) => {
 rf ls [--mine] [--json]           every workspace, series and instance you see, with its status, owner, asks waiting and wakes;
                                   --mine, only open instances of series you own
 rf waiting [--json] [--dismiss-settled]   what waits on you: asks, proposals, requests and expired logins; also note notices (FYI).
-                                  --dismiss-settled dismisses all your settled note notices. Only admins see hosts a
-                                  run's browser was refused that the server rates high or finds at an internal address
+                                  --dismiss-settled dismisses all your settled note notices
 rf show PATH [--json]             an instance: its items, the threads that wait on someone, by id, and its last run
 rf log PATH [--since SEQ] [--follow] [--json]   its log, a line an entry, after SEQ; --follow prints more as they come;
                                   --json prints the entries as they are, a line each
@@ -76,23 +75,8 @@ rf logins [--json]                your logins, each with its state, keepalive an
 rf logins offer|unoffer LOGIN SOURCE|OFFER   what a login offers runs: Microsoft 365's (m365) mailboxes, sites, folders and
                                   files, by address or link, a Databricks login's SQL warehouses, by link; unoffer takes the
                                   OFFER rf logins lists
-rf logins allow SITE HOST --person EMAIL [--allow-internal]
-                                  admins alone allow an extra host on a website; --allow-internal confirms
-                                  allowing an exact internal host for everyone's websites
-rf logins disallow SITE HOST      remove an extra host from your website SITE
 rf logins signout LOGIN${vpn ? '\nrf vpns [--json]                  client VPNs and whether you are connected to each; sign in on the page' : ''}
-rf sites [--json]                 your websites, each with its address and the extra hosts it reaches
-rf site add NAME URL [--header NAME]   a website of your own, by a NAME you choose, whose sign-in starts at URL, which you
-                                  sign in to on the page; --header names a header its sign-in needs that its pages never
-                                  send, such as x-bot-token, whose value you give as you sign in
-rf site set NAME [--url URL] [--header NAME] [--keepalive PAGE] [--every 10m] [--writeback false]${vpn ? ' [--via VPN]' : ''}
-                                  your website NAME: a same-host https start URL, a header its sign-in needs that its pages never send, such as
-                                  x-bot-token, or '' to clear, whose value you give as you sign in, the page a login kept alive loads, by
-                                  address or path, else its address, and how often, 10m unless given, and whether a run's
-                                  browser writes its state back; admins set --internal true|false, with --person EMAIL for
-                                  someone's, for its browsers to reach internal hosts, and its hosts at internal addresses
-                                  everyone's websites, with no admin again, until one sets it false${vpn ? "\n                                  --via VPN routes this website through your connection to that client VPN; --via '' clears it" : ''}
-rf site remove NAME               your website NAME, with your login to it and your grants for it
+rf sites [--all] [--json]         deployment websites, each with its address, packs, and allowed hosts (--all includes archived for admins)
 rf site ask NAME WORKSPACE REASON to use your login to NAME in WORKSPACE's runs, for REASON, which one of its owners approves
                                   or denies; asked by someone who may approve it, an owner or an admin, it's approved at once; a
                                   login no approved grant uses is signed out a week after sign-in, and once you have no grant
@@ -154,6 +138,17 @@ rf kill PID [--start N]           ends a process of a run going, as rf top lists
 rf user add EMAIL [admin] | role EMAIL admin|user [--force] | disable EMAIL | enable EMAIL | signout EMAIL | remove EMAIL
 rf disallow [add|remove RULE...] [--json]   deployment-level disallow ceiling for all website browsers (exact host, *.domain, or
                                   !host / !*.domain allow-exception; longest-suffix wins, deny wins on tie; admins edit)
+rf site add NAME URL [--description TEXT] [--packs p1,p2] [--hosts h1,h2] [--readonly-hosts h1,h2] [--header NAME] [--writeback false] [--keepalive PAGE] [--every 10m]${vpn ? ' [--via VPN]' : ''}
+                                  admins: add a deployment website to .rf/websites.json
+rf site set NAME [--url URL] [--description TEXT] [--packs p1,p2] [--hosts h1,h2] [--readonly-hosts h1,h2] [--header NAME] [--keepalive PAGE] [--every 10m] [--writeback true|false] [--internal true|false]${vpn ? ' [--via VPN]' : ''}
+                                  admins: update a deployment website; --internal true|false enrolls or revokes its exact internal hosts${vpn ? "; --via '' clears it" : ''}
+rf site archive|unarchive NAME    admins: archive (stops new sign-ins/runs, preserves history) or restore a deployment website
+rf site hosts add|remove NAME HOST [--readonly] [--allow-internal]
+                                  admins: add or remove an allowed host on a deployment website
+rf site probe NAME [--header VALUE]   admins: open an interactive discovery browser under the full ceiling (saves no cookies)
+                                  and report contacted hosts and matching host packs
+rf packs [set NAME HOST... [--description TEXT] | remove NAME] [--json]
+                                  reusable host packs (.rf/host-packs.json) referenced by deployment websites; admins edit
 rf egress [add|remove HOST]       the hosts runs may reach beyond package registries, GitHub and documentation sites, such as
                                   api.example.com or *.example.org; admins add and remove them
 rf internal [add|remove HOST] [--json]   exact hosts at internal addresses admins let websites reach, each with who let it and
@@ -293,7 +288,7 @@ if (cmd === 'comment' || cmd === 'settle') {
   const [, long, inline] = /^--([^=]+)(?:=([\s\S]*))?$/.exec(argv[i]) ?? [];
   const flag = argv[i] === '-n' ? 'dry-run' : argv[i] === '-d' ? 'delay' : long;
   if (!flag) args.push(argv[i]);
-  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled', 'allow-internal'].includes(flag)) {
+  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled', 'allow-internal', 'readonly'].includes(flag)) {
     if (inline !== undefined) throw new Error(`--${flag} takes no value`);
     flags[flag] = true;
   } else {
@@ -1021,15 +1016,11 @@ else if (cmd === 'comment' && args.length < 2) {
       for (const o of l.offers.filter(o => o.id !== l.id)) console.log(`  offers ${o.id}  ${o.name}`);
     }
   }
-} else if (cmd === 'logins' && ['offer', 'unoffer', 'allow', 'disallow'].includes(args[0]) && args.length === 3) {
+} else if (cmd === 'logins' && ['offer', 'unoffer'].includes(args[0]) && args.length === 3) {
   const [what, login, x] = args, at = `/logins/${encodeURIComponent(login)}`;
   if (what === 'offer') await post(`${at}/offers`, { add: x });
   else if (what === 'unoffer') await api(`${at}/offers/${encodeURIComponent(x)}`, { method: 'DELETE' });
-  else if (what === 'disallow') await api(`/logins/web/${encodeURIComponent(login)}/hosts/${encodeURIComponent(x)}`, { method: 'DELETE' });
-  else if (what === 'allow') {
-    await post(`/logins/web/${encodeURIComponent(login)}/hosts${flags.person ? `?person=${encodeURIComponent(String(flags.person))}` : ''}`, { host: x, ...(flags['allow-internal'] && { allowInternal: true }) });
-  }
-  console.log(`${login} ${{ offer: 'offers', unoffer: 'no longer offers', allow: 'reaches', disallow: 'no longer reaches' }[what]} ${x}`);
+  console.log(`${login} ${{ offer: 'offers', unoffer: 'no longer offers' }[what]} ${x}`);
 } else if (cmd === 'vpns' && !args.length) {
   const all = await get('/vpns');
   if (flags.json) console.log(JSON.stringify(all, null, 1));
@@ -1041,19 +1032,85 @@ else if (cmd === 'comment' && args.length < 2) {
   await api(`/vpns/${encodeURIComponent(args[1])}`, { method: 'DELETE' });
   console.log(`removed ${args[1]}`);
 } else if (cmd === 'sites' && !args.length) {
-  const [all, me] = await Promise.all([get('/logins/sites'), get('/me')]);
-  if (!me.can.includes('vpn')) for (const w of Object.values<any>(all)) delete w.via;
-  if (flags.json) console.log(JSON.stringify(all, null, 1));
-  else for (const [name, w] of Object.entries<any>(all)) console.log(`${name}  ${w.url}${w.via ? ` via ${w.via}` : ''}${w.hosts.map((h: string) => `\n  reaches ${h}`).join('')}`);
+  const [data, me] = await Promise.all([get(`/websites${flags.all ? '?all=1' : ''}`), get('/me')]);
+  const sites = data.sites ?? data;
+  if (!me.can?.includes('vpn')) for (const w of Object.values<any>(sites)) delete w.via;
+  if (flags.json) console.log(JSON.stringify(sites, null, 1));
+  else for (const [name, w] of Object.entries<any>(sites)) {
+    const meta = [w.status === 'archived' && '[archived]', w.via && `via ${w.via}`, w.packs?.length && `packs: ${w.packs.join(',')}`].filter(Boolean).join(' ');
+    console.log(`${name}  ${w.url}${meta ? ` ${meta}` : ''}${w.description ? ` — ${w.description}` : ''}${(w.effectiveHosts ?? w.hosts ?? []).map((h: string) => `\n  reaches ${h}`).join('')}`);
+  }
 } else if (cmd === 'site' && args[0] === 'add' && args.length === 3) {
-  const { site } = await (await post('/logins/sites', { name: args[1], url: args[2], header: flags.header })).json();
-  console.log(`added ${site}: sign in to it at ${url}/#logins, then rf site ask ${site} WORKSPACE REASON`);
+  const splitCsv = (v: unknown) => typeof v === 'string' ? v.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+  const { site } = await (await post('/websites', {
+    name: args[1],
+    url: args[2],
+    ...(flags.description !== undefined && { description: flags.description }),
+    ...(flags.packs !== undefined && { packs: splitCsv(flags.packs) }),
+    ...(flags.hosts !== undefined && { hosts: splitCsv(flags.hosts) }),
+    ...(flags['readonly-hosts'] !== undefined && { readOnlyHosts: splitCsv(flags['readonly-hosts']) }),
+    ...(flags.header !== undefined && { header: flags.header }),
+    ...(flags.via !== undefined && { via: flags.via }),
+    ...(flags.writeback !== undefined && { writeback: flags.writeback }),
+    ...(flags.keepalive !== undefined && { keepalive: flags.keepalive }),
+    ...(flags.every !== undefined && { every: flags.every }),
+  })).json();
+  console.log(`added ${site}: people sign in at ${url}/#logins, then rf site ask ${site} WORKSPACE REASON`);
 } else if (cmd === 'site' && args[0] === 'set' && args.length === 2) {
-  await post(`/logins/sites/${encodeURIComponent(args[1])}${flags.person ? `?person=${encodeURIComponent(String(flags.person))}` : ''}`, { ...flags, person: undefined }, 'PATCH');
+  const splitCsv = (v: unknown) => typeof v === 'string' ? (v.trim() ? v.split(',').map(s => s.trim()).filter(Boolean) : []) : undefined;
+  const body: Record<string, unknown> = { ...flags };
+  delete body.json;
+  if (flags.packs !== undefined) body.packs = splitCsv(flags.packs);
+  if (flags.hosts !== undefined) body.hosts = splitCsv(flags.hosts);
+  if (flags['readonly-hosts'] !== undefined) { body.readOnlyHosts = splitCsv(flags['readonly-hosts']); delete body['readonly-hosts']; }
+  await post(`/websites/${encodeURIComponent(args[1])}`, body, 'PATCH');
   console.log('saved');
-} else if (cmd === 'site' && args[0] === 'remove' && args.length === 2) {
-  await api(`/logins/sites/${encodeURIComponent(args[1])}`, { method: 'DELETE' });
-  console.log(`removed ${args[1]}`);
+} else if (cmd === 'site' && (args[0] === 'archive' || args[0] === 'unarchive') && args.length === 2) {
+  await post(`/websites/${encodeURIComponent(args[1])}`, { status: args[0] === 'archive' ? 'archived' : 'active' }, 'PATCH');
+  console.log(`${args[0]}d ${args[1]}`);
+} else if (cmd === 'site' && args[0] === 'hosts' && (args[1] === 'add' || args[1] === 'remove') && args.length === 4) {
+  const [, sub, slug, host] = args;
+  if (sub === 'add') {
+    await post(`/websites/${encodeURIComponent(slug)}/hosts`, { host, ...(flags.readonly && { readOnly: true }), ...(flags['allow-internal'] && { allowInternal: true }) });
+    console.log(`${slug} reaches ${host}`);
+  } else {
+    await api(`/websites/${encodeURIComponent(slug)}/hosts/${encodeURIComponent(host)}`, { method: 'DELETE' });
+    console.log(`${slug} no longer reaches ${host}`);
+  }
+} else if (cmd === 'site' && args[0] === 'probe' && args.length === 2) {
+  const slug = args[1];
+  const started = await (await post(`/websites/${encodeURIComponent(slug)}/probe`, { ...(flags.header && { header: flags.header }) })).json();
+  console.log(`Probe opened for ${slug} (expires ${when(started.expires)}).`);
+  console.log(`Open in browser: ${url}${started.view}`);
+  console.log('Sign in and click through the pages runs need, then press Enter to close and inspect contacted hosts (Ctrl+C to cancel)...');
+  await new Promise<void>(ok => {
+    process.stdin.resume();
+    process.stdin.once('data', () => { process.stdin.pause(); ok(); });
+  });
+  const result = await (await post(`/probes/${encodeURIComponent(started.id)}/finish`, {})).json();
+  if (flags.json) console.log(JSON.stringify(result, null, 1));
+  else {
+    if (!result.hosts?.length) console.log('No extra third-party hosts observed.');
+    else for (const h of result.hosts) {
+      const tags = [h.alreadyAllowed && 'allowed', h.disallowed && 'DISALLOWED', h.internal && (h.inInternalAllowlist ? 'internal:approved' : 'INTERNAL'), h.blocked && 'blocked'].filter(Boolean).join(', ');
+      console.log(`  ${h.host}  ${h.count} req  [${h.dests.join(',') || '-'}]${tags ? `  (${tags})` : ''}`);
+    }
+    if (result.suggestedPacks?.length) console.log(`\nSuggested packs:\n  rf site set ${slug} --packs ${result.suggestedPacks.join(',')}`);
+    if (result.newHosts?.length) console.log(`\nAdditional new public hosts:\n${result.newHosts.map((h: string) => `  rf site hosts add ${slug} ${h}`).join('\n')}`);
+  }
+} else if (cmd === 'packs' && (!args.length || (args[0] === 'set' && args.length >= 3) || (args[0] === 'remove' && args.length === 2))) {
+  if (!args.length) {
+    const packs = await get('/host-packs');
+    if (flags.json) console.log(JSON.stringify(packs, null, 1));
+    else for (const [name, p] of Object.entries<any>(packs)) console.log(`${name}${p.description ? ` — ${p.description}` : ''}\n  ${(p.hosts ?? []).join(', ')}`);
+  } else if (args[0] === 'set') {
+    const [, name, ...hosts] = args;
+    const pack = await (await post(`/host-packs/${encodeURIComponent(name)}`, { hosts, ...(flags.description !== undefined && { description: flags.description }) }, 'PUT')).json();
+    console.log(flags.json ? JSON.stringify(pack, null, 1) : `saved pack ${name} (${pack.hosts.length} hosts)`);
+  } else {
+    await api(`/host-packs/${encodeURIComponent(args[1])}`, { method: 'DELETE' });
+    console.log(`removed pack ${args[1]}`);
+  }
 } else if (cmd === 'site' && args[0] === 'ask' && args.length === 4) {
   const { id, said } = await (await post('/grants', { site: args[1], workspace: (await workspaceNamed(args[2])).id, reason: args[3] })).json();
   console.log(`${said} Grant ${id}: ${grantText((await get('/grants')).find(g => g.id === id))}`);

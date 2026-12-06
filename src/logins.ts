@@ -8,6 +8,8 @@ import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent,
 import { seriesDir } from './store.ts';
 import service from './connections/service.ts';
 import { lastUpTo, logIndex } from './messages.ts';
+import { getCatalogSite } from './websites.ts';
+import { isDisallowedHost } from './shared/hosts.ts';
 
 // Every login is personal: a person's sign-in to Microsoft 365, Databricks or a website, their opt-in to a deployment's service,
 // or their own OpenRouter key, which, `enabled`, their runs use in place of the server's (connections.ts), kept in .rf/people/<id>/. logins.json
@@ -15,8 +17,9 @@ import { lastUpTo, logIndex } from './messages.ts';
 // token, a website's saved browser state) is sealed in <login id>.sealed with AES-256-GCM, its person and id as authenticated data,
 // so a record copied into another person's folder won't open. Runs use their captured owner's explicitly selected series credentials.
 export type Offer = { id: string; name: string };
-export type Login = { id: string; kind: string; name: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string };
+export type Login = { id: string; kind: string; name: string; site?: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string };
 
+export const loginSiteId = (l: Pick<Login, 'id' | 'site'>) => l.site ?? (l.id.startsWith('web:') ? l.id.slice(4) : l.id);
 export const loginGeneration = (l?: Login) => l?.generation ?? l?.since;
 export const personDir = (email: string) => join(rfDir(), 'people', createHash('sha256').update(email).digest('hex').slice(0, 16));
 const list = (email: string) => join(personDir(email), 'logins.json');
@@ -80,12 +83,26 @@ export function unoffer(email: string, id: string, offer: string) {
 
 // Ticks name offers of the person's own logins.
 export function checkTicks(email: string, ticks: unknown, workspace?: string): string[] {
-  const mine = new Set(logins(email).flatMap(l => l.offers.map(o => o.id)));
+  const myLogins = logins(email);
+  const mine = new Set(myLogins.flatMap(l => l.offers.map(o => o.id)));
   if (!Array.isArray(ticks) || !ticks.every(t => typeof t === 'string' && mine.has(t))) throw new HttpError(400, `logins must be offers of your own logins: ${JSON.stringify(ticks)}`);
   if (workspace) {
     const grants = Object.values(readJson<Record<string, { state: string; site: string; person: string; workspace: string }>>('grants.json', {}));
-    if (ticks.some(o => o.startsWith('web:') && !grants.some(g => g.state === 'approved' && g.site === o.slice(4) && g.person === email && g.workspace === workspace)))
-      throw new HttpError(400, 'website credentials require your approved workspace grant; ask under Logins before selecting them');
+    const byId = new Map(myLogins.map(l => [l.id, l]));
+    const disallow = readView<string[]>('disallow.json', []);
+    for (const o of ticks) {
+      if (!o.startsWith('web:')) continue;
+      const handle = o.slice(4);
+      if (!grants.some(g => g.state === 'approved' && g.site === handle && g.person === email && g.workspace === workspace))
+        throw new HttpError(400, 'website credentials require your approved workspace grant; ask under Logins before selecting them');
+      const catalogId = byId.get(o)?.site ?? handle;
+      const site = getCatalogSite(catalogId);
+      if (!site || site.status !== 'active')
+        throw new HttpError(400, `website ${handle} is archived or no longer configured in this deployment`);
+      const startHost = URL.parse(site.url)?.hostname ?? '';
+      if (disallow.length > 0 && isDisallowedHost(disallow, startHost))
+        throw new HttpError(403, `${startHost} is disallowed by deployment policy`);
+    }
   }
   return ticks;
 }

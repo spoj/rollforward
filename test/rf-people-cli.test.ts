@@ -762,7 +762,7 @@ test('rf can adds and removes grants without replacing other grantees', async ()
   assert.equal((await can('--clear')).code, 0);
 });
 
-test('rf waiting shows owner outcomes and dismiss-settled; rf disallow and rf logins allow call expected endpoints', async t => {
+test('rf waiting shows owner outcomes and dismiss-settled; rf disallow, rf packs and rf site hosts call expected endpoints', async t => {
   const calls: { method: string; url: string; body: any }[] = [];
   const t2 = '2026-11-27T10:05:00.000Z', t3 = '2026-11-27T10:10:00.000Z';
   let disallowRules: string[] = [];
@@ -787,7 +787,11 @@ test('rf waiting shows owner outcomes and dismiss-settled; rf disallow and rf lo
       }],
     }]));
     if (req.method === 'POST' && req.url === '/api/messages') return void res.end(JSON.stringify({ dismissed: 3 }));
-    if (req.method === 'POST' && req.url?.startsWith('/logins/web/portal/hosts')) return void res.end('ok');
+    if (req.method === 'POST' && req.url === '/websites/portal/hosts') return void res.end('ok');
+    if (req.method === 'DELETE' && req.url === '/websites/portal/hosts/b.test') return void res.end('ok');
+    if (req.method === 'PATCH' && req.url === '/websites/portal') return void res.end('ok');
+    if (req.method === 'PUT' && req.url === '/host-packs/erp-sso') return void res.end(JSON.stringify({ hosts: ['sso.example.com'], description: 'ERP SSO' }));
+    if (req.method === 'GET' && req.url === '/host-packs') return void res.end(JSON.stringify({ 'erp-sso': { hosts: ['sso.example.com'], description: 'ERP SSO' } }));
     if (req.url === '/disallow' && req.method === 'GET') return void res.end(JSON.stringify(disallowRules));
     if (req.url === '/disallow' && req.method === 'PUT') {
       disallowRules = JSON.parse(raw).rules;
@@ -810,9 +814,25 @@ test('rf waiting shows owner outcomes and dismiss-settled; rf disallow and rf lo
   assert.equal(rows[0].path, 'WS/Ser/Jan', 'only the owner’s recent outcomes appear in rf waiting');
   assert.equal(rows[0].count, 2);
 
-  const allow = await runRf(home, ['logins', 'allow', 'portal', 'b.test', '--person', 'bob@demo.test']);
+  const allow = await runRf(home, ['site', 'hosts', 'add', 'portal', 'b.test', '--readonly']);
   assert.equal(allow.code, 0, allow.stderr);
-  assert.deepEqual(calls.at(-1), { method: 'POST', url: '/logins/web/portal/hosts?person=bob%40demo.test', body: { host: 'b.test' } });
+  assert.deepEqual(calls.at(-1), { method: 'POST', url: '/websites/portal/hosts', body: { host: 'b.test', readOnly: true } });
+
+  const rmHost = await runRf(home, ['site', 'hosts', 'remove', 'portal', 'b.test']);
+  assert.equal(rmHost.code, 0, rmHost.stderr);
+  assert.deepEqual(calls.at(-1), { method: 'DELETE', url: '/websites/portal/hosts/b.test', body: undefined });
+
+  const arch = await runRf(home, ['site', 'archive', 'portal']);
+  assert.equal(arch.code, 0, arch.stderr);
+  assert.deepEqual(calls.at(-1), { method: 'PATCH', url: '/websites/portal', body: { status: 'archived' } });
+
+  const packSet = await runRf(home, ['packs', 'set', 'erp-sso', 'sso.example.com', '--description', 'ERP SSO']);
+  assert.equal(packSet.code, 0, packSet.stderr);
+  assert.deepEqual(calls.at(-1), { method: 'PUT', url: '/host-packs/erp-sso', body: { hosts: ['sso.example.com'], description: 'ERP SSO' } });
+
+  const packList = await runRf(home, ['packs']);
+  assert.equal(packList.code, 0, packList.stderr);
+  assert.match(packList.stdout, /erp-sso.*ERP SSO/);
 
   const disAdd = await runRf(home, ['disallow', 'add', '*.dropbox.com', '!ok.dropbox.com']);
   assert.equal(disAdd.code, 0, disAdd.stderr);
@@ -1178,7 +1198,7 @@ test('rf site set --url sends same-host URL update and rf logins shows honest ke
       id: 'web:portal', kind: 'website', name: 'portal', since: '2026-12-01T00:00:00Z',
       keepalive: '2099-01-01T00:00:00Z', offers: [{ id: 'web:portal', name: 'portal' }], missing: [],
     }]));
-    if (req.method === 'PATCH' && req.url === '/logins/sites/portal') {
+    if (req.method === 'PATCH' && req.url === '/websites/portal') {
       patches.push({ url: req.url, body: JSON.parse(body) });
       return void res.end('"ok"');
     }
@@ -1193,7 +1213,7 @@ test('rf site set --url sends same-host URL update and rf logins shows honest ke
 
   const s = await runRf(home, ['site', 'set', 'portal', '--url', 'https://portal.test/jde/E1Menu.maf']);
   assert.equal(s.code, 0, s.stderr);
-  assert.deepEqual(patches, [{ url: '/logins/sites/portal', body: { url: 'https://portal.test/jde/E1Menu.maf' } }]);
+  assert.deepEqual(patches, [{ url: '/websites/portal', body: { url: 'https://portal.test/jde/E1Menu.maf' } }]);
 
   // keepalive cap present, NO approved grant -> paused
   const lPaused = await runRf(home, ['logins']);

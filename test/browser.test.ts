@@ -81,8 +81,8 @@ describe('website logins', { skip: !process.env.RF_BROWSER_URL && 'needs the bro
     });
     [admin, bob] = [await login(ADMIN), await login('bob@demo.test')];
     assert.equal((await call('POST', '/skills/portal/versions', { files: filesOf(join(standIns, 'portal')) })).status, 200);
-    assert.equal((await call('POST', '/logins/sites', { name: 'portal', url: `${origin}/login`, header: 'x-bot-token' })).status, 200);
-    assert.equal((await call('PATCH', '/logins/sites/portal', { internal: true })).status, 200);
+    assert.equal((await call('POST', '/websites', { name: 'portal', url: `${origin}/login`, header: 'x-bot-token' })).status, 200);
+    assert.equal((await call('PATCH', '/websites/portal', { internal: true })).status, 200);
   });
 
   after(async () => {
@@ -95,8 +95,8 @@ describe('website logins', { skip: !process.env.RF_BROWSER_URL && 'needs the bro
   });
 
   test("a person signs in in the live view on the Logins page, and their login is that browser's state", async () => {
-    assert.equal((await (await call('GET', '/logins/sites')).json()).portal.url, `${origin}/login`, 'Logins lists the person\'s websites');
-    assert.deepEqual(await (await call('GET', '/logins/sites', undefined, bob)).json(), {}, "not another person's sites");
+    assert.equal((await (await call('GET', '/logins/sites')).json()).portal.url, `${origin}/login`, 'Logins lists deployment websites');
+    assert.equal((await (await call('GET', '/logins/sites', undefined, bob)).json()).portal.url, `${origin}/login`, 'deployment websites are visible to every signed-in user');
     const at = Date.now(), { id, expires } = await (await call('POST', '/logins/web/portal', { header: 'jwt-1' })).json(), ws = `${base.replace('http', 'ws')}/signins/${id}/view`;
     assert.ok(Date.parse(expires) >= at + 590_000 && Date.parse(expires) <= Date.now() + 600_000, 'the server gives the short sign-in deadline');
     assert.equal((await call('GET', '/logins/web/portal/refused')).status, 404);
@@ -114,9 +114,6 @@ describe('website logins', { skip: !process.env.RF_BROWSER_URL && 'needs the bro
     assert.equal((await call('POST', `/signins/${id}`)).status, 200);
     const logins = await (await call('GET', '/logins')).json();
     assert.deepEqual(logins.map((l: { id: string; kind: string; offers: { id: string }[] }) => [l.id, l.kind, l.offers.map(o => o.id)]), [['web:portal', 'website', ['web:portal']]]);
-    const { profile, checks } = (await (await call('GET', '/logins/sites')).json()).portal;
-    assert.match(profile.error, /OPENROUTER_API_KEY/, 'without a model key the rules still save the login');
-    assert.equal(checks[new URL(origin).hostname].verdict, 'pass');
     assert.equal((await call('POST', `/signins/${id}`)).status, 404, 'a sign-in ends once');
     assert.ok(seen.includes('POST /login with jwt-1'), "the token went with the sign-in, which the page's own requests lack");
   });

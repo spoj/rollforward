@@ -42,8 +42,8 @@ beforeEach(async t => {
       if (method === 'POST' && body.type !== 'fortinet') return send(400, 'VPN type must be fortinet');
       return send(200, {});
     }
-    if (path === '/logins/sites') return send(200, { portal: { url: 'https://portal.client.test/', hosts: ['portal.client.test'], via: 'client-one', checks: { 'portal.client.test': { verdict: 'pass', why: 'Known website host' } } } });
-    if (path.startsWith('/logins/sites/') && method === 'PATCH') return send(me.can.includes('vpn') ? 200 : 403, me.can.includes('vpn') ? {} : 'VPN access required');
+    if (path === '/websites') return send(200, { version: 1, sites: { portal: { url: 'https://portal.client.test/', hosts: ['portal.client.test'], effectiveHosts: ['portal.client.test'], via: 'client-one', status: 'active' } }, packs: {} });
+    if (path.startsWith('/websites/') && method === 'PATCH') return send(me.can.includes('vpn') ? 200 : 403, me.can.includes('vpn') ? {} : 'VPN access required');
     if (path === '/capabilities') {
       if (method === 'PUT') capabilities[body.cap] = body.people;
       return send(200, capabilities);
@@ -171,8 +171,8 @@ test('can vpn uses the generic capabilities endpoint and an empty grant never sa
 
 test('site set forwards --via and its empty clear; sites show routing only to opted-in people', async () => {
   me.can.push('vpn');
-  assert.equal(await rf('site', 'set', 'portal', '--via', 'client-one', '--keepalive', '/home', '--person', 'alice@demo.test'), 'saved\n');
-  assert.deepEqual(calls.at(-1), { method: 'PATCH', path: '/logins/sites/portal?person=alice%40demo.test', body: { via: 'client-one', keepalive: '/home' }, authorization: 'Bearer rft_test' });
+  assert.equal(await rf('site', 'set', 'portal', '--via', 'client-one', '--keepalive', '/home'), 'saved\n');
+  assert.deepEqual(calls.at(-1), { method: 'PATCH', path: '/websites/portal', body: { via: 'client-one', keepalive: '/home' }, authorization: 'Bearer rft_test' });
   assert.equal(await rf('site', 'set', 'portal', '--via', ''), 'saved\n');
   assert.deepEqual(calls.at(-1)?.body, { via: '' });
   me.role = 'user';
@@ -181,7 +181,7 @@ test('site set forwards --via and its empty clear; sites show routing only to op
   me = { role: 'admin', can: [] };
   assert.doesNotMatch(await rf('sites'), /via|client-one/i);
   assert.equal('via' in JSON.parse(await rf('sites', '--json')).portal, false);
-  await assert.rejects(rf('site', 'set', 'portal', '--via', ''), { code: 1, message: 'rf: PATCH /logins/sites/portal: 403 VPN access required\n' });
+  await assert.rejects(rf('site', 'set', 'portal', '--via', ''), { code: 1, message: 'rf: PATCH /websites/portal: 403 VPN access required\n' });
 });
 
 test('noncap owners still read the full server-provided client VPN grant disclosure', async () => {

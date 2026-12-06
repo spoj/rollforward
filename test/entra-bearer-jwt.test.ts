@@ -9,6 +9,7 @@ import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeFixtureTree } from './owner-fixture.ts';
+import { writeCatalogFile } from './catalog-fixture.ts';
 
 const b64u = (v: string | Buffer) => (typeof v === 'string' ? Buffer.from(v) : v).toString('base64url');
 
@@ -298,9 +299,7 @@ printf '%s\\n' '${validApiAud}'
     });
     assert.equal(wcRes.status, 403, 'JWT without wake-check group must not schedule a wake-check');
 
-    const carolDir = join(root, '.rf', 'people', createHash('sha256').update('carol@demo.test').digest('hex').slice(0, 16));
-    mkdirSync(carolDir, { recursive: true });
-    writeFileSync(join(carolDir, 'websites.json'), JSON.stringify({ corp: { url: 'https://corp.example.com/', via: 'corp-vpn', added: nowIso } }));
+    writeCatalogFile(root, { corp: { url: 'https://corp.example.com/', via: 'corp-vpn', added: nowIso } });
     const vpnSignInRes = await fetch(`${base}/logins/web/corp`, {
       method: 'POST',
       headers: { authorization: `Bearer ${carolNoGroupJwt}`, 'content-type': 'application/json' },

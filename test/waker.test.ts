@@ -10,6 +10,7 @@ import type { Active } from '../src/waker.ts';
 import { committed } from '../src/git.ts';
 import { idp } from './idp.ts';
 import { ownSeries } from './owner-fixture.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
 import { seriesSettings } from '../src/series.ts';
 
 // Wakes without a model: a run that a wake starts ends at once for want of a key, which is enough to see what started it.
@@ -58,8 +59,7 @@ after(() => (entra.close(), rmSync(tmp, { recursive: true, force: true })));
 
 test("a run's first message names its captured owner and selected offers, including website addresses", () => {
   assert.match(message(oct, 1, oct.log, true), new RegExp(`^Instance 2026-10, run 1\\. Its series owner and captured execution person is .+ <${alice}>, who delegates no login to you\\. Approvals from an earlier authority epoch are history, not authorization for this owner\\. New log entries:`));
-  mkdirSync(personDir(alice), { recursive: true });
-  writeFileSync(join(personDir(alice), 'websites.json'), JSON.stringify({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } }));
+  seedCatalogSites({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } });
   saveLogin(alice, { id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '', offers: [{ id: 'm365:item:d1/i1', name: 'Folder LFM, Reports' }, { id: 'm365:mail:ann@demo.test', name: 'Mailbox' }] }, 'r');
   saveLogin(alice, { id: 'web:portal', kind: 'website', name: 'portal', since: '', offers: [{ id: 'web:portal', name: 'portal' }] }, '{}');
   writeJson('grants.json', { portal: { state: 'approved', site: 'portal', person: alice, workspace: 'm' } });
@@ -68,14 +68,14 @@ test("a run's first message names its captured owner and selected offers, includ
   ticked.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(ticked) });
   assert.match(message(ticked, 1, ticked.log, true), /, who delegates web:portal at https:\/\/portal\.test\/login, m365:mail:ann@demo\.test \(Mailbox\), m365:item:d1\/i1 \(Folder LFM, Reports\) to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. New log entries:/, 'each tick with what it is, where its login still offers it');
   // Legacy stored website URL carrying credentials is redacted before entering the first run message (R2-S3-02 / R3)
-  writeFileSync(join(personDir(alice), 'websites.json'), JSON.stringify({ portal: { url: 'https://alice:LegacyRunPw@portal.test/(S(lit3py55t21z5v55vlm25s55))/login;jsessionid=RunSess99?token=LegacyRunTok&PHPSESSID=abc123def456ghi789jkl012mn', hosts: [], writeback: true, added: '' } }));
+  seedCatalogSites({ portal: { url: 'https://alice:LegacyRunPw@portal.test/(S(lit3py55t21z5v55vlm25s55))/login;jsessionid=RunSess99?token=LegacyRunTok&PHPSESSID=abc123def456ghi789jkl012mn', hosts: [], writeback: true, added: '' } });
   const redactedMsg = message(ticked, 1, ticked.log, true);
   assert.equal(redactedMsg.includes('LegacyRunPw'), false);
   assert.equal(redactedMsg.includes('lit3py55t21z5v55vlm25s55'), false);
   assert.equal(redactedMsg.includes('RunSess99'), false);
   assert.equal(redactedMsg.includes('LegacyRunTok'), false);
   assert.equal(redactedMsg.includes('abc123def456ghi789jkl012mn'), false);
-  writeFileSync(join(personDir(alice), 'websites.json'), JSON.stringify({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } }));
+  seedCatalogSites({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } });
   const said = message(ticked, 2, [{ seq: 90, at: '', by: 'server', op: 'run', run: 1 }, { seq: 91, at: '', by: 'server', op: 'shot', run: 1 }, { seq: 92, at: '', by: 'server', op: 'done', run: 1, aborted: false }, { seq: 93, at: '', by: 'server', op: 'done', run: 2, aborted: true }, { seq: 94, at: '', by: alice, op: 'comment', text: 'go' }]);
   assert.deepEqual(said.split('\n').slice(1).map(l => JSON.parse(l).seq), [93, 94], "people's acts and a run cut, not the server's bookkeeping");
   assert.match(message(oct, 2, [{ seq: 98, at: '', by: alice, op: 'comment', text: 'go' }], true), /^Instance 2026-10, run 2\. Its series owner and captured execution person is /, 'every run is a new conversation');
@@ -929,13 +929,12 @@ test('first run message lists series owner unticked approved workspace websites 
   saveTree({ ...tree(), series: { ...tree().series, sunticked: { name: 'Sites Series', workspace: 'w' } } });
   mkdirSync(join(tmp, 'series', 'sunticked'), { recursive: true });
   ownSeries('sunticked', alice, ['web:ticked-site'], false);
-  mkdirSync(personDir(alice), { recursive: true });
-  writeFileSync(join(personDir(alice), 'websites.json'), JSON.stringify({
+  seedCatalogSites({
     'ticked-site': { url: 'https://ticked.example.com/app', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' },
     'erp-portal': { url: 'https://secret-erp.internal/login?token=abc', hosts: [], writeback: true, header: 'x-secret-hdr', added: '2026-11-01T00:00:00Z' },
     'pending-site': { url: 'https://pending.example.com', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' },
     'other-ws-site': { url: 'https://other.example.com', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' },
-  }));
+  });
   const prevGrants = readJson<Record<string, unknown>>('grants.json', {});
   try {
     writeJson('grants.json', {

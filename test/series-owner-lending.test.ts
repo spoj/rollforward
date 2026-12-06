@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { createInstance, openStore, type Instance } from '../src/store.ts';
 import { initSystem, readLines, saveTree, writeJson } from '../src/system.ts';
-import { authority, lender, logins, personDir, saveLogin, secret, unoffer } from '../src/logins.ts';
+import { authority, lender, logins, personDir, saveLogin, secret, signOut, unoffer } from '../src/logins.ts';
 import { saveSeriesSettings, seriesSettings } from '../src/series.ts';
 
 const ALICE = 'alice@synthetic.test', BOB = 'bob@synthetic.test';
@@ -21,7 +21,7 @@ const closed: string[] = [], received: { auth: string | undefined; runner: strin
 const service = createServer(async (req, res) => {
   const body = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString();
   const u = new URL(req.url!, 'http://browser.test'), path = u.pathname;
-  if (req.method === 'GET' && path === '/capabilities') return res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (req.method === 'GET' && path === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   if (req.method === 'GET' && path === '/sessions') return res.end(JSON.stringify([...sessions].map(id => ({ id }))));
   if (req.method === 'POST' && path === '/sessions') {
     const id = `synthetic-${++session}`;
@@ -59,7 +59,8 @@ const service = createServer(async (req, res) => {
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'synthetic-only', RF_BROWSER_IDLE_MS: '60000', RF_SERVICE_KEY_SVC: 'synthetic-service', OPENROUTER_API_KEY: 'synthetic-shared' });
-const { Browsers, serveBrowsers, reap, removeSite, setSite } = await import('../src/browsers.ts');
+import { seedCatalogSites } from './catalog-fixture.ts';
+const { Browsers, serveBrowsers, reap, setCatalogSite } = await import('../src/browsers.ts');
 const { agentCall } = await import('../src/agent-api.ts');
 const { call, reachable, types, upstreams, hasCalls, drainCalls } = await import('../src/connections.ts');
 const { sources, prepare, prune } = await import('../src/indexes.ts');
@@ -79,9 +80,8 @@ beforeEach(() => {
   writeJson('users.json', { [ALICE]: { role: 'user' }, [BOB]: { role: 'user' } });
   writeJson('connections.json', { svc: { type: 'service', url: base, paths: ['a/', 'b/'] }, db: { type: 'databricks' }, later: { type: 'databricks' } });
   writeJson('grants.json', Object.fromEntries([ALICE, BOB].flatMap(person => ['portal', 'extra'].map(site => [`${person} ${site}`, { workspace: 'w', person, site, at: '', state: 'approved' }]))));
+  seedCatalogSites({ portal: { url: 'https://portal.example.com/', hosts: [], writeback: true, added: 'original' }, extra: { url: 'https://extra.example.com/', hosts: [], writeback: true, added: 'original' } });
   for (const email of [ALICE, BOB]) {
-    mkdirSync(personDir(email), { recursive: true });
-    writeFileSync(join(personDir(email), 'websites.json'), JSON.stringify({ portal: { url: 'https://portal.example.com/', hosts: [], writeback: true, added: 'original' }, extra: { url: 'https://extra.example.com/', hosts: [], writeback: true, added: 'original' } }));
     saveLogin(email, { id: 'web:portal', name: 'Portal', kind: 'website', since: 'original', offers: [{ id: 'web:portal', name: 'Portal' }] }, JSON.stringify(state(email)));
     saveLogin(email, { id: 'svc', name: 'Service', kind: 'service', since: 'original', offers: [] });
     saveLogin(email, { id: 'db', name: 'DB', kind: 'databricks', since: '', offers: [{ id: 'db:adb-a.azuredatabricks.net/old', name: 'Old' }] });
@@ -354,11 +354,11 @@ test('valid browser closure still refreshes the personal state', async () => {
   assert.equal(JSON.parse(secret(ALICE, 'web:portal')).cookies[0].value, 'refreshed');
 });
 
-test('website removal and personal unoffer cannot revive a lease after regrant', async () => {
+test('website sign-out and personal unoffer cannot revive a lease after regrant', async () => {
   const inst = running(['web:portal', 'custom:offer']), b = browser(inst);
   saveLogin(ALICE, { id: 'custom', kind: 'synthetic', name: 'Custom', since: '', offers: [{ id: 'custom:offer', name: 'Offer' }] });
   await b.browser('portal');
-  removeSite(ALICE, 'portal');
+  signOut(ALICE, 'web:portal');
   assert.deepEqual(seriesSettings(inst.series()).consent?.logins, ['custom:offer']);
   saveLogin(ALICE, { id: 'web:portal', kind: 'website', name: 'Portal', since: 'replacement', offers: [{ id: 'web:portal', name: 'Portal' }] }, JSON.stringify(state('replacement')));
   await assert.rejects(b.browser('portal'), /authority has ended/);
@@ -411,10 +411,10 @@ test('restart cannot write back a browser predating a website route ABA', async 
   process.env.RF_TUNNEL_URL = base;
   writeJson('capabilities.json', { vpn: [ALICE] });
   writeJson('vpns.json', { synthetic: { type: 'fortinet', gateway: 'vpn.example.test:443' } });
-  const me = { email: ALICE, name: 'Alice', role: 'user' as const, groups: [] };
+  const me = { email: ALICE, name: 'Alice', role: 'admin' as const, groups: [] };
   try {
-    await setSite(me, 'portal', { via: 'synthetic' });
-    await setSite(me, 'portal', { via: '' });
+    await setCatalogSite(me, 'portal', { via: 'synthetic' });
+    await setCatalogSite(me, 'portal', { via: '' });
     const restarted = await import(`../src/browsers.ts?restart=${Date.now()}`);
     await (await restarted.reap()).closed;
     assert.equal(JSON.parse(secret(ALICE, 'web:portal')).cookies[0].value, ALICE);

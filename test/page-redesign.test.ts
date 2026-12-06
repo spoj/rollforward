@@ -145,7 +145,7 @@ test('saving a website sign-in keeps its expanded setup row', async () => {
     await page.waitForSelector('#pv .lline');
     assert.equal(await page.locator('details[data-shown="web:portal"]').count(), 1);
     assert.equal(await page.locator('details[data-shown="web:portal"]').getAttribute('open'), '');
-    assert.equal(await page.locator('details[data-shown="web:portal"] [data-act=web-signin]').isVisible(), true);
+    assert.equal(await page.locator('details[data-shown="web:portal"] [data-act=web-signin]:not([data-acct])').isVisible(), true);
   } finally { await page.close(); }
 });
 
@@ -157,7 +157,7 @@ test('a sign-in counts down from the server expiry, never asks to allow hosts, a
     await page.route('**/logins/web/portal', r => r.fulfill({ json: { id: 's1', expires: new Date(now + 600_000).toISOString() } }));
     await page.click('#sidefoot [data-act=logins]');
     await page.click('details[data-shown="web:portal"] > summary');
-    assert.equal(await page.locator('[data-act=host-remove]').count(), 1);
+    assert.equal(await page.locator('[data-act=host-remove]').count(), 0);
     assert.equal(await page.locator('[data-act=allow-host]').count(), 0);
     await page.click('[data-act=web-signin]');
     assert.equal(await page.textContent('#signin-clock'), '10:00');
@@ -281,8 +281,6 @@ test('Logins refreshes preserve drafts across overlapping requests', async () =>
     await page.click('#sidefoot [data-act=logins]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.fill('#hdr-portal', 'fake-token-draft');
-    await page.click('details[data-shown="site-add"] > summary');
-    await page.fill('#site-name', 'draft-site');
     await page.fill('input[placeholder="What runs there use it for"]', 'draft-reason');
     let reads = 0;
     await page.route('**/logins/sites', async r => {
@@ -298,7 +296,6 @@ test('Logins refreshes preserve drafts across overlapping requests', async () =>
     gate.resolve();
     await page.evaluate(() => window.oldRefresh);
     assert.equal(await page.inputValue('#hdr-portal'), 'fake-token-draft');
-    assert.equal(await page.inputValue('#site-name'), 'draft-site');
     assert.equal(await page.inputValue('input[placeholder="What runs there use it for"]'), 'draft-reason');
   } finally {
     gate.resolve();
@@ -918,7 +915,7 @@ for (const overlap of ['none', 'Logins', 'Tokens']) test(`post-Save Logins remai
   } finally { release.resolve(); await page.close(); }
 });
 
-for (const action of ['new-token', 'revoke-token', 'orkey-save', 'service-connect', 'offer-add', 'unoffer', 'site-remove', 'signout-login']) for (const leave of ['Close', 'navigation', 'pending tab']) test(`${action} completion cannot undo ${leave}`, async () => {
+for (const action of ['new-token', 'revoke-token', 'orkey-save', 'service-connect', 'offer-add', 'unoffer', 'signout-login']) for (const leave of ['Close', 'navigation', 'pending tab']) test(`${action} completion cannot undo ${leave}`, async () => {
   const { page, responses } = await openWebsiteTicks();
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const tabStarted = Promise.withResolvers<void>(), tabRelease = Promise.withResolvers<void>();
@@ -1036,7 +1033,7 @@ for (const signout of [false, true]) for (const vpn of [false, true]) test(`fres
   } finally { await page.close(); }
 });
 
-for (const action of ['offer-add', 'unoffer', 'site-remove', 'signout-login']) test(`${action} applies its login reread globally and to series consent`, async () => {
+for (const action of ['offer-add', 'unoffer', 'signout-login']) test(`${action} applies its login reread globally and to series consent`, async () => {
   const { page, responses } = await openWebsiteTicks(true);
   const refreshing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   try {
@@ -1307,41 +1304,35 @@ test('Sign in again preserves return context from #needs (with honest autonomous
   } finally { await page.close(); }
 });
 
-test('website Settings inline edit, Allowed hosts disclosure with Remove, and ticksHtml inline setup links', async () => {
+test('website Allowed hosts read-only disclosure with packs, Add another account, and ticksHtml inline setup links', async () => {
   const { page, responses } = await openWebsiteTicks();
   try {
     responses['/logins/sites'] = {
       portal: {
         url: 'https://portal.test/login',
+        description: 'Vendor portal',
+        packs: ['entra-sso'],
         hosts: ['cdn.portal.test'],
+        effectiveHosts: ['cdn.portal.test', 'login.microsoftonline.com'],
         keepalive: '/app',
         every: 15,
+        status: 'active',
+        catalogSite: 'portal',
       },
     };
-    await page.route('**/logins/sites/portal', async r => {
-      const body = r.request().postDataJSON() as { url?: string };
-      if (body.url?.includes('logout')) return r.fulfill({ status: 400, body: 'url: this looks like a sign-out link' });
-      (responses['/logins/sites'] as any).portal.url = body.url;
-      return r.fulfill({ json: 'ok' });
-    });
+    (responses['/logins'] as any[]).push({ id: 'web:portal', kind: 'website', name: 'portal', since: new Date().toISOString(), offers: [{ id: 'web:portal', name: 'portal' }], missing: [] });
 
     await page.click('#sidefoot [data-act=logins]');
     await page.click('details[data-shown="web:portal"] > summary');
+    assert.match(await page.locator('details[data-shown="web:portal"]').innerText(), /Vendor portal/);
     await page.click('details[data-shown="site-hosts:portal"] > summary');
     const hostsText = await page.locator('details[data-shown="site-hosts:portal"]').innerText();
-    assert.match(hostsText, /Allowed hosts \(1\)/);
+    assert.match(hostsText, /Allowed hosts \(2\)/);
+    assert.match(hostsText, /Packs: entra-sso/);
     assert.match(hostsText, /Reaches cdn\.portal\.test/);
-    assert.equal(await page.locator('details[data-shown="site-hosts:portal"] [data-act=host-remove]').innerText(), 'Remove');
-
-    await page.click('details[data-shown="site-settings:portal"] > summary');
-    await page.fill('#site-url-portal', 'https://portal.test/logout');
-    await page.click('[data-act=site-save][data-id=portal]');
-    await page.locator('#site-err-portal', { hasText: 'sign-out link' }).waitFor();
-
-    await page.fill('#site-url-portal', 'https://portal.test/jde/E1Menu.maf');
-    await page.click('[data-act=site-save][data-id=portal]');
-    await page.waitForSelector('#pv .saved:text-is("Saved")');
-    assert.match(await page.locator('details[data-shown="web:portal"]').innerText(), /https:\/\/portal\.test\/jde\/E1Menu\.maf/);
+    assert.match(hostsText, /Reaches login\.microsoftonline\.com/);
+    assert.equal(await page.locator('[data-act=host-remove], [data-act=site-save], details[data-shown="site-settings:portal"]').count(), 0);
+    assert.equal(await page.locator('details[data-shown="site-acct:portal"]').count(), 1);
     await page.click('#pv [data-act=unpv]');
 
     await page.evaluate(() => onAct('new-task', document.createElement('button')));

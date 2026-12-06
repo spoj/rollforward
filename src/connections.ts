@@ -13,6 +13,7 @@ import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
+import { hostPacksView } from './websites.ts';
 import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { createDecider } from './decide.ts';
@@ -128,7 +129,8 @@ export function policyRevision(): string {
   const ex = except().map(h => h.toLowerCase()).sort();
   const dis = disallowedView();
   const internal = Object.keys(letIn()).sort();
-  return JSON.stringify([ex, dis, internal]);
+  const packs = hostPacksView();
+  return JSON.stringify([ex, dis, internal, packs]);
 }
 
 // rollforward's own hosts, and its browser and tunnel services', which no website reaches, nor an open sign-in, as a connection's
@@ -139,7 +141,7 @@ export const except = () => [...rollforward(), ...connections().flatMap(c => typ
 // What a website may reach (browsers.ts): never rollforward's own host, a host a connection serves, or a host blocked by
 // .rf/disallow.json; a wildcard stays within one registrable domain (PSL including private suffixes); and never an internal address
 // unless an admin lets websites reach that exact host in .rf/internal.json.
-export async function checkHost(h: string, internal: boolean) {
+export async function checkHost(h: string, internal: boolean): Promise<string> {
   const parsed = parseHostPattern(h, { allowNegated: false, allowIp: true, requireDot: true });
   if (!parsed || parsed.base.startsWith('[')) throw new HttpError(400, `${h}: a host, such as sso.example.com, or *.example.com for any name under it`);
   const canon = parsed.canonical, base = parsed.base;
@@ -149,6 +151,7 @@ export async function checkHost(h: string, internal: boolean) {
   if (other) throw new HttpError(400, `${canon} is ${other.name}'s: no website reaches it`);
   if (!parsed.wildcard && isHostDisallowed(base)) throw new HttpError(403, `${canon} is disallowed by deployment policy`);
   if (!internal && !parsed.wildcard && !letIn()[base] && await resolvesInternal(base)) throw new HttpError(400, `${canon} is at an internal address: a website reaches one only where an admin lets it`);
+  return canon;
 }
 
 export async function addInternalHost(rawHost: string, by: string): Promise<string> {

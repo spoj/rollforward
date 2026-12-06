@@ -41,7 +41,7 @@ let nextId = 'b9', refuseClose = false, dropClose = false, hangClose = false, ov
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test'), path = u.pathname;
   if (req.method === 'GET' && path === '/capabilities') {
-    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   }
   if (req.method === 'PUT') {
     toldHosts.push({ path: req.url!, ...JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString()) });
@@ -135,7 +135,8 @@ const service = createServer(async (req, res) => {
 }).on('upgrade', (req, socket) => socket.end(`HTTP/1.1 101 Switching Protocols\r\n\r\nservice got ${req.url}`));
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 Object.assign(process.env, { RF_BROWSER_URL: `http://127.0.0.1:${(service.address() as { port: number }).port}`, RF_BROWSER_IDLE_MS: '300', RF_BROWSER_CLOSE_MS: '500' });
-const { Browsers, endSignIn, isSignIn, keepAlive, reap, removeSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { Browsers, catalogSitesView, endSignIn, isSignIn, keepAlive, reap, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const { seedCatalogSites } = await import('./catalog-fixture.ts');
 const { upstreams } = await import('../src/connections.ts');
 const { ask, decide, grants, lapse, revoke } = await import('../src/grants.ts');
 // The server's model checks no website here.
@@ -143,12 +144,9 @@ delete process.env.OPENROUTER_API_KEY;
 const { asPerson } = await import('../src/auth.ts');
 const { serveAgent } = await import('../src/agent-api.ts');
 const { logins, personDir, saveLogin, secret, signOut } = await import('../src/logins.ts');
-// The websites of everyone the tests run as, alike, as each would have added them.
-const sites = (all: Record<string, object>) => {
-  for (const email of ['alice@demo.test', 'bob@demo.test', 'carol@demo.test']) {
-    mkdirSync(personDir(email), { recursive: true });
-    writeFileSync(join(personDir(email), 'websites.json'), JSON.stringify(all));
-  }
+// Deployment websites in .rf/websites.json.
+const sites = (all: Record<string, any>) => {
+  seedCatalogSites(all);
 };
 const tmp = mkdtempSync(join(tmpdir(), 'rf-shots-'));
 initSystem(tmp);
@@ -233,7 +231,7 @@ test("a run's open browser and connections close as soon as its login is no long
     await browsers.browser('crm');
     browsers.connected('crm', conn);
     if (stop === 'untick') saveSeriesSettings(inst.series(), { ...seriesSettings(inst.series()), epoch: 2, consent: { by: 'alice@demo.test', at: '', workspace: 'w', logins: [], autonomous: false } });
-    if (stop === 'remove') removeSite('alice@demo.test', 'crm');
+    if (stop === 'remove') await setCatalogSite(asPerson('alice@demo.test')!, 'crm', { status: 'archived' });
     if (stop === 'signout') signOut('alice@demo.test', 'web:crm');
     if (stop === 'revoke') revoke(asPerson('alice@demo.test')!, 'alice@demo.test crm');
     try {
@@ -400,10 +398,10 @@ test("a sign-in that ends, saved or not, leaves a line in the server's output of
   await endSignIn(alice, await startSignIn(alice, 'pa', ''), true);
   const lines = said.mock.calls.map(c => String(c.arguments[0]));
   assert.equal(lines[0], `sign-in ended ${JSON.stringify({
-    id: 'b9', site: 'pa', email: alice, saved: false, seconds: 0, requests: { 'pa.example.com': { 302: 1, 502: 1 }, 'sso.example.com': { 200: 1, 401: 1, 404: 1 }, 'cdn.example.com': { 403: 2 } },
+    id: 'b9', site: 'pa', catalogSite: 'pa', email: alice, saved: false, seconds: 0, requests: { 'pa.example.com': { 302: 1, 502: 1 }, 'sso.example.com': { 200: 1, 401: 1, 404: 1 }, 'cdn.example.com': { 403: 2 } },
     blocked: { count: 2, hosts: ['cdn.example.com'] }, failed: ['POST sso.example.com 401', 'GET pa.example.com 502 socket hang up', 'GET sso.example.com 404'],
   })}`);
-  assert.match(lines[1], /^sign-in ended \{"id":"b9","site":"pa","email":"alice@demo.test","saved":true,/);
+  assert.match(lines[1], /^sign-in ended \{"id":"b9","site":"pa","catalogSite":"pa","email":"alice@demo.test","saved":true,/);
   assert.equal(lines.length, 2);
 });
 
@@ -564,8 +562,8 @@ test("$RF_BROWSERS/NAME is the run's browser there: its CDP discovery, its webso
 });
 
 test("$RF_BROWSERS/print is the run's own print browser, a name no website takes: no login, website, host or state, opened for a connection and closed with its last, logged as the others are", async () => {
-  const { addSite } = await import('../src/browsers.ts');
-  await assert.rejects(addSite(alice, 'print', 'https://print.example.com'), /not print, the runs' own print browser/);
+  const { addCatalogSite } = await import('../src/browsers.ts');
+  await assert.rejects(addCatalogSite(asPerson(alice)!, 'print', { url: 'https://print.example.com' }), /not print, the runs' own print browser/);
   const inst = running('print', [], 0), api = await serveAgent(inst), base = `${api.url}/browsers/${api.token}`, opened = starts.length;
   assert.deepEqual(await (await fetch(`${base}/print/json/version`)).json(), { webSocketDebuggerUrl: `${base.replace('http', 'ws')}/print` });
   const raw = connect(Number(new URL(api.url).port), '127.0.0.1');
@@ -650,11 +648,12 @@ test("saving a sign-in keeps its login alive until a time within the next 7 days
   assert.equal(logins(alice).find(l => l.id === 'web:crm')!.keepalive, undefined);
 });
 
-test("a sign-in whose website its person removed meanwhile, as from another tab, closes and saves nothing", async t => {
+test("a sign-in whose website an admin archived meanwhile closes and saves nothing", async t => {
+  signOut(alice, 'web:crm');
   sites({ crm: { url: 'https://crm.example.com', hosts: [], writeback: true } });
   const id = await startSignIn(alice, 'crm', '');
   t.after(async () => { if (isSignIn(alice, id)) await endSignIn(alice, id, false); });
-  await removeSite(alice, 'crm');
+  await setCatalogSite(asPerson(alice)!, 'crm', { status: 'archived' });
   assert.equal(isSignIn(alice, id), false);
   await assert.rejects(endSignIn(alice, id, true), (e: { status: number; message: string }) => e.status === 404 && /no such sign-in/.test(e.message));
   assert.ok(!logins(alice).some(l => l.id === 'web:crm'));
@@ -761,7 +760,7 @@ test('the server takes requests once the browser service lists the browsers a re
     return { base, ready };
   };
   const { base, ready } = await start(async (req, res) => {
-    if (req.url === '/capabilities') return res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+    if (req.url === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
     if (req.method !== 'GET') return sawClose();
     sawList();
     await listing;
@@ -798,64 +797,61 @@ test("as the server starts, the browsers a restart left open on the service clos
   assert.deepEqual(JSON.parse(readFileSync(join(tmp, '.rf', 'browsers.json'), 'utf8')), {}, 'nothing left to reap');
 });
 
-test('only admins allow hosts, even for their own website within its existing domain or before any grant is approved', async t => {
-  const { allowHost } = await import('../src/browsers.ts');
+test('only admins allow hosts, even within the existing domain or before any grant is approved', async t => {
+  const { addCatalogHost } = await import('../src/browsers.ts');
   t.after(() => writeJson('grants.json', everyone));
   sites({ crm: { url: 'https://crm.example.com/', hosts: [], writeback: false } });
-  await assert.rejects(allowHost({ email: alice, role: 'user' } as never, 'crm', 'upload.example.com'), (e: { status: number }) => e.status === 403);
-  assert.deepEqual(websitesOf(alice).crm.hosts, []);
-  await allowHost(asPerson(alice)!, 'crm', 'upload.example.com');
-  assert.deepEqual(websitesOf(alice).crm.hosts, ['upload.example.com']);
+  await assert.rejects(addCatalogHost({ email: alice, name: 'Alice', role: 'user', groups: [] }, 'crm', 'upload.example.com'), (e: { status: number }) => e.status === 403);
+  assert.deepEqual(catalogSitesView().crm.hosts, []);
+  await addCatalogHost(asPerson(alice)!, 'crm', 'upload.example.com');
+  assert.deepEqual(catalogSitesView().crm.hosts, ['upload.example.com']);
   writeJson('grants.json', {});
-  await assert.rejects(allowHost({ email: alice, role: 'user' } as never, 'crm', 'no-grant.example.com'), (e: { status: number }) => e.status === 403, 'not even before any workspace has approved the login');
+  await assert.rejects(addCatalogHost({ email: alice, name: 'Alice', role: 'user', groups: [] }, 'crm', 'no-grant.example.com'), (e: { status: number }) => e.status === 403, 'not even before any workspace has approved the login');
 });
 
 test('removing a host closes open sign-ins for that website', async () => {
-  const { removeHost } = await import('../src/browsers.ts');
+  const { removeCatalogHost } = await import('../src/browsers.ts');
   sites({ crm: { url: 'https://crm.example.com/', hosts: ['cdn.example.com'], writeback: false } });
   const id = await startSignIn(alice, 'crm', '');
-  await removeHost(alice, 'crm', 'cdn.example.com');
+  await removeCatalogHost(asPerson(alice)!, 'crm', 'cdn.example.com');
   assert.equal(isSignIn(alice, id), false, 'open sign-in is closed when a website host is removed');
 });
 
 test('two hosts allowed at once both stay on the website', async () => {
-  const { allowHost } = await import('../src/browsers.ts');
+  const { addCatalogHost } = await import('../src/browsers.ts');
   sites({ crm: { url: 'https://crm.example.com/', hosts: [], writeback: false } });
-  await Promise.all(['one.example.com', 'two.example.com'].map(h => allowHost(asPerson(alice)!, 'crm', h)));
-  assert.deepEqual(websitesOf(alice).crm.hosts.sort(), ['one.example.com', 'two.example.com']);
+  await Promise.all(['one.example.com', 'two.example.com'].map(h => addCatalogHost(asPerson(alice)!, 'crm', h)));
+  assert.deepEqual([...catalogSitesView().crm.hosts].sort(), ['one.example.com', 'two.example.com']);
 });
 
 test("an admin's internal exception is exact and shared: anyone signs in there, but still only admins allow another host", async () => {
-  const { addSite, allowHost, setSite } = await import('../src/browsers.ts'), { letIn } = await import('../src/connections.ts');
-  const alice = 'alice@demo.test', bob = 'bob@demo.test', carol = 'carol@demo.test', admin = { email: alice, role: 'admin' } as never, user = (email: string) => ({ email, role: 'user' }) as never;
+  const { addCatalogHost, addCatalogSite } = await import('../src/browsers.ts'), { letIn } = await import('../src/connections.ts');
+  const alice = 'alice@demo.test', bob = 'bob@demo.test', carol = 'carol@demo.test', admin = { email: alice, name: 'Alice', role: 'admin', groups: [] } as never, user = (email: string) => ({ email, name: email, role: 'user', groups: [] }) as never;
   sites({});
-  for (const p of [alice, bob, carol]) await addSite(p, 'intra', 'https://10.1.2.3/');
+  await addCatalogSite(admin, 'intra', { url: 'https://10.1.2.3/' });
   await assert.rejects(startSignIn(bob, 'intra', ''), /^Error: 10\.1\.2\.3 is at an internal address: a website reaches one only where an admin lets it$/);
-  await assert.rejects(allowHost(user(bob), 'intra', '10.9.8.7'), (e: { status: number }) => e.status === 403);
-  await assert.rejects(setSite(user(bob), 'intra', { internal: 'true' }), /^Error: internal: admins set it$/);
+  await assert.rejects(addCatalogHost(user(bob), 'intra', '10.9.8.7'), (e: { status: number }) => e.status === 403);
+  await assert.rejects(setCatalogSite(user(bob), 'intra', { internal: 'true' }), /admins manage deployment websites/);
 
-  // The admin lets their own website at it reach internal addresses: everyone's at it does too.
-  await setSite(admin, 'intra', { internal: 'true' });
+  // The admin lets the website reach internal addresses: everyone signs in there.
+  await setCatalogSite(admin, 'intra', { internal: 'true' });
   assert.deepEqual(Object.keys(letIn()), ['10.1.2.3']);
   for (const p of [bob, carol]) {
     await endSignIn(p, await startSignIn(p, 'intra', ''), false);
     assert.equal(opened.at(-1)!.site.open, true);
     assert.ok(opened.at(-1)!.site.hosts.includes('10.1.2.3'), `${p}'s sign-in reaches the approved exact internal host`);
     assert.ok(!opened.at(-1)!.site.hosts.includes('10.9.8.7'), 'not an unapproved internal host');
-    assert.ok(!('internal' in websitesOf(p).intra), 'nothing set on their website itself');
+    assert.ok(!('internal' in catalogSitesView().intra), 'nothing set on the website itself');
   }
 
-  await setSite(admin, 'intra', { internal: 'true' }, bob);
-
-  await allowHost(admin, 'intra', '10.9.8.7', admin.email, undefined, { confirmInternal: true });
-  await assert.rejects(allowHost(user(bob), 'intra', '10.9.8.7'), (e: { status: number }) => e.status === 403, 'shared internal reach is not permission for a person to allow hosts');
-  await allowHost(admin, 'intra', '10.9.8.7', bob);
-  assert.deepEqual(websitesOf(bob).intra.hosts, ['10.9.8.7']);
+  await addCatalogHost(admin, 'intra', '10.9.8.7', undefined, { confirmInternal: true });
+  await assert.rejects(addCatalogHost(user(bob), 'intra', '10.9.8.7'), (e: { status: number }) => e.status === 403, 'shared internal reach is not permission for a person to allow hosts');
+  assert.deepEqual(catalogSitesView().intra.hosts, ['10.9.8.7']);
   const acts = readFileSync(join(tmp, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(a => a.op === 'internal');
-  assert.deepEqual(acts.map(a => [a.by, a.person, a.site, a.hosts, a.let]), [[alice, alice, 'intra', ['10.1.2.3'], true], [alice, bob, 'intra', ['10.1.2.3'], true], [alice, alice, 'intra', ['10.9.8.7'], true]]);
+  assert.deepEqual(acts.map(a => [a.by, a.site, a.hosts, a.let]), [[alice, 'intra', ['10.1.2.3'], true], [alice, 'intra', ['10.9.8.7'], true]]);
 
   // An admin lets it no more: no one's website reaches those hosts until one lets them again.
-  await setSite(admin, 'intra', { internal: 'false' });
+  await setCatalogSite(admin, 'intra', { internal: 'false' });
   assert.deepEqual(Object.keys(letIn()), []);
   for (const p of [alice, bob, carol]) await assert.rejects(startSignIn(p, 'intra', ''), /is at an internal address/);
   sites({});
@@ -873,13 +869,13 @@ test('old website internal flags do not let browsers reach hosts absent from the
   }
 });
 
-test('setSite clears a website sign-in header and its sealed token when header is empty string', async () => {
-  const { personDir, seal } = await import('../src/logins.ts'), { setSite } = await import('../src/browsers.ts');
+test('setCatalogSite clears a website sign-in header and its sealed token when header is empty string', async () => {
+  const { personDir, seal } = await import('../src/logins.ts');
   sites({ crm: { url: 'https://crm.example.com', hosts: [], writeback: true, header: 'x-bot-token' } });
   seal(alice, 'web:crm.header', 'secret-token');
   assert.equal(existsSync(join(personDir(alice), 'web:crm.header.sealed')), true);
-  await setSite(asPerson(alice)!, 'crm', { header: '' });
-  assert.equal(websitesOf(alice).crm.header, undefined);
+  await setCatalogSite(asPerson(alice)!, 'crm', { header: '' });
+  assert.equal(catalogSitesView().crm.header, undefined);
   assert.equal(existsSync(join(personDir(alice), 'web:crm.header.sealed')), false);
 });
 
@@ -1040,11 +1036,11 @@ test('revoking a shared internal exception closes open sign-ins for that startin
 });
 
 test('removing an internal host drops it from website hosts and closes open run browsers', async () => {
-  const { allowHost, revokeInternalHosts, setSite } = await import('../src/browsers.ts'), { setLetIn } = await import('../src/connections.ts');
+  const { addCatalogHost, revokeInternalHosts } = await import('../src/browsers.ts'), { setLetIn } = await import('../src/connections.ts');
   const admin = asPerson(alice)!;
   sites({ intra: { url: 'https://10.1.2.3/', hosts: [], writeback: false } });
-  await setSite(admin, 'intra', { internal: true });
-  await allowHost(admin, 'intra', '10.9.8.7', admin.email, undefined, { confirmInternal: true });
+  await setCatalogSite(admin, 'intra', { internal: true });
+  await addCatalogHost(admin, 'intra', '10.9.8.7', undefined, { confirmInternal: true });
   writeJson('grants.json', { ...everyone, gi: { person: alice, site: 'intra', workspace: 'w', reason: '', at: '', state: 'approved' } });
   saveLogin(alice, website('intra', 'Intra'), JSON.stringify(state('intra-cookie')));
 
@@ -1058,9 +1054,9 @@ test('removing an internal host drops it from website hosts and closes open run 
   await revokeInternalHosts(['10.9.8.7']);
   await run.closeUnlent();
   assert.equal(run.bySite.size, 0, 'open browser closed when an allowed internal host was revoked');
-  assert.deepEqual(websitesOf(alice).intra.hosts, []);
+  assert.deepEqual(catalogSitesView().intra.hosts, []);
 
-  await setSite(admin, 'intra', { internal: false });
+  await setCatalogSite(admin, 'intra', { internal: false });
   await run.closeUnlent();
   await run.browser('intra');
   assert.deepEqual(opened.at(-1)!.site.hosts, ['10.1.2.3']);

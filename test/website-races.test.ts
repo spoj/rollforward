@@ -47,7 +47,9 @@ const service = createServer(async (req, res) => {
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: base, RF_BROWSER_KEY: 'browser-key', RF_PUBLIC_URL: 'https://rf.company.test' });
-const { addSite, allowHost, changeWebsite, endSignIn, removeHost, removeSite, revokeInternalHosts, setSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { addCatalogHost, addCatalogSite, catalogSitesView, endSignIn, removeCatalogHost, revokeInternalHosts, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const admin: Me = { email: 'admin@company.test', name: 'Admin', role: 'admin', groups: [] };
+const owner: Me = { email, name: 'Alice', role: 'user', groups: [] };
 const { letIn, setLetIn } = await import('../src/connections.ts');
 const { logins, personDir, saveLogin, seal, secret } = await import('../src/logins.ts');
 after(async () => { await new Promise<void>(ok => service.close(() => ok())); });
@@ -71,7 +73,7 @@ function pause(t: TestContext, path: string) {
   t.after(() => pending.release.resolve());
   return pending;
 }
-const portal = () => addSite(email, 'portal', url, 'x-bot-token');
+const portal = () => addCatalogSite(admin, 'portal', { url, header: 'x-bot-token' });
 function oldLogin() {
   saveLogin(email, { id: 'web:portal', kind: 'website', name: 'portal', since: '2026-01-01T00:00:00Z', offers: [{ id: 'web:portal', name: 'portal' }] }, JSON.stringify({ cookies: [{ domain: 'vendor.review.test', value: 'original' }], origins: [] }));
   seal(email, 'web:portal.header', 'original-token');
@@ -84,11 +86,11 @@ for (const saving of [false, true]) test(`clearing a header prevents an open sig
   const pending = saving ? pause(t, `DELETE /sessions/${id}`) : undefined;
   const saved = pending ? assert.rejects(endSignIn(email, id, true), { status: 410 }) : undefined;
   if (pending) await pending.seen.promise;
-  await setSite({ email, name: 'Alice', role: 'user', groups: [] }, 'portal', { header: '' });
+  await setCatalogSite(admin, 'portal', { header: '' });
   assert.equal(existsSync(join(personDir(email), 'web:portal.header.sealed')), false);
   pending?.release.resolve();
   if (saved) await saved;
-  else await assert.rejects(endSignIn(email, id, true), { status: 410 });
+  else await assert.rejects(endSignIn(email, id, true), { status: 404 });
   assert.equal(existsSync(join(personDir(email), 'web:portal.header.sealed')), false);
   assert.equal(JSON.parse(secret(email, 'web:portal')).cookies[0].value, 'original');
 });
@@ -131,49 +133,48 @@ test('an older browser opening cannot become current after a newer sign-in saves
   assert.deepEqual(JSON.parse(secret(email, 'web:portal.header')), { header: 'x-bot-token', value: 'second-token' });
 });
 
-test('replacing a website during close prevents its old sign-in from saving onto the replacement', { timeout: 5000 }, async t => {
+test('archiving or replacing a website during close prevents its old sign-in from saving', { timeout: 5000 }, async t => {
   await portal();
   const id = await startSignIn(email, 'portal', 'old-token'), pending = pause(t, `DELETE /sessions/${id}`);
   const saving = assert.rejects(endSignIn(email, id, true), { status: 410 });
   await pending.seen.promise;
-  removeSite(email, 'portal');
-  await addSite(email, 'portal', 'https://general.review.test/');
-  const replacement = websitesOf(email).portal;
+  await setCatalogSite(admin, 'portal', { status: 'archived' });
+  await setCatalogSite(admin, 'portal', { status: 'active' });
+  const replacement = catalogSitesView().portal;
   pending.release.resolve();
   await saving;
-  assert.deepEqual(websitesOf(email).portal, replacement);
+  assert.deepEqual(catalogSitesView().portal, replacement);
   assert.deepEqual(logins(email), []);
   assert.equal(existsSync(join(personDir(email), 'web:portal.header.sealed')), false);
 });
 
 test('concurrent route change or website replacement rejects pending internal and allow updates', async t => {
-  const admin: Me = { email: 'admin@company.test', name: 'Admin', role: 'admin', groups: [] };
-  const owner: Me = { email, name: 'Alice', role: 'user', groups: [] };
   const prevTunnel = process.env.RF_TUNNEL_URL;
   process.env.RF_TUNNEL_URL = base;
   t.after(() => { if (prevTunnel === undefined) delete process.env.RF_TUNNEL_URL; else process.env.RF_TUNNEL_URL = prevTunnel; });
   writeJson('vpns.json', { corp: { type: 'fortinet', gateway: 'vpn.company.test:443' } });
-  writeJson('capabilities.json', { vpn: [email] });
-  await addSite(email, 'intra', 'https://10.9.8.7/');
-  // Route switches to VPN during setSite internal approval: must fail 409 and never enroll 10.9.8.7 in global internal.json
+  writeJson('capabilities.json', { vpn: [email, admin.email] });
+  await addCatalogSite(admin, 'intra', { url: 'https://10.9.8.7/' });
+  // Route switches to VPN during setCatalogSite internal approval: must fail 409 and never enroll 10.9.8.7 in global internal.json
   const reroutes: Promise<void>[] = [];
-  await assert.rejects(setSite(admin, 'intra', { internal: true }, email, () => {
-    reroutes.push(setSite(owner, 'intra', { via: 'corp' }, email));
+  await assert.rejects(setCatalogSite(admin, 'intra', { internal: true }, () => {
+    reroutes.push(setCatalogSite(admin, 'intra', { via: 'corp' }));
   }), { status: 409 });
   await Promise.all(reroutes);
   assert.equal(Boolean(letIn()['10.9.8.7']), false, 'switched-to-VPN website must not enroll its host in global internal.json');
 
   const replaceSite = (newUrl: string) => {
-    removeSite(email, 'portal');
-    writeFileSync(join(personDir(email), 'websites.json'), JSON.stringify({ portal: { url: newUrl, hosts: [], writeback: true, added: new Date(Date.now() + 1000).toISOString() } }));
+    const all = { ...catalogSitesView() };
+    all.portal = { ...all.portal, url: newUrl, hosts: [], added: new Date(Date.now() + 1000).toISOString(), generation: (all.portal.generation ?? 0) + 1 };
+    writeJson('websites.json', { version: 1, sites: all });
   };
-  // Website removed and recreated during allowHost: replacement must not inherit decisions meant for the original
+  // Website replaced during addCatalogHost: replacement must not inherit decisions meant for the original
   await portal();
-  await assert.rejects(allowHost(admin, 'portal', 'files.example.net', email, () => replaceSite('https://other.review.test/')), { status: 409 });
-  assert.deepEqual(websitesOf(email).portal.hosts, []);
+  await assert.rejects(addCatalogHost(admin, 'portal', 'files.example.net', () => replaceSite('https://other.review.test/')), { status: 409 });
+  assert.deepEqual(catalogSitesView().portal.hosts, []);
 
   // Internal revocation during in-flight startSignIn POST /sessions closes the session and rejects sign-in
-  await addSite(email, 'intrasign', 'https://10.9.8.13/');
+  await addCatalogSite(admin, 'intrasign', { url: 'https://10.9.8.13/' });
   setLetIn(['10.9.8.13'], admin.email, true);
   const opening = pause(t, 'POST /sessions');
   const starting = assert.rejects(startSignIn(email, 'intrasign', ''), { status: 409 });
@@ -183,57 +184,60 @@ test('concurrent route change or website replacement rejects pending internal an
   opening.release.resolve();
   await starting;
 
-  // Concurrent addSite for the same name must not let the second overwrite the first
-  const [r1, r2] = await Promise.allSettled([addSite(email, 'dup', 'https://first.review.test/'), addSite(email, 'dup', 'https://second.review.test/')]);
+  // Concurrent addCatalogSite for the same name must not let the second overwrite the first
+  const [r1, r2] = await Promise.allSettled([addCatalogSite(admin, 'dup', { url: 'https://first.review.test/' }), addCatalogSite(admin, 'dup', { url: 'https://second.review.test/' })]);
   assert.deepEqual([r1.status, r2.status].sort(), ['fulfilled', 'rejected']);
   assert.equal((r1.status === 'rejected' ? r1.reason : (r2 as PromiseRejectedResult).reason).status, 409);
-  assert.equal(websitesOf(email).dup.url, 'https://first.review.test/');
+  assert.equal(catalogSitesView().dup.url, 'https://first.review.test/');
 
-  // Revoking an internal host closes matching live sign-ins (even when another user's websites.json is corrupt) and leaves unrelated sign-ins open
-  await addSite(email, 'intralive', 'https://10.9.8.17/');
+  // Revoking an internal host closes matching live sign-ins and drops the host from catalog websites while leaving unrelated sign-ins open
+  await addCatalogSite(admin, 'intralive', { url: 'https://10.9.8.17/' });
   setLetIn(['10.9.8.17'], admin.email, true);
   const liveId = await startSignIn(email, 'intralive', '');
   hostPuts.length = 0;
   sessionDeletes.length = 0;
-  await allowHost(admin, 'intralive', '10.9.8.18', email, undefined, { confirmInternal: true });
-  assert.equal(hostPuts.filter(p => p.path === `/sessions/${liveId}/hosts`).length, 0, 'allowHost does not push hosts to open sign-in sessions');
+  await addCatalogHost(admin, 'intralive', '10.9.8.18', undefined, { confirmInternal: true });
+  assert.equal(hostPuts.filter(p => p.path === `/sessions/${liveId}/hosts`).length, 0, 'addCatalogHost does not push hosts to open sign-in sessions');
   const corruptDir = personDir('corrupt@company.test');
   mkdirSync(corruptDir, { recursive: true });
   writeFileSync(join(corruptDir, 'websites.json'), '{not-json');
   setLetIn(['10.9.8.18'], admin.email, false);
-  await assert.rejects(revokeInternalHosts(['10.9.8.18']), SyntaxError);
+  await revokeInternalHosts(['10.9.8.18']);
   assert.equal(sessionDeletes.includes(`/sessions/${liveId}`), true, 'revoking an internal host closes the matching sign-in');
+  assert.deepEqual(catalogSitesView().intralive.hosts, [], 'revoked internal host is stripped from catalog site');
 
   // Removing a website host closes its sign-in and omits it from a subsequent startSignIn POST /sessions
-  await addSite(email, 'intrapre', 'https://10.9.8.19/');
+  await addCatalogSite(admin, 'intrapre', { url: 'https://10.9.8.19/' });
   setLetIn(['10.9.8.19', '10.9.8.20'], admin.email, true);
-  changeWebsite(email, 'intrapre', { hosts: ['10.9.8.20'] });
+  await addCatalogHost(admin, 'intrapre', '10.9.8.20');
   const prevId = await startSignIn(email, 'intrapre', '');
   sessionPosts.length = 0;
   const closingPrev = pause(t, `DELETE /sessions/${prevId}`);
-  const reopening = startSignIn(email, 'intrapre', '');
+  const reopening = assert.rejects(startSignIn(email, 'intrapre', ''), { status: 409 });
   await closingPrev.seen.promise;
   let removedMutated = 0;
-  await removeHost(email, 'intrapre', '10.9.8.20', () => { removedMutated++; });
-  assert.equal(removedMutated, 1, 'valid removeHost reports mutation for cleanup');
+  await removeCatalogHost(admin, 'intrapre', '10.9.8.20', () => { removedMutated++; });
+  assert.equal(removedMutated, 1, 'valid removeCatalogHost reports mutation for cleanup');
   closingPrev.release.resolve();
-  const reopenedId = await reopening;
+  await reopening;
+  assert.equal(sessionPosts.length, 0, 'host removal mid-reopen supersedes the in-flight startSignIn without posting stale hosts');
+  const reopenedId = await startSignIn(email, 'intrapre', '');
   assert.equal(sessionPosts.length, 1);
-  assert.deepEqual(sessionPosts[0], { hosts: ['10.9.8.19'], start_url: 'https://10.9.8.19/' }, 'POST /sessions reads fresh hosts after awaiting previous session closure');
+  assert.deepEqual(sessionPosts[0], { hosts: ['10.9.8.19'], start_url: 'https://10.9.8.19/' }, 'next startSignIn reads fresh hosts without the removed host');
   await endSignIn(email, reopenedId, false);
 
-  // Rejected setSite / removeHost do not trigger cleanup callback, while persisted internal revocation still does
+  // Rejected setCatalogSite / removeCatalogHost do not trigger cleanup callback, while persisted internal revocation still does
   let mutatedCount = 0;
-  await assert.rejects(setSite(owner, 'intrapre', { internal: false }, email, undefined, () => { mutatedCount++; }), { status: 403 });
-  await assert.rejects(removeHost(email, 'intrapre', 'absent.example.test', () => { mutatedCount++; }), { status: 404 });
+  await assert.rejects(setCatalogSite(owner, 'intrapre', { internal: false }, undefined, () => { mutatedCount++; }), { status: 403 });
+  await assert.rejects(removeCatalogHost(admin, 'intrapre', 'absent.example.test', () => { mutatedCount++; }), { status: 404 });
   assert.equal(mutatedCount, 0, 'rejected mutations must not trigger server-wide closeUnlent');
-  await assert.rejects(setSite(admin, 'intrapre', { internal: false }, email, undefined, () => { mutatedCount++; }), SyntaxError);
-  assert.equal(mutatedCount, 1, 'persisted internal revocation still triggers cleanup even when sibling websites.json is corrupt');
+  await setCatalogSite(admin, 'intrapre', { internal: false }, undefined, () => { mutatedCount++; });
+  assert.equal(mutatedCount, 1, 'persisted internal revocation triggers cleanup even when legacy per-person websites.json is corrupt');
   rmSync(corruptDir, { recursive: true, force: true });
 
   // Revoking one internal host only closes sign-ins that hold that host, never touching unrelated live sign-ins
-  await addSite(email, 'sitea', 'https://10.9.8.23/');
-  await addSite(email, 'siteb', 'https://10.9.8.24/');
+  await addCatalogSite(admin, 'sitea', { url: 'https://10.9.8.23/' });
+  await addCatalogSite(admin, 'siteb', { url: 'https://10.9.8.24/' });
   setLetIn(['10.9.8.23', '10.9.8.24'], admin.email, true);
   const idA = await startSignIn(email, 'sitea', '');
   const idB = await startSignIn(email, 'siteb', '');

@@ -26,7 +26,7 @@ const browser = createServer(async (req, res) => {
   serviceAuth.push(`browser ${req.headers.authorization}`);
   const u = new URL(req.url!, 'http://browser.test'), parts = u.pathname.split('/'), id = parts[2];
   const send = (data: unknown, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
-  if (u.pathname === '/capabilities') return void send({ version: '0.3.1', auditV2: 2, seal: true, activity: true });
+  if (u.pathname === '/capabilities') return void send({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true });
   if (u.pathname === '/blocked') return void send(Object.fromEntries(u.searchParams.getAll('host').map(h => [h, false])));
   if (u.pathname === '/sessions' && req.method === 'GET') return void send([...sessions.keys()].map(id => ({ id })));
   if (u.pathname === '/sessions' && req.method === 'POST') {
@@ -318,15 +318,15 @@ test('a down or idle-deleted remote tunnel is not connected and never advertised
   assert.equal((await json('/vpns')).find((v: any) => v.name === 'client').connected, false);
 });
 
-test('website via settings require explicit capability to set, not to clear, which admins do for others too, survive other changes, and are disclosed to noncap grant owners', async () => {
+test('website via settings require admin + explicit capability to set, not to clear, survive other changes, and are disclosed to noncap grant owners', async () => {
   await connectVpn('client', bob);
-  assert.equal((await call('POST', '/logins/sites', { name: 'portal', url: 'https://accounts.client.example.org/login' }, bob)).status, 200);
-  assert.equal((await call('POST', '/logins/sites', { name: 'portal', url: 'https://accounts.client.example.org/login' }, second)).status, 200);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: 'client' }, second)).status, 403, 'admin without opt-in cannot select a VPN');
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: 'not-defined' }, bob)).status, 404);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: 3 }, bob)).status, 400);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: 'client' }, bob)).status, 200);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { every: '5m', writeback: false }, bob)).status, 200);
+  assert.equal((await call('POST', '/websites', { name: 'portal', url: 'https://accounts.client.example.org/login' }, bob)).status, 403, 'non-admins cannot add deployment websites');
+  assert.equal((await call('POST', '/websites', { name: 'portal', url: 'https://accounts.client.example.org/login' }, second)).status, 200);
+  assert.equal((await call('PATCH', '/websites/portal', { via: 'client' }, second)).status, 403, 'admin without opt-in cannot select a VPN');
+  assert.equal((await call('PATCH', '/websites/portal', { via: 'not-defined' }, admin)).status, 404);
+  assert.equal((await call('PATCH', '/websites/portal', { via: 3 }, admin)).status, 400);
+  assert.equal((await call('PATCH', '/websites/portal', { via: 'client' }, admin)).status, 200);
+  assert.equal((await call('PATCH', '/websites/portal', { every: '5m', writeback: false }, admin)).status, 200);
   assert.equal((await json('/logins/sites', bob)).portal.via, 'client');
   const { id } = await (await call('POST', '/logins/web/portal', {}, bob)).json();
   const via = opened.at(-1)!.site.via;
@@ -345,19 +345,14 @@ test('website via settings require explicit capability to set, not to clear, whi
   assert.equal(card.via, 'client');
   assert.match(card.description, /VPN/);
   assert.match(card.description, /client/);
-  await grant([ADMIN, GROUP]);
-  assert.equal((await json('/me', bob)).can.includes('vpn'), false);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { every: '10m' }, bob)).status, 200, 'ordinary settings still work without VPN permission');
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: 'client' }, bob)).status, 403);
+  await grant([BOB, GROUP]);
+  assert.equal((await json('/me', admin)).can.includes('vpn'), false);
+  assert.equal((await call('PATCH', '/websites/portal', { every: '10m' }, admin)).status, 200, 'ordinary settings still work without VPN permission');
+  assert.equal((await call('PATCH', '/websites/portal', { via: 'client' }, admin)).status, 403);
   await grant();
   assert.equal((await json('/logins/sites', bob)).portal.via, 'client', 'unrelated changes did not clear the stored VPN');
-  await grant([ADMIN, GROUP]);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: '' }, bob)).status, 200, 'without the capability, a website left with a VPN is taken off it');
-  await grant();
-  assert.equal('via' in (await json('/logins/sites', bob)).portal, false);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: 'client' }, bob)).status, 200);
-  assert.equal((await call('PATCH', `/logins/sites/portal?person=${BOB}`, { via: 'client' }, second)).status, 403, "an admin doesn't set someone's VPN");
-  assert.equal((await call('PATCH', `/logins/sites/portal?person=${BOB}`, { via: '' }, second)).status, 200, 'but takes it off');
+  assert.equal((await call('PATCH', '/websites/portal', { via: 'client' }, second)).status, 403, 'admin without vpn cap cannot set via');
+  assert.equal((await call('PATCH', '/websites/portal', { via: '' }, second)).status, 200, 'but takes it off without needing vpn cap');
   assert.equal('via' in (await json('/logins/sites', bob)).portal, false);
 });
 
@@ -365,8 +360,8 @@ test('revoking VPN capability ends VPN-routed website sign-ins but leaves public
   await grant();
   assert.equal((await call('POST', '/vpns', { name: 'website-revoke', type: 'fortinet', gateway })).status, 200);
   await connectVpn('website-revoke', bob);
-  for (const name of ['vpn-revoke', 'public-stays']) assert.equal((await call('POST', '/logins/sites', { name, url: 'https://portal.customer.test/' }, bob)).status, 200);
-  assert.equal((await call('PATCH', '/logins/sites/vpn-revoke', { via: 'website-revoke' }, bob)).status, 200);
+  for (const name of ['vpn-revoke', 'public-stays']) assert.equal((await call('POST', '/websites', { name, url: 'https://portal.customer.test/' }, admin)).status, 200);
+  assert.equal((await call('PATCH', '/websites/vpn-revoke', { via: 'website-revoke' }, admin)).status, 200);
   const { id } = await (await call('POST', '/logins/web/vpn-revoke', {}, bob)).json();
   const { id: publicId } = await (await call('POST', '/logins/web/public-stays', {}, bob)).json();
   try {
@@ -379,7 +374,7 @@ test('revoking VPN capability ends VPN-routed website sign-ins but leaves public
     assert.equal((await call('GET', `/signins/${id}/view`, undefined, bob)).status, 404);
   } finally {
     await grant();
-    for (const name of ['vpn-revoke', 'public-stays']) await call('DELETE', `/logins/sites/${name}`, undefined, bob);
+    for (const name of ['vpn-revoke', 'public-stays']) await call('PATCH', `/websites/${name}`, { status: 'archived' }, admin);
     await call('DELETE', '/vpns/website-revoke');
   }
 });
@@ -447,9 +442,9 @@ test('without a tunnel service, explicit stored grants expose no VPN API, capabi
   assert.equal('vpn' in await json('/capabilities'), false);
   for (const [method, path] of [['GET', '/vpns'], ['POST', '/vpns'], ['DELETE', '/vpns/other'], ['POST', '/vpns/other/signins'], ['DELETE', '/vpns/other/connection']])
     assert.equal((await call(method, path, {})).status, 404, `${method} ${path}`);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: 'other' }, bob)).status, 403);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { via: '' }, bob)).status, 200, 'a website left with a VPN is taken off it');
-  assert.equal((await call('PATCH', '/logins/sites/portal', { every: '15m' }, bob)).status, 200);
+  assert.equal((await call('PATCH', '/websites/portal', { via: 'other' }, admin)).status, 403);
+  assert.equal((await call('PATCH', '/websites/portal', { via: '' }, admin)).status, 200, 'a website left with a VPN is taken off it');
+  assert.equal((await call('PATCH', '/websites/portal', { every: '15m' }, admin)).status, 200);
   assert.equal((await call('PUT', '/capabilities', { cap: 'vpn', people: [ADMIN] })).status, 200, 'admins can still bootstrap a grant before deployment');
 });
 

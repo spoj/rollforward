@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright';
 import { idp } from './idp.ts';
+import { writeCatalogFile } from './catalog-fixture.ts';
 
 // The page in a browser, on a copy of the test fixture: menus, names changed in place, settings that save as they change, and the page's
 // own dialogs, never the browser's.
@@ -1207,8 +1208,7 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   const rf = join(root, '.rf'), mine = join(rf, 'people', createHash('sha256').update('admin@demo.test').digest('hex').slice(0, 16));
   writeFileSync(join(rf, 'connections.json'), JSON.stringify({ graph: { type: 'graph' }, adb: { type: 'databricks' } }));
   mkdirSync(mine, { recursive: true });
-  const site = (url: string) => ({ url, hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' });
-  writeFileSync(join(mine, 'websites.json'), JSON.stringify({ portal: { ...site('https://portal.test/'), hosts: ['cdn.portal.test', 'sso.idp.test'], checks: { 'cdn.portal.test': { verdict: 'pass', why: 'Its CDN.' } } }, wiki: site('https://wiki.test/start') }));
+  writeCatalogFile(root, { portal: { url: 'https://portal.test/', hosts: ['cdn.portal.test', 'sso.idp.test'] }, wiki: { url: 'https://wiki.test/start', hosts: [] } });
   writeFileSync(join(mine, 'logins.json'), JSON.stringify([
     { id: 'm365', kind: 'm365', name: 'Microsoft 365', account: 'admin@demo.test', since: '2026-11-01T00:00:00Z', offers: [{ id: 'm365:onedrive', name: 'OneDrive' }, { id: 'm365:site:s1', name: 'SharePoint Reports' }] },
     { id: 'adb', kind: 'databricks', name: 'Databricks adb', since: '2026-11-01T00:00:00Z', offers: [{ id: 'adb:adb-1.azuredatabricks.net/wh1', name: 'Warehouse Finance, adb-1.azuredatabricks.net' }], expired: true },
@@ -1233,7 +1233,8 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   await page.click('#pv details[data-shown="web:portal"] > summary');
   assert.match(await page.locator('#pv details[data-shown="web:portal"]').innerText(), /https:\/\/portal\.test\/ · since .+, keepalive paused until workspace access is approved[\s\S]*Sign in again[\s\S]*Sign out/);
   await page.click('#pv details[data-shown="site-hosts:portal"] > summary');
-  assert.match(await page.locator('#pv details[data-shown="site-hosts:portal"]').innerText(), /Reaches cdn\.portal\.test[\s\S]*Remove/);
+  assert.match(await page.locator('#pv details[data-shown="site-hosts:portal"]').innerText(), /Reaches cdn\.portal\.test[\s\S]*Reaches sso\.idp\.test/);
+  assert.equal(await page.locator('#pv [data-act=host-remove], #pv [data-act=site-remove]').count(), 0, 'websites and hosts are admin-managed');
   // Signing in, those granted keepalive may tick it (defaulted checked if already kept alive), a week ahead clamped by 120s.
   const saved: unknown[] = [], routes = ['**/logins/web/portal', '**/signins/s1/view?drive', '**/signins/s1'];
   await page.route(routes[0], r => r.fulfill({ json: { id: 's1', expires: new Date(Date.now() + 600_000).toISOString() } }));
@@ -1247,42 +1248,23 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   assert.ok(d <= 0 && d > -240_000, JSON.stringify(saved));
   for (const url of routes) await page.unroute(url);
   await page.mouse.click(5, 5);
-  // A website of your own, by a name you choose, with the header its sign-in needs; removing one takes only your login to it and
-  // your grants for it.
+  // Deployment websites are admin-defined; signed-in users can add another account handle on a catalog site.
   const meBrowsers = (u: URL) => u.pathname === '/me';
   await page.route(meBrowsers, async r => r.fulfill({ json: { ...await (await r.fetch()).json(), browsers: true } }));
   await page.evaluate(() => { me.browsers = true; return openLogins(); });
-  await page.click('#pv details[data-shown=site-add] > summary');
-  assert.equal(await page.getAttribute('#pv #site-url', 'placeholder'), 'https://… portal address (not a logout link)');
-  await page.route('**/logins/sites', async r => {
-    if (r.request().method() === 'POST') return r.fulfill({ json: { site: 'bank' } });
-    const res = await r.fetch();
-    return r.fulfill({ json: { ...await res.json(), bank: { url: 'https://bank.test/login', hosts: [], header: 'x-bot-token' } } });
-  });
-  await page.fill('#pv #site-name', 'bank');
-  await page.fill('#pv #site-url', 'https://bank.test/login');
-  await page.click('#pv details[data-shown=site-add-adv] > summary');
-  await page.fill('#pv #site-header', 'x-bot-token');
-  const added = page.waitForRequest(r => r.url().endsWith('/logins/sites') && r.method() === 'POST');
-  await page.click('#pv [data-act=site-add]');
-  assert.deepEqual((await added).postDataJSON(), { name: 'bank', url: 'https://bank.test/login', header: 'x-bot-token' });
-  assert.equal(await page.locator('#pv details[data-shown="web:bank"]').getAttribute('open'), '', 'newly added website auto-expands');
-  await page.unroute('**/logins/sites');
-  await page.unroute(meBrowsers);
-  await page.click('#pv details[data-shown="web:wiki"] > summary');
-  await page.click('#pv [data-act=site-remove][data-id=wiki]');
-  assert.equal(await page.textContent('#ask p'), 'Your login to it and your grants for it go too.');
-  await page.click('#ask button:text-is("Remove")');
-  await page.waitForSelector('#pv [data-act=site-remove][data-id=wiki]', { state: 'detached' });
-  // Each of its other hosts can be removed by its person, and only an admin can allow it again.
+  assert.equal(await page.locator('#pv details[data-shown=site-add], #site-name').count(), 0, 'users never see Add website in Logins');
   await page.click('#pv details[data-shown="web:portal"] > summary');
-  await page.click('#pv details[data-shown="site-hosts:portal"] > summary');
-  await page.click('#pv [data-act=host-remove][data-host="cdn.portal.test"]');
-  assert.equal(await page.textContent('#ask p'), "portal's runs will no longer reach it. Only an admin can allow it again.");
-  await page.click('#ask button:text-is("Remove")');
-  await page.waitForSelector('#pv [data-act=host-remove][data-host="cdn.portal.test"]', { state: 'detached' });
-  const portal = JSON.parse(readFileSync(join(mine, 'websites.json'), 'utf8')).portal;
-  assert.deepEqual(portal.hosts, ['sso.idp.test']);
+  await page.click('#pv details[data-shown="site-acct:portal"] > summary');
+  await page.fill('#pv #acct-portal', 'portal-hk');
+  const acctReq = page.waitForRequest(r => r.url().endsWith('/logins/web/portal') && r.method() === 'POST');
+  await page.route('**/logins/web/portal', r => r.fulfill({ json: { id: 's2', expires: new Date(Date.now() + 600_000).toISOString() } }));
+  await page.route('**/signins/s2/view?drive', r => r.fulfill({ contentType: 'text/html', body: 'live' }));
+  await page.route('**/signins/s2', r => r.fulfill({ body: 'ok' }));
+  await page.click('#pv details[data-shown="site-acct:portal"] [data-act=web-signin][data-acct="1"]');
+  assert.deepEqual((await acctReq).postDataJSON(), { header: '', handle: 'portal-hk' });
+  await page.click('#pv [data-act=unpv]');
+  for (const url of ['**/logins/web/portal', '**/signins/s2/view?drive', '**/signins/s2']) await page.unroute(url);
+  await page.unroute(meBrowsers);
   await page.mouse.click(5, 5);
 
   await page.evaluate(() => openStart('New task: series credentials', 'Start', () => {}, '', ['m365:onedrive', 'adb:adb-1.azuredatabricks.net/wh1']));
@@ -1299,7 +1281,7 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   await page.mouse.click(5, 5);
   rmSync(join(rf, 'connections.json'));
   rmSync(join(mine, 'logins.json'));
-  rmSync(join(mine, 'websites.json'));
+  rmSync(join(rf, 'websites.json'));
 });
 
 test('the sign-in countdown expires locally, removes the live browser, disables Save login and never polls refused hosts', async t => {
@@ -1329,9 +1311,8 @@ test('the sign-in countdown expires locally, removes the live browser, disables 
 });
 
 test('legacy grant records stay readable without inventing usage, and approval no longer promises any hosts', async () => {
-  const rf = join(root, '.rf'), bob = 'bob@demo.test', his = join(rf, 'people', createHash('sha256').update(bob).digest('hex').slice(0, 16));
-  mkdirSync(his, { recursive: true });
-  writeFileSync(join(his, 'websites.json'), JSON.stringify({ gg: { url: 'https://gg.test/start', hosts: ['sso.gg.test'], writeback: true, added: '2026-11-01T00:00:00Z' } }));
+  const rf = join(root, '.rf'), bob = 'bob@demo.test';
+  writeCatalogFile(root, { gg: { url: 'https://gg.test/start', hosts: ['sso.gg.test'] } });
   writeFileSync(join(rf, 'grants.json'), JSON.stringify({ g1: { workspace: '1b3031035ff6', person: bob, site: 'gg', reason: 'For the weekly pull', at: '2026-11-02T00:00:00Z', state: 'pending',
     check: { risk: 'low', flags: [], summary: 'A ledger.', title: 'GG', hosts: ['sso.gg.test'], same: 'portal' } } }));
   await page.reload();
@@ -1351,7 +1332,7 @@ test('legacy grant records stay readable without inventing usage, and approval n
   assert.doesNotMatch(detail, /Approving lets it reach|, also sso\.gg\.test/, 'hosts are no longer part of the grant decision');
   await page.mouse.click(5, 5);
   rmSync(join(rf, 'grants.json'));
-  rmSync(join(his, 'websites.json'));
+  rmSync(join(rf, 'websites.json'));
 });
 
 test('Waiting on you stays scrolled where its reader left it as live updates redraw it, and opens again at its top', async t => {
@@ -2070,13 +2051,12 @@ test('a service connects with one click and no sign-in, then offers the admin\'s
 
 test("website permissions are asked only in Logins, linked from series ticks without losing a comment or whole-series credential draft", async t => {
   const rf = join(root, '.rf'), mine = join(rf, 'people', createHash('sha256').update('admin@demo.test').digest('hex').slice(0, 16)), since = new Date().toISOString();
-  const site = (url: string) => ({ url, hosts: [], writeback: true, added: since, profile: { what: 'A company ledger.', category: 'company', risk: 'low', flags: [] } });
   const login = (name: string, expired = false) => ({ id: `web:${name}`, kind: 'website', name, since, offers: [{ id: `web:${name}`, name }], ...(expired && { expired }) });
   mkdirSync(mine, { recursive: true });
-  writeFileSync(join(mine, 'websites.json'), JSON.stringify({ ledger: site('https://ledger.test/'), bank: site('https://bank.test/'), erp: site('https://erp.test/') }));
+  writeCatalogFile(root, { ledger: { url: 'https://ledger.test/', hosts: [] }, bank: { url: 'https://bank.test/', hosts: [] }, erp: { url: 'https://erp.test/', hosts: [] } });
   writeFileSync(join(mine, 'logins.json'), JSON.stringify([login('ledger'), login('bank'), login('erp', true)]));
   t.after(async () => {
-    for (const f of [join(mine, 'logins.json'), join(mine, 'websites.json'), join(rf, 'grants.json')]) rmSync(f, { force: true });
+    for (const f of [join(mine, 'logins.json'), join(rf, 'websites.json'), join(rf, 'grants.json')]) rmSync(f, { force: true });
     await page.keyboard.press('Escape');
     await page.evaluate(() => refresh());
   });

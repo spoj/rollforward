@@ -8,6 +8,7 @@ import { createInstance, openStore } from '../src/store.ts';
 import { authority } from '../src/logins.ts';
 import { saveSeriesSettings } from '../src/series.ts';
 import { changes, initSystem, saveTree, writeJson } from '../src/system.ts';
+import { seedCatalogSites, type PartialCatalogSite } from './catalog-fixture.ts';
 
 const USER = 'alice@demo.test';
 const tmp = mkdtempSync(join(tmpdir(), 'rf-def-browsers-'));
@@ -24,7 +25,7 @@ let deleteEntered: PromiseWithResolvers<void> | undefined;
 const browserSvc = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://b.test');
   if (req.method === 'GET' && u.pathname === '/capabilities') {
-    return res.writeHead(200).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+    return res.writeHead(200).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   }
   if (req.method === 'PUT' && u.pathname.endsWith('/hosts')) {
     if (putHostsError) return res.writeHead(503).end('{"error":"hosts update failed"}');
@@ -85,16 +86,15 @@ upsertUser(USER, { role: 'admin' });
 const { personDir, saveLogin, secret } = await import('../src/logins.ts');
 const { setConnection, setLetIn } = await import('../src/connections.ts');
 const { ask, decide } = await import('../src/grants.ts');
-const { Browsers, changeWebsite, endSignIn, isSignIn, revokeInternalHosts, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { Browsers, catalogSitesView, endSignIn, isSignIn, revokeInternalHosts, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
 
 after(() => {
   browserSvc.close();
   rmSync(tmp, { recursive: true, force: true });
 });
 
-function writeSites(email: string, all: Record<string, object>) {
-  mkdirSync(personDir(email), { recursive: true });
-  writeFileSync(join(personDir(email), 'websites.json'), JSON.stringify(all, null, 1));
+function writeSites(_email: string, all: Record<string, PartialCatalogSite>) {
+  seedCatalogSites(all);
 }
 
 test('endSignIn and run browser close handle unparseable request URLs in browser proxy logs without throwing', async () => {
@@ -129,27 +129,24 @@ test('endSignIn and run browser close handle unparseable request URLs in browser
   ];
   await (br as any).browser('portal');
   await br.close();
-  assert.deepEqual(websitesOf(USER).portal.hosts, [], 'run close never auto-widens hosts');
+  assert.deepEqual(catalogSitesView().portal.hosts, [], 'run close never auto-widens hosts');
 });
 
-test('revokeInternalHosts strips revoked internal hosts from websites.json folders of unlogged-in bootstrap admins', async () => {
-  const bootstrapAdmin = 'bootstrap-admin@demo.test';
+test('revokeInternalHosts strips revoked internal hosts from deployment catalog websites', async () => {
   setLetIn(['sso.internal.test'], USER, true);
-  writeSites(bootstrapAdmin, {
+  writeSites(USER, {
     erp: {
       url: 'https://erp.vendor.com/',
       hosts: ['sso.internal.test'],
       writeback: true,
       added: '2026-11-15T00:00:00Z',
-      checks: { 'sso.internal.test': { verdict: 'pass', why: 'An admin allowed this internal host.' } },
     },
   });
   setLetIn(['sso.internal.test'], USER, false);
   await revokeInternalHosts(['sso.internal.test']);
-  const afterSite = websitesOf(bootstrapAdmin).erp;
-  assert.deepEqual(afterSite.hosts, []);
+  assert.deepEqual(catalogSitesView().erp.hosts, []);
 
-  // Concurrent website change while DELETE /sessions/:id is in flight must not be overwritten by stale websites.json snapshot
+  // Concurrent website change while DELETE /sessions/:id is in flight must not be overwritten by stale catalog snapshot
   setLetIn(['intra.internal.test'], USER, true);
   writeSites(USER, {
     intranet: {
@@ -157,7 +154,6 @@ test('revokeInternalHosts strips revoked internal hosts from websites.json folde
       hosts: ['intra.internal.test'],
       writeback: true,
       added: '2026-11-15T00:00:00Z',
-      checks: { 'intra.internal.test': { verdict: 'pass', why: 'An admin allowed this internal host.' } },
     },
     sibling: {
       url: 'https://sibling.vendor.com/',
@@ -174,14 +170,14 @@ test('revokeInternalHosts strips revoked internal hosts from websites.json folde
   setLetIn(['intra.internal.test'], USER, false);
   const revoking = revokeInternalHosts(['intra.internal.test']);
   await deleteEntered.promise;
-  changeWebsite(USER, 'sibling', { writeback: false, hosts: ['extra.vendor.com'] });
+  await setCatalogSite({ email: USER, name: 'Alice', role: 'admin', groups: [] }, 'sibling', { writeback: false, hosts: ['extra.vendor.com'] });
   deleteGate.resolve();
   await revoking;
   deleteGate = undefined;
   deleteEntered = undefined;
   assert.equal(isSignIn(USER, openId), false, 'sign-in closed on internal host revocation');
 
-  const userSites = websitesOf(USER);
+  const userSites = catalogSitesView();
   assert.deepEqual(userSites.intranet.hosts, []);
   assert.equal(userSites.sibling.writeback, false);
   assert.deepEqual(userSites.sibling.hosts, ['extra.vendor.com']);

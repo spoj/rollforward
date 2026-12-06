@@ -46,7 +46,7 @@ const sessionStartHosts = new Map<string, string>();
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser');
   const blocked = refused.map(url => ({ method: 'GET', url, status: 403, blocked: 'host not on the list' })), log = [...browserLog, ...blocked];
-  if (req.method === 'GET' && u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (req.method === 'GET' && u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   if (req.method === 'GET' && u.pathname === '/blocked') return void res.end('{}');
   if (req.method === 'POST' && u.pathname === '/sessions') {
     const opened = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
@@ -1230,8 +1230,8 @@ const upgrade = (path: string, cookie: string, origin = base) => new Promise<str
 
 test("whoever sees an instance watches its run's browser live from the page, the person whose login it's in alone taking control of it, and its owner's Stop browser interrupts the run, closing it, which a member who only sees it may not", async () => {
   const carol = await login('carol@demo.test');
-  assert.equal((await call('POST', '/logins/sites', { name: 'portal', url: 'https://portal.example.com/' })).status, 200);
-  assert.equal((await call('PATCH', '/logins/sites/portal', { writeback: false })).status, 200);
+  assert.equal((await call('POST', '/websites', { name: 'portal', url: 'https://portal.example.com/' })).status, 200);
+  assert.equal((await call('PATCH', '/websites/portal', { writeback: false })).status, 200);
   const { id: signIn } = await (await call('POST', '/logins/web/portal', {})).json();
   assert.match(await upgrade(`/signins/${signIn}/view/drive`, admin), /service got \/sessions\/b1\/view\/drive$/, 'a sign-in is its person\'s to drive');
   assert.match(await upgrade(`/signins/${signIn}/view/drive`, admin, 'https://evil.example.com'), /^HTTP\/1.1 404/, "only from the server's own pages");
@@ -1266,7 +1266,7 @@ test("whoever sees an instance watches its run's browser live from the page, the
 test("someone watching a run's browser live is cut off once they may no longer see its instance", async t => {
   holdView = true;
   t.after(() => { holdView = false; });
-  assert.equal((await call('POST', '/logins/sites', { name: 'watched', url: 'https://portal.example.com/' })).status, 200);
+  assert.equal((await call('POST', '/websites', { name: 'watched', url: 'https://portal.example.com/' })).status, 200);
   const { id: signIn } = await (await call('POST', '/logins/web/watched', {})).json();
   assert.equal((await call('POST', `/signins/${signIn}`)).status, 200);
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Watched' })).json();
@@ -1292,13 +1292,13 @@ test("someone watching a run's browser live is cut off once they may no longer s
   }
 });
 
-test('unticking, removing, signing out or revoking a website closes a going run\'s browser and its open CDP pipe', async t => {
+test('unticking, archiving, signing out or revoking a website closes a going run\'s browser and its open CDP pipe', async t => {
   holdCdp = true;
   t.after(() => { holdCdp = false; });
   const { id: workspace } = await (await call('POST', '/api/workspaces', { name: 'Browser lending' })).json();
-  for (const stop of ['untick', 'remove', 'signout', 'revoke']) await t.test(stop, async () => {
+  for (const stop of ['untick', 'archive', 'signout', 'revoke']) await t.test(stop, async () => {
     const site = `lent-${stop}`;
-    assert.equal((await call('POST', '/logins/sites', { name: site, url: 'https://portal.example.com/' })).status, 200);
+    assert.equal((await call('POST', '/websites', { name: site, url: 'https://portal.example.com/' })).status, 200);
     const { id: signIn } = await (await call('POST', `/logins/web/${site}`, {})).json();
     assert.equal((await call('POST', `/signins/${signIn}`)).status, 200);
     const { id: grant, state } = await (await call('POST', '/grants', { site, workspace, reason: 'portal pulls' })).json();
@@ -1310,13 +1310,16 @@ test('unticking, removing, signing out or revoking a website closes a going run\
     try {
       await until('the CDP pipe open', () => cdpOpened > opened);
       const response = stop === 'untick' ? await call('PUT', `/api/series/${series}/credentials`, { logins: [], autonomous: false })
-        : await call('DELETE', stop === 'remove' ? `/logins/sites/${site}` : stop === 'signout' ? `/logins/web:${site}` : `/grants/${grant}`);
+        : stop === 'archive' ? await call('PATCH', `/websites/${site}`, { status: 'archived' })
+        : await call('DELETE', stop === 'signout' ? `/logins/web:${site}` : `/grants/${grant}`);
       assert.equal(response.status, 200);
-      await runs(id, 1);
-      const { run, log } = await (await call('GET', `/api/instances/${id}`)).json();
-      assert.equal(run, null, stop);
-      assert.equal(log.findLast(e => e.op === 'done').aborted, true, 'withdrawing lending invalidates the entire run epoch');
       await until('the CDP pipe closed', () => cdpClosed > closed);
+      if (stop !== 'archive') {
+        await runs(id, 1);
+        const { run, log } = await (await call('GET', `/api/instances/${id}`)).json();
+        assert.equal(run, null, stop);
+        assert.equal(log.findLast(e => e.op === 'done').aborted, true, 'withdrawing lending invalidates the entire run epoch');
+      }
     } finally {
       await call('POST', `/api/instances/${id}/interrupt`);
       await runs(id, 1);
@@ -1324,20 +1327,20 @@ test('unticking, removing, signing out or revoking a website closes a going run\
   });
 });
 
-test("websites save trimmed state without LLM vetting, workspace owners decide grants directly, admins control hosts and internal access, and people remove their own hosts and sites", async t => {
+test("deployment websites are admin-owned, save trimmed state without LLM vetting, workspace owners decide grants directly, and admins control hosts, internal access, and archiving", async t => {
   t.after(() => { refused = []; browserLog = []; browserState = { cookies: [], origins: [] }; });
-  const carol = await login('carol@demo.test'), add = (body: object, cookie = bob) => call('POST', '/logins/sites', { name: 'bobs', url: 'https://bobs.example.com/', ...body }, cookie);
+  const carol = await login('carol@demo.test'), add = (body: object, cookie = admin) => call('POST', '/websites', { name: 'bobs', url: 'https://bobs.example.com/', ...body }, cookie);
   const said = async (res: Response) => [res.status, await res.text()];
-  const allow = (host: string, cookie = bob, whose = '', extra: Record<string, unknown> = {}) => call('POST', `/logins/web/bobs/hosts${whose}`, { host, ...extra }, cookie);
+  const allow = (host: string, cookie = bob, extra: Record<string, unknown> = {}) => call('POST', '/websites/bobs/hosts', { host, ...extra }, cookie);
   const listed = async (cookie: string) => (await (await call('GET', '/logins/sites', undefined, cookie)).json()).bobs;
+  assert.equal((await add({}, bob)).status, 403, 'only admins add deployment websites');
   assert.deepEqual(await said(await add({ url: 'http://bobs.example.com/' })), [400, 'url: an https address, where its sign-in starts']);
   assert.equal((await add({})).status, 200);
-  assert.deepEqual(await said(await add({ url: 'https://bobs.example.com/other' })), [409, 'you have a website bobs already: name this one otherwise']);
-  assert.equal((await add({ url: 'https://carols.example.com/' }, carol)).status, 200, 'a name is each person\'s own');
-  assert.deepEqual([(await listed(bob)).url, (await listed(carol)).url], ['https://bobs.example.com/', 'https://carols.example.com/']);
+  assert.deepEqual(await said(await add({ url: 'https://bobs.example.com/other' })), [409, 'website bobs already exists']);
+  assert.deepEqual([(await listed(bob)).url, (await listed(carol)).url], ['https://bobs.example.com/', 'https://bobs.example.com/']);
   assert.equal((await add({ name: 'intranet', url: 'https://10.1.2.3/' })).status, 200);
   assert.deepEqual(await said(await call('POST', '/logins/web/intranet', {}, bob)), [400, '10.1.2.3 is at an internal address: a website reaches one only where an admin lets it']);
-  assert.equal((await call('DELETE', '/logins/sites/intranet', undefined, bob)).status, 200);
+  assert.equal((await call('PATCH', '/websites/intranet', { status: 'archived' })).status, 200);
 
   refused = ['https://sso.idp.test/a', 'https://cdn.idp.test/x.js', 'https://sso.idp.test/b'];
   browserLog = [
@@ -1357,11 +1360,11 @@ test("websites save trimmed state without LLM vetting, workspace owners decide g
   assert.equal((await call('GET', '/logins/web/bobs/refused', undefined, bob)).status, 404, 'there is no sign-in host polling route');
   for (const host of ['*.co.uk', 'graph.microsoft.com', 'sso.idp.test', 'assets.bobs.example.com'])
     assert.deepEqual(await said(await allow(host)), [403, 'admins allow website hosts']);
-  assert.deepEqual(await said(await allow('sso.idp.test', carol, `?person=${BOB}`)), [403, 'admins allow website hosts']);
-  assert.deepEqual(await said(await allow('*.co.uk', admin, `?person=${BOB}`)), [400, '*.co.uk: a wildcard stays within one registrable domain, such as *.example.com']);
-  assert.deepEqual(await said(await allow('graph.microsoft.com', admin, `?person=${BOB}`)), [400, "graph.microsoft.com is graph's: no website reaches it"]);
-  assert.equal((await allow('assets.bobs.example.com', admin, `?person=${BOB}`)).status, 200);
-  assert.equal(told.some(t => t.includes(`/sessions/${signIn}/hosts`) || t.includes(`/sessions/${signIn}/reload`)), false, 'allowHost no longer pushes hosts/reload to open sign-in sessions');
+  assert.deepEqual(await said(await allow('sso.idp.test', carol)), [403, 'admins allow website hosts']);
+  assert.deepEqual(await said(await allow('*.co.uk', admin)), [400, '*.co.uk: a wildcard stays within one registrable domain, such as *.example.com']);
+  assert.deepEqual(await said(await allow('graph.microsoft.com', admin)), [400, "graph.microsoft.com is graph's: no website reaches it"]);
+  assert.equal((await allow('assets.bobs.example.com', admin)).status, 200);
+  assert.equal(told.some(t => t.includes(`/sessions/${signIn}/hosts`) || t.includes(`/sessions/${signIn}/reload`)), false, 'addCatalogHost does not push hosts/reload to open sign-in sessions');
 
   const beforeSave = checks.length;
   assert.equal((await call('POST', `/signins/${signIn}`, undefined, bob)).status, 200);
@@ -1404,16 +1407,17 @@ test("websites save trimmed state without LLM vetting, workspace owners decide g
   const waits = async (cookie = bob) => (await (await call('GET', '/api/status', undefined, cookie)).json()).refused;
   assert.deepEqual([await waits(), await waits(admin)], [[], []], 'no refused host queue in Waiting on you');
   assert.deepEqual(await said(await allow('upload.elsewhere.test')), [403, 'admins allow website hosts']);
-  assert.equal((await allow('upload.elsewhere.test', admin, `?person=${BOB}`)).status, 200);
-  assert.equal((await allow('10.9.8.7', admin, `?person=${BOB}`)).status, 409, 'new internal host requires explicit allowInternal confirmation');
-  assert.equal((await allow('10.9.8.7', admin, `?person=${BOB}`, { allowInternal: true })).status, 200);
+  assert.equal((await allow('upload.elsewhere.test', admin)).status, 200);
+  assert.equal((await allow('10.9.8.7', admin)).status, 409, 'new internal host requires explicit allowInternal confirmation');
+  assert.equal((await allow('10.9.8.7', admin, { allowInternal: true })).status, 200);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(root, '.rf', 'internal.json'), 'utf8'))), ['10.9.8.7'], 'an internal host allowed is kept for every website');
-  const remove = (host: string) => call('DELETE', `/logins/web/bobs/hosts/${host}`, undefined, bob);
+  const remove = (host: string, cookie = admin) => call('DELETE', `/websites/bobs/hosts/${host}`, undefined, cookie);
+  assert.equal((await remove('upload.elsewhere.test', bob)).status, 403, 'only admins remove catalog hosts');
   assert.equal((await remove('upload.elsewhere.test')).status, 200);
-  assert.deepEqual(await said(await remove('upload.elsewhere.test')), [404, "bobs doesn't reach upload.elsewhere.test: beyond its address it reaches assets.bobs.example.com, 10.9.8.7"]);
+  assert.deepEqual(await said(await remove('upload.elsewhere.test')), [404, "bobs doesn't list upload.elsewhere.test: explicit hosts are assets.bobs.example.com, 10.9.8.7"]);
   assert.equal((await listed(bob)).hosts.includes('upload.elsewhere.test'), false);
   const acts = () => readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.deepEqual(acts().filter(a => a.method === 'DELETE' && a.path.includes('/hosts/')).map(a => [a.by, a.path]), [[BOB, '/logins/web/bobs/hosts/upload.elsewhere.test']]);
+  assert.deepEqual(acts().filter(a => a.op === 'site-host-remove').map(a => [a.by, a.site, a.host]), [[ADMIN, 'bobs', 'upload.elsewhere.test']]);
   refused = [];
   const { id: again } = await (await call('POST', '/logins/web/bobs', {}, bob)).json();
   assert.deepEqual([openings.at(-1)!.site.open, openings.at(-1)!.site.hosts], [true, ['10.9.8.7']], 'only an admin-approved exact internal host enters the open sign-in');
@@ -1431,10 +1435,11 @@ test("websites save trimmed state without LLM vetting, workspace owners decide g
   assert.equal(thirdState, 'approved', 'its owner asking, approved at once');
   assert.deepEqual((await listed(bob)).hosts, beforeApproval, 'even a website allowed internal access gains no hosts from a grant');
 
-  assert.equal((await call('DELETE', '/logins/sites/bobs', undefined, bob)).status, 200);
-  assert.deepEqual([await listed(bob), (await (await call('GET', '/logins', undefined, bob)).json()).some((l: { id: string }) => l.id === 'web:bobs'), await pending(), (await listed(carol)).url],
-    [undefined, false, [], 'https://carols.example.com/'], 'his grants and login go with it');
-  assert.equal((await call('DELETE', '/logins/sites/bobs', undefined, carol)).status, 200);
+  assert.equal((await call('PATCH', '/websites/bobs', { status: 'archived' })).status, 200);
+  assert.equal((await listed(carol)), undefined, 'archived site disappears for users without a login');
+  assert.equal((await listed(bob)).status, 'archived', 'archived site stays visible with status=archived for bob to sign out');
+  assert.equal((await call('DELETE', '/logins/web%3Abobs', undefined, bob)).status, 200);
+  assert.equal((await listed(bob)), undefined);
 });
 
 test('saving a sign-in keeps its login alive until the time given, for those admins grant keepalive', async () => {
@@ -1443,13 +1448,14 @@ test('saving a sign-in keeps its login alive until the time given, for those adm
     if (res.status !== 200) await call('DELETE', `/signins/${id}`, undefined, bob);
     return [res.status, await res.text()];
   };
-  assert.equal((await call('POST', '/logins/sites', { name: 'kept', url: 'https://kept.example.com/' }, bob)).status, 200);
+  assert.equal((await call('POST', '/websites', { name: 'kept', url: 'https://kept.example.com/' })).status, 200);
   assert.deepEqual(await save(), [403, 'keeping a login alive is for admins and those they grant keepalive: ask an admin']);
   assert.equal((await call('PUT', '/capabilities', { cap: 'keepalive', people: [BOB] })).status, 200);
   assert.deepEqual(await save(), [200, 'ok']);
   assert.equal((await (await call('GET', '/logins', undefined, bob)).json()).find((l: { id: string }) => l.id === 'web:kept').keepalive, until);
-  assert.equal((await call('DELETE', '/logins/sites/kept', undefined, bob)).status, 200);
-  assert.ok(!(await (await call('GET', '/logins', undefined, bob)).json()).some((l: { id: string }) => l.id === 'web:kept'), 'removed, it takes its login with it');
+  assert.equal((await call('DELETE', '/logins/web%3Akept', undefined, bob)).status, 200);
+  assert.ok(!(await (await call('GET', '/logins', undefined, bob)).json()).some((l: { id: string }) => l.id === 'web:kept'), 'signed out, login is removed');
+  assert.equal((await call('PATCH', '/websites/kept', { status: 'archived' })).status, 200);
 });
 
 test("each run starts a fresh sandbox and Pi session, and stops its sandbox before its commit and before the next run starts, taking any background job with it", async () => {
@@ -1632,7 +1638,7 @@ test('a run waking its own workspace is logged in .rf/log.jsonl, and cross-works
 });
 
 test('unticking logins during a run ends its Pi session instead of carrying the revoked session into the next run', async () => {
-  assert.equal((await call('POST', '/logins/sites', { name: 'midcred', url: 'https://midcred.example.com/' })).status, 200);
+  assert.equal((await call('POST', '/websites', { name: 'midcred', url: 'https://midcred.example.com/' })).status, 200);
   const { id: sIn } = await (await call('POST', '/logins/web/midcred', {})).json();
   assert.equal((await call('POST', `/signins/${sIn}`)).status, 200);
 

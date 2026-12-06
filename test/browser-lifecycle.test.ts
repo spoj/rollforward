@@ -12,12 +12,12 @@ import { ownSeries } from './owner-fixture.ts';
 import type { Browsers as RunBrowsers } from '../src/browsers.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'rf-browser-end-'));
-let Browsers: typeof RunBrowsers, addSite: typeof import('../src/browsers.ts').addSite, held: typeof import('../src/waker.ts').held, stopWaker: typeof import('../src/waker.ts').stop;
+let Browsers: typeof RunBrowsers, addCatalogSite: typeof import('../src/browsers.ts').addCatalogSite, held: typeof import('../src/waker.ts').held, stopWaker: typeof import('../src/waker.ts').stop;
 let opening = Promise.resolve(), closing = Promise.resolve(), screenshot = Promise.resolve(), closeFail = false, sessionSeq = 0;
 let opened = Promise.withResolvers<void>(), closed = Promise.withResolvers<void>(), shot = Promise.withResolvers<void>();
 const service = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test');
-  if (u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (u.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   if (u.pathname === '/blocked') {
     const hosts = u.searchParams.getAll('host');
     return void res.end(JSON.stringify(Object.fromEntries(hosts.map(h => [h, false]))));
@@ -45,7 +45,7 @@ const service = createServer(async (req, res) => {
 before(async () => {
   await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
   process.env.RF_BROWSER_URL = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
-  ({ Browsers, addSite } = await import('../src/browsers.ts'));
+  ({ Browsers, addCatalogSite } = await import('../src/browsers.ts'));
   ({ held, stop: stopWaker } = await import('../src/waker.ts'));
   initSystem(root);
   openStore(root);
@@ -123,7 +123,7 @@ test('a screenshot answering after deletion never recreates browser files', asyn
 
 test('expire records instance expiry before slow or rejecting browser close so sign-in recovery is never lost', async () => {
   const email = 'ann@demo.test';
-  await addSite(email, 'portal', 'https://portal.test/');
+  await addCatalogSite({ email, name: 'Ann', role: 'admin', groups: [] }, 'portal', { url: 'https://portal.test/' });
   writeJson('grants.json', { g1: { id: 'g1', state: 'approved', site: 'portal', person: email, workspace: 'w' } });
   saveLogin(email, { id: 'web:portal', kind: 'website', name: 'portal', since: '2026-11-01T00:00:00.000Z', offers: [{ id: 'web:portal', name: 'portal' }] }, JSON.stringify({ cookies: [], origins: [] }));
   ownSeries('s', email, ['web:portal'], false);

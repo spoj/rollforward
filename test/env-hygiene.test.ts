@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createInstance, openStore } from '../src/store.ts';
 import { initSystem, saveTree, tree, writeJson } from '../src/system.ts';
 import { startMessageStore } from '../src/message-store.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
 import { authority, saveLogin } from '../src/logins.ts';
 import { Browsers } from '../src/browsers.ts';
 import { call, type CallRun } from '../src/connections.ts';
@@ -72,11 +73,7 @@ test('E2: screen put treats null optional item fields as omitted without spuriou
 });
 
 test('E5/P14: browser lent() and expire() dedupe op:expired per (login, generation) per run, logging again after re-sign-in', async () => {
-  const { personDir } = await import('../src/logins.ts');
-  mkdirSync(personDir(ALICE), { recursive: true });
-  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
-    erp: { url: 'https://erp.example.com', hosts: [], writeback: true },
-  }));
+  seedCatalogSites({ erp: { url: 'https://erp.example.com', hosts: [], writeback: true } });
 
   const gen1 = '2026-11-24T01:00:00Z';
   saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'ERP', since: gen1, expired: true, offers: [{ id: 'web:erp', name: 'ERP' }] }, '{}');

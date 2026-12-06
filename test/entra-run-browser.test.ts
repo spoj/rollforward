@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { idp } from './idp.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
 
 const ALICE = 'alice@synthetic.test', BOB = 'bob@synthetic.test';
 const GROUP = '00000000-0000-0000-0000-000000000001', OTHER = '00000000-0000-0000-0000-000000000002';
@@ -14,7 +15,7 @@ let serial = 0;
 const browserService = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://browser.test'), path = u.pathname, id = path.split('/')[2];
   res.setHeader('content-type', 'application/json');
-  if (path === '/capabilities') return res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (path === '/capabilities') return res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   if (path === '/sessions' && req.method === 'POST') {
     const id = `b${++serial}`;
     sessions.set(id, JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString()));
@@ -74,7 +75,7 @@ beforeEach(() => {
   for (const [series, email] of [['s', ALICE], ['other', BOB]]) {
     mkdirSync(join(root, 'series', series), { recursive: true });
     keepSignIn(email, entra.refresh(email));
-    writeFileSync(join(personDir(email), 'websites.json'), JSON.stringify({ portal: { url: 'https://portal.customer.test/', hosts: [], via: 'corp', writeback: false, added: '' }, public: { url: 'https://public.example.com/', hosts: [], writeback: false, added: '' } }));
+    seedCatalogSites({ portal: { url: 'https://portal.customer.test/', hosts: [], via: 'corp', writeback: false, added: '' }, public: { url: 'https://public.example.com/', hosts: [], writeback: false, added: '' } });
     for (const site of ['portal', 'public']) saveLogin(email, { id: `web:${site}`, kind: 'website', name: site, since: 'original', offers: [{ id: `web:${site}`, name: site }] }, JSON.stringify({ cookies: [], origins: [] }));
     saveSeriesSettings(join(root, 'series', series), { version: 1, owner: email, epoch: 1, since: '', consent: { by: email, at: '', workspace: 'w', logins: ['web:portal', 'web:public'], autonomous: false } });
   }

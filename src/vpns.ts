@@ -128,7 +128,7 @@ export async function startVpnSignIn(me: Me, name: string): Promise<string> {
     currentVpnSignIn(signing);
   }
   const hardEx = except(), disallow = [...disallowedView()];
-  const { id } = await browserJson('POST', '/sessions', { site: { hosts: [], open: true, except: hardEx, hardExcept: hardEx, ...(disallow.length && { disallow }), start_url: start.href }, ttl_s });
+  const { id } = await browserJson('POST', '/sessions', { site: { siteName: `vpn:${name}`, hosts: [], open: true, except: hardEx, hardExcept: hardEx, ...(disallow.length && { disallow }), httpsOnlyExternal: true, start_url: start.href }, ttl_s });
   try { currentVpnSignIn(signing); } catch (e) { await browserJson('DELETE', `/sessions/${id}`); throw e; }
   trackSignIn(id, signing);
   return id;

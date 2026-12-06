@@ -34,7 +34,13 @@ const browserService = createServer(async (req, res) => {
   }
   if (req.method === 'DELETE' && u.pathname.startsWith('/sessions/')) {
     deletes.push(u.pathname);
-    return void res.end(JSON.stringify(u.searchParams.get('sealed') === '1' ? { deleted: true } : { state: backState, log: [{ method: 'GET', url: `https://${logHost}/`, status: 200, live: true }] }));
+    return void res.end(JSON.stringify(u.searchParams.get('sealed') === '1' ? { deleted: true } : {
+      state: backState,
+      log: [
+        { method: 'GET', url: `https://${logHost}/`, status: 200, live: true },
+        { method: 'GET', url: `https://cdn.${logHost}/app.js`, status: 200 },
+      ],
+    }));
   }
   if (u.pathname.endsWith('/log')) {
     if (u.searchParams.has('after')) return void res.end(JSON.stringify({ oldestCursor: 0, nextCursor: 0, hasMore: false, dropped: 0, entries: [] }));
@@ -42,14 +48,14 @@ const browserService = createServer(async (req, res) => {
   }
   if (u.pathname.endsWith('/cdp-log')) return void res.end(JSON.stringify({ oldestCursor: 0, nextCursor: 0, hasMore: false, dropped: 0, entries: [] }));
   if (u.pathname.endsWith('/shots')) return void res.end(JSON.stringify({ oldestCursor: 0, nextCursor: 0, hasMore: false, dropped: 0, entries: [] }));
-  if (u.pathname.endsWith('/info')) return void res.end(JSON.stringify({ url: `https://${logHost}/app`, password: false }));
+  if (u.pathname.endsWith('/page') || u.pathname.endsWith('/info')) return void res.end(JSON.stringify({ url: `https://${logHost}/app`, password: false }));
   res.end('{}');
 });
 await new Promise<void>(ok => browserService.listen(0, '127.0.0.1', ok));
 const browserUrl = `http://127.0.0.1:${(browserService.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: browserUrl, RF_BROWSER_KEY: 'key', RF_PUBLIC_URL: 'https://rf.company.test' });
 
-const { Browsers, addSite, allowHost, endAllSignIns, endSignIn, isSignIn, keepAlive, setSite, startSignIn } = await import('../src/browsers.ts');
+const { Browsers, addCatalogHost, addCatalogSite, endAllSignIns, endSignIn, isSignIn, keepAlive, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
 const { addInternalHost, disallowed, isHostDisallowed, letIn, setDisallowed } = await import('../src/connections.ts');
 const { ask, decide, grants, visible } = await import('../src/grants.ts');
 const { logins, personDir, saveLogin, seal, secret } = await import('../src/logins.ts');
@@ -66,6 +72,7 @@ beforeEach(t => {
   writeJson('connections.json', { graph: { type: 'graph' } });
   writeJson('internal.json', {});
   writeJson('disallow.json', []);
+  writeJson('capabilities.json', { keepalive: [alice] });
   upsertUser(adminEmail, { name: 'Admin', role: 'admin' });
   upsertUser(alice, { name: 'Alice', role: 'user' });
   saveTree({ workspaces: { w: { name: 'Finance', owners: [alice], members: [] } }, series: { s: { name: 'Ledger', workspace: 'w' } } });
@@ -128,8 +135,8 @@ test('addInternalHost enforces exact hostnames only and blocks rollforward and c
 });
 
 test('disallow ceiling blocks onboarding, sign-in, grants, keepalive, and live run browsers reversibly without revoking grants or series consent', async () => {
-  await addSite(alice, 'portal', 'https://portal.example.com/');
-  await allowHost(admin, 'portal', 'cdn.portal.example.com', alice);
+  await addCatalogSite(admin, 'portal', { url: 'https://portal.example.com/' });
+  await addCatalogHost(admin, 'portal', 'cdn.portal.example.com');
   backState = {
     cookies: [
       { domain: 'portal.example.com', name: 'sid', value: 'ok' },
@@ -179,20 +186,44 @@ test('disallow ceiling blocks onboarding, sign-in, grants, keepalive, and live r
   assert.equal(visible(user).find(x => x.id === g.id)?.disallowed, true, 'grant visibly marked disallowed');
   assert.ok(logins(alice).some(l => l.id === 'web:portal'), 'login is NOT signed out by disallow');
   assert.deepEqual(seriesSettings(join(root, 'series', 's')).consent?.logins, ['web:portal'], 'series consent is NOT stripped');
+  assert.deepEqual(
+    JSON.parse(secret(alice, 'web:portal')).cookies.map((c: any) => c.domain).sort(),
+    ['cdn.portal.example.com', 'portal.example.com'],
+    'closing a live browser due to disallow never overwrites sealed cookies with empty state (reversibility)',
+  );
 
   // Blocked operations while disallowed
-  await assert.rejects(addSite(alice, 'blocked', 'https://portal.example.com/'), { status: 403 });
+  await assert.rejects(addCatalogSite(admin, 'blocked', { url: 'https://portal.example.com/' }), { status: 403 });
   await assert.rejects(startSignIn(alice, 'portal', ''), { status: 403 });
   await assert.rejects(ask(user, 'portal', 'w', 'again'), { status: 403 });
   await assert.rejects(browsers.browser('portal'), /blocked by deployment policy/i);
 
   // Keepalive skips disallowed sites cleanly without touching browser service
   const postsBeforeKeepalive = posts.length;
-  saveLogin(alice, { id: 'web:portal', kind: 'website', name: 'portal', since: new Date().toISOString(), keepalive: new Date(Date.now() + 86_400_000).toISOString(), offers: [{ id: 'web:portal', name: 'portal' }] }, JSON.stringify(backState));
+  saveLogin(alice, { id: 'web:portal', kind: 'website', name: 'portal', since: logins(alice).find(l => l.id === 'web:portal')!.since, keepalive: new Date(Date.now() + 86_400_000).toISOString(), offers: [{ id: 'web:portal', name: 'portal' }] });
   await keepAlive(new Date(Date.now() + 3600_000));
   assert.equal(posts.length, postsBeforeKeepalive, 'keepAlive skips disallowed website');
 
-  // Admin removes portal.example.com from disallow, but disallows cdn.portal.example.com instead:
+  // Admin clears disallow: keepAlive runs, preserves secondary allowed-host cookies, and trims unlisted cookies on writeback!
+  setDisallowed([]);
+  backState = {
+    cookies: [
+      { domain: 'portal.example.com', name: 'sid', value: 'kept-a' },
+      { domain: 'cdn.portal.example.com', name: 'cdn', value: 'kept-b' },
+      { domain: 'evil.unlisted.test', name: 'bad', value: 'dropped' },
+      { domain: '.com', name: 'super', value: 'dropped' },
+    ],
+    origins: [
+      { origin: 'https://portal.example.com', localStorage: [{ name: 'k', value: 'v' }] },
+      { origin: 'https://cdn.portal.example.com', localStorage: [{ name: 'k', value: 'v' }] },
+    ],
+  };
+  await keepAlive(new Date(Date.now() + 3600_000));
+  const kaPost = posts.at(-1)!;
+  assert.deepEqual(kaPost.state.cookies.map((c: any) => c.domain).sort(), ['cdn.portal.example.com', 'portal.example.com'], 'keepAlive preserves secondary allowed-host cookies when opening');
+  assert.deepEqual(JSON.parse(secret(alice, 'web:portal')).cookies.map((c: any) => c.domain).sort(), ['cdn.portal.example.com', 'portal.example.com'], 'keepAlive trims unlisted and supercookie domains on writeback');
+
+  // Admin disallows cdn.portal.example.com instead:
   // portal works again immediately, AND cookies/origins for cdn.portal.example.com are re-trimmed on load!
   setDisallowed(['cdn.portal.example.com']);
   const inst2 = runningInst('inst-2');
@@ -206,7 +237,7 @@ test('disallow ceiling blocks onboarding, sign-in, grants, keepalive, and live r
 });
 
 test('changing sign-in header name never reuses a sealed value from the previous header, while legacy plain-string seals still read', async () => {
-  await addSite(alice, 'hdrsite', 'https://hdr.example.com/', 'x-old-token');
+  await addCatalogSite(admin, 'hdrsite', { url: 'https://hdr.example.com/', header: 'x-old-token' });
   backState = { cookies: [{ domain: 'hdr.example.com', name: 'sid', value: 'ok' }], origins: [] };
   // Legacy plain-string seal (v0.14.0 format) still works when header matches
   saveLogin(alice, { id: 'web:hdrsite', kind: 'website', name: 'hdrsite', since: '2026-01-01T00:00:00Z', offers: [{ id: 'web:hdrsite', name: 'hdrsite' }] }, '{}');
@@ -217,9 +248,27 @@ test('changing sign-in header name never reuses a sealed value from the previous
   // Now stored as JSON { header, value }
   assert.deepEqual(JSON.parse(secret(alice, 'web:hdrsite.header')), { header: 'x-old-token', value: 'legacy-plain-secret' });
 
-  // Changing header name via setSite clears the old sealed token AND even if a stale JSON seal existed for x-old-token, x-new-token rejects reusing it
-  await setSite(user, 'hdrsite', { header: 'x-new-token' });
-  assert.equal(existsSync(join(personDir(alice), 'web:hdrsite.header.sealed')), false);
-  seal(alice, 'web:hdrsite.header', JSON.stringify({ header: 'x-old-token', value: 'wrong-header-secret' }));
+  // Changing header name via setCatalogSite prevents reusing the previous header's sealed value
+  await setCatalogSite(admin, 'hdrsite', { header: 'x-new-token' });
   await assert.rejects(startSignIn(alice, 'hdrsite', ''), /needs your x-new-token/);
+});
+
+test('sign-in save rejects public-suffix supercookies (.com, .co.uk, .github.io) even when a subdomain was contacted', async () => {
+  await addCatalogSite(admin, 'psl', { url: 'https://app.tenant.github.io/' });
+  backState = {
+    cookies: [
+      { domain: 'app.tenant.github.io', name: 'ok1', value: '1' },
+      { domain: '.tenant.github.io', name: 'ok2', value: '2' },
+      { domain: '.github.io', name: 'super-priv', value: '3' },
+      { domain: '.io', name: 'super-tld', value: '4' },
+    ],
+    origins: [],
+  };
+  const sid = await startSignIn(alice, 'psl', '');
+  await endSignIn(alice, sid, true);
+  assert.deepEqual(
+    JSON.parse(secret(alice, 'web:psl')).cookies.map((c: any) => c.domain).sort(),
+    ['.tenant.github.io', 'app.tenant.github.io'],
+    'public-suffix supercookies stripped on sign-in save',
+  );
 });

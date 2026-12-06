@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, saveTree, tree, writeJson } from '../src/system.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
 import { createInstance, HttpError, instance, openStore, seriesDir } from '../src/store.ts';
 import { saveSeriesSettings } from '../src/series.ts';
 import { held, sweepIdleUngrouped, UNGROUPED_IDLE_MS } from '../src/waker.ts';
@@ -439,11 +440,7 @@ test('grants.ask enforces request recheck before saving or self-approving a gran
     const t = tree();
     t.workspaces.w1 = { name: 'Main', owners: ['alice@example.com'], members: [] };
     saveTree(t);
-    const userDir = personDir('alice@example.com');
-    mkdirSync(userDir, { recursive: true });
-    writeFileSync(join(userDir, 'websites.json'), JSON.stringify({
-      erp: { url: 'https://erp.example.com/', added: new Date().toISOString(), profile: { name: 'ERP', risk: 'low', summary: 'ok', at: new Date().toISOString() } },
-    }));
+    seedCatalogSites({ erp: { url: 'https://erp.example.com/', added: new Date().toISOString() } });
     saveLogin('alice@example.com', { id: 'web:erp', kind: 'web', name: 'erp', offers: [{ id: 'web:erp', name: 'erp' }], since: new Date().toISOString() }, JSON.stringify({ cookies: [] }));
 
     await assert.rejects(

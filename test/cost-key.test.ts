@@ -142,7 +142,7 @@ test('deleting instances preserves daily run key provenance and UTC shared-key O
   const providers = createServer((req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.url === '/api/v1/key') res.end(JSON.stringify({ data: { usage: 0.850003, usage_daily: 0.850003, limit: 100, limit_remaining: 99.149997 } }));
-    else if (req.url === '/capabilities') res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+    else if (req.url === '/capabilities') res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
     else if (req.url === '/sessions') res.end('[]');
     else res.end('{}');
   });

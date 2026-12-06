@@ -9,14 +9,15 @@ import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, prune, type Snapshot } from './indexes.ts';
 import { act, canSee, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
 import { asPerson, can, usersView, type User } from './auth.ts';
-import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, websitesOf, type Browsers } from './browsers.ts';
+import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, type Browsers } from './browsers.ts';
+import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
 import { AGENT, commit, committed, forget } from './git.ts';
 import { authority, logins, ownerOf, runnerAt, sameAuthority, type Login } from './logins.ts';
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
-import { abortCalls, connections, drainCalls, hasCalls, loginOf, types } from './connections.ts';
+import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
@@ -160,9 +161,16 @@ export function seriesConversation(id: string, periods = instances(id), epoch = 
 // Messages describe the captured lease, never a later-expanded series selection.
 export function message(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}, seriesOmitted = 0): string {
   const t = treeView(), us = usersView(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
-  const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)], sites = websitesOf(by);
-  const offers = new Map(logins(by).flatMap(l => l.offers.map(o => [o.id, o.name])));
-  const delegated = (l: string) => l.startsWith('web:') && sites[l.slice(4)] ? `${l} at ${redactAuditTarget(sites[l.slice(4)].url)}` : offers.has(l) ? `${l} (${offers.get(l)})` : l;
+  const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)];
+  const myLogins = logins(by), loginById = new Map(myLogins.map(l => [l.id, l]));
+  const offers = new Map(myLogins.flatMap(l => l.offers.map(o => [o.id, o.name])));
+  const delegated = (l: string) => {
+    if (l.startsWith('web:')) {
+      const site = getCatalogSite(loginById.get(l)?.site ?? l.slice(4));
+      if (site) return `${l} at ${redactAuditTarget(site.url)}`;
+    }
+    return offers.has(l) ? `${l} (${offers.get(l)})` : l;
+  };
   // Outcomes recorded on closed instances before it, so context isn't lost on roll-forward.
   const outcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => {
     const see = e.see;
@@ -239,10 +247,16 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   }) : [];
   const series = open.filter(e => !e.anchor), here = open.filter(e => e.anchor);
   const owner = first ? asPerson(by) : null;
-  const untickedApproved = first && by && lease.workspace
+  const catalog = first && by && lease.workspace ? catalogSitesView() : undefined;
+  const untickedApproved = catalog
     ? [...new Set(
         Object.values(grantsView())
-          .filter(g => g.state === 'approved' && g.person === by && g.workspace === lease.workspace && Object.hasOwn(sites, g.site) && !ticked.includes(`web:${g.site}`))
+          .filter(g => {
+            if (g.state !== 'approved' || g.person !== by || g.workspace !== lease.workspace || ticked.includes(`web:${g.site}`)) return false;
+            const cid = loginById.get(`web:${g.site}`)?.site ?? g.site;
+            const site = Object.hasOwn(catalog, cid) ? catalog[cid] : undefined;
+            return Boolean(site && site.status === 'active' && !isHostDisallowed(new URL(site.url).hostname));
+          })
           .map(g => g.site),
       )].sort()
     : [];

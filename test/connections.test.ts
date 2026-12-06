@@ -658,49 +658,49 @@ test('admins keep connections, each a name, a type and its settings', async () =
   assert.throws(() => removeConnection('adb2'), /no connection adb2/);
 });
 
-test("a website is its person's own, by a name of theirs and an https address, several at one host if they like, its settings theirs and all host allowances an admin's", async () => {
-  const { addSite, allowHost, removeSite, setSite, websitesOf } = await import('../src/browsers.ts');
-  const alice = { email: ALICE, role: 'user' } as never, admin = { email: 'admin@demo.test', role: 'admin' } as never, mine = () => {
-    const { added, ...w } = websitesOf(ALICE).erp;
+test("websites are deployment-wide and admin-owned, with explicit hosts, packs, readOnlyHosts, settings, and archive lifecycle", async () => {
+  const { addCatalogHost, addCatalogSite, catalogSitesView, removeCatalogHost, setCatalogSite } = await import('../src/browsers.ts');
+  const alice = { email: ALICE, name: 'Alice', role: 'user', groups: [] } as never, admin = { email: 'admin@demo.test', name: 'Admin', role: 'admin', groups: [] } as never, mine = () => {
+    const { added, updated_at, updated_by, generation, ...w } = catalogSitesView().erp;
     return w;
   };
-  await addSite(ALICE, 'erp', 'https://erp.test/');
-  await addSite(ALICE, 'erp-sso', 'https://erp.test/sso', 'x-bot-token');
-  await addSite(AP, 'erp', 'https://erp.test/');
-  for (const [name, url, why] of [['erp', 'https://erp.test/x', /you have a website erp already/], ['Erp', 'https://erp.test/', /a website's name is/], ['print', 'https://erp.test/', /a website's name is/],
+  await assert.rejects(addCatalogSite(alice, 'erp', { url: 'https://erp.test/' }), /admins manage deployment websites/);
+  await addCatalogSite(admin, 'erp', { url: 'https://erp.test/' });
+  await addCatalogSite(admin, 'erp-sso', { url: 'https://erp.test/sso', header: 'x-bot-token' });
+  for (const [name, url, why] of [['erp', 'https://erp.test/x', /website erp already exists/], ['Erp', 'https://erp.test/', /a website's name is/], ['print', 'https://erp.test/', /a website's name is/],
     ['x', 'http://erp.test/', /url: an https address/], ['x', 'https://graph.microsoft.com/', /graph\.microsoft\.com is graph's/]])
-    await assert.rejects(addSite(ALICE, name, url), why, name);
-  await assert.rejects(addSite(ALICE, 'x', 'https://x.test/', 'x bot'), /header: the name of a header/);
-  assert.deepEqual(mine(), { url: 'https://erp.test/', hosts: [], writeback: true });
-  assert.equal(websitesOf(ALICE)['erp-sso'].header, 'x-bot-token');
+    await assert.rejects(addCatalogSite(admin, name, { url }), why, name);
+  await assert.rejects(addCatalogSite(admin, 'x', { url: 'https://x.test/', header: 'x bot' }), /header: the name of a header/);
+  assert.deepEqual(mine(), { url: 'https://erp.test/', hosts: [], writeback: true, status: 'active' });
+  assert.equal(catalogSitesView()['erp-sso'].header, 'x-bot-token');
   for (const [change, why] of [[{ writeback: 'maybe' }, /writeback: true or false/], [{ header: 'x bot' }, /header: the name of a header/], [{ every: '10' }, /every: minutes or hours/],
     [{ keepalive: 'https://sso.test/app/' }, /keepalive: a page of the website/], [{ keepalive: 'C:/Program Files/Git/app/' }, /keepalive: a page of the website/], [{ title: 'ERP' }, /title: a website's settings are/]])
-    await assert.rejects(setSite(alice, 'erp', change), why, JSON.stringify(change));
-  await setSite(alice, 'erp', { writeback: 'false', header: 'x-bot-token', keepalive: '/app/', every: '1h' });
-  assert.deepEqual(mine(), { url: 'https://erp.test/', hosts: [], writeback: false, header: 'x-bot-token', keepalive: '/app/', every: 60 });
-  await setSite(alice, 'erp', { keepalive: 'https://erp.test/app/', every: '8m' });
+    await assert.rejects(setCatalogSite(admin, 'erp', change), why, JSON.stringify(change));
+  await assert.rejects(setCatalogSite(alice, 'erp', { writeback: 'false' }), /admins manage deployment websites/);
+  await setCatalogSite(admin, 'erp', { writeback: 'false', header: 'x-bot-token', keepalive: '/app/', every: '1h' });
+  assert.deepEqual(mine(), { url: 'https://erp.test/', hosts: [], writeback: false, header: 'x-bot-token', keepalive: '/app/', every: 60, status: 'active' });
+  await setCatalogSite(admin, 'erp', { keepalive: 'https://erp.test/app/', every: '8m' });
   assert.deepEqual([mine().keepalive, mine().every], ['https://erp.test/app/', 8]);
-  await assert.rejects(setSite(alice, 'erp', { internal: true }), /internal: admins set it/);
-  await assert.rejects(setSite(alice, 'erp', { header: 'y' }, AP), /ap@demo\.test's website is theirs to change/);
-  await assert.rejects(setSite(admin, 'erp', { header: 'y' }, ALICE), /admins only let it reach internal addresses/);
-  await setSite(admin, 'erp', { internal: true }, ALICE);
+  await setCatalogSite(admin, 'erp', { internal: true });
   assert.ok(!('internal' in mine()));
   // What a website may reach: not what a connection serves, and a wildcard within one registrable domain, the Public Suffix List's
   // private suffixes counting as public; another website's address it may, as one sign-on serves many.
   for (const host of ['graph.microsoft.com', '*.co.uk', '*.github.io', '*.eu.sso.test', 'erp.test', 'cdn.erp.test'])
-    await assert.rejects(allowHost(alice, 'erp', host), /admins allow website hosts/, host);
-  await assert.rejects(allowHost(alice, 'erp', 'cdn.erp.test', AP), /admins allow website hosts/);
+    await assert.rejects(addCatalogHost(alice, 'erp', host), /admins allow website hosts/, host);
   assert.deepEqual(mine().hosts, [], 'even its own domain needs an admin allowance');
   for (const [host, why] of [['graph.microsoft.com', /graph\.microsoft\.com is graph's/], ['*.co.uk', /\*\.co\.uk: a wildcard stays within one registrable domain/], ['*.github.io', /\*\.github\.io: a wildcard stays/]])
-    await assert.rejects(allowHost(admin, 'erp', host, ALICE), why, host);
-  await allowHost(admin, 'erp', '*.eu.sso.test', ALICE);
-  await allowHost(admin, 'erp', 'erp.test', ALICE);
-  await allowHost(admin, 'erp-sso', 'cdn.erp.test', ALICE);
-  assert.deepEqual(websitesOf(ALICE)['erp-sso'].hosts, ['cdn.erp.test'], "an admin allows a host on anyone's");
+    await assert.rejects(addCatalogHost(admin, 'erp', host), why, host);
+  await addCatalogHost(admin, 'erp', '*.eu.sso.test');
+  await addCatalogHost(admin, 'erp', 'erp.test');
+  await addCatalogHost(admin, 'erp-sso', 'cdn.erp.test');
+  assert.deepEqual(catalogSitesView()['erp-sso'].hosts, ['cdn.erp.test']);
   assert.deepEqual(mine().hosts, ['*.eu.sso.test', 'erp.test']);
-  removeSite(ALICE, 'erp');
-  assert.deepEqual([Object.keys(websitesOf(ALICE)), Object.keys(websitesOf(AP))], [['erp-sso'], ['erp']], "AP's stays");
-  assert.throws(() => removeSite(ALICE, 'erp'), /has no website erp/);
+  await removeCatalogHost(admin, 'erp', 'erp.test');
+  assert.deepEqual(mine().hosts, ['*.eu.sso.test']);
+  await setCatalogSite(admin, 'erp', { status: 'archived' });
+  assert.equal(catalogSitesView().erp.status, 'archived');
+  assert.equal(catalogSitesView()['erp-sso'].status, 'active');
+  await assert.rejects(setCatalogSite(admin, 'missing', { status: 'archived' }), /no website missing/);
 });
 
 test('a website cannot reach a wildcard that covers Graph or Databricks', async () => {

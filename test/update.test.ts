@@ -145,7 +145,7 @@ before(async () => {
     if (req.method === 'POST' && url.pathname.endsWith('/messages')) return model(req, res);
     if (url.pathname === '/probe') { drainedProbes++; return void res.end('ok'); }
     if (url.pathname === '/hang') { hangingProbes++; return; }
-    if (url.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+    if (url.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
     if (url.pathname === '/sessions') { await startup?.(); return void res.end('[]'); }
     if (url.pathname === '/ctl/pid') {
       if (++pidProbes === failPidAt) return void res.writeHead(500).end('cannot read MainPID');

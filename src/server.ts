@@ -23,7 +23,7 @@ import { addInternalHost, answered as callsAnswered, byLogin, call, configureExe
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, Browsers, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, hasPendingBrowserRecovery, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeHost, removeSite, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setSite, startBrowserReap, startSignIn, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addCatalogHost, addCatalogSite, Browsers, catalogView, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -2297,6 +2297,7 @@ async function admin(me: Me, req: IncomingMessage, res: ServerResponse, url: URL
       guard(hidden(t, us), hidden(t, after), force);
       for (const [e, role] of Object.entries(roles as Record<string, Role>)) upsertUser(e, { role });
       pruneGrants();
+      await endUnpermittedSignIns();
       await closeUnlent();
       return send(res, 200, 'ok');
     }
@@ -2625,26 +2626,74 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         } else throw new HttpError(404, 'not found');
       }
     }
-    // Websites are personal; admins alone allow hosts the server leaves for them.
+    // Deployment website catalog (.rf/websites.json) & reusable host packs (.rf/host-packs.json):
+    // admins own definitions, hosts, packs, archiving, and discovery probes; users read active sites and sign in.
+    else if (url.pathname === '/websites' && req.method === 'GET') {
+      send(res, 200, catalogView(me, me.role === 'admin' && url.searchParams.get('all') === '1'));
+    }
+    else if (url.pathname === '/websites' && req.method === 'POST') {
+      const data = await json(req);
+      send(res, 200, await addCatalogSite(me, String(data.name ?? ''), data, () => recheckRequest(req)));
+    }
+    else if (/^\/websites\/[^/]+$/.test(url.pathname) && req.method === 'PATCH') {
+      const change = await json(req);
+      let mutated = false;
+      try { await setCatalogSite(me, decodeURIComponent(url.pathname.split('/')[2]), change, () => recheckRequest(req), () => { mutated = true; }); }
+      finally { if (mutated) await closeUnlent(); }
+      send(res, 200, 'ok');
+    }
+    else if (/^\/websites\/[^/]+\/hosts$/.test(url.pathname) && req.method === 'POST') {
+      const data = await json(req), slug = decodeURIComponent(url.pathname.split('/')[2]), host = String(data.host ?? '');
+      if (data.allowInternal !== undefined && typeof data.allowInternal !== 'boolean') throw new HttpError(400, 'allowInternal: true or false');
+      if (data.readOnly !== undefined && typeof data.readOnly !== 'boolean') throw new HttpError(400, 'readOnly: true or false');
+      await addCatalogHost(me, slug, host, () => recheckRequest(req), {
+        ...(data.readOnly !== undefined && { readOnly: data.readOnly }),
+        ...(data.allowInternal !== undefined && { confirmInternal: data.allowInternal }),
+      });
+      send(res, 200, 'ok');
+    }
+    else if (/^\/websites\/[^/]+\/hosts\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
+      try { await removeCatalogHost(me, decodeURIComponent(url.pathname.split('/')[2]), decodeURIComponent(url.pathname.split('/')[4])); }
+      finally { await closeUnlent(); }
+      send(res, 200, 'ok');
+    }
+    else if (/^\/websites\/[^/]+\/probe$/.test(url.pathname) && req.method === 'POST') {
+      const slug = decodeURIComponent(url.pathname.split('/')[2]), data = await json(req);
+      const started = await startProbe(me, slug, String(data.header ?? ''), () => recheckRequest(req));
+      send(res, 200, { ...started, view: `/probes/${started.id}/view?drive` });
+    }
+    else if (/^\/probes\/\w+\/view$/.test(url.pathname) && req.method === 'GET') {
+      const id = url.pathname.split('/')[2];
+      if (me.role !== 'admin' || !isProbe(me.email, id)) throw new HttpError(404, 'no such probe');
+      const html = await viewPage(id);
+      res.writeHead(200, { 'content-type': 'text/html' }).end(html);
+    }
+    else if (/^\/probes\/\w+\/finish$/.test(url.pathname) && req.method === 'POST') {
+      send(res, 200, await finishProbe(me, url.pathname.split('/')[2], true));
+    }
+    else if (/^\/probes\/\w+$/.test(url.pathname) && req.method === 'DELETE') {
+      send(res, 200, await finishProbe(me, url.pathname.split('/')[2], false));
+    }
+    else if (url.pathname === '/host-packs' && req.method === 'GET') {
+      send(res, 200, hostPacksView());
+    }
+    else if (/^\/host-packs\/[^/]+$/.test(url.pathname) && req.method === 'PUT') {
+      const data = await json(req), name = decodeURIComponent(url.pathname.split('/')[2]);
+      let mutated = false;
+      let pack;
+      try { pack = await setHostPack(me, name, data, () => { mutated = true; }, () => recheckRequest(req)); }
+      finally { if (mutated) await closeUnlent(); }
+      send(res, 200, pack);
+    }
+    else if (/^\/host-packs\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
+      removeHostPack(me, decodeURIComponent(url.pathname.split('/')[2]));
+      send(res, 200, 'ok');
+    }
+    // Active deployment websites + any custom/archived login handles the person holds.
     else if (url.pathname === '/logins/sites' && req.method === 'GET') {
       const person = url.searchParams.get('person') ?? me.email;
       if (person !== me.email && me.role !== 'admin') throw new HttpError(403, `${person}'s websites are theirs`);
-      send(res, 200, websitesOf(person));
-    }
-    else if (url.pathname === '/logins/sites' && req.method === 'POST') {
-      const { name, url: start, header } = await json(req);
-      send(res, 200, await addSite(me.email, String(name ?? ''), String(start ?? ''), String(header ?? '').trim()));
-    }
-    else if (/^\/logins\/sites\/[^/]+$/.test(url.pathname) && req.method === 'PATCH') {
-      const change = await json(req);
-      try { await setSite(me, decodeURIComponent(url.pathname.split('/')[3]), change, url.searchParams.get('person') ?? me.email, () => recheckRequest(req)); }
-      finally { await closeUnlent(); }
-      send(res, 200, 'ok');
-    }
-    else if (/^\/logins\/sites\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
-      try { await removeSite(me.email, decodeURIComponent(url.pathname.split('/')[3])); }
-      finally { await closeUnlent(); }
-      send(res, 200, 'ok');
+      send(res, 200, sitesForPerson(person, me));
     }
     // Grants: a person asks to use their login to a website in a workspace, whose owners approve or deny it, and revoke it, as its
     // person may withdraw it; revoked, that person's run browsers there in the workspace close at once.
@@ -2662,21 +2711,9 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       await closeUnlent();
       send(res, 200, 'ok');
     }
-    else if (/^\/logins\/web\/[^/]+\/hosts$/.test(url.pathname) && req.method === 'POST') {
-      const data = await json(req), site = decodeURIComponent(url.pathname.split('/')[3]), host = String(data.host ?? ''), person = url.searchParams.get('person') ?? me.email;
-      if (data.allowInternal !== undefined && typeof data.allowInternal !== 'boolean') throw new HttpError(400, 'allowInternal: true or false');
-      await allowHost(me, site, host, person, () => recheckRequest(req), data.allowInternal !== undefined ? { confirmInternal: data.allowInternal } : undefined);
-      send(res, 200, 'ok');
-    }
-    else if (/^\/logins\/web\/[^/]+\/hosts\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
-      try { await removeHost(me.email, decodeURIComponent(url.pathname.split('/')[3]), decodeURIComponent(url.pathname.split('/')[5])); }
-      finally { await closeUnlent(); }
-      send(res, 200, 'ok');
-    }
     else if (/^\/logins\/web\/[^/]+$/.test(url.pathname) && req.method === 'POST') {
-      const site = decodeURIComponent(url.pathname.slice(12)), header = String((await json(req)).header ?? ''), since = Date.now();
-      if (websitesOf(me.email)[site]?.via && !can(me, 'vpn')) throw new HttpError(403, 'vpn capability required to open a VPN-routed website sign-in');
-      const id = await startSignIn(me.email, site, header, me, () => recheckRequest(req));
+      const site = decodeURIComponent(url.pathname.slice(12)), data = await json(req), header = String(data.header ?? ''), handle = typeof data.handle === 'string' ? data.handle : undefined, since = Date.now();
+      const id = await startSignIn(me.email, site, header, me, () => recheckRequest(req), handle !== undefined ? { handle } : undefined);
       send(res, 200, { id, expires: new Date(since + Number(process.env.RF_SIGNIN_S ?? 600) * 1000).toISOString() });
     }
     // What a person's login offers that they add themselves: Microsoft 365's sources and Databricks' warehouses.
@@ -2754,11 +2791,18 @@ server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => socket.destroy());
   if (verifyOnly) return socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
   const me = req.headers.origin === publicOrigin() ? session(req) : null, path = URL.parse(req.url!, 'http://x')?.pathname ?? '';
-  const signIn = /^\/signins\/(\w+)\/(view\/(?:watch|drive))$/.exec(path), run = /^\/runs\/(\w+)\/([a-z0-9-]+)\/view\/(watch|drive)$/.exec(path);
+  const signIn = /^\/signins\/(\w+)\/(view\/(?:watch|drive))$/.exec(path), probe = /^\/probes\/(\w+)\/(view\/(?:watch|drive))$/.exec(path), run = /^\/runs\/(\w+)\/([a-z0-9-]+)\/view\/(watch|drive)$/.exec(path);
   let to;
   if (me && signIn && (isSignIn(me.email, signIn[1]) || can(me, 'vpn') && isVpnSignIn(me.email, signIn[1]))) {
     to = `/sessions/${signIn[1]}/${signIn[2]}`;
     const may = () => { const now = session(req); return !!now && (isSignIn(now.email, signIn[1]) || can(now, 'vpn') && isVpnSignIn(now.email, signIn[1])); };
+    const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
+    changes.on('change', cut);
+    socket.on('close', () => changes.off('change', cut));
+  }
+  if (me && probe && me.role === 'admin' && isProbe(me.email, probe[1])) {
+    to = `/sessions/${probe[1]}/${probe[2]}`;
+    const may = () => { const now = session(req); return !!now && now.role === 'admin' && isProbe(now.email, probe[1]); };
     const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
     changes.on('change', cut);
     socket.on('close', () => changes.off('change', cut));

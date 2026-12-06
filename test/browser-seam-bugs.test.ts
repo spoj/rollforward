@@ -11,6 +11,7 @@ import { PassThrough } from 'node:stream';
 import { createInstance, instance, openStore } from '../src/store.ts';
 import { startMessageStore } from '../src/message-store.ts';
 import { initSystem, readJson, rfDir, saveTree, tree, writeJson } from '../src/system.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
 import { authority, logins, personDir, saveLogin, secret } from '../src/logins.ts';
 import { committed } from '../src/git.ts';
 
@@ -72,7 +73,7 @@ const mockService = createServer(async (req, res) => {
   const u = new URL(req.url!, 'http://127.0.0.1');
   if (req.method === 'GET' && u.pathname === '/capabilities') {
     if (capFailStatus) return void res.writeHead(capFailStatus).end('{"error":"capabilities unavailable"}');
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.4', auditV2: 2, seal: true, activity: true }));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   }
   if (req.method === 'GET' && u.pathname === '/sessions') {
     sessionsListSeen?.resolve();
@@ -241,18 +242,15 @@ let instSeq = 0;
 let kaClock = new Date(2028, 1, 1, 9, 0).getTime();
 
 function setupSite(extra: Record<string, unknown> = {}) {
-  mkdirSync(personDir(ALICE), { recursive: true });
-  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
+  seedCatalogSites({
     erp: {
       url: 'https://erp.example.com/',
       hosts: [],
       writeback: true,
       added: '2026-11-30T00:00:00Z',
-      profile: { what: 'ERP', category: 'company', risk: 'low', flags: [] },
-      checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } },
       ...extra,
     },
-  }));
+  });
 }
 
 function setupLogin(cookieVal = 'initial', keepalive?: string) {
@@ -763,10 +761,7 @@ test('B-32: server.ts retries transient startup reap() failures with backoff and
   writeJson('grants.json', {
     g1: { workspace: 'w', person: ALICE, site: 'erp', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
   });
-  mkdirSync(personDir(ALICE), { recursive: true });
-  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
-    erp: { url: 'https://erp.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z', checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } },
-  }));
+  seedCatalogSites({ erp: { url: 'https://erp.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z' } });
   saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'erp', since: '2026-11-30T00:00:00Z', offers: [{ id: 'web:erp', name: 'erp' }] }, JSON.stringify(cookieState('pre-restart')));
   const sdir = join(srvRoot, 'series', 's1');
   startMessageStore(sdir);
@@ -793,7 +788,7 @@ test('B-32: server.ts retries transient startup reap() failures with backoff and
     if (u.pathname === '/capabilities') {
       capAttempts++;
       if (capAttempts <= 2) return void res.writeHead(503).end('{"error":"starting up"}');
-      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.4', auditV2: 2, seal: true, activity: true }));
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
     }
     if (u.pathname === '/sessions' && req.method === 'GET') {
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(deletedLeftover ? [] : [{ id: 'leftover-b32' }]));
@@ -1018,10 +1013,10 @@ test('A2-12: unsealed DELETE fallback after /seal failure salvages BOTH state an
 
 test('A2-15: Browsers.close() waits for all sibling site finalizations via allSettled before rethrowing first rejection', TEST_OPTS, async () => {
   // Configure two sites (erp + crm) for the same run
-  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
-    erp: { url: 'https://erp.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z', profile: { what: 'ERP', category: 'company', risk: 'low', flags: [] }, checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } },
-    crm: { url: 'https://crm.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z', profile: { what: 'CRM', category: 'company', risk: 'low', flags: [] }, checks: { 'crm.example.com': { verdict: 'pass', why: 'ok' } } },
-  }));
+  seedCatalogSites({
+    erp: { url: 'https://erp.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z' },
+    crm: { url: 'https://crm.example.com/', hosts: [], writeback: true, added: '2026-11-30T00:00:00Z' },
+  });
   writeJson('grants.json', {
     g1: { workspace: 'w', person: ALICE, site: 'erp', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
     g2: { workspace: 'w', person: ALICE, site: 'crm', reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' },
@@ -1113,8 +1108,8 @@ test('A2-17: passUpgrade strips IPv6 brackets when dialing socket while keeping 
 test('A2-18: keepAlive checks live current clock so slow earlier work past deadline prevents opening or saving', TEST_OPTS, async () => {
   // Use fresh site names so lastTurn from B-22 (2028 clock) does not collide. Eight slow sites fill every keepalive turn at once, so
   // late2's waits behind them.
-  const slow = Array.from({ length: 8 }, (_, i) => `slow${i}`), site = { url: 'https://erp.example.com/', hosts: [], writeback: false, keepalive: '/app', every: 1, added: '2026-11-30T00:00:00Z', checks: { 'erp.example.com': { verdict: 'pass', why: 'ok' } } };
-  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify(Object.fromEntries([...slow, 'late2'].map(s => [s, site]))));
+  const slow = Array.from({ length: 8 }, (_, i) => `slow${i}`), site = { url: 'https://erp.example.com/', hosts: [], writeback: false, keepalive: '/app', every: 1, added: '2026-11-30T00:00:00Z' };
+  seedCatalogSites(Object.fromEntries([...slow, 'late2'].map(s => [s, site])));
   writeJson('grants.json', Object.fromEntries([...slow, 'late2'].map(s => [`g-${s}`, { workspace: 'w', person: ALICE, site: s, reason: 'test', at: '2026-11-30T00:00:00Z', state: 'approved' }])));
   const deadline = new Date(Date.now() + 1_000).toISOString();
   for (const s of [...slow, 'late2']) saveLogin(ALICE, { id: `web:${s}`, kind: 'website', name: s, since: '2026-11-30T00:00:00Z', offers: [{ id: `web:${s}`, name: s }], keepalive: deadline }, JSON.stringify(cookieState(`${s}-orig`)));
@@ -1799,7 +1794,7 @@ test('R13: POST /close returns 409 immediately without setting inst.closing when
   let deleted = false;
   const stalledService = createServer(async (req, res) => {
     const u = new URL(req.url!, 'http://127.0.0.1');
-    if (u.pathname === '/capabilities') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.5', auditV2: 2, seal: true, activity: true }));
+    if (u.pathname === '/capabilities') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
     if (u.pathname === '/sessions' && req.method === 'GET') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(deleted ? [] : [{ id: 'stalled-r13' }]));
     if (u.pathname === '/sessions/stalled-r13/seal' && req.method === 'POST') {
       sealSeenP.resolve();

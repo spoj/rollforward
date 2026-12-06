@@ -49,10 +49,9 @@ function instDir(id: string): string {
 const dir = async (name: string, label: string) => instDir(await iid(name, label));
 const create = async (name: string, label: string, cookie = admin) => call('POST', await at(name), JSON.stringify({ label }), cookie);
 async function grantFixtureWebsite(site: string, workspace: string) {
-  const { personDir } = await import('../src/logins.ts'), file = join(personDir(adminEmail), 'websites.json');
-  writeFileSync(file, JSON.stringify({ ...(existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}),
-    [site]: { url: `https://${site}.example.com/`, hosts: [], writeback: true, added: new Date().toISOString(), profile: { what: 'Fixture portal', category: 'vendor', risk: 'medium', flags: [] } },
-  }));
+  const added = await call('POST', '/websites', JSON.stringify({ name: site, url: `https://${site}.example.com/` }));
+  if (added.status === 409) await call('PATCH', `/websites/${encodeURIComponent(site)}`, JSON.stringify({ status: 'active' }));
+  else assert.equal(added.status, 200);
   assert.equal((await call('POST', '/grants', JSON.stringify({ site, workspace, reason: 'Synthetic test ceiling' }))).status, 200);
 }
 // An instance's log, by its path, once its nth run has ended.
@@ -424,7 +423,7 @@ test("only the series owner closes; abandon is removed (404); old takeover and a
   assert.ok((await owner()).epoch > before.epoch, 'removing a selected offer retires the old epoch');
   assert.equal((await call('DELETE', '/logins/web%3Aportal')).status, 200);
   assert.deepEqual(await json('/logins'), [], 'signing out deletes the record');
-  assert.equal((await call('DELETE', '/logins/sites/portal')).status, 200);
+  assert.equal((await call('PATCH', '/websites/portal', JSON.stringify({ status: 'archived' }))).status, 200);
   assert.equal((await call('PUT', ws, JSON.stringify({ members: [] }))).status, 200);
 });
 
@@ -803,38 +802,36 @@ test("the page names everyone who has signed in, and the Entra groups in the wor
   assert.deepEqual(readFixtureTree(root).groups, { [group]: 'Finance HK', [other]: 'Payroll team' });
 });
 
-test("everyone sees the skills, which every run loads; admins keep the connections, and each person their own websites, admins seeing anyone's and only letting one reach internal addresses", async () => {
+test("everyone sees the skills, which every run loads; admins keep the connections and deployment websites, everyone reads active websites", async () => {
   const b = sessionOf(await login(bob))!;
   const report = (list: { id: string }[]) => list.find(s => s.id === 'mail-report') as Record<string, unknown>;
   assert.deepEqual(Object.keys(report(await json('/skills', b))).sort(), ['description', 'id', 'name', 'pushed'], 'anyone signed in sees the skills');
-  assert.equal((await call('PUT', '/connections/portal', JSON.stringify({ type: 'website', url: 'https://portal.test/#/login' }))).status, 400, 'a website is no connection');
-  assert.equal((await call('POST', '/logins/sites', JSON.stringify({ name: 'portal', url: 'http://portal.test/' }), b)).status, 400, 'https only');
-  assert.deepEqual(await (await call('POST', '/logins/sites', JSON.stringify({ name: 'portal', url: 'https://portal.test/#/login', header: 'x-bot-token' }), b)).json(), { site: 'portal' }, 'anyone adds one');
-  assert.equal((await call('POST', '/logins/sites', JSON.stringify({ name: 'portal', url: 'https://portal.test/other' }), b)).status, 409, 'by a name of theirs once');
-  assert.deepEqual(await (await call('POST', '/logins/sites', JSON.stringify({ name: 'portal', url: 'https://portal.test/other' }))).json(), { site: 'portal' }, "another's may have that name too");
-  assert.equal((await call('PATCH', '/logins/sites/portal', JSON.stringify({ every: '5m' }), b)).status, 200, "its settings are its person's");
-  assert.equal((await call('PATCH', '/logins/sites/portal', JSON.stringify({ internal: true }), b)).status, 403, "letting it reach internal addresses is admins'");
-  assert.equal((await call('PATCH', '/logins/sites/portal', JSON.stringify({ hosts: 'evil.test' }), b)).status, 400, 'its hosts are allowed one by one');
-  assert.equal((await call('PATCH', `/logins/sites/portal?person=${bob}`, JSON.stringify({ every: '1h' }))).status, 403, "admins change no one else's settings");
-  assert.equal((await call('PATCH', `/logins/sites/portal?person=${bob}`, JSON.stringify({ internal: true }))).status, 200, 'but let it reach internal addresses');
-  const { added, ...site } = (await json('/logins/sites', b)).portal;
-  assert.deepEqual(site, { url: 'https://portal.test/#/login', hosts: [], writeback: true, header: 'x-bot-token', every: 5 });
-  for (const host of ['cdn.portal.test', 'sso.other.test', '10.1.2.3']) {
-    assert.equal((await call('POST', '/logins/web/portal/hosts', JSON.stringify({ host }), b)).status, 403, `persons never allow ${host}, even before a grant exists`);
+  assert.equal((await call('PUT', '/connections/erp', JSON.stringify({ type: 'website', url: 'https://erp.test/#/login' }))).status, 400, 'a website is no connection');
+  assert.equal((await call('POST', '/websites', JSON.stringify({ name: 'erp', url: 'https://erp.test/' }), b)).status, 403, 'only admins add deployment websites');
+  assert.equal((await call('POST', '/websites', JSON.stringify({ name: 'erp', url: 'http://erp.test/' }))).status, 400, 'https only');
+  assert.deepEqual(await (await call('POST', '/websites', JSON.stringify({ name: 'erp', url: 'https://erp.test/#/login', header: 'x-bot-token' }))).json(), { site: 'erp' });
+  assert.equal((await call('POST', '/websites', JSON.stringify({ name: 'erp', url: 'https://erp.test/other' }))).status, 409, 'unique deployment slug');
+  assert.equal((await call('PATCH', '/websites/erp', JSON.stringify({ every: '5m' }), b)).status, 403, 'only admins update deployment websites');
+  assert.equal((await call('PATCH', '/websites/erp', JSON.stringify({ every: '5m' }))).status, 200);
+  assert.equal((await call('PATCH', '/websites/erp', JSON.stringify({ hosts: 'evil.test' }))).status, 400, 'hosts must be an array');
+  assert.equal((await call('PATCH', '/websites/erp', JSON.stringify({ internal: true }))).status, 200);
+  const { added, updated_at, updated_by, generation, ...site } = (await json('/logins/sites', b)).erp;
+  assert.deepEqual(site, { url: 'https://erp.test/#/login', hosts: [], effectiveHosts: [], writeback: true, header: 'x-bot-token', every: 5, status: 'active', catalogSite: 'erp' });
+  for (const host of ['cdn.erp.test', 'sso.other.test', '10.1.2.3']) {
+    assert.equal((await call('POST', '/websites/erp/hosts', JSON.stringify({ host }), b)).status, 403, `non-admins never allow ${host}`);
   }
-  assert.equal((await call('POST', `/logins/web/portal/hosts?person=${adminEmail}`, JSON.stringify({ host: 'cdn.portal.test' }), b)).status, 403, "nor on another person's website");
-  assert.equal((await call('POST', `/logins/web/portal/hosts?person=${bob}`, JSON.stringify({ host: 'cdn.portal.test' }))).status, 200, "admins can allow a host on another person's website");
-  assert.deepEqual((await json('/logins/sites', b)).portal.hosts, ['cdn.portal.test']);
-  assert.equal((await call('DELETE', '/logins/web/portal/hosts/cdn.portal.test', undefined, b)).status, 200, 'its person retains Remove');
-  assert.deepEqual((await json('/logins/sites', b)).portal.hosts, []);
-  assert.equal((await call('POST', '/logins/web/portal/hosts', JSON.stringify({ host: 'cdn.portal.test' }), b)).status, 403, 'removal cannot be undone by a person');
-  assert.equal((await call('GET', '/logins/web/portal/refused', undefined, b)).status, 404, 'there is no refused-host route');
+  assert.equal((await call('POST', '/websites/erp/hosts', JSON.stringify({ host: 'cdn.erp.test' }))).status, 200);
+  assert.deepEqual((await json('/logins/sites', b)).erp.hosts, ['cdn.erp.test']);
+  assert.equal((await call('DELETE', '/websites/erp/hosts/cdn.erp.test', undefined, b)).status, 403, 'only admins remove catalog hosts');
+  assert.equal((await call('DELETE', '/websites/erp/hosts/cdn.erp.test')).status, 200);
+  assert.deepEqual((await json('/logins/sites', b)).erp.hosts, []);
+  assert.equal((await call('GET', '/logins/web/erp/refused', undefined, b)).status, 404, 'there is no refused-host route');
   assert.equal('refusedHosts' in await import('../src/browsers.ts'), false, 'nor a refusedHosts function');
-  assert.equal((await call('GET', `/logins/sites?person=${adminEmail}`, undefined, b)).status, 403, 'a person sees their own');
-  assert.deepEqual(Object.keys(await json(`/logins/sites?person=${bob}`)), ['portal'], "admins see anyone's");
-  assert.equal((await call('DELETE', '/logins/sites/portal')).status, 200, 'admins remove their own');
-  assert.deepEqual([Object.keys(await json('/logins/sites')), Object.keys(await json('/logins/sites', b))], [[], ['portal']], "and no one else's");
-  assert.equal((await call('DELETE', '/logins/sites/portal', undefined, b)).status, 200);
+  assert.equal((await call('GET', `/logins/sites?person=${adminEmail}`, undefined, b)).status, 403, 'a person sees their own view');
+  assert.deepEqual(Object.keys(await json(`/logins/sites?person=${bob}`)), ['erp'], "admins see anyone's");
+  assert.equal((await call('PATCH', '/websites/erp', JSON.stringify({ status: 'archived' }))).status, 200, 'admins archive websites');
+  assert.deepEqual([Object.keys(await json('/logins/sites')), Object.keys(await json('/logins/sites', b))], [[], []]);
+  assert.ok('erp' in (await json('/websites?all=1')).sites, 'archived websites remain visible with ?all=1 for admins');
   assert.deepEqual((await json('/connections', b)).map((c: { name: string }) => c.name), ['graph']);
 });
 
@@ -1582,13 +1579,13 @@ test('rf selects a series ceiling and archives series and workspaces, starts or 
   assert.match(listed, /^wh  Databricks wh  signed in since [\d-]+ [\d:]+\n  offers wh:adb-1\.azuredatabricks\.net\/w1  Warehouse Finance$/m);
   assert.equal(await rf('logins', 'unoffer', 'web:crm', 'web:crm'), 'web:crm no longer offers web:crm\n');
   assert.deepEqual(JSON.parse(await rf('logins', '--json')).find((l: { id: string }) => l.id === 'web:crm').offers, []);
-  await assert.rejects(rf('logins', 'allow', 'nosuch', 'cdn.example.com'), fails(1, /: 404 admin@demo\.test has no website nosuch/));
-  assert.equal(await rf('site', 'add', 'gg', 'https://gg.example.com/'), `added gg: sign in to it at ${base}/#logins, then rf site ask gg WORKSPACE REASON\n`);
-  assert.equal(await rf('site', 'add', 'gg-sso', 'https://gg.example.com/sso', '--header', 'x-bot-token'), `added gg-sso: sign in to it at ${base}/#logins, then rf site ask gg-sso WORKSPACE REASON\n`, 'two at one host');
-  await assert.rejects(rf('site', 'add', 'gg', 'https://other.example.com/'), fails(1, /: 409 you have a website gg already: name this one otherwise\n$/));
+  await assert.rejects(rf('site', 'hosts', 'add', 'nosuch', 'cdn.example.com'), fails(1, /: 404 no website nosuch in this deployment/));
+  assert.equal(await rf('site', 'add', 'gg', 'https://gg.example.com/'), `added gg: people sign in at ${base}/#logins, then rf site ask gg WORKSPACE REASON\n`);
+  assert.equal(await rf('site', 'add', 'gg-sso', 'https://gg.example.com/sso', '--header', 'x-bot-token'), `added gg-sso: people sign in at ${base}/#logins, then rf site ask gg-sso WORKSPACE REASON\n`, 'two at one host');
+  await assert.rejects(rf('site', 'add', 'gg', 'https://other.example.com/'), fails(1, /: 409 website gg already exists\n$/));
   assert.equal(await rf('site', 'set', 'gg', '--every', '5m'), 'saved\n');
   assert.deepEqual([(await json('/logins/sites')).gg.every, (await json('/logins/sites'))['gg-sso'].header], [5, 'x-bot-token']);
-  assert.equal(await rf('logins', 'allow', 'gg', 'cdn.gg-assets.example.net'), 'gg reaches cdn.gg-assets.example.net\n');
+  assert.equal(await rf('site', 'hosts', 'add', 'gg', 'cdn.gg-assets.example.net'), 'gg reaches cdn.gg-assets.example.net\n');
   await assert.rejects(rf('site', 'ask', 'gg', 'Making', 'month-end pulls'), fails(1, /: 409 sign in to gg first/));
   saveLogin(adminEmail, { id: 'web:gg', kind: 'website', name: 'GG', since, offers: [{ id: 'web:gg', name: 'GG' }] }, 'state');
   const request = await rf('site', 'ask', 'gg', 'Making', 'month-end pulls'), own = /^Approved at once, as you're an owner of Making\. Grant (\w+): /.exec(request)![1];
@@ -1598,10 +1595,9 @@ test('rf selects a series ceiling and archives series and workspaces, starts or 
   await assert.rejects(rf('site', 'ask', 'gg', 'Making', 'again'), fails(1, /: 409 you've been granted gg in Making already/));
   assert.match(await rf('grants', 'Making'), new RegExp(`^${own}  approved  since .+; approved by admin@demo\\.test Used by 0 runs`, 'm'));
   assert.equal(await rf('grant', 'revoke', own), 'revoked\n');
-  // Someone who doesn't own the workspace asks.
+  // Someone who doesn't own the workspace asks (using the deployment catalog website).
   const making = (await named('Making')).id, b = sessionOf(await login(bob))!;
   assert.equal((await call('PUT', `/api/workspaces/${making}`, JSON.stringify({ members: [bob] }))).status, 200);
-  assert.equal((await call('POST', '/logins/sites', JSON.stringify({ name: 'gg', url: 'https://gg.example.com/' }), b)).status, 200);
   saveLogin(bob, { id: 'web:gg', kind: 'website', name: 'GG', since, offers: [{ id: 'web:gg', name: 'GG' }] }, 'state');
   const bobs = await (await call('POST', '/grants', JSON.stringify({ site: 'gg', workspace: making, reason: 'month-end pulls' }), b)).json(), asked = bobs.id;
   assert.equal(bobs.state, 'pending');
@@ -1617,14 +1613,15 @@ test('rf selects a series ceiling and archives series and workspaces, starts or 
   assert.doesNotMatch(granted, /Approving lets|allows hosts/);
   assert.equal(await rf('grant', 'revoke', asked), 'revoked\n');
   assert.ok(!JSON.parse(await rf('logins', '--json')).some((l: { id: string }) => l.id === 'web:gg'), 'with no grant left, the login is signed out');
-  assert.equal((await call('DELETE', '/logins/sites/gg', undefined, b)).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${making}`, JSON.stringify({ members: [] }))).status, 200);
-  assert.equal(await rf('site', 'remove', 'gg'), 'removed gg\n');
-  await assert.rejects(rf('site', 'remove', 'gg'), fails(1, /: 404 admin@demo\.test has no website gg: theirs are crm, gg-sso/));
-  await assert.rejects(rf('site', 'add', 'gg'), fails(2, /^rf site add NAME URL /));
+  assert.equal(await rf('site', 'archive', 'gg'), 'archived gg\n');
+  assert.equal(await rf('site', 'unarchive', 'gg'), 'unarchived gg\n');
+  assert.equal(await rf('site', 'archive', 'gg'), 'archived gg\n');
+  await assert.rejects(rf('site', 'archive', 'nosuch'), fails(1, /: 404 no website nosuch in this deployment/));
+  await assert.rejects(rf('site', 'add', 'gg'), fails(2, /^rf site add NAME URL /m));
   for (const id of ['web:crm', 'web:erp', 'wh']) assert.equal(await rf('logins', 'signout', id), `signed out of ${id}\n`);
   await assert.rejects(rf('logins', 'signout', 'web:crm'), fails(1, /: 404 you have no login web:crm\n$/));
-  assert.equal((await call('DELETE', '/logins/sites/crm')).status, 200);
+  assert.equal((await call('PATCH', '/websites/crm', JSON.stringify({ status: 'archived' }))).status, 200);
 });
 
 test('the page hears of changes from an event stream, only of instances it can see', async () => {
@@ -2149,7 +2146,7 @@ test('rf request start logs quiet wakes without --wake and uses only the explici
     [adminEmail, undefined, undefined, false],
   ]);
   await quiet();
-  assert.equal((await call('DELETE', '/logins/sites/reqcrm')).status, 200);
+  assert.equal((await call('PATCH', '/websites/reqcrm', JSON.stringify({ status: 'archived' }))).status, 200);
 });
 
 test('preview handles CSV cells larger than 128 KB and workbooks with missing custom numFmtId entries', async () => {
@@ -2405,10 +2402,7 @@ test('run-start group renewal revokes workspace grants only after the last visib
   const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace: ws, name: 'S' }), cookie)).json();
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'L1', quiet: true }), cookie)).json();
   saveLogin(email, { id: 'web:renewed-grant', kind: 'website', name: 'Renewed grant', since: new Date().toISOString(), offers: [{ id: 'web:renewed-grant', name: 'Renewed grant' }] });
-  writeFileSync(join(personDir(email), 'websites.json'), JSON.stringify({
-    'renewed-grant': { url: 'https://portal.example.com/', hosts: ['portal.example.com'], writeback: true, added: new Date().toISOString(),
-      profile: { what: 'Supplier portal', category: 'vendor', risk: 'medium', flags: [] } },
-  }));
+  assert.equal((await call('POST', '/websites', JSON.stringify({ name: 'renewed-grant', url: 'https://portal.example.com/', hosts: ['portal.example.com'] }))).status, 200);
   const { id } = await (await call('POST', '/grants', JSON.stringify({ site: 'renewed-grant', workspace: ws, reason: 'Review invoices' }), cookie)).json();
   assert.equal((await call('POST', `/grants/${id}`, JSON.stringify({ approve: true }))).status, 200);
   entra.who.groups[email] = [second];
@@ -2430,10 +2424,7 @@ test('an RF_ADMINS admin keeps workspace grants when another admin changes their
   try {
     const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'AdminGrant' }), b)).json();
     saveLogin(adminEmail, { id: 'web:admin-grant', kind: 'website', name: 'Admin grant', since: new Date().toISOString(), offers: [{ id: 'web:admin-grant', name: 'Admin grant' }] });
-    const sites = join(personDir(adminEmail), 'websites.json');
-    writeFileSync(sites, JSON.stringify({ ...(existsSync(sites) ? JSON.parse(readFileSync(sites, 'utf8')) : {}),
-      'admin-grant': { url: 'https://portal.example.com/', hosts: ['portal.example.com'], writeback: true, added: new Date().toISOString(),
-        profile: { what: 'Supplier portal', category: 'vendor', risk: 'medium', flags: [] } } }));
+    assert.equal((await call('POST', '/websites', JSON.stringify({ name: 'admin-grant', url: 'https://portal.example.com/', hosts: ['portal.example.com'] }))).status, 200);
     const asked = await call('POST', '/grants', JSON.stringify({ site: 'admin-grant', workspace: ws, reason: 'Review invoices' }));
     assert.equal(asked.status, 200);
     const { id } = await asked.json();

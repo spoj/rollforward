@@ -100,12 +100,12 @@ test('website lists use native collapsed disclosures and keep drafts through ref
       ...Object.fromEntries(['wiki', 'payroll', 'expenses', 'archive'].map(name => [name, { url: `https://${name}.example.test/signin/long-path?account=finance`, hosts: [] }])),
     };
     await page.click('#sidefoot [data-act=logins]');
-    const ledger = page.locator('details[data-shown="web:ledger"]'), bank = page.locator('details[data-shown="web:bank"]'), add = page.locator('details[data-shown=site-add]');
+    const ledger = page.locator('details[data-shown="web:ledger"]'), bank = page.locator('details[data-shown="web:bank"]');
     assert.equal(await page.locator('#pv details[open]').count(), 0);
     assert.match(await ledger.locator('> summary').innerText(), /ledger ledger\.client\.test · signed in · 1 approved/);
     assert.match(await bank.locator('> summary').innerText(), /bank bank\.test · not signed in · 1 pending/);
     assert.doesNotMatch((await page.locator('#pv').innerText()), /https:\/\/|Sign in yourself|What runs there use/);
-    assert.equal(await page.locator('#site-name').isVisible(), false);
+    assert.equal(await page.locator('#site-name').count(), 0, 'users do not add deployment websites in the Logins dialog');
     const info = page.getByRole('button', { name: 'About website logins', exact: true }), explanation = page.locator('#websites-info');
     assert.equal(await explanation.isVisible(), false);
     await info.hover();
@@ -145,21 +145,9 @@ test('website lists use native collapsed disclosures and keep drafts through ref
     await page.evaluate(() => renderPv());
     assert.equal(await ledger.getAttribute('open'), '');
     assert.equal(await bank.getAttribute('open'), null);
-    const addInfo = page.getByRole('button', { name: 'About adding a website', exact: true });
-    await addInfo.click();
-    assert.equal(await page.locator('#site-add-info').isVisible(), true);
-    assert.equal(await add.getAttribute('open'), null, 'the info button does not toggle Add website');
-    await page.locator('#site-add-info').click();
-    assert.equal(await add.getAttribute('open'), null, 'reading the explanation does not toggle Add website either');
-    await page.keyboard.press('Escape');
-    await add.locator('> summary').focus();
-    await page.keyboard.press('Space');
-    await page.fill('#site-name', 'new bank');
-    await page.evaluate(() => refresh());
-    assert.equal(await page.inputValue('#site-name'), 'new bank');
     for (const width of [930, 390, 320]) {
       await page.setViewportSize({ width, height: 559 });
-      assert.equal(await page.locator('#pv .pvb').evaluate(el => el.scrollWidth <= el.clientWidth), true, `${width}px expanded websites and Add website`);
+      assert.equal(await page.locator('#pv .pvb').evaluate(el => el.scrollWidth <= el.clientWidth), true, `${width}px expanded websites`);
       await info.tap();
       const box = (await explanation.boundingBox())!;
       assert.ok(box.x >= 0 && box.x + box.width <= width, `${width}px info stays on screen`);
@@ -205,7 +193,7 @@ test('info popovers fit an empty website list, remain hoverable, and Escape dism
     for (const width of [930, 320]) {
       await page.setViewportSize({ width, height: 559 });
       await page.getByRole('button', { name: 'Close', exact: true }).focus();
-      const icon = page.getByRole('button', { name: 'About adding a website', exact: true }), note = page.locator('#site-add-info');
+      const icon = page.getByRole('button', { name: 'About website logins', exact: true }), note = page.locator('#websites-info');
       await icon.hover();
       const box = (await note.boundingBox())!;
       assert.ok(box.y >= 0 && box.y + box.height <= 559 && box.x >= 0 && box.x + box.width <= width, `${width}px empty-list explanation is not clipped`);

@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, rfDir, saveTree, tree, writeJson } from '../src/system.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
 import { createInstance, openStore } from '../src/store.ts';
 import { startMessageStore } from '../src/message-store.ts';
 import { authority, personDir, saveLogin } from '../src/logins.ts';
@@ -41,7 +42,7 @@ const mockService = createServer(async (req, res) => {
     if (capabilities404) return void res.writeHead(404).end('{"error":"no such route"}');
     if (malformedCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1' }));
     if (customCapabilities) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(customCapabilities));
-    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+    return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   }
   if (u.pathname === '/sessions' && req.method === 'GET') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...remoteSessions.keys()].map(id => ({ id }))));
@@ -236,10 +237,7 @@ saveTree({ workspaces: { w: { name: 'Acme', owners: [ALICE], members: [] } }, se
 saveSeriesSettings(join(tmp, 'series', 's1'), { version: 1, epoch: 1, since: '' });
 writeJson('users.json', { [ALICE]: { role: 'admin' } });
 writeJson('grants.json', { g1: { workspace: 'w', person: ALICE, site: 'erp', reason: 'test', at: '', state: 'approved' } });
-mkdirSync(personDir(ALICE), { recursive: true });
-writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
-  erp: { url: 'https://erp.example.com/app', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' },
-}));
+seedCatalogSites({ erp: { url: 'https://erp.example.com/app', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' } });
 saveLogin(ALICE, { id: 'web:erp', kind: 'website', name: 'erp', since: '2026-11-01T00:00:00Z', offers: [{ id: 'web:erp', name: 'erp' }] }, JSON.stringify({ cookies: [], origins: [] }));
 
 const {
@@ -280,7 +278,7 @@ after(() => {
 test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -> host SHA-256 manifest -> keep -> DELETE ?sealed=1, and manifest tamper detection', async () => {
   capabilities404 = false;
   const caps = await probeCapabilities();
-  assert.deepEqual(caps, { version: '0.3.1', auditV2: 2, seal: true, activity: true });
+  assert.deepEqual(caps, { version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true });
 
   const inst = makeInst('v2full');
   const b = new Browsers(inst, 1);
@@ -552,22 +550,22 @@ test('crash-safe keep() failure retains journal + spool and reap() resumes idemp
 test('S1 browser floor: reap() rejects 404, auditV2 < 2, or !seal; sends internalHosts without DNS fan-out; passUpgrade strips x-rf-*', async () => {
   // 1. /capabilities 404 throws BrowserIncompatibleError
   capabilities404 = true;
-  await assert.rejects(() => probeCapabilities(), e => e instanceof BrowserIncompatibleError && /0\.3\.1/.test(e.message));
+  await assert.rejects(() => probeCapabilities(), e => e instanceof BrowserIncompatibleError && /0\.4\.0/.test(e.message));
   await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError);
   capabilities404 = false;
 
-  // 2. auditV2 < 2 or !seal throws BrowserIncompatibleError
-  customCapabilities = { version: '0.3.0', auditV2: 1, seal: true, activity: true };
+  // 2. auditV2 < 2, !seal, or missing/false ceiling throws BrowserIncompatibleError
+  customCapabilities = { version: '0.3.0', auditV2: 1, seal: true, activity: true, ceiling: true };
   await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /auditV2=1/.test(e.message));
-  customCapabilities = { version: '0.3.0', auditV2: 2, seal: false, activity: true };
+  customCapabilities = { version: '0.3.0', auditV2: 2, seal: false, activity: true, ceiling: true };
   await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /seal=false/.test(e.message));
+  customCapabilities = { version: '0.3.8', auditV2: 2, seal: true, activity: true };
+  await assert.rejects(() => reap(), e => e instanceof BrowserIncompatibleError && /ceiling=false/.test(e.message));
   customCapabilities = null;
 
   // 3. POST /sessions sends exact internalHosts (no wildcards) computed from admin letIn()
   const { setLetIn } = await import('../src/connections.ts');
-  writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
-    erp: { url: 'https://erp.example.com/app', hosts: ['10.20.30.40', '*.erp.example.com'], writeback: true, added: '2026-11-01T00:00:00Z' },
-  }));
+  seedCatalogSites({ erp: { url: 'https://erp.example.com/app', hosts: ['10.20.30.40', '*.erp.example.com'], writeback: true, added: '2026-11-01T00:00:00Z' } });
   setLetIn(['10.20.30.40', '*.erp.example.com'], ALICE, true);
   try {
     const instInt = makeInst('v2internal');
@@ -579,9 +577,7 @@ test('S1 browser floor: reap() rejects 404, auditV2 < 2, or !seal; sends interna
     await bInt.close('erp');
   } finally {
     setLetIn(['10.20.30.40', '*.erp.example.com'], ALICE, false);
-    writeFileSync(join(personDir(ALICE), 'websites.json'), JSON.stringify({
-      erp: { url: 'https://erp.example.com/app', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' },
-    }));
+    seedCatalogSites({ erp: { url: 'https://erp.example.com/app', hosts: [], writeback: true, added: '2026-11-01T00:00:00Z' } });
   }
 
   // 5. Verify passUpgrade strips all x-rf-* headers

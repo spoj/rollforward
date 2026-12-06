@@ -35,7 +35,7 @@ const browser = createServer(async (req, res) => {
   res.setHeader('content-type', 'application/json');
   if (req.headers.authorization !== 'Bearer browser-key') return void res.writeHead(401).end('{"error":"bad browser key"}');
   if (browserError) return void res.writeHead(503).end(JSON.stringify({ error: browserError }));
-  if (url.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.3.1', auditV2: 2, seal: true, activity: true }));
+  if (url.pathname === '/capabilities') return void res.end(JSON.stringify({ version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true }));
   if (url.pathname === '/blocked') return void res.end(JSON.stringify(Object.fromEntries(url.searchParams.getAll('host').map(h => [h, blocked.has(h)]))));
   if (url.pathname === '/sessions' && req.method === 'POST') {
     const id = `b${++serial}`;
@@ -107,7 +107,7 @@ const browserUrl = `http://127.0.0.1:${(browser.address() as { port: number }).p
 const tunnelUrl = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: browserUrl, RF_BROWSER_KEY: 'browser-key', RF_TUNNEL_URL: tunnelUrl, RF_TUNNEL_KEY: 'tunnel-key', RF_TUNNEL_PROXY: 'https://proxy.company.test:8799', RF_PUBLIC_URL: 'https://rf.company.test' });
 const { addVpn, cancelVpnSignIn, disconnectVpn, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpnHosts, vpns, vpnVia } = await import('../src/vpns.ts');
-const { Browsers, addSite, allowHost, changeWebsite, endSignIn, keepAlive, serveBrowsers, setSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { Browsers, addCatalogHost, addCatalogSite, catalogSitesView, endSignIn, keepAlive, serveBrowsers, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
 const { CAPS, can } = await import('../src/auth.ts');
 const { logins, personDir, saveLogin, secret } = await import('../src/logins.ts');
 const { visible } = await import('../src/grants.ts');
@@ -149,8 +149,7 @@ const connectVpn = async (person = alice, name = 'client') => {
   return tunnelCalls.findLast(c => c.method === 'POST')!;
 };
 const site = async (person = alice, name = 'portal', url = 'https://erp.client.test/sign-in') => {
-  await addSite(person.email, name, url);
-  await setSite(person, name, { via: 'client' });
+  if (!catalogSitesView()[name]) await addCatalogSite(admin, name, { url, via: 'client' });
   saveLogin(person.email, { id: `web:${name}`, kind: 'website', name, since: new Date().toISOString(), offers: [{ id: `web:${name}`, name }] }, JSON.stringify({ cookies: [], origins: [] }));
   const all = readJson<Record<string, unknown>>('grants.json', {});
   all[`${person.email} ${name}`] = { workspace: 'w', person: person.email, site: name, reason: 'Client reporting', at: '', state: 'approved' };
@@ -372,14 +371,16 @@ test('removing a definition deletes every person\'s tunnel for it, leaving other
 test('website via is explicitly gated to set, validated, preserved by other settings, and cleared with an empty value', async () => {
   await site();
   writeJson('capabilities.json', { vpn: [alice.email] });
-  await assert.rejects(setSite(admin, 'portal', { via: 'client' }, alice.email), { status: 403 });
-  await assert.rejects(setSite(bob, 'missing', { via: 'client' }), /explicit vpn capability/);
-  await assert.rejects(setSite(alice, 'portal', { via: 'unknown' }), { status: 404 });
-  await assert.rejects(setSite(alice, 'portal', { via: false }), /a VPN name/);
-  await setSite(alice, 'portal', { every: '9m', writeback: false });
-  assert.equal(websitesOf(alice.email).portal.via, 'client');
-  await setSite(alice, 'portal', { via: '' });
-  assert.equal(Object.hasOwn(websitesOf(alice.email).portal, 'via'), false);
+  await assert.rejects(setCatalogSite(alice, 'portal', { via: 'client' }), { status: 403 });
+  await assert.rejects(setCatalogSite(admin, 'portal', { via: 'client' }), /explicit vpn capability/);
+  writeJson('capabilities.json', { vpn: [alice.email, admin.email] });
+  await assert.rejects(setCatalogSite(admin, 'portal', { via: 'unknown' }), { status: 404 });
+  await assert.rejects(setCatalogSite(admin, 'portal', { via: false }), /a VPN name/);
+  await setCatalogSite(admin, 'portal', { every: '9m', writeback: false });
+  assert.equal(catalogSitesView().portal.via, 'client');
+  writeJson('capabilities.json', { vpn: [alice.email] });
+  await setCatalogSite(admin, 'portal', { via: '' });
+  assert.equal(Object.hasOwn(catalogSitesView().portal, 'via'), false);
 });
 
 test('website sign-in needs its own person\'s VPN and routes only its registrable domain, keeping SSO/CDNs direct', async () => {
@@ -405,9 +406,9 @@ test('website sign-in needs its own person\'s VPN and routes only its registrabl
 test('VPN own-domain host allowance skips local DNS and internal.json while keeping forbidden host rules', async () => {
   await site();
   process.env.RF_PUBLIC_URL = 'https://rf.client.test';
-  await assert.rejects(allowHost(admin, 'portal', 'rf.client.test', alice.email), /rollforward's own/);
-  await assert.rejects(allowHost(admin, 'portal', 'graph.microsoft.com', alice.email), /m365's/);
-  await allowHost(admin, 'portal', 'more.client.test', alice.email);
+  await assert.rejects(addCatalogHost(admin, 'portal', 'rf.client.test'), /rollforward's own/);
+  await assert.rejects(addCatalogHost(admin, 'portal', 'graph.microsoft.com'), /m365's/);
+  await addCatalogHost(admin, 'portal', 'more.client.test');
   assert.equal(lookups.includes('more.client.test'), false);
   assert.deepEqual(Object.keys(readJson('internal.json', {})), []);
 });

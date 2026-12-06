@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { seedCatalogSites } from './catalog-fixture.ts';
 import { initSystem, saveTree, writeJson } from '../src/system.ts';
 import { logins, personDir, saveLogin } from '../src/logins.ts';
 
@@ -56,9 +57,8 @@ function keeping(people: string[], at: number, url = 'https://e1.synthetic.test/
   writeJson('users.json', Object.fromEntries(people.map(p => [p, { role: 'user' }])));
   writeJson('capabilities.json', { keepalive: people });
   writeJson('grants.json', Object.fromEntries(people.map(p => [p, { workspace: 'w', person: p, site: 'e1', at: '', reason: 'work', state: 'approved' }])));
+  seedCatalogSites({ e1: { url, hosts: [], writeback: true, added: '' } });
   for (const p of people) {
-    mkdirSync(personDir(p), { recursive: true });
-    writeFileSync(join(personDir(p), 'websites.json'), JSON.stringify({ e1: { url, hosts: [], writeback: true, added: '' } }));
     saveLogin(p, { id: 'web:e1', kind: 'website', name: 'e1', since: new Date(at).toISOString(), keepalive: new Date(at + 7 * 86_400_000).toISOString(), offers: [{ id: 'web:e1', name: 'e1' }] }, JSON.stringify({ cookies: [{ domain: 'e1.synthetic.test', value: p }], origins: [] }));
   }
 }
