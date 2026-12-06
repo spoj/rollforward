@@ -18,7 +18,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'rf-costs-')), root = join(tmp, 'data');
 const adminEmail = 'admin@demo.test', bobEmail = 'bob@demo.test', secretKey = 'sk-or-server-secret-999', exaSecret = 'exa-server-secret-888';
 const today = new Date().toISOString().slice(0, 10);
 
-let entra: Awaited<ReturnType<typeof idp>>, proc: ChildProcess, browser: Browser, base = '';
+let entra: Awaited<ReturnType<typeof idp>>, proc: ChildProcess, browser: Browser, base = '', hookBase = '';
 let adminCookie = '', bobCookie = '', adminHome = '', bobHome = '';
 let keyQueries = 0;
 let completionStatus = 200;
@@ -184,7 +184,25 @@ before(async () => {
   base = `http://127.0.0.1:${port}`;
   entra = await idp();
 
-  const upstream = `import { upstreams } from ${JSON.stringify(pathToFileURL(join(app, 'src', 'connections.ts')).href)}; upstreams['openrouter.ai'] = upstreams['api.exa.ai'] = ${JSON.stringify(provUrl)};`;
+  const probe2 = createNetServer();
+  await new Promise<void>(ok => probe2.listen(0, '127.0.0.1', ok));
+  const hookPort = (probe2.address() as { port: number }).port;
+  await new Promise(ok => probe2.close(ok));
+  hookBase = `http://127.0.0.1:${hookPort}`;
+  const upstream = `
+    import { createServer } from 'node:http';
+    import { serverCall, upstreams } from ${JSON.stringify(pathToFileURL(join(app, 'src', 'connections.ts')).href)};
+    upstreams['openrouter.ai'] = upstreams['api.exa.ai'] = ${JSON.stringify(provUrl)};
+    createServer(async (req, res) => {
+      try {
+        const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+        const out = await serverCall(body.service, body.path, body.payload, body.meta);
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(out));
+      } catch (e) {
+        res.writeHead(e?.status ?? 500, { 'content-type': 'text/plain' }).end(e?.message ?? String(e));
+      }
+    }).listen(${hookPort}, '127.0.0.1');
+  `;
   proc = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(upstream)}`, join(app, 'src', 'server.ts'), root, String(port)], {
     env: {
       ...process.env,
@@ -247,20 +265,14 @@ test('isLowCredit triggers below RF_LOW_CREDIT_USD or below 10% of limit, and ig
   }
 });
 
-test('daily totals, live website-check attribution, cached /api/v1/key view, unattributed difference, estimated runs, and low-credit alerts', async () => {
-  // 1. Trigger a real live website check as bob: 2 OpenRouter turns ($0.02 + $0.03 = $0.05) + 1 Exa search ($0.005) = $0.055.
-  assert.equal((await fetch(`${base}/logins/sites`, {
-    method: 'POST', headers: { cookie: bobCookie, 'content-type': 'application/json' },
-    body: JSON.stringify({ name: 'vendor-erp', url: 'https://portal.example.com/' }),
-  })).status, 200);
-  const { id: signinId } = await (await fetch(`${base}/logins/web/vendor-erp`, {
-    method: 'POST', headers: { cookie: bobCookie, 'content-type': 'application/json' }, body: '{}',
-  })).json();
-  assert.equal((await fetch(`${base}/signins/${signinId}`, { method: 'POST', headers: { cookie: bobCookie, 'content-type': 'application/json' }, body: '{}' })).status, 200);
-  for (let i = 0; (await apiJson('/logins/sites', bobCookie))['vendor-erp'].checking; i++) {
-    assert.ok(i < 100, 'the background website check finishes');
-    await new Promise(ok => setTimeout(ok, 20));
-  }
+test('daily totals, live server-call attribution, cached /api/v1/key view, unattributed difference, estimated runs, and low-credit alerts', async () => {
+  // 1. Trigger live serverCall() attribution inside the running server: 2 OpenRouter turns ($0.02 + $0.03 = $0.05) + 1 Exa search ($0.005) = $0.055.
+  const trigger = (service: 'openrouter' | 'exa', path: string, payload: object, meta: object) =>
+    fetch(hookBase, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ service, path, payload, meta }) });
+  const meta = { kind: 'website-check', site: 'vendor-erp', person: bobEmail };
+  assert.equal((await trigger('openrouter', '/api/v1/chat/completions', { model: 'test', messages: [{ role: 'user', content: 'step 1' }] }, meta)).status, 200);
+  assert.equal((await trigger('exa', '/search', { query: 'auth.other-example.com' }, meta)).status, 200);
+  assert.equal((await trigger('openrouter', '/api/v1/chat/completions', { model: 'test', messages: [{ role: 'tool', content: 'ok' }] }, meta)).status, 200);
 
   // 2. Verify /api/v1/key caching: multiple admin requests within TTL make only one upstream key call.
   const q0 = keyQueries;
@@ -472,22 +484,19 @@ test('masthead escapes upstream reset strings and 402 credit_error messages', as
 });
 
 test('402 credit_error surfaces on /me, /api/status, and rf status for admins only, even when key remaining is healthy', async () => {
-  // Restore healthy key balance (low_credit = false) and trigger a shared-key 402 via website-check.
+  // Restore healthy key balance (low_credit = false) and trigger a shared-key 402 via serverCall().
   keyPayload = { label: 'sk-or-v1-leaked...999', usage: 100, usage_daily: 0.95, limit: 1000, limit_remaining: 900, limit_reset: 'daily' };
   await new Promise(ok => setTimeout(ok, 1350));
   completionStatus = 402;
   completionErrorBody = { error: { code: 402, message: `Insufficient account credits (${secretKey})`, metadata: { limit_source: 'openrouter_credits' } } };
   try {
-    assert.equal((await fetch(`${base}/logins/sites`, { method: 'POST', headers: { cookie: adminCookie, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'credit402', url: 'https://credit402.example.com/' }) })).status, 200);
-    const { id: signinId } = await (await fetch(`${base}/logins/web/credit402`, { method: 'POST', headers: { cookie: adminCookie, 'content-type': 'application/json' }, body: '{}' })).json();
-    assert.equal((await fetch(`${base}/signins/${signinId}`, { method: 'POST', headers: { cookie: adminCookie, 'content-type': 'application/json' }, body: '{}' })).status, 200);
-    // Wait for background website-check to hit the 402.
-    let adminMe: any;
-    for (let i = 0; i < 40; i++) {
-      adminMe = await apiJson('/me');
-      if (adminMe.credit_error) break;
-      await new Promise(ok => setTimeout(ok, 100));
-    }
+    const res402 = await fetch(hookBase, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ service: 'openrouter', path: '/api/v1/chat/completions', payload: { model: 'test', messages: [{ role: 'user', content: 'hi' }] }, meta: { kind: 'execpolicy', person: adminEmail } }),
+    });
+    assert.equal((await res402.json()).status, 402);
+    const adminMe = await apiJson('/me');
     assert.ok(adminMe.credit_error, 'admin /me exposes credit_error during 402 outage');
     assert.equal(adminMe.low_credit, undefined, 'healthy key limit keeps low_credit absent');
     assert.equal(adminMe.credit_error.message, 'Insufficient account credits ([redacted])');

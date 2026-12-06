@@ -149,36 +149,6 @@ test('saving a website sign-in keeps its expanded setup row', async () => {
   } finally { await page.close(); }
 });
 
-test('collapsed website rows warn about legacy grant concerns despite a low-risk current profile', async () => {
-  const warning = 'Can approve payments', { page } = await open('user', [{ ...grant, flags: [warning], adminOnly: true,
-    adminWhy: 'The old check rates portal high risk: an admin decides', check: { risk: 'high', flags: [warning], summary: 'An earlier check.', hosts: [] } }]);
-  try {
-    await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { url: grant.url, hosts: [], profile: grant.profile } } }));
-    await page.click('#sidefoot [data-act=logins]');
-    const row = page.locator('details[data-shown="web:portal"]');
-    assert.match(await row.locator('> summary').innerText(), /warning/);
-    await row.locator('> summary').click();
-    assert.match(await row.innerText(), /Can approve payments/);
-    assert.match(await row.innerText(), /Only an admin can approve/);
-  } finally { await page.close(); }
-});
-
-test('one website check error is shared by its workspace grants without hiding other warnings', async () => {
-  const error = 'The website classifier timed out', why = `the website profile could not be checked: ${error}`;
-  const { page } = await open('user', [{ ...grant, id: 'approved-error', state: 'approved', profile: { error }, flags: [why], adminOnly: true },
-    { ...grant, id: 'pending-error', profile: { error }, flags: [why, 'Can approve payments'], adminOnly: true, adminWhy: `${why}: an admin decides` }]);
-  try {
-    await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { url: grant.url, hosts: [], profile: { error } } } }));
-    await page.click('#sidefoot [data-act=logins]');
-    const row = page.locator('details[data-shown="web:portal"]');
-    await row.locator('> summary').click();
-    assert.doesNotMatch(await row.innerText(), new RegExp(error));
-    assert.match(await row.innerText(), /Automatic safety check unavailable — an admin can still approve workspace access/);
-    assert.match(await row.innerText(), /Can approve payments/);
-    assert.match(await row.innerText(), /Waiting on an admin|Only an admin can approve/);
-  } finally { await page.close(); }
-});
-
 test('a sign-in counts down from the server expiry, never asks to allow hosts, and expires without saving', async () => {
   const { page, requests } = await open('user');
   try {
@@ -303,39 +273,11 @@ for (const attempt of ['Cancel', 'Escape', 'backdrop', 'navigation', 'duplicate 
   }
 });
 
-for (const fails of [false, true]) test(`a saved login stays usable while background checking ${fails ? 'fails' : 'succeeds'}`, async () => {
-  const { page, requests } = await open('user');
-  let assessment: object = { checking: true };
-  try {
-    await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { url: 'https://portal.test/start', hosts: [], ...assessment } } }));
-    await page.click('#sidefoot [data-act=logins]');
-    await page.click('details[data-shown="web:portal"] > summary');
-    await page.click('[data-act=web-signin]');
-    await page.click('[data-act=signin-save]');
-    await page.waitForSelector('#pv .lline');
-    await page.getByText('Login saved', { exact: true }).waitFor();
-    await page.getByText('Checking website…', { exact: true }).waitFor();
-    assert.match(await page.innerText('#pv'), /1 of 1 signed in/);
-    assert.equal(await page.locator('[data-act=signin-save]').count(), 0);
-    assert.equal(await page.isDisabled('[data-act=unpv]'), false);
-    assessment = { checking: false, profile: fails ? { error: 'OpenRouter answered 500' } : grant.profile };
-    await page.evaluate(() => refresh());
-    assert.equal(await page.getByText('Checking website…', { exact: true }).count(), 0);
-    assert.equal(await page.getByText('Automatic safety check unavailable — an admin can still approve workspace access').count(), fails ? 1 : 0);
-    assert.equal(await page.locator('[data-act=signout-login][data-id="web:portal"]').count(), 1);
-    await page.keyboard.press('Escape');
-    await page.waitForSelector('#pv:not([open])', { state: 'attached' });
-    assert.equal(requests.filter(r => r.path === '/signins/s1' && r.method === 'DELETE').length, 0);
-  } finally {
-    await page.close();
-  }
-});
-
-test('assessment refreshes preserve Logins drafts and cannot restore an older Checking response', async () => {
+test('Logins refreshes preserve drafts across overlapping requests', async () => {
   const { page } = await open('user'), gate = Promise.withResolvers<void>(), seen = Promise.withResolvers<void>();
   const portal = { url: 'https://portal.test/start', hosts: [], header: 'x-bot-token' };
   try {
-    await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { ...portal, checking: true } } }));
+    await page.route('**/logins/sites', r => r.fulfill({ json: { portal } }));
     await page.click('#sidefoot [data-act=logins]');
     await page.click('details[data-shown="web:portal"] > summary');
     await page.fill('#hdr-portal', 'fake-token-draft');
@@ -347,39 +289,19 @@ test('assessment refreshes preserve Logins drafts and cannot restore an older Ch
       if (++reads === 1) {
         seen.resolve();
         await gate.promise;
-        return r.fulfill({ json: { portal: { ...portal, checking: true } } });
       }
-      return r.fulfill({ json: { portal: { ...portal, checking: false, profile: grant.profile } } });
+      return r.fulfill({ json: { portal } });
     });
     await page.evaluate(() => { window.oldRefresh = refresh(); });
     await seen.promise;
     await page.evaluate(() => refresh());
     gate.resolve();
     await page.evaluate(() => window.oldRefresh);
-    assert.equal(await page.getByText('Checking website…', { exact: true }).count(), 0);
     assert.equal(await page.inputValue('#hdr-portal'), 'fake-token-draft');
     assert.equal(await page.inputValue('#site-name'), 'draft-site');
     assert.equal(await page.inputValue('input[placeholder="What runs there use it for"]'), 'draft-reason');
   } finally {
     gate.resolve();
-    await page.close();
-  }
-});
-
-test('a saved login with a failed model profile shows a website-check warning, not an authentication failure', async () => {
-  const { page } = await open('user');
-  try {
-    await page.route('**/logins/sites', r => r.fulfill({ json: { portal: { url: 'https://portal.test/start', hosts: [], profile: { error: 'OpenRouter answered 500' } } } }));
-    await page.click('#sidefoot [data-act=logins]');
-    await page.click('details[data-shown="web:portal"] > summary');
-    await page.click('[data-act=web-signin]');
-    await page.click('[data-act=signin-save]');
-    await page.waitForSelector('#pv .lline');
-    assert.match(await page.innerText('#pv'), /1 of 1 signed in/);
-    assert.equal(await page.locator('[data-act=signout-login][data-id="web:portal"]').count(), 1);
-    await page.getByText('Automatic safety check unavailable — an admin can still approve workspace access').waitFor({ timeout: 1000 });
-    assert.equal(await page.getByText('OpenRouter answered 500', { exact: true }).isVisible(), false, 'raw error stays in collapsed detail');
-  } finally {
     await page.close();
   }
 });
@@ -481,43 +403,25 @@ test('a Logins refresh error after Save does not offer to save or cancel a consu
   }
 });
 
-test('grant cards disclose scope, profile, flags, admin decisions, usage and legacy checks in each settings view', async () => {
+test('grant cards disclose scope, reason, owner approval and usage in each settings view', async () => {
   const grants = [grant,
-    { ...grant, id: 'general', profile: { ...grant.profile, category: 'general' }, adminOnly: true, adminWhy: 'This is a general-purpose website: an admin decides', flags: ['Files may be shared outside the company'] },
-    { ...grant, id: 'high', profile: { ...grant.profile, risk: 'high' }, adminOnly: true, adminWhy: 'The website is high risk: an admin decides', flags: ['Can approve payments'] },
     { ...grant, id: 'approved', state: 'approved', by: person, decided: '2026-11-02T10:00:00Z', use: { runs: 7, wrote: 2, last: '2026-11-03T10:00:00Z' } },
-    { id: 'legacy', workspace: 'w1', person, site: 'portal', url: 'https://portal.test/start', state: 'pending', reason: 'An older request',
-      check: { summary: 'An earlier ledger check.', risk: 'medium', flags: ['Earlier concern'], hosts: ['sso.portal.test'] } },
   ];
   const { page } = await open('user', grants);
   try {
     await page.click('[data-act=waiting]');
     const card = page.locator('[data-grant=g1]');
     assert.match(await card.innerText(), /Bob asks for runs in Finance to use their portal login to portal\.test/);
-    assert.match(await card.innerText(), /Company system/);
-    assert.doesNotMatch(await card.innerText(), /low risk/);
-    assert.match(await card.innerText(), /The company ledger\./);
     assert.match(await card.innerText(), /including submitting and approving/);
     assert.match(await card.innerText(), /Reason: Fetch the weekly ledger/);
     assert.equal(await card.locator('[data-act=grant-approve], [data-act=grant-deny]').count(), 2);
-    for (const id of ['general', 'high']) {
-      const gated = page.locator(`[data-grant=${id}]`);
-      assert.equal(await gated.locator('[data-act=grant-approve]').count(), 0);
-      assert.equal(await gated.locator('[data-act=grant-deny]').count(), 1);
-      assert.match(await gated.innerText(), /Only an admin can approve/);
-      assert.match(await gated.innerText(), /Flags:/);
-      assert.match(await gated.innerText(), id === 'general' ? /general-purpose website/ : /website is high risk/);
-    }
-    assert.match(await page.locator('[data-grant=legacy]').innerText(), /medium risk[\s\S]*An earlier ledger check\.[\s\S]*Earlier concern[\s\S]*sso\.portal\.test/);
     assert.equal(await page.locator('[data-grant=approved]').count(), 0);
     await page.click('#pv [data-act=unpv]');
     await page.click('.row.ws [data-act=workspace-settings]');
     const used = page.locator('[data-grant=approved]');
     await used.locator('summary').click();
-    await page.locator('[data-grant=legacy] > summary').click();
     assert.match(await used.innerText(), /Opened in 7 runs · 2 runs wrote · last used/);
     assert.equal(await used.locator('[data-act=grant-revoke]').count(), 1);
-    assert.doesNotMatch(await page.locator('[data-grant=legacy]').innerText(), /undefined|NaN|Opened in/);
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.locator('#pv .pvb').evaluate(el => el.scrollWidth <= el.clientWidth), true);
     await page.click('#pv [data-act=unpv]');
@@ -528,36 +432,6 @@ test('grant cards disclose scope, profile, flags, admin decisions, usage and leg
     assert.equal(await page.locator('[data-act=allow-host]').count(), 0);
   } finally {
     await page.close();
-  }
-});
-
-test('only admins see the server-filtered high and internal host decisions in Waiting', async () => {
-  for (const role of ['user', 'admin']) {
-    const { page, requests, responses } = await open(role, [{ ...grant, adminOnly: true, adminWhy: 'A general-purpose website', profile: { ...grant.profile, category: 'general' } }]);
-    try {
-      await page.evaluate(() => {
-        tree[0].series = [{ id: 's1', name: 'Ledger', single: false, archived: false, requests: [], instances: [{ id: 'i1', label: 'November', asks: [] }] }];
-        refused = [
-          { run: 1, login: 'bob@demo.test', site: 'portal', host: 'files.other.test', count: 1, inst: 'i1', why: 'High risk: can share files.' },
-          { run: 1, login: 'bob@demo.test', site: 'portal', host: 'internal.test', count: 1, inst: 'i1', why: 'An internal address.' },
-        ];
-      });
-      responses['/api/status'] = { refused: [] };
-      await page.click('[data-act=waiting]');
-      assert.equal(await page.locator('[data-act=allow-host]').count(), role === 'admin' ? 2 : 0);
-      assert.equal(await page.locator('[data-act=refuse-host]').count(), role === 'admin' ? 2 : 0);
-      assert.equal(await page.locator('[data-act=grant-approve]').count(), role === 'admin' ? 1 : 0);
-      if (role === 'admin') {
-        assert.match(await page.textContent('#pv') ?? '', /High risk: can share files\.[\s\S]*An internal address\./);
-        await page.click('[data-act=allow-host][data-host="files.other.test"]');
-        await page.waitForSelector('[data-act=allow-host]', { state: 'detached' });
-        assert.deepEqual(requests.find(r => r.path.startsWith('/logins/web/portal/hosts?')), {
-          path: '/logins/web/portal/hosts?person=bob%40demo.test', method: 'POST', body: { host: 'files.other.test', allowInternal: false },
-        });
-      } else assert.doesNotMatch(await page.textContent('#pv') ?? '', /was refused|files\.other\.test|internal\.test/);
-    } finally {
-      await page.close();
-    }
   }
 });
 
@@ -1422,58 +1296,18 @@ test('Sign in again preserves return context from #needs (with honest autonomous
     await page.waitForFunction(() => pv === null);
     await page.getByText('Login saved — instance resumes automatically').waitFor();
 
-    // Waiting on you return context + global internal host Allow confirmation
+    // Waiting on you return context
     (responses['/logins'] as { id: string; expired: boolean }[]).find(l => l.id === 'web:expired')!.expired = true;
-    (responses['/me'] as { role: string }).role = 'admin';
-    responses['/api/status'] = {
-      refused: [{ run: 1, login: 'bob@demo.test', site: 'portal', host: 'intra.corp.local', verdict: 'internal', count: 1, inst: 'i1', why: 'It is at an internal address.' }],
-    };
-    await page.route('**/logins/web/portal/hosts?*', r => {
-      responses['/api/status'] = { refused: [] };
-      return r.fulfill({ body: 'ok' });
-    });
     await page.evaluate(() => refresh());
     await page.click('[data-act=waiting]');
     await page.click('#pv [data-act=web-signin][data-id=expired]');
     await page.click('#pv [data-act=signin-save]');
     await page.waitForFunction(() => pv?.settings?.kind === 'waiting');
     assert.equal(await page.textContent('#pv .pvh b'), 'Waiting on you');
-
-    await page.click('[data-act=allow-host][data-host="intra.corp.local"]');
-    assert.match(await page.locator('#ask').innerText(), /Allow internal host intra\.corp\.local\?[\s\S]*all users' websites[\s\S]*\.rf\/internal\.json/);
-    const allowReq = page.waitForRequest(r => r.url().includes('/logins/web/portal/hosts?person=bob%40demo.test') && r.method() === 'POST');
-    await page.click('#ask button:text-is("Allow for all users")');
-    assert.deepEqual((await allowReq).postDataJSON(), { host: 'intra.corp.local', allowInternal: true });
-
-    // Waiting high-verdict host whose DNS changed to internal: 409 opens global confirmation dialog, then retries with allowInternal:true
-    responses['/api/status'] = {
-      refused: [{ run: 1, login: 'bob@demo.test', site: 'portal', host: 'rebound.corp.local', verdict: 'high', count: 1, inst: 'i1', why: 'High risk.' }],
-    };
-    const reboundPayloads: any[] = [];
-    await page.unroute('**/logins/web/portal/hosts?*');
-    await page.route('**/logins/web/portal/hosts?*', r => {
-      const body = r.request().postDataJSON();
-      reboundPayloads.push(body);
-      if (!body.allowInternal) {
-        return r.fulfill({ status: 409, body: 'rebound.corp.local resolves to an internal address; confirm global internal access to allow it for all users' });
-      }
-      responses['/api/status'] = { refused: [] };
-      return r.fulfill({ body: 'ok' });
-    });
-    await page.evaluate(() => refresh().then(() => renderPv()));
-    await page.click('[data-act=allow-host][data-host="rebound.corp.local"]');
-    await page.locator('#ask[open]').getByText('rebound.corp.local', { exact: false }).first().waitFor();
-    assert.match(await page.locator('#ask').innerText(), /Allow internal host rebound\.corp\.local\?[\s\S]*all users' websites/);
-    await page.click('#ask button:text-is("Allow for all users")');
-    await page.waitForFunction(() => refused.length === 0);
-    assert.deepEqual(reboundPayloads, [
-      { host: 'rebound.corp.local', allowInternal: false },
-      { host: 'rebound.corp.local', allowInternal: true },
-    ]);
   } finally { await page.close(); }
 });
 
-test('website Settings inline edit, Allowed hosts disclosure with Block host and non-pass checks, and ticksHtml inline setup links', async () => {
+test('website Settings inline edit, Allowed hosts disclosure with Remove, and ticksHtml inline setup links', async () => {
   const { page, responses } = await openWebsiteTicks();
   try {
     responses['/logins/sites'] = {
@@ -1482,13 +1316,6 @@ test('website Settings inline edit, Allowed hosts disclosure with Block host and
         hosts: ['cdn.portal.test'],
         keepalive: '/app',
         every: 15,
-        checks: {
-          'cdn.portal.test': { verdict: 'pass', why: 'Its CDN.' },
-          'tracker.bad.test': { verdict: 'refused', why: 'Advertising tracker.' },
-          'share.risk.test': { verdict: 'high', why: 'Public file host.' },
-          '10.2.3.4': { verdict: 'internal', why: 'Internal subnet.' },
-        },
-        profile: { what: 'Portal.', category: 'company', risk: 'low', flags: [] },
       },
     };
     await page.route('**/logins/sites/portal', async r => {
@@ -1503,11 +1330,8 @@ test('website Settings inline edit, Allowed hosts disclosure with Block host and
     await page.click('details[data-shown="site-hosts:portal"] > summary');
     const hostsText = await page.locator('details[data-shown="site-hosts:portal"]').innerText();
     assert.match(hostsText, /Allowed hosts \(1\)/);
-    assert.match(hostsText, /Reaches cdn\.portal\.test: Its CDN\./);
-    assert.equal(await page.locator('details[data-shown="site-hosts:portal"] [data-act=host-remove]').innerText(), 'Block host');
-    assert.match(hostsText, /Blocked: tracker\.bad\.test — Advertising tracker\./);
-    assert.match(hostsText, /High-risk: share\.risk\.test — Public file host\./);
-    assert.match(hostsText, /Internal: 10\.2\.3\.4 — Internal subnet\./);
+    assert.match(hostsText, /Reaches cdn\.portal\.test/);
+    assert.equal(await page.locator('details[data-shown="site-hosts:portal"] [data-act=host-remove]').innerText(), 'Remove');
 
     await page.click('details[data-shown="site-settings:portal"] > summary');
     await page.fill('#site-url-portal', 'https://portal.test/logout');

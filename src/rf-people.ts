@@ -76,15 +76,12 @@ rf logins [--json]                your logins, each with its state, keepalive an
 rf logins offer|unoffer LOGIN SOURCE|OFFER   what a login offers runs: Microsoft 365's (m365) mailboxes, sites, folders and
                                   files, by address or link, a Databricks login's SQL warehouses, by link; unoffer takes the
                                   OFFER rf logins lists
-rf logins allow SITE HOST --person EMAIL [--rev REV] [--allow-internal]
-                                  admins alone allow a host the server left refused; --allow-internal confirms
-                                  allowing an internal address once for everyone's websites
-rf logins refuse SITE HOST [--person EMAIL] [--rev REV]   admins alone keep a refused host blocked so it leaves Waiting on you
-rf logins disallow SITE HOST      a host your website SITE reaches no more, which stays refused, the server's check letting
-                                  it no more
+rf logins allow SITE HOST --person EMAIL [--allow-internal]
+                                  admins alone allow an extra host on a website; --allow-internal confirms
+                                  allowing an exact internal host for everyone's websites
+rf logins disallow SITE HOST      remove an extra host from your website SITE
 rf logins signout LOGIN${vpn ? '\nrf vpns [--json]                  client VPNs and whether you are connected to each; sign in on the page' : ''}
-rf sites [--json]                 your websites, each with its address and the other hosts it reaches, with what the server's
-                                  check said of those it let it reach
+rf sites [--json]                 your websites, each with its address and the extra hosts it reaches
 rf site add NAME URL [--header NAME]   a website of your own, by a NAME you choose, whose sign-in starts at URL, which you
                                   sign in to on the page; --header names a header its sign-in needs that its pages never
                                   send, such as x-bot-token, whose value you give as you sign in
@@ -97,10 +94,9 @@ rf site set NAME [--url URL] [--header NAME] [--keepalive PAGE] [--every 10m] [-
                                   everyone's websites, with no admin again, until one sets it false${vpn ? "\n                                  --via VPN routes this website through your connection to that client VPN; --via '' clears it" : ''}
 rf site remove NAME               your website NAME, with your login to it and your grants for it
 rf site ask NAME WORKSPACE REASON to use your login to NAME in WORKSPACE's runs, for REASON, which one of its owners approves
-                                  or denies, seeing what the system is and what runs may do; an admin decides general platforms,
-                                  high risk and failed checks; asked by someone who may approve it, an owner or an admin, it's
-                                  approved at once; a login no approved grant uses is signed out a week after sign-in, and once
-                                  you have no grant to it pending or approved
+                                  or denies; asked by someone who may approve it, an owner or an admin, it's approved at once; a
+                                  login no approved grant uses is signed out a week after sign-in, and once you have no grant
+                                  to it pending or approved
 rf grants [WORKSPACE] [--json]    the grants to use websites, yours and those of the workspaces you own, with their states
 rf grant approve|deny ID [TEXT]   a request to use a website in a workspace you own, with TEXT for its asker
 rf grant revoke ID                a grant pending or approved, yours or in a workspace you own; its runs' browsers close
@@ -156,11 +152,12 @@ rf kill PID [--start N]           ends a process of a run going, as rf top lists
                                   after 5 seconds, logged in its instance, whose agent hears of it; N, its start in rf top --json,
                                   makes sure it's that process still; never the sandbox's own: rf interrupt PATH stops its run
 rf user add EMAIL [admin] | role EMAIL admin|user [--force] | disable EMAIL | enable EMAIL | signout EMAIL | remove EMAIL
+rf disallow [add|remove RULE...] [--json]   deployment-level disallow ceiling for all website browsers (exact host, *.domain, or
+                                  !host / !*.domain allow-exception; longest-suffix wins, deny wins on tie; admins edit)
 rf egress [add|remove HOST]       the hosts runs may reach beyond package registries, GitHub and documentation sites, such as
                                   api.example.com or *.example.org; admins add and remove them
-rf internal [remove HOST] [--json]   the hosts at internal addresses admins let every website reach, each with who let it and
-                                  when, as rf site set NAME --internal true or allowing one does; remove takes one out, after
-                                  which everyone's websites at it wait for an admin again
+rf internal [add|remove HOST] [--json]   exact hosts at internal addresses admins let websites reach, each with who let it and
+                                  when; add enrolls an exact host, remove revokes it and closes affected browsers
 rf connection set NAME TYPE       an outside system runs reach as their series owner, by a login each person makes: graph,
                                   Microsoft 365, or databricks, Azure Databricks, as each person adds what their login
                                   offers; service --url http://HOST:PORT --paths 'AP/,GL/2026/' [--key KEY] delegates paths
@@ -446,7 +443,7 @@ const consent = (offers: string[]) => `, series credentials: ${offers.join(', ')
 
 // Times as this machine's clock reads them, and lengths of time and costs, for the views.
 const when = (iso: string) => new Date(iso).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' });
-const grantText = (g: any) => `${g.description}${g.flags.length ? ` Flags: ${g.flags.join('; ')}.` : ''}${g.adminOnly ? ` ${g.adminWhy}.` : ''}`;
+const grantText = (g: any) => `${g.description}${g.flags?.length ? ` Flags: ${g.flags.join('; ')}.` : ''}${g.adminOnly ? ` ${g.adminWhy}.` : ''}`;
 const took = (s: number) => s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}` : `${Math.floor(s / 86400)}d${Math.floor((s % 86400) / 3600)}h`;
 const usd = (n: number, est?: boolean) => `${est ? '~' : ''}${n < 0 ? '-$' + (-n).toFixed(2) : '$' + n.toFixed(2)}`;
 const usdNote = (n: number, est?: boolean) => `${usd(n, est)}${est ? ' (est.)' : ''}`;
@@ -720,11 +717,6 @@ if (cmd === 'login') {
     ...series.flatMap(x => x.requests.filter(r => mine(r.who)).map(r => ({ kind: 'request', path: x.path, since: r.at, id: r.id, text: `${r.from} asks to ${r.target ? 'wake' : 'start'} ${r.label}${r.text ? `: ${r.text}` : ''}` }))),
     ...all.filter(w => w.manage && w.proposal?.into === w.id).map(({ proposal: p }) => ({ kind: 'proposal', path: p.to, since: p.at, text: `${p.by} proposes to ${p.kind === 'merge' ? `merge ${p.from} into it` : `move ${p.from}/${p.series} to it`}` })),
     ...s.expired.filter(e => e.who === me.email).map(e => ({ kind: 'expired', login: e.login, holding: e.holding, text: `your ${e.login} login expired` })),
-    ...(s.refused ?? []).map(r => {
-      const meta = [r.count > 1 ? `${r.count}×` : '', r.why].filter(Boolean).join(', ');
-      return { kind: 'refused', path: r.path, since: r.at, site: r.site, host: r.host, person: r.login, why: r.why, count: r.count, ...(r.rev && { rev: r.rev }),
-        text: `run ${r.run}'s browser on ${r.login}'s ${r.site} was refused ${meta ? `${r.host} (${meta})` : r.host}` };
-    }),
     ...all.filter(w => !w.archived).flatMap(w => w.series.filter(x => !x.archived).flatMap(x => x.instances.filter(i => i.recentOutcomes && i.owner === me.email).map(i => ({ kind: 'outcome', path: `${w.name}/${x.name}/${i.label}`, since: i.active, count: i.recentOutcomes, text: `${i.recentOutcomes} outcome${i.recentOutcomes === 1 ? '' : 's'} recorded` })))),
     ...all.filter(w => w.manage).flatMap(w => w.grants.filter(g => g.state === 'pending').map(g => ({ kind: 'grant', path: w.name, since: g.at, id: g.id, text: grantText(g) }))),
   ];
@@ -1029,17 +1021,15 @@ else if (cmd === 'comment' && args.length < 2) {
       for (const o of l.offers.filter(o => o.id !== l.id)) console.log(`  offers ${o.id}  ${o.name}`);
     }
   }
-} else if (cmd === 'logins' && ['offer', 'unoffer', 'allow', 'refuse', 'disallow'].includes(args[0]) && args.length === 3) {
+} else if (cmd === 'logins' && ['offer', 'unoffer', 'allow', 'disallow'].includes(args[0]) && args.length === 3) {
   const [what, login, x] = args, at = `/logins/${encodeURIComponent(login)}`;
   if (what === 'offer') await post(`${at}/offers`, { add: x });
   else if (what === 'unoffer') await api(`${at}/offers/${encodeURIComponent(x)}`, { method: 'DELETE' });
   else if (what === 'disallow') await api(`/logins/web/${encodeURIComponent(login)}/hosts/${encodeURIComponent(x)}`, { method: 'DELETE' });
-  else if (what === 'refuse' || what === 'allow') {
-    if (flags.rev !== undefined && !String(flags.rev).trim()) throw new Error('--rev: site revision cannot be empty');
-    const rev = flags.rev !== undefined ? { siteRev: String(flags.rev) } : {};
-    await post(`/logins/web/${encodeURIComponent(login)}/hosts${flags.person ? `?person=${encodeURIComponent(String(flags.person))}` : ''}`, { host: x, ...(what === 'refuse' && { allow: false }), ...(what === 'allow' && flags['allow-internal'] && { allowInternal: true }), ...rev });
+  else if (what === 'allow') {
+    await post(`/logins/web/${encodeURIComponent(login)}/hosts${flags.person ? `?person=${encodeURIComponent(String(flags.person))}` : ''}`, { host: x, ...(flags['allow-internal'] && { allowInternal: true }) });
   }
-  console.log(what === 'refuse' ? `${login} keeps ${x} blocked` : `${login} ${{ offer: 'offers', unoffer: 'no longer offers', allow: 'reaches', disallow: 'no longer reaches' }[what]} ${x}`);
+  console.log(`${login} ${{ offer: 'offers', unoffer: 'no longer offers', allow: 'reaches', disallow: 'no longer reaches' }[what]} ${x}`);
 } else if (cmd === 'vpns' && !args.length) {
   const all = await get('/vpns');
   if (flags.json) console.log(JSON.stringify(all, null, 1));
@@ -1054,7 +1044,7 @@ else if (cmd === 'comment' && args.length < 2) {
   const [all, me] = await Promise.all([get('/logins/sites'), get('/me')]);
   if (!me.can.includes('vpn')) for (const w of Object.values<any>(all)) delete w.via;
   if (flags.json) console.log(JSON.stringify(all, null, 1));
-  else for (const [name, w] of Object.entries<any>(all)) console.log(`${name}  ${w.url}${w.via ? ` via ${w.via}` : ''}${w.hosts.map((h: string) => `\n  reaches ${h}${w.checks?.[h]?.verdict === 'pass' ? `: ${w.checks[h].why}` : ''}`).join('')}`);
+  else for (const [name, w] of Object.entries<any>(all)) console.log(`${name}  ${w.url}${w.via ? ` via ${w.via}` : ''}${w.hosts.map((h: string) => `\n  reaches ${h}`).join('')}`);
 } else if (cmd === 'site' && args[0] === 'add' && args.length === 3) {
   const { site } = await (await post('/logins/sites', { name: args[1], url: args[2], header: flags.header })).json();
   console.log(`added ${site}: sign in to it at ${url}/#logins, then rf site ask ${site} WORKSPACE REASON`);
@@ -1324,17 +1314,30 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
         : e.op === 'correction' ? `marks ${e.kind ?? 'outcome'}: ${firstLine(String(e.text ?? ''), 200)}`
         : `${{ close: 'closes', abandon: 'abandons', delete: 'deletes' }[e.op] ?? e.op} it`}`}`));
   }
+} else if (cmd === 'disallow' && (!args.length || (args.length >= 2 && ['add', 'remove'].includes(args[0])))) {
+  let rules: string[] = await get('/disallow');
+  if (args.length) {
+    const items = args.slice(1);
+    const next = args[0] === 'add' ? [...rules, ...items] : rules.filter(r => !items.includes(r));
+    rules = await (await post('/disallow', { rules: next }, 'PUT')).json();
+  }
+  if (flags.json) console.log(JSON.stringify(rules, null, 1));
+  else console.log(rules.join('\n') || 'none: deployment disallow list is empty');
 } else if (cmd === 'egress' && (!args.length || (args.length === 2 && ['add', 'remove'].includes(args[0])))) {
   let hosts: string[] = await (await api('/egress')).json();
   if (args.length) hosts = await (await post('/egress', { hosts: args[0] === 'add' ? [...new Set([...hosts, args[1]])] : hosts.filter(h => h !== args[1]) }, 'PUT')).json();
   console.log(hosts.join('\n'));
-} else if (cmd === 'internal' && (!args.length || (args.length === 2 && args[0] === 'remove'))) {
-  const hosts: Record<string, { by: string; at: string }> = args.length ? await (await api(`/internal/${encodeURIComponent(args[1])}`, { method: 'DELETE' })).json() : await get('/internal');
+} else if (cmd === 'internal' && (!args.length || (args.length === 2 && ['add', 'remove'].includes(args[0])))) {
+  const hosts: Record<string, { by: string; at: string }> = !args.length
+    ? await get('/internal')
+    : args[0] === 'add'
+      ? await (await post('/internal', { host: args[1] })).json()
+      : await (await api(`/internal/${encodeURIComponent(args[1])}`, { method: 'DELETE' })).json();
   if (flags.json) console.log(JSON.stringify(hosts, null, 1));
   else {
     const w = Math.max(0, ...Object.keys(hosts).map(h => h.length));
     for (const [h, { by, at }] of Object.entries(hosts)) console.log(`${h.padEnd(w)}  ${when(at)}  ${by}`);
-    if (!Object.keys(hosts).length) console.log('none: an admin lets websites reach one with rf site set NAME --internal true');
+    if (!Object.keys(hosts).length) console.log('none: an admin adds an exact internal host with rf internal add HOST');
   }
 } else if (cmd === 'people' && args.length <= 1) {
   // People as lines to edit and set: ROLE EMAIL for everyone, owner|member EMAIL-OR-GROUP for a workspace, each with a comment.

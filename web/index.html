@@ -70,7 +70,7 @@ const ext = f => (f && f.includes('.') ? f.split('.').pop() : '').toUpperCase();
 
 let cardPv = null;
 // showClosed holds the series, and the workspaces for their Ungrouped tasks, whose closed instances the sidebar lists.
-let tree = [], refused = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), showArchived = false, pv = null, me = null;
+let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), showArchived = false, pv = null, me = null;
 let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, fullRefreshes = 0, latestRefresh = Promise.resolve(), threads = [], publishedV2 = new Set();
 // Each instance keeps its conversation's boxes, picked files and place to comment while the page stays open.
 const drafts = new Map();
@@ -225,10 +225,7 @@ function refresh(how) {
   fullRefreshes++;
   const p = (async () => {
     try {
-      const [t, mine, who, earlyStatus] = await Promise.all([
-        api('/api'), readLogins(), api('/me'),
-        me?.role === 'admin' ? api('/api/status').catch(() => null) : null,
-      ]);
+      const [t, mine, who] = await Promise.all([api('/api'), readLogins(), api('/me')]);
       const [id, at] = location.hash.slice(2).split('/'), all = t.flatMap(w => [[w], ...w.series.flatMap(s => [[w, s], ...s.instances.map(i => [w, s, i])])]), found = all.find(e => e.at(-1).id === id);
       // An address that names nothing here opens the sidebar's first workspace, and then names what it shows.
       const ws = t.filter(w => !w.archived && (w.mine || localStorage.workspaces === 'all' || !t.some(w => w.mine)));
@@ -237,16 +234,13 @@ function refresh(how) {
       i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
       const path = i ? `/api/instances/${i.id}` : '', now = around(t, mine.logins, who.role);
       const kept = keepOpen && data && path === shown && i?.id === cur?.i?.id && now === aroundSeen;
-      const [[d, st], statusData] = await Promise.all([
-        kept ? [data, null] : path ? fetchInstance(path) : [null, null],
-        who.role === 'admin' ? (earlyStatus ?? api('/api/status').catch(() => null)) : null,
-      ]);
+      const [d, st] = kept ? [data, null] : path ? await fetchInstance(path) : [null, null];
       if (n === refreshes) {
         if ((!found?.[2] || at) && w) {
           const nextHash = `#/${(i ?? s ?? w).id}`;
           if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
         }
-        [tree, me, refused] = [t, who, statusData?.refused ?? []];
+        [tree, me] = [t, who];
         applyLogins(mine);
         land(w && { w, s, i }, path, d, st);
         for (const [id, [at]] of carriedRows) if (at <= asked) carriedRows.delete(id);
@@ -259,7 +253,7 @@ function refresh(how) {
             Object.assign(curPv.settings, { sites, grants });
             const next = document.createElement('div');
             next.innerHTML = loginsHtml(curPv.settings);
-            for (const attr of ['data-site-summary', 'data-site-profile', 'data-grant']) for (const el of document.querySelectorAll(`#pv [${attr}]`)) {
+            for (const attr of ['data-site-summary', 'data-grant']) for (const el of document.querySelectorAll(`#pv [${attr}]`)) {
               const updated = next.querySelector(`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`);
               if (updated) el.replaceWith(updated);
               else el.remove();
@@ -1475,31 +1469,24 @@ function renderPv() {
 
 function grantRowHtml(g) {
   const w = tree.find(x => x.id === g.workspace), ws = g.workspaceName ?? w?.name ?? g.workspace, pending = g.state === 'pending', mine = g.person === me.email, manage = me.role === 'admin' || w?.manage;
-  const c = g.profile ?? g.check, why = g.adminWhy || (c?.category === 'general' ? 'This is a general-purpose website.' : c?.risk === 'high' ? 'The website is high risk.' : ''), adminOnly = g.adminOnly ?? !!why;
-  const approver = adminOnly || !w?.owners?.length ? 'an admin' : new Intl.ListFormat('en').format(w.owners.map(nameOf));
+  const approver = !w?.owners?.length ? 'an admin' : new Intl.ListFormat('en').format(w.owners.map(nameOf));
   const status = pending ? `Waiting on ${esc(approver)}` : `Approved${g.use ? ` · ${plural(g.use.runs, 'run')}` : ''}`;
   const btn = pending && mine ? `<button class="quiet" data-act="grant-revoke" data-id="${esc(g.id)}">Withdraw</button>` : !pending && (manage || mine) ? `<button class="quiet" data-act="grant-revoke" data-id="${esc(g.id)}">${mine ? 'Stop using' : 'Revoke'}</button>` : '';
-  return `<div class="lsub" data-grant="${esc(g.id)}" title="${esc(g.reason || '')}"><span class="sub"><a href="#/${esc(g.workspace)}">${esc(ws)}</a> · ${status}${pending && adminOnly ? ' · Only an admin can approve' : ''}</span>${btn}</div>`;
+  return `<div class="lsub" data-grant="${esc(g.id)}" title="${esc(g.reason || '')}"><span class="sub"><a href="#/${esc(g.workspace)}">${esc(ws)}</a> · ${status}${g.disallowed ? ' · disallowed' : ''}</span>${btn}</div>`;
 }
-function grantHtml(g, cls = 'website', showCheckError = true) {
+function grantHtml(g, cls = 'website') {
   const w = tree.find(w => w.id === g.workspace), ws = g.workspaceName ?? w?.name ?? g.workspace, pending = g.state === 'pending', mine = g.person === me.email, manage = me.role === 'admin' || w?.manage;
-  const c = g.profile ?? g.check, flags = (g.flags ?? c?.flags ?? []).filter(f => !c?.error || ![c.error, `the website profile could not be checked: ${c.error}`, `The old check failed: ${c.error}`].includes(f)), what = c?.what ?? c?.summary;
-  const why = g.adminWhy || (c?.category === 'general' ? 'This is a general-purpose website.' : c?.risk === 'high' ? 'The website is high risk.' : ''), adminOnly = g.adminOnly ?? !!why;
-  const category = { company: 'Company system', vendor: 'Vendor system', bank: 'Bank system', government: 'Government system', general: 'General-purpose website' }[c?.category];
+  const host = g.url ? (URL.parse(g.url)?.hostname ?? g.site) : g.site;
   const key = `grant:${g.id}`, compact = cls === 'website';
-  return (compact ? `<details class="website" data-grant="${esc(g.id)}" data-shown="${esc(key)}" ${pv.shown?.includes(key) ? 'open' : ''}><summary><b>${esc(g.site)}</b> <span class="sub">${esc(new URL(g.url).hostname)} · ${esc(g.state)} · ${person(g.person)}${!c ? ' · not checked' : c.error ? ' · check failed' : flags.length || adminOnly ? ' · warning' : ''}</span></summary><div class="grant">` : `<div class="${cls} grant" data-grant="${esc(g.id)}">`) + `<div>${person(g.person)} ${pending ? 'asks for' : 'lets'} runs in <a href="#/${esc(g.workspace)}">${esc(ws)}</a> ${pending ? 'to ' : ''}use their <b>${esc(g.site)}</b> login to ${esc(new URL(g.url).hostname)}.</div>`
-    + `<div class="sub">${esc(g.url)}${category ? ` · ${category}` : ''}${!g.profile && c?.risk ? ` · ${esc(c.risk)} risk` : ''}</div>`
-    + (what ? `<div class="sub">${esc(what)}</div>` : '')
+  return (compact ? `<details class="website" data-grant="${esc(g.id)}" data-shown="${esc(key)}" ${pv.shown?.includes(key) ? 'open' : ''}><summary><b>${esc(g.site)}</b> <span class="sub">${esc(host)} · ${esc(g.state)} · ${person(g.person)}${g.disallowed ? ' · disallowed' : ''}</span></summary><div class="grant">` : `<div class="${cls} grant" data-grant="${esc(g.id)}">`) + `<div>${person(g.person)} ${pending ? 'asks for' : 'lets'} runs in <a href="#/${esc(g.workspace)}">${esc(ws)}</a> ${pending ? 'to ' : ''}use their <b>${esc(g.site)}</b> login to ${esc(host)}.</div>`
+    + (g.url ? `<div class="sub">${esc(g.url)}</div>` : '')
     + (g.via ? `<div class="sub">Through ${esc(g.via)} VPN into the client's network.</div>` : '')
-    + (!c || c.error && showCheckError && !(pending && adminOnly && why.includes(c.error)) ? `<div class="sub">${c?.error ? `Check failed: ${esc(c.error)}` : 'Not checked'}.</div>` : '')
+    + (g.disallowed ? `<div class="sub">Blocked by deployment disallow policy.</div>` : '')
     + `<div>Runs may do whatever ${esc(nameOf(g.person))} can there, including submitting and approving.</div>`
     + `<div>Reason: ${esc(g.reason)}</div>`
-    + (flags.length ? `<div class="sub">Flags: ${esc(flags.join('; '))}</div>` : '')
-    + (!g.profile && g.check?.hosts?.length ? `<div class="sub">Other hosts in the earlier check: ${esc(g.check.hosts.join(', '))}.</div>` : '')
-    + (pending && adminOnly ? `<div class="sub">Only an admin can approve.${!showCheckError && c?.error && why.includes(c.error) ? '' : ` ${esc(why)}`}</div>` : '')
     + (!pending && g.by ? `<div class="sub">Approved by ${person(g.by)}${g.decided ? ` ${esc(when(g.decided))}` : ''}.${g.text ? ` ${esc(g.text)}` : ''}</div>` : '')
     + (g.use ? `<div class="sub">Opened in ${plural(g.use.runs, 'run')} · ${plural(g.use.wrote, 'run')} wrote · last used ${g.use.last ? esc(when(g.use.last)) : 'never'}.</div>` : '')
-    + `<div class="row2">${pending && manage ? `${!adminOnly || me.role === 'admin' ? `<button class="btn" data-act="grant-approve" data-id="${esc(g.id)}">Approve</button>` : ''}<button class="btn" data-act="grant-deny" data-id="${esc(g.id)}">Deny</button>` : ''}`
+    + `<div class="row2">${pending && manage ? `<button class="btn" data-act="grant-approve" data-id="${esc(g.id)}">Approve</button><button class="btn" data-act="grant-deny" data-id="${esc(g.id)}">Deny</button>` : ''}`
     + `${pending && mine || !pending && (manage || mine) ? `<button class="quiet" data-act="grant-revoke" data-id="${esc(g.id)}">${pending ? 'Withdraw' : mine ? 'Stop using' : 'Revoke'}</button>` : ''}</div></div>` + (compact ? '</details>' : '');
 }
 
@@ -1699,18 +1686,10 @@ function loginsHtml(s) {
   if (sites.length && shown('web')) h += sites.map(([n, w]) => {
       const l = mine(`web:${n}`), gs = s.grants.filter(g => g.person === me.email && g.site === n && ['pending', 'approved'].includes(g.state));
       const free = tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id));
-      const key = `web:${n}`, c = w.profile, rawFlags = [...c?.flags ?? [], ...gs.flatMap(g => g.flags ?? [])];
-      const checkErrs = [c?.error, ...gs.flatMap(g => [g.profile?.error, g.check?.error])].filter(Boolean);
-      const redunFlags = new Set(checkErrs.flatMap(er => [er, `the website profile could not be checked: ${er}`, `The old check failed: ${er}`]));
-      const flags = [...new Set(rawFlags.filter(f => !redunFlags.has(f)))];
+      const key = `web:${n}`;
       const canKeep = me.can.includes('keepalive') && gs.some(g => g.state === 'approved');
       const keepText = l && !l.expired && l.keepalive > new Date().toISOString() ? (canKeep ? `, kept alive until ${esc(when(l.keepalive))}` : me.can.includes('keepalive') ? ', keepalive paused until workspace access is approved' : ', keepalive paused (requires keepalive access)') : '';
-      const nonPass = Object.entries(w.checks ?? {}).filter(([h, ch]) => ['refused', 'high', 'internal'].includes(ch.verdict) && !w.hosts.includes(h));
-      const checkBadge = w.checking ? ' · checking' : c?.error ? ' · check failed' : !c ? (l ? ' · not checked' : '') : flags.length || c.risk === 'high' || c.category === 'general' || gs.some(g => g.adminOnly) ? ' · warning' : '';
-      return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(n)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(new URL(w.url).hostname)} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}${checkBadge}</span></summary><div class="website-body"><div class="sub">${esc(w.url)}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${keepText}`}` : ''}</div>${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
-        + `<div data-site-profile="${esc(n)}">${l && !l.expired && l.resigninHint ? `<div class="sub">${esc(l.resigninHint)}</div>` : ''}<div class="sub" data-site-check="${esc(n)}" role="status"${!w.checking && (!c || !c.error) && (c || !l) ? ' hidden' : ''}${c?.error ? ` title="${esc(c.error)}"` : ''}>${w.checking ? 'Checking website…' : c?.error ? `Automatic safety check unavailable \u2014 an admin can still approve workspace access <details class="site-err-detail"><summary>Details</summary><span class="sub" title="${esc(c.error)}">${esc(c.error)}</span></details>` : l && !c ? 'Website not checked.' : ''}</div>`
-        + (c && !c.error ? `<div class="sub">${esc(c.what)} · ${esc(c.category)} · ${esc(c.risk)} risk</div>` : '')
-        + (flags.length ? `<div class="sub">Flags: ${esc(flags.join('; '))}</div>` : '') + '</div>'
+      return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(n)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(new URL(w.url).hostname)} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}</span></summary><div class="website-body"><div class="sub">${esc(w.url)}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${keepText}`}` : ''}</div>${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
         + `${w.header ? `<input type="password" id="hdr-${esc(n)}" placeholder="${l ? `New ${esc(w.header)}, if any` : `Your ${esc(w.header)}`}" autocomplete="off" style="display:block;width:100%;margin-top:6px">` : ''}<div class="row2">`
         + `<button class="btn" data-act="web-signin" data-id="${esc(n)}" data-name="${esc(n)}">${l ? 'Sign in again' : 'Sign in'}</button>${l ? signOut(l.id) : ''}`
         + `<button class="quiet" data-act="site-remove" data-id="${esc(n)}">Remove</button></div>`
@@ -1720,9 +1699,8 @@ function loginsHtml(s) {
         + `<label class="sub">Check every <input type="text" id="site-every-${esc(n)}" value="${esc(w.every ? `${w.every}m` : '')}" placeholder="10m or 1h (optional)"></label>`
         + `<label class="sub">Sign-in header <input type="text" id="site-hdr-${esc(n)}" value="${esc(w.header ?? '')}" placeholder="Header, if any (e.g. x-bot-token)"></label>`
         + `<div class="row2"><button class="btn" data-act="site-save" data-id="${esc(n)}">Save settings</button></div><div class="err" id="site-err-${esc(n)}" role="alert"></div></div></details>`
-        + (w.hosts.length || nonPass.length ? `<details class="site-hosts" data-shown="site-hosts:${esc(n)}" ${shown(`site-hosts:${n}`) ? 'open' : ''}><summary>Allowed hosts (${w.hosts.length})</summary>`
-          + w.hosts.map(x => `<div class="lsub"><span class="sub">Reaches ${esc(x)}${w.checks?.[x]?.verdict === 'pass' ? `: ${esc(w.checks[x].why)}` : ''}</span><button class="quiet" data-act="host-remove" data-site="${esc(n)}" data-host="${esc(x)}">Block host</button></div>`).join('')
-          + nonPass.map(([x, ch]) => `<div class="lsub"><span class="sub">${esc(ch.verdict === 'internal' ? 'Internal' : ch.verdict === 'high' ? 'High-risk' : 'Blocked')}: ${esc(x)} — ${esc(ch.why)}</span></div>`).join('')
+        + (w.hosts.length ? `<details class="site-hosts" data-shown="site-hosts:${esc(n)}" ${shown(`site-hosts:${n}`) ? 'open' : ''}><summary>Allowed hosts (${w.hosts.length})</summary>`
+          + w.hosts.map(x => `<div class="lsub"><span class="sub">Reaches ${esc(x)}</span><button class="quiet" data-act="host-remove" data-site="${esc(n)}" data-host="${esc(x)}">Remove</button></div>`).join('')
           + '</details>' : '')
         + gs.map(g => grantRowHtml(g)).join('')
         + (l && !l.expired && free.length ? `<div class="row2"><select>${free.map(x => `<option value="${esc(x.id)}" ${pv.website === n && pv.workspace === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
@@ -1755,7 +1733,7 @@ function ticksHtml(logins, on = [], w, scope = 'pv', preserveExpired = false) {
     const gs = w.grants.filter(g => g.person === me.email && g.site === l.id.slice(4)), g = gs.find(g => g.state === 'approved') ?? gs.find(g => g.state === 'pending') ?? gs.at(-1);
     const blocked = g?.state !== 'approved', keptExpired = !blocked && l.expired && kept(l, o), disabled = blocked || (l.expired && !keptExpired), state = blocked ? `grant ${g?.state ?? 'required'}` : '';
     const why = l.expired ? 'Login expired. Sign in again under Logins → Websites.' : blocked ? `Runs in ${w.name} need an approved grant to use ${o.name}.` : '';
-    const next = g?.state === 'pending' ? ` You asked ${when(g.at)}; it waits on ${g.adminOnly || !w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}`}.` : blocked ? ` Ask in setup. Approval: ${g?.adminOnly || !w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}, or an admin if required`}.` : '';
+    const next = g?.state === 'pending' ? ` You asked ${when(g.at)}; it waits on ${!w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}`}.` : blocked ? ` Ask in setup. Approval: ${!w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}`}.` : '';
     const info = `tick-info-${scope}-${o.id}`, site = l.id.slice(4);
     const setupLink = `<a href="#/${esc(w.id)}" data-act="website-setup" data-id="${esc(site)}" data-ws="${esc(w.id)}">`;
     return `<div class="tickrow"><label><input type="checkbox" class="tick" value="${esc(o.id)}" ${disabled ? `disabled aria-describedby="${esc(info)}"` : on.includes(o.id) ? 'checked' : ''}> ${esc(o.name)}</label>`
@@ -1813,16 +1791,6 @@ function waiting() {
     for (const r of s.requests.filter(() => s.owner === me.email)) {
       out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}">${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
     }
-  }
-  if (me.role === 'admin') for (const r of refused) {
-    const w = tree.find(w => w.series.some(s => s.instances.some(i => i.id === r.inst)));
-    const s = w?.series.find(s => s.instances.some(i => i.id === r.inst));
-    const i = s?.instances.find(i => i.id === r.inst);
-    const loc = w && s && i ? at(w, s, i) : `<a href="#/${esc(r.inst)}">${esc(r.path ?? r.inst)}</a>`;
-    out.push(`<div class="wt">${loc}: run ${r.run}'s browser on ${r.login === me.email ? '' : `${person(r.login)}'s `}${esc(r.site)} was refused`
-      + ` <code>${esc(r.host)}</code>${r.count > 1 ? ` <span class="sub">${r.count}\u00D7</span>` : ''}${r.why ? ` <span class="sub">${esc(r.why)}</span>` : ''}`
-      + ` <div class="row2"><button class="btn" data-act="allow-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.verdict ? ` data-verdict="${esc(r.verdict)}"` : ''}${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Allow host</button>`
-      + `<button class="quiet" data-act="refuse-host" data-site="${esc(r.site)}" data-host="${esc(r.host)}" data-person="${esc(r.login)}"${r.rev ? ` data-rev="${esc(r.rev)}"` : ''}>Keep blocked</button></div></div>`);
   }
   for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) out.push(grantHtml(g, 'wt'));
   out.push(...expired.map(l => `<div class="wt">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}. ${signInHtml(l.id, l.name, 'waiting')}</div>`));
@@ -2642,38 +2610,6 @@ async function onAct(act, el) {
       await new Promise(ok => setTimeout(ok, 1000));
     }
   }
-  if (act === 'allow-host') {
-    const matched = refused.find(r => r.site === el.dataset.site && r.host === el.dataset.host && r.login === el.dataset.person);
-    const isInternal = el.dataset.verdict === 'internal' || matched?.verdict === 'internal' || /internal address/i.test(matched?.why ?? '');
-    const postAllow = allowInternal => api(`/logins/web/${enc(el.dataset.site)}/hosts?person=${enc(el.dataset.person)}`, { method: 'POST', body: JSON.stringify({ host: el.dataset.host, allowInternal, ...(el.dataset.rev && { siteRev: el.dataset.rev }) }) });
-    const confirmInternalAllow = () => ask({
-      title: `Allow internal host ${el.dataset.host}?`,
-      text: `Allows this exact internal host (${el.dataset.host}) for all users' websites in .rf/internal.json (any user's portal will be able to reach ${el.dataset.host}, not only ${el.dataset.site}).`,
-      ok: 'Allow for all users',
-      kind: 'danger',
-      act: () => postAllow(true),
-    });
-    if (isInternal) {
-      if (!await confirmInternalAllow()) return;
-    } else {
-      try {
-        await postAllow(false);
-      } catch (e) {
-        if (e.cause === 409 && /resolves to an internal address/i.test(e.message)) {
-          if (!await confirmInternalAllow()) return;
-        } else {
-          throw e;
-        }
-      }
-    }
-    await refresh();
-    renderPv();
-  }
-  if (act === 'refuse-host') {
-    await api(`/logins/web/${enc(el.dataset.site)}/hosts?person=${enc(el.dataset.person)}`, { method: 'POST', body: JSON.stringify({ host: el.dataset.host, allow: false, ...(el.dataset.rev && { siteRev: el.dataset.rev }) }) });
-    await refresh();
-    renderPv();
-  }
   if (act === 'site-add') {
     const name = $('#site-name').value.trim();
     await api('/logins/sites', { method: 'POST', body: JSON.stringify({ name, url: $('#site-url').value.trim(), header: $('#site-header')?.value.trim() || undefined }) });
@@ -2749,7 +2685,7 @@ async function onAct(act, el) {
     Object.assign(p.settings, { sites, grants });
     renderPv();
   }
-  if (act === 'host-remove' && await ask({ title: `Block ${el.dataset.host}?`, text: `${el.dataset.site}'s runs no longer reach it, and the server's check won't let them again. Only an admin can allow it again.`, ok: 'Block host', kind: 'danger',
+  if (act === 'host-remove' && await ask({ title: `Remove ${el.dataset.host}?`, text: `${el.dataset.site}'s runs will no longer reach it. Only an admin can allow it again.`, ok: 'Remove', kind: 'danger',
     act: () => api(`/logins/web/${enc(el.dataset.site)}/hosts/${enc(el.dataset.host)}`, { method: 'DELETE' }) })) {
     pv.settings.sites = await api('/logins/sites');
     renderPv();

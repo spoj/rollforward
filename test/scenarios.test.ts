@@ -1324,7 +1324,7 @@ test('unticking, removing, signing out or revoking a website closes a going run\
   });
 });
 
-test("personal websites are checked after Save, grants reuse the profile without widening hosts, run hosts wait only on admins for high/internal verdicts, and people remove their own hosts and sites", async t => {
+test("websites save trimmed state without LLM vetting, workspace owners decide grants directly, admins control hosts and internal access, and people remove their own hosts and sites", async t => {
   t.after(() => { refused = []; browserLog = []; browserState = { cookies: [], origins: [] }; });
   const carol = await login('carol@demo.test'), add = (body: object, cookie = bob) => call('POST', '/logins/sites', { name: 'bobs', url: 'https://bobs.example.com/', ...body }, cookie);
   const said = async (res: Response) => [res.status, await res.text()];
@@ -1353,7 +1353,7 @@ test("personal websites are checked after Save, grants reuse the profile without
   assert.ok(Date.parse(expires) >= since + 600_000 && Date.parse(expires) <= Date.now() + 600_000);
   assert.equal(expires, new Date(expires).toISOString());
   assert.deepEqual([openings.at(-1)!.site.open, openings.at(-1)!.site.hosts, openings.at(-1)!.site.public, openings.at(-1)!.ttl_s], [true, [], undefined, 600]);
-  for (const host of ['127.0.0.1', 'graph.microsoft.com', '*.azuredatabricks.net']) assert.ok(openings.at(-1)!.site.except!.includes(host), host);
+  for (const host of ['127.0.0.1', 'graph.microsoft.com', '*.azuredatabricks.net']) assert.ok(openings.at(-1)!.site.hardExcept!.includes(host), host);
   assert.equal((await call('GET', '/logins/web/bobs/refused', undefined, bob)).status, 404, 'there is no sign-in host polling route');
   for (const host of ['*.co.uk', 'graph.microsoft.com', 'sso.idp.test', 'assets.bobs.example.com'])
     assert.deepEqual(await said(await allow(host)), [403, 'admins allow website hosts']);
@@ -1363,38 +1363,24 @@ test("personal websites are checked after Save, grants reuse the profile without
   assert.equal((await allow('assets.bobs.example.com', admin, `?person=${BOB}`)).status, 200);
   assert.equal(told.some(t => t.includes(`/sessions/${signIn}/hosts`) || t.includes(`/sessions/${signIn}/reload`)), false, 'allowHost no longer pushes hosts/reload to open sign-in sessions');
 
-  const portalProfile = { what: 'Bobco operates a business portal for its suppliers.', category: 'company', risk: 'low', flags: [] };
   const beforeSave = checks.length;
-  verdicts.push({ profile: portalProfile, hosts: { 'sso.idp.test': { verdict: 'pass', why: 'Its sign-on provider.' }, 'cdn.idp.test': { verdict: 'refused', why: 'Optional telemetry.' } } });
   assert.equal((await call('POST', `/signins/${signIn}`, undefined, bob)).status, 200);
-  await until('the background website assessment', () => readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').some(l => {
-    const e = JSON.parse(l);
-    return e.op === 'website-check' && e.site === 'bobs' && e.profile?.what === portalProfile.what;
-  }));
-  assert.equal(checks.length, beforeSave + 1, 'the background check finishes without a grant request');
-  assert.deepEqual([(await listed(bob)).profile, (await listed(bob)).hosts], [portalProfile, ['assets.bobs.example.com', 'sso.idp.test']]);
-  const asked = JSON.parse(checks.at(-1)!.messages[1].content), trace = (await (await call('GET', '/logins', undefined, bob)).json()).find((l: { id: string }) => l.id === 'web:bobs').trace;
-  assert.deepEqual([checks.at(-1)!.provider, asked.website.address, asked.evidence, asked.unchecked], [{ data_collection: 'deny' }, 'bobs.example.com', trace, ['sso.idp.test', 'cdn.idp.test']]);
-  assert.deepEqual(trace.requests, { 'bobs.example.com': { 302: 1 }, 'sso.idp.test': { 200: 1, 403: 2 }, 'cdn.idp.test': { 403: 1 } });
-  assert.deepEqual([trace.blocked, trace.kinds], [['sso.idp.test', 'cdn.idp.test'], { 'bobs.example.com': { dest: ['document'], from: [] }, 'sso.idp.test': { dest: ['document'], from: ['bobs.example.com'] }, 'cdn.idp.test': { dest: [], from: [] } }]);
-  assert.equal(typeof trace.seconds, 'number');
-  assert.equal(asked.reason, undefined, 'the check is of the website, not a requester\'s intended use');
-  assert.doesNotMatch(JSON.stringify(asked), /https:\/\/|private|secret/);
+  assert.equal(checks.length, beforeSave, 'saving never invokes an LLM website check');
+  assert.deepEqual((await listed(bob)).hosts, ['assets.bobs.example.com']);
   browserLog = []; browserState = { cookies: [], origins: [] }; refused = [];
 
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Own sites' })).json();
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, { members: [BOB] })).status, 200);
   assert.deepEqual(await said(await call('POST', '/grants', { site: 'bobs', workspace: ws, reason: '' }, bob)), [400, "a reason: what you'll use it for, for the workspace's owners"]);
   const requested = await (await call('POST', '/grants', { site: 'bobs', workspace: ws, reason: 'own pulls' }, bob)).json(), grant = requested.id;
-  assert.deepEqual(requested, { id: grant, profile: portalProfile, state: 'pending', said: "Asked: it waits on Own sites's owners, Demo Admin, to approve it." });
-  assert.equal(checks.length, beforeSave + 1, 'asking reuses the successful saved profile');
+  assert.deepEqual(requested, { id: grant, state: 'pending', said: "Asked: it waits on Own sites's owners, Demo Admin, to approve it." });
   const stored = JSON.parse(readFileSync(join(root, '.rf', 'grants.json'), 'utf8'))[grant];
   assert.deepEqual(['check', 'hosts'].filter(k => k in stored), []);
   const pending = async () => (await (await call('GET', '/api')).json()).find((w: { id: string }) => w.id === ws).grants;
   const [card] = await pending();
-  assert.deepEqual([card.person, card.site, card.url, card.state, card.profile, card.adminOnly, card.use], [BOB, 'bobs', 'https://bobs.example.com/', 'pending', portalProfile, false, null]);
+  assert.deepEqual([card.person, card.site, card.url, card.state, card.adminOnly, card.use], [BOB, 'bobs', 'https://bobs.example.com/', 'pending', false, null]);
   assert.deepEqual(['check', 'hosts'].filter(k => k in card), []);
-  assert.match(card.description, /Bob.*Own sites.*Bobco.*company system, bobs\.example\.com/);
+  assert.match(card.description, /Bob.*Own sites.*bobs\.example\.com/);
   assert.match(card.description, /including submitting and approving.*own pulls.*reason is not an enforced limit/);
   assert.equal((await call('POST', `/grants/${grant}`, { approve: true }, bob)).status, 403, "a member doesn't approve");
   const hostsBefore = (await listed(bob)).hosts;
@@ -1405,78 +1391,45 @@ test("personal websites are checked after Save, grants reuse the profile without
   const { id: his } = await (await call('POST', '/api/workspaces', { name: "Bob's own" })).json();
   assert.equal((await call('PUT', `/api/workspaces/${his}`, { owners: [BOB] })).status, 200);
   const own = await (await call('POST', '/grants', { site: 'bobs', workspace: his, reason: 'more pulls' }, bob)).json();
-  assert.deepEqual([own.state, own.said], ['approved', "Approved at once, as you're an owner of Bob's own."], 'an owner asking for a company profile has it approved at once');
+  assert.deepEqual([own.state, own.said], ['approved', "Approved at once, as you're an owner of Bob's own."], 'an owner asking has it approved at once');
   assert.equal(JSON.parse(readFileSync(join(root, '.rf', 'grants.json'), 'utf8'))[own.id].by, BOB);
-  assert.equal(checks.length, beforeSave + 1, 'a second workspace still reuses the profile');
-  assert.equal((await add({ name: 'risky', url: 'https://lookalike.vendor.test/' })).status, 200);
-  const { id: riskySignIn } = await (await call('POST', '/logins/web/risky', {}, bob)).json();
-  const riskyProfile = { what: 'Imposter Ltd operates a portal imitating Bobco.', category: 'company', risk: 'high', flags: ['looks like a lookalike'] };
-  verdicts.push('```json\n' + JSON.stringify({ profile: riskyProfile, hosts: {} }) + '\n```');
-  assert.equal((await call('POST', `/signins/${riskySignIn}`, undefined, bob)).status, 200);
-  const { id: risky, profile: checkedRisk, said: riskySaid } = await (await call('POST', '/grants', { site: 'risky', workspace: his, reason: 'risky pulls' }, bob)).json();
-  assert.deepEqual(checkedRisk, riskyProfile, 'a fenced model answer saved a usable profile');
-  assert.equal(riskySaid, 'Asked: it waits on an admin to approve it, as the website profile rates risky high risk.', 'its owner asking for what the check reserves for admins waits for one');
-  assert.deepEqual(await said(await call('POST', `/grants/${risky}`, { approve: true }, bob)), [403, 'the website profile rates risky high risk: an admin decides']);
-  assert.equal((await call('POST', `/grants/${risky}`, { approve: true })).status, 200);
-  assert.equal((await call('DELETE', '/logins/sites/risky', undefined, bob)).status, 200);
 
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Own pull', logins: ['web:bobs'], autonomous: false }, bob)).json();
-  refused = ['https://cdn.idp.test/x.js', 'https://cdn.bobs.example.com/a.js', 'https://www.tracker.test/c', 'https://static.cdnhost.test/a.js', 'https://upload.elsewhere.test/x', 'https://10.9.8.7/app'];
-  verdicts.push({ profile: portalProfile, hosts: { 'www.tracker.test': { verdict: 'refused', why: 'Analytics.' }, 'static.cdnhost.test': { verdict: 'pass', why: 'Its CDN.' }, 'upload.elsewhere.test': { verdict: 'high', why: 'File sharing.' } } });
+  refused = ['https://cdn.idp.test/x.js', 'https://upload.elsewhere.test/x', 'https://10.9.8.7/app'];
   scripts.push({ bash: ['curl -s -m 5 -H "connection: upgrade" -H "upgrade: websocket" "$RF_BROWSERS/bobs"'], report: 'Pulled.', saw: [] });
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-12' }, bob)).json();
   await runs(id, 1);
-  await until('the hosts checked', () => readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').includes('"action":"allowed"'));
-  assert.deepEqual(openings.at(-1)!.state, keptState, 'the run receives only cookies and origins allowed when saved, including a parent-domain cookie; late-approved SSO needs a new sign-in');
-  const sent = JSON.parse(checks.at(-1)!.messages[1].content), hosts = refused.map(url => new URL(url).hostname);
-  assert.deepEqual([sent.website.address, sent.website.profile, sent.unchecked], ['bobs.example.com', portalProfile, ['www.tracker.test', 'static.cdnhost.test', 'upload.elsewhere.test']]);
-  assert.deepEqual(sent.evidence, { requests: Object.fromEntries(hosts.map(h => [h, { 403: 1 }])), kinds: Object.fromEntries(hosts.map(h => [h, { dest: [], from: [] }])), blocked: hosts, seconds: 0 });
-  assert.doesNotMatch(JSON.stringify(sent), /https:\/\/|secret/);
-  const log = readFileSync(join(instDir(id), 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  const allowed = ['cdn.bobs.example.com', 'static.cdnhost.test'], why = { 'cdn.bobs.example.com': "It is within or above bobs.example.com, the website's own address.", 'static.cdnhost.test': 'Its CDN.' };
-  assert.deepEqual(log.filter(e => e.action === 'allowed').map(e => [e.by, e.login, e.allowed, e.why]), [['server', BOB, allowed, why]]);
-  const acts = () => readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.deepEqual(acts().filter(a => a.op === 'hosts').map(a => [a.by, a.person, a.site, a.inst, a.run, a.allowed]), [['server', BOB, 'bobs', id, 1, why]]);
-  const checked = acts().findLast(a => a.op === 'website-check' && a.site === 'bobs');
-  assert.deepEqual([checked.by, checked.person, checked.evidence, checked.queries, checked.profile], ['server', BOB, sent.evidence, [], portalProfile]);
-  assert.deepEqual([(await listed(bob)).hosts, Object.fromEntries(Object.entries((await listed(bob)).checks).map(([h, c]: [string, any]) => [h, c.verdict]))],
-    [[...hostsBefore, ...allowed], { 'assets.bobs.example.com': 'pass', 'bobs.example.com': 'pass', 'sso.idp.test': 'pass', 'cdn.idp.test': 'refused', 'cdn.bobs.example.com': 'pass', '10.9.8.7': 'internal', 'www.tracker.test': 'refused', 'static.cdnhost.test': 'pass', 'upload.elsewhere.test': 'high' }]);
-  const waits = async (cookie = bob) => (await (await call('GET', '/api/status', undefined, cookie)).json()).refused.filter((r: { inst: string }) => r.inst === id).map((r: { login: string; host: string; why: string }) => [r.login, r.host, r.why]);
-  assert.deepEqual([await waits(), await waits(admin)], [[], [[BOB, 'upload.elsewhere.test', 'File sharing.'], [BOB, '10.9.8.7', 'It is at an internal address.']]], 'only high and internal hosts wait, on admins alone');
+  assert.deepEqual(openings.at(-1)!.state, keptState, 'the run receives only cookies and origins allowed when saved, including a parent-domain cookie');
+  assert.equal(checks.length, beforeSave, 'runs never invoke LLM host vetting');
+  const waits = async (cookie = bob) => (await (await call('GET', '/api/status', undefined, cookie)).json()).refused;
+  assert.deepEqual([await waits(), await waits(admin)], [[], []], 'no refused host queue in Waiting on you');
   assert.deepEqual(await said(await allow('upload.elsewhere.test')), [403, 'admins allow website hosts']);
   assert.equal((await allow('upload.elsewhere.test', admin, `?person=${BOB}`)).status, 200);
   assert.equal((await allow('10.9.8.7', admin, `?person=${BOB}`)).status, 409, 'new internal host requires explicit allowInternal confirmation');
   assert.equal((await allow('10.9.8.7', admin, `?person=${BOB}`, { allowInternal: true })).status, 200);
-  assert.deepEqual([await waits(admin), Object.keys(JSON.parse(readFileSync(join(root, '.rf', 'internal.json'), 'utf8')))], [[], ['10.9.8.7']], 'an internal host allowed is kept for every website');
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(root, '.rf', 'internal.json'), 'utf8'))), ['10.9.8.7'], 'an internal host allowed is kept for every website');
   const remove = (host: string) => call('DELETE', `/logins/web/bobs/hosts/${host}`, undefined, bob);
-  assert.equal((await remove('static.cdnhost.test')).status, 200);
-  assert.deepEqual(await said(await remove('static.cdnhost.test')), [404, "bobs doesn't reach static.cdnhost.test: beyond its address it reaches assets.bobs.example.com, sso.idp.test, cdn.bobs.example.com, upload.elsewhere.test, 10.9.8.7"]);
-  assert.deepEqual([(await listed(bob)).hosts.includes('static.cdnhost.test'), (await listed(bob)).checks['static.cdnhost.test']], [false, { verdict: 'refused', why: 'Its person removed it.' }], 'it stays refused');
-  assert.deepEqual(acts().filter(a => a.method === 'DELETE' && a.path.includes('/hosts/')).map(a => [a.by, a.path]), [[BOB, '/logins/web/bobs/hosts/static.cdnhost.test']]);
+  assert.equal((await remove('upload.elsewhere.test')).status, 200);
+  assert.deepEqual(await said(await remove('upload.elsewhere.test')), [404, "bobs doesn't reach upload.elsewhere.test: beyond its address it reaches assets.bobs.example.com, 10.9.8.7"]);
+  assert.equal((await listed(bob)).hosts.includes('upload.elsewhere.test'), false);
+  const acts = () => readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(acts().filter(a => a.method === 'DELETE' && a.path.includes('/hosts/')).map(a => [a.by, a.path]), [[BOB, '/logins/web/bobs/hosts/upload.elsewhere.test']]);
   refused = [];
   const { id: again } = await (await call('POST', '/logins/web/bobs', {}, bob)).json();
   assert.deepEqual([openings.at(-1)!.site.open, openings.at(-1)!.site.hosts], [true, ['10.9.8.7']], 'only an admin-approved exact internal host enters the open sign-in');
   assert.equal((await call('DELETE', `/signins/${again}`, undefined, bob)).status, 200);
 
-  refused = ['https://unreviewed.host.test/private?code=secret', 'https://static.cdnhost.test/a.js'];
-  verdicts.push('not JSON');
-  scripts.push({ bash: ['curl -s -m 5 -H "connection: upgrade" -H "upgrade: websocket" "$RF_BROWSERS/bobs"'], report: 'Unchecked host refused.', saw: [] });
+  scripts.push({ bash: ['curl -s -m 5 -H "connection: upgrade" -H "upgrade: websocket" "$RF_BROWSERS/bobs"'], report: 'Pulled again.', saw: [] });
   assert.equal((await call('POST', `/api/instances/${id}/comment`, { text: 'Try the new page.' }, bob)).status, 200);
-  await until('the failed host check', () => acts().some(a => a.op === 'website-check' && a.site === 'bobs' && a.error));
   const retried = await runs(id, 2);
-  const failed = await listed(bob);
-  assert.deepEqual(failed.profile, portalProfile, 'a failed check keeps the good profile');
-  assert.deepEqual([failed.checks['unreviewed.host.test'], failed.checks['static.cdnhost.test']], [undefined, { verdict: 'refused', why: 'Its person removed it.' }]);
-  assert.deepEqual([await waits(), await waits(admin)], [[], []], 'unchecked and personally removed hosts never wait on anyone');
   assert.deepEqual((await pending())[0].use, { runs: 2, wrote: 0, last: retried.findLast(e => e.op === 'browser' && !e.action)!.at });
 
   const { id: third } = await (await call('POST', '/api/workspaces', { name: 'Intranet pulls' })).json();
   assert.equal((await call('PUT', `/api/workspaces/${third}`, { owners: [BOB] })).status, 200);
-  const beforeAsk = checks.length, beforeApproval = (await listed(bob)).hosts;
-  const { profile: thirdProfile, state: thirdState } = await (await call('POST', '/grants', { site: 'bobs', workspace: third, reason: 'intranet pulls' }, bob)).json();
-  assert.deepEqual(thirdProfile, portalProfile);
+  const beforeApproval = (await listed(bob)).hosts;
+  const { state: thirdState } = await (await call('POST', '/grants', { site: 'bobs', workspace: third, reason: 'intranet pulls' }, bob)).json();
   assert.equal(thirdState, 'approved', 'its owner asking, approved at once');
-  assert.deepEqual([(await listed(bob)).hosts, checks.length], [beforeApproval, beforeAsk], 'even a website allowed internal access gains no hosts from a grant, which takes its good profile unchecked');
+  assert.deepEqual((await listed(bob)).hosts, beforeApproval, 'even a website allowed internal access gains no hosts from a grant');
 
   assert.equal((await call('DELETE', '/logins/sites/bobs', undefined, bob)).status, 200);
   assert.deepEqual([await listed(bob), (await (await call('GET', '/logins', undefined, bob)).json()).some((l: { id: string }) => l.id === 'web:bobs'), await pending(), (await listed(carol)).url],

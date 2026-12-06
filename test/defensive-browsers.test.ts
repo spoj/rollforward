@@ -97,15 +97,13 @@ function writeSites(email: string, all: Record<string, object>) {
   writeFileSync(join(personDir(email), 'websites.json'), JSON.stringify(all, null, 1));
 }
 
-test('endSignIn and checkRefused handle unparseable request URLs in browser proxy logs without throwing', async () => {
+test('endSignIn and run browser close handle unparseable request URLs in browser proxy logs without throwing', async () => {
   writeSites(USER, {
     portal: {
       url: 'https://portal.vendor.com/',
       hosts: [],
       writeback: true,
       added: '2026-11-15T00:00:00Z',
-      profile: { what: 'Vendor portal.', category: 'vendor', risk: 'low', flags: [] },
-      checks: { 'portal.vendor.com': { verdict: 'pass', why: 'Own domain.' } },
     },
   });
   nextSessionId = 'bs-malformed';
@@ -131,10 +129,7 @@ test('endSignIn and checkRefused handle unparseable request URLs in browser prox
   ];
   await (br as any).browser('portal');
   await br.close();
-  for (let i = 0; i < 40 && !websitesOf(USER).portal.hosts.includes('cdn.portal.vendor.com'); i++) {
-    await new Promise(ok => setTimeout(ok, 25));
-  }
-  assert.ok(websitesOf(USER).portal.hosts.includes('cdn.portal.vendor.com'));
+  assert.deepEqual(websitesOf(USER).portal.hosts, [], 'run close never auto-widens hosts');
 });
 
 test('revokeInternalHosts strips revoked internal hosts from websites.json folders of unlogged-in bootstrap admins', async () => {
@@ -153,7 +148,6 @@ test('revokeInternalHosts strips revoked internal hosts from websites.json folde
   await revokeInternalHosts(['sso.internal.test']);
   const afterSite = websitesOf(bootstrapAdmin).erp;
   assert.deepEqual(afterSite.hosts, []);
-  assert.equal(afterSite.checks?.['sso.internal.test']?.verdict, 'internal');
 
   // Concurrent website change while DELETE /sessions/:id is in flight must not be overwritten by stale websites.json snapshot
   setLetIn(['intra.internal.test'], USER, true);
@@ -189,7 +183,6 @@ test('revokeInternalHosts strips revoked internal hosts from websites.json folde
 
   const userSites = websitesOf(USER);
   assert.deepEqual(userSites.intranet.hosts, []);
-  assert.equal(userSites.intranet.checks?.['intra.internal.test']?.verdict, 'internal');
   assert.equal(userSites.sibling.writeback, false);
   assert.deepEqual(userSites.sibling.hosts, ['extra.vendor.com']);
 });

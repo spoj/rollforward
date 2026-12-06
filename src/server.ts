@@ -19,11 +19,11 @@ import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, is
 import { checkTicks, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
-import { answered as callsAnswered, byLogin, call, configureExecPolicy, connections, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setLetIn, upstreams } from './connections.ts';
+import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, disallowedView, drainVerdicts, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addSite, allowHost, Browsers, categories, drainBrowserJudgments, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, hasPendingBrowserRecovery, isSignIn, isCheckingWebsite, drainWebsiteChecks, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, profiles, readBrowserAudit, readBrowserAuditShot, refuseHost, registerLocalRecoveryRetry, removeHost, removeSite, resumePendingBrowserJudgments, revokeInternalHosts, risks, setBrowserDecide, setSite, siteIdentity, siteMatchesIdentity, startBrowserReap, startSignIn, unreached, viewActivity, viewPage, websitesOf } from './browsers.ts';
+import { addSite, allowHost, Browsers, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, hasPendingBrowserAudit, hasPendingBrowserRecovery, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeHost, removeSite, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setSite, startBrowserReap, startSignIn, viewActivity, viewPage, websitesOf } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -361,63 +361,6 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), setti
     // Outcomes recorded by someone other than the series owner surface in Waiting for a week.
     recentOutcomes: k.otherOutcomes.filter(fresh).length,
   };
-}
-
-// Each instance's browser entries naming the hosts its pages were refused, kept up as its log grows, as /api/status asks for every
-// instance's.
-const refusals = new WeakMap<Instance, { log: Entry[]; n: number; list: Entry[] }>();
-function refusalsOf(i: Instance): Entry[] {
-  let r = refusals.get(i);
-  if (r?.log !== i.log || r.n > i.log.length) refusals.set(i, r = { log: i.log, n: 0, list: [] });
-  for (; r.n < i.log.length; r.n++) {
-    const e = i.log[r.n];
-    if (e.op === 'browser' && e.hosts && typeof e.login === 'string' && e.login) r.list.push(e);
-  }
-  return r.list;
-}
-
-// Only admins decide hosts: those rated high or internal, with why, for a week, globally deduplicated per (login, site, host).
-function refusedHosts(me: Me) {
-  if (me.role !== 'admin') return [];
-  const t = treeView(), bySeries = instancesBySeries(), siteCache = new Map<string, ReturnType<typeof websitesOf>>();
-  const sitesFor = (login: string) => {
-    let s = siteCache.get(login);
-    if (!s) siteCache.set(login, s = websitesOf(login));
-    return s;
-  };
-  const byHost = new Map<string, { login: string; site: string; host: string; verdict: 'high' | 'internal'; count: number; at: string; t: number; run: number; inst: string; path: string; why: string; rev: string }>();
-  for (const [wid, w] of Object.entries(t.workspaces)) {
-    if (w.archived || !canSee(me, w)) continue;
-    for (const [sid, s] of Object.entries(t.series)) {
-      if (s.workspace !== wid || s.archived) continue;
-      for (const i of bySeries(sid)) {
-        for (const e of refusalsOf(i)) {
-          if (!fresh(e.at)) continue;
-          const login = e.login as string, site = e.site as string, siteObj = sitesFor(login)[site];
-          if (!siteObj) continue;
-          const ts = Date.parse(e.at) || 0;
-          if (typeof e.siteId === 'string' ? !siteMatchesIdentity(siteObj, e.siteId) : (siteObj.added && ts < (Date.parse(siteObj.added) || 0))) continue;
-          const checks = siteObj.checks ?? {};
-          const hosts = unreached(siteObj, Object.keys(e.hosts as Record<string, number>)).filter(h => Object.hasOwn(checks, h) && ['high', 'internal'].includes(checks[h].verdict));
-          for (const h of hosts) {
-            const n = Math.max(1, Number((e.hosts as Record<string, number>)[h]) || 1), rev = siteIdentity(siteObj), verdict = checks[h].verdict as 'high' | 'internal';
-            const key = `${login}\0${site}\0${h}`, prev = byHost.get(key);
-            if (!prev) byHost.set(key, { login, site, host: h, verdict, count: n, at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}`, why: checks[h].why, rev });
-            else {
-              prev.count += n;
-              if (ts > prev.t || (ts === prev.t && (e.run as number) >= prev.run)) {
-                Object.assign(prev, { at: e.at, t: ts, run: e.run as number, inst: i.id, path: `${w.name}/${s.name}/${i.label}` });
-              }
-              prev.verdict = verdict;
-              prev.why = checks[h].why;
-              prev.rev = rev;
-            }
-          }
-        }
-      }
-    }
-  }
-  return [...byHost.values()].map(({ t: _, ...r }) => r);
 }
 
 // A proposal lapses, and a series moved out stops showing where it was, a week on.
@@ -805,7 +748,7 @@ async function status(me: Me) {
     requests: Object.values(w8.requests).filter(r => seenIds.has(r.series)).map(r => ({
       who: settingsOf(r.series).owner ?? null, path: named(t, r.series), label: requestLabel(r), from: r.from, at: r.at, ...(r.target && { target: r.target }),
     })),
-    refused: refusedHosts(me),
+    refused: [],
     proposals: proposals(t).filter(p => [p.id, p.into].some(x => canSee(me, t.workspaces[x]))),
     failed: open.filter(i => active.get(i.seriesId)?.inst !== i).flatMap(i => {
       const d = i.log.findLast(e => e.op === 'done');
@@ -2533,23 +2476,15 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         }
       }
       send(res, 200, Object.fromEntries(CAPS.filter(c => c !== 'vpn' || can(me, c)).map(c => [c, capabilities()[c] ?? []])));
-    } else if (url.pathname === '/profiles') {
-      if (me.role !== 'admin') throw new HttpError(403, 'admins keep website profiles');
-      if (req.method === 'GET') return send(res, 200, profiles());
-      if (req.method !== 'PUT') throw new HttpError(405, 'GET or PUT');
-      const { host, what, category, risk, remove } = await json(req) ?? {};
-      if (typeof host !== 'string' || host.length > 253 || !host.includes('.') ||
-          !host.split('.').every(h => /^(?!-)[a-z0-9-]{1,63}(?<!-)$/.test(h)) || URL.parse(`https://${host}`)?.hostname !== host)
-        throw new HttpError(400, 'host: an exact lowercase hostname, such as portal.example.com');
-      const all = profiles();
-      if (remove === true) delete all[host];
-      else {
-        if (remove !== undefined || typeof what !== 'string' || !what.trim() || !categories.includes(category) || !risks.includes(risk))
-          throw new HttpError(400, `give remove: true, or what (a non-empty description), category (${categories.join(', ')}) and risk (${risks.join(', ')})`);
-        all[host] = { what: what.trim(), category, risk, by: me.email, at: new Date().toISOString() };
-      }
-      writeJson('profiles.json', all);
-      send(res, 200, all);
+    } else if (url.pathname === '/disallow') {
+      // Deployment-level disallow ceiling (.rf/disallow.json): admins set rules, closing active sign-ins and affected run browsers.
+      if (req.method === 'PUT') {
+        if (me.role !== 'admin') throw new HttpError(403, 'admins keep the deployment disallow list');
+        const body = await json(req);
+        const rules = setDisallowed(body?.rules);
+        try { await endAllSignIns(); } finally { await closeUnlent().finally(() => act(me.email, { op: 'disallow', rules })); }
+      } else if (req.method !== 'GET') throw new HttpError(405, 'GET lists them; admins PUT {rules}');
+      send(res, 200, [...disallowedView()]);
     } else if (url.pathname === '/egress') {
       // The hosts runs may reach beyond the sandbox's own list (sandbox.ts), which admins keep.
       if (req.method === 'PUT') {
@@ -2560,15 +2495,18 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       }
       send(res, 200, readJson<string[]>('egress.json', []));
     } else if (url.pathname === '/internal' || /^\/internal\/[^/]+$/.test(url.pathname)) {
-      // The hosts at internal addresses admins let every website reach (connections.ts), with who let each and when: admins see them,
-      // and take one out, after which everyone's websites at it wait for an admin again.
+      // The exact hosts at internal addresses admins let websites reach (connections.ts): admins list, add, or remove them.
       if (me.role !== 'admin') throw new HttpError(403, 'admins see the internal hosts they let websites reach');
-      if (req.method === 'DELETE') {
+      if (url.pathname === '/internal' && req.method === 'POST') {
+        const { host } = await json(req) ?? {};
+        const added = await addInternalHost(String(host ?? ''), me.email);
+        act(me.email, { op: 'internal', hosts: [added], let: true });
+      } else if (req.method === 'DELETE' && url.pathname !== '/internal') {
         const host = decodeURIComponent(url.pathname.split('/')[2]).toLowerCase();
         if (!letIn()[host]) throw new HttpError(404, `${host} isn't one admins let websites reach: they are ${Object.keys(letIn()).join(', ') || 'none'}`);
         setLetIn([host], me.email, false);
         try { await revokeInternalHosts([host]); } finally { await closeUnlent().finally(() => act(me.email, { op: 'internal', hosts: [host], let: false })); }
-      } else if (req.method !== 'GET') throw new HttpError(405, 'GET lists them, DELETE /internal/HOST takes one out');
+      } else if (req.method !== 'GET' || url.pathname !== '/internal') throw new HttpError(405, 'GET lists them, POST /internal adds one, DELETE /internal/HOST removes one');
       send(res, 200, letIn());
     } else if (url.pathname === '/brand' && req.method === 'PUT') {
       if (me.role !== 'admin') throw new HttpError(403, "the deployment's brand is the admins'");
@@ -2691,7 +2629,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else if (url.pathname === '/logins/sites' && req.method === 'GET') {
       const person = url.searchParams.get('person') ?? me.email;
       if (person !== me.email && me.role !== 'admin') throw new HttpError(403, `${person}'s websites are theirs`);
-      send(res, 200, Object.fromEntries(Object.entries(websitesOf(person)).map(([site, w]) => [site, { ...w, checking: isCheckingWebsite(person, site) }])));
+      send(res, 200, websitesOf(person));
     }
     else if (url.pathname === '/logins/sites' && req.method === 'POST') {
       const { name, url: start, header } = await json(req);
@@ -2726,11 +2664,8 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/logins\/web\/[^/]+\/hosts$/.test(url.pathname) && req.method === 'POST') {
       const data = await json(req), site = decodeURIComponent(url.pathname.split('/')[3]), host = String(data.host ?? ''), person = url.searchParams.get('person') ?? me.email;
-      if (data.allow !== undefined && typeof data.allow !== 'boolean') throw new HttpError(400, 'allow: true or false');
-      if (data.siteRev !== undefined && typeof data.siteRev !== 'string') throw new HttpError(400, 'siteRev: string');
       if (data.allowInternal !== undefined && typeof data.allowInternal !== 'boolean') throw new HttpError(400, 'allowInternal: true or false');
-      if (data.allow === false) await refuseHost(me, site, host, person, () => recheckRequest(req), data.siteRev);
-      else await allowHost(me, site, host, person, () => recheckRequest(req), data.siteRev, data.allowInternal !== undefined ? { confirmInternal: data.allowInternal } : undefined);
+      await allowHost(me, site, host, person, () => recheckRequest(req), data.allowInternal !== undefined ? { confirmInternal: data.allowInternal } : undefined);
       send(res, 200, 'ok');
     }
     else if (/^\/logins\/web\/[^/]+\/hosts\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
@@ -2889,7 +2824,7 @@ process.on('SIGTERM', async () => {
   browserReap?.stop();
   if (verifyOnly) process.exit();
   stop();
-  await Promise.all([callsAnswered(10_000), drainWebsiteChecks(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000)]);
+  await Promise.all([callsAnswered(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000)]);
   flushExecPolicyCacheSync();
   process.exit();
 });

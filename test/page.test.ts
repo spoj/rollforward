@@ -1227,13 +1227,13 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   await page.click('#pv [data-act=logins-show][data-id=adb]');
   assert.deepEqual((await page.locator('#pv .lsub:visible').evaluateAll(rs => rs.map(r => (r as HTMLElement).innerText.replace(/\s+/g, ' ').trim()))).slice(2), ['Warehouse Finance, adb-1.azuredatabricks.net Remove'], "Databricks' warehouses, as Microsoft 365's sources");
   await page.click('#pv [data-act=logins-show][data-id=adb]');
-  assert.deepEqual(await page.locator('#pv details.website > summary').allTextContents(), ['portal portal.test · signed in · no workspace access · not checked', 'wiki wiki.test · not signed in · no workspace access']);
+  assert.deepEqual(await page.locator('#pv details.website > summary').allTextContents(), ['portal portal.test · signed in · no workspace access', 'wiki wiki.test · not signed in · no workspace access']);
   assert.equal(await page.locator('#pv details.website[open]').count(), 0);
   assert.equal(await page.locator('#pv details[data-shown=site-add], #site-name').count(), 0, 'no Add website without a browser service');
   await page.click('#pv details[data-shown="web:portal"] > summary');
   assert.match(await page.locator('#pv details[data-shown="web:portal"]').innerText(), /https:\/\/portal\.test\/ · since .+, keepalive paused until workspace access is approved[\s\S]*Sign in again[\s\S]*Sign out/);
   await page.click('#pv details[data-shown="site-hosts:portal"] > summary');
-  assert.match(await page.locator('#pv details[data-shown="site-hosts:portal"]').innerText(), /Reaches cdn\.portal\.test: Its CDN\.[\s\S]*Block host/);
+  assert.match(await page.locator('#pv details[data-shown="site-hosts:portal"]').innerText(), /Reaches cdn\.portal\.test[\s\S]*Remove/);
   // Signing in, those granted keepalive may tick it (defaulted checked if already kept alive), a week ahead clamped by 120s.
   const saved: unknown[] = [], routes = ['**/logins/web/portal', '**/signins/s1/view?drive', '**/signins/s1'];
   await page.route(routes[0], r => r.fulfill({ json: { id: 's1', expires: new Date(Date.now() + 600_000).toISOString() } }));
@@ -1274,15 +1274,15 @@ test("Logins shows what needs you first, then a line for each kind, Microsoft 36
   assert.equal(await page.textContent('#ask p'), 'Your login to it and your grants for it go too.');
   await page.click('#ask button:text-is("Remove")');
   await page.waitForSelector('#pv [data-act=site-remove][data-id=wiki]', { state: 'detached' });
-  // Each of its other hosts, with what the server's check said of one it let it reach, its person blocks, and it stays refused.
+  // Each of its other hosts can be removed by its person, and only an admin can allow it again.
   await page.click('#pv details[data-shown="web:portal"] > summary');
   await page.click('#pv details[data-shown="site-hosts:portal"] > summary');
   await page.click('#pv [data-act=host-remove][data-host="cdn.portal.test"]');
-  assert.equal(await page.textContent('#ask p'), "portal's runs no longer reach it, and the server's check won't let them again. Only an admin can allow it again.");
-  await page.click('#ask button:text-is("Block host")');
+  assert.equal(await page.textContent('#ask p'), "portal's runs will no longer reach it. Only an admin can allow it again.");
+  await page.click('#ask button:text-is("Remove")');
   await page.waitForSelector('#pv [data-act=host-remove][data-host="cdn.portal.test"]', { state: 'detached' });
   const portal = JSON.parse(readFileSync(join(mine, 'websites.json'), 'utf8')).portal;
-  assert.deepEqual([portal.hosts, portal.checks['cdn.portal.test'].verdict], [['sso.idp.test'], 'refused']);
+  assert.deepEqual(portal.hosts, ['sso.idp.test']);
   await page.mouse.click(5, 5);
 
   await page.evaluate(() => openStart('New task: series credentials', 'Start', () => {}, '', ['m365:onedrive', 'adb:adb-1.azuredatabricks.net/wh1']));
@@ -1328,7 +1328,7 @@ test('the sign-in countdown expires locally, removes the live browser, disables 
   assert.deepEqual([polls, saves], [0, 0]);
 });
 
-test('a legacy grant check stays readable without inventing a profile or usage, and approval no longer promises any hosts', async () => {
+test('legacy grant records stay readable without inventing usage, and approval no longer promises any hosts', async () => {
   const rf = join(root, '.rf'), bob = 'bob@demo.test', his = join(rf, 'people', createHash('sha256').update(bob).digest('hex').slice(0, 16));
   mkdirSync(his, { recursive: true });
   writeFileSync(join(his, 'websites.json'), JSON.stringify({ gg: { url: 'https://gg.test/start', hosts: ['sso.gg.test'], writeback: true, added: '2026-11-01T00:00:00Z' } }));
@@ -1338,8 +1338,7 @@ test('a legacy grant check stays readable without inventing a profile or usage, 
   await page.click('[data-act=waiting]');
   const asks = await page.locator('#pv [data-grant=g1]').innerText();
   assert.match(asks, /gg[\s\S]*https:\/\/gg\.test\/start[\s\S]*For the weekly pull/);
-  assert.match(asks, /low risk[\s\S]*A ledger\.|A ledger\.[\s\S]*low risk/);
-  assert.doesNotMatch(asks, /looks like|Approving lets it reach|0 runs/, 'legacy checks are evidence, not a new host approval or invented usage');
+  assert.doesNotMatch(asks, /looks like|Approving lets it reach|0 runs/);
   await page.mouse.click(5, 5);
   await page.hover('.row.ws');
   await page.click('.row.ws [data-act=workspace-settings]');
@@ -1349,7 +1348,6 @@ test('a legacy grant check stays readable without inventing a profile or usage, 
   await grant.locator('summary').click();
   const detail = await grant.innerText();
   assert.match(detail, /gg[\s\S]*https:\/\/gg\.test\/start[\s\S]*For the weekly pull/);
-  assert.match(detail, /A ledger\./, 'the old production check still shows');
   assert.doesNotMatch(detail, /Approving lets it reach|, also sso\.gg\.test/, 'hosts are no longer part of the grant decision');
   await page.mouse.click(5, 5);
   rmSync(join(rf, 'grants.json'));
@@ -1380,14 +1378,13 @@ test('Waiting on you stays scrolled where its reader left it as live updates red
   await page.click('#pv [data-act=unpv]');
 });
 
-test('grant decisions say who can do what, why an admin is needed, owner concerns and approved usage, without making hosts part of approval', async t => {
+test('grant decisions say who can do what and approved usage, with workspace owners able to approve without admin escalation', async t => {
   const workspace = '1b3031035ff6', person = 'bob@demo.test';
   const base = { workspace, workspaceName: 'larkfield', person, personName: 'Bob', site: 'ledger', url: 'https://ledger.example.test/', at: new Date().toISOString(),
-    reason: 'For the weekly pull', description: 'Runs may do whatever Bob can there, including submitting and approving. The reason is not an enforced limit.', check: undefined };
+    reason: 'For the weekly pull', description: 'Runs may do whatever Bob can there, including submitting and approving. The reason is not an enforced limit.' };
   const rows = [
-    { ...base, id: 'general', state: 'pending', profile: { what: 'A shared upload service.', category: 'general', risk: 'medium', flags: ['Files can leave the company.'] }, flags: ['Files can leave the company.'], adminOnly: true, adminWhy: 'This is a general-purpose website.', use: null },
-    { ...base, id: 'high', state: 'pending', profile: { what: 'A company payment system.', category: 'company', risk: 'high', flags: ['Can approve payments.'] }, flags: ['Can approve payments.'], adminOnly: true, adminWhy: 'The website is high risk.', use: null },
-    { ...base, id: 'used', state: 'approved', profile: { what: 'A vendor ledger.', category: 'vendor', risk: 'low', flags: [] }, flags: [], adminOnly: false, adminWhy: '', by: 'admin@demo.test', text: 'For month end.', use: { runs: 4, wrote: 2, last: '2026-11-02T12:00:00Z' } },
+    { ...base, id: 'pending', state: 'pending', use: null },
+    { ...base, id: 'used', state: 'approved', by: 'admin@demo.test', text: 'For month end.', use: { runs: 4, wrote: 2, last: '2026-11-02T12:00:00Z' } },
   ];
   await page.route('**/api', async r => {
     const res = await r.fetch(), all = await res.json();
@@ -1397,15 +1394,13 @@ test('grant decisions say who can do what, why an admin is needed, owner concern
   t.after(async () => { await page.unroute('**/api'); await page.reload(); });
   await page.reload();
   await page.click('[data-act=waiting]');
-  const general = page.locator('#pv [data-grant=general]'), high = page.locator('#pv [data-grant=high]');
-  assert.match(await general.innerText(), /Bob[\s\S]*larkfield[\s\S]*ledger[\s\S]*ledger\.example\.test/);
-  assert.match(await general.innerText(), /General-purpose website[\s\S]*A shared upload service\.[\s\S]*submitting and approving[\s\S]*Reason: For the weekly pull[\s\S]*Files can leave the company\.[\s\S]*Only an admin can approve/);
-  assert.equal(await general.locator('[data-act=grant-approve]').count(), 1, 'an admin can decide a general-purpose request');
+  const pending = page.locator('#pv [data-grant=pending]');
+  assert.match(await pending.innerText(), /Bob[\s\S]*larkfield[\s\S]*ledger[\s\S]*ledger\.example\.test/);
+  assert.match(await pending.innerText(), /submitting and approving[\s\S]*Reason: For the weekly pull/);
+  assert.equal(await pending.locator('[data-act=grant-approve]').count(), 1);
   await page.evaluate(() => { me.role = 'user'; renderPv(); });
-  for (const row of [general, high]) {
-    assert.equal(await row.locator('[data-act=grant-approve]').count(), 0, 'workspace ownership does not authorize general-purpose or high-risk approval');
-    assert.equal(await row.locator('[data-act=grant-deny]').count(), 1, 'an owner may still deny it');
-  }
+  assert.equal(await pending.locator('[data-act=grant-approve]').count(), 1, 'workspace owner can approve directly');
+  assert.equal(await pending.locator('[data-act=grant-deny]').count(), 1);
   await page.evaluate(() => { me.role = 'admin'; renderPv(); });
   await page.mouse.click(5, 5);
   await page.evaluate(id => { location.hash = `#/${id}`; }, workspace);
@@ -1415,49 +1410,9 @@ test('grant decisions say who can do what, why an admin is needed, owner concern
   await used.locator('summary').click();
   await page.evaluate(() => renderPv());
   assert.equal(await used.getAttribute('open'), '', 'the grant stays expanded when redrawn');
-  assert.match(await used.innerText(), /Vendor system[\s\S]*A vendor ledger\.[\s\S]*For month end\.[\s\S]*Opened in 4 runs · 2 runs wrote · last used/);
+  assert.match(await used.innerText(), /For month end\.[\s\S]*Opened in 4 runs · 2 runs wrote · last used/);
   assert.equal(await used.locator('[data-act=grant-revoke]').count(), 1);
   assert.doesNotMatch(await used.innerText(), /Approving lets|also |undefined|NaN/);
-  await page.mouse.click(5, 5);
-});
-
-test('only admins see Allow and Keep blocked for deduplicated refused hosts in Waiting, never in a sign-in', async () => {
-  const t1 = new Date(Date.now() - 3000).toISOString(), t2 = new Date(Date.now() - 2000).toISOString(), t3 = new Date(Date.now() - 1000).toISOString();
-  const decisions: [string, { host: string; allow?: boolean }][] = [];
-  const all = await (await page.request.get(new URL('/api', page.url()).href)).json();
-  const instIds: string[] = all.find((w: any) => !w.archived).series.filter((s: any) => !s.archived).flatMap((s: any) => s.instances).map((i: any) => i.id);
-  await page.route('**/api/status', async r => {
-    const res = await r.fetch(), status = await res.json();
-    const rows = [
-      { login: 'bob@demo.test', site: 'gg', host: 'files.example.net', count: 5, at: t2, run: 5, inst: instIds[1], why: 'A file-sharing site.', rev: 'rev-gg-1' },
-      { login: 'bob@demo.test', site: 'gg', host: 'late.example.net', count: 1, at: t3, run: 1, inst: instIds[0], why: 'Late host.', rev: 'rev-gg-1' },
-      { login: 'admin@demo.test', site: 'portal', host: 'sso.other.test', count: 1, at: t1, run: 2, inst: instIds[0], why: '', rev: 'rev-portal-1' },
-    ];
-    status.refused = rows.filter(e => !decisions.some(([, b]) => b.host === e.host));
-    await r.fulfill({ response: res, json: status });
-  });
-  await page.route('**/logins/web/*/hosts?*', r => (decisions.push([new URL(r.request().url()).pathname + new URL(r.request().url()).search, r.request().postDataJSON()]), r.fulfill({ body: 'ok' })));
-  await page.reload();
-  await page.click('[data-act=waiting]');
-  const lines = page.locator('#pv .wt', { hasText: 'was refused' });
-  await page.evaluate(() => { me.role = 'user'; renderPv(); });
-  assert.equal(await page.locator('#pv [data-act=allow-host], #pv [data-act=refuse-host]').count(), 0, 'a person never gets Allow or Keep blocked, even if a cached response contains refused hosts');
-  await page.evaluate(() => { me.role = 'admin'; renderPv(); });
-  assert.equal(await lines.count(), 3, 'server-deduped refused hosts render one row per host');
-  const texts = await lines.allInnerTexts();
-  assert.ok(texts.some(t => /: run 5's browser on Bob( <bob@demo\.test>)?'s gg was refused files\.example\.net 5× A file-sharing site\. Allow host Keep blocked$/.test(t.replace(/\s+/g, ' '))), `unexpected rows: ${texts.join(' | ')}`);
-  assert.ok(texts.some(t => /: run 1's browser on Bob( <bob@demo\.test>)?'s gg was refused late\.example\.net Late host\. Allow host Keep blocked$/.test(t.replace(/\s+/g, ' '))), `unexpected rows: ${texts.join(' | ')}`);
-  assert.ok(texts.some(t => /: run 2's browser on portal was refused sso\.other\.test Allow host Keep blocked$/.test(t.replace(/\s+/g, ' '))), `unexpected rows: ${texts.join(' | ')}`);
-  await page.locator('#pv [data-act=refuse-host][data-host="files.example.net"]').click();
-  await page.waitForSelector('#pv [data-act=refuse-host][data-host="files.example.net"]', { state: 'detached' });
-  await page.locator('#pv [data-act=allow-host][data-host="sso.other.test"]').click();
-  await page.waitForSelector('#pv [data-act=allow-host][data-host="sso.other.test"]', { state: 'detached' });
-  assert.deepEqual(decisions, [
-    ['/logins/web/gg/hosts?person=bob%40demo.test', { host: 'files.example.net', allow: false, siteRev: 'rev-gg-1' }],
-    ['/logins/web/portal/hosts?person=admin%40demo.test', { host: 'sso.other.test', allowInternal: false, siteRev: 'rev-portal-1' }],
-  ]);
-  await page.unroute('**/api/status');
-  await page.unroute('**/logins/web/*/hosts?*');
   await page.mouse.click(5, 5);
 });
 
@@ -3251,25 +3206,21 @@ test('Waiting on you ignores series notes, separates red actionable count from l
     assert.equal(await writer.locator('.row.waits .q').count(), 0, 'FYIs alone never show a red actionable badge');
     assert.equal((await writer.locator('.row.waits .fyi').innerText()).trim(), '3');
 
-    // 2. Add actionable rows: asks on 1 instance + 2 refused hosts + 1 request = 4 actionable rows, alongside 3 FYIs
+    // 2. Add actionable rows: asks on 1 instance + 1 request = 2 actionable rows, alongside 3 FYIs
     await writer.evaluate(([s2, i1, email]) => {
       const s = tree.flatMap(w => w.series).find(x => x.id === s2);
       const inst = tree.flatMap(w => w.series).flatMap(x => x.instances).find(x => x.id === i1);
       s.requests = [{ id: 'req1', from: 'note-batch-owner@demo.test', label: 'Feb', at: new Date().toISOString() }];
       inst.asks = [{ who: email, kind: 'question' }, { who: email, kind: 'proposal' }];
       me.role = 'admin';
-      refused = [
-        { at: new Date().toISOString(), run: 1, site: 'portal', login: 'bob@demo.test', host: 'a.example.test', count: 1, inst: i1, why: '' },
-        { at: new Date().toISOString(), run: 1, site: 'portal', login: 'bob@demo.test', host: 'b.example.test', count: 1, inst: i1, why: '' },
-      ];
       renderSide();
     }, [s2, i1, noteWriter]);
-    assert.equal((await writer.locator('.row.waits .q').innerText()).trim(), '4', 'red badge counts actionable rows, never FYIs');
+    assert.equal((await writer.locator('.row.waits .q').innerText()).trim(), '2', 'red badge counts actionable rows, never FYIs');
     assert.equal((await writer.locator('.row.waits .fyi').innerText()).trim(), '· 3', 'FYIs show separately in muted style');
     await writer.evaluate(([s2, i1]) => {
       const s = tree.flatMap(w => w.series).find(x => x.id === s2);
       const inst = tree.flatMap(w => w.series).flatMap(x => x.instances).find(x => x.id === i1);
-      s.requests = []; inst.asks = []; refused = []; me.role = 'user';
+      s.requests = []; inst.asks = []; me.role = 'user';
       renderSide();
     }, [s2, i1]);
 

@@ -107,7 +107,7 @@ const browserUrl = `http://127.0.0.1:${(browser.address() as { port: number }).p
 const tunnelUrl = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
 Object.assign(process.env, { RF_BROWSER_URL: browserUrl, RF_BROWSER_KEY: 'browser-key', RF_TUNNEL_URL: tunnelUrl, RF_TUNNEL_KEY: 'tunnel-key', RF_TUNNEL_PROXY: 'https://proxy.company.test:8799', RF_PUBLIC_URL: 'https://rf.company.test' });
 const { addVpn, cancelVpnSignIn, disconnectVpn, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpnHosts, vpns, vpnVia } = await import('../src/vpns.ts');
-const { Browsers, addSite, allowHost, changeWebsite, checkWebsite, endSignIn, keepAlive, serveBrowsers, setSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { Browsers, addSite, allowHost, changeWebsite, endSignIn, keepAlive, serveBrowsers, setSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
 const { CAPS, can } = await import('../src/auth.ts');
 const { logins, personDir, saveLogin, secret } = await import('../src/logins.ts');
 const { visible } = await import('../src/grants.ts');
@@ -402,79 +402,14 @@ test('website sign-in needs its own person\'s VPN and routes only its registrabl
   assert.deepEqual(vpnHosts('https://10.2.3.4/'), ['10.2.3.4']);
 });
 
-test('VPN own-domain rules skip local DNS and admin internal permission but keep blocklists and forbidden host rules', async () => {
+test('VPN own-domain host allowance skips local DNS and internal.json while keeping forbidden host rules', async () => {
   await site();
   process.env.RF_PUBLIC_URL = 'https://rf.client.test';
-  blocked.add('malware.client.test');
-  process.env.OPENROUTER_API_KEY = 'model-key';
-  const hosts = ['erp.client.test', 'assets.client.test', 'malware.client.test', 'rf.client.test', 'graph.microsoft.com', 'private.other.test', 'login.identity.test', 'cdn.vendor.test'];
-  const profile = await checkWebsite(alice.email, 'portal', { requests: Object.fromEntries(hosts.map(h => [h, { 200: 1 }])), blocked: [], seconds: 1 });
-  assert.ok('category' in profile && profile.category === 'company');
-  const w = websitesOf(alice.email).portal;
-  assert.equal(w.checks!['erp.client.test'].verdict, 'pass');
-  assert.equal(w.checks!['assets.client.test'].verdict, 'pass');
-  assert.equal(w.checks!['malware.client.test'].verdict, 'refused');
-  assert.equal(w.checks!['rf.client.test'].verdict, 'refused');
-  assert.equal(w.checks!['graph.microsoft.com'].verdict, 'refused');
-  assert.equal(w.checks!['private.other.test'].verdict, 'internal');
-  assert.equal(w.checks!['login.identity.test'].verdict, 'pass');
-  assert.equal(w.checks!['cdn.vendor.test'].verdict, 'pass');
-  assert.ok(lookups.includes('private.other.test'));
-  assert.ok(lookups.includes('login.identity.test'));
-  assert.ok(lookups.every(h => !h.endsWith('.client.test')));
-  assert.equal(models.length, 1);
-  assert.deepEqual(JSON.parse(models[0].messages[1].content).unchecked.sort(), ['cdn.vendor.test', 'login.identity.test']);
+  await assert.rejects(allowHost(admin, 'portal', 'rf.client.test', alice.email), /rollforward's own/);
+  await assert.rejects(allowHost(admin, 'portal', 'graph.microsoft.com', alice.email), /m365's/);
   await allowHost(admin, 'portal', 'more.client.test', alice.email);
   assert.equal(lookups.includes('more.client.test'), false);
   assert.deepEqual(Object.keys(readJson('internal.json', {})), []);
-});
-
-test('VPN own-host rules do not invent a safe website profile when the shared model check fails, and direct access restores internal checks', async () => {
-  await addSite(alice.email, 'portal', 'https://erp.client.test/');
-  changeWebsite(alice.email, 'portal', { checks: { 'erp.client.test': { verdict: 'internal', why: 'Locally private.' }, 'removed.client.test': { verdict: 'refused', why: 'Its person removed it.' } } });
-  await setSite(alice, 'portal', { via: 'client' });
-  assert.match((await checkWebsite(alice.email, 'portal') as { error: string }).error, /OPENROUTER_API_KEY/);
-  assert.equal(websitesOf(alice.email).portal.checks!['erp.client.test'].verdict, 'pass');
-  assert.equal(models.length, 0);
-  assert.equal(lookups.length, 0);
-  const dependencies = await checkWebsite(alice.email, 'portal', { requests: { 'login.identity.test': { 200: 1 } }, blocked: [], seconds: 1 });
-  assert.match((dependencies as { error: string }).error, /OPENROUTER_API_KEY/);
-  assert.equal(websitesOf(alice.email).portal.checks!['login.identity.test'], undefined);
-  assert.equal(websitesOf(alice.email).portal.checks!['removed.client.test'].verdict, 'refused');
-  await setSite(alice, 'portal', { via: '' });
-  await checkWebsite(alice.email, 'portal');
-  assert.equal(websitesOf(alice.email).portal.checks!['erp.client.test'].verdict, 'internal');
-  assert.ok(lookups.includes('erp.client.test'));
-});
-
-test('selecting or clearing a VPN preserves known general-purpose and high-risk classifications', async () => {
-  await site();
-  const profile = { what: 'A general-purpose file service.', category: 'general' as const, risk: 'high' as const, flags: ['Can share company files publicly.'] };
-  changeWebsite(alice.email, 'portal', { profile });
-  await setSite(alice, 'portal', { via: '' });
-  assert.deepEqual(websitesOf(alice.email).portal.profile, profile);
-  await setSite(alice, 'portal', { via: 'client' });
-  assert.deepEqual(await checkWebsite(alice.email, 'portal'), profile);
-  assert.equal(models.length, 0);
-  assert.equal(visible(owner)[0].adminOnly, true);
-});
-
-test('one shared VPN website check classifies the actual system but refuses public searches of its own DNS names', async () => {
-  await site();
-  process.env.OPENROUTER_API_KEY = 'model-key';
-  process.env.EXA_API_KEY = 'search-key';
-  modelProfile = { what: 'A general-purpose file service.', category: 'general', risk: 'high', flags: ['Can share company files publicly.'] };
-  toolQueries = ['ERP.CLIENT.TEST operator', 'login.identity.test business sign-on'];
-  const profile = await checkWebsite(alice.email, 'portal', { requests: { 'erp.client.test': { 200: 3 }, 'login.identity.test': { 200: 1 } }, blocked: [], seconds: 1 });
-  assert.deepEqual(profile, modelProfile);
-  assert.equal(models.length, 2, 'one conversation, before and after its tools');
-  assert.deepEqual(searches, ['login.identity.test business sign-on'], 'the private query never reached Exa');
-  assert.equal(JSON.parse(models[0].messages[1].content).website.via, 'client');
-  assert.match(models[1].messages.find((m: any) => m.tool_call_id === 'search0').content, /not public search targets/);
-  assert.equal(websitesOf(alice.email).portal.checks!['erp.client.test'].verdict, 'pass');
-  assert.equal(websitesOf(alice.email).portal.checks!['login.identity.test'].verdict, 'pass');
-  assert.equal(visible(owner)[0].adminOnly, true);
-  assert.ok(lookups.every(h => !h.endsWith('.client.test')));
 });
 
 test('a missing VPN refuses discovery and connections before the first session, once per run, without expiring the website login', async t => {
@@ -685,7 +620,7 @@ test('a run stopped during the asynchronous availability check opens no untracke
 });
 
 test('grant descriptions and the explicit via field disclose the client VPN even to noncap workspace owners', async () => {
-  await site(); await checkWebsite(alice.email, 'portal');
+  await site();
   assert.equal(can(owner, 'vpn'), false);
   const card = visible(owner)[0];
   assert.equal(card.via, 'client');

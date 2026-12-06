@@ -762,9 +762,10 @@ test('rf can adds and removes grants without replacing other grantees', async ()
   assert.equal((await can('--clear')).code, 0);
 });
 
-test('rf waiting deduplicates refused hosts with per-host timestamps and counts; rf logins refuse and rf waiting --dismiss-settled match web actions', async t => {
+test('rf waiting shows owner outcomes and dismiss-settled; rf disallow and rf logins allow call expected endpoints', async t => {
   const calls: { method: string; url: string; body: any }[] = [];
-  const t1 = '2026-11-27T10:00:00.000Z', t2 = '2026-11-27T10:05:00.000Z', t3 = '2026-11-27T10:10:00.000Z';
+  const t2 = '2026-11-27T10:05:00.000Z', t3 = '2026-11-27T10:10:00.000Z';
+  let disallowRules: string[] = [];
   const srv = createHttpServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -773,11 +774,7 @@ test('rf waiting deduplicates refused hosts with per-host timestamps and counts;
     res.setHeader('content-type', 'application/json');
     if (req.url === '/me') return void res.end(JSON.stringify({ email: 'admin@demo.test', role: 'admin', can: [] }));
     if (req.url === '/api/status') return void res.end(JSON.stringify({
-      ownership: [], asks: [], expired: [], noteNotices: [],
-      refused: [
-        { login: 'bob@demo.test', site: 'portal', host: 'a.test', count: 7, at: t2, run: 4, inst: 'i2', path: 'WS/Ser/Feb', why: 'File sharing.', rev: 'rev-a-1' },
-        { login: 'bob@demo.test', site: 'portal', host: 'b.test', count: 1, at: t3, run: 1, inst: 'i1', path: 'WS/Ser/Jan', why: 'Internal.', rev: 'rev-b-1' },
-      ],
+      ownership: [], asks: [], expired: [], noteNotices: [], refused: [],
     }));
     if (req.url === '/api') return void res.end(JSON.stringify([{
       id: 'w1', name: 'WS', archived: false, manage: true, grants: [],
@@ -791,6 +788,11 @@ test('rf waiting deduplicates refused hosts with per-host timestamps and counts;
     }]));
     if (req.method === 'POST' && req.url === '/api/messages') return void res.end(JSON.stringify({ dismissed: 3 }));
     if (req.method === 'POST' && req.url?.startsWith('/logins/web/portal/hosts')) return void res.end('ok');
+    if (req.url === '/disallow' && req.method === 'GET') return void res.end(JSON.stringify(disallowRules));
+    if (req.url === '/disallow' && req.method === 'PUT') {
+      disallowRules = JSON.parse(raw).rules;
+      return void res.end(JSON.stringify(disallowRules));
+    }
     res.statusCode = 404; res.end('not found');
   });
   await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
@@ -803,34 +805,21 @@ test('rf waiting deduplicates refused hosts with per-host timestamps and counts;
   const w = await runRf(home, ['waiting', '--json']);
   assert.equal(w.code, 0, w.stderr);
   const rows = JSON.parse(w.stdout);
-  assert.equal(rows.length, 3);
-  const aRow = rows.find((r: any) => r.kind === 'refused' && r.host === 'a.test');
-  const bRow = rows.find((r: any) => r.kind === 'refused' && r.host === 'b.test');
-  const cRow = rows.find((r: any) => r.kind === 'outcome');
-  assert.equal(aRow.path, 'WS/Ser/Feb', 'server-deduped row links a.test to Feb (t2 > t1)');
-  assert.equal(aRow.rev, 'rev-a-1', 'rf waiting --json preserves rev');
-  assert.equal(aRow.count, 7, 'count reflects server total (2 + 5)');
-  assert.match(aRow.text, /a\.test \(7×, File sharing\.\)/);
-  assert.equal(bRow.path, 'WS/Ser/Jan', 'b.test stays linked to Jan (t3)');
-  assert.equal(cRow.path, 'WS/Ser/Jan', 'only the owner’s recent outcomes appear in rf waiting');
-  assert.equal(cRow.count, 2);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].kind, 'outcome');
+  assert.equal(rows[0].path, 'WS/Ser/Jan', 'only the owner’s recent outcomes appear in rf waiting');
+  assert.equal(rows[0].count, 2);
 
-  const ref = await runRf(home, ['logins', 'refuse', 'portal', 'a.test', '--person', 'bob@demo.test', '--rev', aRow.rev]);
-  assert.equal(ref.code, 0, ref.stderr);
-  assert.match(ref.stdout, /portal keeps a\.test blocked/);
-  assert.deepEqual(calls.at(-1), { method: 'POST', url: '/logins/web/portal/hosts?person=bob%40demo.test', body: { host: 'a.test', allow: false, siteRev: 'rev-a-1' } });
-
-  const allow = await runRf(home, ['logins', 'allow', 'portal', 'b.test', '--person', 'bob@demo.test', '--rev', bRow.rev]);
+  const allow = await runRf(home, ['logins', 'allow', 'portal', 'b.test', '--person', 'bob@demo.test']);
   assert.equal(allow.code, 0, allow.stderr);
-  assert.deepEqual(calls.at(-1), { method: 'POST', url: '/logins/web/portal/hosts?person=bob%40demo.test', body: { host: 'b.test', siteRev: 'rev-b-1' } });
+  assert.deepEqual(calls.at(-1), { method: 'POST', url: '/logins/web/portal/hosts?person=bob%40demo.test', body: { host: 'b.test' } });
 
-  const callsBeforeEmpty = calls.length;
-  for (const verb of ['allow', 'refuse']) {
-    const emptyRev = await runRf(home, ['logins', verb, 'portal', 'a.test', '--person', 'bob@demo.test', '--rev', '']);
-    assert.equal(emptyRev.code, 1, `empty --rev must fail locally for ${verb}`);
-    assert.match(emptyRev.stderr, /--rev: site revision cannot be empty/);
-  }
-  assert.equal(calls.length, callsBeforeEmpty, 'empty --rev never sends an unconditional request');
+  const disAdd = await runRf(home, ['disallow', 'add', '*.dropbox.com', '!ok.dropbox.com']);
+  assert.equal(disAdd.code, 0, disAdd.stderr);
+  assert.deepEqual(disallowRules, ['*.dropbox.com', '!ok.dropbox.com']);
+  const disRm = await runRf(home, ['disallow', 'remove', '!ok.dropbox.com']);
+  assert.equal(disRm.code, 0, disRm.stderr);
+  assert.deepEqual(disallowRules, ['*.dropbox.com']);
 
   const dis = await runRf(home, ['waiting', '--dismiss-settled']);
   assert.equal(dis.code, 0, dis.stderr);

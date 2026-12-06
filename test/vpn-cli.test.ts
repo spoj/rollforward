@@ -176,7 +176,7 @@ test('site set forwards --via and its empty clear; sites show routing only to op
   assert.equal(await rf('site', 'set', 'portal', '--via', ''), 'saved\n');
   assert.deepEqual(calls.at(-1)?.body, { via: '' });
   me.role = 'user';
-  assert.match(await rf('sites'), /^portal  https:\/\/portal\.client\.test\/ via client-one\n  reaches portal\.client\.test: Known website host\n$/);
+  assert.match(await rf('sites'), /^portal  https:\/\/portal\.client\.test\/ via client-one\n  reaches portal\.client\.test\n$/);
   assert.equal(JSON.parse(await rf('sites', '--json')).portal.via, 'client-one');
   me = { role: 'admin', can: [] };
   assert.doesNotMatch(await rf('sites'), /via|client-one/i);

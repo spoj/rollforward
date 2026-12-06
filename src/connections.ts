@@ -12,6 +12,7 @@ import { isPerson } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
+import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
 import { createDecider } from './decide.ts';
@@ -60,10 +61,10 @@ export const types: Record<string, Type> = { graph, databricks, service };
 export const connections = (): Connection[] => readView('connections.json', {}, (all: Record<string, any>) => Object.entries(all).map(([name, c]) => ({ name, ...c })));
 
 // Whether a host, exact or *.domain for any name under the domain, covers another, which may be either too.
-export const covers = (pattern: string, host: string) => pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1)));
+export const covers = (pattern: string, host: string) => coversHostPattern(pattern, host);
 export const reached = (w: { url: string; hosts: string[] }) => [new URL(w.url).hostname, ...w.hosts];
 // Whether a host is at an internal address, as an intranet's is; one that doesn't resolve isn't. Two lookups at a time, each a
-// thread of libuv's pool of four, which file reads share, however many hosts a website check brings.
+// thread of libuv's pool of four, which file reads share.
 let resolving = 0;
 const resolveWaiting: (() => void)[] = [];
 export async function resolvesInternal(h: string) {
@@ -77,13 +78,57 @@ export async function resolvesInternal(h: string) {
   }
 }
 
-// The hosts at internal addresses an admin let websites reach, as an intranet's ERP and its sign-on: once each, for everyone's, so any
-// person's website at one, or that allows one, reaches it with no admin again; .rf/internal.json, by host, who let it and when.
+// The exact hosts at internal addresses an admin let websites reach, as an intranet's ERP and its sign-on: once each, for everyone's,
+// so any website at one reaches it with no admin again; .rf/internal.json, by host, who let it and when.
 export const letIn = () => readView<Record<string, { by: string; at: string }>>('internal.json', {});
 export function setLetIn(hosts: string[], by: string, let_: boolean) {
   const all = readJson<Record<string, { by: string; at: string }>>('internal.json', {}), at = new Date().toISOString();
-  for (const h of hosts) if (let_) all[h] ??= { by, at }; else delete all[h];
-  writeJson('internal.json', all);
+  let changed = false;
+  for (const h of hosts) {
+    if (let_) {
+      if (!all[h]) { all[h] = { by, at }; changed = true; }
+    } else if (Object.hasOwn(all, h)) {
+      delete all[h];
+      changed = true;
+    }
+  }
+  if (changed) writeJson('internal.json', all);
+}
+
+// Deployment-level disallow ceiling (.rf/disallow.json): ASCII exact hosts, *.domain wildcards, and ! allow-exceptions.
+// Longest-suffix specificity wins; deny wins on tie; hard invariants (except()) always outrank ! exceptions.
+export const disallowedView = (): readonly string[] => readView<string[]>('disallow.json', []);
+export const disallowed = (): string[] => readJson<string[]>('disallow.json', []);
+export function normalizeDisallowRule(raw: string): string {
+  const parsed = parseHostPattern(String(raw ?? '').trim(), { allowNegated: true, allowIp: false, asciiOnly: true, requireDot: true });
+  if (!parsed) throw new HttpError(400, `${raw}: a host rule such as outlook.office.com, *.dropbox.com, or !lfshare.sharepoint.com`);
+  if (parsed.wildcard && !getDomain(parsed.base, { allowPrivateDomains: true })) {
+    throw new HttpError(400, `${raw}: a wildcard stays within one registrable domain, such as *.example.com`);
+  }
+  return parsed.canonical;
+}
+export function setDisallowed(rawRules: unknown): string[] {
+  if (!Array.isArray(rawRules)) throw new HttpError(400, 'rules: an array of host rules');
+  const next: string[] = [];
+  const seen = new Set<string>();
+  for (const r of rawRules) {
+    if (typeof r !== 'string') throw new HttpError(400, 'rules: each entry must be a string');
+    const c = normalizeDisallowRule(r);
+    if (!seen.has(c)) { seen.add(c); next.push(c); }
+  }
+  const prev = disallowed();
+  if (prev.length !== next.length || prev.some((v, i) => v !== next[i])) writeJson('disallow.json', next);
+  return next;
+}
+export function isHostDisallowed(host: string): boolean {
+  const rules = disallowedView();
+  return rules.length > 0 && isDisallowedHost(rules, host);
+}
+export function policyRevision(): string {
+  const ex = except().map(h => h.toLowerCase()).sort();
+  const dis = disallowedView();
+  const internal = Object.keys(letIn()).sort();
+  return JSON.stringify([ex, dis, internal]);
 }
 
 // rollforward's own hosts, and its browser and tunnel services', which no website reaches, nor an open sign-in, as a connection's
@@ -91,18 +136,29 @@ export function setLetIn(hosts: string[], by: string, let_: boolean) {
 const rollforward = () => [process.env.RF_PUBLIC_URL, process.env.RF_BROWSER_URL ?? 'http://127.0.0.1:8797', process.env.RF_TUNNEL_URL, process.env.RF_TUNNEL_PROXY].flatMap(u => URL.parse(u ?? '')?.hostname || []);
 export const except = () => [...rollforward(), ...connections().flatMap(c => types[c.type].hosts?.(c) ?? [])];
 
-// What a website may reach (browsers.ts): never rollforward's own host, or a host a connection serves, so that no website goes around
-// its grants or settings; a wildcard within one registrable domain, the public suffixes being the Public Suffix List's, its private ones
-// too; and never an internal address, which the browser refuses it too, unless an admin lets the website, or every website, reach it,
-// by exact hosts.
+// What a website may reach (browsers.ts): never rollforward's own host, a host a connection serves, or a host blocked by
+// .rf/disallow.json; a wildcard stays within one registrable domain (PSL including private suffixes); and never an internal address
+// unless an admin lets websites reach that exact host in .rf/internal.json.
 export async function checkHost(h: string, internal: boolean) {
-  if (!/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(h)) throw new HttpError(400, `${h}: a host, such as sso.example.com, or *.example.com for any name under it`);
-  const base = h.replace(/^\*\./, '');
-  if (h !== base && !getDomain(base, { allowPrivateDomains: true })) throw new HttpError(400, `${h}: a wildcard stays within one registrable domain, such as *.example.com`);
+  const parsed = parseHostPattern(h, { allowNegated: false, allowIp: true, requireDot: true });
+  if (!parsed || parsed.base.startsWith('[')) throw new HttpError(400, `${h}: a host, such as sso.example.com, or *.example.com for any name under it`);
+  const canon = parsed.canonical, base = parsed.base;
+  if (parsed.wildcard && !getDomain(base, { allowPrivateDomains: true })) throw new HttpError(400, `${h}: a wildcard stays within one registrable domain, such as *.example.com`);
+  if (rollforward().some(o => covers(canon, o))) throw new HttpError(400, `${canon} is rollforward's own: no website reaches it`);
+  const other = connections().find(c => types[c.type].hosts?.(c).some(host => covers(canon, host) || covers(host, canon)));
+  if (other) throw new HttpError(400, `${canon} is ${other.name}'s: no website reaches it`);
+  if (!parsed.wildcard && isHostDisallowed(base)) throw new HttpError(403, `${canon} is disallowed by deployment policy`);
+  if (!internal && !parsed.wildcard && !letIn()[base] && await resolvesInternal(base)) throw new HttpError(400, `${canon} is at an internal address: a website reaches one only where an admin lets it`);
+}
+
+export async function addInternalHost(rawHost: string, by: string): Promise<string> {
+  const h = normalizeHostname(String(rawHost ?? '').trim());
+  if (!h || !h.includes('.') || h.startsWith('[')) throw new HttpError(400, `${rawHost}: an exact hostname, such as e1.example.com`);
   if (rollforward().some(o => covers(h, o))) throw new HttpError(400, `${h} is rollforward's own: no website reaches it`);
   const other = connections().find(c => types[c.type].hosts?.(c).some(host => covers(h, host) || covers(host, h)));
   if (other) throw new HttpError(400, `${h} is ${other.name}'s: no website reaches it`);
-  if (!internal && h === base && !letIn()[h] && await resolvesInternal(h)) throw new HttpError(400, `${h} is at an internal address: a website reaches one only where an admin lets it`);
+  setLetIn([h], by, true);
+  return h;
 }
 
 export async function setConnection(name: string, input: Record<string, unknown>, by: string): Promise<Connection> {

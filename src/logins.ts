@@ -15,9 +15,7 @@ import { lastUpTo, logIndex } from './messages.ts';
 // token, a website's saved browser state) is sealed in <login id>.sealed with AES-256-GCM, its person and id as authenticated data,
 // so a record copied into another person's folder won't open. Runs use their captured owner's explicitly selected series credentials.
 export type Offer = { id: string; name: string };
-// Sign-in evidence contains hosts, never URLs. Older saved traces have no request kinds.
-export type Trace = { requests: Record<string, Record<number, number>>; blocked: string[]; seconds: number; kinds?: Record<string, { dest: string[]; from: string[] }> };
-export type Login = { id: string; kind: string; name: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string; resigninHint?: string; trace?: Trace };
+export type Login = { id: string; kind: string; name: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string };
 
 export const loginGeneration = (l?: Login) => l?.generation ?? l?.since;
 export const personDir = (email: string) => join(rfDir(), 'people', createHash('sha256').update(email).digest('hex').slice(0, 16));

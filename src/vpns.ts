@@ -1,7 +1,7 @@
 import { getDomain } from 'tldts';
 import { asPerson, can, type Me } from './auth.ts';
 import { browserJson } from './browsers.ts';
-import { checkHost, except } from './connections.ts';
+import { checkHost, disallowedView, except } from './connections.ts';
 import { HttpError } from './store.ts';
 import { act, changes, readJson, writeJson } from './system.ts';
 
@@ -127,7 +127,8 @@ export async function startVpnSignIn(me: Me, name: string): Promise<string> {
     await cancelVpnSignIn(me, id);
     currentVpnSignIn(signing);
   }
-  const { id } = await browserJson('POST', '/sessions', { site: { hosts: [], open: true, except: except(), start_url: start.href }, ttl_s });
+  const hardEx = except(), disallow = [...disallowedView()];
+  const { id } = await browserJson('POST', '/sessions', { site: { hosts: [], open: true, except: hardEx, hardExcept: hardEx, ...(disallow.length && { disallow }), start_url: start.href }, ttl_s });
   try { currentVpnSignIn(signing); } catch (e) { await browserJson('DELETE', `/sessions/${id}`); throw e; }
   trackSignIn(id, signing);
   return id;

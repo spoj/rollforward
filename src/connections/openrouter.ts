@@ -9,13 +9,8 @@ import type { Request } from '../connections.ts';
 // (connections.ts): Pi's own calls to its model go through it too. Whatever body a request carries, by any method to any path, is
 // a JSON object, which goes on asking only for providers that don't collect its data.
 export const name = 'openrouter', host = 'openrouter.ai', key = 'OPENROUTER_API_KEY';
-// The model runs and the shared website check use, RF_MODEL.
+// The model runs use, RF_MODEL.
 export const [provider, model] = (process.env.RF_MODEL ?? 'openrouter/anthropic/claude-opus-5.5').split(/\/(.*)/);
-
-// The JSON object a check's answer holds: some models fence it in ```json despite response_format, which JSON.parse refuses.
-export function answer(content: string) {
-  return JSON.parse(content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1'));
-}
 
 // Cap per-request output reservation so concurrent runs don't hit 402 credit-reservation collisions (e.g. Pi's 128k default).
 export const DEFAULT_MAX_TOKENS_CAP = 65_536;

@@ -135,7 +135,7 @@ const service = createServer(async (req, res) => {
 }).on('upgrade', (req, socket) => socket.end(`HTTP/1.1 101 Switching Protocols\r\n\r\nservice got ${req.url}`));
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 Object.assign(process.env, { RF_BROWSER_URL: `http://127.0.0.1:${(service.address() as { port: number }).port}`, RF_BROWSER_IDLE_MS: '300', RF_BROWSER_CLOSE_MS: '500' });
-const { Browsers, checkWebsite, drainWebsiteChecks, endSignIn, isSignIn, keepAlive, reap, removeSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
+const { Browsers, endSignIn, isSignIn, keepAlive, reap, removeSite, startSignIn, websitesOf } = await import('../src/browsers.ts');
 const { upstreams } = await import('../src/connections.ts');
 const { ask, decide, grants, lapse, revoke } = await import('../src/grants.ts');
 // The server's model checks no website here.
@@ -161,9 +161,7 @@ writeJson('capabilities.json', { });
 const everyone = Object.fromEntries(['alice@demo.test', 'bob@demo.test', 'carol@demo.test'].flatMap(p => ['crm', 'ledger', 'rl', 'pa', 'erp'].map(s => [`${p} ${s}`, { workspace: 'w', person: p, site: s, reason: 'tests', at: '', state: 'approved' }])));
 writeJson('grants.json', everyone);
 
-afterEach(() => drainWebsiteChecks(1000));
 after(async () => {
-  await drainWebsiteChecks(1000);
   service.close();
   rmSync(tmp, { recursive: true, force: true });
 });
@@ -360,59 +358,27 @@ test("a website's header goes, with its person's value, to their sign-in's brows
   await browsers.close();
   assert.deepEqual(headers, [{ 'x-bot-token': 'jwt-1' }, { 'x-bot-token': 'jwt-1' }, { 'x-bot-token': 'jwt-1' }, undefined], "the sign-ins', never the run's browser");
   await endSignIn(alice, await startSignIn(alice, 'rl', 'jwt-2'), true);
-  assert.equal(secret(alice, 'web:rl.header'), 'jwt-2');
+  assert.deepEqual(JSON.parse(secret(alice, 'web:rl.header')), { header: 'x-bot-token', value: 'jwt-2' });
   signOut(alice, 'web:rl');
   assert.ok(!existsSync(join(personDir(alice), 'web:rl.header.sealed')));
 });
 
-test('saving trims to settled hosts before background profiling, keeps reduced evidence, and accepts old traces without kinds', async t => {
-  const profile = { what: 'The company CRM.', category: 'company', risk: 'low', flags: ['Can submit records.'] }, evidence: any[] = [];
-  const stand = createServer(async (req, res) => {
-    evidence.push(JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString()));
-    res.end(JSON.stringify({ choices: [{ message: { content: '```json\n' + JSON.stringify({ profile, hosts: {
-      'sso.idp.test': { verdict: 'pass', why: 'Its sign-on.' }, 'tracker.third.test': { verdict: 'refused', why: 'Analytics.' },
-      'blocked.example.com': { verdict: 'pass', why: 'The model cannot override the blocklist.' },
-    } }) + '\n```' } }] }));
-  });
-  await new Promise<void>(ok => stand.listen(0, '127.0.0.1', ok));
-  upstreams['openrouter.ai'] = `http://127.0.0.1:${(stand.address() as { port: number }).port}`;
-  process.env.OPENROUTER_API_KEY = 'key';
-  blocked = { 'blocked.example.com': true };
+test('saving trims cookies and origins strictly to the website address and its allowed hosts', async t => {
   t.after(() => {
-    delete process.env.OPENROUTER_API_KEY;
-    delete upstreams['openrouter.ai'];
-    stand.close();
-    blocked = {};
     requested = plain;
     back = { cookies: [], origins: [] };
   });
-  sites({ crm: { url: 'https://crm.example.com/private-login?token=secret', hosts: [], writeback: false } });
+  sites({ crm: { url: 'https://crm.example.com/private-login?token=secret', hosts: ['cdn.crm.example.com'], writeback: false } });
   requested = [
-    { method: 'GET', url: 'https://crm.example.com/private-start?code=secret', status: 302, dest: 'document' },
-    { method: 'GET', url: 'https://cdn.crm.example.com/private.js?key=secret', status: 200, dest: 'script', from: 'https://crm.example.com/private-page' },
-    { method: 'GET', url: 'https://sso.idp.test/private-signin?code=secret', status: 200, dest: 'document', from: 'https://crm.example.com/private-page' },
-    { method: 'GET', url: 'https://tracker.third.test/private-pixel', status: 200, dest: 'image', from: 'https://crm.example.com/private-page' },
-    { method: 'GET', url: 'https://blocked.example.com/private-malware', status: 403, blocked: 'on a blocklist' },
-    { method: 'GET', url: 'https://10.77.88.99/private-api', status: 403, blocked: 'host not on the list' },
+    { method: 'GET', url: 'https://crm.example.com/private-start?code=secret', status: 200, live: true },
+    { method: 'GET', url: 'https://cdn.crm.example.com/private.js?key=secret', status: 200 },
   ];
-  const hosts = ['crm.example.com', 'cdn.crm.example.com', 'sso.idp.test', 'tracker.third.test', 'blocked.example.com', '10.77.88.99'];
+  const hosts = ['crm.example.com', 'cdn.crm.example.com', 'sso.idp.test', 'tracker.third.test', '10.77.88.99'];
   back = { cookies: hosts.map(h => state('secret-cookie', h).cookies[0]), origins: hosts.map(h => ({ origin: `https://${h}`, localStorage: [{ name: 'token', value: 'secret-storage' }] })) };
   await endSignIn(alice, await startSignIn(alice, 'crm', ''), true);
-  await checkWebsite(alice, 'crm');
-  const w = websitesOf(alice).crm, kept = JSON.parse(secret(alice, 'web:crm')), trace = logins(alice).find(l => l.id === 'web:crm')!.trace!;
-  assert.deepEqual(w.profile, profile);
-  assert.equal(w.writeback, false);
-  assert.equal(w.checks!['cdn.crm.example.com'].verdict, 'pass');
-  assert.equal(w.checks!['blocked.example.com'].verdict, 'refused', 'a blocklist beats the own-domain rule and a model pass');
-  assert.equal(w.checks!['10.77.88.99'].verdict, 'internal');
+  const kept = JSON.parse(secret(alice, 'web:crm'));
   assert.deepEqual(kept.cookies.map((c: { domain: string }) => c.domain), ['crm.example.com', 'cdn.crm.example.com']);
   assert.deepEqual(kept.origins.map((o: { origin: string }) => o.origin), ['https://crm.example.com', 'https://cdn.crm.example.com']);
-  assert.deepEqual(trace.kinds!['sso.idp.test'], { dest: ['document'], from: ['crm.example.com'] });
-  assert.doesNotMatch(JSON.stringify(trace), /private-|secret|https:\/\//);
-  assert.doesNotMatch(JSON.stringify(evidence), /private-|secret-cookie|secret-storage|token=|code=/);
-  assert.equal(evidence.length, 1, 'one shared check describes the website and decides its non-rule hosts');
-  sites({ crm: { url: 'https://crm.example.com', hosts: [], writeback: true } });
-  assert.deepEqual(await checkWebsite(alice, 'crm', { requests: { 'crm.example.com': { 200: 1 } }, blocked: [], seconds: 3 }), profile, 'production traces without kinds still check');
 });
 
 test("a sign-in that ends, saved or not, leaves a line in the server's output of what its browser did, its addresses as their hosts alone", async t => {
@@ -576,22 +542,25 @@ test("a browser that writes its state back is released once no connection has be
 
 test("$RF_BROWSERS/NAME is the run's browser there: its CDP discovery, its websocket, opening the browser at the first connection, and its machine's files, each fetch logged", async () => {
   const inst = running('2027-07', ['web:crm'], 0), api = await serveAgent(inst), base = `${api.url}/browsers/${api.token}`;
-  assert.deepEqual(await (await fetch(`${base}/crm/json/version/`)).json(), { webSocketDebuggerUrl: `${base.replace('http', 'ws')}/crm` });
-  assert.match(await (await fetch(`${base}/erp/json/version`)).text(), /web:erp is outside this run's selected series credentials/);
-  const help = await (await fetch(base)).text();
-  assert.match(help, /^Each website ticked for this run is a browser signed in as your runner[^]*\nTicked for this run:\n  crm  https:\/\/crm\.example\.com\n$/, '$RF_BROWSERS itself says what is there, and how it is used');
-  assert.match(help, /"host not on the list".*browser closes and may allow it;[^]*only an admin allows a host, not a user's login settings/);
-  assert.equal((await fetch(`${base}/crm/downloads/tmp/x.csv`)).status, 409, 'no browser before a connection');
-  const raw = connect(Number(new URL(api.url).port), '127.0.0.1');
-  raw.end(`GET /browsers/${api.token}/crm HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n`);
-  assert.match(Buffer.concat(await Array.fromAsync(raw)).toString(), /service got \/sessions\/b9\/cdp$/);
-  const got = await fetch(`${base}/crm/downloads/tmp/playwright-artifacts-x/1a2b`);
-  assert.equal(await got.text(), 'file at /sessions/b9/files/tmp/playwright-artifacts-x/1a2b');
-  assert.match(await (await fetch(`${base}/crm/downloads/tmp%5C..%5C..%5Csessions`)).text(), /a path without \. or \.\. in it/);
-  assert.deepEqual(inst.log.filter(e => e.op === 'call').map(e => [e.by, e.run, e.name, e.method, e.path, e.status, e.bytes]), [
-    ['agent', 0, 'crm', 'GET', '/downloads/tmp/x.csv', 409, 0], ['agent', 0, 'crm', 'GET', '/downloads/tmp/playwright-artifacts-x/1a2b', 200, 58], ['agent', 0, 'crm', 'GET', '/downloads/tmp\\..\\..\\sessions', 400, 0],
-  ]);
-  await api.close();
+  try {
+    assert.deepEqual(await (await fetch(`${base}/crm/json/version/`)).json(), { webSocketDebuggerUrl: `${base.replace('http', 'ws')}/crm` });
+    assert.match(await (await fetch(`${base}/erp/json/version`)).text(), /web:erp is outside this run's selected series credentials/);
+    const help = await (await fetch(base)).text();
+    assert.match(help, /^Each website ticked for this run is a browser signed in as your runner[^]*\nTicked for this run:\n  crm  https:\/\/crm\.example\.com\n$/, '$RF_BROWSERS itself says what is there, and how it is used');
+    assert.match(help, /"host not on the list".*only an admin may update the website's hosts or deployment disallow list/);
+    assert.equal((await fetch(`${base}/crm/downloads/tmp/x.csv`)).status, 409, 'no browser before a connection');
+    const raw = connect(Number(new URL(api.url).port), '127.0.0.1');
+    raw.end(`GET /browsers/${api.token}/crm HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n`);
+    assert.match(Buffer.concat(await Array.fromAsync(raw)).toString(), /service got \/sessions\/b9\/cdp$/);
+    const got = await fetch(`${base}/crm/downloads/tmp/playwright-artifacts-x/1a2b`);
+    assert.equal(await got.text(), 'file at /sessions/b9/files/tmp/playwright-artifacts-x/1a2b');
+    assert.match(await (await fetch(`${base}/crm/downloads/tmp%5C..%5C..%5Csessions`)).text(), /a path without \. or \.\. in it/);
+    assert.deepEqual(inst.log.filter(e => e.op === 'call').map(e => [e.by, e.run, e.name, e.method, e.path, e.status, e.bytes]), [
+      ['agent', 0, 'crm', 'GET', '/downloads/tmp/x.csv', 409, 0], ['agent', 0, 'crm', 'GET', '/downloads/tmp/playwright-artifacts-x/1a2b', 200, 58], ['agent', 0, 'crm', 'GET', '/downloads/tmp\\..\\..\\sessions', 400, 0],
+    ]);
+  } finally {
+    await api.close();
+  }
 });
 
 test("$RF_BROWSERS/print is the run's own print browser, a name no website takes: no login, website, host or state, opened for a connection and closed with its last, logged as the others are", async () => {
@@ -829,51 +798,14 @@ test("as the server starts, the browsers a restart left open on the service clos
   assert.deepEqual(JSON.parse(readFileSync(join(tmp, '.rf', 'browsers.json'), 'utf8')), {}, 'nothing left to reap');
 });
 
-// A run's browser's log of hosts its pages asked for and were refused, each with what the browser said of its request, if anything,
-// as a browser service from before it did says nothing; and the checks the server keeps of those hosts, once it has them all.
-const refusing = (...asked: (string | object)[]) => asked.map(a => ({ method: 'GET', status: 403, blocked: 'host not on the list', ...(typeof a === 'string' ? { url: a } : a) }));
-const checked = async (site: string, hosts: string[]) => {
-  for (let i = 0; !hosts.every(h => websitesOf(alice)[site].checks?.[h]); i++) {
-    assert.ok(i < 200, `${hosts.join(', ')} never checked`);
-    await sleep(50);
-  }
-  return websitesOf(alice)[site];
-};
-
-test('a refused run uses the shared rules: hosts within the address pass and are logged, internal hosts wait on admins, and without a model key the rest stay unchecked for retry', async () => {
-  sites({ crm: { url: 'https://crm.example.com/', hosts: ['erp.acme.localhost'], writeback: false } });
-  saveLogin(alice, website('crm', 'CRM'), '{}');
-  requested = refusing('https://cdn.crm.example.com/app.js', 'https://intra.acme.localhost/api', 'https://sso.other.test/login', 'https://tenant2.example.com/x');
-  const inst = running('2028-01', ['web:crm']), browsers = new Browsers(inst, 1), own = "It is within or above crm.example.com, the website's own address.";
-  await browsers.browser('crm');
-  await browsers.close();
-  requested = plain;
-  const w = await checked('crm', ['cdn.crm.example.com', 'intra.acme.localhost']);
-  assert.deepEqual([w.hosts, w.checks], [['cdn.crm.example.com'], {
-    'crm.example.com': { verdict: 'pass', why: own }, 'cdn.crm.example.com': { verdict: 'pass', why: own },
-    'erp.acme.localhost': { verdict: 'internal', why: 'It is at an internal address.' }, 'intra.acme.localhost': { verdict: 'internal', why: 'It is at an internal address.' },
-  }]);
-  assert.ok(w.profile && 'error' in w.profile);
-  assert.match(w.profile.error, /OPENROUTER_API_KEY/);
-  assert.equal(w.checks!['sso.other.test'], undefined, 'a failed check is not a human decision or a permanent verdict');
-  assert.equal(w.checks!['tenant2.example.com'], undefined, 'a sibling of the address is the model\'s to check, not passed as its own');
-  assert.deepEqual(inst.log.filter(e => e.action === 'allowed').map(e => [e.by, e.run, e.site, e.login, e.allowed, e.why]), [['server', 1, 'crm', alice, ['cdn.crm.example.com'], { 'cdn.crm.example.com': own }]]);
-  const act = readFileSync(join(tmp, '.rf', 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).findLast(a => a.op === 'hosts');
-  assert.deepEqual([act.by, act.person, act.site, act.inst, act.run, act.allowed], ['server', alice, 'crm', inst.id, 1, { 'cdn.crm.example.com': own }]);
-  const { allowHost } = await import('../src/browsers.ts');
-  await assert.rejects(allowHost({ email: alice, role: 'user' } as never, 'crm', 'intra.acme.localhost'), (e: { status: number }) => e.status === 403, 'only admins allow any host');
-});
-
 test('only admins allow hosts, even for their own website within its existing domain or before any grant is approved', async t => {
   const { allowHost } = await import('../src/browsers.ts');
   t.after(() => writeJson('grants.json', everyone));
-  for (const verdict of ['pass', 'refused', 'high', 'internal']) {
-    sites({ crm: { url: 'https://crm.example.com/', hosts: [], writeback: false, checks: { 'upload.example.com': { verdict, why: 'Wait for an admin.' } } } });
-    await assert.rejects(allowHost({ email: alice, role: 'user' } as never, 'crm', 'upload.example.com'), (e: { status: number }) => e.status === 403);
-    assert.deepEqual(websitesOf(alice).crm.hosts, []);
-    await allowHost(asPerson(alice)!, 'crm', 'upload.example.com');
-    assert.deepEqual(websitesOf(alice).crm.hosts, ['upload.example.com']);
-  }
+  sites({ crm: { url: 'https://crm.example.com/', hosts: [], writeback: false } });
+  await assert.rejects(allowHost({ email: alice, role: 'user' } as never, 'crm', 'upload.example.com'), (e: { status: number }) => e.status === 403);
+  assert.deepEqual(websitesOf(alice).crm.hosts, []);
+  await allowHost(asPerson(alice)!, 'crm', 'upload.example.com');
+  assert.deepEqual(websitesOf(alice).crm.hosts, ['upload.example.com']);
   writeJson('grants.json', {});
   await assert.rejects(allowHost({ email: alice, role: 'user' } as never, 'crm', 'no-grant.example.com'), (e: { status: number }) => e.status === 403, 'not even before any workspace has approved the login');
 });
@@ -915,7 +847,7 @@ test("an admin's internal exception is exact and shared: anyone signs in there, 
 
   await setSite(admin, 'intra', { internal: 'true' }, bob);
 
-  await allowHost(admin, 'intra', '10.9.8.7', admin.email, undefined, undefined, { confirmInternal: true });
+  await allowHost(admin, 'intra', '10.9.8.7', admin.email, undefined, { confirmInternal: true });
   await assert.rejects(allowHost(user(bob), 'intra', '10.9.8.7'), (e: { status: number }) => e.status === 403, 'shared internal reach is not permission for a person to allow hosts');
   await allowHost(admin, 'intra', '10.9.8.7', bob);
   assert.deepEqual(websitesOf(bob).intra.hosts, ['10.9.8.7']);
@@ -939,113 +871,6 @@ test('old website internal flags do not let browsers reach hosts absent from the
   } finally {
     await browsers.close();
   }
-});
-
-test('a host that gets a verdict while the model answers keeps it, including one its person removed', async t => {
-  const { allowHost, changeWebsite, removeHost } = await import('../src/browsers.ts');
-  let answer!: () => void, asked!: () => void;
-  const gate = new Promise<void>(ok => { answer = ok; }), seen = new Promise<void>(ok => { asked = ok; });
-  const stand = createServer(async (req, res) => {
-    await Array.fromAsync(req);
-    asked();
-    await gate;
-    res.end(JSON.stringify({ choices: [{ message: { content: '```json\n' + JSON.stringify({ hosts: Object.fromEntries(['cdn.other.test', 'upload.other.test', 'done.other.test'].map(h => [h, { verdict: 'pass', why: 'Its CDN.' }])), profile: { what: 'A company CRM.', category: 'company', risk: 'low', flags: [] } }) + '\n```' } }] }));
-  });
-  await new Promise<void>(ok => stand.listen(0, '127.0.0.1', ok));
-  upstreams['openrouter.ai'] = `http://127.0.0.1:${(stand.address() as { port: number }).port}`;
-  process.env.OPENROUTER_API_KEY = 'key';
-  t.after(() => {
-    answer();
-    delete process.env.OPENROUTER_API_KEY;
-    delete upstreams['openrouter.ai'];
-    stand.close();
-    requested = plain;
-  });
-  sites({ crm: { url: 'https://crm.example.com/', hosts: [], writeback: false } });
-  saveLogin(alice, website('crm', 'CRM'), '{}');
-  requested = refusing('https://cdn.other.test/a.js', 'https://upload.other.test/x', 'https://done.other.test/a.js');
-  const browsers = new Browsers(running('verdict-during-check', ['web:crm']), 1);
-  await browsers.browser('crm');
-  await browsers.close();
-  requested = plain;
-  await seen;
-  await allowHost(asPerson(alice)!, 'crm', 'cdn.other.test');
-  await removeHost(alice, 'crm', 'cdn.other.test');
-  const high = { verdict: 'high' as const, why: 'An earlier check.' };
-  changeWebsite(alice, 'crm', { checks: { ...websitesOf(alice).crm.checks, 'upload.other.test': high } });
-  answer();
-  const w = await checked('crm', ['done.other.test']);
-  assert.deepEqual(w.hosts, ['done.other.test']);
-  assert.deepEqual(w.checks?.['cdn.other.test'], { verdict: 'refused', why: 'Its person removed it.' });
-  assert.deepEqual(w.checks?.['upload.other.test'], high);
-});
-
-test("the shared website check profiles the site, accepts fenced answers, uses at most five model-chosen Exa searches, and never sends paths or queries", async t => {
-  const asked: { url: string; body: any }[] = [], profile = { what: 'A company CRM.', category: 'company', risk: 'low', flags: ['Can submit records.'] };
-  let searched = false, count = 5;
-  const stand = createServer(async (req, res) => {
-    const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
-    asked.push({ url: req.url!, body });
-    if (req.url === '/search') return res.end(JSON.stringify({ results: [{ title: 'CRM provider', url: 'https://about.test/', highlights: ['Company portal.'] }] }));
-    if (!searched) {
-      searched = true;
-      assert.ok(body.tools.length, 'the model chooses its searches through a tool');
-      return res.end(JSON.stringify({ choices: [{ message: { content: null, tool_calls: Array.from({ length: count }, (_, i) => ({
-        id: `search-${i}`, type: 'function', function: { name: body.tools[0].function.name, arguments: JSON.stringify({ query: `CRM provider ${i}` }) },
-      })) } }] }));
-    }
-    res.end(JSON.stringify({ choices: [{ message: { content: '```json\n' + JSON.stringify({
-      hosts: { 'static.cdnhost.test': { verdict: 'pass', why: 'Its CDN.' }, 'www.tracker.test': { verdict: 'refused', why: 'Analytics.' }, 'upload.elsewhere.test': { verdict: 'high', why: 'Data upload destination.' } }, profile,
-    }) + '\n```' } }] }));
-  });
-  await new Promise<void>(ok => stand.listen(0, '127.0.0.1', ok));
-  const base = `http://127.0.0.1:${(stand.address() as { port: number }).port}`;
-  Object.assign(upstreams, { 'openrouter.ai': base, 'api.exa.ai': base });
-  Object.assign(process.env, { OPENROUTER_API_KEY: 'the-key', EXA_API_KEY: 'the-exa-key' });
-  t.after(() => {
-    for (const k of ['OPENROUTER_API_KEY', 'EXA_API_KEY']) delete process.env[k];
-    for (const h of ['openrouter.ai', 'api.exa.ai']) delete upstreams[h];
-    stand.close();
-    requested = plain;
-  });
-  sites({ crm: { url: 'https://crm.example.com/private-login?token=secret', hosts: [], writeback: false } });
-  saveLogin(alice, website('crm', 'CRM'), JSON.stringify(state('secret-cookie')));
-  const inst = running('2028-02', ['web:crm'], 2);
-  inst.append('server', 'browser', { run: 1, site: 'crm', login: alice, requests: 3, writes: 0, blocked: 3, file: 'browser/run 1 crm.jsonl', hosts: { 'upload.elsewhere.test': 3 } });
-  requested = refusing({ url: 'https://static.cdnhost.test/private-script.js?v=secret', dest: 'script', from: 'https://crm.example.com/private-report?id=secret' },
-    { url: 'https://static.cdnhost.test/private-style.css', dest: 'style', from: 'https://crm.example.com/private-report?id=secret' },
-    'https://www.tracker.test/private-pixel?key=secret', { url: 'https://upload.elsewhere.test/private-upload', dest: 'empty', from: 'https://crm.example.com/' });
-  const browsers = new Browsers(inst, 2);
-  await browsers.browser('crm');
-  await browsers.close();
-  requested = plain;
-  const w = await checked('crm', ['static.cdnhost.test', 'www.tracker.test', 'upload.elsewhere.test']);
-  const models = asked.filter(a => a.url === '/api/v1/chat/completions'), searches = asked.filter(a => a.url === '/search');
-  assert.equal(searches.length, 5, 'five model-chosen searches share one conversation');
-  assert.ok(searches.every(a => /^CRM provider \d$/.test(a.body.query)), 'queries came from the model, not one fixed search per host');
-  assert.ok(models.every(a => a.body.provider.data_collection === 'deny'));
-  const evidence = JSON.parse(models[0].body.messages[1].content), serialized = JSON.stringify(evidence);
-  for (const host of ['crm.example.com', 'static.cdnhost.test', 'www.tracker.test', 'upload.elsewhere.test']) assert.ok(serialized.includes(host), host);
-  for (const kind of ['script', 'style', 'empty']) assert.ok(serialized.includes(kind), kind);
-  assert.doesNotMatch(serialized, /private-|secret|token=|id=|secret-cookie/);
-  assert.deepEqual(w.profile, profile, 'the same check stores the website profile');
-  assert.deepEqual([w.hosts, w.checks], [['static.cdnhost.test'], {
-    'crm.example.com': { verdict: 'pass', why: "It is within or above crm.example.com, the website's own address." },
-    'static.cdnhost.test': { verdict: 'pass', why: 'Its CDN.' }, 'www.tracker.test': { verdict: 'refused', why: 'Analytics.' }, 'upload.elsewhere.test': { verdict: 'high', why: 'Data upload destination.' },
-  }], 'the model passes required assets, refuses analytics and leaves upload exceptions for admins');
-  assert.deepEqual(inst.log.filter(e => e.action === 'allowed').map(e => [e.allowed, e.why]), [[['static.cdnhost.test'], { 'static.cdnhost.test': 'Its CDN.' }]]);
-  const { checkWebsite } = await import('../src/browsers.ts'), before = asked.length;
-  [searched, count] = [false, 7];
-  sites({ crm: { url: 'https://crm.example.com', hosts: [], writeback: false } });
-  const result = await checkWebsite(alice, 'crm', { requests: { 'needs-check.other.test': { 403: 1 } }, blocked: ['needs-check.other.test'], seconds: 1 });
-  assert.ok('error' in result);
-  assert.match(result.error, /exceeded|limit|budget/i, 'a model requesting too many searches fails the check, not the login');
-  assert.equal(asked.slice(before).filter(a => a.url === '/search').length, 5, 'seven requested searches never exceed the five-search cap');
-  assert.equal(websitesOf(alice).crm.checks!['needs-check.other.test'], undefined, 'failed model work remains retryable');
-  assert.equal(websitesOf(alice).crm.checks!['crm.example.com'].verdict, 'pass', 'the rules survive a failed search/model check');
-  const acts = readFileSync(join(rfDir(), 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)), last = acts.findLast(a => a.op === 'website-check');
-  assert.equal(last.queries.length, 5);
-  assert.doesNotMatch(JSON.stringify(last), /private-|secret-cookie|token=/);
 });
 
 test('setSite clears a website sign-in header and its sealed token when header is empty string', async () => {
@@ -1158,31 +983,29 @@ test('ending a person\'s sign-ins invalidates an opening browser and a save alre
   }
 });
 
-test('saved browser state excludes refused exact hosts while preserving wildcard subdomains and their parent-domain cookies', async () => {
-  const { changeWebsite } = await import('../src/browsers.ts');
+test('saved browser state excludes disallowed exact hosts while preserving wildcard subdomains and their parent-domain cookies', async () => {
+  const { setDisallowed } = await import('../src/connections.ts');
   const wasBack = back, wasRequested = requested;
   const domains = ['crm.example.com', 'denied.external.test', 'sub.assets.example.net', '.assets.example.net', '.example.net', 'assets.example.net'];
   back = { cookies: domains.map(d => state(d, d).cookies[0]), origins: domains.filter(d => !d.startsWith('.')).map(d => ({ origin: `https://${d}`, localStorage: [] })) };
   requested = domains.filter(d => !d.startsWith('.')).map(d => ({ method: 'GET', url: `https://${d}/`, status: 200, live: true }));
   try {
     for (const mode of ['writeback', 'sign-in']) {
+      setDisallowed([]);
       sites({ crm: { url: 'https://crm.example.com', hosts: ['denied.external.test', '*.assets.example.net'], writeback: true } });
       writeJson('grants.json', everyone);
       saveLogin(alice, website('crm', 'CRM'), JSON.stringify(state('initial')));
-      const run = new Browsers(running(`trim-refused-${mode}`, ['web:crm']), 1);
+      const run = new Browsers(running(`trim-disallowed-${mode}`, ['web:crm']), 1);
       const id = mode === 'writeback' ? await run.browser('crm') : await startSignIn(alice, 'crm', '');
-      changeWebsite(alice, 'crm', { checks: {
-        'crm.example.com': { verdict: 'refused', why: 'Refused.' },
-        'denied.external.test': { verdict: 'high', why: 'Not approved.' },
-        'sub.assets.example.net': { verdict: 'refused', why: 'A wildcard still allows it.' },
-      } });
+      setDisallowed(['denied.external.test']);
       if (mode === 'writeback') await run.close();
       else await endSignIn(alice, id!, true);
       const saved = JSON.parse(secret(alice, 'web:crm'));
-      assert.deepEqual(saved.cookies.map((c: { domain: string }) => c.domain), ['sub.assets.example.net', '.assets.example.net', '.example.net'], mode);
-      assert.deepEqual(saved.origins.map((o: { origin: string }) => o.origin), ['https://sub.assets.example.net'], mode);
+      assert.deepEqual(saved.cookies.map((c: { domain: string }) => c.domain), ['crm.example.com', 'sub.assets.example.net', '.assets.example.net', '.example.net'], mode);
+      assert.deepEqual(saved.origins.map((o: { origin: string }) => o.origin), ['https://crm.example.com', 'https://sub.assets.example.net'], mode);
     }
   } finally {
+    setDisallowed([]);
     back = wasBack;
     requested = wasRequested;
   }
@@ -1205,7 +1028,7 @@ test('browser-service error responses obey the same 64 MB bound as successful re
   }
 });
 
-test('revoking a shared internal exception closes sign-ins whose starting host has no saved check', async () => {
+test('revoking a shared internal exception closes open sign-ins for that starting host', async () => {
   const { revokeInternalHosts } = await import('../src/browsers.ts'), { setLetIn } = await import('../src/connections.ts');
   sites({ intra: { url: 'https://10.42.43.44/', hosts: [], writeback: false } });
   setLetIn(['10.42.43.44'], alice, true);
@@ -1214,15 +1037,14 @@ test('revoking a shared internal exception closes sign-ins whose starting host h
   setLetIn(['10.42.43.44'], alice, false);
   await revokeInternalHosts(['10.42.43.44']);
   assert.equal(isSignIn(alice, id), false, 'matching sign-in is closed on internal host revocation');
-  assert.equal(websitesOf(alice).intra.checks?.['10.42.43.44']?.verdict, 'internal');
 });
 
-test('removing an internal host resets passing checks, drops it from website hosts, and closes open run browsers', async () => {
+test('removing an internal host drops it from website hosts and closes open run browsers', async () => {
   const { allowHost, revokeInternalHosts, setSite } = await import('../src/browsers.ts'), { setLetIn } = await import('../src/connections.ts');
   const admin = asPerson(alice)!;
-  sites({ intra: { url: 'https://10.1.2.3/', hosts: [], writeback: false, checks: { '10.1.2.3': { verdict: 'pass', why: 'Allowed.' } } } });
+  sites({ intra: { url: 'https://10.1.2.3/', hosts: [], writeback: false } });
   await setSite(admin, 'intra', { internal: true });
-  await allowHost(admin, 'intra', '10.9.8.7', admin.email, undefined, undefined, { confirmInternal: true });
+  await allowHost(admin, 'intra', '10.9.8.7', admin.email, undefined, { confirmInternal: true });
   writeJson('grants.json', { ...everyone, gi: { person: alice, site: 'intra', workspace: 'w', reason: '', at: '', state: 'approved' } });
   saveLogin(alice, website('intra', 'Intra'), JSON.stringify(state('intra-cookie')));
 
@@ -1237,13 +1059,11 @@ test('removing an internal host resets passing checks, drops it from website hos
   await run.closeUnlent();
   assert.equal(run.bySite.size, 0, 'open browser closed when an allowed internal host was revoked');
   assert.deepEqual(websitesOf(alice).intra.hosts, []);
-  assert.equal(websitesOf(alice).intra.checks?.['10.9.8.7']?.verdict, 'internal');
 
   await setSite(admin, 'intra', { internal: false });
   await run.closeUnlent();
-  assert.equal(websitesOf(alice).intra.checks?.['10.1.2.3']?.verdict, 'internal');
   await run.browser('intra');
-  assert.deepEqual(opened.at(-1)!.site.hosts, []);
+  assert.deepEqual(opened.at(-1)!.site.hosts, ['10.1.2.3']);
   assert.equal(publics.at(-1), true);
   await run.close();
 });

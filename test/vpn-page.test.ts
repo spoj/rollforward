@@ -87,25 +87,24 @@ async function open(can = ['vpn', 'keepalive'], role = 'user', grants: object[] 
   return { page, requests, state, responses };
 }
 
-test('website lists use native collapsed disclosures, keep drafts through refresh and actions, and show check errors once', async () => {
-  const error = 'The model check failed <try again later>';
+test('website lists use native collapsed disclosures and keep drafts through refresh and actions', async () => {
   const grants = [
     { ...grant, person, state: 'approved', by: person, decided: since, text: 'For month end.', use: { runs: 4, wrote: 2, last: since } },
-    { ...grant, id: 'failed', person, site: 'bank', url: 'https://bank.test/signin?account=finance', profile: { error }, flags: [`the website profile could not be checked: ${error}`, 'Owner concern'], adminOnly: true, adminWhy: `the website profile could not be checked: ${error}: an admin decides` },
+    { ...grant, id: 'pending', person, site: 'bank', url: 'https://bank.test/signin?account=finance', reason: 'Weekly statements' },
   ];
   const { page, responses } = await open(['keepalive'], 'admin', grants, true);
   try {
     responses['/logins/sites'] = {
-      ledger: { url: grant.url, hosts: ['cdn.ledger.test'], header: 'x-bot-token', profile: grant.profile },
-      bank: { url: grants[1].url, hosts: [], profile: { error } },
+      ledger: { url: grant.url, hosts: ['cdn.ledger.test'], header: 'x-bot-token' },
+      bank: { url: grants[1].url, hosts: [] },
       ...Object.fromEntries(['wiki', 'payroll', 'expenses', 'archive'].map(name => [name, { url: `https://${name}.example.test/signin/long-path?account=finance`, hosts: [] }])),
     };
     await page.click('#sidefoot [data-act=logins]');
     const ledger = page.locator('details[data-shown="web:ledger"]'), bank = page.locator('details[data-shown="web:bank"]'), add = page.locator('details[data-shown=site-add]');
     assert.equal(await page.locator('#pv details[open]').count(), 0);
     assert.match(await ledger.locator('> summary').innerText(), /ledger ledger\.client\.test · signed in · 1 approved/);
-    assert.match(await bank.locator('> summary').innerText(), /bank bank\.test · not signed in · 1 pending · check failed/);
-    assert.doesNotMatch((await page.locator('#pv').innerText()), /https:\/\/|Sign in yourself|try again later|What runs there use/);
+    assert.match(await bank.locator('> summary').innerText(), /bank bank\.test · not signed in · 1 pending/);
+    assert.doesNotMatch((await page.locator('#pv').innerText()), /https:\/\/|Sign in yourself|What runs there use/);
     assert.equal(await page.locator('#site-name').isVisible(), false);
     const info = page.getByRole('button', { name: 'About website logins', exact: true }), explanation = page.locator('#websites-info');
     assert.equal(await explanation.isVisible(), false);
@@ -141,13 +140,7 @@ test('website lists use native collapsed disclosures, keep drafts through refres
     await page.evaluate(() => refresh());
     assert.equal(await page.inputValue('#hdr-ledger'), 'private token');
     await bank.locator('> summary').click();
-    assert.doesNotMatch(await bank.innerText(), new RegExp(error));
-    assert.match(await bank.innerText(), /Automatic safety check unavailable — an admin can still approve workspace access/);
-    assert.match(await bank.innerText(), /Owner concern/);
-    Object.assign(grants[1], { profile: { error: 'timeout' }, flags: ['the website profile could not be checked: timeout', 'Payment may still be submitted after timeout'], adminWhy: 'the website profile could not be checked: timeout: an admin decides' });
-    await page.evaluate(() => openLogins());
-    assert.match(await bank.innerText(), /Payment may still be submitted after timeout/, 'distinct warnings mentioning the error survive');
-    assert.doesNotMatch(await bank.innerText(), /Flags: the website profile could not be checked/);
+    assert.match(await bank.innerText(), /Waiting on you/);
     await bank.locator('> summary').click();
     await page.evaluate(() => renderPv());
     assert.equal(await ledger.getAttribute('open'), '');
@@ -188,18 +181,17 @@ test('website lists use native collapsed disclosures, keep drafts through refres
     assert.equal(await ledger.getAttribute('open'), '', 'sign-out refresh leaves the website open');
     await page.click('#pv [data-act=unpv]');
     await page.click('.row.ws [data-act=workspace-settings]');
-    const failed = page.locator('details[data-grant=failed]');
-    assert.equal(await failed.getAttribute('open'), null);
-    await failed.locator('summary').click();
-    assert.equal((await failed.innerText()).split('the website profile could not be checked: timeout').length - 1, 1);
-    assert.match(await failed.innerText(), /Payment may still be submitted after timeout/);
-    assert.equal(await failed.locator('[data-act=grant-approve]').isVisible(), true);
+    const pendingCard = page.locator('details[data-grant=pending]');
+    assert.equal(await pendingCard.getAttribute('open'), null);
+    await pendingCard.locator('summary').click();
+    assert.match(await pendingCard.innerText(), /Weekly statements/);
+    assert.equal(await pendingCard.locator('[data-act=grant-approve]').isVisible(), true);
     await page.evaluate(() => { renderPv(); openWorkspaceSettings(); });
-    assert.equal(await failed.getAttribute('open'), '');
+    assert.equal(await pendingCard.getAttribute('open'), '');
     await page.click('#pv [data-act=unpv]');
     await page.click('[data-act=waiting]');
     assert.equal(await page.locator('#pv details[data-grant]').count(), 0, 'approval cards stay unfolded');
-    assert.equal(await page.locator('#pv [data-grant=failed] [data-act=grant-approve]').isVisible(), true);
+    assert.equal(await page.locator('#pv [data-grant=pending] [data-act=grant-approve]').isVisible(), true);
   } finally {
     await page.close();
   }
