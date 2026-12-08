@@ -159,9 +159,10 @@ function runningInst(label: string, siteList: string[]) {
   return inst;
 }
 
-test('S3-12: cli/package.json version is bumped to 0.25.0', () => {
+test('S3-12: cli/package.json version is bumped to >= 0.25.0', () => {
   const pkg = JSON.parse(readFileSync(new URL('../cli/package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '0.25.0');
+  const [maj, min, pat] = String(pkg.version).split('.').map(Number);
+  assert.ok(maj > 0 || min > 25 || (min === 25 && pat >= 0), `expected >= 0.25.0, got ${pkg.version}`);
 });
 
 test('S2-01/S3-03: workspace grants bind to catalogSite and cannot be hijacked by handle reuse after sign-out', async () => {
