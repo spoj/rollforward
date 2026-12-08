@@ -7,12 +7,12 @@ import { request as httpRequest, STATUS_CODES, type IncomingMessage, type Server
 import { request as httpsRequest } from 'node:https';
 import type { Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { HttpError, instance, openFile, openFileDetailed, replaceReadOnly, type Instance } from './store.ts';
+import { HttpError, instance, newId, openFile, openFileDetailed, replaceReadOnly, type Instance } from './store.ts';
 import { lender, loginGeneration, logins, loginSiteId, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Login } from './logins.ts';
 import { getDomain } from 'tldts';
 import { ceilingRev, checkHost, covers, disallowedView, except, instanceAuthorityContext, isHostDisallowed, letIn, policyRevision, resolvesInternal, setLetIn, withStage2Slot } from './connections.ts';
 import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
-import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, hostPacksView, matchHostPacks, readCatalogSites, readHostPacks, saveCatalogSites, saveHostPacks, type CatalogWebsite, type HostPack } from './websites.ts';
+import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 import { recordCost } from './costs.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
@@ -670,7 +670,7 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
 // multi-account or migrated handles) and workspace grants keyed by (workspace, handle, person).
 
 export type Website = CatalogWebsite;
-export { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, hostPacksView, matchHostPacks, readCatalogSites, readHostPacks, saveCatalogSites, saveHostPacks, type CatalogWebsite, type HostPack } from './websites.ts';
+export { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 
 const catalogMemGenerations = new Map<string, number>();
 
@@ -1714,6 +1714,345 @@ export function removeHostPack(by: Me, name: string) {
   delete all[name];
   saveHostPacks(all);
   act(by.email, { op: 'host-pack-remove', pack: name });
+}
+
+// ---- Website requests (.rf/website-requests.json): users propose new websites for the deployment catalog,
+// admins endorse (delegating directly to addCatalogSite) or decline them, and requesters can withdraw/dismiss.
+
+const MAX_PENDING_WEBSITE_REQUESTS_PER_USER = 10;
+const REQUEST_RECENT_MS = 14 * 86_400_000;
+const endorsingRequests = new Set<string>();
+
+export type ExistingCatalogSiteSummary = { slug: string; url: string; description: string };
+
+export class WebsiteRequestConflictError extends HttpError {
+  existing: ExistingCatalogSiteSummary[];
+  exactMatch: boolean;
+  constructor(message: string, existing: ExistingCatalogSiteSummary[], exactMatch: boolean) {
+    super(409, message);
+    this.name = 'WebsiteRequestConflictError';
+    this.existing = existing;
+    this.exactMatch = exactMatch;
+  }
+}
+
+function normalizeOriginPath(rawUrl: string): { origin: string; pathname: string } {
+  const u = new URL(rawUrl);
+  const pathname = u.pathname.replace(/\/+$/, '') || '/';
+  return { origin: u.origin.toLowerCase(), pathname };
+}
+
+function deriveWebsiteSlug(rawUrl: string, isTaken: (slug: string) => boolean): string {
+  const u = new URL(rawUrl);
+  const host = u.hostname.toLowerCase().replace(/^www\.(?=[^.]+\.)/, '');
+  const parts = host.split('.').filter(Boolean);
+  const clean = (s: string) => s.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').replace(/-{2,}/g, '-');
+  const fit = (s: string) => s.slice(0, 120).replace(/-+$/, '');
+  const valid = (s: string) => Boolean(s && /^[a-z0-9][a-z0-9-]*$/.test(s) && s !== PRINT && s.length <= 120);
+
+  const pathLeaf = clean(u.pathname.split('/').filter(Boolean).at(-1)?.replace(/\.[a-z0-9]+$/i, '') ?? '');
+  const first = fit(clean(parts[0] ?? ''));
+  const firstTwo = fit(clean(parts.slice(0, 2).join('-')));
+  const full = fit(clean(parts.join('-')));
+  const candidates = [
+    first,
+    ...(pathLeaf && first ? [fit(`${first}-${pathLeaf}`)] : []),
+    firstTwo,
+    full,
+    'website',
+  ].filter(valid);
+
+  for (const c of candidates) {
+    if (!isTaken(c)) return c;
+  }
+  const base = (candidates[0] ?? 'website').slice(0, 110).replace(/-+$/, '') || 'website';
+  for (let n = 2; n < 1000; n++) {
+    const c = `${base}-${n}`;
+    if (valid(c) && !isTaken(c)) return c;
+  }
+  return `${base}-${newId().slice(0, 6)}`;
+}
+
+export async function proposeWebsiteRequest(by: Me, input: Record<string, unknown>, recheck?: () => void): Promise<WebsiteRequest> {
+  if (!by?.email) throw new HttpError(401, 'sign in first');
+  if (!asPerson(by.email)) throw new HttpError(403, 'account is disabled');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, 'request body must be a JSON object');
+
+  const url = typeof input.url === 'string' ? input.url.trim() : '';
+  if (!/^https:\/\/[^/]/.test(url) || !URL.canParse(url))
+    throw new HttpError(400, 'url: an https address, where its sign-in starts');
+  const parsedUrl = new URL(url);
+  if (parsedUrl.hostname.endsWith('.'))
+    throw new HttpError(400, 'url: remove trailing dot from hostname');
+  assertSafeWebsiteUrl(url, 'url');
+  assertNotLogoutUrl(url, 'url');
+
+  if (input.description !== undefined && typeof input.description !== 'string')
+    throw new HttpError(400, 'description: text describing what runs use this website for');
+  const description = typeof input.description === 'string' ? input.description.trim().slice(0, 300) : '';
+
+  if (input.allowSameOrigin !== undefined && typeof input.allowSameOrigin !== 'boolean')
+    throw new HttpError(400, 'allowSameOrigin: true or false');
+  const allowSameOrigin = input.allowSameOrigin === true;
+
+  const rawSlugField = input.slug !== undefined ? input.slug : input.name;
+  if (rawSlugField !== undefined && typeof rawSlugField !== 'string')
+    throw new HttpError(400, 'slug: lowercase letters, digits and dashes');
+  const explicitSlug = typeof rawSlugField === 'string' ? rawSlugField.trim() : '';
+  if (explicitSlug) {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(explicitSlug) || explicitSlug === PRINT || explicitSlug.length > 120) {
+      throw new HttpError(400, `slug: lowercase letters, digits and dashes (at most 120 characters), and not ${PRINT}`);
+    }
+  }
+
+  // Enforce ceiling (disallowedView), rollforward/connector exclusions, and reject internal IPs/hosts unless already admin-permitted via letIn().
+  const startHost = parsedUrl.hostname.toLowerCase();
+  const wasLetIn = Boolean(letIn()[startHost]);
+  await checkHost(startHost, false);
+  recheck?.();
+  if (!asPerson(by.email)) throw new HttpError(403, 'account is disabled');
+  if (isHostDisallowed(startHost)) throw new HttpError(403, `${startHost} is disallowed by deployment policy`);
+  if (wasLetIn && !letIn()[startHost]) throw new HttpError(409, `${startHost} internal access was revoked; retry`);
+
+  const { origin, pathname } = normalizeOriginPath(url);
+  const catalog = catalogSitesView();
+  const sameOrigin = Object.entries(catalog)
+    .filter(([, w]) => w.status === 'active')
+    .map(([k, w]) => {
+      const p = URL.parse(w.url);
+      if (!p || p.origin.toLowerCase() !== origin) return null;
+      return { slug: k, url: w.url, description: w.description ?? '', pathname: normalizeOriginPath(w.url).pathname };
+    })
+    .filter((x): x is { slug: string; url: string; description: string; pathname: string } => x !== null);
+  const existingSummary: ExistingCatalogSiteSummary[] = sameOrigin.map(({ slug, url: u, description: d }) => ({ slug, url: u, description: d }));
+  const exact = sameOrigin.find(x => x.pathname === pathname);
+  if (exact) {
+    throw new WebsiteRequestConflictError(
+      `This website is already in this deployment as ${exact.slug} (${exact.url}). Sign in to ${exact.slug} instead.`,
+      existingSummary,
+      true,
+    );
+  }
+  if (sameOrigin.length > 0 && !allowSameOrigin) {
+    const names = sameOrigin.map(x => `${x.slug} (${x.url})`).join(', ');
+    throw new WebsiteRequestConflictError(
+      `A website on this host is already in this deployment: ${names}.`,
+      existingSummary,
+      false,
+    );
+  }
+
+  const all = readWebsiteRequests();
+  const myPending = Object.values(all).filter(r => r.state === 'pending' && r.by === by.email);
+
+  let slug = explicitSlug;
+  if (slug) {
+    if (Object.hasOwn(catalog, slug)) {
+      const status = catalog[slug].status;
+      throw new HttpError(409, status === 'archived'
+        ? `website ${slug} already exists (archived — ask an admin to unarchive it or pick another name)`
+        : `website ${slug} already exists in this deployment`);
+    }
+  } else {
+    slug = deriveWebsiteSlug(url, candidate =>
+      Object.hasOwn(catalog, candidate) || myPending.some(r => {
+        if (r.slug !== candidate) return false;
+        const rp = URL.parse(r.url);
+        return !rp || normalizeOriginPath(r.url).origin !== origin;
+      }));
+  }
+
+  const dupPending = myPending.find(r => {
+    const rp = URL.parse(r.url);
+    if (rp) {
+      const norm = normalizeOriginPath(r.url);
+      if (norm.origin === origin && norm.pathname === pathname) return true;
+    }
+    return r.slug === slug;
+  });
+  if (dupPending) {
+    throw new HttpError(409, `you already have a pending website request for ${dupPending.slug} (${dupPending.url})`);
+  }
+
+  if (myPending.length >= MAX_PENDING_WEBSITE_REQUESTS_PER_USER) {
+    throw new HttpError(429, `you already have ${MAX_PENDING_WEBSITE_REQUESTS_PER_USER} pending website requests; withdraw one or wait for an admin to review them`);
+  }
+
+  const id = newId();
+  const created: WebsiteRequest = {
+    id,
+    by: by.email,
+    at: new Date().toISOString(),
+    slug,
+    url,
+    description,
+    state: 'pending',
+  };
+  all[id] = created;
+  saveWebsiteRequests(all, by.email);
+  act(by.email, { op: 'site-request', id, slug, url });
+  return created;
+}
+
+export function visibleWebsiteRequests(by: Me, now = Date.now()): WebsiteRequest[] {
+  const isAdmin = by.role === 'admin';
+  const all = websiteRequestsView();
+  const out: WebsiteRequest[] = [];
+  for (const r of Object.values(all)) {
+    if (r.state === 'pending') {
+      if (isAdmin || r.by === by.email) out.push({ ...r });
+      continue;
+    }
+    if (r.by !== by.email) continue;
+    const ts = Date.parse(r.decided_at ?? r.at);
+    if (Number.isFinite(ts) && now - ts <= REQUEST_RECENT_MS) {
+      out.push({ ...r });
+    }
+  }
+  out.sort((a, b) => b.at.localeCompare(a.at));
+  return out;
+}
+
+export function withdrawWebsiteRequest(by: Me, id: string): { id: string; slug: string; state: WebsiteRequest['state'] } {
+  if (!by?.email) throw new HttpError(401, 'sign in first');
+  if (!asPerson(by.email)) throw new HttpError(403, 'account is disabled');
+  if (endorsingRequests.has(id)) throw new HttpError(409, `website request ${id} is currently being endorsed`);
+  const all = readWebsiteRequests();
+  const r = Object.hasOwn(all, id) ? all[id] : undefined;
+  if (!r) throw new HttpError(404, `no website request ${id}`);
+  if (r.state === 'pending') {
+    if (r.by !== by.email && by.role !== 'admin') throw new HttpError(404, `no website request ${id}`);
+  } else {
+    if (r.by !== by.email) {
+      throw new HttpError(by.role === 'admin' ? 403 : 404, by.role === 'admin' ? 'only the requester can dismiss their own notice' : `no website request ${id}`);
+    }
+  }
+  delete all[id];
+  saveWebsiteRequests(all, by.email);
+  act(by.email, { op: r.state === 'pending' ? 'site-request-withdraw' : 'site-request-dismiss', id, slug: r.slug });
+  return { id, slug: r.slug, state: r.state };
+}
+
+export async function endorseWebsiteRequest(
+  by: Me,
+  id: string,
+  overrides: Record<string, unknown> = {},
+  recheck?: () => void,
+): Promise<{ site: string; request: WebsiteRequest }> {
+  if (!by?.email) throw new HttpError(401, 'sign in first');
+  if (by.role !== 'admin') throw new HttpError(403, 'admins endorse website requests');
+  const liveAdmin = asPerson(by.email);
+  if (!liveAdmin || liveAdmin.role !== 'admin') throw new HttpError(403, 'admins endorse website requests');
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides))
+    throw new HttpError(400, 'request body must be a JSON object');
+
+  const allowedKeys = ['name', 'slug', 'url', 'description', 'packs', 'hosts', 'readOnlyHosts', 'writeback', 'header', 'via', 'keepalive', 'every'];
+  const unknown = Object.keys(overrides).filter(k => !allowedKeys.includes(k));
+  if (unknown.length) throw new HttpError(400, `${unknown.join(', ')}: allowed fields are ${allowedKeys.join(', ')}`);
+
+  if (endorsingRequests.has(id)) throw new HttpError(409, `website request ${id} is already being decided`);
+  const existing = readWebsiteRequests()[id];
+  if (!existing) throw new HttpError(404, `no website request ${id}`);
+  if (existing.state !== 'pending') throw new HttpError(409, `website request ${id} is already ${existing.state}`);
+
+  const rawName = overrides.name !== undefined ? overrides.name : overrides.slug;
+  if (rawName !== undefined && typeof rawName !== 'string') throw new HttpError(400, 'name: lowercase letters, digits and dashes');
+  const finalSlug = (typeof rawName === 'string' && rawName.trim()) ? rawName.trim() : existing.slug;
+
+  if (overrides.url !== undefined && typeof overrides.url !== 'string') throw new HttpError(400, 'url: an https address, where its sign-in starts');
+  const finalUrl = overrides.url !== undefined ? overrides.url.trim() : existing.url;
+  if (!/^https:\/\/[^/]/.test(finalUrl) || !URL.canParse(finalUrl))
+    throw new HttpError(400, 'url: an https address, where its sign-in starts');
+  const parsedUrl = new URL(finalUrl);
+  if (parsedUrl.hostname.endsWith('.'))
+    throw new HttpError(400, 'url: remove trailing dot from hostname');
+  assertSafeWebsiteUrl(finalUrl, 'url');
+  assertNotLogoutUrl(finalUrl, 'url');
+
+  if (overrides.description !== undefined && typeof overrides.description !== 'string')
+    throw new HttpError(400, 'description: text');
+  const finalDesc = overrides.description !== undefined ? overrides.description.trim().slice(0, 300) : existing.description;
+
+  const via = typeof overrides.via === 'string' ? overrides.via.trim() : '';
+  const finalHost = parsedUrl.hostname.toLowerCase();
+  const routed = Boolean(via && vpnHosts(finalUrl).some(p => covers(p, finalHost)));
+  const wasLetIn = Boolean(letIn()[finalHost]);
+
+  endorsingRequests.add(id);
+  try {
+    // Reject internal IPs/hosts unless already admin-permitted via letIn() (or VPN-routed), plus disallow/connector ceiling.
+    await checkHost(finalHost, routed);
+
+    const catalogInput: Record<string, unknown> = {
+      url: finalUrl,
+      ...(finalDesc ? { description: finalDesc } : {}),
+      ...(overrides.packs !== undefined && { packs: overrides.packs }),
+      ...(overrides.hosts !== undefined && { hosts: overrides.hosts }),
+      ...(overrides.readOnlyHosts !== undefined && { readOnlyHosts: overrides.readOnlyHosts }),
+      ...(overrides.writeback !== undefined && { writeback: overrides.writeback }),
+      ...(overrides.header !== undefined && { header: overrides.header }),
+      ...(overrides.via !== undefined && { via: overrides.via }),
+      ...(overrides.keepalive !== undefined && { keepalive: overrides.keepalive }),
+      ...(overrides.every !== undefined && { every: overrides.every }),
+    };
+
+    const endorseRecheck = () => {
+      recheck?.();
+      const curAdmin = asPerson(by.email);
+      if (!curAdmin || curAdmin.role !== 'admin') throw new HttpError(403, 'admins endorse website requests');
+      if (isHostDisallowed(finalHost)) throw new HttpError(403, `${finalHost} is disallowed by deployment policy`);
+      if (!routed && wasLetIn && !letIn()[finalHost]) throw new HttpError(409, `${finalHost} internal access was revoked while endorsing; retry`);
+      const freshReq = readWebsiteRequests()[id];
+      if (!freshReq) throw new HttpError(404, `no website request ${id}`);
+      if (freshReq.state !== 'pending') throw new HttpError(409, `website request ${id} is already ${freshReq.state}`);
+    };
+
+    await addCatalogSite(by, finalSlug, catalogInput, endorseRecheck);
+
+    const all = readWebsiteRequests();
+    const cur = all[id];
+    const now = new Date().toISOString();
+    const updated: WebsiteRequest = {
+      ...(cur ?? existing),
+      state: 'endorsed',
+      catalogSite: finalSlug,
+      decided_by: by.email,
+      decided_at: now,
+    };
+    all[id] = updated;
+    saveWebsiteRequests(all, by.email);
+    act(by.email, { op: 'site-request-endorse', id, site: finalSlug, requested_by: updated.by });
+    return { site: finalSlug, request: updated };
+  } finally {
+    endorsingRequests.delete(id);
+  }
+}
+
+export function declineWebsiteRequest(by: Me, id: string, note = ''): WebsiteRequest {
+  if (!by?.email) throw new HttpError(401, 'sign in first');
+  if (by.role !== 'admin') throw new HttpError(403, 'admins decline website requests');
+  const liveAdmin = asPerson(by.email);
+  if (!liveAdmin || liveAdmin.role !== 'admin') throw new HttpError(403, 'admins decline website requests');
+  if (typeof note !== 'string') throw new HttpError(400, 'note: text');
+  if (endorsingRequests.has(id)) throw new HttpError(409, `website request ${id} is currently being endorsed`);
+
+  const all = readWebsiteRequests();
+  const r = Object.hasOwn(all, id) ? all[id] : undefined;
+  if (!r) throw new HttpError(404, `no website request ${id}`);
+  if (r.state !== 'pending') throw new HttpError(409, `website request ${id} is already ${r.state}`);
+
+  const cleanNote = note.trim().slice(0, 300);
+  const updated: WebsiteRequest = {
+    ...r,
+    state: 'declined',
+    decided_by: by.email,
+    decided_at: new Date().toISOString(),
+    ...(cleanNote ? { note: cleanNote } : {}),
+  };
+  all[id] = updated;
+  saveWebsiteRequests(all, by.email);
+  act(by.email, { op: 'site-request-decline', id, slug: r.slug, ...(cleanNote && { note: cleanNote }) });
+  return updated;
 }
 
 export const viewPage = async (id: string) => (await call('GET', `/sessions/${id}/view`)).toString();

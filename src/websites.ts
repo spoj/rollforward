@@ -31,6 +31,25 @@ export type WebsiteCatalogFile = {
   sites: Record<string, CatalogWebsite>;
 };
 
+export type WebsiteRequest = {
+  id: string;
+  by: string;
+  at: string;
+  slug: string;
+  url: string;
+  description: string;
+  state: 'pending' | 'endorsed' | 'declined';
+  decided_by?: string;
+  decided_at?: string;
+  catalogSite?: string;
+  note?: string;
+};
+
+export type WebsiteRequestsFile = {
+  version: 1;
+  requests: Record<string, WebsiteRequest>;
+};
+
 export const DEFAULT_HOST_PACKS: Readonly<Record<string, HostPack>> = Object.freeze({
   'entra-sso': {
     description: 'Microsoft Entra ID sign-in and auth CDN hosts',
@@ -125,6 +144,40 @@ export function saveCatalogSites(sites: Record<string, CatalogWebsite>): boolean
   const prev = readJson<WebsiteCatalogFile | null>('websites.json', null);
   if (prev !== null && JSON.stringify(prev) === JSON.stringify(next)) return false;
   writeJson('websites.json', next);
+  return true;
+}
+
+const EMPTY_REQUESTS: WebsiteRequestsFile = Object.freeze({ version: 1, requests: Object.create(null) });
+
+export function websiteRequestsView(): Readonly<Record<string, Readonly<WebsiteRequest>>> {
+  const file = readView<WebsiteRequestsFile>('website-requests.json', EMPTY_REQUESTS);
+  return (file && typeof file === 'object' && file.requests && typeof file.requests === 'object')
+    ? file.requests
+    : EMPTY_REQUESTS.requests;
+}
+
+export function getWebsiteRequest(id: string): Readonly<WebsiteRequest> | undefined {
+  const all = websiteRequestsView();
+  return Object.hasOwn(all, id) ? all[id] : undefined;
+}
+
+export function readWebsiteRequests(): Record<string, WebsiteRequest> {
+  const file = readJson<WebsiteRequestsFile>('website-requests.json', { version: 1, requests: {} });
+  const out: Record<string, WebsiteRequest> = Object.create(null);
+  if (file?.requests && typeof file.requests === 'object') {
+    for (const [k, v] of Object.entries(file.requests)) {
+      if (!v || typeof v !== 'object') continue;
+      out[k] = { ...v };
+    }
+  }
+  return out;
+}
+
+export function saveWebsiteRequests(requests: Record<string, WebsiteRequest>, actor?: string): boolean {
+  const next: WebsiteRequestsFile = { version: 1, requests };
+  const prev = readJson<WebsiteRequestsFile | null>('website-requests.json', null);
+  if (prev !== null && JSON.stringify(prev) === JSON.stringify(next)) return false;
+  writeJson('website-requests.json', next, actor);
   return true;
 }
 

@@ -251,13 +251,7 @@ function refresh(how) {
           const curPv = pv, [sites, grants] = await Promise.all([api('/logins/sites'), api('/grants')]);
           if (pv === curPv && n === refreshes) {
             Object.assign(curPv.settings, { sites, grants });
-            const next = document.createElement('div');
-            next.innerHTML = loginsHtml(curPv.settings);
-            for (const attr of ['data-site-summary', 'data-grant']) for (const el of document.querySelectorAll(`#pv [${attr}]`)) {
-              const updated = next.querySelector(`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`);
-              if (updated) el.replaceWith(updated);
-              else el.remove();
-            }
+            patchLoginsDom(curPv.settings);
           }
         }
       }
@@ -1644,15 +1638,141 @@ async function openTokens(made) {
   renderPv();
 }
 
+function websiteHelpers(s) {
+  const sites = Object.entries(s.sites ?? {});
+  const mine = id => s.logins.find(l => l.id === id);
+  const shown = id => pv.shown?.includes(id);
+  const signOut = id => `<button class="quiet" data-act="signout-login" data-id="${esc(id)}">Sign out</button>`;
+  const loginForSite = (n, w) => {
+    const h = w.handle ?? n, l = mine(`web:${h}`);
+    return l && (!l.site || l.site === (w.catalogSite ?? h)) ? l : undefined;
+  };
+  const grantsForSite = (handle, l, siteCatalog) => s.grants.filter(g => g.person === me.email && g.site === handle && (g.catalogSite ? g.catalogSite === siteCatalog : (!l?.site || l.site === g.site)) && ['pending', 'approved'].includes(g.state));
+  const myWebReqs = (me?.websiteRequests ?? []).filter(r => r.by === me.email);
+  const pendingWebReqs = myWebReqs.filter(r => r.state === 'pending');
+  const declinedWebReqs = myWebReqs.filter(r => r.state === 'declined');
+  const endorsedBySlug = new Map(myWebReqs.filter(r => r.state === 'endorsed').map(r => [r.catalogSite ?? r.slug, r]));
+  const isMineSite = ([n, w]) => {
+    const handle = w.handle ?? n, l = loginForSite(n, w), siteCatalog = w.catalogSite ?? l?.site ?? handle;
+    const gs = grantsForSite(handle, l, siteCatalog);
+    return Boolean(
+      l
+      || gs.length > 0
+      || (w.handle && w.handle !== w.catalogSite)
+      || w.status === 'archived'
+      || endorsedBySlug.has(w.catalogSite ?? handle)
+      || pv.website === handle
+      || pv.website === n
+      || shown(`web:${n}`)
+    );
+  };
+  const mineSites = sites.filter(isMineSite);
+  const availableSites = sites.filter(entry => !isMineSite(entry));
+  const websiteRowHtml = ([n, w], inPicker = false) => {
+    const handle = w.handle ?? n, l = loginForSite(n, w), siteCatalog = w.catalogSite ?? l?.site ?? handle;
+    const handleOccupied = !l && Boolean(mine(`web:${handle}`));
+    const gs = grantsForSite(handle, l, siteCatalog);
+    const free = tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id));
+    const key = `web:${n}`;
+    const archived = w.status === 'archived';
+    const host = w.url ? (() => { try { return new URL(w.url).hostname; } catch { return w.url; } })() : 'archived';
+    const canKeep = me.can.includes('keepalive') && gs.some(g => g.state === 'approved');
+    const keepText = l && !l.expired && l.keepalive > new Date().toISOString() ? (canKeep ? `, kept alive until ${esc(when(l.keepalive))}` : me.can.includes('keepalive') ? ', keepalive paused until workspace access is approved' : ', keepalive paused (requires keepalive access)') : '';
+    const listedHosts = w.effectiveHosts ?? w.hosts ?? [];
+    const isCanonical = !w.handle || w.handle === w.catalogSite;
+    const endorsedReq = !l && isCanonical ? endorsedBySlug.get(siteCatalog) : undefined;
+    const summaryDesc = inPicker && w.description ? ` <span class="sub">· ${esc(w.description)}</span>` : '';
+    return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(handle)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(host)}${archived ? ' · archived' : ''} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}</span>${summaryDesc}</summary><div class="website-body"><div class="sub">${esc(w.url || 'Archived deployment website')}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${keepText}`}` : ''}</div>${w.description ? `<div class="sub">${esc(w.description)}</div>` : ''}${endorsedReq ? `<div class="sub">Endorsed — ready to sign in <button class="quiet" style="display:inline;padding:0 4px" data-act="webreq-withdraw" data-id="${esc(endorsedReq.id)}">Dismiss</button></div>` : ''}${w.catalogSite && w.catalogSite !== handle ? `<div class="sub">Account on ${esc(w.catalogSite)}</div>` : ''}${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
+      + (!archived && w.header ? `<input type="password" id="hdr-${esc(n)}" placeholder="${l ? `New ${esc(w.header)}, if any` : `Your ${esc(w.header)}`}" autocomplete="off" style="display:block;width:100%;margin-top:6px">` : '')
+      + `<div class="row2">${archived || handleOccupied ? '' : (!l && w.handle && w.handle !== siteCatalog
+        ? `<button class="btn" data-act="web-signin" data-id="${esc(siteCatalog)}" data-restore-handle="${esc(handle)}" data-row="${esc(n)}" data-name="${esc(handle)}">Sign in</button>`
+        : `<button class="btn" data-act="web-signin" data-id="${esc(handle)}" data-row="${esc(n)}" data-name="${esc(handle)}">${l ? 'Sign in again' : 'Sign in'}</button>`)}${l ? signOut(l.id) : ''}</div>`
+      + (listedHosts.length || w.packs?.length ? `<details class="site-hosts" data-shown="site-hosts:${esc(n)}" ${shown(`site-hosts:${n}`) ? 'open' : ''}><summary>Allowed hosts (${listedHosts.length})</summary>`
+        + (w.packs?.length ? `<div class="lsub"><span class="sub">Packs: ${esc(w.packs.join(', '))}</span></div>` : '')
+        + listedHosts.map(x => `<div class="lsub"><span class="sub">Reaches ${esc(x)}</span></div>`).join('')
+        + '</details>' : '')
+      + (!archived && (l || handleOccupied) && isCanonical ? `<details class="sub" data-shown="site-acct:${esc(n)}" ${shown(`site-acct:${n}`) ? 'open' : ''} style="margin-top:6px"><summary>${handleOccupied ? 'Sign in with account name' : 'Add another account'}</summary><div class="row2" style="margin-top:6px"><input type="text" id="acct-${esc(n)}" placeholder="${esc(handle)}-2" style="flex:1"><button class="btn" data-act="web-signin" data-id="${esc(siteCatalog)}" data-row="${esc(n)}" data-name="${esc(siteCatalog)}" data-acct="1">Sign in</button></div></details>` : '')
+      + gs.map(g => grantRowHtml(g)).join('')
+      + (!archived && l && !l.expired && free.length ? `<div class="row2"><select>${free.map(x => `<option value="${esc(x.id)}" ${pv.website === handle && pv.workspace === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
+        + `<input type="text" placeholder="What runs there use it for" style="flex:1"><button class="btn" data-act="grant-ask" data-id="${esc(handle)}">Ask to use</button></div>` : '') + '</div></details>';
+  };
+  return { sites, mine, shown, signOut, loginForSite, mineSites, availableSites, pendingWebReqs, declinedWebReqs, websiteRowHtml };
+}
+
+function availableWebsitesRender(s, filterText) {
+  const { availableSites, websiteRowHtml } = websiteHelpers(s);
+  const q = String(filterText ?? '').trim().toLowerCase();
+  const filtered = q ? availableSites.filter(([n, w]) => {
+    const handle = w.handle ?? n;
+    const host = w.url ? (URL.parse(w.url)?.hostname ?? w.url) : '';
+    return [handle, n, w.catalogSite ?? '', host, w.url ?? '', w.description ?? ''].some(v => String(v).toLowerCase().includes(q));
+  }) : availableSites;
+  const html = filtered.length
+    ? filtered.map(entry => websiteRowHtml(entry, true)).join('')
+    : (availableSites.length ? `<div class="sub" data-web-empty="1">No matching websites${q ? ` for "${esc(filterText.trim())}"` : ''}.</div>` : '');
+  return { availableSites, filtered, html };
+}
+
+function syncSiteDetailsList(curList, nextList) {
+  if (!curList || !nextList) return;
+  const existing = new Map();
+  for (const el of curList.querySelectorAll(':scope > details[data-shown]')) {
+    existing.set(el.getAttribute('data-shown'), el);
+  }
+  const desired = [...nextList.children].map(child => {
+    const key = child.matches('details[data-shown]') ? child.getAttribute('data-shown') : null;
+    if (key && existing.has(key)) {
+      const kept = existing.get(key);
+      existing.delete(key);
+      return kept;
+    }
+    return child;
+  });
+  const curChildren = [...curList.children];
+  const same = curChildren.length === desired.length && curChildren.every((el, idx) => el === desired[idx]);
+  if (!same) {
+    curList.replaceChildren(...desired);
+    drawn.delete(curList);
+  }
+}
+
+function patchLoginsDom(s) {
+  const next = document.createElement('div');
+  next.innerHTML = loginsHtml(s);
+  const hasDraftOrFocus = Boolean(
+    document.activeElement?.closest('#pv input, #pv textarea, #pv select')
+    || [...document.querySelectorAll('#pv input[type=text], #pv input[type=password], #pv input[type=search], #pv textarea')].some(i => i.value.trim())
+  );
+  const curMine = $('#pv #web-mine-list'), nextMine = next.querySelector('#web-mine-list');
+  const curMore = $('#pv details.website-more'), nextMore = next.querySelector('details.website-more');
+  if ((Boolean(curMine) !== Boolean(nextMine) || Boolean(curMore) !== Boolean(nextMore)) && !hasDraftOrFocus) {
+    renderPv();
+    return;
+  }
+  for (const attr of ['data-site-summary', 'data-grant']) for (const el of document.querySelectorAll(`#pv [${attr}]`)) {
+    const updated = next.querySelector(`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`);
+    if (updated) el.replaceWith(updated);
+    else el.remove();
+  }
+  for (const attr of ['data-web-line-sub', 'data-web-more-count']) {
+    const curEl = $(`#pv [${attr}]`), nextEl = next.querySelector(`[${attr}]`);
+    if (curEl && nextEl && curEl.innerHTML !== nextEl.innerHTML) curEl.innerHTML = nextEl.innerHTML;
+  }
+  const curReqs = $('#pv #web-requests'), nextReqs = next.querySelector('#web-requests');
+  if (curReqs && nextReqs && curReqs.innerHTML !== nextReqs.innerHTML) curReqs.innerHTML = nextReqs.innerHTML;
+  syncSiteDetailsList(curMine, nextMine);
+  syncSiteDetailsList($('#pv #web-avail-list'), next.querySelector('#web-avail-list'));
+}
+
 // Your logins, on one page: what needs you first, then a line for each, Microsoft 365, Databricks, the websites and the model key,
 // whose detail opens in place.
 function loginsHtml(s) {
-  const entra = s.connections.filter(c => c.login.scope), sites = Object.entries(s.sites);
-  const mine = id => s.logins.find(l => l.id === id), k = mine('openrouter'), shown = id => pv.shown?.includes(id);
-  const line = (name, sub, acts = '', info = '') => `<div class="lline"><b>${esc(name)}${info}</b><span class="sub">${sub}</span>${acts}</div>`;
+  const entra = s.connections.filter(c => c.login.scope);
+  const { sites, mine, shown, signOut, loginForSite, mineSites, availableSites, pendingWebReqs, declinedWebReqs, websiteRowHtml } = websiteHelpers(s);
+  const k = mine('openrouter');
+  const line = (name, sub, acts = '', info = '', subAttr = '') => `<div class="lline"><b>${esc(name)}${info}</b><span class="sub"${subAttr ? ` ${subAttr}` : ''}>${sub}</span>${acts}</div>`;
   const show = id => `<button class="quiet" data-act="logins-show" data-id="${id}">${shown(id) ? 'Hide \u25BE' : 'Show \u25B8'}</button>`;
   const connect = l => `<a class="btn primary" href="/logins/${enc(l.id)}/connect">${l.expired ? 'Sign in again' : 'Reconnect'}</a>`;
-  const signOut = id => `<button class="quiet" data-act="signout-login" data-id="${esc(id)}">Sign out</button>`;
   const needs = [
     ...s.logins.filter(l => l.expired && l.kind !== 'key').map(l => line(l.name, '<span class="q">expired</span>', l.kind === 'website' ? signInHtml(l.id, l.name) : connect(l))),
     ...s.logins.filter(l => l.missing.length && !l.expired).map(l => line(l.name, `<span class="q">runs can't send or save</span>: Microsoft hasn't granted it ${esc(l.missing.join(', '))}, which this server now asks for`, connect(l))),
@@ -1681,39 +1801,29 @@ function loginsHtml(s) {
     if (l && shown(l.id)) h += l.offers.map(o => `<div class="lsub"><span>${esc(o.name)}</span></div>`).join('') + `<div class="row2">${signOut(l.id)}</div>`;
   }
   const ids = new Set([...s.connections.map(c => c.login.id), ...sites.map(([n, w]) => `web:${w.handle ?? n}`), 'openrouter']);
-  const loginForSite = (n, w) => {
-    const h = w.handle ?? n, l = mine(`web:${h}`);
-    return l && (!l.site || l.site === (w.catalogSite ?? h)) ? l : undefined;
-  };
   const signed = sites.filter(([n, w]) => { const l = loginForSite(n, w); return l && !l.expired; }).length;
   for (const l of s.logins.filter(l => !ids.has(l.id))) h += line(l.name, 'no longer a connection on this server, so no run uses it', signOut(l.id));
-  h += line('Websites', sites.length ? `${signed} of ${sites.length} signed in` : me.browsers ? 'none configured yet — ask an admin to add a website' : 'not set up on this server: website logins need the browser service (docs/system.md, Websites)', sites.length || me.browsers ? show('web') : '', ` <span class="info"><button type="button" class="quiet" data-act="info" aria-label="About website logins" aria-describedby="websites-info" popovertarget="websites-info">ⓘ</button><span class="about" role="note" tabindex="0" id="websites-info" popover><span>Sign in yourself, in a browser shown here. Your login is what that browser keeps, its cookies, never your password; a run's browser starts from it and brings it back refreshed. Runs reach only its address's host and the others the server allows, but there they can do whatever you can, including submitting and approving. Each run's log counts its writes. Where a site's sign-in needs a token, give it in the box under its name: it goes only to that sign-in, never to a run's browser, and is kept, sealed, for the next.</span><span>A run uses your login only in a workspace whose owners approved it: once signed in, ask to use it there, saying what for. In a workspace you own, it's approved as you ask. Until one approves it, your login is signed out a week after you signed in.</span></span></span>`);
-  if (sites.length && shown('web')) h += sites.map(([n, w]) => {
-      const handle = w.handle ?? n, l = loginForSite(n, w), siteCatalog = w.catalogSite ?? l?.site ?? handle;
-      const handleOccupied = !l && Boolean(mine(`web:${handle}`));
-      const gs = s.grants.filter(g => g.person === me.email && g.site === handle && (g.catalogSite ? g.catalogSite === siteCatalog : (!l?.site || l.site === g.site)) && ['pending', 'approved'].includes(g.state));
-      const free = tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id));
-      const key = `web:${n}`;
-      const archived = w.status === 'archived';
-      const host = w.url ? (() => { try { return new URL(w.url).hostname; } catch { return w.url; } })() : 'archived';
-      const canKeep = me.can.includes('keepalive') && gs.some(g => g.state === 'approved');
-      const keepText = l && !l.expired && l.keepalive > new Date().toISOString() ? (canKeep ? `, kept alive until ${esc(when(l.keepalive))}` : me.can.includes('keepalive') ? ', keepalive paused until workspace access is approved' : ', keepalive paused (requires keepalive access)') : '';
-      const listedHosts = w.effectiveHosts ?? w.hosts ?? [];
-      const isCanonical = !w.handle || w.handle === w.catalogSite;
-      return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(handle)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(host)}${archived ? ' · archived' : ''} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}</span></summary><div class="website-body"><div class="sub">${esc(w.url || 'Archived deployment website')}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${keepText}`}` : ''}</div>${w.description ? `<div class="sub">${esc(w.description)}</div>` : ''}${w.catalogSite && w.catalogSite !== handle ? `<div class="sub">Account on ${esc(w.catalogSite)}</div>` : ''}${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
-        + (!archived && w.header ? `<input type="password" id="hdr-${esc(n)}" placeholder="${l ? `New ${esc(w.header)}, if any` : `Your ${esc(w.header)}`}" autocomplete="off" style="display:block;width:100%;margin-top:6px">` : '')
-        + `<div class="row2">${archived || handleOccupied ? '' : (!l && w.handle && w.handle !== siteCatalog
-          ? `<button class="btn" data-act="web-signin" data-id="${esc(siteCatalog)}" data-restore-handle="${esc(handle)}" data-row="${esc(n)}" data-name="${esc(handle)}">Sign in</button>`
-          : `<button class="btn" data-act="web-signin" data-id="${esc(handle)}" data-row="${esc(n)}" data-name="${esc(handle)}">${l ? 'Sign in again' : 'Sign in'}</button>`)}${l ? signOut(l.id) : ''}</div>`
-        + (listedHosts.length || w.packs?.length ? `<details class="site-hosts" data-shown="site-hosts:${esc(n)}" ${shown(`site-hosts:${n}`) ? 'open' : ''}><summary>Allowed hosts (${listedHosts.length})</summary>`
-          + (w.packs?.length ? `<div class="lsub"><span class="sub">Packs: ${esc(w.packs.join(', '))}</span></div>` : '')
-          + listedHosts.map(x => `<div class="lsub"><span class="sub">Reaches ${esc(x)}</span></div>`).join('')
-          + '</details>' : '')
-        + (!archived && (l || handleOccupied) && isCanonical ? `<details class="sub" data-shown="site-acct:${esc(n)}" ${shown(`site-acct:${n}`) ? 'open' : ''} style="margin-top:6px"><summary>${handleOccupied ? 'Sign in with account name' : 'Add another account'}</summary><div class="row2" style="margin-top:6px"><input type="text" id="acct-${esc(n)}" placeholder="${esc(handle)}-2" style="flex:1"><button class="btn" data-act="web-signin" data-id="${esc(siteCatalog)}" data-row="${esc(n)}" data-name="${esc(siteCatalog)}" data-acct="1">Sign in</button></div></details>` : '')
-        + gs.map(g => grantRowHtml(g)).join('')
-        + (!archived && l && !l.expired && free.length ? `<div class="row2"><select>${free.map(x => `<option value="${esc(x.id)}" ${pv.website === handle && pv.workspace === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
-          + `<input type="text" placeholder="What runs there use it for" style="flex:1"><button class="btn" data-act="grant-ask" data-id="${esc(handle)}">Ask to use</button></div>` : '') + '</div></details>';
-    }).join('');
+  h += line('Websites', sites.length ? `${signed} of ${sites.length} signed in` : me.browsers ? 'none configured yet — propose a website or ask an admin to add one' : 'not set up on this server: website logins need the browser service (docs/system.md, Websites)', sites.length || me.browsers ? show('web') : '', ` <span class="info"><button type="button" class="quiet" data-act="info" aria-label="About website logins" aria-describedby="websites-info" popovertarget="websites-info">ⓘ</button><span class="about" role="note" tabindex="0" id="websites-info" popover><span>Sign in yourself, in a browser shown here. Your login is what that browser keeps, its cookies, never your password; a run's browser starts from it and brings it back refreshed. Runs reach only its address's host and the others the server allows, but there they can do whatever you can, including submitting and approving. Each run's log counts its writes. Where a site's sign-in needs a token, give it in the box under its name: it goes only to that sign-in, never to a run's browser, and is kept, sealed, for the next.</span><span>A run uses your login only in a workspace whose owners approved it: once signed in, ask to use it there, saying what for. In a workspace you own, it's approved as you ask. Until one approves it, your login is signed out a week after you signed in.</span></span></span>`, 'data-web-line-sub');
+  if ((sites.length || me.browsers) && shown('web')) {
+    const reqHost = u => { try { return new URL(u).hostname; } catch { return u; } };
+    const reqRowsHtml = [
+      ...pendingWebReqs.map(r => `<div class="website-req" data-webreq="${esc(r.id)}" style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--rule)"><span style="flex:1;min-width:0"><b>${esc(r.slug)}</b> <span class="sub">${esc(reqHost(r.url))} · Pending admin endorsement${r.description ? ` · ${esc(r.description)}` : ''}</span></span><button class="quiet" data-act="webreq-withdraw" data-id="${esc(r.id)}">Withdraw</button></div>`),
+      ...declinedWebReqs.map(r => `<div class="website-req" data-webreq="${esc(r.id)}" style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--rule)"><span style="flex:1;min-width:0"><b>${esc(r.slug)}</b> <span class="sub">${esc(reqHost(r.url))} · Declined${r.note ? ` · ${esc(r.note)}` : ''}</span></span><button class="quiet" data-act="webreq-withdraw" data-id="${esc(r.id)}">Dismiss</button></div>`),
+    ].join('');
+    h += `<div id="web-mine-list">${mineSites.map(entry => websiteRowHtml(entry, false)).join('')}</div>`;
+    h += `<div id="web-requests">${reqRowsHtml}</div>`;
+    if (availableSites.length || me.browsers) {
+      const filterText = pv.webFilter ?? '';
+      const { filtered, html: availHtml } = availableWebsitesRender(s, filterText);
+      const moreOpen = shown('web:more') || !mineSites.length;
+      const prominentPropose = Boolean(filterText.trim() && !filtered.length);
+      h += `<details class="website-more" data-shown="web:more" style="border-bottom:1px solid var(--rule);padding:4px 0" ${moreOpen ? 'open' : ''}><summary style="padding:6px 0;cursor:pointer">Sign in to another website… <span class="sub" data-web-more-count>${availableSites.length} in this deployment</span></summary><div style="display:grid;gap:6px;padding:6px 0 8px 12px">`
+        + (availableSites.length ? `<input type="search" id="web-filter" value="${esc(filterText)}" placeholder="Filter by name, host, or description…" autocomplete="off" spellcheck="false" style="width:100%;font:inherit;padding:6px 8px;border:1px solid var(--rule-2);border-radius:var(--r1);background:var(--sheet);color:var(--ink)">` : '')
+        + `<div id="web-avail-list">${availHtml}</div>`
+        + (me.browsers ? `<div class="row2" style="margin-top:4px;align-items:center"><span class="sub">Can't find it?</span><button class="btn${prominentPropose ? ' primary' : ''}" data-act="web-propose">Propose a website…</button></div>` : '')
+        + `</div></details>`;
+    }
+  }
   if (me.can.includes('vpn')) {
     h += `<section class="vpn" aria-label="VPN trial"><h3>VPN · Trial</h3><div class="sub">Connect to reach websites on the client's network. Only your websites set to use that VPN go through it.</div>`;
     if (s.vpn.error === undefined) h += s.vpn.rows.map(v => `<div class="vpn-row" data-vpn="${esc(v.name)}"><span><b>${esc(v.name)}</b><span class="sub">${esc(v.gateway)}</span><span class="sub">${v.connected ? `Connected since ${esc(when(v.since))}` : 'Disconnected'}${v.error ? ` · ${esc(v.error)}` : ''}</span></span>`
@@ -1809,6 +1919,14 @@ function waiting() {
     }
   }
   for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) out.push(grantHtml(g, 'wt'));
+  if (me?.role === 'admin') {
+    for (const r of (me.websiteRequests ?? []).filter(x => x.state === 'pending')) {
+      const host = URL.parse(r.url)?.hostname ?? r.url;
+      out.push(`<div class="wt" data-webreq="${esc(r.id)}">${person(r.by)} proposes website <b>${esc(r.slug)}</b> (${esc(host)})${r.description ? ` — ${esc(r.description)}` : ''}`
+        + ` <button class="btn" data-act="webreq-endorse" data-id="${esc(r.id)}">Endorse\u2026</button>`
+        + `<button class="btn" data-act="webreq-decline" data-id="${esc(r.id)}">Decline</button></div>`);
+    }
+  }
   out.push(...expired.map(l => `<div class="wt">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}. ${signInHtml(l.id, l.name, 'waiting')}</div>`));
   const actionable = out.length, fyi = openNotices.length + settledNotices.length;
   const settledHtml = settledNotices.length ? `<div class="wt-head"><span class="sub">Settled notes (${settledNotices.length})</span><button class="quiet" data-act="note-dismiss-all">Dismiss all</button></div>` + settledNotices.join('') : '';
@@ -1833,7 +1951,7 @@ async function openLogins(savedSignIn, website) {
   if (n !== accountOpens || pv !== before || pv?.saving && pv !== savedSignIn || website && !sites[website] && !Object.values(sites).some(w => w.handle === website)) return;
   const logins = applyLogins(mine);
   const shown = pv?.shown ?? ((me.browsers || Object.keys(sites).length) ? ['web'] : []);
-  pv = { title: 'Logins', shown, back: pv?.back, website: pv?.website, workspace: pv?.workspace, settings: { kind: 'logins', logins, connections, grants, sites, vpn } };
+  pv = { title: 'Logins', shown, back: pv?.back, website: pv?.website, workspace: pv?.workspace, webFilter: pv?.webFilter ?? '', settings: { kind: 'logins', logins, connections, grants, sites, vpn } };
   if (pv.back) pv.back.settings.logins = logins;
   renderPv();
   return pv;
@@ -2533,13 +2651,25 @@ async function onAct(act, el) {
     const setup = await openLogins(undefined, siteId);
     if (!setup) return;
     if (back) {
+      const sitesObj = setup.settings.sites ?? {};
+      const hit = siteId
+        ? (Object.entries(sitesObj).find(([, w]) => w.handle === siteId) ?? Object.entries(sitesObj).find(([k, w]) => k === siteId || (w.handle ?? k) === siteId))
+        : undefined;
+      const rowKey = hit ? hit[0] : siteId;
       Object.assign(setup, {
         back,
-        ...(siteId ? { website: siteId, workspace: el.dataset.ws, shown: ['web', `web:${siteId}`] } : {}),
+        ...(siteId ? { website: siteId, workspace: el.dataset.ws, shown: ['web', `web:${rowKey}`] } : {}),
       });
       if (back.settings?.logins) back.settings.logins = setup.settings.logins;
       renderPv();
       if (siteId) $('#pv details[open].website')?.scrollIntoView({ block: 'nearest' });
+    } else if (siteId) {
+      const sitesObj = setup.settings.sites ?? {};
+      const hit = Object.entries(sitesObj).find(([, w]) => w.handle === siteId) ?? Object.entries(sitesObj).find(([k, w]) => k === siteId || (w.handle ?? k) === siteId);
+      const rowKey = hit ? hit[0] : siteId;
+      Object.assign(setup, { website: siteId, workspace: el.dataset.ws, shown: ['web', `web:${rowKey}`] });
+      renderPv();
+      $('#pv details[open].website')?.scrollIntoView({ block: 'nearest' });
     }
   }
   if (act === 'guide') { pv = { title: 'User guide', guide: true }; renderPv(); }
@@ -2757,6 +2887,167 @@ async function onAct(act, el) {
     }
     await refresh();
   }
+  if (act === 'web-propose') {
+    const sitesObj = pv?.settings?.sites ?? {};
+    const normPath = p => (p.replace(/\/+$/, '') || '/');
+    const findRowKey = slug => {
+      const entries = Object.entries(sitesObj);
+      const canon = entries.find(([k, w]) => (w.catalogSite ?? k) === slug && (!w.handle || w.handle === slug));
+      const any = canon ?? entries.find(([k, w]) => k === slug || (w.catalogSite ?? k) === slug);
+      return any ? any[0] : slug;
+    };
+    const activeByOrigin = origin => {
+      const bySlug = new Map();
+      for (const [k, w] of Object.entries(sitesObj)) {
+        if (!w || w.status === 'archived' || !w.url) continue;
+        const p = URL.parse(w.url);
+        if (!p || p.origin.toLowerCase() !== origin.toLowerCase()) continue;
+        const slug = w.catalogSite ?? k;
+        if (!bySlug.has(slug) || !w.handle || w.handle === slug) {
+          bySlug.set(slug, { slug, url: w.url, description: w.description ?? '', rowKey: k });
+        }
+      }
+      return [...bySlug.values()];
+    };
+    const renderPropMatch = (matches, enteredUrl) => {
+      const box = $('#prop-match');
+      if (!box) return;
+      if (!matches.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
+      const entered = /^https:\/\/[^/]/.test(enteredUrl) ? URL.parse(enteredUrl) : null;
+      const enteredPath = entered ? normPath(entered.pathname) : null;
+      const exact = enteredPath !== null && matches.some(m => {
+        const mp = URL.parse(m.url);
+        return mp && normPath(mp.pathname) === enteredPath;
+      });
+      const prevChecked = Boolean($('#prop-allow-same-origin')?.checked);
+      box.style.display = 'grid';
+      box.style.gap = '6px';
+      box.innerHTML = matches.map(m =>
+        `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="flex:1;min-width:0">Already in this deployment as <b>${esc(m.slug)}</b> (${esc(m.url)})${m.description ? ` — ${esc(m.description)}` : ''}</span>`
+        + `<button type="button" class="btn" data-prop-open="${esc(m.rowKey)}">Open ${esc(m.slug)}</button></div>`
+      ).join('') + (!exact
+        ? `<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="prop-allow-same-origin"${prevChecked ? ' checked' : ''}> Different app path on this host — request separate website</label>`
+        : '');
+    };
+    const pending = ask({
+      title: 'Propose a website',
+      text: 'Admins review website requests before adding them to this deployment.',
+      html: `<label style="display:grid;gap:4px"><span class="sub">Starting URL (https://...)</span><input type="url" id="prop-url" placeholder="https://portal.example.com/" required autocomplete="off"></label>`
+        + `<div id="prop-match" class="sub" style="display:none;padding:8px;border:1px solid var(--rule-2);border-radius:var(--r1);background:var(--paper)"></div>`
+        + `<label style="display:grid;gap:4px"><span class="sub">Suggested name (optional)</span><input type="text" id="prop-slug" placeholder="e.g. billing-portal" autocomplete="off"></label>`
+        + `<label style="display:grid;gap:4px"><span class="sub">What runs use it for</span><input type="text" id="prop-desc" placeholder="e.g. Download weekly statements" autocomplete="off"></label>`,
+      ok: 'Propose website',
+      act: async () => {
+        const url = $('#prop-url').value.trim();
+        const slug = $('#prop-slug').value.trim();
+        const description = $('#prop-desc').value.trim();
+        const allowSameOrigin = Boolean($('#prop-allow-same-origin')?.checked);
+        try {
+          return await api('/website-requests', {
+            method: 'POST',
+            body: JSON.stringify({ url, ...(slug && { slug }), description, ...(allowSameOrigin && { allowSameOrigin: true }) }),
+          });
+        } catch (err) {
+          if (err?.cause === 409) {
+            try {
+              const parsed = JSON.parse(err.message);
+              if (Array.isArray(parsed?.existing) && parsed.existing.length) {
+                renderPropMatch(parsed.existing.map(x => ({ ...x, rowKey: findRowKey(x.slug) })), url);
+              }
+              if (parsed?.error) throw new Error(parsed.error, { cause: 409 });
+            } catch (inner) {
+              if (inner?.cause === 409) throw inner;
+            }
+          }
+          throw err;
+        }
+      },
+    });
+    const urlInput = $('#prop-url');
+    const matchBox = $('#prop-match');
+    if (urlInput) {
+      urlInput.addEventListener('input', () => {
+        const raw = urlInput.value.trim();
+        const u = /^https:\/\/[^/]/.test(raw) ? URL.parse(raw) : null;
+        renderPropMatch(u ? activeByOrigin(u.origin) : [], raw);
+      });
+      urlInput.focus();
+    }
+    if (matchBox) {
+      matchBox.addEventListener('click', ev => {
+        const btn = ev.target.closest('[data-prop-open]');
+        if (!btn) return;
+        const rowKey = btn.dataset.propOpen;
+        $('#ask').close();
+        if (pv?.settings?.kind === 'logins') {
+          pv.shown = [...new Set([...(pv.shown ?? []), 'web', `web:${rowKey}`])];
+          renderPv();
+          $(`#pv details[data-shown="${CSS.escape(`web:${rowKey}`)}"]`)?.scrollIntoView({ block: 'nearest' });
+        }
+      });
+    }
+    if (await pending) {
+      toast('Website request sent to admins', 'ok');
+      await refresh();
+      if (pv?.settings?.kind === 'logins') await openLogins();
+    }
+  }
+  if (act === 'webreq-withdraw') {
+    await api(`/website-requests/${enc(el.dataset.id)}`, { method: 'DELETE' });
+    await refresh();
+    if (pv?.settings?.kind === 'logins') await openLogins();
+  }
+  if (act === 'webreq-endorse') {
+    const req = (me.websiteRequests ?? []).find(x => x.id === el.dataset.id);
+    if (!req) return;
+    const packs = Array.isArray(me.hostPacks) && me.hostPacks.length ? me.hostPacks : ['entra-sso', 'office-cdn', 'google-fonts', 'oracle-sso'];
+    if (await ask({
+      title: `Endorse website: ${req.slug}`,
+      text: `Proposed by ${nameOf(req.by)} (${req.by}). Review and adjust before adding to this deployment.`,
+      html: `<label style="display:grid;gap:4px"><span class="sub">Name</span><input type="text" id="end-name" value="${esc(req.slug)}" required autocomplete="off"></label>`
+        + `<label style="display:grid;gap:4px"><span class="sub">Starting URL</span><input type="url" id="end-url" value="${esc(req.url)}" required autocomplete="off"></label>`
+        + `<label style="display:grid;gap:4px"><span class="sub">Description</span><input type="text" id="end-desc" value="${esc(req.description ?? '')}" autocomplete="off"></label>`
+        + `<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="end-writeback" checked> Writeback (save refreshed cookies back after runs)</label>`
+        + `<fieldset style="border:1px solid var(--rule);border-radius:var(--r1);padding:8px 10px;display:grid;gap:4px"><legend class="sub">Host packs</legend>`
+        + packs.map(p => `<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" class="end-pack" value="${esc(p)}"> ${esc(p)}</label>`).join('')
+        + `</fieldset>`,
+      ok: 'Endorse & add website',
+      act: () => {
+        const selectedPacks = [...document.querySelectorAll('#ask input.end-pack:checked')].map(i => i.value);
+        return api(`/website-requests/${enc(req.id)}/endorse`, {
+          method: 'POST',
+          body: JSON.stringify({
+            name: $('#end-name').value.trim(),
+            url: $('#end-url').value.trim(),
+            description: $('#end-desc').value.trim(),
+            writeback: $('#end-writeback').checked,
+            ...(selectedPacks.length ? { packs: selectedPacks } : {}),
+          }),
+        });
+      },
+    })) {
+      toast('Website endorsed and added to deployment', 'ok');
+      await refresh();
+    }
+  }
+  if (act === 'webreq-decline') {
+    const req = (me.websiteRequests ?? []).find(x => x.id === el.dataset.id);
+    if (!req) return;
+    if (await ask({
+      title: `Decline website request: ${req.slug}`,
+      text: `Proposed by ${nameOf(req.by)} (${req.url}). Optionally add a note for the requester.`,
+      html: `<label style="display:grid;gap:4px"><span class="sub">Reason (optional)</span><input type="text" id="dec-note" placeholder="e.g. Already covered by another site" autocomplete="off"></label>`,
+      ok: 'Decline',
+      kind: 'danger',
+      act: () => api(`/website-requests/${enc(req.id)}/decline`, {
+        method: 'POST',
+        body: JSON.stringify({ note: $('#dec-note').value.trim() }),
+      }),
+    })) {
+      toast('Website request declined', 'ok');
+      await refresh();
+    }
+  }
   if (act === 'new-workspace') {
     const made = await ask({ title: 'New workspace', text: 'Such as a client. You become its owner.', value: '', placeholder: 'Name', ok: 'Make workspace', act: name => api('/api/workspaces', { method: 'POST', body: JSON.stringify({ name }) }) });
     if (made) go(made.id);
@@ -2797,6 +3088,16 @@ $('#pv').addEventListener('input', e => {
     pv.browserAudit.q = e.target.value;
     const list = $('#ba-list');
     if (list) put(list, browserAuditRowsHtml(pv.browserAudit));
+  }
+  if (e.target.id === 'web-filter' && pv?.settings?.kind === 'logins') {
+    pv.webFilter = e.target.value;
+    const list = $('#web-avail-list');
+    if (list) {
+      const { filtered, html } = availableWebsitesRender(pv.settings, pv.webFilter);
+      put(list, html);
+      const btn = $('#pv [data-act="web-propose"]');
+      if (btn) btn.classList.toggle('primary', !filtered.length && Boolean(pv.webFilter.trim()));
+    }
   }
 });
 $('#pv').addEventListener('cancel', e => { e.preventDefault(); closePv(true); });

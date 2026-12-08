@@ -23,7 +23,7 @@ import { addInternalHost, answered as callsAnswered, byLogin, call, configureExe
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addCatalogHost, addCatalogSite, Browsers, cancelUnpermittedKeepAlives, catalogView, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage } from './browsers.ts';
+import { addCatalogHost, addCatalogSite, Browsers, cancelUnpermittedKeepAlives, catalogView, declineWebsiteRequest, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, endorseWebsiteRequest, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, proposeWebsiteRequest, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage, visibleWebsiteRequests, WebsiteRequestConflictError, withdrawWebsiteRequest } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, endAllVpnSignIns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -2473,6 +2473,8 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       const creditErr = !verifyOnly && me.role === 'admin' ? (k?.credit_error ?? openrouterCreditError()) : null;
       send(res, 200, {
         ...me, names: names(me), browsers: !!process.env.RF_BROWSER_URL, brand: { text: text || null, logo: !!logo }, guide: existsSync(guide()), themeLogo: !!themeLogo, can: CAPS.filter(c => can(me, c)), version, draining: updating(), ...(verifyOnly && { verifyOnly: true }),
+        websiteRequests: visibleWebsiteRequests(me),
+        hostPacks: Object.keys(hostPacksView()),
         ...(k?.low_credit && { low_credit: { remaining: k.remaining!, limit: k.limit, usage: k.usage, reset: k.reset, key: k.key } }),
         ...(creditErr && { credit_error: creditErr }),
       });
@@ -2746,6 +2748,27 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       removeHostPack(me, decodeURIComponent(url.pathname.split('/')[2]));
       send(res, 200, 'ok');
     }
+    // Website proposals (.rf/website-requests.json): users propose websites for deployment catalog; admins endorse or decline.
+    else if (url.pathname === '/website-requests' && req.method === 'GET') {
+      send(res, 200, visibleWebsiteRequests(me));
+    }
+    else if (url.pathname === '/website-requests' && req.method === 'POST') {
+      const data = await json(req);
+      send(res, 200, await proposeWebsiteRequest(me, data, () => recheckRequest(req)));
+    }
+    else if (/^\/website-requests\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
+      send(res, 200, withdrawWebsiteRequest(me, decodeURIComponent(url.pathname.split('/')[2])));
+    }
+    else if (/^\/website-requests\/[^/]+\/endorse$/.test(url.pathname) && req.method === 'POST') {
+      const data = await json(req);
+      send(res, 200, await endorseWebsiteRequest(me, decodeURIComponent(url.pathname.split('/')[2]), data, () => recheckRequest(req)));
+    }
+    else if (/^\/website-requests\/[^/]+\/decline$/.test(url.pathname) && req.method === 'POST') {
+      const data = await json(req);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new HttpError(400, 'request body must be a JSON object');
+      if (data.note !== undefined && typeof data.note !== 'string') throw new HttpError(400, 'note: text');
+      send(res, 200, declineWebsiteRequest(me, decodeURIComponent(url.pathname.split('/')[2]), data.note ?? ''));
+    }
     // Active deployment websites + any custom/archived login handles the person holds.
     else if (url.pathname === '/logins/sites' && req.method === 'GET') {
       const person = url.searchParams.get('person') ?? me.email;
@@ -2840,6 +2863,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else throw new HttpError(404, 'not found');
   } catch (err) {
     if (res.headersSent) res.destroy();
+    else if (err instanceof WebsiteRequestConflictError) send(res, err.status, { error: err.message, existing: err.existing, exactMatch: err.exactMatch });
     else send(res, err instanceof HttpError ? err.status : 500, (err as Error).message);
   }
 });

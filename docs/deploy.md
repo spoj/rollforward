@@ -9,7 +9,7 @@ rollforward runs on one host and the browser service ([spoj/rollforward-browser]
   - **browser:** 4 vCPUs, 8 GB and 50 GB: a browser is capped at 2 GB, and idles at about 0.2 GB.
 - **A DNS name and a TLS certificate** for rollforward, or a place behind the company's reverse proxy.
 - **Routes out of the rollforward host:**
-  - the model's API (`openrouter.ai`), for runs and website checks, and Exa's (`api.exa.ai`), for runs' web search and the website check's web-search tool;
+  - the model's API (`openrouter.ai`), for runs, and Exa's (`api.exa.ai`), for runs' web search;
   - Microsoft (`login.microsoftonline.com` and `graph.microsoft.com`);
   - the package registries and GitHub that runs install from (`rf egress add HOST` adds hosts);
   - the browser host's port, and, for the VPN trial, this deployment's tunnel API.
@@ -19,12 +19,12 @@ rollforward runs on one host and the browser service ([spoj/rollforward-browser]
   - the websites people sign in to, such as the ERP and the portals, and their sign-on and page dependencies; for the VPN trial, the public gateways' SAML sign-in pages and the tunnel service's proxy;
   - `raw.githubusercontent.com` over HTTPS for the default threat blocklist, or the hosts of the URLs set in `BROWSER_BLOCKLISTS`. This blocklist fetch is browser host → GitHub raw; it does not use rollforward's run egress permissions.
 - **An app registered in Entra ID** ([system.md](system.md), Access), with an admin's consent to its delegated Graph permissions.
-- **A model API key** for OpenRouter, also used to profile websites and check their hosts, and one for Exa if runs and the website check are to search the web.
+- **A model API key** for OpenRouter, and one for Exa if runs are to search the web.
 - **Deployment services,** if needed: run each beside the server on a private, firewalled HTTP link, then `rf connection set NAME service --url http://HOST:PORT --paths 'AP/,GL/2026/' --key KEY`; its bearer key and streaming HTTP contract are in [system.md](system.md#connections).
 
 ## The browser host
 
-1. Give the service a user of its own, with lingering on (`loginctl enable-linger USER`), and install Node 26 and rootless podman. Then follow its README's Run, as a systemd user service. Website sign-ins and checks need a release with open sign-in sessions, `except` and `GET /blocked`: update the browser service before rollforward.
+1. Give the service a user of its own, with lingering on (`loginctl enable-linger USER`), and install Node 26 and rootless podman. Then follow its README's Run, as a systemd user service. Website sign-ins and admin host probes need `rollforward-browser >= v0.4.0` (open sign-in sessions, ceiling enforcement, `POST /v4/sessions`, `except`, `GET /capabilities` and `GET /blocked`): update the browser service before rollforward.
 2. Follow its README's "On a host of its own":
    - `BROWSER_HOST` is the host's private address;
    - a firewall lets only the rollforward host reach `BROWSER_PORT`;
@@ -52,7 +52,7 @@ Run the image under podman, as a systemd service. The image is the agent image, 
 1. Give the service a user of its own, with lingering on, and install rootless podman. Check out a tagged commit of this repo, and build the agent image, then the server's on it: `podman build -t rollforward-agent agent && podman build -t rollforward .`.
 2. Make an empty data folder, `~/rollforward-data`.
 3. Write `~/.config/rollforward.env` with:
-   - `OPENROUTER_API_KEY`, and, optionally, `OPENROUTER_FALLBACK_KEY`, a second OpenRouter key calls go with while the first has under `RF_KEY_SWITCH_USD` (50) left (docs/system.md, Keys), `EXA_API_KEY` for runs' and website checks' web search (without it, website checks run without search), and `RF_LOW_CREDIT_USD` only to change the $50 low-credit warning threshold (or 10% of the key's limit) shown to admins;
+   - `OPENROUTER_API_KEY`, and, optionally, `OPENROUTER_FALLBACK_KEY`, a second OpenRouter key calls go with while the first has under `RF_KEY_SWITCH_USD` (50) left (docs/system.md, Keys), `EXA_API_KEY` for runs' web search, and `RF_LOW_CREDIT_USD` only to change the $50 low-credit warning threshold (or 10% of the key's limit) shown to admins;
    - the `RF_OIDC_*` lines and `RF_PUBLIC_URL` ([system.md](system.md), Access);
    - `RF_ADMINS`, the first admins;
    - `RF_BROWSER_URL` and this server's `RF_BROWSER_KEY`, matching the browser service's `BROWSER_KEY` or one entry in its `BROWSER_KEYS`;
@@ -123,6 +123,64 @@ Run the image under podman, as a systemd service. The image is the agent image, 
   The updater loads the same `rollforward.env` as the server so `RF_DRAIN_MIN` agrees. Existing updater units, including production's, need the `--env-file` argument above and `systemctl --user daemon-reload` before changing that limit; a checkout update alone does not change a unit. With neither configured, both default to 15 minutes.
 
   Then `systemctl --user enable --now rollforward-update.timer`; `journalctl --user -u rollforward-update` shows what it did. It restarts the server as above; `OnCalendar=*-*-* 02:00` in place of the two lines above updates at night only.
+
+## Upgrading to v0.15.1 (Manual)
+
+`v0.15.1` is a `Manual:` release: it replaces per-person `people/*/websites.json` definitions and LLM host-vetting with an admin-managed deployment website catalog (`.rf/websites.json`), reusable host packs (`.rf/host-packs.json`), deployment disallow ceiling rules (`.rf/disallow.json`), user website proposals (`.rf/website-requests.json`), `login.site` / `login.legacyHeader` bindings, and `grant.catalogSite` bindings. Because the tag carries a `Manual:` line, automatic updates pause until an operator performs this offline cutover.
+
+### Pre-cutover checks (while v0.14.x is running)
+
+1. **Upgrade and verify `rollforward-browser >= v0.4.0` first:**
+   - From the rollforward host, verify `/capabilities` reports `auditV2 >= 2`, `seal: true`, `ceiling: true`, and `sessionsV4: true`:
+
+         curl -fsS -H "authorization: Bearer $RF_BROWSER_KEY" "$RF_BROWSER_URL/capabilities"
+
+   - Do not cut over if `ceiling` or `sessionsV4` is absent or false: `v0.15.1` refuses to open website sign-in, probe, or VPN sessions until the browser service advertises both.
+2. **Check host disk headroom:** run `df -h` on the volume holding `DATA_ROOT` and your backup target so the stopped pre-cutover backup and migration writes cannot hit `ENOSPC`.
+3. **Stage `v0.15.1` and review your curated website plan:**
+   - Prepare the `v0.15.1` checkout and agent image (or container image) beside `v0.14.x`, keeping the `v0.14.x` checkout intact for rollback.
+   - Prepare a reviewed `curated-plan.json` (version `1` schema with `sites` and `recordMappings`, keeping `allowUnmapped: false` and `allowOriginChange: false` globally) consolidating drifted personal URLs, removing overbroad wildcards, and applying host packs (`entra-sso`, `office-cdn`, `google-fonts`, `oracle-sso`, or custom `hostPacks`).
+
+### Offline stopped-data migration
+
+1. **Pause updates, drain, and stop `v0.14.x`:**
+   - Disable the updater timer and stop any running update job:
+
+         systemctl --user disable --now rollforward-update.timer
+         systemctl --user stop rollforward-update.service
+
+   - Drain the server (`SIGUSR2` → wait for `GET /drained` to return 200), then stop `rollforward`. Verify zero active server or updater processes remain (`server.pid` exited) before continuing; `scripts/migrate-websites.ts --apply` refuses to run while a live `server.pid` is present.
+2. **Take a consistent stopped backup of `DATA_ROOT`:**
+   - Back up the stopped `DATA_ROOT` (including `.rf/`, `people/`, `series/`, `session.key`, and `seal.key`) to a separate directory or archive before modifying anything. Keep this snapshot untouched for rollback.
+3. **Run the curated dry-run preflight:**
+
+       node scripts/migrate-websites.ts "$DATA_ROOT" --curated curated-plan.json --dry-run
+
+   - Dry-run validates every curated slug, URL, host pattern, host pack, and mapping rule without writing any file, and checks every active series `web:<handle>` selection against `logins.json`, approved workspace grants, and non-empty `.sealed` files (0 `series.json` edits and 0 AES-GCM re-seals).
+   - **Fail-closed drift guard:** if any personal record in `people/*/websites.json`, any live `approved`/`pending` grant, or any active series `web:<handle>` does not resolve through `recordMappings` (for example, a user added a new website between planning and cutover), `--dry-run` exits non-zero and names every unmapped entry. Update `curated-plan.json` and re-run `--dry-run` until it exits `0` with `0` errors.
+4. **Apply the curated migration:**
+
+       node scripts/migrate-websites.ts "$DATA_ROOT" --curated curated-plan.json --apply
+
+   - Writes follow the crash-safe atomic order (`.rf/grants.json` → `.rf/people/*/logins.json` → `.rf/host-packs.json` → `.rf/websites.json` last, via `.tmp` + `fsync` + rename under an exclusive `.rf/migrate-websites.lock`). Existing `people/*/websites.json` files are left untouched.
+   - Re-running `--apply` after an interruption completes remaining files without `--force`; re-running after completion reports `ALREADY COMPLETE`.
+5. **Read-only smoke check with `--verify-only`:**
+   - Start `v0.15.1` on loopback with `--verify-only` appended after the port (with the same keys and environment):
+
+         node --env-file="$HOME/.config/rollforward.env" src/server.ts "$DATA_ROOT" 8780 --verify-only
+
+   - Using an existing authenticated token, verify `GET /me` (`version: "v0.15.1"`, `verifyOnly: true`, expected `hostPacks`), `GET /api/status` (`running: []`), `GET /api` (all active series present), and `GET /logins` (stamped `site` bindings). Note that `--verify-only` answers `503` to writes and to `/websites`, `/grants`, and `/logins/sites` so no live mutation or integration call can occur.
+6. **Start `v0.15.1` and re-enable updates:**
+   - Stop the `--verify-only` process, point `rollforward` at the `v0.15.1` checkout without `--verify-only`, and start `rollforward`.
+   - Verify `GET /me` (without `verifyOnly`), `GET /websites`, `GET /grants`, and `GET /logins/sites?person=...` on representative users, plus a live page load under **Logins → Websites**.
+   - Re-enable the updater timer: `systemctl --user enable --now rollforward-update.timer`.
+   - After activation is verified, promote the matching `@rfany/rf` CLI release to `latest` from an authenticated npm workstation if needed.
+
+### Rolling back from v0.15.1
+
+- Stop `rollforward-update.timer` and stop `rollforward`.
+- If rolling back **before** `v0.15.1` accepted live writes (for example, after a failed `--verify-only` check), restore the stopped pre-cutover snapshot (or remove `.rf/websites.json` and `.rf/host-packs.json` and restore `.rf/grants.json` and `.rf/people/*/logins.json` from the backup; untouched `people/*/websites.json` remains intact) and start `v0.14.x`.
+- If rolling back **after** `v0.15.1` accepted live writes, preserve the `v0.15.1` data directory for inspection and restore the **full** stopped pre-cutover backup (`.rf/`, `people/`, `series/`, and keys) before starting `v0.14.x`. Do not point `v0.14.x` at a post-write `v0.15.1` data root without restoring the backup.
 
 ## Upgrading to v0.13.0 (Manual)
 
@@ -226,7 +284,7 @@ The admin skill shell also requires explicit selection: `node --env-file=.env sr
 ## After updating past v0.3.19
 
 - **Rotate** `OPENROUTER_API_KEY`, `OPENROUTER_FALLBACK_KEY`, `RF_BROWSER_KEY`, with the browser service's matching `BROWSER_KEY` or `BROWSER_KEYS` entry, and `RF_OIDC_CLIENT_SECRET`: before it, a run could read them in the server's environment, at `/proc/1/environ` in its sandbox.
-- **`EXA_API_KEY` is optional:** without it, website checks run without search.
+- **`EXA_API_KEY` is optional:** without it, runs omit Exa web search.
 
 ## Rolling back
 
@@ -245,6 +303,6 @@ Going back to a version from before service connections, deleting instances, and
 2. From the rollforward host, `curl -fsS -H "authorization: Bearer $RF_BROWSER_KEY" "$RF_BROWSER_URL/sessions"` answers `[]`, and `curl -fsS -H "authorization: Bearer $RF_BROWSER_KEY" "$RF_BROWSER_URL/blocked?host=example.com"` answers a host-to-boolean map, not 503.
 3. Sign in at `RF_PUBLIC_URL` as one of `RF_ADMINS`, and make a workspace. With its +, start a task with an explicit credential selection and comment "Reply OK". This makes a paid model call.
 4. Under Logins, Connect Microsoft 365.
-5. Under Logins, Websites, add a website by its name and address, sign in before the countdown ends, and save the login. The server checks the website and its hosts; no one is asked to approve hosts during sign-in. A directly reached internal primary host must first be allowed by an admin ([system.md](system.md), Hosts).
-6. Ask to use that account in the workspace: as yours, it's approved at once. Have someone who doesn't own it ask there too, and under Waiting on you check whose account it is, its purpose, flags and any client-VPN disclosure, then approve its use, not its hosts. General-purpose or high-risk websites need an admin. A failed website check is shown as an error and retried when the person asks to use it or a run encounters hosts to check; it never opens unchecked hosts.
+5. Add a deployment website to the catalog as an admin (`POST /websites` or `rf site add`, with any needed host packs or explicit hosts; a directly reached internal host must first be allowed by an admin, [system.md](system.md), Hosts). Under Logins, Websites, sign in to that website before the countdown ends and save the login.
+6. Ask to use that account in the workspace: as yours, it's approved at once. Have someone who doesn't own it ask there too, and under Waiting on you check whose account it is and any client-VPN disclosure, then approve its use. Runs stay bounded to the catalog website's configured hosts and deployment disallow ceiling.
 7. For the VPN trial, explicitly grant yourself `vpn`, add a definition with `rf vpn add NAME fortinet HOST:PORT`, with `--servercert pin-sha256:HASH` where the gateway's certificate isn't publicly trusted, as a refused Connect's error names it, connect under Logins, VPN · Trial, and set your website with `rf site set SITE --via NAME`. Without a live tunnel its browser must ask you to connect first, not go direct. Confirm a person without the capability, even an admin, has no VPN controls and gets 404 from `/vpns`.

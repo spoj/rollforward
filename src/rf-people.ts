@@ -81,6 +81,10 @@ rf site ask NAME WORKSPACE REASON to use your login to NAME in WORKSPACE's runs,
                                   or denies; asked by someone who may approve it, an owner or an admin, it's approved at once; a
                                   login no approved grant uses is signed out a week after sign-in, and once you have no grant
                                   to it pending or approved
+rf site request URL [--name SLUG] [--description TEXT] [--allow-same-origin]
+                                  propose a website for admins to review and add to this deployment
+rf site requests [--json]         your website requests (and all pending requests for admins)
+rf site withdraw ID               withdraw a pending website request (or dismiss a decided notice)
 rf grants [WORKSPACE] [--json]    the grants to use websites, yours and those of the workspaces you own, with their states
 rf grant approve|deny ID [TEXT]   a request to use a website in a workspace you own, with TEXT for its asker
 rf grant revoke ID                a grant pending or approved, yours or in a workspace you own; its runs' browsers close
@@ -147,6 +151,9 @@ rf site hosts add|remove NAME HOST [--readonly] [--allow-internal]
                                   admins: add or remove an allowed host on a deployment website
 rf site probe NAME [--header VALUE]   admins: open an interactive discovery browser under the full ceiling (saves no cookies)
                                   and report contacted hosts and matching host packs
+rf site endorse ID [--name SLUG] [--url URL] [--description TEXT] [--packs p1,p2] [--hosts h1,h2] [--readonly-hosts h1,h2] [--header NAME] [--writeback false] [--keepalive PAGE] [--every 10m]${vpn ? ' [--via VPN]' : ''}
+                                  admins: endorse a pending website request and add it to .rf/websites.json
+rf site decline ID [NOTE]         admins: decline a pending website request, with an optional note for the requester
 rf packs [set NAME HOST... [--description TEXT] | remove NAME] [--json]
                                   reusable host packs (.rf/host-packs.json) referenced by deployment websites; admins edit
 rf egress [add|remove HOST]       the hosts runs may reach beyond package registries, GitHub and documentation sites, such as
@@ -288,7 +295,7 @@ if (cmd === 'comment' || cmd === 'settle') {
   const [, long, inline] = /^--([^=]+)(?:=([\s\S]*))?$/.exec(argv[i]) ?? [];
   const flag = argv[i] === '-n' ? 'dry-run' : argv[i] === '-d' ? 'delay' : long;
   if (!flag) args.push(argv[i]);
-  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled', 'allow-internal', 'readonly'].includes(flag)) {
+  else if (['wait', 'wake', 'output', 'delete', 'dry-run', 'force', 'json', 'failed', 'running', 'clear', 'follow', 'undo', 'by-amount', 'yes', 'mine', 'daily', 'all', 'az', 'dismiss-settled', 'allow-internal', 'readonly', 'allow-same-origin'].includes(flag)) {
     if (inline !== undefined) throw new Error(`--${flag} takes no value`);
     flags[flag] = true;
   } else {
@@ -714,6 +721,7 @@ if (cmd === 'login') {
     ...s.expired.filter(e => e.who === me.email).map(e => ({ kind: 'expired', login: e.login, holding: e.holding, text: `your ${e.login} login expired` })),
     ...all.filter(w => !w.archived).flatMap(w => w.series.filter(x => !x.archived).flatMap(x => x.instances.filter(i => i.recentOutcomes && i.owner === me.email).map(i => ({ kind: 'outcome', path: `${w.name}/${x.name}/${i.label}`, since: i.active, count: i.recentOutcomes, text: `${i.recentOutcomes} outcome${i.recentOutcomes === 1 ? '' : 's'} recorded` })))),
     ...all.filter(w => w.manage).flatMap(w => w.grants.filter(g => g.state === 'pending').map(g => ({ kind: 'grant', path: w.name, since: g.at, id: g.id, text: grantText(g) }))),
+    ...(me.role === 'admin' ? (me.websiteRequests ?? []).filter((r: any) => r.state === 'pending').map((r: any) => ({ kind: 'website-request', path: r.slug, since: r.at, id: r.id, text: `${r.by} proposes ${r.url}${r.description ? ` — ${r.description}` : ''}` })) : []),
   ];
   if (flags.json) console.log(JSON.stringify(rows, null, 1));
   else console.log(plain(rows.map(r => r.kind === 'open' || r.kind === 'settled'
@@ -1136,6 +1144,48 @@ else if (cmd === 'comment' && args.length < 2) {
     await api(`/host-packs/${encodeURIComponent(args[1])}`, { method: 'DELETE' });
     console.log(`removed pack ${args[1]}`);
   }
+} else if (cmd === 'site' && args[0] === 'request' && args.length === 2) {
+  const r = await (await post('/website-requests', {
+    url: args[1],
+    ...(flags.name !== undefined && { slug: flags.name }),
+    ...(flags.description !== undefined && { description: flags.description }),
+    ...(flags['allow-same-origin'] && { allowSameOrigin: true }),
+  })).json();
+  if (flags.json) console.log(JSON.stringify(r, null, 1));
+  else console.log(`requested ${r.slug} (${r.id}): pending admin endorsement`);
+} else if (cmd === 'site' && args[0] === 'requests' && args.length === 1) {
+  const all = await get('/website-requests');
+  if (flags.json) console.log(JSON.stringify(all, null, 1));
+  else if (!all.length) console.log('No website requests.');
+  else for (const r of all) {
+    console.log(plain(`${r.id}  ${r.state}  ${r.slug}  ${r.url}  by ${r.by}  ${when(r.at)}${r.description ? ` — ${r.description}` : ''}${r.catalogSite ? ` (added as ${r.catalogSite})` : ''}${r.note ? ` (note: ${r.note})` : ''}`));
+  }
+} else if (cmd === 'site' && args[0] === 'withdraw' && args.length === 2) {
+  await api(`/website-requests/${encodeURIComponent(args[1])}`, { method: 'DELETE' });
+  console.log(`withdrew ${args[1]}`);
+} else if (cmd === 'site' && args[0] === 'endorse' && args.length === 2) {
+  const splitCsv = (v: unknown) => typeof v === 'string' ? v.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+  const res = await (await post(`/website-requests/${encodeURIComponent(args[1])}/endorse`, {
+    ...(flags.name !== undefined && { name: flags.name }),
+    ...(flags.url !== undefined && { url: flags.url }),
+    ...(flags.description !== undefined && { description: flags.description }),
+    ...(flags.packs !== undefined && { packs: splitCsv(flags.packs) }),
+    ...(flags.hosts !== undefined && { hosts: splitCsv(flags.hosts) }),
+    ...(flags['readonly-hosts'] !== undefined && { readOnlyHosts: splitCsv(flags['readonly-hosts']) }),
+    ...(flags.header !== undefined && { header: flags.header }),
+    ...(flags.via !== undefined && { via: flags.via }),
+    ...(flags.writeback !== undefined && { writeback: flags.writeback }),
+    ...(flags.keepalive !== undefined && { keepalive: flags.keepalive }),
+    ...(flags.every !== undefined && { every: flags.every }),
+  })).json();
+  if (flags.json) console.log(JSON.stringify(res, null, 1));
+  else console.log(`endorsed ${args[1]} as ${res.site}`);
+} else if (cmd === 'site' && args[0] === 'decline' && [2, 3].includes(args.length)) {
+  const res = await (await post(`/website-requests/${encodeURIComponent(args[1])}/decline`, {
+    ...(args[2] !== undefined && { note: args[2] }),
+  })).json();
+  if (flags.json) console.log(JSON.stringify(res, null, 1));
+  else console.log(plain(`declined ${args[1]}${res.note ? `: ${res.note}` : ''}`));
 } else if (cmd === 'site' && args[0] === 'ask' && args.length === 4) {
   const { id, said } = await (await post('/grants', { site: args[1], workspace: (await workspaceNamed(args[2])).id, reason: args[3] })).json();
   console.log(`${said} Grant ${id}: ${grantText((await get('/grants')).find(g => g.id === id))}`);
