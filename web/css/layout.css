@@ -249,7 +249,10 @@ button.release:hover { text-decoration: underline; }
 .upop .quiet { margin-top: 8px; padding: 8px 0 2px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--red); }
 
 .main { grid-area: main; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
-.bar { display: flex; flex-direction: column; gap: 8px; padding: 12px 24px; border-bottom: 1px solid var(--rule); background: var(--sheet); }
+.bar { display: flex; flex-direction: column; gap: 8px; padding: 12px 24px; border-bottom: 1px solid var(--rule); background: var(--sheet); position: relative; }
+.bar.loading::after { content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: linear-gradient(90deg, transparent, var(--person), transparent); background-size: 50% 100%; animation: barload .9s ease-in-out infinite; pointer-events: none; }
+@keyframes barload { from { background-position: -100% 0; } to { background-position: 200% 0; } }
+.bar .nav-spin { margin-left: 8px; flex: none; align-self: center; }
 .bar-head { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
 .bar-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
 .bar-btns { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }

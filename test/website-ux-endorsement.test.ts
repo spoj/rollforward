@@ -636,12 +636,14 @@ test('Web UI: 3-layer Websites partition, live filter focus, propose modal dedup
   const filterInput = page.locator('#web-filter');
   await filterInput.focus();
   await page.keyboard.type('carrier');
+  await page.waitForFunction(() => document.querySelectorAll('#web-avail-list > details.website').length === 1);
   assert.equal(await page.evaluate(() => document.activeElement?.id), 'web-filter', 'filter input keeps focus while typing');
   const matchedKeys = await page.locator('#web-avail-list > details.website').evaluateAll(els => els.map(e => e.getAttribute('data-shown')));
   assert.deepEqual(matchedKeys, ['web:shipping'], 'filters by description');
 
   // Zero-match filter shows empty state and upgrades Propose a website... to .primary
   await filterInput.fill(`nomatch ${xss}`);
+  await page.waitForSelector('#web-avail-list [data-web-empty]');
   assert.equal(await page.locator('#web-avail-list [data-web-empty]').count(), 1);
   assert.equal(await page.locator('#pv [data-act=web-propose].primary').count(), 1);
   assert.equal(await page.evaluate(() => (window as any).__xss), undefined, 'zero XSS in empty filter state');

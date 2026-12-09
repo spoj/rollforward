@@ -15,7 +15,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -193,7 +193,7 @@ async function* capped(chunks: AsyncIterable<Buffer>) {
 
 function send(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'content-type': typeof data === 'string' ? 'text/plain; charset=utf-8' : 'application/json' });
-  res.end(typeof data === 'string' ? data : JSON.stringify(data, null, 1));
+  res.end(typeof data === 'string' ? data : JSON.stringify(data));
 }
 
 async function sendStream(stream: ReadStream, res: ServerResponse) {
@@ -220,7 +220,7 @@ async function agent(req: IncomingMessage, res: ServerResponse, url: URL) {
       return send(res, 200, check.inst ? check.inst.doc : { rev: 1, status: 'open', items: [], ...(check.label && { label: check.label }) });
     if (req.method === 'GET' && url.pathname === '/api/resolve') {
       const id = resolveFor(check, url.searchParams.get('path') ?? '');
-      return send(res, 200, { id, kind: tree().series[id] ? 'series' : 'instance' });
+      return send(res, 200, { id, kind: treeView().series[id] ? 'series' : 'instance' });
     }
     throw new HttpError(403, 'a wake check is read-only');
   }
@@ -313,9 +313,9 @@ function guard(before: string[], after: string[], force: unknown) {
 
 // The cached sidebar projection also depends on series authority, including consent additions that keep the same epoch.
 const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string }[]; owner: string; acted: string[]; cost: number; estimated: boolean; outcomes: number; otherOutcomes: string[] }>();
-function owner(inst: Instance) {
-  const r = ownerOf(inst), offers = logins(r.by).flatMap(l => l.offers);
-  return { ...r, name: usersView()[r.by]?.name ?? r.by, since: seriesSettings(inst.series()).since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
+function owner(inst: Instance, t?: Tree, settings?: SeriesSettings, us = usersView()) {
+  const s = settings ?? seriesSettings(inst.series()), r = ownerOf(inst, t, s), offers = logins(r.by).flatMap(l => l.offers);
+  return { ...r, name: us[r.by]?.name ?? r.by, since: s.since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
 }
 
 // Whom the page names: whoever has signed in, by their Entra name, as colleagues see each other in the directory; and the Entra
@@ -345,7 +345,18 @@ const settingsKey = (s: Readonly<SeriesSettings>) => { let k = settingsKeys.get(
 function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
   const email = me.email, by = settings.owner ?? '';
   const key = `${i.log.length}:${i.doc.rev}:${settingsKey(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
-  const news = i.log.findLast(e => e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)), s = seen(email);
+  const s = seen(email), last = i.log.at(-1), seenSeq = s.at[i.id] ?? 0;
+  let unread = false;
+  if (last && last.at > s.since && last.seq > seenSeq) {
+    for (let idx = i.log.length - 1; idx >= 0; idx--) {
+      const e = i.log[idx];
+      if (e.seq <= seenSeq) break;
+      if (e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)) {
+        unread = e.at > s.since;
+        break;
+      }
+    }
+  }
   let k = kept.get(i);
   if (k?.key !== key) {
     const out = i.outcomes();
@@ -358,7 +369,7 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), setti
   return {
     id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.get(i.seriesId)?.inst === i, queued: !!queued(i),
     asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost: k.cost, ...(k.estimated && { estimated: true }), active: k.active,
-    unread: !!news && news.at > s.since && news.seq > (s.at[i.id] ?? 0), outcomes: k.outcomes,
+    unread, outcomes: k.outcomes,
     // A deleted instance's hole: who deleted it, and when.
     deleted: i.hole ? { by: i.log[0].by, at: i.log[0].at } : null,
     // Outcomes recorded by someone other than the series owner surface in Waiting for a week.
@@ -391,8 +402,19 @@ function grouped(w8: Wakes8) {
   return g;
 }
 
-function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakesView()) {
-  const instById = new Map(labels(sid).map(l => [l.id, l.label])), byTarget = grouped(w8).byTarget;
+const EMPTY_SCHEDULE_REV = createHash('sha256').update('[]').digest('hex').slice(0, 16);
+
+function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakesView(), periods?: readonly Instance[]) {
+  const byTarget = grouped(w8).byTarget;
+  const insts = periods ?? labels(sid);
+  let hasAny = (byTarget.get(sid)?.length ?? 0) > 0;
+  if (!hasAny) {
+    for (const l of insts) {
+      if ((byTarget.get(l.id)?.length ?? 0) > 0) { hasAny = true; break; }
+    }
+  }
+  if (!hasAny) return { schedules: [], scheduleRevision: EMPTY_SCHEDULE_REV };
+  const instById = new Map(insts.map(l => [l.id, l.label]));
   const schedules = [sid, ...instById.keys()].flatMap(target => byTarget.get(target) ?? [])
     .filter(([, k]) => k.request === false)
     .sort(([a], [b]) => a.localeCompare(b))
@@ -401,7 +423,7 @@ function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakesView())
       at: k.at, ...(k.deadline && { deadline: k.deadline }), ...(k.label && { label: k.label }),
       ...(k.days && { days: k.days }), from: k.from, ...(k.text && { text: k.text }), ...(k.check && { check: k.check }),
     }));
-  const scheduleRevision = createHash('sha256').update(JSON.stringify(schedules)).digest('hex').slice(0, 16);
+  const scheduleRevision = schedules.length ? createHash('sha256').update(JSON.stringify(schedules)).digest('hex').slice(0, 16) : EMPTY_SCHEDULE_REV;
   return { schedules, scheduleRevision };
 }
 
@@ -423,7 +445,7 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
     const series = (seriesOf(t).get(id) ?? []).map(([sid, s]) => {
       const settings = settingsOf(sid), { owner, consent, epoch, since } = settings, person = owner && asPerson(owner, us[owner]);
       const periods = instancesOf(sid), discussion = seriesConversation(sid, periods, epoch);
-      const { scheduleRevision } = seriesOwnerSchedules(sid, s.name, w8);
+      const { scheduleRevision } = seriesOwnerSchedules(sid, s.name, w8, periods);
       return {
         id: sid, name: s.name, archived: !!s.archived, single: !!s.single, owner: owner ?? null, ownerUnavailable: !person || !canSee(person, w), epoch, since, consent: consent ?? null,
         scheduleRevision,
@@ -1201,35 +1223,40 @@ function events(me: Me, req: IncomingMessage, res: ServerResponse, v2 = false) {
       return false;
     }
   };
-  const due = new Map<string, NodeJS.Timeout>(), beat = setInterval(() => { if (refresh()) res.write(': beat\n\n'); }, 30_000);
-  const message = (id: string) => {
-    if (id === 'tree') return v2 ? JSON.stringify({ id }) : id;
+  const due = new Map<string, NodeJS.Timeout>(), seenOnly = new Set<string>(), beat = setInterval(() => { if (refresh()) res.write(': beat\n\n'); }, 30_000);
+  const message = (id: string, isSeen: boolean) => {
+    if (id === 'tree') return v2 ? JSON.stringify(isSeen ? { id, seen: true } : { id }) : id;
     try {
       const inst = instance(id), t = treeView(), w = t.workspaces[t.series[inst.seriesId]?.workspace];
       if (!w || !canSee(me, w)) return;
       if (!v2) return id;
-      try { return JSON.stringify({ id, summary: rowOf(inst, me, t) }); } catch (e) {
+      try { return JSON.stringify({ id, summary: rowOf(inst, me, t), ...(isSeen && { seen: true }) }); } catch (e) {
         if (!(e instanceof HttpError)) console.error('event row failed', id, e);
-        return JSON.stringify({ id });
+        return JSON.stringify({ id, ...(isSeen && { seen: true }) });
       }
     } catch (e) {
       if (!(e instanceof HttpError)) console.error('event row failed', id, e);
     }
   };
-  const send = (id: string) => {
-    if (due.has(id)) return;
+  const send = (id: string, isSeen = false) => {
+    if (due.has(id)) {
+      if (!isSeen) seenOnly.delete(id);
+      return;
+    }
+    if (isSeen) seenOnly.add(id);
     due.set(id, setTimeout(() => {
       due.delete(id);
+      const onlySeen = seenOnly.delete(id);
       if (!refresh()) return;
-      const data = message(id);
+      const data = message(id, onlySeen);
       if (data !== undefined) res.write(`data: ${data}\n\n`);
     }, 1000 + (id === 'tree' ? Math.random() * TREE_SPREAD_MS : 0)));
   };
   const on = (id: string, workspace: () => Workspace) => {
-    if (id === 'tree' ? refresh() : !due.has(id) && canSee(me, workspace())) send(id);
+    if (id === 'tree' ? refresh() : (!due.has(id) || seenOnly.has(id)) && canSee(me, workspace())) send(id, false);
   };
   // What this person has seen refreshes their own pages alone (system.ts see()).
-  const seen = (email: string, id: string) => { if (email === me.email) send(id); };
+  const seen = (email: string, id: string) => { if (email === me.email) send(id, true); };
   streams.add(on);
   changes.on('seen', seen);
   res.on('close', () => { streams.delete(on); changes.off('seen', seen); clearInterval(beat); for (const t of due.values()) clearTimeout(t); });
@@ -1237,7 +1264,7 @@ function events(me: Me, req: IncomingMessage, res: ServerResponse, v2 = false) {
 
 const text = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : '');
 // The deployment's brand, the admins': a text and a logo, which top the sidebar and are the page's title and icon.
-const brand = () => readJson<{ text?: string; logo?: string; type?: string }>('brand.json', {});
+const brand = () => readView<{ text?: string; logo?: string; type?: string }>('brand.json', {});
 // The deployment's user guide, the admins': a PDF, which the version at the foot of the sidebar opens for everyone signed in.
 const guide = () => join(rfDir(), 'guide.pdf');
 // Each request's JSON body, as read, for the system's log.
@@ -1351,7 +1378,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (legacy && !(req.method === 'POST' || kind === 'series' && req.method === 'GET')) throw new HttpError(405, 'POST only');
   const writing = unified || legacy && req.method === 'POST';
   if (run && url.pathname === '/api/messages' && req.method === 'GET' && url.searchParams.get('mine') === '1') {
-    const t = tree(), ws = posix.dirname(posix.dirname(run.view.instance));
+    const t = treeView(), ws = posix.dirname(posix.dirname(run.view.instance));
     const paths = new Map(Object.entries(run.view.names).map(([path, id]) => [id, path]));
     return send(res, 200, Object.entries(run.view.series).filter(([path, id]) => posix.dirname(path) === ws && t.series[id]?.workspace === run.workspace)
       .flatMap(([path, id]) => seriesConversation(id).notes.filter(n => n.by === 'agent' && n.run === run.n && n.runner === run.runner
@@ -1434,7 +1461,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       action = kind === 'series' ? 'notes' : 'comment';
     }
   }
-  const t = tree(), by = me.email;
+  const t = req.method === 'GET' ? treeView() : tree(), by = me.email;
   const about = t.series[kind === 'instances' ? instance(id).seriesId : kind === 'series' ? id : ''];
   if (!run && ((kind === 'instances' && ['assign', 'takeover', 'assignees', 'logins'].includes(action)) || (kind === 'series' && id && !action && req.method === 'PUT' && ('share' in payload || 'logins' in payload)))) {
     mustSee(me, about && t.workspaces[about.workspace]);
@@ -1907,7 +1934,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (!verifyOnly && url.searchParams.get('peek') !== '1') see(by, inst.id, inst.log.at(-1)!.seq);
     const liveTree = treeView(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
     const openNow = inst.doc.status === 'open';
-    const who = owner(inst), current = { ...who, workspace: s.workspace };
+    const settings = seriesSettings(inst.series()), us = usersView();
+    const who = owner(inst, liveTree, settings, us), current = { ...who, workspace: s.workspace };
     const stOf = standingOf(inst), said = new Map(inst.log.flatMap(e => { const st = stOf(e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id);
@@ -1915,14 +1943,16 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
       run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], browserIds: Object.fromEntries(mine.browsers?.watchable() ?? []), yours: mine.browsers?.yours(by) ?? [] } : null,
       queued: !!queued(inst), owner: who, previous: prev, sums: itemSums,
-      waiting: waits(inst, s.workspace).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
+      waiting: waits(inst, s.workspace, settings).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
       decidableProposals: openNow && who.by
         ? inst.log.filter(e => decidable(inst, e, by, current, discussion.notes)).map(e => e.seq) : [],
       answerableAsks: openNow && who.by && by !== who.by
         ? inst.log.filter(e => e.ask === 'question' && askWaitsOn(inst.log, inst.copied, e, current) === by).map(e => e.seq) : [],
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
       noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(on, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
-      held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by)) });
+      held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by, true, liveTree, settings, us)),
+      summary: { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
+        noteNotices: archived(liveTree, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } } });
   }
   if (action === 'trace') return send(res, 200, trace(inst));
   if (action === 'browser-audit' && req.method === 'GET' && !run) {

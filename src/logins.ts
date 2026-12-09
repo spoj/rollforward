@@ -2,10 +2,11 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError, type Entry, type Instance } from './store.ts';
-import { canSee, changes, key, readJson, readView, replaceFile, rfDir, tree, treeView, type Tree } from './system.ts';
+import { canSee, changes, fileView, key, readJson, readView, replaceFile, rfDir, touchView, tree, treeView, type Tree } from './system.ts';
 import { asPerson, usersView, type User } from './auth.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent, type SeriesSettings } from './series.ts';
 import { seriesDir } from './store.ts';
+import { connections } from './connections.ts';
 import service from './connections/service.ts';
 import { lastUpTo, logIndex } from './messages.ts';
 import { getCatalogSite } from './websites.ts';
@@ -32,20 +33,25 @@ export const personDir = (email: string) => join(rfDir(), 'people', createHash('
 const list = (email: string) => join(personDir(email), 'logins.json');
 
 export function logins(email: string): Login[] {
-  const all: Login[] = existsSync(list(email)) ? JSON.parse(readFileSync(list(email), 'utf8')) : [];
+  const path = list(email);
+  const all = fileView<readonly Login[]>(path, () => (existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : []), 'people/*/logins.json');
+  let byName: Map<string, ReturnType<typeof connections>[number]> | undefined;
   return all.map(l => {
     if (l.kind !== 'service') return l;
-    const c = readJson<Record<string, any>>('connections.json', {})[l.id];
-    return { ...l, offers: c?.type === 'service' ? service.login({ name: l.id, ...c }).offers : [] };
+    byName ??= new Map(connections().map(c => [c.name, c]));
+    const c = byName.get(l.id);
+    return { ...l, offers: c?.type === 'service' ? service.login(c).offers : [] };
   });
 }
 
 // A login that becomes usable, new or signed in again after it expired, wakes the runs that waited for it (waker.ts).
 export function saveLogin(email: string, login: Login, secret?: string) {
-  const was = logins(email).find(l => l.id === login.id);
+  const cur = logins(email), was = cur.find(l => l.id === login.id);
   mkdirSync(personDir(email), { recursive: true, mode: 0o700 });
   if (secret !== undefined) seal(email, login.id, secret);
-  replaceFile(list(email), JSON.stringify([...logins(email).filter(l => l.id !== login.id), login], null, 1));
+  const path = list(email);
+  replaceFile(path, JSON.stringify([...cur.filter(l => l.id !== login.id), login], null, 1));
+  touchView(path);
   changes.emit('offers-withdrawn', email, (was?.offers ?? []).filter(o => !login.offers.some(n => n.id === o.id)).map(o => o.id));
   changes.emit('change', 'tree');
   if ((!was || was.expired) && !login.expired) changes.emit('login', email, login.id, login.name);
@@ -67,10 +73,12 @@ export function secret(email: string, id: string): string {
 
 // Signing out deletes the record, and a website's token with it.
 export function signOut(email: string, id: string) {
-  const was = logins(email).find(l => l.id === id);
+  const cur = logins(email), was = cur.find(l => l.id === id);
   if (!was) throw new HttpError(404, `you have no login ${id}`);
   for (const s of [id, `${id}.header`]) rmSync(join(personDir(email), `${s}.sealed`), { force: true });
-  replaceFile(list(email), JSON.stringify(logins(email).filter(l => l.id !== id), null, 1));
+  const path = list(email);
+  replaceFile(path, JSON.stringify(cur.filter(l => l.id !== id), null, 1));
+  touchView(path);
   changes.emit('offers-withdrawn', email, was.offers.map(o => o.id));
   changes.emit('change', 'tree');
   if (id === 'openrouter' && was.expired && was.enabled) changes.emit('login', email, id, was.name);
@@ -78,6 +86,7 @@ export function signOut(email: string, id: string) {
 
 export function forgetLogins(email: string) {
   rmSync(personDir(email), { recursive: true, force: true });
+  touchView(list(email));
 }
 
 // An offer its person added, such as a Microsoft 365 source or a Databricks warehouse, taken off their login.

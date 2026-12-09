@@ -332,7 +332,7 @@ const APP = 'RollForward';
 const DEFAULT_FAVICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2315181d'/%3E%3Cpath d='M9 10l6 6-6 6M17 10l6 6-6 6' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
 const SHIELD = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 13.5 3v4.2c0 3.4-2.3 6.3-5.5 7.8-3.2-1.5-5.5-4.4-5.5-7.8V3z" fill="currentColor"/><path class="tick" d="M5.6 8.1 7.3 9.8l3.2-3.4" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const shell = (title: string, box: string) => {
-  const { logo } = readJson<{ logo?: string }>('brand.json', {});
+  const { logo } = readView<{ logo?: string }>('brand.json', {});
   const img = logo ? '<img class="logo" src="/brand/logo" alt="">' : themeLogo ? '<img class="logo theme" src="/css/logo" alt="">' : '';
   const icon = logo ? '/brand/logo' : DEFAULT_FAVICON;
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>

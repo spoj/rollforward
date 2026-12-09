@@ -2,8 +2,9 @@ import { HttpError, instancesBySeries, newId, type Entry, type Instance } from '
 import { act, canManage, canSee, isIn, readJson, readView, tree, treeView, writeJson } from './system.ts';
 import { asPerson, users, usersView, type Me } from './auth.ts';
 import { grantMatchesLogin, logins, loginSiteId, signOut, type Login } from './logins.ts';
-import { getCatalogSite } from './websites.ts';
-import { isHostDisallowed } from './connections.ts';
+import { catalogSitesView, getCatalogSite } from './websites.ts';
+import { disallowedView, isHostDisallowed } from './connections.ts';
+import { isDisallowedHost } from './shared/hosts.ts';
 import { redactAuditTarget } from './redact.ts';
 
 // Grants, in .rf/grants.json: a person's use of their login to a website in one workspace, (workspace, person, site). The person
@@ -54,15 +55,16 @@ export function visible(me: Me) {
     if (!ls) loginsByPerson.set(email, ls = logins(email));
     return ls;
   };
+  const catalog = catalogSitesView(), disallow = disallowedView();
   return shown.map(([id, g]) => {
     const login = getLogins(g.person).find(l => l.id === `web:${g.site}`);
     const catalogSite = g.catalogSite ?? (login && grantMatchesLogin(g, login) ? loginSiteId(login) : g.site);
-    const website = getCatalogSite(catalogSite);
+    const website = Object.hasOwn(catalog, catalogSite) ? catalog[catalogSite] : undefined;
     const personName = people[g.person]?.name ?? g.person, workspaceName = t.workspaces[g.workspace].name;
     const u = used.get(`${g.workspace} ${g.person} ${g.site}`), use = g.state === 'approved' ? { runs: u?.runs.size ?? 0, wrote: u?.wrote.size ?? 0, last: u?.last ?? null } : null;
     const safeUrl = website ? redactAuditTarget(website.url) : '';
     const host = website ? (URL.parse(website.url)?.hostname ?? safeUrl) : g.site;
-    const disallowed = website ? isHostDisallowed(host) : false;
+    const disallowed = website ? (disallow.length > 0 && isDisallowedHost(disallow, host)) : false;
     const archived = !website || website.status !== 'active';
     return {
       id, ...g, catalogSite, url: safeUrl, ...(website?.via && { via: website.via }), ...(website?.description && { siteDescription: website.description }), personName, workspaceName,
