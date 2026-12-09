@@ -2423,7 +2423,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     if (verifyOnly) {
       const p = url.pathname;
       if (req.method !== 'GET' || p === redirectPath() && url.searchParams.has('state') ||
-        !(['/', '/me', '/logins', '/brand/logo', '/guide', '/api', '/api/events', '/api/status', '/api/files', '/api/runs', '/api/activity', '/api/messages'].includes(p)
+        !(['/', '/me', '/logins', '/brand/logo', '/favicon.ico', '/guide', '/api', '/api/events', '/api/status', '/api/files', '/api/runs', '/api/activity', '/api/messages'].includes(p)
           || /^\/(?:css\/|files\/|api\/series\/[\w-]+\/files\/)/.test(p)
           || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace))?|series\/[\w-]+\/notes)$/.test(p)))
         throw new HttpError(503, 'verification only: no work starts and no writes are accepted');
@@ -2445,6 +2445,11 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       if (!logo) throw new HttpError(404, 'no logo');
       res.writeHead(200, { 'content-type': type, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox" });
       return void res.end(Buffer.from(logo, 'base64'));
+    }
+    if (req.method === 'GET' && url.pathname === '/favicon.ico') {
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#15181d"/><path d="M9 10l6 6-6 6M17 10l6 6-6 6" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox" });
+      return void res.end(svg);
     }
     // Whether an update may stop the server (scripts/update.ts), its answer alone, to anyone: 200 drained, else 503.
     if (req.method === 'GET' && url.pathname === '/drained') return void res.writeHead(drained() ? 200 : 503).end();

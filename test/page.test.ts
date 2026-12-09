@@ -656,7 +656,7 @@ test("Ctrl+Enter and Cmd+Enter send from the reply box being edited, including a
   } finally { await tab.close(); }
 });
 
-test("the deployment's brand tops the sidebar and titles the page, its logo the page's icon; unset, there is none", async () => {
+test("the deployment's brand tops the sidebar and titles the page, its logo the page's icon; unset, the default SVG icon shows", async () => {
   const brand = (data: object) => page.request.put(new URL('/brand', page.url()).href, { data });
   assert.equal(await page.locator('#brand').isVisible(), false);
   await brand({ text: 'Larkfield Finance', logo: { name: 'logo.png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' } });
@@ -669,7 +669,7 @@ test("the deployment's brand tops the sidebar and titles the page, its logo the 
   await page.reload();
   await page.waitForSelector('#tree .row.ws');
   assert.equal(await page.locator('#brand').isVisible(), false);
-  assert.equal(await page.locator('link[rel=icon]').count(), 0);
+  assert.match(await page.getAttribute('link[rel=icon]', 'href') ?? '', /^data:image\/svg\+xml,/);
   assert.match(await page.title(), / rollforward$/);
 });
 
@@ -697,18 +697,23 @@ test("the sidebar's and the side panel's inner edges drag their widths, within b
     await page.mouse.up();
   };
   await page.waitForSelector('#log.open');
-  assert.deepEqual(await widths(), [256, 352]);
+  assert.deepEqual(await widths(), [280, 380]);
   await drag('side', 100);
   await drag('panel', -150);
-  assert.deepEqual(await widths(), [356, 502]);
+  assert.deepEqual(await widths(), [380, 530]);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.widths ?? '{}')), { side: 380, panel: 530 });
   await drag('side', 1000);
-  assert.deepEqual(await widths(), [384, 502], 'the sidebar takes at most 30% of the window');
+  await drag('panel', -1000);
+  assert.deepEqual(await widths(), [480, 680], 'clamped to upper bounds (480px sidebar, 680px drawer)');
   await page.reload();
   await page.waitForSelector('#log.open');
-  assert.deepEqual(await widths(), [384, 502]);
+  assert.deepEqual(await widths(), [480, 680]);
+  await drag('side', -1000);
+  await drag('panel', 1000);
+  assert.deepEqual(await widths(), [220, 320], 'clamped to lower bounds (220px sidebar, 320px drawer)');
   await page.dblclick('.grip[data-pane=side]');
   await page.dblclick('.grip[data-pane=panel]');
-  assert.deepEqual(await widths(), [256, 352]);
+  assert.deepEqual(await widths(), [280, 380]);
 });
 
 test("the top bar names the app, what the page shows and you, whose menu has your role and Sign out; the sidebar's foot has Settings, the version, and « to fold it to a rail, as this browser keeps it", async () => {
@@ -726,7 +731,7 @@ test("the top bar names the app, what the page shows and you, whose menu has you
   await page.waitForSelector('#bar h1 .t');
   assert.deepEqual(await rail(), [44, true, '»'], 'kept in this browser');
   await page.click('#sidefoot [data-act=fold-side]');
-  assert.deepEqual(await rail(), [256, false, '«']);
+  assert.deepEqual(await rail(), [280, false, '«']);
   await page.click('#sidefoot [data-act=logins]');
   await page.waitForSelector('#pv[open] [data-act=logins-show]');
   await page.keyboard.press('Escape');
@@ -3466,5 +3471,210 @@ test('/ and /cli respond with frame-ancestors none and x-frame-options DENY', as
     assert.equal(res.status(), 200, `${path} status`);
     assert.equal(res.headers()['content-security-policy'], "frame-ancestors 'none'", `${path} CSP`);
     assert.equal(res.headers()['x-frame-options'], 'DENY', `${path} X-Frame-Options`);
+  }
+});
+
+test('layout polish: #lh controls never overlap or clip at 1440x900 and 1280x720', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#log.open #lh');
+    for (const vp of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
+      await tab.setViewportSize(vp);
+      const res = await tab.evaluate(() => {
+        const lh = document.querySelector('#lh')!.getBoundingClientRect();
+        const controls = [...document.querySelectorAll('#lh button')].map(el => {
+          const r = el.getBoundingClientRect();
+          return { label: el.textContent?.trim() ?? '', x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+        });
+        return { lh: { x: lh.x, y: lh.y, right: lh.right, bottom: lh.bottom }, controls };
+      });
+      assert.deepEqual(res.controls.map(c => c.label), ['Conversation', 'Audit', '×', 'Threaded', 'Timeline']);
+      for (const c of res.controls) {
+        assert.ok(c.width > 0 && c.height > 0, `${vp.width}x${vp.height}: ${c.label} is visible`);
+        assert.ok(c.x >= res.lh.x - 1 && c.right <= res.lh.right + 1, `${vp.width}x${vp.height}: ${c.label} stays inside #lh horizontally`);
+        assert.ok(c.y >= res.lh.y - 1 && c.bottom <= res.lh.bottom + 1, `${vp.width}x${vp.height}: ${c.label} stays inside #lh vertically`);
+      }
+      for (let i = 0; i < res.controls.length; i++) {
+        for (let j = i + 1; j < res.controls.length; j++) {
+          const a = res.controls[i], b = res.controls[j];
+          const overlapX = Math.min(a.right, b.right) - Math.max(a.x, b.x);
+          const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y);
+          assert.ok(overlapX <= 0.5 || overlapY <= 0.5, `${vp.width}x${vp.height}: ${a.label} and ${b.label} must not overlap`);
+        }
+      }
+    }
+  } finally {
+    await tab.close();
+  }
+});
+
+test('layout polish: Tiles/List/Key controls never cover the bottom Output tile', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 720 } });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#panes');
+    const boxes = await tab.evaluate(() => {
+      const items = Array.from({ length: 10 }, (_, k) => ({
+        id: `out-${k}`, kind: 'output', name: `Monthly Output Report ${k + 1}`, file: `working/report_${k + 1}.xlsx`,
+      }));
+      data = { ...data, doc: { ...data.doc, status: 'open', items }, sums: {} };
+      renderPanes();
+      const outs = document.querySelector('#outs')!;
+      outs.scrollTop = outs.scrollHeight;
+      const last = outs.querySelector('.tile:last-of-type')!.getBoundingClientRect();
+      const view = document.querySelector('#view')!.getBoundingClientRect();
+      const key = document.querySelector('.key')!.getBoundingClientRect();
+      return {
+        last: { x: last.x, y: last.y, right: last.right, bottom: last.bottom },
+        view: { x: view.x, y: view.y, right: view.right, bottom: view.bottom },
+        key: { x: key.x, y: key.y, right: key.right, bottom: key.bottom },
+      };
+    });
+    for (const [name, ctrl] of [['#view', boxes.view], ['.key', boxes.key]] as const) {
+      const overlapX = Math.min(boxes.last.right, ctrl.right) - Math.max(boxes.last.x, ctrl.x);
+      const overlapY = Math.min(boxes.last.bottom, ctrl.bottom) - Math.max(boxes.last.y, ctrl.y);
+      assert.ok(overlapX <= 0 || overlapY <= 0, `${name} must not overlap the last output tile`);
+    }
+  } finally {
+    await tab.close();
+  }
+});
+
+test('layout polish: .say markdown tables scroll horizontally without crushing columns and More collapse stays clean', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 720 } });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#log.open');
+    const metrics = await tab.evaluate(() => {
+      const rows = Array.from({ length: 12 }, (_, k) =>
+        `| 实体${k + 1} (LF HK Trading) | 利丰贸易有限公司 | HKD | ${(123456.78 + k * 1000).toFixed(2)} | 2026-12-${String(k + 10).padStart(2, '0')} | Pending Finance Approval |`,
+      );
+      const text = [
+        'Payment funding summary for this week:',
+        '',
+        '| Entity Code | 付款实体名称 | Currency | Amount (HKD) | Value Date | Approval Status |',
+        '| --- | --- | --- | --- | --- | --- |',
+        ...rows,
+      ].join('\n');
+      data = {
+        ...data,
+        doc: { ...data.doc, status: 'open', items: [] },
+        owner: { by: me.email },
+        standing: {},
+        waiting: [],
+        log: [
+          { seq: 1, at: '2026-12-09T09:00:00Z', by: me.email, op: 'create' },
+          { seq: 2, at: '2026-12-09T09:05:00Z', by: 'agent', op: 'comment', thread: 'c2', text },
+        ],
+      };
+      ui.open = true;
+      ui.audit = false;
+      ui.full.clear();
+      threads = threadsOf();
+      renderLog(true);
+      const wrap = document.querySelector('#conv .post[data-seq="2"] .say .md-table') as HTMLElement;
+      const collapsedRows = wrap.querySelectorAll('tr').length;
+      const headerCells = [...wrap.querySelectorAll('tr:first-child td')].map(td => {
+        const r = td.getBoundingClientRect();
+        return { width: r.width, height: r.height };
+      });
+      const collapsedScrollable = wrap.scrollWidth > wrap.clientWidth;
+      const overflowX = getComputedStyle(wrap).overflowX;
+      return { collapsedRows, collapsedScrollable, overflowX, headerCells, hasMore: !!document.querySelector('#conv .post[data-seq="2"] a.more') };
+    });
+    assert.equal(metrics.overflowX, 'auto');
+    assert.equal(metrics.collapsedScrollable, true, 'wide 6-column table scrolls horizontally inside .md-table');
+    assert.equal(metrics.collapsedRows, 5, 'collapsed preview shows header + 4 complete rows without slicing mid-table');
+    assert.equal(metrics.hasMore, true);
+    for (const c of metrics.headerCells) {
+      assert.ok(c.width >= 60, `header cell width ${c.width}px should not be crushed`);
+      assert.ok(c.height <= 36, `header cell height ${c.height}px should stay single-line`);
+    }
+    await tab.click('#conv .post[data-seq="2"] a.more');
+    const expandedRows = await tab.locator('#conv .post[data-seq="2"] .say .md-table tr').count();
+    assert.equal(expandedRows, 13, 'clicking More expands the full 13-row table');
+  } finally {
+    await tab.close();
+  }
+});
+
+test('layout polish: header keeps thumbs on one line with tooltips and gives long ungrouped task titles full width', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 720 } });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#bar h1');
+    const info = await tab.evaluate(() => {
+      cur = {
+        ...cur,
+        s: { ...cur.s, single: true },
+        i: { ...cur.i, label: 'F37M_006_Payment Processing and Weekly Bank Funding Reconciliation Review' },
+      };
+      renderBar();
+      const title = document.querySelector('#bar h1 .title-text')!.getBoundingClientRect();
+      const reacts = [...document.querySelectorAll('#bar .reacts .react')].map(el => ({
+        rect: el.getBoundingClientRect(),
+        title: el.getAttribute('title'),
+        aria: el.getAttribute('aria-label'),
+      }));
+      const settings = document.querySelector('#bar [data-act=settings]')!.getBoundingClientRect();
+      return {
+        titleWidth: title.width,
+        titleBottom: title.bottom,
+        settingsTop: settings.top,
+        reacts: reacts.map(r => ({ y: r.rect.y, bottom: r.rect.bottom, title: r.title, aria: r.aria })),
+      };
+    });
+    assert.ok(info.titleWidth >= 300, `long title should keep comfortable width, got ${info.titleWidth}px`);
+    assert.ok(info.settingsTop >= info.titleBottom - 2, 'action buttons sit below the title row');
+    assert.equal(info.reacts.length, 2);
+    assert.ok(Math.abs(info.reacts[0].y - info.reacts[1].y) < 4, 'thumbs up and down stay on the same horizontal line');
+    assert.match(info.reacts[0].title ?? '', /Helpful/);
+    assert.match(info.reacts[1].title ?? '', /Needs work/);
+    assert.equal(info.reacts[0].aria, 'Helpful');
+    assert.equal(info.reacts[1].aria, 'Needs work');
+  } finally {
+    await tab.close();
+  }
+});
+
+test('layout polish: modal headers avoid mid-word break-all, Wakes input fits placeholder, and /favicon.ico returns 200', async () => {
+  const origin = new URL(page.url()).origin;
+  const fav = await page.request.get(`${origin}/favicon.ico`);
+  assert.equal(fav.status(), 200);
+  assert.match(fav.headers()['content-type'] ?? '', /^image\/svg\+xml/);
+
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 720 } });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#bar [data-act=wakes]');
+    await tab.evaluate(() => {
+      cur = { ...cur, i: { ...cur.i, label: 'Weekly payment funding reconciliation check' } };
+      renderBar();
+    });
+    await tab.click('#bar [data-act=wakes]');
+    await tab.waitForSelector('#pv[open] .wakerow .wtext');
+    const modal = await tab.evaluate(() => {
+      const hdr = document.querySelector('#pv .pvh b')!;
+      const hs = getComputedStyle(hdr);
+      const inp = document.querySelector('#pv .wakerow .wtext') as HTMLInputElement;
+      const ir = inp.getBoundingClientRect();
+      return {
+        wordBreak: hs.wordBreak,
+        overflowWrap: hs.overflowWrap,
+        inputWidth: ir.width,
+        placeholder: inp.placeholder,
+      };
+    });
+    assert.equal(modal.wordBreak, 'normal');
+    assert.equal(modal.overflowWrap, 'break-word');
+    assert.equal(modal.placeholder, 'Message for the run (optional)');
+    assert.ok(modal.inputWidth >= 300, `Wakes message input should span full modal width so placeholder is never clipped, got ${modal.inputWidth}px`);
+  } finally {
+    await tab.close();
   }
 });

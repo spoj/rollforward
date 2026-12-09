@@ -5,6 +5,7 @@
 <title>rollforward</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2315181d'/%3E%3Cpath d='M9 10l6 6-6 6M17 10l6 6-6 6' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/css/layout.css">
 <link rel="stylesheet" href="/css/theme.css">
 </head>
@@ -17,17 +18,19 @@
     <div class="draining" id="draining" hidden></div>
     <div class="needs" id="needs" hidden></div>
     <div class="corrs" id="corrs" hidden></div>
+    <div class="pane-tools" id="pane-tools" hidden>
+      <div class="view" id="view"></div>
+      <div class="key" tabindex="0">Key<div class="legend"><div><i class="sw p"></i>uploaded by a person</div><div><i class="sw"></i>made by the agent</div><div><span class="tri"></span>comments</div><div><span class="tri q"></span>waiting on a reply</div><div><span class="dash"></span>expected, not there yet</div><div class="keys"><div><kbd>j k</kbd> move through the sidebar, <kbd>h l</kbd> fold and open, <kbd>Enter</kbd> go</div><div><kbd>c</kbd> the comment box</div><div><kbd>Ctrl Enter</kbd> sends, <kbd>Esc</kbd> leaves a field, <kbd>?</kbd> shows this</div></div></div></div>
+    </div>
     <div class="panes" id="panes">
       <section class="pane outs" id="outs" data-pane="out"></section>
       <section class="pane ins" id="ins" data-pane="in"></section>
       <section class="pane steps" id="steps" data-pane="in" hidden></section>
-      <div class="view" id="view"></div>
-      <div class="key" tabindex="0">Key<div class="legend"><div><i class="sw p"></i>uploaded by a person</div><div><i class="sw"></i>made by the agent</div><div><span class="tri"></span>comments</div><div><span class="tri q"></span>waiting on a reply</div><div><span class="dash"></span>expected, not there yet</div><div class="keys"><div><kbd>j k</kbd> move through the sidebar, <kbd>h l</kbd> fold and open, <kbd>Enter</kbd> go</div><div><kbd>c</kbd> the comment box</div><div><kbd>Ctrl Enter</kbd> sends, <kbd>Esc</kbd> leaves a field, <kbd>?</kbd> shows this</div></div></div></div>
     </div>
     <div class="player" id="player" hidden></div>
   </main>
   <aside class="log" id="log"><div class="lh" id="lh"></div><div class="conv" id="conv"></div><section class="audit" id="audit" hidden></section></aside>
-  <div class="grip" data-pane="side" title="Drag to resize; double-click to reset"></div><div class="grip" data-pane="panel" title="Drag to resize; double-click to reset"></div>
+  <div class="grip" data-pane="side" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize; double-click to reset"></div><div class="grip" data-pane="panel" role="separator" aria-orientation="vertical" aria-label="Resize conversation panel" title="Drag to resize; double-click to reset"></div>
 </div>
 <div class="card" id="card" hidden></div>
 <dialog class="pv" id="pv"></dialog>
@@ -398,10 +401,17 @@ function render() {
 
 // The deployment's brand (rf brand): its logo, else the theme's, and its text top the sidebar; the text titles the page, and its
 // logo is the page's icon.
+const DEFAULT_ICON = $('link[rel=icon]')?.getAttribute('href') ?? '';
 function renderBrand() {
   const { text, logo } = me.brand;
   put($('#brand'), `${logo ? '<img src="/brand/logo" alt="">' : me.themeLogo ? '<img class="theme" src="/css/logo" alt="">' : ''}${text ? `<span>${esc(text)}</span>` : ''}`);
-  if (logo && !$('link[rel=icon]')) document.head.append(Object.assign(document.createElement('link'), { rel: 'icon', href: '/brand/logo' }));
+  const icon = $('link[rel=icon]');
+  if (logo) {
+    if (icon) icon.setAttribute('href', '/brand/logo');
+    else document.head.append(Object.assign(document.createElement('link'), { rel: 'icon', href: '/brand/logo' }));
+  } else if (icon && DEFAULT_ICON && icon.getAttribute('href') !== DEFAULT_ICON) {
+    icon.setAttribute('href', DEFAULT_ICON);
+  }
 }
 
 // The top bar: the app and what the page shows, and your account, whose menu has your role and Sign out.
@@ -522,9 +532,12 @@ const stepText = s => `${s.do}${s.target ? ` ${s.target}` : ''}${s.value !== und
 function renderBar() {
   if (editing) return;
   const open = editable();
-  let h = `<button class="menu" data-act="menu">☰</button>`;
   const canRen = editable() && steers();
-  h += `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'note')) : 'Notes'}</button>` : ''}</div><h1>${data && !gone() ? `<span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}` : esc(cur?.i?.label ?? 'No instance')}${data && !gone() ? owner() + `<span class="reacts">${reactHtml()}</span>` : ''}</h1></div>`;
+  const titleHtml = data && !gone()
+    ? `<span class="title-text"><span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}</span><span class="title-meta">${owner()}<span class="reacts">${reactHtml()}</span></span>`
+    : esc(cur?.i?.label ?? 'No instance');
+  let h = `<div class="bar-head"><button class="menu" data-act="menu">☰</button>`
+    + `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'note')) : 'Notes'}</button>` : ''}</div><h1>${titleHtml}</h1></div></div>`;
   if (data) {
     const d = lastDone(), talk = data.waiting.length, mine = data.owner.by === me.email;
     const noConsent = !data.owner.consent && (mine
@@ -540,14 +553,15 @@ function renderBar() {
     const next = open && cur.i.wakes[0];
     const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next wake ${when(next.at)}"` : ''}>${ICON.alarm}${next ? `Wakes ${soon(next.at)}` : 'No wake'}</button>` : '';
     const del = cur.w.manage && !gone() ? '<a class="del" data-act="delete" title="For those who manage the workspace: delete it, and all the server holds of it">Delete\u2026</a>' : '';
-    h += `<div class="state">${state}</div>${data.wakeCheck ? `<div class="sub wake-check">Wake check stopped: ${esc(data.wakeCheck.message)} · ${when(data.wakeCheck.at)}</div>` : ''}${wake}${del}`;
     const off = data.run ? 'disabled title="Available when the run ends"' : '';
-    if (open) h += (mine ? `<button class="btn commit top" data-act="close" ${off}>Close</button>` : '')
+    let btns = wake + del;
+    if (open) btns += (mine ? `<button class="btn commit top" data-act="close" ${off}>Close</button>` : '')
       + ((mine || cur.w.manage) ? '<button class="btn top" data-act="series-owner">Transfer series…</button>' : '');
-    else if (cur.s.single && !archived() && !gone() && steers()) h += '<button class="btn top" data-act="start-series">Start series</button>';
-    if (cur.s.single && !gone()) h += '<button class="btn top" data-act="settings">Series settings</button>';
+    else if (cur.s.single && !archived() && !gone() && steers()) btns += '<button class="btn top" data-act="start-series">Start series</button>';
+    if (cur.s.single && !gone()) btns += '<button class="btn top" data-act="settings">Series settings</button>';
     // One control opens and closes the side panel, where it stays, with what waits there as its badge.
-    h += `<button class="ptog ${ui.open ? 'on' : ''}" data-act="panel" title="${ui.open ? 'Close' : 'Open'} the conversation"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M10 2.5v11"/>${ui.open ? '<rect x="10" y="2.5" width="4.5" height="11" fill="currentColor" stroke="none" opacity=".35"/>' : ''}</svg>${talk ? `<span class="badge">${talk}</span>` : ''}</button>`;
+    btns += `<button class="ptog ${ui.open ? 'on' : ''}" data-act="panel" title="${ui.open ? 'Close' : 'Open'} the conversation"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M10 2.5v11"/>${ui.open ? '<rect x="10" y="2.5" width="4.5" height="11" fill="currentColor" stroke="none" opacity=".35"/>' : ''}</svg>${talk ? `<span class="badge">${talk}</span>` : ''}</button>`;
+    h += `<div class="bar-acts"><div class="state">${state}</div>${data.wakeCheck ? `<div class="sub wake-check">Wake check stopped: ${esc(data.wakeCheck.message)} · ${when(data.wakeCheck.at)}</div>` : ''}<div class="bar-btns">${btns}</div></div>`;
   }
   put($('#bar'), h);
 }
@@ -653,10 +667,10 @@ function tile(item) {
 // the column its heading names; a phone shows tiles, Outputs first.
 function renderPanes() {
   if (!me) return;
-  $('#outs').hidden = $('#steps').hidden = $('#view').hidden = !data;
+  $('#outs').hidden = $('#steps').hidden = $('#view').hidden = $('#pane-tools').hidden = !data;
   if (!data) return put($('#ins'), `<div class="empty">${archived() ? 'Archived · read-only' : cur?.s ? (cur.s.owner === me.email ? 'No instance yet. Make one with + by the series.' : 'No instance yet.') : cur ? 'No series yet. Make one with + by the workspace.' : me.can.includes('create') ? 'No workspace yet. Make one with + by the filter.' : 'No workspace yet: an admin makes one or adds you to one.'}</div>`);
   if (gone()) {
-    $('#outs').hidden = $('#steps').hidden = $('#view').hidden = true;
+    $('#outs').hidden = $('#steps').hidden = $('#view').hidden = $('#pane-tools').hidden = true;
     return put($('#ins'), `<div class="empty">${esc(nameOf(gone().by))} deleted ${esc(cur.i.label)} ${when(gone().at)}. Nothing is left of it here but its place in ${esc(cur.s.single ? 'the workspace' : cur.s.name)}.</div>`);
   }
   const exec = canExec(), stored = localStorage[`seen:${instPath()}`], items = data.doc.items, list = localStorage.view === 'list' && innerWidth > 800;
@@ -889,9 +903,9 @@ function renderLog(force = false) {
   const drafting = shown('textarea, input[type=text]').some(t => t.value.trim()) || shown('input[type=file]').some(f => f.files.length);
   const focused = document.activeElement?.id === 'newcomment';
   // Its two sides, the conversation and the audit, one shown at a time: a half-written comment waits on the other's.
-  put($('#lh'), `<span class="seg">${[['Conversation', !ui.audit], ['Audit', ui.audit]].map(([side, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="audit"'}>${ICON[side === 'Audit' ? 'person' : 'chat']}${side}</button>`).join('')}</span>`
-    + (!ui.audit ? `<span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span>` : '')
-    + '<button class="x" data-act="panel" title="Close">\u00D7</button>');
+  put($('#lh'), `<div class="lh-row"><span class="seg">${[['Conversation', !ui.audit], ['Audit', ui.audit]].map(([side, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="audit"'}>${ICON[side === 'Audit' ? 'person' : 'chat']}${side}</button>`).join('')}</span>`
+    + '<button class="x" data-act="panel" title="Close">\u00D7</button></div>'
+    + (!ui.audit ? `<div class="lh-sub"><span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span></div>` : ''));
   $('#conv').hidden = ui.audit;
   if (force || !drafting) put($('#conv'), conversationHtml());
   else for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
@@ -1006,7 +1020,7 @@ const inline = (s, base, inst) => s.replace(/!\[([^\]]*)\]\(((?:[^()]|\([^()]*\)
 // thread there names it by its opening words, its ref, and marks it.
 function md(text, threads, base, inst) {
   let h = '', rows = [];
-  const table = () => { if (rows.length) h += `<table>${rows.map(r => `<tr>${r.map(c => `<td>${inline(c, base, inst)}</td>`).join('')}</tr>`).join('')}</table>`; rows = []; };
+  const table = () => { if (rows.length) h += `<div class="md-table"><table>${rows.map(r => `<tr>${r.map(c => `<td>${inline(c, base, inst)}</td>`).join('')}</tr>`).join('')}</table></div>`; rows = []; };
   for (const raw of text.split('\n')) {
     const l = esc(raw);
     if (l.trim().startsWith('|')) { if (!/^[\s|:-]+$/.test(l)) rows.push(l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim())); continue; }
@@ -1093,13 +1107,49 @@ function execPolicyScopeHtml(s) {
 // since, which may have changed what it links; then what hangs under it, three levels deep, past which a link opens the rest as a
 // thread of its own. A long one folds until More. Its twisty collapses it, with what hangs under it, to its first line, as this
 // browser keeps it until someone adds to it. One the agent withdrew shows as why, a line until a click opens it.
+// For a long agent post containing a Markdown table, truncate at a clean block or row boundary so collapsing never slices mid-table or hides its horizontal scrollbar.
+function previewMd(text) {
+  const ls = text.split('\n'), out = [];
+  let chars = 0, inTable = false, dataRows = 0;
+  for (let i = 0; i < ls.length; i++) {
+    const l = ls[i], isPipe = l.trim().startsWith('|'), isSep = isPipe && /^[\s|:-]+$/.test(l);
+    if (isPipe) {
+      if (!inTable) {
+        if (out.filter(x => x.trim()).length >= 4) break;
+        inTable = true;
+        dataRows = 0;
+      }
+      if (!isSep) {
+        dataRows++;
+        if (dataRows > 5) break;
+      }
+      out.push(l);
+      continue;
+    }
+    if (inTable) {
+      inTable = false;
+      if (out.length >= 6 || chars >= 500) break;
+    }
+    if (out.length >= 10 || (out.length >= 4 && chars + l.length > 750)) break;
+    out.push(l);
+    chars += l.length + 1;
+  }
+  return out.join('\n').trimEnd();
+}
+
 function postHtml(t, p, depth, flat = false) {
   const kids = flat ? [] : t.posts.filter(k => k.under === p.seq), open = editable(), off = data.run ? ' disabled title="Available when the run ends"' : '';
   // An ask from before questions and proposals, ask true, may have been either.
   const proposal = p.ask === 'proposal' || p.ask === true, kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
   const decides = open && proposal && canDecideProposal(p) && p.seq > copied() && !p.withdrawn, since = decides && logIndex().runs.filter(e => e.seq > p.seq).length;
   const chip = `<span class="note-state">${noteChip(data.noteStates?.[`c${p.seq}`])}</span>`;
-  const long = !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12), all = n => t.posts.filter(k => k.under === n).reduce((c, k) => c + 1 + all(k.seq), 0);
+  const agentMd = !p.see && p.by === 'agent' && p.op === 'comment';
+  const hasTable = agentMd && /(?:^|\n)\s*\|/.test(p.text);
+  const rawLong = !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12);
+  const bodyText = rawLong && hasTable ? previewMd(p.text) : p.text;
+  const tablePreview = rawLong && hasTable && bodyText.length < p.text.trimEnd().length;
+  const long = rawLong && (!hasTable || tablePreview);
+  const all = n => t.posts.filter(k => k.under === n).reduce((c, k) => c + 1 + all(k.seq), 0);
   const end = q => flat ? q.seq : Math.max(q.seq, ...t.posts.filter(k => k.under === q.seq).map(end)), head = `<b class="${p.by === 'agent' ? '' : 'p'}">${p.see ? agentOf(p) : who(p.by)}</b> <span class="tm">`;
   const parent = flat && p.under ? t.posts.find(x => x.seq === p.under) : null;
   const quote = parent ? `<a class="up" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${parent.seq}">\u21a9 ${who(parent.by)} c${parent.seq}: ${esc(firstLine(parent.text))}</a>` : '';
@@ -1109,7 +1159,7 @@ function postHtml(t, p, depth, flat = false) {
   const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' && ownsInst() ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
   const canReply = open && p.op === 'comment' && !proposal && canAnswerAsk(p);
   let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${hhmm(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
-    + `<div class="pb ${long ? 'long' : ''}">${p.see ? esc(p.text) : crefs(p.by === 'agent' && p.op === 'comment' ? md(p.text) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
+    + `<div class="pb ${agentMd ? 'say ' : ''}${long ? 'long' : ''}${tablePreview ? ' table-preview' : ''}">${p.see ? esc(p.text) : crefs(agentMd ? md(bodyText) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (proposal && p.execpolicy ? execPolicyScopeHtml(p.execpolicy) : '')
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
   if (p.op === 'comment') h += `<div class="pa">${reactHtml(p.seq)}${canReply ? `<button class="quiet reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
@@ -1126,7 +1176,12 @@ function reactHtml(seq) {
   const last = new Map();
   for (const e of logIndex().reacts.get(seq) ?? []) last.set(e.by, e.up);
   const names = up => [...last].filter(([, u]) => u === up).map(([by]) => nameOf(by)), ro = archived() || !ownsInst(), tag = ro ? 'span' : 'button';
-  return [[true, '\u{1F44D}'], [false, '\u{1F44E}']].map(([up, icon]) => `<${tag} class="react ${last.get(me.email) === up ? 'on' : ''}"${ro ? '' : ` data-act="react" data-up="${up}"${seq === undefined ? '' : ` data-seq="${seq}"`}`} title="${esc(names(up).join(', '))}">${icon}${names(up).length ? ` ${names(up).length}` : ''}</${tag}>`).join('');
+  const target = seq === undefined ? 'instance' : 'comment';
+  return [[true, '\u{1F44D}', 'Helpful'], [false, '\u{1F44E}', 'Needs work']].map(([up, icon, label]) => {
+    const whoList = names(up);
+    const tip = whoList.length ? `${label} — ${whoList.join(', ')}` : `${label} (rate this ${target})`;
+    return `<${tag} class="react ${last.get(me.email) === up ? 'on' : ''}"${ro ? '' : ` data-act="react" data-up="${up}"${seq === undefined ? '' : ` data-seq="${seq}"`}`} title="${esc(tip)}" aria-label="${esc(label)}">${icon}${whoList.length ? ` ${whoList.length}` : ''}</${tag}>`;
+  }).join('');
 }
 
 // The rules a run added to the process, or reworded, on the thread whose entry started it, or else on its line.
