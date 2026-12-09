@@ -87,6 +87,107 @@ export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolea
   });
 }
 
+const DATA_IMAGE_URI_RE = /data:image\/[a-z0-9.+-]+(?:;[^;,\s]*)*;base64,[A-Za-z0-9+/=\r\n_-]+/gi;
+
+// Strip inline base64 image payloads before fallback byte/4 input-token estimation so interrupted vision requests
+// do not bill raw base64 megabytes as hundreds of thousands of phantom prompt tokens.
+export function estimateFallbackInputTokens(reqJson: unknown): number {
+  let images = 0;
+  const stripped = JSON.stringify(reqJson ?? {}, function (key, value) {
+    if (typeof value === 'string') {
+      if (/data:image\//i.test(value)) {
+        return value.replace(DATA_IMAGE_URI_RE, match => {
+          const comma = match.indexOf(',');
+          if (comma >= 0 && match.length > comma + 1) images++;
+          return comma >= 0 ? match.slice(0, comma + 1) : 'data:image/;base64,';
+        });
+      }
+      if (
+        key === 'data' &&
+        value.length > 0 &&
+        this &&
+        typeof this === 'object' &&
+        (this as Record<string, unknown>).type === 'base64' &&
+        typeof (this as Record<string, unknown>).media_type === 'string' &&
+        /^image\//i.test((this as Record<string, unknown>).media_type as string)
+      ) {
+        images++;
+        return '';
+      }
+    }
+    return value;
+  });
+  const textTokens = Math.ceil(Buffer.byteLength(stripped ?? '{}') / 4);
+  return Math.max(1, textTokens + images * 1000);
+}
+
+export function extractStopReason(e: any): string | undefined {
+  if (!e || typeof e !== 'object') return undefined;
+  const candidate =
+    (typeof e.reason === 'string' && e.reason) ||
+    e.choices?.[0]?.finish_reason ||
+    e.delta?.stop_reason ||
+    e.stop_reason ||
+    e.message?.stop_reason ||
+    e.response?.incomplete_details?.reason ||
+    (typeof e.response?.status === 'string' && e.response.status !== 'in_progress' && e.response.status !== 'queued'
+      ? e.response.status
+      : undefined) ||
+    (e.type === 'response.completed' ? 'completed' : undefined);
+  return typeof candidate === 'string' && candidate ? candidate : undefined;
+}
+
+export type CallTelemetry = {
+  in?: number;
+  cacheR?: number;
+  cacheW?: number;
+  out?: number;
+  reason?: string;
+};
+
+function parseEventUsage(events: any[]) {
+  let hasInput = false, hasUsage = false, input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cacheWrite1h = 0, outChars = 0;
+  let reason: string | undefined;
+  for (const e of events) {
+    const r = extractStopReason(e);
+    if (r) reason = r;
+    const u = e?.usage ?? e?.response?.usage ?? e?.message?.usage;
+    if (u && typeof u === 'object') {
+      const cr = u.cache_read_input_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens;
+      const cw = u.cache_creation_input_tokens ?? u.prompt_tokens_details?.cache_write_tokens ?? u.input_tokens_details?.cache_write_tokens;
+      const cw1 = u.cache_creation?.ephemeral_1h_input_tokens;
+      if (typeof cr === 'number') { hasUsage = true; cacheRead = Math.max(cacheRead, cr); }
+      if (typeof cw === 'number') { hasUsage = true; cacheWrite = Math.max(cacheWrite, cw); }
+      if (typeof cw1 === 'number') { hasUsage = true; cacheWrite1h = Math.max(cacheWrite1h, cw1); }
+      if (typeof u.prompt_tokens === 'number') {
+        hasUsage = true;
+        hasInput = true;
+        input = Math.max(0, u.prompt_tokens - (u.prompt_tokens_details?.cached_tokens ?? 0) - (u.prompt_tokens_details?.cache_write_tokens ?? 0));
+      } else if (typeof u.input_tokens === 'number') {
+        hasUsage = true;
+        if (u.input_tokens > 0 || cacheRead > 0 || cacheWrite > 0) hasInput = true;
+        input = u.input_tokens_details
+          ? Math.max(0, u.input_tokens - (u.input_tokens_details.cached_tokens ?? 0) - (u.input_tokens_details.cache_write_tokens ?? 0))
+          : Math.max(input, u.input_tokens);
+      }
+      const out = u.output_tokens ?? u.completion_tokens;
+      if (typeof out === 'number') { hasUsage = true; output = Math.max(output, out); }
+    }
+    const delta = e?.delta?.text ?? e?.delta?.partial_json ?? e?.choices?.[0]?.delta?.content ?? e?.delta;
+    outChars += e?.output_chars ?? (typeof delta === 'string' ? delta.length : 0);
+  }
+  return { hasInput, hasUsage, input, output, cacheRead, cacheWrite, cacheWrite1h, outChars, reason };
+}
+
+export function telemetry(events: any[], cut = false): CallTelemetry {
+  const { hasUsage, input, output, cacheRead, cacheWrite, cacheWrite1h, reason } = parseEventUsage(events);
+  const finalReason = reason ?? (cut ? 'cut' : undefined);
+  return {
+    ...(hasUsage && { in: input, cacheR: cacheRead, cacheW: Math.max(cacheWrite, cacheWrite1h), out: output }),
+    ...(finalReason && { reason: finalReason }),
+  };
+}
+
 export function estimate(path: string, reqJson: any, events: any[], bytes: number): number {
   const slug = typeof reqJson?.model === 'string' ? reqJson.model : model;
   if (path.endsWith('/embeddings')) {
@@ -99,31 +200,7 @@ export function estimate(path: string, reqJson: any, events: any[], bytes: numbe
     const chars = typeof reqJson?.input === 'string' ? reqJson.input.length : bytes;
     return +(Math.max(1, chars) * 0.015 / 1000).toFixed(6);
   }
-  let hasInput = false, input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cacheWrite1h = 0, outChars = 0;
-  for (const e of events) {
-    const u = e?.usage ?? e?.response?.usage ?? e?.message?.usage;
-    if (u && typeof u === 'object') {
-      const cr = u.cache_read_input_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens;
-      const cw = u.cache_creation_input_tokens ?? u.prompt_tokens_details?.cache_write_tokens ?? u.input_tokens_details?.cache_write_tokens;
-      const cw1 = u.cache_creation?.ephemeral_1h_input_tokens;
-      if (typeof cr === 'number') cacheRead = Math.max(cacheRead, cr);
-      if (typeof cw === 'number') cacheWrite = Math.max(cacheWrite, cw);
-      if (typeof cw1 === 'number') cacheWrite1h = Math.max(cacheWrite1h, cw1);
-      if (typeof u.prompt_tokens === 'number') {
-        hasInput = true;
-        input = Math.max(0, u.prompt_tokens - (u.prompt_tokens_details?.cached_tokens ?? 0) - (u.prompt_tokens_details?.cache_write_tokens ?? 0));
-      } else if (typeof u.input_tokens === 'number') {
-        if (u.input_tokens > 0 || cacheRead > 0 || cacheWrite > 0) hasInput = true;
-        input = u.input_tokens_details
-          ? Math.max(0, u.input_tokens - (u.input_tokens_details.cached_tokens ?? 0) - (u.input_tokens_details.cache_write_tokens ?? 0))
-          : Math.max(input, u.input_tokens);
-      }
-      const out = u.output_tokens ?? u.completion_tokens;
-      if (typeof out === 'number') output = Math.max(output, out);
-    }
-    const delta = e?.delta?.text ?? e?.delta?.partial_json ?? e?.choices?.[0]?.delta?.content ?? e?.delta;
-    outChars += e?.output_chars ?? (typeof delta === 'string' ? delta.length : 0);
-  }
+  let { hasInput, input, output, cacheRead, cacheWrite, cacheWrite1h, outChars } = parseEventUsage(events);
   const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   if (path.endsWith('/images')) {
     const img = OPENROUTER_IMAGE_MODELS[slug as keyof typeof OPENROUTER_IMAGE_MODELS];
@@ -131,7 +208,7 @@ export function estimate(path: string, reqJson: any, events: any[], bytes: numbe
     const count = typeof reqJson?.n === 'number' && reqJson.n > 0 ? reqJson.n : 1;
     return +(0.04 * count).toFixed(6);
   }
-  if (!hasInput) input = Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(reqJson ?? {})) / 4));
+  if (!hasInput) input = estimateFallbackInputTokens(reqJson);
   if (!output && (outChars || bytes)) output = Math.max(1, Math.ceil((outChars || bytes) / 4));
   const m = OPENROUTER_MODELS[slug as keyof typeof OPENROUTER_MODELS]
     ?? OPENROUTER_CLASSIFIER_MODELS[slug as keyof typeof OPENROUTER_CLASSIFIER_MODELS]

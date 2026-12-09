@@ -1546,3 +1546,78 @@ test('corrupt compressed JSON answers fail the request while still reconciling g
     provider.closeAllConnections();
   }
 });
+
+test('OpenRouter call events persist {in, cacheR, cacheW, out, reason} across SSE and JSON responses', async () => {
+  const { call: proxyCall, drainCalls, upstreams } = await import('../src/connections.ts');
+  const prevOr = upstreams['openrouter.ai'];
+  const provider = createServer(async (req, res) => {
+    await Array.fromAsync(req);
+    if (req.url === '/api/v1/chat/completions') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ id: 'gen-sse-1', choices: [{ delta: { content: 'Hello' }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({
+        id: 'gen-sse-1',
+        choices: [{ delta: {}, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 12000, completion_tokens: 320, prompt_tokens_details: { cached_tokens: 8000, cache_write_tokens: 3000 }, cost: 0.025 },
+      })}\n\n`);
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+    if (req.url === '/api/v1/messages') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'gen-msg-1',
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 400, output_tokens: 150, cache_read_input_tokens: 5000, cache_creation_input_tokens: 1000, cost: 0.012 },
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>(ok => provider.listen(0, '127.0.0.1', ok));
+  const pPort = (provider.address() as AddressInfo).port;
+  upstreams['openrouter.ai'] = `http://127.0.0.1:${pPort}`;
+
+  const callLog: any[] = [];
+  const mockInst = {
+    id: 'telemetry-usage-inst', ...selected([]),
+    append: (_by: string, op: string, data: any) => { if (op === 'call') callLog.push(data); return { seq: callLog.length }; },
+  } as unknown as Instance;
+  let a: import('../src/connections.ts').CallRun = { inst: mockInst, runner: ALICE, n: 1, links: new Map(), cost: 0 };
+  const localProxy = createServer((req, res) => void proxyCall(a, 'openrouter.ai', req, res));
+  await new Promise<void>(ok => localProxy.listen(0, '127.0.0.1', ok));
+  const localPort = (localProxy.address() as AddressInfo).port;
+  try {
+    const r1 = await fetch(`http://127.0.0.1:${localPort}/api/v1/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'anthropic/claude-opus-5.5', stream: true, messages: [{ role: 'user', content: 'Hi' }] }),
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+    await drainCalls(a);
+    const sseEntry = callLog.at(-1)!;
+    assert.deepEqual(
+      { model: sseEntry.model, cost: sseEntry.cost, in: sseEntry.in, cacheR: sseEntry.cacheR, cacheW: sseEntry.cacheW, out: sseEntry.out, reason: sseEntry.reason },
+      { model: 'anthropic/claude-opus-5.5', cost: 0.025, in: 1000, cacheR: 8000, cacheW: 3000, out: 320, reason: 'tool_calls' },
+    );
+
+    const r2 = await fetch(`http://127.0.0.1:${localPort}/api/v1/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'anthropic/claude-opus-5.5', messages: [{ role: 'user', content: 'Hi' }] }),
+    });
+    assert.equal(r2.status, 200);
+    await r2.text();
+    await drainCalls(a);
+    const msgEntry = callLog.at(-1)!;
+    assert.deepEqual(
+      { model: msgEntry.model, cost: msgEntry.cost, in: msgEntry.in, cacheR: msgEntry.cacheR, cacheW: msgEntry.cacheW, out: msgEntry.out, reason: msgEntry.reason },
+      { model: 'anthropic/claude-opus-5.5', cost: 0.012, in: 400, cacheR: 5000, cacheW: 1000, out: 150, reason: 'end_turn' },
+    );
+  } finally {
+    upstreams['openrouter.ai'] = prevOr;
+    localProxy.close();
+    localProxy.closeAllConnections();
+    provider.close();
+    provider.closeAllConnections();
+  }
+});

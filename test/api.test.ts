@@ -107,6 +107,8 @@ before(async () => {
   t.series.dl_s1 = { name: 'S1', workspace: 'dismisslegacy' };
   t.series.dl_s2 = { name: 'S2', workspace: 'dismisslegacy' };
   t.series.dl_s3 = { name: 'S3', workspace: 'dismisslegacy' };
+  t.workspaces.actws = { name: 'ActivityOpsWS', owners: [adminEmail], members: [], archived: true };
+  t.series.act_s1 = { name: 'ActSeries', workspace: 'actws' };
   writeLegacyFixtureTree(root, t);
   for (const [id, sid, writerEmail, texts] of [
     ['dl_i1', 'dl_s1', bob, ['Legacy advice 1', 'Legacy advice 2']],
@@ -168,6 +170,23 @@ before(async () => {
   writeFileSync(join(root, 'series', 'fed001', 'series.json'), JSON.stringify({ version: 1, owner: adminEmail, epoch: 1, since }));
   for (const sid of ['dl_s1', 'dl_s2', 'dl_s3'])
     writeFileSync(join(root, 'series', sid, 'series.json'), JSON.stringify({ version: 1, owner: adminEmail, epoch: 1, since }));
+  mkdirSync(join(root, 'series', 'act_s1'), { recursive: true });
+  writeFileSync(join(root, 'series', 'act_s1', 'series.json'), JSON.stringify({ version: 1, owner: adminEmail, epoch: 1, since }));
+  const actInst = join(root, 'instances', 'act000000001');
+  mkdirSync(actInst, { recursive: true });
+  writeFileSync(join(actInst, 'instance.json'), JSON.stringify({ label: 'Ops', series: 'act_s1' }));
+  writeFileSync(join(actInst, 'screen.json'), JSON.stringify({ rev: 1, status: 'closed', items: [] }));
+  writeFileSync(join(actInst, 'log.jsonl'), [
+    { seq: 1, at: '2026-10-05T00:00:00.000Z', by: bob, op: 'create', logins: [] },
+    { seq: 2, at: '2026-10-05T00:01:00.000Z', by: bob, op: 'signoff', thread: 'c2', on: 2, text: 'Approved', commit: 'abc123' },
+    { seq: 3, at: '2026-10-05T00:02:00.000Z', by: bob, op: 'reject', thread: 'c3', on: 3, text: 'Needs rework' },
+    { seq: 4, at: '2026-10-05T00:03:00.000Z', by: 'agent', op: 'withdraw', thread: 'c4', on: 4, text: 'Superseded', see: 5, run: 1 },
+    { seq: 5, at: '2026-10-05T00:04:00.000Z', by: bob, op: 'react', on: 2, up: true },
+    { seq: 6, at: '2026-10-05T00:05:00.000Z', by: bob, op: 'outcome', item: 'inv-1', ref: 'R1', text: 'Clean close', run: 1 },
+    { seq: 7, at: '2026-10-05T00:06:00.000Z', by: 'agent', op: 'delivered', item: 'inv-1', to: 'cfo@demo.test', receipt: 'msg-9', run: 1 },
+    { seq: 8, at: '2026-10-05T00:07:00.000Z', by: bob, op: 'interrupt', why: 'user_stop' },
+    { seq: 9, at: '2026-10-05T00:08:00.000Z', by: bob, op: 'close' },
+  ].map(e => JSON.stringify(e) + '\n').join(''));
   writeFileSync(join(root, '.rf/wakes.json'), JSON.stringify({ pending: {}, fired: {}, requests: {
     old: { series: 'fed001', label: '2026-10', from: 'larkfield/Feeder/2026-09', at: since, text: 'inputs are in' },
   } }));
@@ -2577,4 +2596,62 @@ test('series rename, archive/restore, promote, and instance rename require serie
   assert.equal((await call('PUT', `/api/series/${sid}`, JSON.stringify({ archived: true }), b)).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ archived: true }))).status, 200);
   assert.equal((await call('PUT', `/api/series/${sid}`, JSON.stringify({ archived: false }), b)).status, 409, 'cannot restore child series while parent workspace is archived');
+});
+
+test('GET /api/instances/:id?peek=1 skips see() unread mutation and GET /api/activity includes lifecycle ops', async () => {
+  const b = sessionOf(await login(bob))!;
+  const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'TelemetryWS' }))).json();
+  assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ owners: [adminEmail], members: [bob] }))).status, 200);
+  const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'TelemetrySeries', logins: [], autonomous: false }), b)).json();
+  const { id: instId } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'T1', quiet: true }), b)).json();
+  assert.equal((await call('POST', `/api/instances/${instId}/comment`, JSON.stringify({ text: 'First comment', quiet: true }), b)).status, 200);
+
+  // Admin peeks with ?peek=1 -> unread stays true (seen file NOT updated).
+  const beforeRow = (await json('/api')).find((w: any) => w.id === ws).series[0].instances[0];
+  assert.equal(beforeRow.unread, true, 'starts unread for admin');
+  const peekRes = await call('GET', `/api/instances/${instId}?peek=1`);
+  assert.equal(peekRes.status, 200);
+  const peekBody = await peekRes.json();
+  assert.ok(Array.isArray(peekBody.log) && peekBody.log.length >= 2);
+  const afterPeekRow = (await json('/api')).find((w: any) => w.id === ws).series[0].instances[0];
+  assert.equal(afterPeekRow.unread, true, '?peek=1 must not mutate unread/see() state');
+
+  // Normal GET without ?peek=1 marks it seen.
+  assert.equal((await call('GET', `/api/instances/${instId}`)).status, 200);
+  const afterReadRow = (await json('/api')).find((w: any) => w.id === ws).series[0].instances[0];
+  assert.equal(afterReadRow.unread, false, 'normal GET without ?peek=1 marks instance read');
+
+  // Live HTTP react + close + outcome also surface cleanly in GET /api/activity.
+  const sinceLive = new Date(Date.now() - 1000).toISOString();
+  assert.equal((await call('POST', `/api/instances/${instId}/react`, JSON.stringify({ up: true }), b)).status, 200);
+  assert.equal((await call('POST', `/api/instances/${instId}/close`, JSON.stringify({ quiet: true }), b)).status, 200);
+  assert.equal((await call('POST', `/api/instances/${instId}/outcome`, JSON.stringify({ text: 'Live outcome' }), b)).status, 200);
+  const liveAct = await json(`/api/activity?since=${encodeURIComponent(sinceLive)}`);
+  const liveRow = liveAct.find((x: any) => x.path === 'TelemetryWS/TelemetrySeries/T1');
+  assert.ok(liveRow, 'live activity includes TelemetryWS/TelemetrySeries/T1');
+  assert.ok(liveRow.entries.some((e: any) => e.op === 'react' && e.up === true), 'live react surfaced');
+  assert.ok(liveRow.entries.some((e: any) => e.op === 'outcome' && e.text === 'Live outcome'), 'live outcome surfaced');
+
+  // Verify all 7 lifecycle ops from ActivityOpsWS/ActSeries/Ops surface cleanly with expected fields.
+  const actList = await json('/api/activity?since=2026-10-05T00:00:00.000Z');
+  const row = actList.find((x: any) => x.path === 'ActivityOpsWS/ActSeries/Ops');
+  assert.ok(row, 'activity includes ActivityOpsWS/ActSeries/Ops');
+  const byOp = new Map<string, any>(row.entries.map((e: any) => [e.op, e]));
+  for (const op of ['signoff', 'reject', 'withdraw', 'react', 'outcome', 'delivered', 'interrupt']) {
+    assert.ok(byOp.has(op), `GET /api/activity must include op=${op}`);
+  }
+  assert.equal(byOp.get('signoff').thread, 'c2');
+  assert.equal(byOp.get('signoff').text, 'Approved');
+  assert.equal(byOp.get('signoff').commit, 'abc123');
+  assert.equal(byOp.get('reject').text, 'Needs rework');
+  assert.equal(byOp.get('withdraw').by, 'agent');
+  assert.equal(byOp.get('withdraw').see, 5);
+  assert.equal(byOp.get('withdraw').run, 1);
+  assert.equal(byOp.get('react').up, true);
+  assert.equal(byOp.get('react').on, 2);
+  assert.equal(byOp.get('outcome').item, 'inv-1');
+  assert.equal(byOp.get('outcome').text, 'Clean close');
+  assert.equal(byOp.get('delivered').to, 'cfo@demo.test');
+  assert.equal(byOp.get('delivered').receipt, 'msg-9');
+  assert.equal(byOp.get('interrupt').why, 'user_stop');
 });

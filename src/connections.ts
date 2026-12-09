@@ -1596,7 +1596,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         }
       }
       const failed = answer.failed && redactApiKeys(answer.failed, apiKey);
-      log(failed ? 502 : answer.status, failed ? 0 : answer.bytes, s ? { ...(typeof json?.model === 'string' && json.model && { model: json.model }), cost, ...(estimated && { estimated: true }), ...(failed && { failed }) } : answer.incomplete ? { incomplete: true } : undefined);
+      const usage = s === openrouter ? openrouter.telemetry(answer.events, !!answer.cut) : undefined;
+      log(failed ? 502 : answer.status, failed ? 0 : answer.bytes, s ? { ...(typeof json?.model === 'string' && json.model && { model: json.model }), cost, ...(estimated && { estimated: true }), ...usage, ...(failed && { failed }) } : answer.incomplete ? { incomplete: true } : undefined);
       if (s === openrouter && !mine && !answer.failed) keyOut(apiKey, answer.status, answer.events.at(-1), method);
       if (mine && answer.status === 402) {
         // A revoked lease, a disabled key, or a replacement key must not receive a late expiry.
@@ -1744,6 +1745,8 @@ function forward(target: string, req: IncomingMessage, res: ServerResponse, o: {
         }
         const charged = openrouter.cost(e);
         if (charged !== undefined) summary.usage.cost = charged;
+        const stopReason = openrouter.extractStopReason(e);
+        if (stopReason !== undefined) summary.reason = stopReason;
         const exaCost = exa.cost(e);
         if (exaCost !== undefined) summary.costDollars = { total: exaCost };
         const delta = e?.delta?.text ?? e?.delta?.partial_json ?? e?.choices?.[0]?.delta?.content ?? e?.delta;

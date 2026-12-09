@@ -587,12 +587,25 @@ function runs(me: Me, since: string) {
 
 // What people and the agent said, what people uploaded, closed and deleted, and each run's failure, per instance `me` sees, since
 // `since`.
+const ACTIVITY_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'react', 'outcome', 'delivered', 'interrupt']);
 function activity(me: Me, since: string) {
   const t = treeView();
   return Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace])).flatMap(([sid]) => instances(sid).map(i => ({
     path: `${named(t, sid)}/${i.label}`,
-    entries: i.log.filter(e => e.at >= since && ((e.op === 'done' && e.error) || e.op === 'comment' || (isPerson(e) && ['upload', 'close', 'abandon', 'delete'].includes(e.op)))).map(e => ({
-      at: e.at, by: e.by, op: e.op, ...(e.op === 'comment' && { text: e.text }), ...(e.op === 'upload' && { file: e.file }), ...(e.op === 'done' && { run: e.run, error: e.error }),
+    entries: i.log.filter(e => e.at >= since && ((e.op === 'done' && e.error) || ACTIVITY_OPS.has(e.op) || (isPerson(e) && ['upload', 'close', 'abandon', 'delete'].includes(e.op)))).map(e => ({
+      at: e.at, by: e.by, op: e.op,
+      ...(e.text !== undefined && ['comment', 'signoff', 'reject', 'withdraw', 'outcome'].includes(e.op) && { text: e.text }),
+      ...(e.op === 'upload' && { file: e.file }),
+      ...(e.op === 'done' && { run: e.run, error: e.error }),
+      ...(e.thread !== undefined && ['signoff', 'reject', 'withdraw'].includes(e.op) && { thread: e.thread }),
+      ...(e.on !== undefined && ['signoff', 'reject', 'withdraw', 'react'].includes(e.op) && { on: e.on }),
+      ...(e.op === 'signoff' && e.commit !== undefined && { commit: e.commit }),
+      ...(e.op === 'withdraw' && e.see !== undefined && { see: e.see }),
+      ...(e.op === 'react' && { up: e.up }),
+      ...(e.op === 'outcome' && { ...(e.item !== undefined && { item: e.item }), ...(e.ref !== undefined && { ref: e.ref }), ...(e.see !== undefined && { see: e.see }) }),
+      ...(e.op === 'delivered' && { item: e.item, ...(e.to !== undefined && { to: e.to }), ...(e.receipt !== undefined && { receipt: e.receipt }) }),
+      ...(e.run !== undefined && ['withdraw', 'outcome', 'delivered'].includes(e.op) && { run: e.run }),
+      ...(e.op === 'interrupt' && e.why !== undefined && { why: e.why }),
     })),
   })).filter(b => b.entries.length));
 }
@@ -1891,7 +1904,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const items = inst.doc.items;
     const itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst, i.file!)])));
     const prev = await previous(inst, items, itemSums);
-    if (!verifyOnly) see(by, inst.id, inst.log.at(-1)!.seq);
+    if (!verifyOnly && url.searchParams.get('peek') !== '1') see(by, inst.id, inst.log.at(-1)!.seq);
     const liveTree = treeView(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
     const openNow = inst.doc.status === 'open';
     const who = owner(inst), current = { ...who, workspace: s.workspace };

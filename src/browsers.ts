@@ -2967,6 +2967,7 @@ export async function judgeBrowserSession(
       let entry: Entry;
       try { entry = JSON.parse(line); } catch { continue; }
       if (!entry || entry.rec === '_summary' || entry.rec === 'http_end') continue;
+      if (entry.live || entry.liveAtEnd) continue;
       const isV2 = entry.descV === 1 && Array.isArray(entry.actions) && typeof entry.completeness === 'object';
       const isWrite = entry.isWrite === true || !SAFE_METHODS.has(String(entry.method ?? 'GET').toUpperCase());
       if (!isV2 || !isWrite || entry.blocked) continue;

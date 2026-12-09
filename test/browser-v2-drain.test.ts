@@ -1872,3 +1872,74 @@ test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overfl
     reloadExecPolicyConfig({ strict: true });
   }
 });
+
+test('judgeBrowserSession skips human /view/drive writes (entry.live || entry.liveAtEnd) without flagging or billing Stage-2', async () => {
+  const { syncCosts } = await import('../src/costs.ts');
+  const inst = makeInst('skip-live-writes');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  const sess = remoteSessions.get(id)!;
+
+  const baseWrite = {
+    descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' },
+    t: '2026-12-09T06:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
+    method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+    reqType: 'application/json', bodyShape: { action: 'string' },
+    prefixBytes: 0, bodyComplete: false, decodeComplete: false, reqOmitted: 'live',
+    completeness: { transport: 'complete', decode: 'incomplete', extract: 'incomplete' },
+    actions: [{ family: 'rest', op: 'POST', resource: '/api/human-click', coverage: 'incomplete' }],
+    status: 200, dispatch: 'dispatched',
+  };
+
+  sess.http = [
+    // 1. Human /view/drive click stamped live: true -> MUST skip (never flag, never call decide)
+    { ...baseWrite, n: 1, seq: 1, path: '/api/human-live', url: 'https://erp.example.com/api/human-live', live: true },
+    // 2. Request overlapping human takeover stamped liveAtEnd: true -> MUST skip
+    { ...baseWrite, n: 2, seq: 2, path: '/api/human-live-end', url: 'https://erp.example.com/api/human-live-end', liveAtEnd: true },
+    // 3. Genuine agent write -> MUST be evaluated and passed to Stage-2
+    {
+      ...baseWrite, n: 3, seq: 3, path: '/api/agent-write', url: 'https://erp.example.com/api/agent-write',
+      reqOmitted: undefined, prefixBytes: 32, bodyComplete: true, decodeComplete: true,
+      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+      actions: [{ family: 'rest', op: 'POST', resource: '/api/agent-write', coverage: 'complete' }],
+    },
+  ];
+  sess.sealed = true;
+
+  const judgedPaths: string[] = [];
+  const costsBefore = syncCosts().length;
+  setBrowserDecide(async input => {
+    judgedPaths.push(input.req.path);
+    return { action: 'allow', reason: 'agent-only', cost: 0.001, payloadSensitive: 0.1 };
+  });
+  try {
+    await b.close('erp');
+    await drainBrowserJudgments();
+    const audit = readBrowserAudit(inst, id);
+    assert.equal(audit.policy?.totalWrites, 1, 'only the non-live agent write is counted');
+    assert.deepEqual(judgedPaths, ['/api/agent-write'], 'Stage-2 decide() never runs on live or liveAtEnd writes');
+    assert.equal(Object.keys(audit.policy?.decisions ?? {}).length, 1);
+    assert.ok(audit.policy?.decisions?.['3'], 'decision exists only for agent write n=3');
+
+    // Session with ONLY live/liveAtEnd writes produces zero Stage-2 calls, zero billed costs, and no sidecar.
+    const inst2 = makeInst('only-live-writes');
+    const b2 = new Browsers(inst2, 1);
+    const id2 = await b2.browser('erp');
+    const sess2 = remoteSessions.get(id2)!;
+    sess2.http = [
+      { ...baseWrite, n: 1, seq: 1, path: '/api/only-live', url: 'https://erp.example.com/api/only-live', live: true },
+      { ...baseWrite, n: 2, seq: 2, path: '/api/only-live-end', url: 'https://erp.example.com/api/only-live-end', liveAtEnd: true },
+    ];
+    sess2.sealed = true;
+    const before2 = judgedPaths.length;
+    const costsBefore2 = syncCosts().length;
+    await b2.close('erp');
+    await drainBrowserJudgments();
+    assert.equal(judgedPaths.length, before2, 'live-only session never calls Stage-2 decide()');
+    assert.equal(syncCosts().length, costsBefore2, 'live-only session logs zero Stage-2 costs');
+    assert.equal(readBrowserAudit(inst2, id2).policy, undefined, 'live-only session writes no policy sidecar');
+    assert.ok(syncCosts().length >= costsBefore);
+  } finally {
+    setBrowserDecide(undefined);
+  }
+});
