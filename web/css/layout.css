@@ -65,6 +65,11 @@ a { color: inherit; }
 .row.wake, .row.req { font-size: 12px; color: var(--ink-2); }
 .note { display: grid; gap: 4px; padding: 8px 0; border-bottom: 1px solid var(--rule); }
 .note summary { cursor: pointer; color: var(--ink-2); }
+.note .pb { white-space: pre-wrap; }
+.note .pb code { font: 12px var(--mono); }
+.note .pb table { border-collapse: collapse; margin: 4px 0; white-space: normal; display: block; max-width: 100%; overflow-x: auto; }
+.note .pb td { border: 1px solid var(--rule); padding: 3px 8px; font-size: 12.5px; }
+.note .pb tr:first-child td { font-weight: 600; background: var(--paper); }
 /* A row keeps to one line: its name gives way, cut short with the whole of it on hover; what follows it never does. */
 .row .nm { flex: 1 1 0; min-width: 0; display: flex; align-items: center; padding: 5px 0; text-decoration: none; }
 .row .l { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -265,9 +270,14 @@ button.release:hover { text-decoration: underline; }
 [aria-busy=true] { pointer-events: none; opacity: .6; cursor: progress; }
 
 /* The instance's slices, Inputs, Steps and Outputs, side by side, each scrolling on its own; in the list view, one over the other,
-   each as tall as its rows up to an even share. */
+   Outputs first, each as tall as its rows up to an even share. */
+.pbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 28px; border-bottom: 1px solid var(--rule); background: var(--paper); }
+.pbar input { flex: 0 1 260px; min-width: 140px; font: inherit; font-size: 12.5px; padding: 4px 8px; border: 1px solid var(--rule-2); border-radius: var(--r1); background: var(--sheet); color: var(--ink); }
+.pbar .seg { margin: 0 0 0 auto; background: var(--paper); }
+.pbar .seg button { padding: 3px 9px; font-size: 12px; }
+.filter-empty { padding: 14px 2px; }
 .panes { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); grid-template-areas: "ins steps outs"; position: relative; }
-.panes.list { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(3, minmax(0, auto)); grid-template-areas: "ins" "steps" "outs"; }
+.panes.list { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(3, minmax(0, auto)); grid-template-areas: "outs" "ins" "steps"; }
 .pane { padding: 22px 28px 20px; display: flex; flex-direction: column; position: relative; overflow: auto; min-width: 0; scrollbar-gutter: stable; }
 /* Always-visible scrollbars, so a long list of inputs or outputs shows it goes on (Edge's overlay scrollbars hide until hovered). */
 .pane::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -278,7 +288,8 @@ button.release:hover { text-decoration: underline; }
 .ins { grid-area: ins; }
 .outs { grid-area: outs; border-left: 1px solid var(--rule); }
 .steps { grid-area: steps; border-left: 1px solid var(--rule); }
-.panes.list :is(.steps, .outs) { border-left: 0; border-top: 1px solid var(--rule); }
+.panes.list :is(.ins, .steps) { border-left: 0; border-top: 1px solid var(--rule); }
+.panes.list .outs { border-left: 0; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; align-content: start; }
 .tiles:empty { display: none; }
 .view { position: absolute; right: 72px; bottom: 12px; z-index: 4; }
@@ -413,8 +424,17 @@ iframe.mail { width: 100%; border: 0; background: var(--doc); }
 .card { position: fixed; z-index: 20; width: 396px; max-height: 80dvh; overflow: auto; overflow-x: hidden; overflow-wrap: anywhere; background: var(--sheet); border: 1px solid var(--rule-2); border-radius: var(--r2); box-shadow: var(--shadow-card); padding: 14px 16px 12px; }
 .card .cf { font-weight: 600; font-size: 13px; word-break: break-word; }
 .card.wide { width: 600px; }
+@media (min-width: 801px) {
+  .card.wide.sheet { width: min(920px, 82vw); }
+  .card.wide.sheet .cpv { height: min(440px, 50dvh); }
+}
 .cpv { display: flex; flex-direction: column; height: 340px; margin: 4px 0 2px; border: 1px solid var(--rule); border-radius: var(--r1); overflow: hidden; }
 .cpv .tabs { padding: 6px 8px; }
+.cpv .sh td:not(.rn):not([colspan]) { max-width: 260px; white-space: normal; overflow-wrap: break-word; }
+.cpv .sh td.num { white-space: nowrap; }
+.cpv .pvb::-webkit-scrollbar { width: 8px; height: 8px; }
+.cpv .pvb::-webkit-scrollbar-track { background: var(--rule); }
+.cpv .pvb::-webkit-scrollbar-thumb { background: var(--edge); border: 2px solid var(--rule); border-radius: 5px; }
 .card .cp { font-size: 12px; color: var(--ink-3); margin: 2px 0 10px; }
 .card .cp b { font-weight: 500; color: var(--ink); }
 .card .cp b.p { color: var(--person); }
@@ -453,7 +473,7 @@ iframe.mail { width: 100%; border: 0; background: var(--doc); }
 .corr { color: var(--amber); font-weight: 600; }
 .audit { padding-bottom: 12px; }
 .audit > .sub { padding: 10px 20px 4px; }
-.audit .e { padding: 4px 20px; font-size: 12.5px; }
+.audit .e { grid-template-columns: 92px minmax(0, 1fr); gap: 8px; padding: 4px 20px; font-size: 12.5px; }
 .ba-wrap { padding: 14px 18px; display: flex; flex-direction: column; gap: 12px; }
 .ba-meta { display: flex; flex-direction: column; gap: 8px; border-bottom: 1px solid var(--rule); padding-bottom: 10px; }
 .ba-integ { font-size: 12.5px; font-weight: 600; }
@@ -575,6 +595,7 @@ a.more, a.up { display: block; font-size: 12px; color: var(--ink-3); cursor: poi
   .menu { display: inline-block; }
   .bar { padding: 10px 14px; }
   .draining { padding: 6px 14px; }
+  .pbar { padding: 6px 14px; }
   .masthead { padding: 0 14px; }
   .app-name .pagename, .user .mail, .sidefold { display: none; }
   .mv { grid-template-columns: minmax(0, 1fr); }

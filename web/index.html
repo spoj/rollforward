@@ -17,6 +17,7 @@
     <div class="draining" id="draining" hidden></div>
     <div class="needs" id="needs" hidden></div>
     <div class="corrs" id="corrs" hidden></div>
+    <div class="pbar" id="pbar" hidden><input type="search" id="pfilter" placeholder="Filter files…" autocomplete="off" spellcheck="false" aria-label="Filter files in this instance"><span class="seg" id="porder"></span></div>
     <div class="panes" id="panes">
       <section class="pane outs" id="outs" data-pane="out"></section>
       <section class="pane ins" id="ins" data-pane="in"></section>
@@ -60,6 +61,24 @@ function took(e) {
 }
 const when = iso => new Date(iso).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
 const hhmm = iso => iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const FULL_TIME = new Intl.DateTimeFormat([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+function shortWhen(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return time;
+  const day = `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  return d.getFullYear() === now.getFullYear() ? `${day}, ${time}` : `${day} ${d.getFullYear()}, ${time}`;
+}
+function fullWhen(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso) : `${FULL_TIME.format(d)} \u00b7 ${iso}`;
+}
+const timeHtml = iso => iso ? `<time datetime="${esc(iso)}" title="${esc(fullWhen(iso))}">${shortWhen(iso)}</time>` : '';
 const fname = f => (typeof f === 'string' ? f : f.path).split('/').pop();
 function fileUrl(path, kind = 'files') {
   if (typeof path !== 'string') return `/${kind}/${enc(path.inst)}/${path.path.split('/').map(enc).join('/')}${path.sha256 ? `?sha256=${enc(path.sha256)}` : ''}`;
@@ -589,16 +608,20 @@ function logIndex() {
   if (logIx?.log === log && logIx.n === log.length) return logIx;
   const from = log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
   const ix = {
-    log, n: log.length, copied: from, outcomes: [], outcomeItems: new Set(), delivered: new Map(), versions: new Map(), uploads: new Map(), points: new Map(),
+    log, n: log.length, copied: from, outcomes: [], outcomeItems: new Set(), delivered: new Map(), versions: new Map(), uploads: new Map(), points: new Map(), itemAt: new Map(),
     runs: [], runFirst: new Map(), runLast: new Map(), doneFirst: new Map(), makers: [], verdicts: new Map(), reacts: new Map(), rulesByThread: new Map(), expiredLast: new Map(),
   };
   for (const e of log) {
     const op = e.op;
     if (op === 'upload' && !ix.uploads.has(e.file)) ix.uploads.set(e.file, e);
     if (op === 'point') {
-      if (!ix.points.has(e.file)) ix.points.set(e.file, e);
-      if (e.file) ix.versions.set(e.item, (ix.versions.get(e.item) ?? 0) + 1);
+      if (e.file) {
+        ix.points.set(e.file, e);
+        ix.versions.set(e.item, (ix.versions.get(e.item) ?? 0) + 1);
+      }
+      if (e.item) ix.itemAt.set(e.item, e);
     }
+    if (op === 'item' && e.item) ix.itemAt.set(e.item, e);
     if (op === 'run') {
       ix.runs.push(e);
       if (!ix.runFirst.has(e.run)) ix.runFirst.set(e.run, e);
@@ -646,13 +669,37 @@ function tile(item) {
   }
   const p = provenance(item.file), sent = ix.delivered.get(item.id)?.at(-1);
   const v = ix.versions.get(item.id) ?? 0;
-  return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' · v' + v : ''}</span><span class="nc ${open ? 'q' : ''}">${count}</span></div><div class="fn">${esc(item.name)}</div><div class="file">${esc(fname(item.file))}</div>${item.headline ? `<div class="hl">${esc(item.headline)}</div>` : ''}${item.source ? `<div class="src">${esc(item.source)}</div>` : ''}${item.destination ? `<div class="dst" title="${esc(item.destination)}">\u2192 ${esc(item.destination)}</div>` : ''}${sent ? `<div class="sent" title="${esc(sent.receipt)}">Sent ${hhmm(sent.at)} to ${esc(sent.to)}</div>` : ''}<div class="meta"><b>${person(p.by)}</b> · ${hhmm(p.at)}</div></div>`;
+  return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' · v' + v : ''}</span><span class="nc ${open ? 'q' : ''}">${count}</span></div><div class="fn">${esc(item.name)}</div><div class="file">${esc(fname(item.file))}</div>${item.headline ? `<div class="hl">${esc(item.headline)}</div>` : ''}${item.source ? `<div class="src">${esc(item.source)}</div>` : ''}${item.destination ? `<div class="dst" title="${esc(item.destination)}">\u2192 ${esc(item.destination)}</div>` : ''}${sent ? `<div class="sent" title="${esc(sent.receipt)}${sent.at ? ` \u00b7 ${esc(fullWhen(sent.at))}` : ''}">Sent ${shortWhen(sent.at)} to ${esc(sent.to)}</div>` : ''}<div class="meta"><b>${person(p.by)}</b>${p.at ? ` · ${timeHtml(p.at)}` : ''}</div></div>`;
 }
 
-// The instance in three slices: Inputs, Steps and Outputs. On a desktop a toggle, kept in this browser, shows them as lists, each sorting by
-// the column its heading names; a phone shows tiles, Outputs first.
+const isProcessStep = i => i.kind === 'step' && i.file === 'working/process.md';
+function itemRecency(i) {
+  const ix = logIndex();
+  const e = i.file ? (i.file.startsWith('upload/') ? ix.uploads.get(i.file) : ix.points.get(i.file)) : ix.itemAt.get(i.id);
+  const ms = e?.at ? Date.parse(e.at) : NaN;
+  return [Number.isFinite(ms) ? ms : -Infinity, e?.seq ?? -1];
+}
+function orderItems(pane, xs) {
+  const oldest = localStorage.itemOrder === 'oldest', dir = oldest ? 1 : -1;
+  const pinned = pane === 'step' ? xs.filter(isProcessStep) : [];
+  const rest = pane === 'step' ? xs.filter(i => !isProcessStep(i)) : xs;
+  const ranked = rest.map((item, idx) => ({ item, idx, stamp: itemRecency(item), hasFile: !!item.file }));
+  ranked.sort((a, b) => {
+    if (!oldest && a.hasFile !== b.hasFile) return a.hasFile ? -1 : 1;
+    if (a.stamp[0] !== b.stamp[0]) return dir * (a.stamp[0] - b.stamp[0]);
+    if (a.stamp[1] !== b.stamp[1]) return dir * (a.stamp[1] - b.stamp[1]);
+    return a.stamp[0] === -Infinity && a.stamp[1] === -1 ? a.idx - b.idx : dir * (a.idx - b.idx);
+  });
+  return [...pinned, ...ranked.map(r => r.item)];
+}
+const matchesItem = (i, q) => !q || [i.name, i.file, i.headline, i.destination, i.source].some(v => v && String(v).toLowerCase().includes(q));
+
+// The instance in three slices: Inputs, Steps and Outputs. On a desktop a toggle, kept in this browser, shows them as lists, Outputs
+// first, each sorting by the column its heading names; a phone shows tiles, Outputs first.
 function renderPanes() {
   if (!me) return;
+  const show = !!(data && !gone());
+  $('#pbar').hidden = !show;
   $('#outs').hidden = $('#steps').hidden = $('#view').hidden = !data;
   if (!data) return put($('#ins'), `<div class="empty">${archived() ? 'Archived · read-only' : cur?.s ? (cur.s.owner === me.email ? 'No instance yet. Make one with + by the series.' : 'No instance yet.') : cur ? 'No series yet. Make one with + by the workspace.' : me.can.includes('create') ? 'No workspace yet. Make one with + by the filter.' : 'No workspace yet: an admin makes one or adds you to one.'}</div>`);
   if (gone()) {
@@ -662,8 +709,16 @@ function renderPanes() {
   const exec = canExec(), stored = localStorage[`seen:${instPath()}`], items = data.doc.items, list = localStorage.view === 'list' && innerWidth > 800;
   seen = stored ? JSON.parse(stored) : {};
   if (!stored) markSeen(items);
-  const ins = items.filter(i => i.kind === 'input'), outs = items.filter(i => i.kind === 'output'), steps = items.filter(i => i.kind === 'step');
-  const head = (title, list, pane, count = list.length ? `${list.filter(i => i.file).length} of ${list.length}` : '') => `<div class="ph"><h2>${title}</h2><span class="c">${count}</span>${exec && pane ? `<button class="btn" data-act="add" data-pane="${pane}">${ICON.files}Add files</button>` : ''}</div>`;
+  const q = ($('#pfilter')?.value ?? '').trim().toLowerCase(), oldest = localStorage.itemOrder === 'oldest';
+  put($('#porder'), [['newest', 'Newest'], ['oldest', 'Oldest']].map(([v, name]) => `<button class="${oldest === (v === 'oldest') ? 'sel' : ''}" data-act="item-order" data-id="${v}">${name}</button>`).join(''));
+  const insAll = items.filter(i => i.kind === 'input'), outsAll = items.filter(i => i.kind === 'output'), stepsAll = items.filter(i => i.kind === 'step');
+  const ins = orderItems('in', insAll.filter(i => matchesItem(i, q)));
+  const outs = orderItems('out', outsAll.filter(i => matchesItem(i, q)));
+  const steps = orderItems('step', stepsAll.filter(i => matchesItem(i, q)));
+  const head = (title, shown, all, pane) => {
+    const count = all.length ? `${q ? shown.length : all.filter(i => i.file).length} of ${all.length}` : '';
+    return `<div class="ph"><h2>${title}</h2><span class="c">${count}</span>${exec && pane ? `<button class="btn" data-act="add" data-pane="${pane}">${ICON.files}Add files</button>` : ''}</div>`;
+  };
   const adding = pane => uploads.filter(u => u.pane === pane && u.path === instPath()).map(u => `<div class="tile ghost"><div class="ext"><span>UPLOADING</span></div><div class="fn">${esc(u.f.name)}</div><div class="prog"><i style="width:${u.pct}%"></i></div></div>`).join('');
   const files = new Set(items.filter(i => i.file).map(i => fileUrl(i.file))), also = new Map();
   for (const t of threads) for (const p of t.posts) for (const f of p.by === 'agent' ? p.files ?? [] : []) {
@@ -672,12 +727,14 @@ function renderPanes() {
   }
   const via = t => t.item ? `on <a data-act="opencard" data-item="${esc(t.item)}">${esc(items.find(i => i.id === t.item)?.name ?? t.item)}</a>` : `in <a data-act="thread" data-thread="${esc(t.id)}">a comment</a>`;
   const alsoUsed = also.size ? `<div class="also"><div class="ah">Also used</div>${[...also.values()].map(([f, t]) => `<div>${attachmentHtml(f)} <span class="via">· cited ${via(t)}</span></div>`).join('')}</div>` : '';
-  const body = (pane, xs) => `${list ? listHtml(pane, xs) : ''}<div class="tiles">${list ? '' : xs.map(tile).join('')}${adding(pane)}</div>`;
+  const body = (pane, xs, all) => q && !xs.length && all.length
+    ? '<div class="empty filter-empty">No matching files.</div>'
+    : `${list ? listHtml(pane, xs) : ''}<div class="tiles">${list ? '' : xs.map(tile).join('')}${adding(pane)}</div>`;
   $('#panes').classList.toggle('list', list);
   put($('#view'), `<span class="seg">${[['tiles', 'Tiles'], ['list', 'List']].map(([v, name]) => `<button class="${list === (v === 'list') ? 'sel' : ''}" data-act="view" data-id="${v}">${name}</button>`).join('')}</span>`);
-  put($('#ins'), head('Inputs', ins, 'in') + body('in', ins) + alsoUsed);
-  put($('#outs'), head('Outputs', outs, 'out') + body('out', outs));
-  put($('#steps'), head('Steps', steps) + body('step', steps));
+  put($('#ins'), head('Inputs', ins, insAll, 'in') + body('in', ins, insAll) + alsoUsed);
+  put($('#outs'), head('Outputs', outs, outsAll, 'out') + body('out', outs, outsAll));
+  put($('#steps'), head('Steps', steps, stepsAll) + body('step', steps, stepsAll));
   prevSigs = Object.fromEntries(items.map(i => [i.id, sig(i)]));
   light();
 }
@@ -695,7 +752,7 @@ function listHtml(pane, xs) {
   if (s) rows.sort((a, b) => s.dir * (typeof a[s.key] === 'number' ? a[s.key] - b[s.key] : String(a[s.key]).localeCompare(String(b[s.key]), undefined, { numeric: true })));
   const tr = r => `<tr class="lrow ${!r.i.file ? 'ghost' : r.p.person ? 'person' : 'agent'} ${openItem === r.i.id ? 'on' : ''} ${seen[r.i.id] !== sig(r.i) ? 'fresh' : ''}" data-item="${esc(r.i.id)}">`
     + `<td><span class="fn">${esc(r.name)}</span>${r.i.file ? `<span class="file">${esc(fname(r.i.file))}</span>` : ''}</td><td>${esc(r.where)}</td>`
-    + `<td>${r.i.file ? `<b>${person(r.p.by)}</b> ${hhmm(r.p.at)}` : r.i.kind === 'input' ? 'Missing' : 'Not built yet'}</td>${pane === 'out' ? `<td class="headline">${esc(r.headline)}</td>` : ''}<td>${r.changed}</td>`
+    + `<td>${r.i.file ? `<b>${person(r.p.by)}</b>${r.p.at ? ` ${timeHtml(r.p.at)}` : ''}` : r.i.kind === 'input' ? 'Missing' : 'Not built yet'}</td>${pane === 'out' ? `<td class="headline">${esc(r.headline)}</td>` : ''}<td>${r.changed}</td>`
     + `<td class="${r.asks ? 'q' : ''}">${r.asks ? `${r.asks} to answer` : r.on.length ? plural(r.on.length, 'comment') : ''}</td></tr>`;
   return `<table class="lst"><tr>${cols.map(([k, name]) => `<th data-act="sort" data-pane="${pane}" data-key="${k}" ${s?.key === k ? `aria-sort="${s.dir > 0 ? 'ascending' : 'descending'}"` : ''} ${k === 'changed' && was ? `title="Since ${esc(was.label)}"` : ''}>${name}</th>`).join('')}</tr>${rows.map(tr).join('')}</table>`;
 }
@@ -809,7 +866,7 @@ function logText(e) {
     correction: () => `${w} marked ${e.item ? item(e.item) : 'the instance'}${e.ref ? ` at ${esc(e.ref)}` : ''}${e.kind ? ` ${esc(e.kind)}` : ''}<div class="d">${esc(e.text)}${seeHtml(e.see)}</div>`,
     said: () => `${w} left a note in <a href="#/${esc(e.inst)}">${esc(labelOf(e.inst, e.label))}</a>, ${esc(e.thread)}`,
     corrected: () => `${w} recorded an outcome on <a href="#/${esc(e.inst)}">${esc(cur.s?.instances.find(i => i.id === e.inst)?.label ?? labelOf(e.inst, e.label))}</a>${e.item ? ` ${esc(e.item)}` : ''}${e.kind ? ` (${esc(e.kind)})` : ''}`,
-    comment: () => `${w} ${data.standing[e.seq] === 'note' ? `left a note${data.doc.status === 'open' ? ` for ${who(data.owner.by)}` : ''}` : e.by !== 'agent' ? 'commented' : e.ask ? `${e.ask === 'proposal' ? 'proposed' : 'asked'}${e.to ? ' ' + who(e.to) : ''}` : 'said'}${e.item ? ` on ${item(e.item)}${e.ref ? ` at ${esc(e.ref)}` : ''}` : ''}<div class="d">${esc(e.text)}</div>`,
+    comment: () => `${w} ${data.standing[e.seq] === 'note' ? `left a note${data.doc.status === 'open' ? ` for ${who(data.owner.by)}` : ''}` : e.by !== 'agent' ? 'commented' : e.ask ? `${e.ask === 'proposal' ? 'proposed' : 'asked'}${e.to ? ' ' + who(e.to) : ''}` : 'said'}${e.item ? ` on ${item(e.item)}${e.ref ? ` at ${esc(e.ref)}` : ''}` : ''}<div class="d">${e.by === 'agent' ? inlineMd(e.text) : esc(e.text)}</div>`,
     resolve: () => `${w} resolved a thread${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
     react: () => `${w} ${e.up === null ? 'took back a reaction' : e.up ? 'gave a thumbs up' : 'gave a thumbs down'} on ${e.on ? `comment c${e.on}` : 'the instance'}`,
     wake: () => `${data.standing[e.seq] === 'note' ? `${person(e.from)} would wake it: a note${data.doc.status === 'open' ? ` for ${who(data.owner.by)}` : ''}` : `Woken${e.from ? ` by ${who(e.from)}` : ''}`}${[e.reason, e.text].filter(Boolean).map(t => `<div class="d">${esc(t)}</div>`).join('')}`,
@@ -919,12 +976,12 @@ function renderAudit() {
   const res = s => s.result === undefined ? (data.run ? '<span class="spin"></span>' : 'no result') : s.error ? `<span class="bad">${esc(firstLine(s.result) || 'failed')}</span>`
     : s.kind === 'read' ? `${s.lines} lines` : firstLine(s.result) ? esc(firstLine(s.result)) + (s.lines > 1 ? ` +${s.lines - 1} lines` : '') : 'no output';
   const trace = cur?.i && linesKey.startsWith(`${instPath()}:`) ? lines : [];
-  const steps = trace.filter(s => s.kind !== 'user').map(s => ({ at: s.at, html: s.kind === 'say' ? `${actor('agent', s.at)} said ${esc(firstLine(s.text))}`
+  const steps = trace.filter(s => s.kind !== 'user').map(s => ({ at: s.at, html: s.kind === 'say' ? `${actor('agent', s.at)} said ${inlineMd(firstLine(s.text).replace(/^#+\s+/, ''))}`
     : `<b>${VERB[s.kind] ?? esc(s.kind)}</b> <code>${esc(firstLine(s.kind === 'bash' ? s.text : s.text.split(`/${cur.s.name}/`).pop()))}</code> \u23BF ${res(s)}` }));
   const rows = [...data.log.map(e => ({ at: e.at, html: logText(e) })), ...steps].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   const runs = data.log.filter(e => e.op === 'run').length, cost = data.log.reduce((t, e) => t + (e.op === 'done' ? e.cost : 0), 0) + (data.run?.cost ?? 0);
   const est = data.log.some(e => e.op === 'done' && e.estimated) || data.run?.estimated;
-  put($('#audit'), `<div class="sub">${plural(runs, 'run')}, ${usd(cost, est)}</div>` + rows.map(r => `<div class="e"><span class="tm">${hhmm(r.at)}</span><div>${r.html}</div></div>`).join(''));
+  put($('#audit'), `<div class="sub">${plural(runs, 'run')}, ${usd(cost, est)}</div>` + rows.map(r => `<div class="e"><span class="tm" title="${esc(fullWhen(r.at))}">${shortWhen(r.at)}</span><div>${r.html}</div></div>`).join(''));
   if ($('#log').dataset.end !== 'no') $('#log').scrollTop = $('#log').scrollHeight;
 }
 
@@ -962,56 +1019,130 @@ async function toggleAudit() {
 
 const VERB = { read: 'Read', bash: 'Ran', edit: 'Edited', write: 'Wrote' };
 const firstLine = t => t.trim().split('\n')[0];
+const inlineMd = s => esc(s)
+  .replace(/`([^`]+)`/g, '<code>$1</code>')
+  .replace(/(<code>[^]*?<\/code>|<[^>]*>)|\*\*(.+?)\*\*/g, (m, skip, b) => skip || `<strong>${b}</strong>`);
+const unesc = s => s.replace(/&(amp|quot|#39|lt|gt);/g, (_, k) => ({ amp: '&', quot: '"', '#39': "'", lt: '<', gt: '>' }[k]));
+function cleanSubpath(sub) {
+  const parts = [];
+  for (const seg of sub.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') return null;
+    parts.push(seg);
+  }
+  return parts.length >= 2 && (parts[0] === 'upload' || parts[0] === 'working') ? parts.join('/') : null;
+}
+function resolveRelPath(raw, ctx) {
+  if (!raw || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(raw)) return null;
+  let m;
+  if ((m = raw.match(/^\.\.\/\.\.\/([^/]+)\/([^/]+)\/((?:upload|working)\/.+)$/))) {
+    const targetS = ctx.w?.series.find(x => x.name === m[1]);
+    const targetI = targetS?.instances.find(i => i.label === m[2]);
+    const path = cleanSubpath(m[3]);
+    return targetI && path ? { inst: targetI.id, path, title: `${targetS.name} \u00b7 ${targetI.label} \u00b7 ${path}` } : null;
+  }
+  if ((m = raw.match(/^\.\.\/([^/]+)\/((?:upload|working)\/.+)$/))) {
+    const targetS = ctx.s?.instances.some(i => i.label === m[1]) ? ctx.s : ctx.noteSeries;
+    const targetI = targetS?.instances.find(i => i.label === m[1]);
+    const path = cleanSubpath(m[2]);
+    return targetI && path ? { inst: targetI.id, path, title: `${targetS.name} \u00b7 ${targetI.label} \u00b7 ${path}` } : null;
+  }
+  if ((m = raw.match(/^((?:upload|working)\/.+)$/))) {
+    const path = cleanSubpath(m[1]);
+    return ctx.inst && path ? { inst: ctx.inst, path, title: path } : null;
+  }
+  return null;
+}
+const relLinkHtml = (hit, label = esc(fname(hit.path))) =>
+  `<a data-act="preview" data-pin="${esc(JSON.stringify({ inst: hit.inst, path: hit.path }))}" title="${esc(hit.title)}">${label}</a>`;
 // A link to comment cN of this instance or another of its series: a click shows it there; hovering names who wrote it and its first
 // words, another instance's once its log is fetched.
-const cref = (seq, text, inst = cur.i.id) => {
-  const e = inst === cur.i.id && data.log[seq - 1];
-  return `<a class="cref" data-act="cref" data-inst="${inst}" data-seq="${seq}"${e?.op === 'comment' ? ` title="${esc(`${nameOf(e.by)}: ${firstLine(e.text).slice(0, 80)}`)}"` : ''}>${text}</a>`;
+const cref = (seq, text, inst = cur?.i?.id) => {
+  const e = inst && inst === cur?.i?.id && data?.log[seq - 1];
+  return `<a class="cref" data-act="cref" data-inst="${esc(inst)}" data-seq="${seq}"${e?.op === 'comment' ? ` title="${esc(`${nameOf(e.by)}: ${firstLine(e.text).slice(0, 80)}`)}"` : ''}>${text}</a>`;
 };
 // A bare cN in a post, a comment of this instance, links it, but not as part of an address, a query, an entity or a cell's; a link's or
 // code's text stays as it is.
 const crefs = h => h.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|(?<![\w/.#=&;!:?-])c(\d+)\b(?![\w-]|\.\w)/g, (m, skip, n) => skip || data.log[n - 1]?.op !== 'comment' ? m : cref(+n, m));
-// A file in the agent's markdown, by its path in the instance, or ../<label>/… in another of its series: [name](working/x.csv) links it,
-// opening the preview, and an image, ![name](working/x.png) or relative to a markdown file, shows as a thread's file does (external,
-// absolute, or escaping paths stay literal); a path may hold spaces and one level of parentheses, as in TB (final).csv, and a link's an &,
-// which the text holds escaped and data-file decodes. [name](#cN) links a comment, and [name](../<label>#cN) one of another instance, last,
-// so what its title quotes of the comment is left as it is.
-const inline = (s, base, inst) => s.replace(/!\[([^\]]*)\]\(((?:[^()]|\([^()]*\))+\.(?:png|jpe?g|gif|webp|svg))\)/gi, (m, alt, f) => {
-  const raw = f.replace(/&(amp|quot|#39|lt|gt);/g, (_, k) => ({ amp: '&', quot: '"', '#39': "'", lt: '<', gt: '>' }[k]));
-  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(raw)) return m;
-  const cross = raw.match(/^(\.\.\/(?!\.\.\/)[^/]+\/)(?=(?:upload|working)\/)/)?.[1];
-  const prefix = cross ?? base?.match(/^(\.\.\/[^/]+\/)/)?.[1] ?? '';
-  const rooted = cross || /^(?:upload|working)\//.test(raw);
-  const rel = !rooted && base ? (prefix ? base.slice(prefix.length) : base) : '';
-  const parts = rel ? rel.split('/').slice(0, -1) : [];
-  for (const seg of (cross ? raw.slice(cross.length) : raw).split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') { if (!parts.length) return m; parts.pop(); }
-    else parts.push(seg);
+// A file in the agent's markdown, by its path in the instance, ../<label>/… in another of its series, or ../../<series>/<label>/… in
+// another series of its workspace: [name](working/x.csv) links it, opening the preview, and an image, ![name](working/x.png) or
+// relative to a markdown file, shows as a thread's file does (external, absolute, or escaping paths stay literal); a path may hold
+// spaces and one level of parentheses, as in TB (final).csv, and a link's an &, which the text holds escaped and data-file decodes.
+// [name](#cN) links a comment, and [name](../<label>#cN) one of another instance, last, so what its title quotes of the comment is
+// left as it is.
+function inline(s, base, inst, ctx) {
+  let out = s.replace(/!\[([^\]]*)\]\(((?:[^()]|\([^()]*\))+\.(?:png|jpe?g|gif|webp|svg))\)/gi, (m, alt, f) => {
+    const raw = unesc(f);
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(raw)) return m;
+    if (ctx || /^\.\.\/\.\.\/[^/]+\/[^/]+\/(?:upload|working)\//.test(raw)) {
+      const hit = resolveRelPath(raw, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
+      if (!hit) return m;
+      const target = { inst: hit.inst, path: hit.path };
+      return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt || esc(hit.title)}" data-act="preview" data-pin="${esc(JSON.stringify(target))}">`;
+    }
+    const cross = raw.match(/^(\.\.\/(?!\.\.\/)[^/]+\/)(?=(?:upload|working)\/)/)?.[1];
+    const prefix = cross ?? base?.match(/^(\.\.\/[^/]+\/)/)?.[1] ?? '';
+    const rooted = cross || /^(?:upload|working)\//.test(raw);
+    const rel = !rooted && base ? (prefix ? base.slice(prefix.length) : base) : '';
+    const parts = rel ? rel.split('/').slice(0, -1) : [];
+    for (const seg of (cross ? raw.slice(cross.length) : raw).split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') { if (!parts.length) return m; parts.pop(); }
+      else parts.push(seg);
+    }
+    if (!parts.length) return m;
+    const r = prefix + parts.join('/');
+    const target = inst && !r.startsWith('../') ? { inst, path: r } : r;
+    const attr = typeof target === 'string' ? `data-file="${esc(target)}"` : `data-pin="${esc(JSON.stringify(target))}"`;
+    return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt}" data-act="preview" ${attr}>`;
+  });
+  out = out.replace(/\[([^\]]+)\]\(((?:\.\.\/\.\.\/[^/)]+\/[^/)]+\/|\.\.\/[^/)]+\/)?(?:upload|working)\/(?:[^()]|\([^()]*\))+)\)/g, (m, name, f) => {
+    const raw = unesc(f);
+    if (ctx || raw.startsWith('../../')) {
+      const hit = resolveRelPath(raw, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
+      return hit ? relLinkHtml(hit, name) : m;
+    }
+    const sub = raw.startsWith('../') ? raw.replace(/^\.\.\/[^/]+\//, '') : raw;
+    return cleanSubpath(sub) ? `<a data-act="preview" data-file="${f}">${name}</a>` : m;
+  });
+  out = out.replace(/(<[^>]*>)|`([^`]+)`/g, (m, skip, code) => {
+    if (skip) return skip;
+    if (ctx?.seriesNote) {
+      const hit = resolveRelPath(unesc(code.trim()), ctx);
+      if (hit) return relLinkHtml(hit);
+    }
+    return `<code>${code}</code>`;
+  });
+  if (ctx?.seriesNote) {
+    out = out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|((?:\.\.\/){1,2}[^\s<>"'`()]+)/g, (m, skip, p) => {
+      if (skip) return skip;
+      const trail = p.match(/[.,;:!?]+$/)?.[0] ?? '', cand = trail ? p.slice(0, -trail.length) : p;
+      const hit = resolveRelPath(unesc(cand), ctx);
+      return hit ? relLinkHtml(hit) + trail : m;
+    });
   }
-  if (!parts.length) return m;
-  const r = prefix + parts.join('/');
-  const target = inst && !r.startsWith('../') ? { inst, path: r } : r;
-  const attr = typeof target === 'string' ? `data-file="${esc(target)}"` : `data-pin="${esc(JSON.stringify(target))}"`;
-  return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt}" data-act="preview" ${attr}>`;
-})
-  .replace(/\[([^\]]+)\]\(((?:\.\.\/[^/)]+\/)?(?:upload|working)\/(?:[^()]|\([^()]*\))+)\)/g, (_, name, f) => `<a data-act="preview" data-file="${f}">${name}</a>`)
-  .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>')
-  .replace(/\[([^\]]+)\]\((?:\.\.\/([^/)#]+))?#c(\d+)\)/g, (_, name, label, n) => {
-    const id = label ? cur.s.instances.find(i => esc(i.label) === label)?.id : cur.i.id;
+  out = out.replace(/(<code>[^]*?<\/code>|<[^>]*>)|\*\*(.+?)\*\*/g, (m, skip, b) => skip || `<strong>${b}</strong>`);
+  return out.replace(/\[([^\]]+)\]\((?:\.\.\/\.\.\/([^/)#]+)\/([^/)#]+)|\.\.\/([^/)#]+))?#c(\d+)\)/g, (_, name, sName, sLabel, label, n) => {
+    const w = ctx ? ctx.w : cur?.w, targetS = ctx ? ctx.s : cur?.s;
+    const id = sName
+      ? w?.series.find(x => esc(x.name) === sName)?.instances.find(i => esc(i.label) === sLabel)?.id
+      : label
+        ? (targetS?.instances.find(i => esc(i.label) === label) ?? ctx?.noteSeries?.instances.find(i => esc(i.label) === label))?.id
+        : (ctx ? ctx.inst : cur?.i?.id);
     return id ? cref(+n, name, id) : name;
   });
+}
 
 // With an item's threads, each line but a heading or a table's is a point to comment on where it stands: a
 // thread there names it by its opening words, its ref, and marks it.
-function md(text, threads, base, inst) {
+function md(text, threads, base, inst, ctx) {
   let h = '', rows = [];
-  const table = () => { if (rows.length) h += `<table>${rows.map(r => `<tr>${r.map(c => `<td>${inline(c, base, inst)}</td>`).join('')}</tr>`).join('')}</table>`; rows = []; };
+  const table = () => { if (rows.length) h += `<table>${rows.map(r => `<tr>${r.map(c => `<td>${inline(c, base, inst, ctx)}</td>`).join('')}</tr>`).join('')}</table>`; rows = []; };
   for (const raw of text.split('\n')) {
     const l = esc(raw);
     if (l.trim().startsWith('|')) { if (!/^[\s|:-]+$/.test(l)) rows.push(l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim())); continue; }
     table();
-    const line = inline(l.replace(/^(\s*)[-*] /, '$1\u2022 ').replace(/^#+ (.*)/, '<b>$1</b>'), base, inst), point = threads && !/^\s*(#|$)/.test(raw) && raw.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(/\*\*|`/g, '').trim();
+    const line = inline(l.replace(/^(\s*)[-*] /, '$1\u2022 ').replace(/^#+ (.*)/, '<strong>$1</strong>'), base, inst, ctx), point = threads && !/^\s*(#|$)/.test(raw) && raw.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(/\*\*|`/g, '').trim();
     if (!point) { h += line + '\n'; continue; }
     const ref = point.length > 60 ? point.slice(0, 60).replace(/\s+\S*$/, '') + '\u2026' : point, on = threads.filter(t => t.ref && point.startsWith(t.ref.replace(/\u2026$/, '')));
     h += `<span class="pt ${on.length ? 'noted' : ''} ${on.some(t => t.waits) ? 'q' : ''}" data-act="cell" data-ref="${esc(ref)}"${on.length ? ` data-thread="${esc(on[0].id)}" data-note="${esc(on.map(t => t.posts.map(p => `${nameOf(p.by)}: ${p.text}`).join('\n')).join('\n\n'))}"` : ''}>${line}</span>\n`;
@@ -1105,10 +1236,10 @@ function postHtml(t, p, depth, flat = false) {
   const quote = parent ? `<a class="up" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${parent.seq}">\u21a9 ${who(parent.by)} c${parent.seq}: ${esc(firstLine(parent.text))}</a>` : '';
   const gone = p.withdrawn && `withdrawn: ${esc(p.withdrawn.text)}${p.withdrawn.see ? ` \u00b7 see ${cref(p.withdrawn.see, `c${p.withdrawn.see}`)}` : ''}`;
   if (gone && !ui.withdrawn.has(p.seq)) return `<div class="post withdrawn folded" data-seq="${p.seq}" data-act="withdrawn" title="Show what it said"><span class="fold">\u25B8</span>${gone}${kids.length ? ` \u00b7 ${all(p.seq)} more` : ''}</div>`;
-  if (JSON.parse(localStorage[`folds:${cur.i.id}`] ?? '{}')[p.seq] === end(p)) return `<div class="post folded ${kind} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"><button class="fold" data-act="fold" data-seq="${p.seq}" title="Expand">\u25B8</button>${head}${hhmm(p.at)}${chip}</span> ${esc(firstLine(p.text))}${kids.length ? `<span class="tm"> \u00b7 ${all(p.seq)} more</span>` : ''}</div>`;
+  if (JSON.parse(localStorage[`folds:${cur.i.id}`] ?? '{}')[p.seq] === end(p)) return `<div class="post folded ${kind} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"><button class="fold" data-act="fold" data-seq="${p.seq}" title="Expand">\u25B8</button>${head}${timeHtml(p.at)}${chip}</span> ${esc(firstLine(p.text))}${kids.length ? `<span class="tm"> \u00b7 ${all(p.seq)} more</span>` : ''}</div>`;
   const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' && ownsInst() ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
   const canReply = open && p.op === 'comment' && !proposal && canAnswerAsk(p);
-  let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${hhmm(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
+  let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
     + `<div class="pb ${long ? 'long' : ''}">${p.see ? esc(p.text) : crefs(p.by === 'agent' && p.op === 'comment' ? md(p.text) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (proposal && p.execpolicy ? execPolicyScopeHtml(p.execpolicy) : '')
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
@@ -1182,17 +1313,19 @@ function renderCard() {
     const p = cardPv = previewOf(item.file, item);
     load(p).then(() => cardPv === p && renderCard());
   }
+  const sheet = wide && (Boolean((cardPv?.att ?? cardPv)?.sheets) || SHEET_EXT.test(item.file));
   card.classList.toggle('wide', !!wide);
+  card.classList.toggle('sheet', !!sheet);
   let h = `<div class="cf">${esc(item.file ? fname(item.file) : item.name)}</div>`;
   if (item.file) {
-    const p = provenance(item.file);
-    h += `<div class="cp"><b class="${p.person ? 'p' : ''}">${person(p.by)}</b> ${p.person ? 'uploaded' : 'made'} it at ${hhmm(p.at)} · ${esc(item.name)}${item.source ? `<br>${esc(item.source)}` : ''}`
+    const p = provenance(item.file), sw = shortWhen(p.at);
+    h += `<div class="cp"><b class="${p.person ? 'p' : ''}">${person(p.by)}</b> ${p.person ? 'uploaded' : 'made'} it${sw ? ` ${sw.includes(',') ? 'on' : 'at'} ${timeHtml(p.at)}` : ''} · ${esc(item.name)}${item.source ? `<br>${esc(item.source)}` : ''}`
       + (item.kind === 'output' ? `<br>Destination: ${item.destination ? esc(item.destination) : 'stays here'}` : '')
       + (logIndex().delivered.get(item.id) ?? []).map(e => `<br><span class="sent">Sent to ${esc(e.to)} ${when(e.at)} · ${esc(e.receipt)}</span>`).join('') + '</div>';
   } else h += `<div class="cp">${item.kind === 'input' ? 'Expected input, not there yet' : `${item.kind === 'step' ? 'Step' : 'Output'} not built yet`}</div>`;
   const from = (item.from ?? []).map(f => data.doc.items.find(i => i.id === f)).filter(Boolean);
   if (from.length) h += `<div class="cp">Made from ${from.map(f => `<a data-act="opencard" data-item="${esc(f.id)}">${esc(f.name)}</a>`).join(', ')}</div>`;
-  if (wide) h += `<div class="cpv">${cardPv.att ? `<div class="sub"><a data-act="attachment-back">\u2190 ${esc(cardPv.title)}</a> \u00b7 ${esc(cardPv.att.title)}</div>` : ''}${previewBody(cardPv.att ?? cardPv)}</div>`;
+  if (wide) h += `<div class="cpv">${cardPv.att ? `<div class="sub"><a data-act="attachment-back">\u2190 ${esc(cardPv.title)}</a> \u00b7 ${esc(cardPv.att.title)}</div>` : ''}${previewBody(cardPv.att ?? cardPv, true)}</div>`;
   // The item's open threads, each as it began, with where it stands.
   for (const t of talkOn(item.id)) {
     const p = t.posts[0], more = t.posts.length - 1, reply = open && p.ask !== 'proposal' && p.ask !== true && canAnswerAsk(p);
@@ -1201,7 +1334,7 @@ function renderCard() {
       + `<div class="by">${more ? `${more} repl${more > 1 ? 'ies' : 'y'} \u00b7 ` : ''}${t.waits ? `Waits on ${who(t.waits)} \u00b7 ` : t.pending ? '<span class="spin"></span> the agent picks it up next \u00b7 ' : ''}<a data-act="thread" data-thread="${esc(t.id)}"${reply ? ' class="reply-to"' : ''}>${reply ? 'Reply' : 'Open'}</a>${noteChip(data.noteStates?.[`c${p.seq}`])}</div></div>`;
   }
   h += '<div class="acts">';
-  if (item.file) h += `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button><a class="btn" href="${fileUrl(item.file)}">Download</a>`;
+  if (item.file) h += `${canPreview(item.file) ? `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button>` : ''}<a class="btn" href="${fileUrl(item.file)}">Download</a>`;
   if (canExec() && !wide) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">Upload…</button>`;
   if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
   if (data.doc.status === 'closed' && !archived() && steers()) h += `<button class="btn" data-act="outcome" data-item="${esc(item.id)}">Outcome\u2026</button>`;
@@ -1216,7 +1349,9 @@ function renderCard() {
 function placeCard() {
   const card = $('#card'), t = !card.hidden && document.querySelector(`:is(.tile, .lrow)[data-item="${CSS.escape(openItem)}"]`);
   if (!t || innerWidth <= 800) return;
-  const r = t.getBoundingClientRect(), end = $('#panes').getBoundingClientRect().right, w = card.offsetWidth, ch = card.offsetHeight;
+  const r = t.getBoundingClientRect(), end = $('#panes').getBoundingClientRect().right;
+  card.style.maxWidth = card.classList.contains('sheet') ? `${Math.max(420, Math.round(end - 16))}px` : '';
+  const w = card.offsetWidth, ch = card.offsetHeight;
   const right = r.right + 10 + w < end, left = !right && r.left - 10 - w >= 8;
   card.style.left = (right ? r.right + 10 : left ? r.left - 10 - w : Math.max(8, Math.min(r.left, end - w - 8))) + 'px';
   card.style.top = Math.max(8, Math.min(right || left ? r.top : r.bottom + 8, innerHeight - ch - 8)) + 'px';
@@ -1227,7 +1362,7 @@ const num = v => v.toLocaleString(undefined, { maximumFractionDigits: 2 });
 
 const cellText = v => v == null ? '' : typeof v === 'object' ? v.f : typeof v === 'number' ? num(v) : v;
 
-function sheetTable(p, s, first) {
+function sheetTable(p, s, first, inCard = false) {
   const noted = new Map(), asks = new Set(), at = new Map();
   for (const t of p.threads ?? []) {
     const raw = String(t.ref ?? ''), bang = raw.lastIndexOf('!');
@@ -1253,7 +1388,8 @@ function sheetTable(p, s, first) {
     for (let r = r1; r <= r2; r++) for (let c = c1; c <= c2; c++) if (r > r1 || c > c1) covered.add(`${r},${c}`);
     span.set(`${r1},${c1}`, [rows.slice(r1, r2 + 1).filter((_, k) => !hidden.rows.has(r1 + k)).length, cols.filter(c => c >= c1 && c <= c2).length]);
   }
-  let h = `<table class="sh"><colgroup><col>${cols.map(c => s.widths?.[c] ? `<col style="width:${Math.round(s.widths[c] * 7 + 5)}px">` : '<col>').join('')}</colgroup>`
+  const maxCol = inCard ? 260 : 480;
+  let h = `<table class="sh"><colgroup><col>${cols.map(c => s.widths?.[c] ? `<col style="width:${Math.min(maxCol, Math.round(s.widths[c] * 7 + 5))}px">` : '<col>').join('')}</colgroup>`
     + `<tr><th></th>${cols.map(c => `<th>${colName(c)}</th>`).join('')}</tr>`;
   rows.forEach((row, r) => {
     if (hidden.rows.has(r)) return;
@@ -1399,7 +1535,7 @@ function renderPv() {
   if (!pv) return void (d.open && d.close());
   // Your account's dialog: Logins and Tokens, as tabs.
   const account = [['logins', 'Logins'], ['tokens', 'Tokens']], mine = account.some(([k]) => k === pv.settings?.kind);
-  d.className = 'pv' + (pv.settings ? ' small' : '') + (mine || ['workspace', 'waiting'].includes(pv.settings?.kind) ? ' wide' : '');
+  d.className = 'pv' + (pv.settings ? ' small' : '') + (mine || ['workspace', 'waiting', 'notes'].includes(pv.settings?.kind) ? ' wide' : '');
   // Keep a live sign-in iframe intact while saving or displaying an inline error; replace only once the sign-in expires or succeeds.
   if (pv.signin && !pv.signinSaved && !pv.signinExpired && d.open && d.dataset.signin === pv.signin && d.querySelector('.pvb iframe')) {
     const saveBtn = d.querySelector('[data-act=signin-save]'), cancelBtn = d.querySelector('[data-act=unpv]'), statusEl = d.querySelector('#signin-status'), errEl = d.querySelector('#pvn');
@@ -1521,7 +1657,11 @@ async function openNotes(id) {
 function notesHtml({ id, w, s, list }) {
   const shut = archived(w, s);
   const by = e => e.by === 'agent' ? e.see ? agentOf(e) : 'Agent' : person(e.by);
-  const body = n => `<div class="pb">${esc(n.text)}</div>` + (n.files ?? []).map(f => `<div class="f"><a href="/api/series/${enc(id)}/${f.split('/').map(enc).join('/')}">${esc(fname(f))}</a></div>`).join('');
+  const body = n => {
+    const authorS = n.see?.inst && w.series.find(x => x.instances.some(i => i.id === n.see.inst));
+    const ctx = { w, s: authorS ?? s, noteSeries: s, inst: n.see?.inst ?? (s.single && s.instances.length === 1 ? s.instances[0].id : null), seriesNote: true };
+    return `<div class="pb">${md(n.text, null, undefined, ctx.inst ?? undefined, ctx)}</div>` + (n.files ?? []).map(f => `<div class="f"><a href="/api/series/${enc(id)}/${f.split('/').map(enc).join('/')}">${esc(fname(f))}</a></div>`).join('');
+  };
   return `<div class="sub">Notes here are a chronological log for the series as a whole. Notes don't start the agent; each run reads recent notes in its first message.</div>`
     + (list.length ? '' : '<div class="sub">No notes on the series yet.</div>')
     + list.map(n => `<div class="note"><div class="sub"><b>${by(n)}</b> \u00b7 ${when(n.at)} \u00b7 n${n.seq}${n.request ? ' <span class="note-chip">Request</span>' : ''}</div>${body(n)}</div>`).join('')
@@ -2039,17 +2179,24 @@ async function loadSheets(p) {
   for (const [src, s] of [[p.src, p.sheets[p.sheet]], [p.was && fileUrl(p.was, 'preview'), p.cmp && oldOf(p)]]) if (s && !s.rows) Object.assign(s, await api(`${src}${src.includes('?') ? '&' : '?'}sheet=${s.at}`));
 }
 
-// What a preview shows of its file, or of an attachment in it: a workbook's sheets, an email in a frame that runs nothing and loads
-// nothing, an image, or text.
-function previewBody(p) {
+const IMG_EXT = /\.(png|jpe?g|gif|webp|svg)$/i;
+const SERVER_PV_EXT = /\.(xlsx|xlsm|xls|csv|eml|msg|pdf|docx|html?)$/i;
+const TEXT_PV_EXT = /\.(md|txt|json|py|sql|log)$/i;
+const SHEET_EXT = /\.(xlsx|xlsm|xls|csv)$/i;
+const canPreview = path => typeof path === 'string' && (IMG_EXT.test(path) || SERVER_PV_EXT.test(path) || TEXT_PV_EXT.test(path));
+
+// What a preview shows of its file, or of an attachment in it: a workbook's sheets, an email or HTML file in a frame that runs nothing
+// and loads nothing, an image, or text.
+function previewBody(p, inCard = false) {
   if (p.sheets) return (p.sheets.length > 1 ? `<div class="tabs">${p.sheets.map((s, k) => `<button class="btn ${k === p.sheet ? 'sel' : ''} ${s.state ? 'dim' : ''}" data-act="sheet" data-k="${k}"${s.state ? ' title="Hidden in the workbook"' : ''}>${esc(s.name)}</button>`).join('')}</div>` : '')
-    + `<div class="pvb">${sheetTable(p, p.sheets[p.sheet], (p.sheets[p.sheet].at ?? p.sheet) === 0)}</div>`;
+    + `<div class="pvb">${sheetTable(p, p.sheets[p.sheet], (p.sheets[p.sheet].at ?? p.sheet) === 0, inCard)}</div>`;
   if (p.email) {
     const m = p.email;
     return `<div class="mh">${Object.entries(m.headers).map(([k, v]) => `<div><b>${esc(k)}</b> ${esc(v)}</div>`).join('')}`
       + (m.attachments.length ? `<div class="atts">${m.attachments.map(a => `<a data-act="attachment" data-k="${a.k}">${esc(a.name)}</a>`).join('')}</div>` : '') + '</div>'
       + (m.html == null ? `<div class="pvb"><pre>${esc(m.text)}</pre></div>` : `<iframe class="pvb mail" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(MAIL + m.html)}"></iframe>`);
   }
+  if (p.html != null) return `<iframe class="pvb mail" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(MAIL + p.html)}"></iframe>`;
   if (p.image) return `<div class="pvb"><img src="${esc(p.image)}" alt=""${p.pinned ? ' data-pin' : ''}></div>`;
   if (p.doc) return `<div class="pvb doc">${p.doc.map(b => b.h ? `<h${b.h}>${esc(b.text)}</h${b.h}>` : b.table ? `<table>${b.table.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</table>`
     : b.li !== undefined ? `<p class="li" style="margin-left:${18 + b.level * 18}px">${esc(b.li)}</p>` : `<p>${esc(b.p)}</p>`).join('')}</div>`;
@@ -2077,16 +2224,16 @@ const MAIL = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Sec
 function previewOf(file, item) {
   const pinned = typeof file !== 'string', path = pinned ? file.path : file, inst = pinned ? file.inst : undefined, download = fileUrl(file);
   return {
-    title: fname(path), path, inst, pinned, download, src: fileUrl(file, 'preview'), item: item?.id, threads: item ? talkOn(item.id) : [], sheet: 0, image: /\.(png|jpe?g|gif|webp|svg)$/i.test(path) && download,
-    was: item && data.log.findLast(e => e.op === 'point' && e.item === item.id && e.file === path)?.was, md: /\.md$/i.test(path), loading: pinned || /\.(xlsx|xlsm|xls|csv|eml|msg|pdf|docx|md|txt|json|py|sql|log)$/i.test(path),
+    title: fname(path), path, inst, pinned, download, src: fileUrl(file, 'preview'), item: item?.id, threads: item ? talkOn(item.id) : [], sheet: 0, image: IMG_EXT.test(path) && download,
+    was: item && data?.log.findLast(e => e.op === 'point' && e.item === item.id && e.file === path)?.was, md: /\.md$/i.test(path), loading: pinned || SERVER_PV_EXT.test(path) || TEXT_PV_EXT.test(path),
   };
 }
 
 // What a preview shows: a text file as it is, a file of a kind the server reads, or any attachment, as the server reads it.
 async function load(p) {
   try {
-    const text = /\.(md|txt|json|py|sql|log)$/i.test(p.path);
-    if (!p.path || /\.(xlsx|xlsm|xls|csv|eml|msg|pdf|docx)$/i.test(p.path)) Object.assign(p, await api(p.src));
+    const text = TEXT_PV_EXT.test(p.path);
+    if (!p.path || SERVER_PV_EXT.test(p.path)) Object.assign(p, await api(p.src));
     else if (text || p.pinned && !p.image) {
       const r = await fetch(p.download, text ? undefined : { method: 'HEAD' });
       if (r.status === 401) location.reload();
@@ -2104,7 +2251,8 @@ async function load(p) {
 }
 
 async function preview(path, item) {
-  const p = pv = previewOf(path, item);
+  const back = pv?.settings?.kind === 'notes' ? pv : undefined;
+  const p = pv = { ...previewOf(path, item), ...(back && { back }) };
   renderPv();
   await load(p);
   if (pv === p) renderPv();
@@ -2292,7 +2440,7 @@ async function onAct(act, el) {
     renderLog();
   }
   if (act === 'cref') {
-    if (el.dataset.inst === cur.i.id) showComment(+el.dataset.seq);
+    if (el.dataset.inst === cur?.i?.id) showComment(+el.dataset.seq);
     else location.hash = `#/${el.dataset.inst}/c${el.dataset.seq}`;
   }
   if (act === 'copylink') {
@@ -2315,13 +2463,14 @@ async function onAct(act, el) {
   if (act === 'alone') { ui.alone = el.dataset.seq ? +el.dataset.seq : null; renderLog(); $('#log').scrollTop = 0; }
   if (act === 'uncard') { openItem = null; renderCard(); renderPanes(); }
   if (act === 'view') { localStorage.view = el.dataset.id; renderPanes(); placeCard(); }
+  if (act === 'item-order') { localStorage.itemOrder = el.dataset.id; ui.sort = {}; renderPanes(); placeCard(); }
   if (act === 'sort') {
     const { pane, key } = el.dataset, was = ui.sort[pane];
     ui.sort[pane] = { key, dir: was?.key === key ? -was.dir : 1 };
     renderPanes();
   }
   if (act === 'opencard') { openItem = el.dataset.item; markSeen(data.doc.items.filter(i => i.id === openItem)); renderPanes(); renderCard(); }
-  if (act === 'preview') await preview(el.dataset.pin ? JSON.parse(el.dataset.pin) : el.dataset.file, data.doc.items.find(i => i.id === el.dataset.item));
+  if (act === 'preview') await preview(el.dataset.pin ? JSON.parse(el.dataset.pin) : el.dataset.file, data?.doc.items.find(i => i.id === el.dataset.item));
   if (act === 'unpv') closePv(true);
   if (act === 'settings') await openSeriesSettings();
   if (act === 'workspace-settings') openWorkspaceSettings();
@@ -3163,7 +3312,8 @@ matchMedia('(max-width: 800px)').addEventListener('change', renderPanes);
 addEventListener('hashchange', () => {
   $('#ask').close();
   if (editing) { editing = null; drawn.delete($('#bar')); drawn.delete($('#side')); }
-  openItem = null; ui.sect = {}; prevSigs = {}; ui.alone = null;
+  openItem = null; ui.sect = {}; ui.sort = {}; prevSigs = {}; ui.alone = null;
+  if ($('#pfilter')) $('#pfilter').value = '';
   ui.full.clear();
   ui.withdrawn.clear();
   for (const el of ['#panes', '#ins', '#outs', '#steps']) $(el).scrollTop = 0;
@@ -3214,6 +3364,7 @@ addEventListener('keydown', e => {
 });
 // Microsoft sends people back to #logins after they connect Microsoft 365.
 $('#find').addEventListener('input', renderSide);
+$('#pfilter').addEventListener('input', () => { renderPanes(); placeCard(); });
 const backFromMicrosoft = location.hash === '#logins';
 if (backFromMicrosoft) history.replaceState(null, '', '#/');
 refresh().then(() => backFromMicrosoft && openLogins());
