@@ -819,8 +819,9 @@ test('T2-3: pre-deploy systemctl stop failure does not blacklist target or run r
     import timers from 'node:timers/promises';
     import { syncBuiltinESMExports } from 'node:module';
     const commands = [];
-    const exists = fs.existsSync;
+    const exists = fs.existsSync, readdir = fs.readdirSync;
     fs.existsSync = p => String(p).includes('/.agent/') || exists(p);
+    fs.readdirSync = (p, ...args) => String(p) === ${JSON.stringify(join(app, '.agent'))} ? [] : readdir(p, ...args);
     cp.execFileSync = (cmd, args) => {
       commands.push([cmd, ...args]);
       if (cmd === 'systemctl' && args.includes('stop')) throw Error('transient dbus timeout');
@@ -869,8 +870,9 @@ test('update deploys a release whose tag check-suite passed even if an unrelated
     import timers from 'node:timers/promises';
     import { syncBuiltinESMExports } from 'node:module';
     const commands = [];
-    const exists = fs.existsSync;
+    const exists = fs.existsSync, readdir = fs.readdirSync;
     fs.existsSync = p => String(p).includes('/.agent/') || exists(p);
+    fs.readdirSync = (p, ...args) => String(p) === ${JSON.stringify(join(app, '.agent'))} ? [] : readdir(p, ...args);
     cp.execFileSync = (cmd, args) => {
       commands.push([cmd, ...args]);
       if (cmd === 'systemctl') return '';
@@ -906,5 +908,5 @@ test('update deploys a release whose tag check-suite passed even if an unrelated
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const report = JSON.parse(result.stdout.match(/T24_RESULT (.*)/)![1]);
-  assert.ok(report.commands.some((c: string[]) => c[0] === 'git' && c[1] === 'checkout' && c[2] === 'v0.5.1'), 'checks out v0.5.1 when release suite passed');
+  assert.ok(report.commands.some((c: string[]) => c[0] === 'git' && c[1] === 'checkout' && c.includes('v0.5.1')), 'checks out v0.5.1 when release suite passed');
 });
