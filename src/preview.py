@@ -1,5 +1,5 @@
 """Print a JSON preview of one file, read from stdin and named by the first argument, or of the part of it the second asks for, as a
-query: spreadsheet values, as a workbook shows them, an email, cleaned for a sandboxed frame, or one of its attachments. It holds
+query: spreadsheet values, as a workbook shows them, an email or HTML file, cleaned for a sandboxed frame, or one of its attachments. It holds
 2 GB at most, so a workbook that unpacks to more, as a zip bomb does, fails here."""
 import base64, colorsys, csv, datetime, email, io, json, mimetypes, re, resource, subprocess, sys
 from decimal import ROUND_HALF_UP, Decimal
@@ -232,10 +232,11 @@ def workbook(data, part):
                        for k in sorted(range(len(sheets)), key=lambda k: sheets[k].sheet_state != 'visible')]}
 
 
-# An email's body as a sandboxed frame may show it: no scripts, forms, frames or remote loads, links only to the web or mail, and its
-# own images, cid: ones, inline.
+# An email's or HTML file's body as a sandboxed frame may show it: no scripts, forms, frames or remote loads, links only to the web
+# or mail, and its own images, cid: or raster data: ones, inline.
 DROP = ['script', 'noscript', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'form', 'input', 'button', 'select', 'textarea',
         'link', 'meta', 'base', 'audio', 'video', 'source', 'track', 'svg', 'math', 'template', 'portal']
+DATA_IMG = re.compile(r'(?i)^data:image/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$')
 
 
 def clean(html, inline):
@@ -248,6 +249,8 @@ def clean(html, inline):
             low, v = a.lower(), str(v)
             if low == 'src' and v[:4].lower() == 'cid:' and v[4:] in inline:
                 t.attrs[a] = inline[v[4:]]
+            elif low == 'src' and t.name == 'img' and DATA_IMG.match(v.strip()):
+                t.attrs[a] = v.strip()
             elif low.startswith('on') or low in ('src', 'srcset', 'background', 'action', 'formaction', 'ping', 'poster', 'lowsrc', 'dynsrc', 'data') \
                     or (low == 'href' and not re.match(r'(?i)(https?:|mailto:|#)', v.strip())):
                 del t.attrs[a]
@@ -365,6 +368,9 @@ def preview(name, data, q):
     if ext == '.msg':
         import extract_msg
         return msg(extract_msg.openMsg(data), q)
+    if ext in ('.html', '.htm'):
+        from bs4 import UnicodeDammit
+        return {'html': clean(UnicodeDammit(data).unicode_markup or '', {})}
     if ext == '.pdf':
         return pdf(data, q)
     if ext == '.docx':

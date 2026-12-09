@@ -1807,10 +1807,10 @@ test("an instance is its Inputs, Steps and Outputs, left to right, each heading 
   assert.deepEqual(await page.evaluate(() => ['#ins', '#steps', '#outs'].map(p => document.querySelector(p)!.getBoundingClientRect().left).every((x, k, xs) => !k || x > xs[k - 1])), true);
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#panes .ph')].map(h => h.scrollHeight <= h.clientHeight)), [true, true, true], 'a slice that scrolls keeps its heading whole');
   await page.setViewportSize({ width: 1280, height: 720 });
-  assert.deepEqual(await page.locator('#ins .tile .fn').allTextContents(), ['AR aging', 'Inventory at cost']);
+  assert.deepEqual(await page.locator('#ins .tile .fn').allTextContents(), ['Inventory at cost', 'AR aging']);
   assert.deepEqual(await page.locator('#outs .tile .fn').allTextContents(), ['Borrowing base']);
   await page.hover('#outs .tile[data-item=borrowing-base]');
-  assert.deepEqual(await page.locator('#panes .made').evaluateAll(els => els.map(e => (e as HTMLElement).dataset.item)), ['ar-aging', 'inventory', 'eligible'], 'through the step too');
+  assert.deepEqual(await page.locator('#panes .made').evaluateAll(els => els.map(e => (e as HTMLElement).dataset.item)), ['inventory', 'ar-aging', 'eligible'], 'through the step too');
   assert.deepEqual(await page.locator('#panes .far').evaluateAll(els => els.map(e => (e as HTMLElement).dataset.item)), ['ar-aging'], 'what its sources are made from, fainter');
   await page.click('#view [data-id=list]');
   assert.equal(await page.evaluate(() => localStorage.view), 'list');
@@ -1818,7 +1818,7 @@ test("an instance is its Inputs, Steps and Outputs, left to right, each heading 
   assert.deepEqual(await page.locator('#outs .lst th').allTextContents(), ['Name', 'Destination', 'By', 'Headline', 'Changed', 'Threads'], "a headline is an output's");
   assert.deepEqual(await page.locator('#outs .lrow td:nth-child(5)').allTextContents(), ['changed'], 'since 2026-08-23, by content');
   assert.deepEqual(await page.locator('#steps .lrow').evaluateAll(rs => rs.map(r => [r.querySelector('.fn')!.textContent, r.children[1].textContent])), [['Eligible AR', 'AR aging']], 'a step by what it is made from');
-  assert.deepEqual(await page.evaluate(() => ['#ins', '#steps', '#outs'].map(p => document.querySelector(p)!.getBoundingClientRect().top).every((y, k, ys) => !k || y > ys[k - 1])), true, 'one over the other');
+  assert.deepEqual(await page.evaluate(() => ['#outs', '#ins', '#steps'].map(p => document.querySelector(p)!.getBoundingClientRect().top).every((y, k, ys) => !k || y > ys[k - 1])), true, 'one over the other, Outputs first');
   await page.click('#ins .lst th:text-is("Name")');
   await page.click('#ins .lst th:text-is("Name")');
   assert.deepEqual(await page.locator('#ins .lrow .fn').allTextContents(), ['Inventory at cost', 'AR aging'], 'a second click reverses it');
@@ -3929,5 +3929,378 @@ test('Mark all read in the sidebar filter menu clears caller unread badges witho
   } finally {
     entra.who.as = 'admin@demo.test';
     await Promise.all([adminTab.close(), bobTab.close()]);
+  }
+});
+
+test('HTML (.html/.htm) files preview safely in a CSP-sandboxed iframe without running scripts, and unpreviewable files hide Open full', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 800 } });
+  try {
+    const dir = join(root, 'series', 'a5c0ff5e1fee', 'content', '2026-12');
+    writeFileSync(join(dir, 'working', 'draft.html'),
+      '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src *"><base href="https://evil.test/"><script>window.parent.pwnedHtml=1;window.pwnedHtml=1;</script></head>'
+      + '<body onload="window.pwnedHtml=2"><p onclick="window.pwnedHtml=3">Draft email body <strong>ready</strong></p><a href="javascript:alert(1)">bad</a><img src="https://evil.test/track.png"></body></html>');
+    writeFileSync(join(dir, 'working', 'summary.htm'), '<h1>HTM Report</h1><p>All tied out.</p>');
+    writeFileSync(join(dir, 'working', 'bundle.zip'), 'PK\x03\x04not-previewable');
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
+    await tab.evaluate(() => {
+      data = {
+        ...data,
+        doc: {
+          ...data.doc,
+          items: [
+            { id: 'draft', name: 'Draft email', kind: 'output', file: 'working/draft.html' },
+            { id: 'summary', name: 'HTM summary', kind: 'output', file: 'working/summary.htm' },
+            { id: 'bundle', name: 'Archive zip', kind: 'output', file: 'working/bundle.zip' },
+          ],
+        },
+        log: [
+          ...data.log,
+          { seq: data.log.length + 1, at: '2026-11-27T11:51:00.000Z', by: 'agent', op: 'point', item: 'draft', file: 'working/draft.html' },
+          { seq: data.log.length + 2, at: '2026-11-27T11:52:00.000Z', by: 'agent', op: 'point', item: 'summary', file: 'working/summary.htm' },
+          { seq: data.log.length + 3, at: '2026-11-27T11:53:00.000Z', by: 'agent', op: 'point', item: 'bundle', file: 'working/bundle.zip' },
+        ],
+      };
+      renderPanes();
+    });
+
+    await tab.click('#outs .tile[data-item=draft]');
+    const cardFrame = tab.locator('#card iframe.mail');
+    await cardFrame.waitFor();
+    const frameAttrs = await cardFrame.evaluate(f => [f.getAttribute('sandbox'), f.getAttribute('srcdoc') ?? '']);
+    assert.equal(frameAttrs[0], 'allow-popups allow-popups-to-escape-sandbox');
+    assert.ok(frameAttrs[1].includes("default-src 'none'"), 'strict CSP in srcdoc');
+    assert.doesNotMatch(frameAttrs[1], /<script|onclick|onload|javascript:|evil\.test/i, 'server-side sanitization stripped active content');
+    assert.equal(await tab.frameLocator('#card iframe.mail').locator('p').textContent(), 'Draft email body ready');
+    assert.equal(await tab.evaluate(() => (window as unknown as { pwnedHtml?: number }).pwnedHtml), undefined);
+    assert.equal(await tab.locator('#card .acts [data-act=preview]').count(), 1, 'previewable .html shows Open full');
+    assert.equal(await tab.locator('#card .acts a:text-is("Download")').count(), 1);
+
+    await tab.click('#card .acts [data-act=preview]');
+    await tab.locator('#pv iframe.mail').waitFor();
+    assert.equal(await tab.frameLocator('#pv iframe.mail').locator('strong').textContent(), 'ready');
+    await tab.keyboard.press('Escape');
+
+    await tab.click('#outs .tile[data-item=summary]');
+    await tab.locator('#card iframe.mail').waitFor();
+    assert.equal(await tab.frameLocator('#card iframe.mail').locator('h1').textContent(), 'HTM Report');
+    assert.equal(await tab.locator('#card .acts [data-act=preview]').count(), 1, 'previewable .htm shows Open full');
+
+    await tab.click('#outs .tile[data-item=bundle]');
+    await tab.locator('#card .cpv .empty', { hasText: 'No preview for this kind of file. Download it instead.' }).waitFor();
+    assert.equal(await tab.locator('#card .acts [data-act=preview]').count(), 0, 'unpreviewable .zip hides Open full');
+    assert.equal(await tab.locator('#card .acts a:text-is("Download")').count(), 1, 'Download stays visible');
+  } finally {
+    await tab.close();
+  }
+});
+
+test('spreadsheet tile card popover widens and wraps long Column A so Column B+ are immediately visible on open', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1440, height: 900 } });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
+    await tab.route('**/preview/**/wide_report.xlsx*', r => r.fulfill({
+      json: {
+        sheets: [{
+          name: 'Summary',
+          at: 0,
+          truncated: false,
+          widths: { 0: 120, 1: 18, 2: 18, 3: 14 },
+          rows: [
+            ['Line Item Description', 'Current Period', 'Prior Period', 'Variance'],
+            ['Consolidated Operating Expenses & Intercompany Elimination Adjustments for Q4 FY2026 Board Pack Review', 1234567.89, 987654.32, 0.25],
+          ],
+          look: { '1,1': { t: '1,234,567.89' }, '1,2': { t: '987,654.32' }, '1,3': { t: '25.0%' } },
+        }],
+      },
+    }));
+    await tab.evaluate(() => {
+      data = {
+        ...data,
+        doc: { ...data.doc, items: [{ id: 'wide', name: 'Wide report', kind: 'output', file: 'working/wide_report.xlsx' }] },
+        log: [...data.log, { seq: data.log.length + 1, at: '2026-11-27T11:51:00.000Z', by: 'agent', op: 'point', item: 'wide', file: 'working/wide_report.xlsx' }],
+      };
+      renderPanes();
+    });
+    await tab.click('#outs .tile[data-item=wide]');
+    await tab.waitForSelector('#card.wide.sheet .cpv table.sh td');
+    const metrics = await tab.evaluate(() => {
+      const card = document.querySelector('#card')!.getBoundingClientRect();
+      const log = document.querySelector('#log')!.getBoundingClientRect();
+      const pvb = document.querySelector('#card .cpv .pvb')!.getBoundingClientRect();
+      const colA = document.querySelector('#card [data-ref="Summary!A2"]')!.getBoundingClientRect();
+      const colB = document.querySelector('#card [data-ref="Summary!B2"]')!.getBoundingClientRect();
+      const colC = document.querySelector('#card [data-ref="Summary!C2"]')!.getBoundingClientRect();
+      return { cardW: card.width, cardRight: card.right, logLeft: log.left, pvbRight: pvb.right, colAW: colA.width, colBRight: colB.right, colCRight: colC.right };
+    });
+    assert.ok(metrics.cardW >= 800, `expected widened spreadsheet card >= 800px, got ${metrics.cardW}`);
+    assert.ok(metrics.cardRight <= metrics.logLeft + 1, `spreadsheet card should not overlap side panel (${metrics.cardRight} vs ${metrics.logLeft})`);
+    assert.ok(metrics.colAW <= 290, `Column A should wrap/cap instead of filling popover, got ${metrics.colAW}`);
+    assert.ok(metrics.colBRight <= metrics.pvbRight + 1, `Column B should be immediately visible without scrolling (${metrics.colBRight} <= ${metrics.pvbRight})`);
+    assert.ok(metrics.colCRight <= metrics.pvbRight + 1, `Column C should be immediately visible without scrolling (${metrics.colCRight} <= ${metrics.pvbRight})`);
+    await tab.unroute('**/preview/**/wide_report.xlsx*');
+  } finally {
+    await tab.close();
+  }
+});
+
+test('Outputs and Inputs default to newest-first with process.md pinned first in Steps, List view puts Outputs first, and Filter files updates X of Y', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 800 } });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
+    await tab.evaluate(() => {
+      delete localStorage.itemOrder;
+      delete localStorage.view;
+      data = {
+        ...data,
+        doc: {
+          ...data.doc,
+          items: [
+            { id: 'in-old', name: 'Early statement', kind: 'input', file: 'upload/early.csv', source: 'Email inbox' },
+            { id: 'in-new', name: 'Latest TB', kind: 'input', file: 'working/tb_dec.csv', source: 'ERP warehouse extract' },
+            { id: 'proc', name: 'Process', kind: 'step', file: 'working/process.md' },
+            { id: 'st-old', name: 'Step A', kind: 'step', file: 'working/step_a.csv' },
+            { id: 'st-new', name: 'Step B', kind: 'step', file: 'working/step_b.csv' },
+            { id: 'out-old', name: 'Draft pack', kind: 'output', file: 'working/draft.csv', headline: 'Initial check' },
+            { id: 'out-new', name: 'Final pack', kind: 'output', file: 'working/final_pack.xlsx', headline: 'Excess up 5k', destination: 'bank@demo.test' },
+            { id: 'out-ghost', name: 'Planned appendix', kind: 'output', file: null },
+          ],
+        },
+        log: [
+          { seq: 1, at: '2026-11-20T09:00:00.000Z', by: 'admin@demo.test', op: 'create', logins: [] },
+          { seq: 2, at: '2026-11-20T09:01:00.000Z', by: 'agent', op: 'point', item: 'proc', file: 'working/process.md' },
+          { seq: 3, at: '2026-11-21T10:00:00.000Z', by: 'admin@demo.test', op: 'upload', file: 'upload/early.csv', pane: 'in' },
+          { seq: 4, at: '2026-11-22T10:00:00.000Z', by: 'agent', op: 'point', item: 'st-old', file: 'working/step_a.csv' },
+          { seq: 5, at: '2026-11-23T10:00:00.000Z', by: 'agent', op: 'point', item: 'out-old', file: 'working/draft.csv' },
+          { seq: 6, at: '2026-12-01T10:00:00.000Z', by: 'agent', op: 'point', item: 'in-new', file: 'working/tb_dec.csv' },
+          { seq: 7, at: '2026-12-02T10:00:00.000Z', by: 'agent', op: 'point', item: 'st-new', file: 'working/step_b.csv' },
+          { seq: 8, at: '2026-12-03T10:00:00.000Z', by: 'agent', op: 'point', item: 'out-new', file: 'working/final_pack.xlsx' },
+          { seq: 9, at: '2026-12-04T10:00:00.000Z', by: 'agent', op: 'item', item: 'out-ghost', name: 'Planned appendix', kind: 'output' },
+        ],
+      };
+      renderPanes();
+    });
+
+    assert.equal(await tab.textContent('#porder .sel'), 'Newest');
+    assert.deepEqual(await tab.locator('#outs .tile .fn').allTextContents(), ['Final pack', 'Draft pack', 'Planned appendix']);
+    assert.deepEqual(await tab.locator('#ins .tile .fn').allTextContents(), ['Latest TB', 'Early statement']);
+    assert.deepEqual(await tab.locator('#steps .tile .fn').allTextContents(), ['Process', 'Step B', 'Step A'], 'process.md stays first in Steps');
+    assert.deepEqual(await tab.locator('#outs .ph .c, #ins .ph .c, #steps .ph .c').allTextContents(), ['2 of 3', '2 of 2', '3 of 3']);
+
+    await tab.click('#porder [data-id=oldest]');
+    assert.deepEqual(await tab.locator('#outs .tile .fn').allTextContents(), ['Draft pack', 'Final pack', 'Planned appendix']);
+    assert.deepEqual(await tab.locator('#ins .tile .fn').allTextContents(), ['Early statement', 'Latest TB']);
+    assert.deepEqual(await tab.locator('#steps .tile .fn').allTextContents(), ['Process', 'Step A', 'Step B'], 'process.md stays first even in Oldest order');
+    await tab.click('#porder [data-id=newest]');
+
+    // List view puts Outputs above Inputs and Steps.
+    await tab.click('#view [data-id=list]');
+    const listTops = await tab.evaluate(() => ['#outs', '#ins', '#steps'].map(s => document.querySelector(s)!.getBoundingClientRect().top));
+    assert.ok(listTops[0] < listTops[1] && listTops[1] < listTops[2], `expected Outputs < Inputs < Steps vertically, got ${JSON.stringify(listTops)}`);
+    assert.deepEqual(await tab.locator('#outs .lrow .fn').allTextContents(), ['Final pack', 'Draft pack', 'Planned appendix']);
+    await tab.click('#view [data-id=tiles]');
+
+    // Filter files… filters by destination, headline, source, filename, and updates X of Y.
+    await tab.fill('#pfilter', 'bank@demo.test');
+    assert.deepEqual(await tab.locator('#outs .tile .fn').allTextContents(), ['Final pack']);
+    assert.equal(await tab.textContent('#outs .ph .c'), '1 of 3');
+    assert.equal(await tab.textContent('#ins .ph .c'), '0 of 2');
+    assert.equal(await tab.locator('#ins .filter-empty').count(), 1);
+
+    await tab.fill('#pfilter', 'excess up');
+    assert.deepEqual(await tab.locator('#outs .tile .fn').allTextContents(), ['Final pack']);
+    assert.equal(await tab.textContent('#outs .ph .c'), '1 of 3');
+
+    await tab.fill('#pfilter', 'erp warehouse');
+    assert.deepEqual(await tab.locator('#ins .tile .fn').allTextContents(), ['Latest TB']);
+    assert.equal(await tab.textContent('#ins .ph .c'), '1 of 2');
+
+    await tab.fill('#pfilter', 'process.md');
+    assert.deepEqual(await tab.locator('#steps .tile .fn').allTextContents(), ['Process']);
+    assert.equal(await tab.textContent('#steps .ph .c'), '1 of 3');
+
+    await tab.fill('#pfilter', '');
+    assert.equal(await tab.textContent('#outs .ph .c'), '2 of 3');
+  } finally {
+    await tab.close();
+  }
+});
+
+test('non-today timestamps show date and time while today stays compact HH:MM across tiles, card headers, and Audit', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 800 } });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
+    const result = await tab.evaluate(() => {
+      const now = new Date();
+      const todayD = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 14, 42, 0);
+      const otherMonth = now.getMonth() === 10 ? 0 : 10; // Nov unless currently Nov, else Jan
+      const sameYearD = new Date(now.getFullYear(), otherMonth, 27, 11, 51, 0);
+      const prevYearD = new Date(now.getFullYear() - 1, 10, 27, 11, 51, 0);
+      const [todayIso, sameYearIso, prevYearIso] = [todayD, sameYearD, prevYearD].map(d => d.toISOString());
+      const expectedMonth = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][otherMonth];
+
+      data = {
+        ...data,
+        doc: {
+          ...data.doc,
+          items: [
+            { id: 'today-item', name: 'Today file', kind: 'output', file: 'working/today.txt' },
+            { id: 'old-item', name: 'Old file', kind: 'output', file: 'working/old.txt' },
+          ],
+        },
+        log: [
+          { seq: 1, at: prevYearIso, by: 'admin@demo.test', op: 'create', logins: [] },
+          { seq: 2, at: sameYearIso, by: 'agent', op: 'point', item: 'old-item', file: 'working/old.txt' },
+          { seq: 3, at: todayIso, by: 'agent', op: 'point', item: 'today-item', file: 'working/today.txt' },
+        ],
+      };
+      renderPanes();
+      const todayTileTime = document.querySelector('#outs .tile[data-item=today-item] .meta time')!;
+      const oldTileTime = document.querySelector('#outs .tile[data-item=old-item] .meta time')!;
+
+      openItem = 'old-item';
+      renderCard();
+      const oldCardCp = document.querySelector('#card .cp')!.textContent ?? '';
+      const oldCardTitle = document.querySelector('#card .cp time')?.getAttribute('title') ?? '';
+
+      openItem = 'today-item';
+      renderCard();
+      const todayCardCp = document.querySelector('#card .cp')!.textContent ?? '';
+      openItem = null;
+      renderCard();
+
+      Object.assign(ui, { open: true, audit: true });
+      lines = [];
+      linesKey = `${instPath()}:${data.log.length}`;
+      renderAudit();
+      const auditTms = [...document.querySelectorAll('#audit .e .tm')].map(el => ({ text: el.textContent, title: el.getAttribute('title') }));
+
+      return {
+        expectedMonth,
+        prevYear: now.getFullYear() - 1,
+        todayIso, sameYearIso, prevYearIso,
+        swToday: shortWhen(todayIso),
+        swSameYear: shortWhen(sameYearIso),
+        swPrevYear: shortWhen(prevYearIso),
+        todayTile: { text: todayTileTime.textContent, title: todayTileTime.getAttribute('title') },
+        oldTile: { text: oldTileTime.textContent, title: oldTileTime.getAttribute('title') },
+        oldCardCp, oldCardTitle, todayCardCp,
+        auditTms,
+      };
+    });
+
+    assert.equal(result.swToday, '14:42');
+    assert.equal(result.swSameYear, `27 ${result.expectedMonth}, 11:51`);
+    assert.equal(result.swPrevYear, `27 Nov ${result.prevYear}, 11:51`);
+
+    assert.equal(result.todayTile.text, '14:42');
+    assert.ok(result.todayTile.title?.includes(result.todayIso), 'tile time title keeps full ISO');
+    assert.equal(result.oldTile.text, `27 ${result.expectedMonth}, 11:51`);
+    assert.ok(result.oldTile.title?.includes(result.sameYearIso), 'old tile time title keeps full ISO');
+
+    assert.ok(result.oldCardCp.includes(`made it on 27 ${result.expectedMonth}, 11:51`), `got: ${result.oldCardCp}`);
+    assert.ok(result.oldCardTitle.includes(result.sameYearIso));
+    assert.ok(result.todayCardCp.includes('made it at 14:42'), `got: ${result.todayCardCp}`);
+
+    assert.deepEqual(result.auditTms.map(t => t.text), [
+      `27 Nov ${result.prevYear}, 11:51`,
+      `27 ${result.expectedMonth}, 11:51`,
+      '14:42',
+    ]);
+    assert.ok(result.auditTms[0].title?.includes(result.prevYearIso));
+    assert.ok(result.auditTms[2].title?.includes(result.todayIso));
+  } finally {
+    await tab.close();
+  }
+});
+
+test('Series Notes renders markdown safely with clickable cross-series links and blocks XSS, and Audit cleans up raw markdown in agent summaries', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 800 } });
+  try {
+    // Create a sibling no-space series F37M_004 with instance 2026-11 in the same workspace to verify bare ../../ cross-series links.
+    const f37m = await (await tab.request.post(`${origin}/api/series`, { data: { workspace: '1b3031035ff6', name: 'F37M_004' } })).json();
+    const f37mInst = await (await tab.request.post(`${origin}/api/series/${f37m.id}`, { data: { label: '2026-11', quiet: true } })).json();
+    const f37mDir = join(root, 'series', f37m.id, 'content', '2026-11', 'working');
+    mkdirSync(f37mDir, { recursive: true });
+    writeFileSync(join(f37mDir, 'summary.txt'), 'F37M summary text');
+
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
+    await tab.click('.row.ser.on > [data-act=notes]');
+    await tab.waitForSelector('#notetext');
+    const noteBody = [
+      '**Important:** check [the tie-out](../../Year-end pack/2026-10/working/tie.csv), `../../Year-end pack/2026-10/working/notes.md`, and ../../F37M_004/2026-11/working/summary.txt.',
+      '- See `working/code_ref` and **bold bullet**',
+      '- Unsafe <script>window.noteXss=1</script><img src=x onerror="window.noteXss=2"> [bad](javascript:alert(1)) [esc](../../Year-end pack/2026-10/working/../../etc/passwd)',
+    ].join('\n');
+    await tab.fill('#notetext', noteBody);
+    await tab.click('#pv [data-act=note-post]');
+    const lastPb = tab.locator('#pv .note .pb').last();
+    await lastPb.locator('strong:text-is("Important:")').waitFor();
+
+    const noteCheck = await lastPb.evaluate(el => ({
+      strongs: [...el.querySelectorAll('strong')].map(x => x.textContent),
+      codes: [...el.querySelectorAll('code')].map(x => x.textContent),
+      links: [...el.querySelectorAll('a[data-act=preview]')].map(a => ({ text: a.textContent, pin: a.getAttribute('data-pin') })),
+      scripts: el.querySelectorAll('script').length,
+      imgs: el.querySelectorAll('img').length,
+      allLinks: el.querySelectorAll('a').length,
+      text: el.textContent ?? '',
+    }));
+    assert.deepEqual(noteCheck.strongs, ['Important:', 'bold bullet']);
+    assert.deepEqual(noteCheck.codes, ['working/code_ref']);
+    assert.equal(noteCheck.scripts, 0);
+    assert.equal(noteCheck.imgs, 0);
+    assert.equal(noteCheck.allLinks, 3, 'only the three valid cross-series file links become <a> elements');
+    assert.deepEqual(noteCheck.links, [
+      { text: 'the tie-out', pin: JSON.stringify({ inst: 'a5c0ff5e1f02', path: 'working/tie.csv' }) },
+      { text: 'notes.md', pin: JSON.stringify({ inst: 'a5c0ff5e1f02', path: 'working/notes.md' }) },
+      { text: 'summary.txt', pin: JSON.stringify({ inst: f37mInst.id, path: 'working/summary.txt' }) },
+    ]);
+    assert.ok(!noteCheck.text.includes('**Important:**'), 'no literal asterisks for bold');
+    assert.ok(noteCheck.text.includes('<script>window.noteXss=1</script>'), 'unsafe HTML stays literal escaped text');
+    assert.equal(await tab.evaluate(() => (window as unknown as { noteXss?: number }).noteXss), undefined);
+
+    // Clicking a cross-series link previews it and Escape returns to Series Notes.
+    await lastPb.locator('a[data-act=preview]:text-is("summary.txt")').click();
+    await tab.waitForSelector('#pv pre:text-is("F37M summary text")');
+    await tab.keyboard.press('Escape');
+    await tab.waitForSelector('#pv .pvh b:text-is("Notes on Year-end pack")');
+    await tab.keyboard.press('Escape');
+
+    // Audit cleans up raw **bold** and heading markers in agent say lines without permitting XSS.
+    const auditCheck = await tab.evaluate(() => {
+      Object.assign(ui, { open: true, audit: true });
+      lines = [{
+        kind: 'say',
+        at: '2026-11-27T11:51:00.000Z',
+        text: '## **Summary:** reconciled `working/pack.csv` and <img src=x onerror="window.auditXss=1">\nsecond line ignored',
+      }];
+      linesKey = `${instPath()}:${data.log.length}`;
+      renderAudit();
+      const row = [...document.querySelectorAll('#audit .e')].find(el => el.textContent?.includes('reconciled'))!;
+      return {
+        text: row.textContent ?? '',
+        strongs: [...row.querySelectorAll('strong')].map(x => x.textContent),
+        codes: [...row.querySelectorAll('code')].map(x => x.textContent),
+        imgs: row.querySelectorAll('img').length,
+        xss: (window as unknown as { auditXss?: number }).auditXss,
+      };
+    });
+    assert.deepEqual(auditCheck.strongs, ['Summary:']);
+    assert.deepEqual(auditCheck.codes, ['working/pack.csv']);
+    assert.equal(auditCheck.imgs, 0);
+    assert.equal(auditCheck.xss, undefined);
+    assert.ok(!auditCheck.text.includes('**') && !auditCheck.text.includes('## '), `raw markdown should be cleaned up: ${auditCheck.text}`);
+  } finally {
+    await tab.close();
   }
 });

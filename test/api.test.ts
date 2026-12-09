@@ -1735,6 +1735,16 @@ test('the second audit: a bad request line, a bad workbook and a slow body hurt 
   assert.equal((await (await preview('mail.eml?attachment=1&sheet=1')).json()).name, 'Hidden', "an attachment's own sheet");
   assert.equal((await (await preview('mail.eml?attachment=2')).json()).email.text, 'inner body\n', 'and a message within');
   rmSync(bad.replace('bad.xlsx', 'mail.eml'));
+  const htmlSample = '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src *"><base href="https://evil.test/"><script>alert(1)</script></head><body onload="x()"><p onclick="y()">Hello <b>world</b></p><a href="javascript:alert(1)">bad</a><a href="https://ok.test/">ok</a><img src="https://evil.test/track.png"><img src="data:image/png;base64,iVBORw0KGgo="><form action="https://evil.test"><input name="q"></form></body></html>';
+  for (const name of ['draft.html', 'summary.htm']) {
+    writeFileSync(bad.replace('bad.xlsx', name), htmlSample);
+    const out = (await (await preview(name)).json()).html;
+    assert.match(out, /Hello <b>world<\/b>/);
+    assert.match(out, /<a href="https:\/\/ok\.test\/">ok<\/a>/);
+    assert.match(out, /<img src="data:image\/png;base64,iVBORw0KGgo="\/>/);
+    assert.doesNotMatch(out, /<script|<meta|<base|onload|onclick|javascript:|evil\.test|<form|<input/i);
+    rmSync(bad.replace('bad.xlsx', name));
+  }
   cpSync(join(app, 'test', 'pack.pdf'), bad.replace('bad.xlsx', 'pack.pdf'));
   const pack = (await (await preview('pack.pdf')).json()).pdf;
   assert.deepEqual([pack.pages, Object.keys(pack.shown)], [3, ['1']], 'its pages, the first shown');
