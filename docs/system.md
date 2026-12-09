@@ -456,6 +456,7 @@ The [justfile](../justfile) has these and more as recipes; `just` lists them. `j
   - `RF_THINKING` (`high`)
   - `RF_LIMIT_MIN` (120)
   - `RF_BASH_TIMEOUT` (1200), the seconds one bash call of a run may take (bin/rf-bash)
+  - `RF_CACHE_WARMING` (`streaming`; or `off` / `idle`), Pi prompt-cache warming mode for OpenRouter Anthropic models (5m TTL override in run `models.json`)
   - `RF_PI_ARGS` (a JSON array of extra Pi arguments)
   - `RF_HOST` (`127.0.0.1`)
   - `RF_THEME` (`default`), the theme of the page and the sign-in page: `default`, or the absolute path of a theme's `.css` file outside the checkout, with its logo, a `.svg` or `.png` of the same name, beside it; the server doesn't start with one that isn't there

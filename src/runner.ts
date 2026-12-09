@@ -1,4 +1,5 @@
 import { RpcClient, type JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
+import { OPENROUTER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models';
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
@@ -99,9 +100,30 @@ function createOomMonitor() {
   return { attach, sample, close, get armed() { return !!eventsFile; }, get sawOom() { return sawOom; } };
 }
 
-// Pi's settings for a run. Its bash tool runs each command through bin/rf-bash, which stops one that outlasts RF_BASH_TIMEOUT.
+// Pi's settings and model overrides for a run: bash runs through bin/rf-bash (RF_BASH_TIMEOUT),
+// cacheWarming stays on during active turns/tools only ('streaming'), and OpenRouter Anthropic
+// models get their 5m promptCache TTL so Pi's built-in CacheWarmer fires before 300s expiry.
 export const SHELL_PATH = '/app/bin/rf-bash';
-export const piSettings = { steeringMode: 'all', shellPath: SHELL_PATH } as const;
+export const CACHE_EXT_PATH = '/app/src/pi-cache-ext.js';
+export type CacheWarmingMode = 'off' | 'streaming' | 'idle';
+export function resolveCacheWarming(raw = process.env.RF_CACHE_WARMING): CacheWarmingMode {
+  const v = raw?.trim();
+  return v === 'off' || v === 'streaming' || v === 'idle' ? v : 'streaming';
+}
+export const piSettings = { steeringMode: 'all', shellPath: SHELL_PATH, cacheWarming: 'streaming' } as const;
+export function runPiSettings(raw = process.env.RF_CACHE_WARMING) {
+  return { ...piSettings, cacheWarming: resolveCacheWarming(raw) };
+}
+export function piModels(activeProvider = provider, activeModel = model) {
+  const modelOverrides: Record<string, { promptCache: { short: number } }> = {};
+  for (const [id, spec] of Object.entries(OPENROUTER_MODELS)) {
+    if ((spec as { api?: string }).api === 'anthropic-messages') modelOverrides[id] = { promptCache: { short: 300 } };
+  }
+  if (activeProvider === 'openrouter' && activeModel.startsWith('anthropic/')) {
+    modelOverrides[activeModel] = { promptCache: { short: 300 } };
+  }
+  return { providers: { openrouter: { modelOverrides } } };
+}
 
 // The run's view of the data, which the server builds: its own instance at instance, such as /work/<workspace>/<series>/<label>,
 // its working folder, from the folder dir, its series' .pylib from pylib, in ro, every instance in its reach and the AGENTS.md of
@@ -124,7 +146,8 @@ export async function pi(o: { token: string; id: string; n: number; view: View; 
   writeFileSync(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
   await once(listenRun(join(socketDir, 'rf.sock'), o.token), 'listening');
   const local = `http://127.0.0.1:${PORT}`, proxy = `http://rf:${o.token}@127.0.0.1:${PORT}`;
-  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(piSettings));
+  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(runPiSettings()));
+  writeFileSync(join(agentDir, 'models.json'), JSON.stringify(piModels()));
   mkdirSync(join(home, '.officecli'));
   writeFileSync(join(home, '.officecli', 'config.json'), JSON.stringify({ autoUpdate: false }));
   // The authorities a run trusts, the system's and ours, whose certificates the proxy shows for connections' hosts.
@@ -158,7 +181,7 @@ export async function pi(o: { token: string; id: string; n: number; view: View; 
   return new RpcClient({
     cliPath, cwd: dir, provider, model,
     env: { PATH: [join(app, 'bin', 'sandbox'), process.env.PATH].join(delimiter), RF_SANDBOX_ARGS: join(run, 'bwrap.args'), RF_SANDBOX_SCOPE: process.env.RF_SANDBOX_SCOPE ?? SCOPE, RF_RUN_TASKS: TASKS, RF_RUN_FILE_BYTES: String(FILE_GB * 2 ** 30) },
-    args: ['--no-extensions', '--no-skills', '--no-mcp', '--no-prompt-templates', ...o.skills.flatMap(s => ['--skill', `/skills/${s.id}`]),
+    args: ['--no-extensions', '--extension', CACHE_EXT_PATH, '--no-skills', '--no-mcp', '--no-prompt-templates', ...o.skills.flatMap(s => ['--skill', `/skills/${s.id}`]),
       '--tools', 'read,bash,edit,write', '--system-prompt', '/app/prompt.md',
       '--thinking', process.env.RF_THINKING ?? 'high',
       '--session-dir', `${instance}/session`, '--session-id', `run-${o.n}-${randomBytes(8).toString('hex')}`,

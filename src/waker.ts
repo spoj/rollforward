@@ -304,10 +304,15 @@ export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instanc
   })));
   for (const id of series) syncNotes(seriesDir(id));
   if (!cwdInst) ensureSeriesContent(seriesId);
-  const agents = [...new Set(series.map(id => t.series[id].workspace))].map(w => [agentsFile(w), `/work/${t.workspaces[w].name}/AGENTS.md`] as [string, string]);
+  const hasText = (p: string) => {
+    try { return readFileSync(p, 'utf8').trim().length > 0; } catch { return false; }
+  };
+  const agents = [...new Set(series.map(id => t.series[id].workspace))]
+    .map(w => [agentsFile(w), `/work/${t.workspaces[w].name}/AGENTS.md`] as [string, string])
+    .filter(([p]) => hasText(p));
   const seriesMounts = series.map(id => [join(seriesDir(id), 'content'), at(id)] as [string, string]);
   const target = cwdInst ? `${at(seriesId)}/${cwdInst.label}` : `${at(seriesId)}/.check`;
-  const ro: [string, string][] = [[agentsFile(), '/work/AGENTS.md'], ...agents, ...seriesMounts];
+  const ro: [string, string][] = [...(hasText(agentsFile()) ? [[agentsFile(), '/work/AGENTS.md'] as [string, string]] : []), ...agents, ...seriesMounts];
   return {
     instance: target,
     dir: cwdInst ? cwdInst.dir : seriesDir(seriesId),
