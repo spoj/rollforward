@@ -346,22 +346,7 @@ test('browser responsiveness: 1-RT switching, instant highlight & AbortControlle
     assert.ok(commentPaths.includes(`GET /api/instances/${inst3}`), 'refreshed current instance');
     assert.equal(reqs.some(r => ['/api', '/me', '/logins'].includes(r.path)), false, 'comment does NOT trigger full /api + /me + /logins refresh');
 
-    // Optimistic react toggle: flips .on + count BEFORE POST /react resolves!
-    const reactStarted = Promise.withResolvers<void>();
-    const reactRelease = Promise.withResolvers<void>();
-    await page.route(`**/api/instances/${inst3}/react`, async r => {
-      reactStarted.resolve();
-      await reactRelease.promise;
-      await r.continue();
-    });
-    reqs.length = 0;
-    await page.click('#bar .reacts [data-act=react][data-up=true]');
-    await reactStarted.promise;
-    assert.equal(await page.locator('#bar .reacts .react.on[data-up=true]').innerText(), '👍 1', 'react toggles .on and count optimistically before network');
-    reactRelease.resolve();
-    await page.waitForFunction(() => !document.querySelector('#bar .reacts [aria-busy]'));
-    await page.unroute(`**/api/instances/${inst3}/react`);
-    assert.equal(reqs.some(r => ['/api', '/me', '/logins'].includes(r.path)), false, 'react does NOT trigger full /api + /me + /logins refresh');
+    assert.equal(await page.locator('#bar .react, #conv .react').count(), 0, 'thumbs up/down reactions removed from UI');
 
     // 5. Audit tab flips immediately and renders Loading… before /trace resolves
     const traceStarted = Promise.withResolvers<void>();

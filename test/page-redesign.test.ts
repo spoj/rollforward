@@ -1224,8 +1224,7 @@ test('non-owner sees view-only strip and text-only Reply solely on qualified ans
     assert.equal(await page.locator('#newcomment').count(), 0);
     assert.equal(await page.locator('#conv .compose.view-only [data-act=notes]').isVisible(), true);
     assert.equal(await page.locator('#panes [data-act=add]').count(), 0);
-    assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa button[data-act=react]').count(), 0);
-    assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa span.react').count(), 2);
+    assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa .react').count(), 0);
     assert.equal(await page.locator('#conv .post[data-seq="3"] > .pa [data-act=reply]').count(), 0, 'unaddressed question has no Reply for non-owner');
     await page.click('#conv .post[data-seq="2"] > .pa [data-act=reply]');
     assert.equal(await page.locator('#conv .post[data-seq="2"] > .reply input[type=file]').count(), 0, 'non-owner reply box is text-only');

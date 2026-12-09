@@ -758,7 +758,7 @@ function renderBar() {
   const open = editable();
   const canRen = editable() && steers();
   const titleHtml = data && !gone()
-    ? `<span class="title-text"><span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}</span><span class="title-meta">${owner()}<span class="reacts">${reactHtml()}</span></span>`
+    ? `<span class="title-text"><span class="t"${canRen ? ' data-act="rename" title="Rename"' : ''}>${esc(cur.i.label)}</span>${canRen ? '<button class="ren" data-act="rename" title="Rename">' + ICON.edit + '</button>' : ''}</span><span class="title-meta">${owner()}</span>`
     : esc(cur?.i?.label ?? 'No instance');
   let h = `<div class="bar-head"><button class="menu" data-act="menu">☰</button>`
     + `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'note')) : 'Notes'}</button>` : ''}</div><h1>${titleHtml}</h1></div></div>`;
@@ -1647,26 +1647,13 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
     + `<div class="pb ${agentMd ? 'say ' : ''}${long ? 'long' : ''}${tablePreview ? ' table-preview' : ''}">${p.see ? esc(p.text) : crefs(agentMd ? md(bodyText) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (proposal && p.execpolicy ? execPolicyScopeHtml(p.execpolicy) : '')
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
-  if (p.op === 'comment') h += `<div class="pa">${reactHtml(p.seq)}${canReply ? `<button class="quiet reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
-    + `${decides ? `<button class="quiet" data-act="reply" data-mode="approve" data-seq="${p.seq}">Approve\u2026</button><button class="quiet" data-act="reply" data-mode="reject" data-seq="${p.seq}">Reject\u2026</button>` : ''}</div>`;
+  if (p.op === 'comment' && (canReply || decides)) h += `<div class="pa">${canReply ? `<button class="pa-btn reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
+    + `${decides ? `<button class="pa-btn approve" data-act="reply" data-mode="approve" data-seq="${p.seq}">Approve\u2026</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}">Reject\u2026</button>` : ''}</div>`;
   if (canReply) h += box('reply', '', 'Reply', `<button class="btn" data-act="reply-post" data-seq="${p.seq}">Reply</button>`);
   if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve" data-seq="${p.seq}"${off}>Approve</button>`)
     + box('reject', '', 'What is missing or should change, if you like', `<button class="btn" data-act="reject" data-seq="${p.seq}">Reject</button>`);
   if (kids.length) h += depth < 3 ? `<div class="kids">${kids.map(k => postHtml(t, k, depth + 1, false, folds)).join('')}</div>` : `<a class="more" data-act="alone" data-seq="${p.seq}">Continue this thread \u2192 ${all(p.seq)} more</a>`;
   return h + '</div>';
-}
-
-// Thumbs up and down on a comment, or, with no seq, on the instance: each person's last say, the names on hover, yours marked.
-function reactHtml(seq) {
-  const last = new Map();
-  for (const e of logIndex().reacts.get(seq) ?? []) last.set(e.by, e.up);
-  const names = up => [...last].filter(([, u]) => u === up).map(([by]) => nameOf(by)), ro = archived() || !ownsInst(), tag = ro ? 'span' : 'button';
-  const target = seq === undefined ? 'instance' : 'comment';
-  return [[true, '\u{1F44D}', 'Helpful'], [false, '\u{1F44E}', 'Needs work']].map(([up, icon, label]) => {
-    const whoList = names(up);
-    const tip = whoList.length ? `${label} — ${whoList.join(', ')}` : `${label} (rate this ${target})`;
-    return `<${tag} class="react ${last.get(me.email) === up ? 'on' : ''}"${ro ? '' : ` data-act="react" data-up="${up}"${seq === undefined ? '' : ` data-seq="${seq}"`}`} title="${esc(tip)}" aria-label="${esc(label)}">${icon}${whoList.length ? ` ${whoList.length}` : ''}</${tag}>`;
-  }).join('');
 }
 
 // The rules a run added to the process, or reworded, on the thread whose entry started it, or else on its line.
@@ -3169,30 +3156,6 @@ async function onAct(act, el) {
   if (act === 'copylink') {
     await navigator.clipboard.writeText(`${location.origin}${location.pathname}#/${cur.i.id}/c${el.dataset.seq}`);
     toast(`Copied a link to c${el.dataset.seq}`, 'ok');
-  }
-  if (act === 'react') {
-    const seq = el.dataset.seq === undefined ? undefined : +el.dataset.seq, path = instPath();
-    const wasOn = el.classList.contains('on'), up = wasOn ? null : el.dataset.up === 'true';
-    const other = el.parentElement?.querySelector(`.react[data-act="react"][data-up="${el.dataset.up === 'true' ? 'false' : 'true'}"]`);
-    const otherWasOn = !!other?.classList.contains('on');
-    const bump = (btn, on) => {
-      if (!btn || btn.classList.contains('on') === on) return;
-      btn.classList.toggle('on', on);
-      const m = /^(\S+)(?:\s+(\d+))?$/.exec(btn.textContent.trim());
-      if (!m) return;
-      const next = Math.max(0, (m[2] ? +m[2] : 0) + (on ? 1 : -1));
-      btn.textContent = next ? `${m[1]} ${next}` : m[1];
-    };
-    bump(el, !wasOn);
-    if (!wasOn && otherWasOn) bump(other, false);
-    try {
-      await api(`${path}/react`, { method: 'POST', body: JSON.stringify({ ...(seq !== undefined && { on: seq }), up }) });
-    } catch (e) {
-      bump(el, wasOn);
-      if (otherWasOn) bump(other, true);
-      throw e;
-    }
-    await refreshCurrent(path);
   }
   if (act === 'more') { ui.full.add(+el.dataset.seq); renderLog(); }
   if (act === 'fold') {

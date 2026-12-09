@@ -790,8 +790,8 @@ test("an ask from before questions and proposals shows the files it links and th
     data.decidableProposals = [];
     render();
   });
-  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), [], 'uninvited non-owner sees no Approve/Reject or interactive reaction buttons');
-  assert.equal(await thread.locator('.post > .pa span.react').count(), 2, 'non-owner sees read-only reactions');
+  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), [], 'uninvited non-owner sees no Approve/Reject buttons');
+  assert.equal(await thread.locator('.react').count(), 0, 'thumbs up/down reactions are removed from the UI');
   await page.evaluate(() => {
     data.log[1].to = me.email;
     data.decidableProposals = [2];
@@ -816,12 +816,7 @@ test("an ask from before questions and proposals shows the files it links and th
   assert.match(await post.locator('.tm').innerText(), /commit [0-9a-f]{7}/);
   await page.waitForSelector('#needs', { state: 'hidden' });
   assert.equal(await thread.locator('button', { hasText: 'Approve' }).count(), 0, 'approved by you, it asks you no more');
-  await thread.locator('.post[data-seq="2"] > .pa [data-act=react][data-up=true]').click();
-  await page.waitForSelector('#log .post[data-seq="2"] > .pa .react.on:text-is("\u{1F44D} 1")');
-  await page.click('#bar .reacts [data-act=react][data-up=false]');
-  await page.waitForSelector('#bar .reacts .react.on:text-is("\u{1F44E} 1")');
-  await page.click('#bar .reacts [data-act=react][data-up=false]');
-  await page.waitForSelector('#bar .reacts .react:not(.on):text-is("\u{1F44E}")');
+  assert.equal(await page.locator('#bar .react, #conv .react').count(), 0, 'thumbs up/down reactions are removed from header and comments');
   await page.click('#log [data-act=audit]');
   await page.locator('#audit .e', { hasText: 'You approved c2' }).waitFor();
   await page.click('#log .seg [data-act=audit]');
@@ -3053,7 +3048,6 @@ test('the audit and the conversation read a long log a few times a render, not o
     Object.assign(ui, { audit: false, timeline: false });
     const threaded = measure(() => renderLog(true));
     const shownConv = {
-      reacted: [...document.querySelectorAll('#conv .react.on')].length,
       runs: document.querySelectorAll('#conv .runl').length,
       notes: document.querySelectorAll('#conv .pnote').length,
     };
@@ -3069,7 +3063,7 @@ test('the audit and the conversation read a long log a few times a render, not o
   });
   for (const k of ['audit', 'threaded', 'timeline'] as const) assert.ok(result[k] <= 30 * result.N, `${k} read op ${result[k]} times for a log ${result.N} long`);
   assert.deepEqual(result.shownAudit, { yourAgent: 500, denied: 20 });
-  assert.deepEqual(result.shownConv, { reacted: 20, runs: 20, notes: 20 });
+  assert.deepEqual(result.shownConv, { runs: 20, notes: 20 });
 });
 
 // Every instance event fetched the whole instance again, several MB on a long one: events that come close together share a fetch.
@@ -3306,8 +3300,7 @@ test('strict executive instances: owner quiet staging works for comments and upl
     assert.equal(await viewer.locator(`[data-act=new-instance][data-id="${sid}"]`).count(), 0, 'non-owner has no + New instance button');
     assert.equal(await viewer.locator('#panes [data-act=add]').count(), 0, 'non-owner has no Add files button');
     assert.equal(await viewer.locator('#newcomment').count(), 0, 'non-owner has no instance comment box');
-    assert.equal(await viewer.locator('#conv button[data-act=react]').count(), 0, 'non-owner reactions are read-only');
-    assert.ok(await viewer.locator('#conv span.react').count() >= 2);
+    assert.equal(await viewer.locator('#conv .react, #bar .react').count(), 0, 'thumbs reactions are removed from UI');
     await viewer.click('#conv .compose.view-only [data-act=notes]');
     await viewer.waitForSelector('#pv .pvh b:text-is("Notes on StrictPack")');
 
@@ -3620,7 +3613,7 @@ test('layout polish: .say markdown tables scroll horizontally without crushing c
   }
 });
 
-test('layout polish: header keeps thumbs on one line with tooltips and gives long ungrouped task titles full width', async () => {
+test('layout polish: header drops thumbs, gives long ungrouped task titles full width, and renders distinct conversation action buttons', async () => {
   const origin = new URL(page.url()).origin;
   const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 720 } });
   try {
@@ -3634,27 +3627,21 @@ test('layout polish: header keeps thumbs on one line with tooltips and gives lon
       };
       renderBar();
       const title = document.querySelector('#bar h1 .title-text')!.getBoundingClientRect();
-      const reacts = [...document.querySelectorAll('#bar .reacts .react')].map(el => ({
-        rect: el.getBoundingClientRect(),
-        title: el.getAttribute('title'),
-        aria: el.getAttribute('aria-label'),
-      }));
       const settings = document.querySelector('#bar [data-act=settings]')!.getBoundingClientRect();
+      const replyBtn = document.querySelector('#conv .pa .pa-btn.reply-to') as HTMLElement | null;
+      const replyStyle = replyBtn ? getComputedStyle(replyBtn) : null;
       return {
         titleWidth: title.width,
         titleBottom: title.bottom,
         settingsTop: settings.top,
-        reacts: reacts.map(r => ({ y: r.rect.y, bottom: r.rect.bottom, title: r.title, aria: r.aria })),
+        reactCount: document.querySelectorAll('.react, .reacts').length,
+        replyBorder: replyStyle ? parseFloat(replyStyle.borderTopWidth) : 0,
       };
     });
     assert.ok(info.titleWidth >= 300, `long title should keep comfortable width, got ${info.titleWidth}px`);
     assert.ok(info.settingsTop >= info.titleBottom - 2, 'action buttons sit below the title row');
-    assert.equal(info.reacts.length, 2);
-    assert.ok(Math.abs(info.reacts[0].y - info.reacts[1].y) < 4, 'thumbs up and down stay on the same horizontal line');
-    assert.match(info.reacts[0].title ?? '', /Helpful/);
-    assert.match(info.reacts[1].title ?? '', /Needs work/);
-    assert.equal(info.reacts[0].aria, 'Helpful');
-    assert.equal(info.reacts[1].aria, 'Needs work');
+    assert.equal(info.reactCount, 0, 'thumbs up/down reactions removed from UI');
+    if (info.replyBorder > 0) assert.ok(info.replyBorder >= 1, 'Reply action button has visible border');
   } finally {
     await tab.close();
   }
