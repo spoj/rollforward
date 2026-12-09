@@ -920,7 +920,7 @@ else if (cmd === 'comment' && args.length < 2) {
   else console.log(`${args[1]}: series owner ${s.owner ?? 'not selected'}`);
 } else if (cmd === 'series' && args[0] === 'credentials' && args.length === 2) {
   const s = await seriesAt(args[1]);
-  const fmtSched = (k: any) => plain(`  ${k.id}  ${k.targetLabel ?? k.target}  ${k.at}${k.deadline ? ` (deadline ${k.deadline})` : ''}${k.days ? ` (${k.days.join(',')})` : ''}${k.label ? `  ${k.label}` : ''}${k.from ? `  by ${k.from}` : ''}${k.check ? `  check=${k.check}` : ''}${k.text ? `  ${k.text}` : ''}`);
+  const fmtSched = (k: any) => plain(`  ${k.id}  ${k.targetLabel ?? k.target}  ${k.at}${k.deadline ? ` (deadline ${k.deadline})` : ''}${k.days ? ` (${k.days.join(',')})` : k.monthly ? ` (monthly: ${fmtMonthly(k.monthly)})` : ''}${k.times?.length ? ` at ${k.times.join(',')}` : ''}${k.tz ? ` (${k.tz})` : ''}${k.paused ? ' [paused]' : ''}${k.label ? `  ${k.label}` : ''}${k.from ? `  by ${k.from}` : ''}${k.check ? `  check=${k.check}` : ''}${k.text ? `  ${k.text}` : ''}`);
   if (flags.set !== undefined || flags.clear) {
     if (flags.autonomous !== undefined && !['true', 'false'].includes(String(flags.autonomous))) throw new Error('--autonomous is true or false');
     const localScheds = [...(s.wakes ?? []), ...(s.instances ?? []).flatMap((i: any) => i.wakes ?? [])].filter((k: any) => k.request === false);
@@ -1475,6 +1475,12 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
         : e.op === 'upload' ? `uploads ${e.file}`
         : e.op === 'outcome' ? `records outcome: ${firstLine(String(e.text ?? ''), 200)}`
         : e.op === 'correction' ? `marks ${e.kind ?? 'outcome'}: ${firstLine(String(e.text ?? ''), 200)}`
+        : e.op === 'signoff' ? `approves${e.on != null ? ` c${e.on}` : ''}${e.text ? `: ${firstLine(String(e.text), 200)}` : ''}`
+        : e.op === 'reject' ? `rejects${e.on != null ? ` c${e.on}` : ''}${e.text ? `: ${firstLine(String(e.text), 200)}` : ''}`
+        : e.op === 'withdraw' ? `withdraws${e.on != null ? ` c${e.on}` : ''}${e.text ? `: ${firstLine(String(e.text), 200)}` : ''}`
+        : e.op === 'react' ? `${e.up === null ? 'clears reaction' : e.up ? 'gives thumbs up' : 'gives thumbs down'} on ${e.on != null ? `c${e.on}` : 'it'}`
+        : e.op === 'delivered' ? `delivers ${e.item}${e.to ? ` to ${e.to}` : ''}${e.receipt ? ` (${firstLine(String(e.receipt), 200)})` : ''}`
+        : e.op === 'interrupt' ? `interrupts it${e.why ? `: ${firstLine(String(e.why), 200)}` : ''}`
         : `${{ close: 'closes', abandon: 'abandons', delete: 'deletes' }[e.op] ?? e.op} it`}`}`));
   }
 } else if (cmd === 'disallow' && (!args.length || (args.length >= 2 && ['add', 'remove'].includes(args[0])))) {

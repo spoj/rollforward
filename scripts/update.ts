@@ -93,19 +93,43 @@ const target: string | undefined = releases.slice(0, stop < 0 ? undefined : stop
 if (!target) process.exit(0);
 const allChecks: any[] = (await github(`/commits/${target}/check-runs?per_page=100`)).check_runs;
 const okCheck = (c: any) => c.status === 'completed' && ['success', 'skipped'].includes(c.conclusion);
+const finiteId = (v: unknown): number | null => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+};
+function newerCheck(c: any, prev: any): boolean {
+  const idC = finiteId(c.id), idP = finiteId(prev.id);
+  if (idC !== null && idP !== null && idC !== idP) return idC > idP;
+  const tC = Date.parse(c.started_at ?? ''), tP = Date.parse(prev.started_at ?? '');
+  const hasTC = Number.isFinite(tC), hasTP = Number.isFinite(tP);
+  const queuedC = !hasTC && c.status !== 'completed', queuedP = !hasTP && prev.status !== 'completed';
+  if (queuedC !== queuedP) return queuedC;
+  if (hasTC && hasTP && tC !== tP) return tC > tP;
+  if (hasTC !== hasTP) return hasTC;
+  return true;
+}
 function relevantChecks(runs: any[]): any[] {
-  // Prefer the tag's release check-suite when present so an unrelated flake on a parallel branch-push run on the same SHA cannot permanently block deployment.
-  const releaseSuites = new Set(runs.filter((c: any) => c.name === 'release' && c.status === 'completed' && c.conclusion === 'success' && c.check_suite?.id != null).map((c: any) => c.check_suite.id));
-  if (releaseSuites.size) {
-    const latestSuite = Math.max(...[...releaseSuites].map(Number));
-    const suiteRuns = runs.filter((c: any) => Number(c.check_suite?.id) === latestSuite);
-    if (suiteRuns.length) return suiteRuns;
+  // Prefer the release app's latest release check-suite when present so an unrelated flake on a parallel branch-push run on the same SHA cannot permanently block deployment, while retaining checks from other GitHub Apps or without a numeric suite id.
+  let scoped = runs;
+  const releaseRuns = runs.filter((c: any) => c.name === 'release' && c.conclusion !== 'skipped' && finiteId(c.check_suite?.id) !== null);
+  if (releaseRuns.length) {
+    const latestSuite = Math.max(...releaseRuns.map((c: any) => finiteId(c.check_suite?.id)!));
+    const releaseApps = new Set(releaseRuns.filter((c: any) => finiteId(c.check_suite?.id) === latestSuite).map((c: any) => (c.app?.id != null ? String(c.app.id) : '')));
+    scoped = runs.filter((c: any) => {
+      const suiteId = finiteId(c.check_suite?.id);
+      if (suiteId === null) return true;
+      const appKey = c.app?.id != null ? String(c.app.id) : '';
+      return !releaseApps.has(appKey) || suiteId === latestSuite;
+    });
   }
   const latest = new Map<string, any>();
-  for (let i = 0; i < runs.length; i++) {
-    const c = runs[i], key = c.name ? `${c.app?.id ?? ''}:${c.name}` : `#${i}`, prev = latest.get(key);
-    const tC = Date.parse(c.started_at ?? '') || 0, tP = Date.parse(prev?.started_at ?? '') || 0;
-    if (!prev || tC > tP || (tC === tP && Number(c.id ?? i) >= Number(prev.id ?? -1))) latest.set(key, c);
+  for (let i = 0; i < scoped.length; i++) {
+    const c = scoped[i], key = c.name ? `${c.app?.id ?? ''}:${c.name}` : `#${i}`, prev = latest.get(key);
+    if (!prev || newerCheck(c, prev)) latest.set(key, c);
   }
   return [...latest.values()];
 }

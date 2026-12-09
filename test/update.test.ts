@@ -910,3 +910,141 @@ test('update deploys a release whose tag check-suite passed even if an unrelated
   const report = JSON.parse(result.stdout.match(/T24_RESULT (.*)/)![1]);
   assert.ok(report.commands.some((c: string[]) => c[0] === 'git' && c[1] === 'checkout' && c.includes('v0.5.1')), 'checks out v0.5.1 when release suite passed');
 });
+
+function runCheckRunsFixture(prefix: string, checkRuns: unknown[]) {
+  const homeDir = mkdtempSync(join(tmp, prefix));
+  const hook = `
+    import cp from 'node:child_process';
+    import fs from 'node:fs';
+    import timers from 'node:timers/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const commands = [];
+    const exists = fs.existsSync, readdir = fs.readdirSync;
+    fs.existsSync = p => String(p).includes('/.agent/') || exists(p);
+    fs.readdirSync = (p, ...args) => String(p) === ${JSON.stringify(join(app, '.agent'))} ? [] : readdir(p, ...args);
+    cp.execFileSync = (cmd, args) => {
+      commands.push([cmd, ...args]);
+      if (cmd === 'systemctl') return '';
+      if (cmd !== 'git') throw Error('unexpected command: ' + cmd);
+      if (args[0] === 'describe') return 'v0.5.0';
+      if (args[0] === 'ls-tree') return 'agent/Containerfile';
+      if (args[0] === 'show') return fs.readFileSync(${JSON.stringify(join(app, 'agent', 'Containerfile'))});
+      if (['diff', 'fetch', 'checkout'].includes(args[0])) return '';
+      throw Error('unexpected git command: ' + args);
+    };
+    timers.setTimeout = async () => {};
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/releases')) return Response.json([{ tag_name: 'v0.5.1', body: 'Urgent: ok', html_url: 'mock' }]);
+      if (s.includes('/check-runs')) return Response.json({ check_runs: ${JSON.stringify(checkRuns)} });
+      if (s === 'http://health.test/') return new Response('ok');
+      throw Error('unexpected fetch: ' + s);
+    };
+    syncBuiltinESMExports();
+    process.on('exit', () => console.log('CHK_RESULT ' + JSON.stringify({ commands })));
+  `;
+  const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, join(app, 'scripts', 'update.ts'), 'http://health.test/'], {
+    cwd: app, env: { ...process.env, HOME: homeDir }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const report = JSON.parse(result.stdout.match(/CHK_RESULT (.*)/)![1]);
+  const deployed = report.commands.some((c: string[]) => c[0] === 'git' && c[1] === 'checkout' && c.includes('v0.5.1'));
+  return { ...result, deployed };
+}
+
+test('relevantChecks: queued check run (started_at: null) beats earlier completed/skipped run and blocks deploy', () => {
+  const olderDone = { id: 101, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'skipped', started_at: '2026-12-09T07:00:00Z', check_suite: { id: 20 } };
+  const newerQueued = { id: 205, name: 'test', app: { id: 15368 }, status: 'queued', conclusion: null, started_at: null, check_suite: { id: 20 } };
+  const releaseOk = { id: 202, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:10:00Z', check_suite: { id: 20 } };
+
+  for (const order of [[olderDone, newerQueued, releaseOk], [newerQueued, olderDone, releaseOk]]) {
+    const r = runCheckRunsFixture('chk-queued-id-', order);
+    assert.equal(r.deployed, false, 'queued re-run with higher numeric id must block deploy');
+    assert.match(r.stdout, /v0\.5\.1 waits for its checks to pass/);
+  }
+
+  // Fallback without numeric ids: queued (started_at: null, status !== 'completed') must still not lose to completed.
+  const noIdDone = { name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:00:00Z', check_suite: { id: 20 } };
+  const noIdQueued = { name: 'test', app: { id: 15368 }, status: 'queued', conclusion: null, started_at: null, check_suite: { id: 20 } };
+  for (const order of [[noIdDone, noIdQueued, releaseOk], [noIdQueued, noIdDone, releaseOk]]) {
+    const r = runCheckRunsFixture('chk-queued-noid-', order);
+    assert.equal(r.deployed, false, 'queued check run without id must still block deploy');
+    assert.match(r.stdout, /v0\.5\.1 waits for its checks to pass/);
+  }
+});
+
+test('relevantChecks: newer failing or in-progress release suite beats older passing release suite and blocks deploy', () => {
+  const oldPass = [
+    { id: 101, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:00:00Z', check_suite: { id: 20 } },
+    { id: 102, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:05:00Z', check_suite: { id: 20 } },
+  ];
+  const newerFailed = runCheckRunsFixture('chk-newer-fail-', [
+    ...oldPass,
+    { id: 201, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T08:00:00Z', check_suite: { id: 30 } },
+    { id: 202, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'failure', started_at: '2026-12-09T08:05:00Z', check_suite: { id: 30 } },
+  ]);
+  assert.equal(newerFailed.deployed, false, 'newer failing release suite must not be shadowed by older passing suite');
+  assert.match(newerFailed.stdout, /v0\.5\.1 waits for its checks to pass/);
+
+  const newerInProgress = runCheckRunsFixture('chk-newer-inprog-', [
+    ...oldPass,
+    { id: 201, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T08:00:00Z', check_suite: { id: 30 } },
+    { id: 202, name: 'release', app: { id: 15368 }, status: 'in_progress', conclusion: null, started_at: '2026-12-09T08:05:00Z', check_suite: { id: 30 } },
+  ]);
+  assert.equal(newerInProgress.deployed, false, 'newer in-progress release suite must not be shadowed by older passing suite');
+  assert.match(newerInProgress.stdout, /v0\.5\.1 waits for its checks to pass/);
+});
+
+test('relevantChecks: within-suite failed-then-passed job re-run deduplicates to latest and allows deploy', () => {
+  const failedTest = { id: 201, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'failure', started_at: '2026-12-09T07:20:00Z', check_suite: { id: 20 } };
+  const passedTest = { id: 204, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:30:00Z', check_suite: { id: 20 } };
+  const passedRelease = { id: 202, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:35:00Z', check_suite: { id: 20 } };
+
+  for (const order of [[failedTest, passedTest, passedRelease], [passedTest, failedTest, passedRelease]]) {
+    const r = runCheckRunsFixture('chk-rerun-dedup-', order);
+    assert.equal(r.deployed, true, 'within-suite passed re-run should allow deploy regardless of array order');
+  }
+});
+
+test('relevantChecks: failing check from a different GitHub App is retained and blocks deploy', () => {
+  const releaseSuitePass = [
+    { id: 101, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'failure', started_at: '2026-12-09T07:00:00Z', check_suite: { id: 10 } },
+    { id: 102, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'skipped', started_at: '2026-12-09T07:01:00Z', check_suite: { id: 10 } },
+    { id: 201, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:10:00Z', check_suite: { id: 20 } },
+    { id: 202, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:15:00Z', check_suite: { id: 20 } },
+  ];
+  const otherAppFail = runCheckRunsFixture('chk-other-app-fail-', [
+    ...releaseSuitePass,
+    { id: 301, name: 'security-scan', app: { id: 99999 }, status: 'completed', conclusion: 'failure', started_at: '2026-12-09T07:12:00Z', check_suite: { id: 15 } },
+  ]);
+  assert.equal(otherAppFail.deployed, false, 'failing check from a different GitHub App must not be dropped');
+  assert.match(otherAppFail.stdout, /v0\.5\.1 waits for its checks to pass/);
+
+  const otherAppPass = runCheckRunsFixture('chk-other-app-pass-', [
+    ...releaseSuitePass,
+    { id: 301, name: 'security-scan', app: { id: 99999 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:12:00Z', check_suite: { id: 15 } },
+  ]);
+  assert.equal(otherAppPass.deployed, true, 'when other GitHub App passes and latest release suite passes, deploy succeeds');
+});
+
+test('relevantChecks: non-numeric check_suite.id never produces NaN and fails closed on failing checks', () => {
+  const badSuiteReleaseAndFail = runCheckRunsFixture('chk-nan-release-', [
+    { id: 101, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:00:00Z', check_suite: { id: 'not-a-number' } },
+    { id: 102, name: 'test', app: { id: 15368 }, status: 'completed', conclusion: 'failure', started_at: '2026-12-09T07:01:00Z', check_suite: { id: 'not-a-number' } },
+  ]);
+  assert.equal(badSuiteReleaseAndFail.deployed, false);
+  assert.match(badSuiteReleaseAndFail.stdout, /v0\.5\.1 waits for its checks to pass/);
+
+  const validReleasePlusBadSuiteFail = runCheckRunsFixture('chk-nan-retained-', [
+    { id: 201, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:10:00Z', check_suite: { id: 20 } },
+    { id: 202, name: 'external', app: { id: 15368 }, status: 'completed', conclusion: 'failure', started_at: '2026-12-09T07:11:00Z', check_suite: { id: 'abc' } },
+  ]);
+  assert.equal(validReleasePlusBadSuiteFail.deployed, false, 'failing check with non-numeric check_suite.id must be retained');
+
+  const validReleasePlusBadSuitePass = runCheckRunsFixture('chk-nan-pass-', [
+    { id: 201, name: 'release', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:10:00Z', check_suite: { id: 20 } },
+    { id: 202, name: 'external', app: { id: 15368 }, status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:11:00Z', check_suite: { id: '' } },
+  ]);
+  assert.equal(validReleasePlusBadSuitePass.deployed, true, 'passing check with empty/non-numeric check_suite.id allows deploy');
+});
