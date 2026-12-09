@@ -674,14 +674,15 @@ test("the deployment's brand tops the sidebar and titles the page, its logo the 
 });
 
 test("Show closed lists the closed instances of its own series alone", async () => {
-  for (const id of ['a5c0ff5e1f00', 'cec3e476c710']) {
+  // Visit closed cec3e476c710 first to expand its series, then open a5c0ff5e1f00 so both series start with Show closed collapsed.
+  for (const id of ['cec3e476c710', 'a5c0ff5e1f00']) {
     await page.evaluate(id => { location.hash = `#/${id}`; }, id);
     await page.waitForSelector(`a.row.inst.on[href="#/${id}"]`);
   }
   const listed = () => page.locator('#tree a.row.inst').evaluateAll(as => as.map(a => a.getAttribute('href')).sort()), before = await listed();
   const toggle = (series: string) => page.locator(`#tree [data-act=toggle-closed][data-id=${series}]`);
   await toggle('d83e3e5c41da').click();
-  assert.deepEqual((await listed()).filter(h => !before.includes(h)), ['#/3d70f7ca6f20', '#/4647a9f73aac', '#/c0f4e4f28232'], "the borrowing base's closed and abandoned instances, not the year-end pack's");
+  assert.deepEqual((await listed()).filter(h => !before.includes(h)), ['#/3d70f7ca6f20', '#/4647a9f73aac', '#/c0f4e4f28232', '#/cec3e476c710'], "the borrowing base's closed and abandoned instances, not the year-end pack's");
   assert.deepEqual([await toggle('d83e3e5c41da').textContent(), await toggle('a5c0ff5e1fee').textContent()].map(t => t!.split(' ')[0]), ['Hide', 'Show']);
   await toggle('d83e3e5c41da').click();
   assert.deepEqual(await listed(), before);
@@ -2035,18 +2036,28 @@ test('a service connects with one click and no sign-in, then offers the admin\'s
   assert.equal(await page.evaluate(() => api('/connections/drop', { method: 'PUT', body: JSON.stringify({ type: 'service', url: 'http://127.0.0.1:9000', paths: 'AP/,GL/2026/', key: 'deployment-secret' }) }).then(() => 200)), 200);
   await page.evaluate(() => openLogins());
   await page.waitForSelector('#pv [data-act=service-connect][data-id=drop]');
-  assert.match(await page.locator('#pv .lline', { hasText: 'Service drop' }).innerText(), /https:\/\/drop\.rf\.internal\//);
+  const svcLine = page.locator('#pv .lline', { hasText: 'Service drop' });
+  assert.doesNotMatch(await svcLine.innerText(), /\.rf\.internal/, 'collapsed service row softens internal mesh hostname');
+  assert.match(await svcLine.innerText(), /Deployment service · 2 paths/);
+  assert.match((await svcLine.locator('.sub').getAttribute('title')) ?? '', /https:\/\/drop\.rf\.internal\//);
   await page.click('#pv [data-act=service-connect][data-id=drop]');
   await page.waitForSelector('#pv [data-act=logins-show][data-id=drop]');
   await page.click('#pv [data-act=logins-show][data-id=drop]');
-  assert.deepEqual(await page.locator('#pv .lsub:not(.site-hosts .lsub)').allTextContents(), ['AP/ at https://drop.rf.internal/', 'GL/2026/ at https://drop.rf.internal/']);
+  assert.deepEqual(await page.locator('#pv .lsub:not(.site-hosts .lsub):not(.svc-meta)').allTextContents(), ['AP/', 'GL/2026/']);
+  assert.match(await page.locator('#pv .lsub.svc-meta').innerText(), /Internal endpoint:\s*https:\/\/drop\.rf\.internal\//);
   assert.equal(await page.locator('#pv [data-act=unoffer][data-login=drop]').count(), 0);
   await page.mouse.click(5, 5);
   await page.evaluate(() => openStart('New task: series credentials', 'Start', () => {}, '', ['drop:AP/']));
   await page.waitForSelector('#pv input.tick[value="drop:AP/"]');
   assert.deepEqual(await page.locator('#pv .tkind', { hasText: 'Services' }).locator('input.tick').evaluateAll(ts => ts.map(t => [(t as HTMLInputElement).value, (t as HTMLInputElement).checked])), [['drop:AP/', true], ['drop:GL/2026/', false]]);
   await page.mouse.click(5, 5);
+  // Friendly label & description show cleanly when configured on a deployment service.
+  assert.equal(await page.evaluate(() => api('/connections/drop', { method: 'PUT', body: JSON.stringify({ type: 'service', url: 'http://127.0.0.1:9000', paths: 'AP/,GL/2026/', label: 'Document Store', description: 'Shared AP and GL drop folders' }) }).then(() => 200)), 200);
   await page.evaluate(() => openLogins());
+  const labeledLine = page.locator('#pv .lline', { hasText: 'Document Store' });
+  await labeledLine.waitFor();
+  assert.match(await labeledLine.innerText(), /Shared AP and GL drop folders · 2 paths/);
+  assert.doesNotMatch(await labeledLine.innerText(), /\.rf\.internal/);
   await page.click('#pv [data-act=logins-show][data-id=drop]');
   await page.click('#pv [data-act=signout-login][data-id=drop]');
   await page.waitForSelector('#pv [data-act=service-connect][data-id=drop]');
@@ -3676,5 +3687,247 @@ test('layout polish: modal headers avoid mid-word break-all, Wakes input fits pl
     assert.ok(modal.inputWidth >= 300, `Wakes message input should span full modal width so placeholder is never clipped, got ${modal.inputWidth}px`);
   } finally {
     await tab.close();
+  }
+});
+
+test('deep-linking #/<id> expands collapsed workspace/series and Show closed for closed instances, highlights active row, and scrolls without jumping when visible', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('a.row.inst.on[href="#/a5c0ff5e1f00"]');
+
+    // Collapse the workspace and series completely, then deep-link to a closed instance in another series of that workspace.
+    await tab.evaluate(() => {
+      expanded.clear();
+      localStorage.expanded = '[]';
+      showClosed.clear();
+      renderSide();
+    });
+    assert.equal(await tab.locator('#tree a.row.inst[href="#/3d70f7ca6f20"]').count(), 0, 'closed target hidden while workspace is folded');
+
+    await tab.evaluate(() => { location.hash = '#/3d70f7ca6f20'; });
+    await tab.waitForSelector('#bar h1 .t:text-is("2026-08-30")');
+    await tab.waitForSelector('#tree a.row.inst.on[href="#/3d70f7ca6f20"]');
+    // Workspace & series are expanded, and Show closed is expanded for that series (showing its other closed siblings too).
+    assert.match(await tab.locator('#tree [data-act=toggle-closed][data-id=d83e3e5c41da]').innerText(), /^Hide closed/);
+    assert.equal(await tab.locator('#tree a.row.inst[href="#/4647a9f73aac"]').count(), 1, 'closed siblings visible after Show closed auto-expansion');
+
+    // Navigating back to an open instance keeps sidebar synced and does not jump scrollTop when row is already visible.
+    await tab.evaluate(() => {
+      const orig = Element.prototype.scrollIntoView;
+      (window as any).__scrollCalls = 0;
+      Element.prototype.scrollIntoView = function (arg?: any) {
+        (window as any).__scrollCalls++;
+        return orig.call(this, arg);
+      };
+    });
+    const scrollBefore = await tab.evaluate(() => $('#tree')!.scrollTop);
+    await tab.evaluate(() => { location.hash = '#/cec3e476c710'; });
+    await tab.waitForSelector('#tree a.row.inst.on[href="#/cec3e476c710"]');
+    const scrollAfterVisible = await tab.evaluate(() => ({ top: $('#tree')!.scrollTop, calls: (window as any).__scrollCalls }));
+    assert.equal(scrollAfterVisible.top, scrollBefore, 'already-visible row does not jump sidebar scroll');
+    assert.equal(scrollAfterVisible.calls, 0, 'already-visible row skips scrollIntoView');
+
+    // Constrain #tree height so a lower row is genuinely off-screen, then deep-link to it and verify scrollIntoView({ block: "nearest" }) brings it into view.
+    await tab.evaluate(() => {
+      const el = $('#tree') as HTMLElement;
+      el.style.maxHeight = '70px';
+      el.scrollTop = 0;
+      (window as any).__scrollArgs = [];
+      const orig = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = function (arg?: any) {
+        (window as any).__scrollArgs.push(arg);
+        return orig.call(this, arg);
+      };
+      location.hash = '#/a5c0ff5e1f05';
+    });
+    await tab.waitForSelector('#tree a.row.inst.on[href="#/a5c0ff5e1f05"]');
+    const scrolled = await tab.evaluate(() => {
+      const treeEl = $('#tree')!.getBoundingClientRect();
+      const rowEl = $('#tree a.row.inst.on[href="#/a5c0ff5e1f05"]')!.getBoundingClientRect();
+      return {
+        args: (window as any).__scrollArgs,
+        inView: rowEl.top >= treeEl.top - 1 && rowEl.bottom <= treeEl.bottom + 1,
+      };
+    });
+    assert.deepEqual(scrolled.args, [{ block: 'nearest' }]);
+    assert.equal(scrolled.inView, true, 'off-screen active row scrolled into sidebar viewport');
+  } finally {
+    await tab.close();
+  }
+});
+
+
+test('Approval scope cards render plain-language Graph Excel/mail/SQL summaries with collapsed verbatim Technical details', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    const xss = '<img src=x onerror="window.__epXss=1">';
+    const detail = {
+      doc: { rev: 1, status: 'open', items: [] },
+      log: [
+        { seq: 1, at: '2026-11-27T09:59:00Z', by: 'admin@demo.test', op: 'create' },
+        {
+          seq: 2, at: '2026-11-27T10:00:00Z', by: 'agent', op: 'comment', thread: 'c2', item: null, ref: null,
+          ask: 'proposal', run: 1, text: 'Highlight totals in yellow?',
+          execpolicy: {
+            action: 'graph:excel_write',
+            target: "/v1.0/drives/b!T-ItM2Swakui1234567890/items/01REVWGRVB1234567890/workbook/worksheets/SAH-KOHL/range(address='I1205:I1208')/format/font",
+            maxUses: 1,
+          },
+        },
+        {
+          seq: 3, at: '2026-11-27T10:01:00Z', by: 'agent', op: 'comment', thread: 'c3', item: null, ref: null,
+          ask: 'proposal', run: 1, text: 'Email partner pack?',
+          execpolicy: { action: 'graph:sendMail', domains: ['partner.test', 'bank.example'], maxUses: 2 },
+        },
+        {
+          seq: 4, at: '2026-11-27T10:02:00Z', by: 'agent', op: 'comment', thread: 'c4', item: null, ref: null,
+          ask: 'proposal', run: 1, text: 'Upload Q4 workbook?',
+          execpolicy: { action: 'graph:file_write', target: `/v1.0/drives/d1/root:/Finance/${xss}.xlsx:/content`, maxUses: 1 },
+        },
+      ],
+      owner: { by: 'admin@demo.test', logins: [], ticked: [], epoch: 1, consent: { by: 'admin@demo.test', at: '2026-11-27T09:59:00Z', workspace: '1b3031035ff6', logins: [], autonomous: false } },
+      starts: true, run: null, queued: false, previous: null, sums: {}, waiting: [], decidableProposals: [2, 3, 4], standing: {}, noteStates: {}, noteNotices: [], held: [],
+    };
+    await tab.route(u => u.pathname === '/api/instances/a5c0ff5e1f00', route => route.fulfill({ json: detail }));
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#conv .ep-scope');
+
+    // Excel scope card: human summary visible at top, verbatim target tucked inside collapsed <details>
+    const excelCard = tab.locator('#conv .post[data-seq="2"] .ep-scope');
+    assert.match(await excelCard.locator('.ep-summary').innerText(), /Update font formatting in Excel sheet "SAH-KOHL" \(I1205:I1208\)\s*\(1 use\)/);
+    const excelTech = excelCard.locator('details.ep-tech');
+    assert.equal(await excelTech.getAttribute('open'), null, 'Technical details starts collapsed');
+    assert.equal(await excelTech.locator('> summary').innerText(), 'Technical details');
+    assert.match(await excelTech.textContent() ?? '', /graph:excel_write/);
+    assert.match(await excelTech.textContent() ?? '', /\/v1\.0\/drives\/b!T-ItM2Swakui1234567890\/items\/01REVWGRVB1234567890\/workbook\/worksheets\/SAH-KOHL\/range\(address='I1205:I1208'\)\/format\/font/);
+
+    // Clicking Technical details reveals verbatim fields
+    await excelTech.locator('> summary').click();
+    assert.notEqual(await excelTech.getAttribute('open'), null);
+    assert.equal(await excelTech.locator('.ep-tech-rows').isVisible(), true);
+
+    // Mail scope card: human summary + domain caveat visible
+    const mailCard = tab.locator('#conv .post[data-seq="3"] .ep-scope');
+    assert.match(await mailCard.locator('.ep-summary').innerText(), /Send email to partner\.test, bank\.example\s*\(up to 2 uses\)/);
+    assert.match(await mailCard.locator('.ep-note').innerText(), /Mail approval binds recipient domains and use count only/);
+
+    // File upload scope escapes XSS cleanly
+    const fileCard = tab.locator('#conv .post[data-seq="4"] .ep-scope');
+    assert.match(await fileCard.locator('.ep-summary').innerText(), /Upload or overwrite "Finance\/.*"\s+in SharePoint \/ OneDrive/);
+    assert.equal(await tab.evaluate(() => (window as any).__epXss), undefined, 'zero XSS in Approval scope');
+  } finally {
+    await tab.close();
+  }
+});
+
+test('Waiting on you groups Your work vs Admin requests, keeps action buttons nowrap, shows relative timestamps, and flags duplicate pending website hosts', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  try {
+    await tab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await tab.waitForSelector('#tree [data-act=waiting]');
+
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600_000).toISOString();
+    const threeDaysAgo = new Date(Date.now() - 3 * 86400_000).toISOString();
+    await tab.evaluate(([twoH, threeD]) => {
+      me.role = 'admin';
+      me.websiteRequests = [
+        { id: 'dup-1', by: 'bob@demo.test', at: twoH, slug: 'tpm-main', url: 'https://tpm.lfapps.net/app/', description: 'Very long website description designed to push the action buttons right to the edge of the waiting dialog row so any wrapping bug would immediately split Decline onto a second line', state: 'pending' },
+        { id: 'dup-2', by: 'bob@demo.test', at: threeD, slug: 'tpm-alt', url: 'https://TPM.LFAPPS.NET/other/', description: 'Second proposal targeting the same host', state: 'pending' },
+        { id: 'uniq-1', by: 'bob@demo.test', at: twoH, slug: 'billing-uniq', url: 'https://billing.example.com/', description: 'Unique host', state: 'pending' },
+      ];
+      const w = tree.find((x: any) => !x.archived && x.series.some((s: any) => !s.archived && s.instances.length));
+      w.grants = [
+        { id: 'g-pend', workspace: w.id, workspaceName: w.name, person: 'bob@demo.test', personName: 'Bob', site: 'erp', url: 'https://erp.example.com/', reason: 'Monthly exports', at: twoH, state: 'pending' },
+      ];
+      const s = w.series.find((x: any) => !x.archived && x.instances.length);
+      s.instances[0].asks = [{ who: me.email, kind: 'question' }];
+      s.instances[0].active = twoH;
+      renderSide();
+    }, [twoHoursAgo, threeDaysAgo]);
+
+    await tab.click('#tree [data-act=waiting]');
+    await tab.waitForSelector('#pv h3.wt-section');
+
+    // Both Your work and Admin requests headers appear in order
+    assert.deepEqual(await tab.locator('#pv h3.wt-section').allInnerTexts(), ['YOUR WORK', 'ADMIN REQUESTS']);
+
+    // Duplicate pending host badge appears on both tpm.lfapps.net proposals, not on unique host
+    assert.match(await tab.locator('#pv [data-webreq="dup-1"] .wt-dup').innerText(), /2 proposals for tpm\.lfapps\.net/);
+    assert.match(await tab.locator('#pv [data-webreq="dup-2"] .wt-dup').innerText(), /2 proposals for tpm\.lfapps\.net/);
+    assert.equal(await tab.locator('#pv [data-webreq="uniq-1"] .wt-dup').count(), 0);
+
+    // Relative timestamps render on waiting items
+    assert.match(await tab.locator('#pv [data-webreq="dup-1"] .wt-time').innerText(), /2h ago/);
+    assert.match(await tab.locator('#pv [data-webreq="dup-2"] .wt-time').innerText(), /3d ago/);
+    assert.match(await tab.locator('#pv [data-grant="g-pend"] .wt-time').innerText(), /2h ago/);
+
+    // Endorse… + Decline AND Approve + Deny stay on the same row (matching vertical center)
+    const endorseBox = (await tab.locator('#pv [data-webreq="dup-1"] [data-act="webreq-endorse"]').boundingBox())!;
+    const declineBox = (await tab.locator('#pv [data-webreq="dup-1"] [data-act="webreq-decline"]').boundingBox())!;
+    assert.ok(Math.abs(endorseBox.y - declineBox.y) < 2, `Endorse and Decline must stay on the same row (y=${endorseBox.y} vs ${declineBox.y})`);
+
+    const approveBox = (await tab.locator('#pv [data-grant="g-pend"] [data-act="grant-approve"]').boundingBox())!;
+    const denyBox = (await tab.locator('#pv [data-grant="g-pend"] [data-act="grant-deny"]').boundingBox())!;
+    assert.ok(Math.abs(approveBox.y - denyBox.y) < 2, `Approve and Deny must stay on the same row (y=${approveBox.y} vs ${denyBox.y})`);
+  } finally {
+    await tab.close();
+  }
+});
+
+test('Mark all read in the sidebar filter menu clears caller unread badges without affecting other users', async () => {
+  const origin = new URL(page.url()).origin;
+  const adminTab = await browser.newPage({ storageState: await page.context().storageState() });
+  entra.who.as = 'bob@demo.test';
+  const bobTab = await browser.newPage();
+  await bobTab.goto(`${origin}/auth/login`);
+  entra.who.as = 'admin@demo.test';
+  try {
+    await adminTab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await adminTab.waitForSelector('#sorter summary');
+    await bobTab.goto(`${origin}/#/a5c0ff5e1f00`);
+    await bobTab.waitForSelector('#sorter summary');
+
+    // Admin creates a fresh workspace & series shared with Bob, then Bob creates an instance & comments so it is unread for Admin.
+    const { id: ws } = await adminTab.evaluate(() => api('/api/workspaces', { method: 'POST', body: JSON.stringify({ name: 'UnreadMenuWS' }) }));
+    await adminTab.evaluate(([ws]) => api(`/api/workspaces/${ws}`, { method: 'PUT', body: JSON.stringify({ owners: ['admin@demo.test'], members: ['bob@demo.test'] }) }), [ws]);
+    const { id: sid } = await bobTab.evaluate(([ws]) => api('/api/series', { method: 'POST', body: JSON.stringify({ workspace: ws, name: 'UnreadSeries', logins: [], autonomous: false }) }), [ws]);
+    const { id: i1 } = await bobTab.evaluate(([sid]) => api(`/api/series/${sid}`, { method: 'POST', body: JSON.stringify({ label: 'M1', quiet: true }) }), [sid]);
+    await bobTab.evaluate(([i1]) => writeMessage({ instance: i1, text: 'Hello from Bob', quiet: true }), [i1]);
+    // Also create a second instance by Admin so Bob has an unread instance of his own.
+    const { id: sid2 } = await adminTab.evaluate(([ws]) => api('/api/series', { method: 'POST', body: JSON.stringify({ workspace: ws, name: 'AdminSeries', logins: [], autonomous: false }) }), [ws]);
+    const { id: i2 } = await adminTab.evaluate(([sid2]) => api(`/api/series/${sid2}`, { method: 'POST', body: JSON.stringify({ label: 'A1', quiet: true }) }), [sid2]);
+    await adminTab.evaluate(([i2]) => writeMessage({ instance: i2, text: 'Hello from Admin', quiet: true }), [i2]);
+
+    await adminTab.evaluate(() => refresh());
+    await bobTab.evaluate(() => refresh());
+
+    // Confirm Bob has unread on i2, and Admin has unread on i1.
+    const bobUnreadBefore = await bobTab.evaluate(id => tree.flatMap((w: any) => w.series.flatMap((s: any) => s.instances)).find((i: any) => i.id === id)?.unread, i2);
+    assert.equal(bobUnreadBefore, true, 'Bob sees Admin instance as unread');
+
+    await adminTab.click('#sorter summary');
+    const markBtn = adminTab.locator('#sortpop [data-act="mark-all-read"]');
+    await markBtn.waitFor({ state: 'visible' });
+    assert.equal(await markBtn.isDisabled(), false);
+    assert.match(await markBtn.innerText(), /^Mark all read \(\d+\)$/);
+    await markBtn.click();
+
+    await adminTab.waitForFunction(() => tree.every((w: any) => w.series.every((s: any) => s.instances.every((i: any) => !i.unread))));
+    await adminTab.click('#sorter summary');
+    assert.equal(await markBtn.isDisabled(), true, 'Mark all read disables once 0 unread remain');
+
+    // Bob's unread state is completely untouched!
+    await bobTab.evaluate(() => refresh());
+    const bobUnreadAfter = await bobTab.evaluate(id => tree.flatMap((w: any) => w.series.flatMap((s: any) => s.instances)).find((i: any) => i.id === id)?.unread, i2);
+    assert.equal(bobUnreadAfter, true, 'Admin Mark all read must not clear Bob unread badges');
+
+    await adminTab.evaluate(ws => api(`/api/workspaces/${ws}`, { method: 'PUT', body: JSON.stringify({ archived: true }) }), ws);
+  } finally {
+    entra.who.as = 'admin@demo.test';
+    await Promise.all([adminTab.close(), bobTab.close()]);
   }
 });

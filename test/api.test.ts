@@ -2655,3 +2655,60 @@ test('GET /api/instances/:id?peek=1 skips see() unread mutation and GET /api/act
   assert.equal(byOp.get('delivered').receipt, 'msg-9');
   assert.equal(byOp.get('interrupt').why, 'user_stop');
 });
+
+test('POST /api/seen-all marks caller visible unread instances read without affecting other users or hidden workspaces, and POST /website-requests rejects RollForward own host', async () => {
+  const b = sessionOf(await login(bob))!;
+  const { id: sharedWs } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'SeenAllShared' }))).json();
+  assert.equal((await call('PUT', `/api/workspaces/${sharedWs}`, JSON.stringify({ owners: [adminEmail], members: [bob] }))).status, 200);
+  const { id: privateWs } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'SeenAllPrivate' }))).json();
+
+  // Admin creates an instance in sharedWs and one in privateWs (invisible to Bob).
+  const { id: sShared } = await (await call('POST', '/api/series', JSON.stringify({ workspace: sharedWs, name: 'SharedS', logins: [], autonomous: false }))).json();
+  const { id: iShared } = await (await call('POST', `/api/series/${sShared}`, JSON.stringify({ label: 'S1', quiet: true }))).json();
+  assert.equal((await call('POST', `/api/instances/${iShared}/comment`, JSON.stringify({ text: 'Unread for Bob', quiet: true }))).status, 200);
+
+  const { id: sPriv } = await (await call('POST', '/api/series', JSON.stringify({ workspace: privateWs, name: 'PrivS', logins: [], autonomous: false }))).json();
+  const { id: iPriv } = await (await call('POST', `/api/series/${sPriv}`, JSON.stringify({ label: 'P1', quiet: true }))).json();
+  assert.equal((await call('POST', `/api/instances/${iPriv}/comment`, JSON.stringify({ text: 'Private note', quiet: true }))).status, 200);
+
+  // Bob creates an instance in sharedWs so Admin has an unread instance too.
+  const { id: sBob } = await (await call('POST', '/api/series', JSON.stringify({ workspace: sharedWs, name: 'BobS', logins: [], autonomous: false }), b)).json();
+  const { id: iBob } = await (await call('POST', `/api/series/${sBob}`, JSON.stringify({ label: 'B1', quiet: true }), b)).json();
+  assert.equal((await call('POST', `/api/instances/${iBob}/comment`, JSON.stringify({ text: 'Unread for Admin', quiet: true }), b)).status, 200);
+
+  // GET /api/seen-all -> 405
+  assert.equal((await call('GET', '/api/seen-all', undefined, b)).status, 405);
+
+  const unreadOf = async (cookie: string | undefined, wsId: string, instId: string) =>
+    (await json('/api', cookie)).find((w: any) => w.id === wsId)?.series.flatMap((s: any) => s.instances).find((i: any) => i.id === instId)?.unread;
+
+  assert.equal(await unreadOf(b, sharedWs, iShared), true, 'iShared starts unread for Bob');
+  assert.equal(await unreadOf(undefined, sharedWs, iBob), true, 'iBob starts unread for Admin');
+
+  // Bob calls POST /api/seen-all -> marks Bob's visible unread instances, leaves Admin's unread intact!
+  const bobMark1 = await call('POST', '/api/seen-all', '{}', b);
+  assert.equal(bobMark1.status, 200);
+  const bobMarked = (await bobMark1.json()).marked;
+  assert.ok(bobMarked >= 1, `expected >= 1 marked for Bob, got ${bobMarked}`);
+  assert.equal(await unreadOf(b, sharedWs, iShared), false, 'iShared is now read for Bob');
+  assert.equal(await unreadOf(undefined, sharedWs, iBob), true, 'Admin unread state unaffected by Bob');
+
+  // Repeat call for Bob is a no-op (marked: 0)
+  const bobMark2 = await call('POST', '/api/seen-all', '{}', b);
+  assert.equal(bobMark2.status, 200);
+  assert.equal((await bobMark2.json()).marked, 0);
+
+  // Bob's seen file must NOT contain privateWs's invisible instance iPriv!
+  // Add Bob to privateWs now and verify iPriv is still unread for Bob (was never touched).
+  assert.equal((await call('PUT', `/api/workspaces/${privateWs}`, JSON.stringify({ owners: [adminEmail], members: [bob] }))).status, 200);
+  assert.equal(await unreadOf(b, privateWs, iPriv), true, 'previously invisible instance was never marked read');
+
+  // Self-URL guard over HTTP: proposing RollForward's own Host / X-Forwarded-Host returns 400
+  const selfRes = await fetch(`${base}/website-requests`, {
+    method: 'POST',
+    headers: { cookie: b, 'content-type': 'application/json', 'x-forwarded-host': 'orbit.neotangent.com' },
+    body: JSON.stringify({ url: 'https://orbit.neotangent.com/dashboard', description: 'Accidental self URL' }),
+  });
+  assert.equal(selfRes.status, 400);
+  assert.match(await selfRes.text(), /orbit\.neotangent\.com is RollForward's own host/i);
+});

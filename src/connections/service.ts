@@ -33,9 +33,18 @@ export default {
     if (paths.some(p => !p.endsWith('/') || p.startsWith('/') || /[%\\?#\x00-\x1f\x7f]/.test(p) || p.slice(0, -1).split('/').some(s => !s || s === '.' || s === '..')))
       throw new HttpError(400, 'paths: comma-separated relative prefixes ending in /, such as AP/,GL/2026/, with no empty, . or .. part or encoding');
     if (input.key !== undefined && (typeof input.key !== 'string' || !input.key || /[^\x21-\x7e]/.test(input.key))) throw new HttpError(400, 'key: a nonempty bearer key with no whitespace');
-    return { url: normalizeServiceUpstreamBase(url.href)!, paths: [...new Set(paths)] };
+    if (input.label !== undefined && typeof input.label !== 'string') throw new HttpError(400, 'label: text');
+    if (input.description !== undefined && typeof input.description !== 'string') throw new HttpError(400, 'description: text');
+    const label = typeof input.label === 'string' ? input.label.trim().slice(0, 120) : '';
+    const description = typeof input.description === 'string' ? input.description.trim().slice(0, 300) : '';
+    return {
+      url: normalizeServiceUpstreamBase(url.href)!,
+      paths: [...new Set(paths)],
+      ...(label && { label }),
+      ...(description && { description }),
+    };
   },
-  login: c => ({ id: c.name, kind: 'service', name: `Service ${c.name}`, offers: c.paths.map((p: string) => ({ id: `${c.name}:${p}`, name: `${p} at https://${c.name}.rf.internal/` })) }),
+  login: c => ({ id: c.name, kind: 'service', name: c.label || `Service ${c.name}`, offers: c.paths.map((p: string) => ({ id: `${c.name}:${p}`, name: `${p} at https://${c.name}.rf.internal/` })) }),
   hosts: c => [`${c.name}.rf.internal`],
   check: async (c, _runner, ticks, r) => {
     const prefixes = c.paths.filter((p: string) => ticks.includes(`${c.name}:${p}`)), target = r.target!.split('?')[0];

@@ -12,7 +12,7 @@ import { lender, loginGeneration, logins, loginSiteId, personDir, resumeCopy, sa
 import { getDomain } from 'tldts';
 import { ceilingRev, checkHost, covers, disallowedView, except, instanceAuthorityContext, isHostDisallowed, letIn, policyRevision, resolvesInternal, setLetIn, withStage2Slot } from './connections.ts';
 import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
-import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
+import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, isSelfRollForwardHost, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 import { recordCost } from './costs.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
@@ -1312,7 +1312,9 @@ async function validateHostList(raw: unknown, field: string, via: string | undef
   return out;
 }
 
-export async function addCatalogSite(by: Me, name: string, input: Record<string, unknown>, recheck?: () => void): Promise<{ site: string }> {
+export type WebsiteOriginCheckOpts = { publicUrl?: string; requestHost?: string | string[]; forwardedHost?: string | string[] };
+
+export async function addCatalogSite(by: Me, name: string, input: Record<string, unknown>, recheck?: () => void, opts?: WebsiteOriginCheckOpts): Promise<{ site: string }> {
   if (by.role !== 'admin') throw new HttpError(403, 'admins manage deployment websites');
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name === PRINT || name.length > 120)
     throw new HttpError(400, `a website's name is lowercase letters, digits and dashes (at most 120 characters), and not ${PRINT}, the runs' own print browser`);
@@ -1344,7 +1346,10 @@ export async function addCatalogSite(by: Me, name: string, input: Record<string,
   const everyMatch = rawEvery !== undefined ? /^(\d+)([mh])$/.exec(rawEvery) : null;
   if (rawEvery !== undefined && !(everyMatch && Number(everyMatch[1]) > 0)) throw new HttpError(400, 'every: minutes or hours, such as 10m or 1h');
   const packs = validatePackList(input.packs);
-  await checkHost(new URL(url).hostname, true);
+  const startHost = new URL(url).hostname.toLowerCase();
+  if (isSelfRollForwardHost(startHost, opts))
+    throw new HttpError(400, `${startHost} is RollForward's own host and cannot be added as a website`);
+  await checkHost(startHost, true);
   const hosts = await validateHostList(input.hosts, 'hosts', via || undefined, url);
   const readOnlyHosts = await validateHostList(input.readOnlyHosts, 'readOnlyHosts', via || undefined, url);
   recheck?.();
@@ -1773,7 +1778,7 @@ function deriveWebsiteSlug(rawUrl: string, isTaken: (slug: string) => boolean): 
   return `${base}-${newId().slice(0, 6)}`;
 }
 
-export async function proposeWebsiteRequest(by: Me, input: Record<string, unknown>, recheck?: () => void): Promise<WebsiteRequest> {
+export async function proposeWebsiteRequest(by: Me, input: Record<string, unknown>, recheck?: () => void, opts?: WebsiteOriginCheckOpts): Promise<WebsiteRequest> {
   if (!by?.email) throw new HttpError(401, 'sign in first');
   if (!asPerson(by.email)) throw new HttpError(403, 'account is disabled');
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, 'request body must be a JSON object');
@@ -1805,8 +1810,10 @@ export async function proposeWebsiteRequest(by: Me, input: Record<string, unknow
     }
   }
 
-  // Enforce ceiling (disallowedView), rollforward/connector exclusions, and reject internal IPs/hosts unless already admin-permitted via letIn().
+  // Enforce self-URL guard, ceiling (disallowedView), rollforward/connector exclusions, and reject internal IPs/hosts unless already admin-permitted via letIn().
   const startHost = parsedUrl.hostname.toLowerCase();
+  if (isSelfRollForwardHost(startHost, opts))
+    throw new HttpError(400, `${startHost} is RollForward's own host and cannot be proposed as a website`);
   const wasLetIn = Boolean(letIn()[startHost]);
   await checkHost(startHost, false);
   recheck?.();
@@ -1938,6 +1945,7 @@ export async function endorseWebsiteRequest(
   id: string,
   overrides: Record<string, unknown> = {},
   recheck?: () => void,
+  opts?: WebsiteOriginCheckOpts,
 ): Promise<{ site: string; request: WebsiteRequest }> {
   if (!by?.email) throw new HttpError(401, 'sign in first');
   if (by.role !== 'admin') throw new HttpError(403, 'admins endorse website requests');
@@ -1975,6 +1983,8 @@ export async function endorseWebsiteRequest(
 
   const via = typeof overrides.via === 'string' ? overrides.via.trim() : '';
   const finalHost = parsedUrl.hostname.toLowerCase();
+  if (isSelfRollForwardHost(finalHost, opts))
+    throw new HttpError(400, `${finalHost} is RollForward's own host and cannot be added as a website`);
   const routed = Boolean(via && vpnHosts(finalUrl).some(p => covers(p, finalHost)));
   const wasLetIn = Boolean(letIn()[finalHost]);
 
@@ -2007,7 +2017,7 @@ export async function endorseWebsiteRequest(
       if (freshReq.state !== 'pending') throw new HttpError(409, `website request ${id} is already ${freshReq.state}`);
     };
 
-    await addCatalogSite(by, finalSlug, catalogInput, endorseRecheck);
+    await addCatalogSite(by, finalSlug, catalogInput, endorseRecheck, opts);
 
     const all = readWebsiteRequests();
     const cur = all[id];

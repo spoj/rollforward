@@ -245,6 +245,22 @@ export function see(email: string, id: string, seq: number) {
   changes.emit('seen', email, id);
 }
 
+export function seeMany(email: string, entries: Iterable<[string, number]>): number {
+  const s = seen(email);
+  let changed = 0;
+  for (const [id, seq] of entries) {
+    if (seq > (s.at[id] ?? 0)) {
+      s.at[id] = seq;
+      changed++;
+    }
+  }
+  if (!changed) return 0;
+  mkdirSync(join(dir, 'seen'), { recursive: true });
+  replaceFile(join(dir, 'seen', `${email}.json`), JSON.stringify(s));
+  changes.emit('seen', email, 'tree');
+  return changed;
+}
+
 // A 32-byte key. Where systemd runs the server, it's the credential of that name (LoadCredentialEncrypted=, sealed to the machine's
 // TPM), so a copy of the data holds only ciphertext; elsewhere, as in the container image, it's made once and kept in .rf/.
 export function key(name: string): Buffer {
