@@ -138,7 +138,7 @@ def workbook(data, part):
     from openpyxl.styles.colors import COLOR_INDEX
     from openpyxl.styles.numbers import BUILTIN_FORMATS
     from openpyxl.utils.cell import range_boundaries
-    from openpyxl.worksheet._reader import WorkSheetParser
+    from openpyxl.worksheet._reader import FORMULA_TAG, WorkSheetParser
     from openpyxl.xml.functions import iterparse
     wb = load_workbook(io.BytesIO(data), read_only=True)
     xml = (wb.loaded_theme or b'').decode('utf-8', 'replace')
@@ -203,6 +203,8 @@ def workbook(data, part):
                                 p.data_only = True
                                 if f['data_type'] == 'f':
                                     v = {'f': getattr(f['value'], 'text', str(f['value']))}
+                            elif (fe := cell.find(FORMULA_TAG)) is not None and fe.get('t') == 'shared' and fe.text:
+                                p.parse_formula(cell)
                             row.extend([None] * (col - len(row)))
                             row.append(v)
                             code, bold, fg, bg = style(c['style_id'])
