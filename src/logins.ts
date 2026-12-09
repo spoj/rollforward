@@ -6,7 +6,6 @@ import { canSee, changes, fileView, key, readJson, readView, replaceFile, rfDir,
 import { asPerson, usersView, type User } from './auth.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent, type SeriesSettings } from './series.ts';
 import { seriesDir } from './store.ts';
-import { connections } from './connections.ts';
 import service from './connections/service.ts';
 import { lastUpTo, logIndex } from './messages.ts';
 import { getCatalogSite } from './websites.ts';
@@ -35,12 +34,12 @@ const list = (email: string) => join(personDir(email), 'logins.json');
 export function logins(email: string): Login[] {
   const path = list(email);
   const all = fileView<readonly Login[]>(path, () => (existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : []), 'people/*/logins.json');
-  let byName: Map<string, ReturnType<typeof connections>[number]> | undefined;
+  let conns: Record<string, any> | undefined;
   return all.map(l => {
     if (l.kind !== 'service') return l;
-    byName ??= new Map(connections().map(c => [c.name, c]));
-    const c = byName.get(l.id);
-    const fresh = c?.type === 'service' ? service.login(c) : undefined;
+    conns ??= readView<Record<string, any>>('connections.json', {});
+    const c = conns[l.id];
+    const fresh = c?.type === 'service' ? service.login({ name: l.id, ...c }) : undefined;
     return { ...l, ...(fresh && { name: fresh.name }), offers: fresh ? fresh.offers : [] };
   });
 }

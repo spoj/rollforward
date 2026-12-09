@@ -340,7 +340,7 @@ test("a run meets its walls, wakes itself, and after a series transfer runs only
   assert.deepEqual(log.filter(e => e.op === 'call' && e.name === 'graph').map(e => [e.run, e.name, e.path, e.status]), [[2, 'graph', '/v1.0/users/ceo@demo.test/messages', 403], [3, 'graph', '/v1.0/me/messages', 403]]);
   assert.match(walls.saw[4], /^set: \. wakes at /);
   assert.match(walls.saw[5], /Wide\/Close is in another workspace: you can read it, not wake it/);
-  assert.match(walls.saw[6], /at is now, \+<n>m\|h\|d, or a date/);
+  assert.match(walls.saw[6], /at is now, next \(with days\/monthly and times\), \+<n>m\|h\|d, or a date/);
   assert.match(walls.saw[7], /^set: \.\. starts a new instance at /);
   assert.match(walls.saw[8], new RegExp(`^said c\\d+, under ${thread}\\s*$`));
   assert.match(walls.saw[9], new RegExp(`no comment c99 to reply under; this instance's threads: ${thread}`));

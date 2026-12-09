@@ -59,7 +59,7 @@ export type Type = {
 };
 export const types: Record<string, Type> = { graph, databricks, service };
 
-export const connections = (): Connection[] => readView('connections.json', {}, (all: Record<string, any>) => Object.entries(all).map(([name, c]) => ({ name, ...c })));
+export const connections = (): Connection[] => Object.entries(readView<Record<string, any>>('connections.json', {})).map(([name, c]) => ({ name, ...c }));
 
 // Whether a host, exact or *.domain for any name under the domain, covers another, which may be either too.
 export const covers = (pattern: string, host: string) => coversHostPattern(pattern, host);
