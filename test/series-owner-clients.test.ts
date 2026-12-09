@@ -57,11 +57,12 @@ async function cli(...args: string[]) {
   });
 }
 
-function settings(email: string, manage: boolean, consent: any = null) {
+function settings(email: string, manage: boolean, consent: any = null, wakes: any[] = []) {
   const source = code.slice(code.indexOf('function startsHtml('), code.indexOf('// A series\' notes'));
   return runInNewContext(`${source}\nstartsHtml(s)`, {
-    s: { ...series, consent, logins: [] }, me: { email, can: [] }, cur: { w: { manage } }, pv: {},
-    ownershipHtml: () => '', person: (x: string) => x, ticksHtml: (_: any, selected: string[]) => `SELECTED:${JSON.stringify(selected)}`,
+    s: { ...series, consent, wakes, logins: [] }, me: { email, can: [] }, cur: { w: { manage } }, pv: {},
+    ownershipHtml: () => '', person: (x: string) => x, when: (x: string) => x, esc: (x: string) => String(x),
+    ticksHtml: (_: any, selected: string[]) => `SELECTED:${JSON.stringify(selected)}`,
   });
 }
 
@@ -73,13 +74,17 @@ test('page script parses and removes live instance assignment, sharing and crede
   assert.doesNotMatch(code, /localStorage\.ticks/);
 });
 
-test('series selection is owner-only, explicit empty, series-wide and autonomous opt-in', () => {
+test('series selection is owner-only, explicit empty, series-wide and autonomous default-on (unless inherited schedules exist)', () => {
   const html = settings(owner, false);
   assert.match(html, /Every instance may use/);
   assert.match(html, /SELECTED:\[\]/);
   assert.match(html, /Saving an empty selection explicitly/);
   assert.match(html, /data-act="series-credentials"/);
-  assert.doesNotMatch(html, /id="autonomous" checked/);
+  assert.match(html, /id="autonomous" checked/);
+  const optedOut = settings(owner, false, { logins: [], autonomous: false });
+  assert.doesNotMatch(optedOut, /id="autonomous" checked/);
+  const inheritedScheds = settings(owner, false, null, [{ id: 'wk1', at: '2026-12-10T09:00:00Z', request: false }]);
+  assert.doesNotMatch(inheritedScheds, /id="autonomous" checked/);
   const selected = settings(owner, false, { logins: ['web:erp'], autonomous: true });
   assert.match(selected, /SELECTED:\["web:erp"\]/);
   assert.match(selected, /id="autonomous" checked/);
@@ -179,7 +184,7 @@ test('CLI transfer names the whole series endpoint and supplies no credential co
   assert.equal(calls.filter(c => c.method !== 'GET').length, 0);
 });
 
-test('CLI credentials explicitly send [] and autonomous false, or exact selected offers and true', async () => {
+test('CLI credentials default autonomous on when unconsented without inherited schedules, and support explicit opt-out', async () => {
   let r = await cli('series', 'credentials', 'Finance/Monthly', '--clear', '--autonomous', 'false');
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(calls.filter(c => c.method !== 'GET'), [{ path: '/api/series/s1/credentials', method: 'PUT', body: { logins: [], autonomous: false } }]);
@@ -187,8 +192,11 @@ test('CLI credentials explicitly send [] and autonomous false, or exact selected
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(calls.at(-1)?.body, { logins: ['web:erp', 'm365:mail:owner@example.test'], autonomous: true });
   r = await cli('series', 'credentials', 'Finance/Monthly', '--clear');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls.at(-1)?.body, { logins: [], autonomous: true });
+  r = await cli('series', 'credentials', 'Finance/Monthly', '--clear', '--autonomous', 'maybe');
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /--autonomous true\|false/);
+  assert.match(r.stderr, /--autonomous is true or false/);
   assert.equal(calls.filter(c => c.method !== 'GET').length, 0);
 });
 
@@ -205,12 +213,15 @@ test('CLI later instance and request Start never send credentials', async () => 
   assert.deepEqual(calls.find(c => c.method === 'POST'), { path: '/api/requests/request1', method: 'POST', body: { quiet: false } });
 });
 
-test('CLI task omission is not consent, explicit --clear is credentialless consent', async () => {
+test('CLI task omission is not consent, explicit --clear is credentialless consent with autonomous default-on (and --autonomous false opts out)', async () => {
   let r = await cli('new', 'task', 'Finance');
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(calls.find(c => c.path === '/api/series')?.body, { workspace: 'w1', single: true });
   assert.match(r.stdout, /no execution consent/);
   r = await cli('new', 'task', 'Finance', '--clear');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls.find(c => c.path === '/api/series')?.body, { workspace: 'w1', single: true, logins: [], autonomous: true });
+  r = await cli('new', 'task', 'Finance', '--clear', '--autonomous', 'false');
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(calls.find(c => c.path === '/api/series')?.body, { workspace: 'w1', single: true, logins: [], autonomous: false });
 });
@@ -388,7 +399,8 @@ test('real owner clients preserve terminal history and task execution settings',
       await page.click('#bar [data-act=ticks]');
       await page.waitForSelector('#pv [data-act=series-credentials]');
       assert.equal(await page.locator('#pv #sname, #pv .wlabel, #pv [data-act=archive-series], #pv [data-act=wake-save]').count(), 0);
-      assert.equal(await page.isChecked('#autonomous'), false);
+      assert.equal(await page.isChecked('#autonomous'), true);
+      await page.uncheck('#autonomous');
       await page.click('#pv [data-act=series-credentials]');
       await page.waitForSelector('#pv .saved:text-is("Saved")');
       assert.equal(stored().consent.by, bob);

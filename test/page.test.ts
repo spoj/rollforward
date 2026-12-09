@@ -328,7 +328,7 @@ test("the workspace's + explicitly selects task consent, then its first prompt n
     await page.click('.row.ws.on [data-act=new-task]');
     await page.waitForSelector('#pv [data-act=start-go]');
     assert.equal(await page.locator('#pv input.tick:checked').count(), 0);
-    assert.equal(await page.isChecked('#autonomous'), false);
+    assert.equal(await page.isChecked('#autonomous'), true);
     await page.click('#pv [data-act=start-go]');
     await page.waitForSelector('#bar h1 .t:text-is("Untitled")');
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'newcomment', 'its conversation waits for the prompt');
@@ -2329,7 +2329,7 @@ test("Transfer series changes every instance without credentials; only its owner
   await handed.click('#bar .creds');
   await handed.waitForSelector('#pv [data-act=series-credentials]');
   assert.equal(await handed.locator('#pv input.tick:checked').count(), 0);
-  assert.equal(await handed.isChecked('#autonomous'), false);
+  assert.equal(await handed.isChecked('#autonomous'), true);
   await handed.click('#pv [data-act=series-credentials]');
   await handed.waitForSelector('#pv .saved:text-is("Saved")');
   await handed.keyboard.press('Escape');

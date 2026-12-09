@@ -1504,7 +1504,7 @@ function startsHtml(s) {
   const schedList = schedules.length ? `<div class="sub">Pending schedules that will run with autonomous on (${schedules.length}):<ul>${schedules.map(fmtSched).join('')}</ul></div>` : '';
   return ownershipHtml(cur.w, s) + `<div>Series owner: ${s.owner ? person(s.owner) : 'not selected'}. The owner's acts and answers to the agent's named asks start runs under the owner's current consent. Other collaborators' words are notes.</div>`
     + ((mine || cur.w.manage) ? '<div class="row2"><button class="btn" data-act="series-owner">Transfer whole series…</button></div>' : '')
-    + (mine ? `<h3>Series credentials</h3><div class="sub">Every instance may use the selected credentials. New logins are never added automatically. Saving an empty selection explicitly allows work with no credentials. Removing a credential stops live runs using it; schedules use the current selection when they fire.</div>${ticksHtml(s.logins, pv.on ?? s.consent?.logins ?? [], cur.w, 'pv', true)}<label><input type="checkbox" id="autonomous" ${(pv.autonomous ?? s.consent?.autonomous) ? 'checked' : ''}> Allow scheduled and autonomous runs</label>${schedList}<div class="consent">Save explicitly consents to this series-wide selection. Scheduled and autonomous runs are opt-in.</div><button class="btn primary" data-act="series-credentials">Save series credentials</button>`
+    + (mine ? `<h3>Series credentials</h3><div class="sub">Every instance may use the selected credentials. New logins are never added automatically. Saving an empty selection explicitly allows work with no credentials. Removing a credential stops live runs using it; schedules use the current selection when they fire.</div>${ticksHtml(s.logins, pv.on ?? s.consent?.logins ?? [], cur.w, 'pv', true)}<label><input type="checkbox" id="autonomous" ${(pv.autonomous ?? s.consent?.autonomous ?? !schedules.length) ? 'checked' : ''}> Allow scheduled and autonomous runs</label>${schedList}<div class="consent">Save explicitly consents to this series-wide selection. Untick to require manual start for scheduled and autonomous runs.</div><button class="btn primary" data-act="series-credentials">Save series credentials</button>`
       : `<div class="sub">${s.consent ? `Series credentials: ${s.consent.logins.length} credentials; autonomous runs ${s.consent.autonomous ? 'allowed' : 'not allowed'}.` : 'No execution consent: the owner must explicitly select credentials, including none.'}</div>`);
 }
 
@@ -2026,7 +2026,7 @@ function closePv(restore = false) {
 async function openStart(title, go, then, label, on, ws = cur.w.id, warn) {
   const before = pv, at = location.hash, logins = applyLogins(await readLogins());
   if (pv !== before || location.hash !== at) return;
-  pv = { title, settings: { kind: 'start', go, then, label, on, ws, warn, logins } };
+  pv = { title, settings: { kind: 'start', go, then, label, on, ws, warn, logins, autonomous: true } };
   renderPv();
   $('#slabel')?.focus();
 }

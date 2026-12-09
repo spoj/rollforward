@@ -437,7 +437,7 @@ test('website ticks require this person’s approved workspace grant, never a su
   try {
     await page.evaluate(() => onAct('new-task', document.createElement('button')));
     await page.evaluate(sites => { pv.settings.on = sites.map(s => `web:${s}`); renderPv(); }, sites);
-    assert.equal(await page.isChecked('#autonomous'), false);
+    assert.equal(await page.isChecked('#autonomous'), true);
     for (const site of sites) {
       const tick = page.locator(`#pv input.tick[value="web:${site}"]`);
       assert.equal(await tick.isDisabled(), site !== 'approved', site);
@@ -453,7 +453,7 @@ test('website ticks require this person’s approved workspace grant, never a su
     await page.click('#pv [data-act=start-go]');
     await page.waitForFunction(() => !pv);
     assert.deepEqual(requests.find(r => r.path === '/api/series' && r.method === 'POST')!.body,
-      { workspace: 'w1', single: true, logins: ['m365:mail', 'drop:AP/', 'web:approved'], autonomous: false });
+      { workspace: 'w1', single: true, logins: ['m365:mail', 'drop:AP/', 'web:approved'], autonomous: true });
   } finally { await page.close(); }
 });
 
@@ -597,14 +597,15 @@ test('recurring series settings retain series name, wake and archive controls', 
   } finally { await page.close(); }
 });
 
-test('a new task ignores remembered ticks and explicitly consents to an empty selection with autonomous off', async () => {
+test('a new task ignores remembered ticks, defaults autonomous on, and allows opting out to autonomous off', async () => {
   const { page, requests, sites } = await openWebsiteTicks();
   try {
     await page.evaluate(sites => { localStorage.ticks = JSON.stringify([...sites.map(s => `web:${s}`), 'm365:mail', 'drop:AP/']); }, sites);
     await page.evaluate(() => onAct('new-task', document.createElement('button')));
     assert.equal(await page.locator('#pv input.tick:checked').count(), 0);
-    assert.equal(await page.isChecked('#autonomous'), false);
+    assert.equal(await page.isChecked('#autonomous'), true);
     assert.equal(requests.some(r => r.path === '/api/series' && r.method === 'POST'), false, 'creation waits for explicit consent');
+    await page.uncheck('#autonomous');
     await page.click('#pv [data-act=start-go]');
     assert.deepEqual(requests.find(r => r.path === '/api/series' && r.method === 'POST')!.body,
       { workspace: 'w1', single: true, logins: [], autonomous: false });

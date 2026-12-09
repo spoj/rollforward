@@ -59,11 +59,11 @@ rf series owner SERIES [EMAIL] [--json]   the whole series' owner; EMAIL transfe
                                   clearing consent; only its current owner or a workspace manager may transfer it
 rf series credentials SERIES [--set OFFER,...|--clear] [--autonomous true|false] [--json]
                                   credentials for every instance; only the owner saves consent, explicitly including [] with
-                                  --clear; saving requires --autonomous true|false; no credentials transfer (schedules pause until opted in)
+                                  --clear; autonomous runs default on when unset (pass --autonomous false to opt out); no credentials transfer (inherited schedules pause until opted in)
 rf rename PATH NAME               an open instance, a series or a workspace, by its path
 rf new task WORKSPACE [LABEL] [--creds OFFER,...|--clear] [--autonomous true|false] [--comment TEXT [--wake]]   a one-off task, Untitled until LABEL or its
                                   first comment names it; --wake starts its run on the comment; without --creds or --clear,
-                                  no execution consent is granted; --clear explicitly permits work with no credentials
+                                  no execution consent is granted; --clear explicitly permits work with no credentials; autonomous runs default on
 rf new instance SERIES LABEL [--wake]   another instance; only the series owner creates it; --wake starts it
 rf new series PATH NAME           the task at PATH becomes the series NAME, itself its first instance
 rf new workspace NAME             yours to own, for admins and those they grant create
@@ -194,7 +194,7 @@ What there is
   owner starts new instances, uploads or attaches files, posts comments, reacts or closes inside an instance. Their acts
   and answers or decisions by whom the agent's ask named (--ask --to / --propose --to) start runs under current consent. Runs use the
   owner's selected credentials, across every instance. Without consent, nothing runs; selecting none permits work with no
-  credentials. Scheduled and autonomous runs need a separate opt-in. Other collaborators leave notes, files and requests at the
+  credentials. Scheduled and autonomous runs default on (untick or --autonomous false to opt out; inherited schedules pause on transfer until opted in). Other collaborators leave notes, files and requests at the
   series level (Series Notes / rf comment SERIES), which start no run. Transferring the whole series stops old runs and clears consent;
   old unread instructions become read-only context. Each act keeps its author, and every run its executor.
 - rf is quiet: a comment, upload, approval, rejection, new instance or request it starts begins no run unless --wake, and the agent
@@ -235,7 +235,7 @@ Usual work
   rf approve PATH cN [TEXT] --wake, for the agent to go ahead, or rf reject PATH cN [TEXT] --wake. Close an
   instance once it's the record: rf close PATH. Record a post-close outcome: rf outcome PATH TEXT.
 - Transfer a whole series, as its current owner or workspace manager: rf series owner SERIES EMAIL. The incoming owner
-  selects credentials with rf series credentials SERIES --set OFFER,... --autonomous false, or --clear for none.
+  selects credentials with rf series credentials SERIES --set OFFER,... (or --clear for none; --autonomous false to opt out of scheduled/autonomous runs).
   Every instance may use that selection: this is not an instance setting. No self-takeover right for collaborators.
 - Your logins: rf logins lists them, with what each offers, and an expired one's link to sign in again on the page.
 - Give an input or a corrected output: rf upload PATH FILE [--onto ITEM] [--output], with --wake on the last for a run on them
@@ -914,25 +914,31 @@ else if (cmd === 'comment' && args.length < 2) {
   const s = await seriesAt(args[1]);
   const fmtSched = (k: any) => plain(`  ${k.id}  ${k.targetLabel ?? k.target}  ${k.at}${k.deadline ? ` (deadline ${k.deadline})` : ''}${k.days ? ` (${k.days.join(',')})` : ''}${k.label ? `  ${k.label}` : ''}${k.from ? `  by ${k.from}` : ''}${k.check ? `  check=${k.check}` : ''}${k.text ? `  ${k.text}` : ''}`);
   if (flags.set !== undefined || flags.clear) {
-    if (!['true', 'false'].includes(String(flags.autonomous))) throw new Error('saving requires --autonomous true|false');
-    const previewRes = await api(`/api/series/${s.id}/credentials`, {}, flags.autonomous === 'true' ? [] : [404, 405]);
-    const preview = previewRes.ok ? await previewRes.json() : null;
+    if (flags.autonomous !== undefined && !['true', 'false'].includes(String(flags.autonomous))) throw new Error('--autonomous is true or false');
+    const localScheds = [...(s.wakes ?? []), ...(s.instances ?? []).flatMap((i: any) => i.wakes ?? [])].filter((k: any) => k.request === false);
+    const previewNeeded = flags.autonomous === 'true' || (flags.autonomous === undefined && (s.consent?.autonomous ?? !localScheds.length));
+    const previewRes = previewNeeded ? await api(`/api/series/${s.id}/credentials`, {}, flags.autonomous === 'true' ? [] : [404, 405]) : null;
+    const preview = previewRes?.ok ? await previewRes.json() : null;
     if (flags.autonomous === 'true' && !preview) {
       throw new Error('could not load pending schedules to review before enabling autonomous runs');
     }
-    if (flags.autonomous === 'true' && Array.isArray(preview?.schedules) && preview.schedules.length) {
+    const hasInheritedScheds = localScheds.length > 0 || (Array.isArray(preview?.schedules) && preview.schedules.length > 0);
+    const auto = flags.autonomous !== undefined
+      ? flags.autonomous === 'true'
+      : (typeof s.consent?.autonomous === 'boolean' ? s.consent.autonomous : !hasInheritedScheds);
+    if (auto && Array.isArray(preview?.schedules) && preview.schedules.length) {
       console.log(`pending schedules to be adopted (${preview.schedules.length}):`);
       for (const k of preview.schedules) console.log(fmtSched(k));
     }
-    const body: Record<string, unknown> = { logins: ticks(), autonomous: flags.autonomous === 'true' };
+    const body: Record<string, unknown> = { logins: ticks(), autonomous: auto };
     if (preview?.epoch !== undefined) body.expectedEpoch = preview.epoch;
     if (preview?.scheduleRevision) body.expectedSchedules = preview.scheduleRevision;
     const putRes = await post(`/api/series/${s.id}/credentials`, body, 'PUT');
     const rawText = await putRes.text();
     let saved: any = null;
     try { saved = JSON.parse(rawText); } catch {}
-    console.log(`saved ${args[1]}${consent(ticks())}; autonomous ${flags.autonomous}`);
-    if (!preview && flags.autonomous === 'true' && Array.isArray(saved?.schedules) && saved.schedules.length) {
+    console.log(`saved ${args[1]}${consent(ticks())}; autonomous ${auto}`);
+    if (!preview && auto && Array.isArray(saved?.schedules) && saved.schedules.length) {
       console.log(`pending schedules that will run (${saved.schedules.length}):`);
       for (const k of saved.schedules) console.log(fmtSched(k));
     }
@@ -968,7 +974,7 @@ else if (cmd === 'comment' && args.length < 2) {
   const selected = flags.creds !== undefined || !!flags.clear;
   if (flags.autonomous !== undefined && !['true', 'false'].includes(String(flags.autonomous))) throw new Error('--autonomous is true or false');
   if (flags.autonomous !== undefined && !selected) throw new Error('autonomous consent requires --creds OFFER,... or --clear');
-  const { instance } = await (await post('/api/series', { workspace: workspace.id, single: true, ...(selected && { logins: ticks(), autonomous: flags.autonomous === 'true' }) })).json();
+  const { instance } = await (await post('/api/series', { workspace: workspace.id, single: true, ...(selected && { logins: ticks(), autonomous: flags.autonomous !== 'false' }) })).json();
   if (clean && (await pathOf(instance)).split('/').at(-1) !== clean) await post(`/api/instances/${instance}/rename?as=${encodeURIComponent(args[2])}`, {});
   if (typeof flags.comment === 'string') await post('/api/messages', { instance, text: flags.comment, quiet: !flags.wake });
   console.log(`made ${await pathOf(instance)}${selected ? consent(ticks()) : '; no execution consent: select series credentials before running'}`);
