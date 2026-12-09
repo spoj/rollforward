@@ -16,14 +16,14 @@ import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
 import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
-import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
+import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
 import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, disallowedView, drainVerdicts, except, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addCatalogHost, addCatalogSite, Browsers, cancelUnpermittedKeepAlives, catalogView, declineWebsiteRequest, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, endorseWebsiteRequest, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, proposeWebsiteRequest, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage, visibleWebsiteRequests, WebsiteRequestConflictError, withdrawWebsiteRequest } from './browsers.ts';
+import { addCatalogHost, addCatalogSite, Browsers, cancelUnpermittedKeepAlives, catalogView, declineWebsiteRequest, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, endorseWebsiteRequest, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, proposeWebsiteRequest, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage, visibleWebsiteRequests, WebsiteRequestConflictError, withdrawWebsiteRequest, type WebsiteOriginCheckOpts } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, endAllVpnSignIns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -34,7 +34,7 @@ import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './serie
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
-import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
+import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stepWeeklyLabel, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1833,6 +1833,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     // People and runs set wakes, one-off, weekly or monthly, each with a short text if they like, edit/pause them (PATCH), and cancel
     // them (DELETE): PUT names the target, an open instance (which the wake continues) or a series (which starts a new instance, unnamed
     // or with an optional legacy label); PATCH and DELETE name the wake ID. A run wakes only in its own series.
+    if (!run) recheckRequest(req);
+    if (['PATCH', 'PUT'].includes(req.method!) && (!payload || typeof payload !== 'object' || Array.isArray(payload)))
+      throw new HttpError(400, 'request body must be a JSON object');
     const existing = ['DELETE', 'PATCH'].includes(req.method!) ? wakes().pending[id] : undefined;
     if (['DELETE', 'PATCH'].includes(req.method!) && !existing) throw new HttpError(404, 'no such wake pending');
     const to = existing?.target ?? id, sid = t.series[to] ? to : instance(to).seriesId;
@@ -1846,6 +1849,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (req.method === 'PATCH') throw new HttpError(403, 'runs can only edit wakes in their own series');
       throw new HttpError(403, `${named(t, sid)} is another series: runs can only wake their own series`);
     }
+    const wakeUsage = 'PUT {"at", "label" for a series, "days", "monthly", "times", "tz", "text"}, PATCH, or DELETE; at is now, next (with days/monthly and times), +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00';
     const parseAtMs = (raw: unknown): number => {
       const w = String(raw ?? '').trim();
       if (!w) return NaN;
@@ -1887,8 +1891,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     };
     if (req.method === 'DELETE') {
       const owner = seriesSettings(seriesDir(sid)).owner;
-      const mayCancel = run ? run.runner === owner && !!run.authority.autonomous : by === owner || canManage(me, t.workspaces[t.series[sid].workspace]);
-      const ownRequest = !!existing!.request && (run ? existing!.inst === run.inst.id : existing!.from === by);
+      const mayCancel = run
+        ? run.runner === owner && !!run.authority.autonomous && sameAuthority(run.inst, run.authority)
+        : by === owner || canManage(me, t.workspaces[t.series[sid].workspace]);
+      const ownRequest = !!existing!.request && (run ? existing!.inst === run.inst.id : !existing!.inst && existing!.from === by);
       if (!mayCancel && !ownRequest) throw new HttpError(403, 'only the series owner, a workspace manager, or its authorized autonomous run cancels this schedule');
       // A person's cancellation is theirs in the system's log; a run's is recorded there too, with the wake, its instance and run.
       if (run) act('agent', { method: 'DELETE', path: url.pathname, wake: existing, inst: run.inst.id, run: run.n });
@@ -1897,15 +1903,31 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     if (req.method === 'PATCH') {
       const owner = seriesSettings(seriesDir(sid)).owner;
-      const mayEdit = run ? run.runner === owner && !!run.authority.autonomous : by === owner || canManage(me, t.workspaces[t.series[sid].workspace]);
-      const ownRequest = !!existing!.request && (run ? existing!.inst === run.inst.id : existing!.from === by);
-      if (!mayEdit && !ownRequest) throw new HttpError(403, 'only the series owner, a workspace manager, or its authorized autonomous run edits this schedule');
+      const ws = t.workspaces[t.series[sid].workspace];
+      const keys = Object.keys(payload);
+      const pauseOnly = keys.length === 1 && payload.paused === true;
+      if (run) {
+        if (!sameAuthority(run.inst, run.authority) || run.runner !== owner || !run.authority.autonomous || existing!.inst !== run.inst.id)
+          throw new HttpError(403, 'runs can only edit wakes they set on their own instance with autonomous series authority');
+      } else if (existing!.request) {
+        const isRequester = !existing!.inst && existing!.from === by;
+        const canPause = by === owner || canManage(me, ws);
+        if (!isRequester && !(canPause && pauseOnly))
+          throw new HttpError(403, 'only the requester edits or resumes this wake request; the series owner or a workspace manager can only pause it');
+      } else {
+        const isOwner = by === owner;
+        const isManager = canManage(me, ws);
+        if (!isOwner && !(isManager && pauseOnly))
+          throw new HttpError(403, 'only the series owner edits or resumes this schedule; a workspace manager can only pause it');
+      }
       if (archived(t, sid)) throw new HttpError(409, `${named(t, sid)} is archived`);
       let nextTarget = existing!.target;
       let shouldPromote = false;
       if ('target' in payload && payload.target !== undefined) {
         if (typeof payload.target !== 'string' || !payload.target) throw new HttpError(400, 'target: series id or open instance id in the same series');
         const cand = payload.target;
+        if (run && cand !== sid && cand !== run.inst.id)
+          throw new HttpError(403, 'runs can only target their own series or their own instance');
         if (cand === sid) {
           shouldPromote = checkPromote(cand, payload.promote);
           nextTarget = cand;
@@ -1919,7 +1941,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         }
       }
       let nextLabel = existing!.label;
-      if ('label' in payload) {
+      const explicitLabel = 'label' in payload;
+      if (explicitLabel) {
         if (payload.label === null || payload.label === '') nextLabel = undefined;
         else if (!t.series[nextTarget]) throw new HttpError(400, 'label is only valid when targeting a series');
         else nextLabel = folderName(String(payload.label));
@@ -1953,14 +1976,17 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         nextTimes = undefined;
       }
       const recurrenceChanged = 'days' in payload || 'monthly' in payload || 'times' in payload || 'tz' in payload;
+      const rawAt = typeof payload.at === 'string' ? payload.at.trim() : '';
       let nextAt = existing!.at;
       let explicitAt = false;
+      let autoScheduled = false;
       if ('at' in payload && payload.at !== undefined) {
         if (payload.at === null || payload.at === '' || payload.at === 'next') {
           if (!nowRecurring) throw new HttpError(400, 'at is required for a one-off wake');
           const computed = nextOccurrence(new Date(), { days: nextDays, monthly: nextMonthly, times: nextTimes, tz: nextTz, at: existing!.at }, false);
           if (!computed) throw new HttpError(400, 'could not compute next occurrence');
           nextAt = computed.toISOString();
+          autoScheduled = true;
         } else {
           const parsedMs = parseAtMs(payload.at);
           if (Number.isNaN(parsedMs)) throw new HttpError(400, 'at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
@@ -1979,9 +2005,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         }
       } else if (recurrenceChanged && nowRecurring) {
         const computed = nextOccurrence(new Date(), { days: nextDays, monthly: nextMonthly, times: nextTimes, tz: nextTz, at: existing!.at }, false);
-        if (computed) nextAt = computed.toISOString();
-      } else if (nextDays?.length && !nextTimes?.length && ('label' in payload || 'tz' in payload)) {
-        weekly(nextDays, new Date(nextAt), nextLabel, nextTz);
+        if (computed) {
+          nextAt = computed.toISOString();
+          autoScheduled = true;
+        }
       }
       let nextPaused = existing!.paused;
       if ('paused' in payload) {
@@ -1989,9 +2016,16 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         nextPaused = payload.paused || undefined;
         if (existing!.paused && !payload.paused && !explicitAt && nowRecurring) {
           const resumed = resumeSchedule({ at: nextAt, days: nextDays, monthly: nextMonthly, times: nextTimes, tz: nextTz, label: nextLabel });
-          nextAt = resumed.at;
-          if ('label' in resumed) nextLabel = resumed.label;
+          if (resumed.at !== nextAt) {
+            nextAt = resumed.at;
+            autoScheduled = true;
+          }
         }
+      }
+      if (explicitLabel && !explicitAt && nextDays?.length && !nextTimes?.length) {
+        weekly(nextDays, new Date(nextAt), nextLabel, nextTz);
+      } else if (!explicitLabel && autoScheduled && nextDays?.length && nextLabel !== undefined) {
+        nextLabel = stepWeeklyLabel(nextLabel, existing!.at, nextAt, nextDays, existing!.tz, nextTz);
       }
       let nextText = existing!.text;
       if ('text' in payload) {
@@ -1999,6 +2033,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         else if (typeof payload.text !== 'string' || payload.text.length > 500) throw new HttpError(400, "a wake's text is a short message, 500 characters at most");
         else nextText = payload.text.trim() || undefined;
       }
+      const nowIso = new Date().toISOString();
+      const nextImmediate = run || existing!.request
+        ? false
+        : ('at' in payload || recurrenceChanged)
+          ? by === owner && rawAt === 'now' && nextAt <= nowIso
+          : nextTarget === existing!.target && Boolean(existing!.immediate && !existing!.inst && existing!.from === owner && nextAt <= nowIso);
       let nextCheck = existing!.check;
       let nextDeadline = existing!.deadline;
       let nextMaxStale = existing!.maxStaleMin;
@@ -2011,13 +2051,19 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           nextBackstop = undefined;
         } else {
           nextCheck = validateCheck(payload.check);
+          const ownerPerson = owner ? asPerson(owner) : null;
+          const effectiveOwner = ownerPerson && !run && by === owner
+            ? { ...ownerPerson, groups: ownerPerson.groups.filter(g => me.groups.includes(g)) }
+            : ownerPerson;
           const ownerCanCheck = run
-            ? run.runner === owner && can(asPerson(owner), 'wake-check')
-            : by === owner && can(me, 'wake-check');
-          if (existing!.request || !ownerCanCheck)
+            ? run.runner === owner && !!effectiveOwner && can(effectiveOwner, 'wake-check')
+            : by === owner && !!effectiveOwner && can(effectiveOwner, 'wake-check');
+          if (existing!.request || nextImmediate || !ownerCanCheck)
             throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
         }
       }
+      if (nextCheck && nextImmediate)
+        throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
       const nextAtMs = Date.parse(nextAt);
       if ('deadline' in payload) {
         nextDeadline = payload.deadline === null || payload.deadline === '' ? undefined : validateDeadline(payload.deadline, !!nextCheck, nextAtMs);
@@ -2032,15 +2078,27 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       }
       const resetDeadlines = explicitAt || recurrenceChanged || nextTarget !== existing!.target || 'check' in payload || 'deadline' in payload;
       const keepRollover = Boolean(existing!.rollover && nextTarget === existing!.target && nowRecurring);
+      if (!t.series[nextTarget]) {
+        let ti: Instance;
+        try { ti = instance(nextTarget); } catch { throw new HttpError(409, 'target instance is missing: target the series or an open instance'); }
+        if (ti.hole || (ti.doc.status !== 'open' && !keepRollover))
+          throw new HttpError(409, `${ti.label} is ${ti.doc.status}: target the series or an open instance, or keep it recurring to roll over`);
+      }
       const keepSkips = Boolean(nextCheck && nextCheck === existing!.check && nextTarget === existing!.target && !('check' in payload && !payload.check));
+      const ownerEdit = !run && by === owner && !existing!.request && !pauseOnly;
+      const nextFrom = run
+        ? `${named(t, run.inst.seriesId)}/${run.inst.label}`
+        : ownerEdit ? by : existing!.from;
+      const nextInst = run ? run.inst.id : ownerEdit ? undefined : existing!.inst;
+      const nextSourceRun = run ? run.n : ownerEdit ? undefined : existing!.sourceRun;
       const updatedWake: Wake = {
         target: nextTarget,
         at: nextAt,
-        from: existing!.from,
+        from: nextFrom,
         ...(existing!.request !== undefined && { request: existing!.request }),
-        ...(existing!.inst && { inst: existing!.inst }),
-        ...(existing!.sourceRun !== undefined && { sourceRun: existing!.sourceRun }),
-        ...(existing!.immediate && !recurrenceChanged && !explicitAt && nextAt <= new Date().toISOString() && { immediate: true }),
+        ...(nextInst && { inst: nextInst }),
+        ...(nextSourceRun !== undefined && { sourceRun: nextSourceRun }),
+        ...(nextImmediate && { immediate: true }),
         ...(nextLabel !== undefined && { label: nextLabel }),
         ...(nextDays?.length && { days: nextDays }),
         ...(nextMonthly && { monthly: nextMonthly }),
@@ -2057,12 +2115,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         ...(!resetDeadlines && existing!.deadlineLabel && { deadlineLabel: existing!.deadlineLabel }),
         ...(keepSkips && existing!.skipCount && { skipCount: existing!.skipCount, skipSince: existing!.skipSince, lastSkipAt: existing!.lastSkipAt, lastSkipMessage: existing!.lastSkipMessage }),
       };
-      if (shouldPromote) doPromote(sid);
       const updated = updateWake(id, () => updatedWake);
+      if (shouldPromote) doPromote(sid);
       if (run) act('agent', { method: 'PATCH', path: url.pathname, wake: wakes().pending[id], inst: run.inst.id, run: run.n });
       return send(res, 200, updated);
     }
-    if (req.method !== 'PUT') throw new HttpError(400, 'PUT {"at", "label" for a series, "days", "monthly", "times", "tz", "text"}, PATCH, or DELETE; at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
+    if (req.method !== 'PUT') throw new HttpError(400, wakeUsage);
     const shouldPromote = checkPromote(to, payload.promote);
     const { at: when, label, days, monthly, times, tz, paused, text, check, deadline, maxStaleMin, backstopHours } = payload;
     const parsedDays = days !== undefined && days !== null && days !== '' && !(Array.isArray(days) && !days.length) ? parseDays(days) : undefined;
@@ -2077,13 +2135,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     let first: Date;
     const rawWhen = when === undefined || when === null ? '' : String(when).trim();
     if (!rawWhen || rawWhen === 'next') {
-      if (!recurring || !parsedTimes?.length) throw new HttpError(400, 'PUT {"at", "label" for a series, "days", "text"}, or DELETE; at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
+      if (!recurring || !parsedTimes?.length) throw new HttpError(400, wakeUsage);
       const computed = nextOccurrence(new Date(), { days: parsedDays, monthly: parsedMonthly, times: parsedTimes, tz: parsedTz }, false);
       if (!computed) throw new HttpError(400, 'could not compute next occurrence');
       first = computed;
     } else {
       const at = parseAtMs(rawWhen);
-      if (Number.isNaN(at)) throw new HttpError(400, 'PUT {"at", "label" for a series, "days", "text"}, or DELETE; at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
+      if (Number.isNaN(at)) throw new HttpError(400, wakeUsage);
       first = new Date(at);
       if (parsedDays?.length && !parsedTimes?.length && !parsedMonthly) {
         weekly(parsedDays, first, starts, parsedTz);
@@ -2102,7 +2160,6 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (!t.series[to] && instance(to).doc.status !== 'open') throw new HttpError(409, `${instance(to).label} is ${instance(to).doc.status}: to record an outcome on a closed instance, use rf outcome (or Outcome… on its page)`);
     if (!run && parsedCheck && !can(me, 'wake-check'))
       throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
-    if (shouldPromote) doPromote(to);
     const created = setWake(to, {
       at: first.toISOString(), from: run ? `${named(t, run.inst.seriesId)}/${run.inst.label}` : by, ...(run && { inst: run.inst.id }),
       ...(starts && { label: starts }), ...(parsedDays?.length && { days: parsedDays }),
@@ -2112,6 +2169,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       ...(parsedMaxStale !== undefined && { maxStaleMin: parsedMaxStale }),
       ...(parsedBackstop !== undefined && { backstopHours: parsedBackstop }),
     }, run ? undefined : me);
+    if (shouldPromote) doPromote(to);
     if (run) act('agent', { method: 'PUT', path: url.pathname, wake: wakes().pending[created.id], inst: run.inst.id, run: run.n });
     if (!run && !t.series[to] && by === seriesSettings(seriesDir(sid)).owner) see(by, to, instance(to).log.at(-1)!.seq);
     return send(res, 200, created);
@@ -2975,11 +3033,14 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/websites\/[^/]+$/.test(url.pathname) && req.method === 'PATCH') {
       const change = await json(req);
+      let pub: string | undefined;
+      try { pub = publicOrigin(); } catch {}
+      const originOpts: WebsiteOriginCheckOpts = { publicUrl: pub, requestHost: req.headers.host, forwardedHost: req.headers['x-forwarded-host'] };
       const closingRuns: Promise<{ ok: true } | { ok: false; err: unknown }>[] = [];
       const startClose = () => { closingRuns.push(settleClose(closeUnlent())); };
       let opErr: unknown;
       let hasOpErr = false;
-      try { await setCatalogSite(me, decodeURIComponent(url.pathname.split('/')[2]), change, () => recheckRequest(req), startClose); }
+      try { await setCatalogSite(me, decodeURIComponent(url.pathname.split('/')[2]), change, () => recheckRequest(req), startClose, originOpts); }
       catch (e) { opErr = e; hasOpErr = true; }
       const runResults = await Promise.all(closingRuns);
       if (hasOpErr) throw opErr;
@@ -2991,9 +3052,14 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       const data = await json(req), slug = decodeURIComponent(url.pathname.split('/')[2]), host = String(data.host ?? '');
       if (data.allowInternal !== undefined && typeof data.allowInternal !== 'boolean') throw new HttpError(400, 'allowInternal: true or false');
       if (data.readOnly !== undefined && typeof data.readOnly !== 'boolean') throw new HttpError(400, 'readOnly: true or false');
+      let pub: string | undefined;
+      try { pub = publicOrigin(); } catch {}
       await addCatalogHost(me, slug, host, () => recheckRequest(req), {
         ...(data.readOnly !== undefined && { readOnly: data.readOnly }),
         ...(data.allowInternal !== undefined && { confirmInternal: data.allowInternal }),
+        publicUrl: pub,
+        requestHost: req.headers.host,
+        forwardedHost: req.headers['x-forwarded-host'],
       });
       send(res, 200, 'ok');
     }
@@ -3032,12 +3098,15 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/host-packs\/[^/]+$/.test(url.pathname) && req.method === 'PUT') {
       const data = await json(req), name = decodeURIComponent(url.pathname.split('/')[2]);
+      let pub: string | undefined;
+      try { pub = publicOrigin(); } catch {}
+      const originOpts: WebsiteOriginCheckOpts = { publicUrl: pub, requestHost: req.headers.host, forwardedHost: req.headers['x-forwarded-host'] };
       const closingRuns: Promise<{ ok: true } | { ok: false; err: unknown }>[] = [];
       const startClose = () => { closingRuns.push(settleClose(closeUnlent())); };
       let pack;
       let opErr: unknown;
       let hasOpErr = false;
-      try { pack = await setHostPack(me, name, data, startClose, () => recheckRequest(req)); }
+      try { pack = await setHostPack(me, name, data, startClose, () => recheckRequest(req), originOpts); }
       catch (e) { opErr = e; hasOpErr = true; }
       const runResults = await Promise.all(closingRuns);
       if (hasOpErr) throw opErr;

@@ -899,7 +899,7 @@ test('A2-13 & A2-19: resuming phase=published generates missing policy sidecar, 
 
   const audit = readBrowserAudit(inst, id);
   assert.equal(audit.integrity.ok, true);
-  assert.equal(audit.policy?.totalWrites, 2, 'sidecar evaluated both writes');
+  assert.equal(audit.policy?.totalWrites, 1, 'sidecar evaluated non-live write and skipped liveAtEnd write');
 
   // Verify A2-19: late http_end updated status to 201 and cleared provisional incomplete; unfinished entry stayed incomplete
   const slowWrite = audit.http.find((e: any) => e.n === 1);
@@ -1892,13 +1892,14 @@ test('judgeBrowserSession skips human /view/drive writes (entry.live || entry.li
   };
 
   sess.http = [
-    // 1. Human /view/drive click stamped live: true -> MUST skip (never flag, never call decide)
+    // 1. Human /view/drive click stamped live: true on start record -> MUST skip (never flag, never call decide)
     { ...baseWrite, n: 1, seq: 1, path: '/api/human-live', url: 'https://erp.example.com/api/human-live', live: true },
-    // 2. Request overlapping human takeover stamped liveAtEnd: true -> MUST skip
-    { ...baseWrite, n: 2, seq: 2, path: '/api/human-live-end', url: 'https://erp.example.com/api/human-live-end', liveAtEnd: true },
+    // 2. Request overlapping human takeover stamped liveAtEnd: true on separate http_end record (production format) -> MUST skip
+    { ...baseWrite, n: 2, seq: 2, path: '/api/human-live-end', url: 'https://erp.example.com/api/human-live-end' },
+    { n: 3, rec: 'http_end', ref: 2, t: '2026-12-09T06:00:02Z', status: 200, liveAtEnd: true, ms: 120 },
     // 3. Genuine agent write -> MUST be evaluated and passed to Stage-2
     {
-      ...baseWrite, n: 3, seq: 3, path: '/api/agent-write', url: 'https://erp.example.com/api/agent-write',
+      ...baseWrite, n: 4, seq: 3, path: '/api/agent-write', url: 'https://erp.example.com/api/agent-write',
       reqOmitted: undefined, prefixBytes: 32, bodyComplete: true, decodeComplete: true,
       completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
       actions: [{ family: 'rest', op: 'POST', resource: '/api/agent-write', coverage: 'complete' }],
@@ -1919,7 +1920,7 @@ test('judgeBrowserSession skips human /view/drive writes (entry.live || entry.li
     assert.equal(audit.policy?.totalWrites, 1, 'only the non-live agent write is counted');
     assert.deepEqual(judgedPaths, ['/api/agent-write'], 'Stage-2 decide() never runs on live or liveAtEnd writes');
     assert.equal(Object.keys(audit.policy?.decisions ?? {}).length, 1);
-    assert.ok(audit.policy?.decisions?.['3'], 'decision exists only for agent write n=3');
+    assert.ok(audit.policy?.decisions?.['4'], 'decision exists only for agent write n=4');
 
     // Session with ONLY live/liveAtEnd writes produces zero Stage-2 calls, zero billed costs, and no sidecar.
     const inst2 = makeInst('only-live-writes');
@@ -1928,7 +1929,8 @@ test('judgeBrowserSession skips human /view/drive writes (entry.live || entry.li
     const sess2 = remoteSessions.get(id2)!;
     sess2.http = [
       { ...baseWrite, n: 1, seq: 1, path: '/api/only-live', url: 'https://erp.example.com/api/only-live', live: true },
-      { ...baseWrite, n: 2, seq: 2, path: '/api/only-live-end', url: 'https://erp.example.com/api/only-live-end', liveAtEnd: true },
+      { ...baseWrite, n: 2, seq: 2, path: '/api/only-live-end', url: 'https://erp.example.com/api/only-live-end' },
+      { n: 3, rec: 'http_end', ref: 2, t: '2026-12-09T06:00:02Z', status: 200, liveAtEnd: true, ms: 90 },
     ];
     sess2.sealed = true;
     const before2 = judgedPaths.length;

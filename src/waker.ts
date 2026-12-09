@@ -766,7 +766,7 @@ export async function remove(inst: Instance, by: string, fields: () => Record<st
   const commits = forget(inst.id), deleted = inst.markDeleted(by, fields());
   releasePendingBrowserAuditWaiters(inst.id);
   act(by, { method: 'POST', path: `/api/instances/${inst.id}/delete`, deleted: `${named(t, inst.seriesId)}/${inst.label}` });
-  await Promise.all([...[...retiring].filter(a => a.inst === inst).map(a => a.ended), ...checks.map(c => c.ended), commits]);
+  await Promise.all([...[...retiring].filter(a => a.inst === inst).map(a => a.ended), ...checks.map(c => c.ended), commits, waitForMount(inst.seriesId)]);
   inst.clear();
   purgeBrowserManifests(inst.id);
   return deleted;
@@ -1096,7 +1096,9 @@ export function parseDays(input: string | string[]): string[] | undefined {
   const raw = Array.isArray(input) ? input.join(',') : String(input);
   const on = new Set<string>();
   for (const part of raw.toLowerCase().split(',').map(p => p.trim()).filter(Boolean)) {
-    const [a, b = a] = part.split('-').map(d => WEEK.indexOf(d));
+    const segs = part.split('-');
+    if (segs.length > 2) throw new HttpError(400, `days: such as mon-fri or mon,wed,fri, not ${raw}`);
+    const [a, b = a] = segs.map(d => WEEK.indexOf(d));
     if (a < 0 || b < 0) throw new HttpError(400, `days: such as mon-fri or mon,wed,fri, not ${raw}`);
     for (let d = a; on.add(WEEK[d]), d !== b; d = (d + 1) % 7);
   }
@@ -1174,10 +1176,12 @@ export function nextOccurrence(
     for (let offset = 0; offset <= 8; offset++) {
       const day = addDaysYmd(p.year, p.month, p.day, offset);
       if (!days.includes(weekdayOfYmd(day.year, day.month, day.day))) continue;
+      let best: Date | undefined;
       for (const s of slots) {
         const cand = zonedToUtc(day.year, day.month, day.day, s.hour, s.minute, s.second, tz, s.ms);
-        if (ok(cand)) return cand;
+        if (ok(cand) && (!best || cand.getTime() < best.getTime())) best = cand;
       }
+      if (best) return best;
     }
     return undefined;
   }
@@ -1186,27 +1190,41 @@ export function nextOccurrence(
       const year = p.year + Math.floor((p.month - 1 + mo) / 12);
       const month = ((p.month - 1 + mo) % 12) + 1;
       const day = monthlyDayOf(year, month, monthly);
+      let best: Date | undefined;
       for (const s of slots) {
         const cand = zonedToUtc(year, month, day, s.hour, s.minute, s.second, tz, s.ms);
-        if (ok(cand)) return cand;
+        if (ok(cand) && (!best || cand.getTime() < best.getTime())) best = cand;
       }
+      if (best) return best;
     }
   }
   return undefined;
+}
+
+export function stepWeeklyLabel(
+  label: string | undefined,
+  fromAt: string | Date,
+  toAt: string | Date,
+  days: string[] | undefined,
+  fromTz?: string,
+  toTz = fromTz,
+): string | undefined {
+  const date = dateIn(label);
+  if (!date || !days?.length) return label;
+  const was = fromAt instanceof Date ? fromAt : new Date(fromAt);
+  const next = toAt instanceof Date ? toAt : new Date(toAt);
+  if (Number.isNaN(was.getTime()) || Number.isNaN(next.getTime())) return label;
+  const wasYmd = ymdInTz(was, fromTz), nextYmd = ymdInTz(next, toTz);
+  const prevNextYmd = ymdInTz(step(next, days, -1, toTz), toTz);
+  if (wasYmd === nextYmd && (date === nextYmd || date === prevNextYmd)) return label;
+  return label!.replace(date, date === wasYmd ? nextYmd : prevNextYmd);
 }
 
 export function resumeSchedule(k: Pick<Wake, 'at' | 'days' | 'monthly' | 'times' | 'tz' | 'label'>, now = new Date()): { at: string; label?: string } {
   if (!isRecurring(k) || Date.parse(k.at) > now.getTime()) return { at: k.at, ...(k.label !== undefined && { label: k.label }) };
   const was = new Date(k.at), next = nextOccurrence(now, k, false);
   if (!next) return { at: k.at, ...(k.label !== undefined && { label: k.label }) };
-  const date = dateIn(k.label);
-  const nextLabel = date && k.days?.length
-    ? (() => {
-        const wasYmd = ymdInTz(was, k.tz), nextYmd = ymdInTz(next, k.tz);
-        if (wasYmd === nextYmd) return k.label;
-        return k.label!.replace(date, date === wasYmd ? nextYmd : ymdInTz(step(next, k.days, -1, k.tz), k.tz));
-      })()
-    : k.label;
+  const nextLabel = stepWeeklyLabel(k.label, was, next, k.days, k.tz, k.tz);
   return { at: next.toISOString(), ...(nextLabel !== undefined && { label: nextLabel }) };
 }
 
@@ -1236,7 +1254,7 @@ export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me)
   const owned = wake.inst
     ? source?.inst.id === wake.inst && byToken.has(source.token) && source.runner === s.owner && sameAuthority(source.inst, source.authority)
     : wake.from === s.owner;
-  if (wake.check && (!owned || immediate || !can(effectiveOwner, 'wake-check')))
+  if (wake.check && (!owned || immediate || !effectiveOwner || !can(effectiveOwner, 'wake-check')))
     throw new HttpError(403, 'a wake check needs a scheduled wake of your own series and the wake-check capability');
   const k: Wake = { ...wake, target, immediate: immediate || undefined, request: !owned, ...(source && { sourceRun: source.n }) }, recurring = isRecurring(k), labelled = k.label !== undefined && !recurring;
   // A recurring one keeps its time of day; fire() spaces it.
@@ -1303,7 +1321,7 @@ export function onInstanceClosed(instId: string) {
   let changed = false;
   for (const [id, k] of Object.entries(w.pending)) {
     if (k.target !== instId) continue;
-    if (allowRollover && isRecurring(k)) {
+    if (allowRollover && isRecurring(k) && (!k.inst || k.inst === instId)) {
       if (!k.rollover || k.immediate) { k.rollover = true; delete k.immediate; changed = true; }
     } else {
       delete w.pending[id];
@@ -1652,16 +1670,18 @@ export function fire() {
       const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
       const known = t.series[target] ? (label ? instances(target).find(i => !i.hole && i.label === label)?.id : undefined) : target, knownInst = known ? instance(known) : undefined;
       if (knownInst?.hole) {
-        delete w.pending[id];
+        if (recurring && wake.deadlineTarget && wake.target !== wake.deadlineTarget) advanceWake(w, id, wake);
+        else delete w.pending[id];
         changed = true;
         continue;
       }
       // Defer without consuming or advancing the wake while a close/abandon is still committing or packing.
       if (knownInst?.closing) continue;
       const closedInstanceTarget = Boolean(!t.series[target] && knownInst && knownInst.doc.status !== 'open');
-      const isRollover = Boolean(closedInstanceTarget && recurring && wake.rollover === true && !t.series[targetSeries].single);
+      const isRollover = Boolean(closedInstanceTarget && recurring && wake.rollover === true && !t.series[targetSeries].single && (!wake.inst || wake.inst === known));
       if (closedInstanceTarget && !isRollover) {
-        delete w.pending[id];
+        if (recurring && wake.deadlineTarget && wake.target !== wake.deadlineTarget) advanceWake(w, id, wake);
+        else delete w.pending[id];
         changed = true;
         console.log(`a wake for ${named(t, knownInst!.seriesId)}/${knownInst!.label} found it ${knownInst!.doc.status}, so it woke nothing`);
         continue;

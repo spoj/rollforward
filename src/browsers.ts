@@ -1298,15 +1298,20 @@ function validatePackList(raw: unknown): string[] {
   return out;
 }
 
-async function validateHostList(raw: unknown, field: string, via: string | undefined, url: string): Promise<string[]> {
+async function validateHostList(raw: unknown, field: string, via: string | undefined, url: string, opts?: WebsiteOriginCheckOpts): Promise<string[]> {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) throw new HttpError(400, `${field}: an array of host patterns`);
   const out: string[] = [];
   for (const item of raw) {
     const h = String(item ?? '').trim().toLowerCase();
     if (!h) continue;
+    const parsedH = parseHostPattern(h, { allowNegated: false, allowIp: true, requireDot: true });
+    if (parsedH && isSelfRollForwardHost(parsedH.canonical, opts))
+      throw new HttpError(400, `${parsedH.canonical} is RollForward's own host and cannot be added as a website host`);
     const routed = Boolean(via && vpnHosts(url).some(p => covers(p, h)));
     const canon = await checkHost(h, routed);
+    if (isSelfRollForwardHost(canon, opts))
+      throw new HttpError(400, `${canon} is RollForward's own host and cannot be added as a website host`);
     if (!out.includes(canon)) out.push(canon);
   }
   return out;
@@ -1350,8 +1355,8 @@ export async function addCatalogSite(by: Me, name: string, input: Record<string,
   if (isSelfRollForwardHost(startHost, opts))
     throw new HttpError(400, `${startHost} is RollForward's own host and cannot be added as a website`);
   await checkHost(startHost, true);
-  const hosts = await validateHostList(input.hosts, 'hosts', via || undefined, url);
-  const readOnlyHosts = await validateHostList(input.readOnlyHosts, 'readOnlyHosts', via || undefined, url);
+  const hosts = await validateHostList(input.hosts, 'hosts', via || undefined, url, opts);
+  const readOnlyHosts = await validateHostList(input.readOnlyHosts, 'readOnlyHosts', via || undefined, url, opts);
   recheck?.();
   // S2-12: Revalidate referenced packs immediately before synchronous write so a deleted pack cannot be committed.
   validatePackList(packs);
@@ -1394,7 +1399,7 @@ function sameSiteEffectiveFields(a: CatalogWebsite, b: CatalogWebsite): boolean 
     && a.status === b.status;
 }
 
-export async function setCatalogSite(by: Me, name: string, change: Record<string, unknown>, recheck?: () => void, onMutated?: () => void) {
+export async function setCatalogSite(by: Me, name: string, change: Record<string, unknown>, recheck?: () => void, onMutated?: () => void, opts?: WebsiteOriginCheckOpts) {
   if (by.role !== 'admin') throw new HttpError(403, 'admins manage deployment websites');
   const keys = ['url', 'description', 'packs', 'hosts', 'readOnlyHosts', 'header', 'keepalive', 'every', 'writeback', 'internal', 'via', 'status'];
   const other = Object.keys(change).filter(k => !keys.includes(k));
@@ -1415,7 +1420,10 @@ export async function setCatalogSite(by: Me, name: string, change: Record<string
     assertSafeWebsiteUrl(nextUrl, 'url');
     assertNotLogoutUrl(nextUrl, 'url');
     if (new URL(nextUrl).origin !== new URL(w.url).origin) throw new HttpError(400, 'url: origin (hostname and port) cannot change; add a new website for a different host or port');
-    await checkHost(new URL(nextUrl).hostname, true);
+    const nextHost = new URL(nextUrl).hostname.toLowerCase();
+    if (isSelfRollForwardHost(nextHost, opts))
+      throw new HttpError(400, `${nextHost} is RollForward's own host and cannot be added as a website`);
+    await checkHost(nextHost, true);
     recheck?.();
     w = catalogWebsite(name);
     if (websiteEpoch(name, w) !== startEpoch) throw new HttpError(409, `${name} changed while updating URL; retry`);
@@ -1423,8 +1431,8 @@ export async function setCatalogSite(by: Me, name: string, change: Record<string
   }
   const initialVia = change.via !== undefined ? String(change.via).trim() : (w.via ?? '');
   const editedPacks = change.packs !== undefined ? validatePackList(change.packs) : undefined;
-  const editedHosts = change.hosts !== undefined ? await validateHostList(change.hosts, 'hosts', initialVia || undefined, targetUrl) : undefined;
-  const editedRoHosts = change.readOnlyHosts !== undefined ? await validateHostList(change.readOnlyHosts, 'readOnlyHosts', initialVia || undefined, targetUrl) : undefined;
+  const editedHosts = change.hosts !== undefined ? await validateHostList(change.hosts, 'hosts', initialVia || undefined, targetUrl, opts) : undefined;
+  const editedRoHosts = change.readOnlyHosts !== undefined ? await validateHostList(change.readOnlyHosts, 'readOnlyHosts', initialVia || undefined, targetUrl, opts) : undefined;
   if (change.hosts !== undefined || change.readOnlyHosts !== undefined) {
     recheck?.();
     w = catalogWebsite(name);
@@ -1583,11 +1591,13 @@ export async function revokeInternalHosts(hosts: string[]) {
   if (firstError) throw firstError;
 }
 
-export async function addCatalogHost(by: Me, slug: string, host: string, recheck?: () => void, opts?: { readOnly?: boolean; confirmInternal?: boolean }) {
+export async function addCatalogHost(by: Me, slug: string, host: string, recheck?: () => void, opts?: { readOnly?: boolean; confirmInternal?: boolean } & WebsiteOriginCheckOpts) {
   if (by.role !== 'admin') throw new HttpError(403, 'admins allow website hosts');
   const before = catalogWebsite(slug), rawHost = host.trim().toLowerCase(), beforeEpoch = websiteEpoch(slug, before);
   const parsedHost = parseHostPattern(rawHost, { allowNegated: false, allowIp: true, requireDot: true });
   const h = parsedHost?.canonical ?? rawHost;
+  if (parsedHost && isSelfRollForwardHost(h, opts))
+    throw new HttpError(400, `${h} is RollForward's own host and cannot be added as a website host`);
   const routed = throughVpn(before, h), inside = Boolean(parsedHost && !parsedHost.wildcard && !routed && await resolvesInternal(parsedHost.base));
   if (inside && !letIn()[h] && opts?.confirmInternal !== true) {
     throw new HttpError(409, `${h} resolves to an internal address; confirm global internal access (--allow-internal or UI confirmation) to allow it for all users`);
@@ -1601,6 +1611,8 @@ export async function addCatalogHost(by: Me, slug: string, host: string, recheck
     }
     throw e;
   }
+  if (isSelfRollForwardHost(canon, opts))
+    throw new HttpError(400, `${canon} is RollForward's own host and cannot be added as a website host`);
   recheck?.();
   const w = catalogWebsite(slug);
   if (websiteEpoch(slug, w) !== beforeEpoch)
@@ -1656,7 +1668,7 @@ export async function removeCatalogHost(by: Me, slug: string, host: string, onMu
   await endSignInsForCatalogSite(slug);
 }
 
-export async function setHostPack(by: Me, name: string, input: { description?: string; hosts: unknown }, onMutated?: () => void, recheck?: () => void): Promise<HostPack> {
+export async function setHostPack(by: Me, name: string, input: { description?: string; hosts: unknown }, onMutated?: () => void, recheck?: () => void, opts?: WebsiteOriginCheckOpts): Promise<HostPack> {
   if (by.role !== 'admin') throw new HttpError(403, 'admins manage host packs');
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) throw new HttpError(400, 'pack name: lowercase letters, digits and dashes');
   if (!Array.isArray(input.hosts) || !input.hosts.length) throw new HttpError(400, 'hosts: a non-empty array of public host patterns');
@@ -1666,7 +1678,11 @@ export async function setHostPack(by: Me, name: string, input: { description?: s
     const h = raw.trim().toLowerCase();
     const parsed = parseHostPattern(h, { allowNegated: false, allowIp: false, asciiOnly: true, requireDot: true });
     if (!parsed) throw new HttpError(400, `${raw}: a public host pattern such as login.microsoftonline.com or *.example.com`);
+    if (isSelfRollForwardHost(parsed.canonical, opts))
+      throw new HttpError(400, `${parsed.canonical} is RollForward's own host and cannot be added to a host pack`);
     const canon = await checkHost(parsed.canonical, false);
+    if (isSelfRollForwardHost(canon, opts))
+      throw new HttpError(400, `${canon} is RollForward's own host and cannot be added to a host pack`);
     if (!nextHosts.includes(canon)) nextHosts.push(canon);
   }
   recheck?.();
@@ -2971,12 +2987,16 @@ export async function judgeBrowserSession(
   };
 
   try {
+    const rawEntries: Entry[] = [];
     for (const line of res.buf.toString('utf8').split('\n')) {
-      if (isInstanceDeleted(inst)) return undefined;
       if (!line.trim()) continue;
-      let entry: Entry;
-      try { entry = JSON.parse(line); } catch { continue; }
-      if (!entry || entry.rec === '_summary' || entry.rec === 'http_end') continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object') rawEntries.push(parsed);
+      } catch {}
+    }
+    for (const entry of mergeHttpEntries(rawEntries) as Entry[]) {
+      if (isInstanceDeleted(inst)) return undefined;
       if (entry.live || entry.liveAtEnd) continue;
       const isV2 = entry.descV === 1 && Array.isArray(entry.actions) && typeof entry.completeness === 'object';
       const isWrite = entry.isWrite === true || !SAFE_METHODS.has(String(entry.method ?? 'GET').toUpperCase());
@@ -3577,7 +3597,10 @@ function loadAuditManifest(inst: Instance, sessionId: string): BrowserAuditManif
 function mergeHttpEntries(raw: any[]): any[] {
   const endsByRef = new Map<number, any>();
   for (const e of raw) {
-    if (e && e.rec === 'http_end' && typeof e.ref === 'number') endsByRef.set(e.ref, e);
+    if (e && e.rec === 'http_end' && typeof e.ref === 'number') {
+      const prev = endsByRef.get(e.ref);
+      endsByRef.set(e.ref, prev?.liveAtEnd && !e.liveAtEnd ? { ...e, liveAtEnd: true } : e);
+    }
   }
   const merged: any[] = [];
   for (const e of raw) {
