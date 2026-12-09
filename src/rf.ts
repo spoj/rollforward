@@ -39,8 +39,8 @@ rf comment --mine [--json]
   otherwise it waits as a request for that owner. TARGET is . for your own instance, or .. for your series to start a new instance
   (unnamed unless --label LABEL is given); any wake resolving to an existing sibling instance waits as a request for your owner. Runs can only wake their own
   series (use rf comment .. or rf comment ../../<series> for read-only series-level notes).
-  AT is now, next, +<n>m, +<n>h, +<n>d, or a date and time with its offset, such as
-  2026-09-14T07:00+08:00. --days, such as mon-fri or mon,wed,fri, repeats it each week on those days; --monthly accepts
+  AT is now, +<n>m, +<n>h, +<n>d, a date and time with its offset (such as 2026-09-14T07:00+08:00), or next
+  (next requires --times with recurrence: --days or --monthly). --days, such as mon-fri or mon,wed,fri, repeats it each week on those days; --monthly accepts
   1st-workday, workday:N, last-workday, last, or day:N. --times, such as 10:00,13:00,16:00, sets multiple 24h times of day
   in --tz (an IANA timezone such as Asia/Hong_Kong). A series' optional legacy LABEL with a date moves on with weekly days.
   A target has as many wakes as are set, firing at least 15 minutes apart; setting a series' wake for a LABEL already pending moves it.
