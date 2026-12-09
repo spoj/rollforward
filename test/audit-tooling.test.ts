@@ -7,12 +7,16 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { userland } from '../src/sandbox.ts';
 
 const execFileP = promisify(execFile);
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
-const python = join(app, '.venv', 'bin', 'python');
 const previewPy = join(app, 'src', 'preview.py');
+const runAgentPython = (args: string[], opts: Parameters<typeof spawnSync>[2] = {}) => spawnSync('bwrap', [
+  '--unshare-all', '--die-with-parent', '--new-session', '--clearenv', ...userland(), '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+  '--ro-bind', previewPy, '/preview.py', '--setenv', 'HOME', '/tmp', '--setenv', 'LANG', 'C.UTF-8', '--', '/opt/venv/bin/python', ...args,
+], opts);
 const rfAgent = join(app, 'src', 'rf.ts');
 const rfPeople = join(app, 'src', 'rf-people.ts');
 const rfBundle = join(app, 'cli', 'rf.mjs');
@@ -182,11 +186,11 @@ with zipfile.ZipFile(io.BytesIO(buf.getvalue()), 'r') as zin, zipfile.ZipFile(ou
         zout.writestr(item, sheet_xml if item.filename == 'xl/worksheets/sheet1.xml' else zin.read(item.filename))
 sys.stdout.buffer.write(out.getvalue())
 `;
-  const built = spawnSync(python, ['-c', craftScript], { maxBuffer: 10 * 1024 * 1024 });
-  assert.equal(built.status, 0, built.stderr.toString());
+  const built = runAgentPython(['-c', craftScript], { maxBuffer: 10 * 1024 * 1024 });
+  assert.equal(built.status, 0, built.stderr?.toString() ?? String(built.error));
 
-  const res = spawnSync(python, [previewPy, 'shared.xlsx'], { input: built.stdout, encoding: 'utf8' });
-  assert.equal(res.status, 0, res.stderr);
+  const res = runAgentPython(['/preview.py', 'shared.xlsx'], { input: built.stdout, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr ?? String(res.error));
   const parsed = JSON.parse(res.stdout);
   const rows = parsed.sheets[0].rows;
   assert.equal(rows[0][2], 30, 'C1 keeps cached value under data_only fast-path');
@@ -195,8 +199,8 @@ sys.stdout.buffer.write(out.getvalue())
   assert.deepEqual(rows[3][2], { f: '=A4+B4' }, 'C4 translates shared formula using registered master');
 
   // Verify existing test/formats.xlsx still previews cleanly.
-  const formatsRes = spawnSync(python, [previewPy, 'formats.xlsx'], { input: readFileSync(join(app, 'test', 'formats.xlsx')), encoding: 'utf8' });
-  assert.equal(formatsRes.status, 0, formatsRes.stderr);
+  const formatsRes = runAgentPython(['/preview.py', 'formats.xlsx'], { input: readFileSync(join(app, 'test', 'formats.xlsx')), encoding: 'utf8' });
+  assert.equal(formatsRes.status, 0, formatsRes.stderr ?? String(formatsRes.error));
   assert.ok(Array.isArray(JSON.parse(formatsRes.stdout).sheets));
 });
 
