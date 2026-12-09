@@ -70,7 +70,9 @@ const ext = f => (f && f.includes('.') ? f.split('.').pop() : '').toUpperCase();
 
 let cardPv = null;
 // showClosed holds the series, and the workspaces for their Ungrouped tasks, whose closed instances the sidebar lists.
-let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), showArchived = false, pv = null, me = null;
+// autoShowClosed tracks a series/workspace auto-expanded while viewing a closed instance (cleared when navigating away).
+let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), autoShowClosed = null, pendingSideSync = true, showArchived = false, pv = null, me = null;
+const isClosedOpen = id => showClosed.has(id) || autoShowClosed === id;
 let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, fullRefreshes = 0, latestRefresh = Promise.resolve(), threads = [], publishedV2 = new Set();
 // Each instance keeps its conversation's boxes, picked files and place to comment while the page stays open.
 const drafts = new Map();
@@ -192,6 +194,15 @@ const soon = iso => new Date(iso).toDateString() === new Date().toDateString() ?
 const ago = iso => {
   const m = (Date.now() - Date.parse(iso)) / 60e3;
   return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : `${m / 10080 | 0}w`;
+};
+const relAgo = iso => {
+  if (!iso || Number.isNaN(Date.parse(iso))) return '';
+  const s = ago(iso);
+  return s === 'now' ? 'just now' : `${s} ago`;
+};
+const wtTime = iso => {
+  const rel = relAgo(iso);
+  return rel ? ` <span class="wt-time" title="${esc(when(iso))}">${esc(rel)}</span>` : '';
 };
 
 let loginReads = 0, loginApplied = 0;
@@ -334,15 +345,31 @@ async function fetchInstance(path) {
 
 let checkDelete = null;
 
+function scrollActiveSidebarRow() {
+  const treeEl = $('#tree');
+  const activeRow = treeEl?.querySelector('a.row.inst.on') ?? treeEl?.querySelector('.row.ser.on') ?? treeEl?.querySelector('.row.ws.on');
+  if (!treeEl || !activeRow) return;
+  const cr = treeEl.getBoundingClientRect();
+  const rr = activeRow.getBoundingClientRect();
+  if (cr.height > 0 && rr.top >= cr.top && rr.bottom <= cr.bottom) return;
+  activeRow.scrollIntoView({ block: 'nearest' });
+}
+
 function land(next, path, d, st) {
   const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !archived(), open = d?.doc.status === 'open' && !archived(next?.w, next?.s), wasWorkspace = cur?.w.archived, wasSeries = cur?.s?.archived, wasManage = cur?.w.manage;
+  const navChanged = next?.w?.id !== cur?.w?.id || next?.s?.id !== cur?.s?.id || next?.i?.id !== cur?.i?.id || pendingSideSync;
+  pendingSideSync = false;
   if (shown && path !== shown && !hasDraft(draft)) {
     drafts.delete(shown);
     delete sessionStorage[`drafts:${me.email}:${shown}`];
   }
-  // A new selection opens its rows in the sidebar; from then on only their chevrons fold and open them.
-  if (next?.w && next.w.id !== cur?.w.id) expandRow(next.w.id, true);
-  if (next?.s && next.s.id !== cur?.s?.id) expandRow(next.s.id, true);
+  // Navigating to an instance/series/workspace opens its ancestors in the sidebar (and closed list if closed);
+  // background refreshes of the same selection leave chevron folds untouched.
+  if (navChanged) {
+    if (next?.w && !expanded.has(next.w.id)) expandRow(next.w.id, true);
+    if (next?.s && !next.s.single && !expanded.has(next.s.id)) expandRow(next.s.id, true);
+    autoShowClosed = next?.i && next.i.status !== 'open' ? (next.s?.single ? next.w.id : next.s?.id ?? null) : null;
+  }
   if (d?.doc.status === 'deleted') {
     drafts.delete(path);
     delete sessionStorage[`drafts:${me.email}:${path}`];
@@ -374,6 +401,7 @@ function land(next, path, d, st) {
   const done = data && lastDone();
   if (done && was !== undefined && done.seq > was) toast(done.error ? `Run ${done.run} failed: ${done.error}` : `Run ${done.run} finished`, done.error ? '' : 'ok');
   render();
+  if (navChanged) scrollActiveSidebarRow();
 }
 
 function renderTitle() {
@@ -438,7 +466,7 @@ function renderSide() {
   const age = (iso, running) => `<span class="age">${running ? '<span class="spin"></span>' : iso ? ago(iso) : ''}</span>`;
   const btn = (act, title, glyph, id = '') => `<button class="add" data-act="${act}" data-id="${id}" title="${title}">${glyph}</button>`;
   const chev = id => `<button class="chev" data-act="expand" data-id="${id}">${shut(id) ? '\u25B8' : '\u25BE'}</button>`;
-  const closedToggle = (id, n) => `<button class="quiet closed" data-act="toggle-closed" data-id="${id}">${showClosed.has(id) ? `${ICON.up}Hide` : `${ICON.down}Show`} closed<span class="tally">${n}</span></button>`;
+  const closedToggle = (id, n) => `<button class="quiet closed" data-act="toggle-closed" data-id="${id}">${isClosedOpen(id) ? `${ICON.up}Hide` : `${ICON.down}Show`} closed<span class="tally">${n}</span></button>`;
   const row = i => {
     const st = i.queued ? '\u29D7 queued' : i.asks.length ? `<span class="cnt" title="${i.asks.length} to answer">${i.asks.length}</span>` : i.wakes[0] ? `<span title="${when(i.wakes[0].at)}">wakes ${soon(i.wakes[0].at)}</span>` : i.status === 'open' ? ''
       : i.deleted ? `<span title="Deleted by ${esc(nameOf(i.deleted.by))} ${when(i.deleted.at)}">deleted</span>`
@@ -478,7 +506,7 @@ function renderSide() {
       h += '<div class="tree">';
       for (const k of s.wakes) h += `<div class="row wake"><span class="nm" title="Starts ${esc(k.label)} ${when(k.at)}${k.text ? `: ${esc(k.text)}` : ''}"><span class="l">Starts ${esc(k.label)} ${soon(k.at)}</span></span><span class="n">${k.days ? 'weekly' : 'wake'}</span></div>`;
       for (const r of s.requests) h += reqRow(s, r);
-      h += s.instances.filter(i => i.status === 'open' || showClosed.has(s.id) || i.id === cur?.i?.id).map(row).join('');
+      h += s.instances.filter(i => i.status === 'open' || isClosedOpen(s.id) || i.id === cur?.i?.id).map(row).join('');
       if (closed) h += closedToggle(s.id, closed);
       h += '</div>';
     }
@@ -486,16 +514,18 @@ function renderSide() {
     if (!q) for (const m of w.moved) h += `<div class="row wake"><span class="nm"><span class="l">${esc(m.name)} moved to ${esc(m.to)}</span></span><span class="n">${ago(m.at)}</span></div>`;
     // Tasks, each a series of its one instance, listed under a heading that is no series.
     const done = !wHit ? 0 : tasks.filter(i => i.status !== 'open').length;
-    if (tasks.length) h += '<div class="row grp"><span class="nm">Ungrouped</span></div>' + tasks.filter(i => !wHit || i.status === 'open' || showClosed.has(w.id) || i.id === cur?.i?.id).map(i => row(i) + i._s.requests.map(r => reqRow(i._s, r)).join('')).join('')
+    if (tasks.length) h += '<div class="row grp"><span class="nm">Ungrouped</span></div>' + tasks.filter(i => !wHit || i.status === 'open' || isClosedOpen(w.id) || i.id === cur?.i?.id).map(i => row(i) + i._s.requests.map(r => reqRow(i._s, r)).join('')).join('')
       + (done ? closedToggle(w.id, done) : '');
     h += '</div>';
   }
   const archivedCount = side.filter(w => w.archived).length + side.filter(w => expanded.has(w.id)).flatMap(w => w.series).filter(s => s.archived).length;
+  const unreadCount = tree.reduce((n, w) => n + w.series.reduce((m, s) => m + s.instances.filter(i => i.unread).length, 0), 0);
   if (q && !shown) h += '<div class="empty">Nothing matches.</div>';
   const opt = (act, id, on, label) => `<button class="opt ${on ? 'sel' : ''}" data-act="${act}" data-id="${id}">${label}</button>`;
   put($('#sortpop'), '<div class="head">Show</div>' + opt('workspaces', 'mine', mine, 'My workspaces') + opt('workspaces', 'all', !mine, 'All workspaces')
     + `<button class="opt ${only ? 'sel' : ''}" data-act="mine-only" aria-pressed="${only}" title="Only the open instances you run">Mine</button>`
-    + (archivedCount ? opt('toggle-archived', '', showArchived, `Archived (${archivedCount})`) : '') + '<div class="head">Sort</div>' + opt('order', 'activity', !byName, 'Newest activity') + opt('order', 'name', byName, 'Name'));
+    + (archivedCount ? opt('toggle-archived', '', showArchived, `Archived (${archivedCount})`) : '') + '<div class="head">Sort</div>' + opt('order', 'activity', !byName, 'Newest activity') + opt('order', 'name', byName, 'Name')
+    + `<div class="pop-sep"></div><button class="pop-act" data-act="mark-all-read"${unreadCount ? '' : ' disabled'}>Mark all read${unreadCount ? ` (${unreadCount})` : ''}</button>`);
   $('#sorter').classList.toggle('on', only || localStorage.workspaces === 'all' || showArchived || byName);
   put($('#newws'), me.can.includes('create') ? btn('new-workspace', 'New workspace', '+') : '');
   const focused = document.activeElement, inTree = $('#tree').contains(focused);
@@ -1064,9 +1094,138 @@ function noteChip(state) {
   return state ? `<span class="note-chip"${state.text ? ` title="${esc(state.text)}"` : ''}>${state.request ? 'Request · ' : ''}${{ open: 'Open', taken: 'Taken', aside: 'Set aside' }[state.op]}</span>` : '';
 }
 
-// Verbatim HTML-escaped rendering of a validated proposal execpolicy approval scope so the signer sees exact terms.
+function decodeSafe(str) {
+  try { return decodeURIComponent(str); } catch { return str; }
+}
+
+function describeGraphTarget(action, target) {
+  const raw = String(target || '');
+  const path = raw.replace(/^\/(?:v1\.0|beta)(?=\/)/i, '');
+  const lower = path.toLowerCase();
+
+  const wbIdx = lower.indexOf('/workbook/');
+  if (wbIdx >= 0 || action === 'graph:excel_write') {
+    const wb = wbIdx >= 0 ? path.slice(wbIdx + '/workbook/'.length) : path;
+    const wsMatch = /^worksheets(?:\((?:'|%27)([^']+?)(?:'|%27)\)|\/([^/]+))(?:\/(.*))?$/i.exec(wb);
+    if (wsMatch) {
+      const sheet = decodeSafe(wsMatch[1] ?? wsMatch[2] ?? '').replace(/^'+|'+$/g, '');
+      const rest = wsMatch[3] ?? '';
+      if (sheet.toLowerCase() === 'add' && !rest) return 'Add a worksheet to an Excel workbook';
+      const rangeMatch = /^range\(address=(?:'|%27)?([^')]+?)(?:'|%27)?\)(?:\/(.*))?$/i.exec(rest);
+      if (rangeMatch) {
+        const addr = decodeSafe(rangeMatch[1]).replace(/^'+|'+$/g, '');
+        const op = decodeSafe(rangeMatch[2] ?? '').toLowerCase();
+        const what = op === 'format/font' || op.endsWith('/font') ? 'Update font formatting'
+          : op === 'format/fill' || op.endsWith('/fill') ? 'Update cell fill'
+          : op.startsWith('format/borders') ? 'Update cell borders'
+          : op === 'format' || op.startsWith('format/') ? 'Update cell formatting'
+          : op === 'clear' ? 'Clear cells'
+          : op === 'delete' ? 'Delete cells'
+          : op === 'insert' ? 'Insert cells'
+          : op === 'merge' ? 'Merge cells'
+          : op === 'unmerge' ? 'Unmerge cells'
+          : 'Update cells';
+        return `${what} in Excel sheet "${sheet}" (${addr})`;
+      }
+      const cellMatch = /^cell\(row=(\d+),\s*column=(\d+)\)(?:\/(.*))?$/i.exec(rest);
+      if (cellMatch) {
+        const op = decodeSafe(cellMatch[3] ?? '').toLowerCase();
+        const what = op.includes('format') ? 'Update formatting' : 'Update cell';
+        return `${what} in Excel sheet "${sheet}" (row ${cellMatch[1]}, col ${cellMatch[2]})`;
+      }
+      const tblMatch = /^tables(?:\((?:'|%27)([^']+?)(?:'|%27)\)|\/([^/]+))(?:\/(.*))?$/i.exec(rest);
+      if (tblMatch) {
+        const tbl = decodeSafe(tblMatch[1] ?? tblMatch[2] ?? '').replace(/^'+|'+$/g, '');
+        const op = decodeSafe(tblMatch[3] ?? '').toLowerCase();
+        const what = op.startsWith('rows/add') ? 'Add rows to' : op.includes('delete') ? 'Delete from' : 'Update';
+        return `${what} Excel table "${tbl}" on sheet "${sheet}"`;
+      }
+      return rest ? `Update Excel sheet "${sheet}" (${decodeSafe(rest)})` : `Update Excel sheet "${sheet}"`;
+    }
+    const tblTop = /^tables(?:\((?:'|%27)([^']+?)(?:'|%27)\)|\/([^/]+))(?:\/(.*))?$/i.exec(wb);
+    if (tblTop) {
+      const tbl = decodeSafe(tblTop[1] ?? tblTop[2] ?? '').replace(/^'+|'+$/g, '');
+      const op = decodeSafe(tblTop[3] ?? '').toLowerCase();
+      const what = op.startsWith('rows/add') ? 'Add rows to' : op.includes('delete') ? 'Delete from' : 'Update';
+      return `${what} Excel table "${tbl}"`;
+    }
+    return 'Update Excel workbook';
+  }
+
+  if (/\/sendmail$/i.test(path)) return 'Send email via Microsoft 365';
+  if (/\/messages\/[^/]+\/send$/i.test(path)) return 'Send draft email via Microsoft 365';
+  if (/\/messages\/[^/]+\/replyall$/i.test(path)) return 'Reply all to email via Microsoft 365';
+  if (/\/messages\/[^/]+\/reply$/i.test(path)) return 'Reply to email via Microsoft 365';
+  if (/\/messages\/[^/]+\/forward$/i.test(path)) return 'Forward email via Microsoft 365';
+  if (/\/messages\/[^/]+\/attachments/i.test(path)) return 'Add email attachment via Microsoft 365';
+  if (/\/messages(\/|$)/i.test(path)) return action.includes('delete') ? 'Delete email in Microsoft 365' : 'Create or edit email draft in Microsoft 365';
+
+  if (/\/(events|calendar|calendars)(\/|$)/i.test(path)) return action.includes('delete') ? 'Delete calendar event in Microsoft 365' : 'Create or update calendar event in Microsoft 365';
+  if (/\/(teams|chats)\/.*\/messages/i.test(path)) return 'Post message in Microsoft Teams';
+  if (/\/(teams|chats)(\/|$)/i.test(path)) return 'Update Microsoft Teams';
+
+  const pathMatch = /:\/([^:]+):/.exec(path);
+  const filePath = pathMatch ? decodeSafe(pathMatch[1]) : '';
+  const where = filePath ? `"${filePath}" in SharePoint / OneDrive` : 'a file or folder in SharePoint / OneDrive';
+  if (action === 'graph:file_delete') return `Delete ${where}`;
+  if (/\/createuploadsession$/i.test(path) || action === 'graph:upload_session') return `Upload ${where}`;
+  if (/\/content$/i.test(path)) return `Upload or overwrite ${where}`;
+  if (/\/children$/i.test(path) || action === 'graph:create_folder') return `Create item in ${filePath ? `"${filePath}" (SharePoint / OneDrive)` : 'SharePoint / OneDrive'}`;
+  if (/\/copy$/i.test(path)) return `Copy ${where}`;
+  if (/\/move$/i.test(path)) return `Move ${where}`;
+  if (/\/(drives|drive|shares)\//i.test(path)) return `Update ${where}`;
+
+  return '';
+}
+
+function describeExecPolicyScope(s) {
+  const action = String(s.action || '');
+  if (action === 'graph:sendMail') {
+    const doms = Array.isArray(s.domains) && s.domains.length ? s.domains.join(', ') : '';
+    return doms ? `Send email to ${doms}` : 'Send email via Microsoft 365';
+  }
+  if (action.startsWith('graph:') || /^\/(?:v1\.0|beta)\//i.test(String(s.target ?? ''))) {
+    const g = describeGraphTarget(action, s.target);
+    if (g) return g;
+  }
+  if (action === 'sharepoint_destructive_write') {
+    const target = String(s.target ?? '');
+    const siteMatch = /^(\/(?:sites|teams)\/[^/]+)/i.exec(target);
+    const loc = [s.host, siteMatch?.[1]].filter(Boolean).join('') || s.site || 'SharePoint';
+    const count = Array.isArray(s.ids) && s.ids.length ? s.ids.length : 0;
+    if (/recyclebin\/deletebyids/i.test(target)) return `Permanently delete ${count ? plural(count, 'item') : 'items'} from SharePoint Recycle Bin (${loc})`;
+    if (/recycle/i.test(target)) return `Move ${count ? plural(count, 'item') : 'item'} to SharePoint Recycle Bin (${loc})`;
+    if (/delete/i.test(target)) return `Delete ${count ? plural(count, 'item') : 'item'} in SharePoint (${loc})`;
+    return `Destructive SharePoint write on ${loc}`;
+  }
+  if (action === 'databricks:sql') {
+    const sql = String(s.sql ?? '').trim().replace(/\s+/g, ' ');
+    const m = /^(DELETE\s+FROM|INSERT\s+(?:INTO|OVERWRITE)|UPDATE|MERGE\s+INTO|TRUNCATE\s+TABLE|DROP\s+\w+|ALTER\s+\w+|CREATE\s+(?:OR\s+REPLACE\s+)?\w+)\s+([^\s(;]+)/i.exec(sql);
+    const op = m ? `${m[1].toUpperCase()} ${m[2]}` : (sql.split(/\s+/)[0]?.toUpperCase() || 'SQL query');
+    const ns = [s.catalog, s.schema].filter(Boolean).join('.');
+    const extra = [ns && `in ${ns}`, s.warehouseId && `warehouse ${s.warehouseId}`].filter(Boolean).join(', ');
+    return `Run Databricks SQL: ${op}${extra ? ` (${extra})` : ''}`;
+  }
+  if (action === 'e1_ais_write') {
+    const where = s.site || s.host || 'Oracle JD Edwards (E1)';
+    return `Submit write in ${where}`;
+  }
+  if (action === 'http_delete') {
+    const where = s.site || s.host || s.connection || 'external service';
+    return `Delete resource on ${where}`;
+  }
+  const label = action.replace(/[:_]+/g, ' ').trim();
+  const title = label ? label[0].toUpperCase() + label.slice(1) : 'External action';
+  const where = s.site || s.host || s.connection;
+  return where ? `${title} on ${where}` : title;
+}
+
+// Human-readable summary + collapsed verbatim technical details of a proposal execpolicy approval scope.
 function execPolicyScopeHtml(s) {
   if (!s?.action) return '';
+  const summary = describeExecPolicyScope(s);
+  const uses = s.maxUses ?? 1;
+  const usesLabel = uses === 1 ? '1 use' : `up to ${uses} uses`;
   const rows = [
     ['Action', s.action],
     ...(Array.isArray(s.domains) && s.domains.length ? [['Domains', s.domains.join(', ')]] : []),
@@ -1080,12 +1239,16 @@ function execPolicyScopeHtml(s) {
     ...(s.connection ? [['Connection', s.connection]] : []),
     ...(s.host ? [['Host', s.port ? `${s.host}:${s.port}` : s.host]] : []),
     ...(s.site ? [['Site', s.site]] : []),
-    ['Max uses', String(s.maxUses ?? 1)],
+    ['Max uses', String(uses)],
   ];
   const note = s.action === 'graph:sendMail'
     ? '<div class="ep-note">Mail approval binds recipient domains and use count only (not subject, body, or attachments).</div>'
     : '';
-  return `<div class="ep-scope"><div class="ep-scope-h">Approval scope</div>${rows.map(([k, v]) => `<div><span class="ep-k">${esc(k)}:</span> <code>${esc(String(v))}</code></div>`).join('')}${note}</div>`;
+  return `<div class="ep-scope"><div class="ep-scope-h">Approval scope</div>`
+    + `<div class="ep-summary">${esc(summary)} <span class="ep-uses">(${esc(usesLabel)})</span></div>`
+    + note
+    + `<details class="ep-tech"><summary>Technical details</summary><div class="ep-tech-rows">${rows.map(([k, v]) => `<div><span class="ep-k">${esc(k)}:</span> <code>${esc(String(v))}</code></div>`).join('')}</div></details>`
+    + `</div>`;
 }
 
 // A comment, with its reactions, its cN, which copies a link to it, and Reply, or, for a proposal this person hasn't approved or
@@ -1472,7 +1635,7 @@ function grantHtml(g, cls = 'website') {
   const w = tree.find(w => w.id === g.workspace), ws = g.workspaceName ?? w?.name ?? g.workspace, pending = g.state === 'pending', mine = g.person === me.email, manage = me.role === 'admin' || w?.manage;
   const host = g.url ? (URL.parse(g.url)?.hostname ?? g.site) : g.site;
   const key = `grant:${g.id}`, compact = cls === 'website';
-  return (compact ? `<details class="website" data-grant="${esc(g.id)}" data-shown="${esc(key)}" ${pv.shown?.includes(key) ? 'open' : ''}><summary><b>${esc(g.site)}</b> <span class="sub">${esc(host)} · ${esc(g.state)} · ${person(g.person)}${g.disallowed ? ' · disallowed' : ''}</span></summary><div class="grant">` : `<div class="${cls} grant" data-grant="${esc(g.id)}">`) + `<div>${person(g.person)} ${pending ? 'asks for' : 'lets'} runs in <a href="#/${esc(g.workspace)}">${esc(ws)}</a> ${pending ? 'to ' : ''}use their <b>${esc(g.site)}</b> login to ${esc(host)}.</div>`
+  return (compact ? `<details class="website" data-grant="${esc(g.id)}" data-shown="${esc(key)}" ${pv.shown?.includes(key) ? 'open' : ''}><summary><b>${esc(g.site)}</b> <span class="sub">${esc(host)} · ${esc(g.state)} · ${person(g.person)}${g.disallowed ? ' · disallowed' : ''}</span></summary><div class="grant">` : `<div class="${cls} grant" data-grant="${esc(g.id)}">`) + `<div>${person(g.person)} ${pending ? 'asks for' : 'lets'} runs in <a href="#/${esc(g.workspace)}">${esc(ws)}</a> ${pending ? 'to ' : ''}use their <b>${esc(g.site)}</b> login to ${esc(host)}.${pending ? wtTime(g.at) : ''}</div>`
     + (g.url ? `<div class="sub">${esc(g.url)}</div>` : '')
     + (g.via ? `<div class="sub">Through ${esc(g.via)} VPN into the client's network.</div>` : '')
     + (g.disallowed ? `<div class="sub">Blocked by deployment disallow policy.</div>` : '')
@@ -1480,7 +1643,7 @@ function grantHtml(g, cls = 'website') {
     + `<div>Reason: ${esc(g.reason)}</div>`
     + (!pending && g.by ? `<div class="sub">Approved by ${person(g.by)}${g.decided ? ` ${esc(when(g.decided))}` : ''}.${g.text ? ` ${esc(g.text)}` : ''}</div>` : '')
     + (g.use ? `<div class="sub">Opened in ${plural(g.use.runs, 'run')} · ${plural(g.use.wrote, 'run')} wrote · last used ${g.use.last ? esc(when(g.use.last)) : 'never'}.</div>` : '')
-    + `<div class="row2">${pending && manage ? `<button class="btn" data-act="grant-approve" data-id="${esc(g.id)}">Approve</button><button class="btn" data-act="grant-deny" data-id="${esc(g.id)}">Deny</button>` : ''}`
+    + `<div class="row2">${pending && manage ? `<span class="wt-acts"><button class="btn" data-act="grant-approve" data-id="${esc(g.id)}">Approve</button> <button class="btn" data-act="grant-deny" data-id="${esc(g.id)}">Deny</button></span>` : ''}`
     + `${pending && mine || !pending && (manage || mine) ? `<button class="quiet" data-act="grant-revoke" data-id="${esc(g.id)}">${pending ? 'Withdraw' : mine ? 'Stop using' : 'Revoke'}</button>` : ''}</div></div>` + (compact ? '</details>' : '');
 }
 
@@ -1795,10 +1958,18 @@ function loginsHtml(s) {
       + (l.expired ? '' : `<div class="sub">${hint}</div><div class="row2"><input type="text" id="offer-add-${esc(l.id)}" placeholder="${box}" style="flex:1"><button class="btn" data-act="offer-add" data-id="${esc(l.id)}">Add</button></div>`)
       + `<div class="row2">${signOut(l.id)}</div>`;
   }
+  const svcOfferLabel = (c, o) => o.name.replace(new RegExp(`\\s+at\\s+https://${c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.rf\\.internal/?$`, 'i'), '');
   for (const c of s.connections.filter(c => c.type === 'service')) {
     const l = mine(c.login.id);
-    h += line(c.login.name, `https://${esc(c.name)}.rf.internal/`, l ? show(l.id) : `<button class="btn primary" data-act="service-connect" data-id="${esc(c.login.id)}">Connect</button>`);
-    if (l && shown(l.id)) h += l.offers.map(o => `<div class="lsub"><span>${esc(o.name)}</span></div>`).join('') + `<div class="row2">${signOut(l.id)}</div>`;
+    const endpoint = `https://${c.name}.rf.internal/`;
+    const pathCount = Array.isArray(c.paths) ? c.paths.length : (l?.offers?.length ?? 0);
+    const sub = c.description
+      ? `${esc(c.description)}${pathCount ? ` · ${plural(pathCount, 'path')}` : ''}`
+      : `Deployment service${pathCount ? ` · ${plural(pathCount, 'path')}` : ''}${l ? ' · connected' : ''}`;
+    h += line(c.label || c.login.name, sub, l ? show(l.id) : `<button class="btn primary" data-act="service-connect" data-id="${esc(c.login.id)}">Connect</button>`, '', `title="Internal service endpoint: ${esc(endpoint)}"`);
+    if (l && shown(l.id)) h += l.offers.map(o => `<div class="lsub" title="${esc(o.name)}"><span>${esc(svcOfferLabel(c, o))}</span></div>`).join('')
+      + `<div class="lsub svc-meta"><span class="sub">Internal endpoint: <code>${esc(endpoint)}</code></span></div>`
+      + `<div class="row2">${signOut(l.id)}</div>`;
   }
   const ids = new Set([...s.connections.map(c => c.login.id), ...sites.map(([n, w]) => `web:${w.handle ?? n}`), 'openrouter']);
   const signed = sites.filter(([n, w]) => { const l = loginForSite(n, w); return l && !l.expired; }).length;
@@ -1844,7 +2015,12 @@ function loginsHtml(s) {
 function ticksHtml(logins, on = [], w, scope = 'pv', preserveExpired = false) {
   const kept = (l, o) => on.includes(o.id) && (!l.expired || preserveExpired);
   const n = l => l.offers.filter(o => kept(l, o)).length, tick = (l, o) => {
-    if (l.kind !== 'website') return `<label><input type="checkbox" class="tick" value="${esc(o.id)}" ${kept(l, o) ? 'checked' : ''}> ${esc(o.name)}${l.expired ? ' <span class="q">expired</span>' : ''}</label>`;
+    if (l.kind !== 'website') {
+      const stripped = l.kind === 'service' ? o.name.replace(/\s+at\s+https:\/\/[a-z0-9-]+\.rf\.internal\/?$/i, '') : o.name;
+      const offerText = stripped !== o.name ? `${l.name.replace(/^Service\s+/i, '')} · ${stripped}` : o.name;
+      const offerTitle = stripped !== o.name ? ` title="${esc(o.name)}"` : '';
+      return `<label${offerTitle}><input type="checkbox" class="tick" value="${esc(o.id)}" ${kept(l, o) ? 'checked' : ''}> ${esc(offerText)}${l.expired ? ' <span class="q">expired</span>' : ''}</label>`;
+    }
     const siteCatalog = l.site ?? l.id.slice(4);
     const gs = w.grants.filter(g => g.person === me.email && g.site === l.id.slice(4) && (g.catalogSite ? g.catalogSite === siteCatalog : (!l.site || l.site === g.site))), g = gs.find(g => g.state === 'approved') ?? gs.find(g => g.state === 'pending') ?? gs.at(-1);
     const blocked = g?.state !== 'approved', archivedSite = Boolean(!blocked && g?.archived), disallowedSite = Boolean(!blocked && g?.disallowed), restricted = archivedSite || disallowedSite;
@@ -1888,49 +2064,68 @@ const signInHtml = (id, name, returnTo = '') => id === 'openrouter' ? '<button c
   : !id.startsWith('web:') ? `<a class="btn" href="/logins/${enc(id)}/connect">Sign in again</a>`
   : `<button class="btn" data-act="web-signin" data-id="${esc(id.slice(4))}" data-name="${esc(name)}"${returnTo ? ` data-return="${esc(returnTo)}"` : ''}>Sign in again</button>`;
 
-function ownershipHtml(w, s) {
+function ownershipHtml(w, s, timeIso = '') {
   if (!s.ownerUnavailable || archived(w, s)) return '';
   const problem = s.owner ? `${person(s.owner)} can no longer run ${esc(s.name)}` : `${esc(s.name)} has no owner`;
-  return `<div class="wt">${esc(w.name)} · ${problem}. ${w.manage ? `<button class="btn" data-act="series-owner" data-id="${esc(s.id)}">Pick an owner…</button>` : `Ask ${w.owners.length ? w.owners.map(person).join(', ') : 'an admin'} to pick an owner.`}</div>`;
+  const ts = timeIso ? wtTime(timeIso) : '';
+  if (w.manage) {
+    return `<div class="wt wt-row"><span class="wt-body">${esc(w.name)} · ${problem}.${ts}</span> <span class="wt-acts"><button class="btn" data-act="series-owner" data-id="${esc(s.id)}">Pick an owner…</button></span></div>`;
+  }
+  return `<div class="wt">${esc(w.name)} · ${problem}. Ask ${w.owners.length ? w.owners.map(person).join(', ') : 'an admin'} to pick an owner.${ts}</div>`;
 }
 
 function noteNoticeHtml(s, n) {
   const instance = n.anchor.inst, link = `<a href="#/${enc(instance)}/c${enc(n.anchor.seq)}">${esc(n.label)}</a>`;
   const line = n.kind === 'open' ? `${who(n.by)} left a note on ${link}` : `Your note on ${link} was settled`;
-  return `<div class="note-notice" data-note-id="${esc(n.id)}"><b>FYI</b><span title="${esc(`${when(n.at)} · ${n.text}`)}">${line}: ${esc(n.text)}</span>`
+  return `<div class="note-notice" data-note-id="${esc(n.id)}"><b>FYI</b><span title="${esc(`${when(n.at)} · ${n.text}`)}">${line}: ${esc(n.text)}${wtTime(n.at)}</span>`
     + `<button class="quiet" data-act="note-dismiss" data-instance="${esc(instance)}" data-id="${esc(n.id)}" data-kind="${esc(n.kind)}" aria-label="Dismiss note notice">Dismiss</button></div>`;
 }
 
-// Asks and other actions, followed by nonblocking note notices.
+// Asks and other actions (grouped into Your work vs Admin requests when both exist), followed by nonblocking note notices.
 function waiting() {
-  const out = tree.filter(w => !w.archived && w.manage && w.proposal?.into === w.id).map(({ proposal: p }) => `<div class="wt">${person(p.by)} proposes ${proposalText(p)}`
-    + ` <button class="btn" data-act="accept" data-id="${p.id}">Accept…</button><button class="btn" data-act="proposal-drop" data-id="${p.id}">Decline</button></div>`), at = (w, s, i) => `<a href="#/${i?.id ?? w.id}">${esc(w.name)}${s.single ? '' : ' · ' + esc(s.name)}${i ? ' · ' + esc(i.label) : ''}</a>`;
+  const work = [], admin = [];
+  const at = (w, s, i) => `<a href="#/${i?.id ?? w.id}">${esc(w.name)}${s.single ? '' : ' · ' + esc(s.name)}${i ? ' · ' + esc(i.label) : ''}</a>`;
+  for (const { proposal: p } of tree.filter(w => !w.archived && w.manage && w.proposal?.into === w.id)) {
+    admin.push(`<div class="wt wt-row"><span class="wt-body">${person(p.by)} proposes ${proposalText(p)}${wtTime(p.at)}</span> `
+      + `<span class="wt-acts"><button class="btn" data-act="accept" data-id="${p.id}">Accept…</button> <button class="btn" data-act="proposal-drop" data-id="${p.id}">Decline</button></span></div>`);
+  }
   const openNotices = [], settledNotices = [];
   for (const w of tree.filter(w => !w.archived)) for (const s of w.series.filter(s => !s.archived)) {
     for (const n of s.noteNotices ?? []) (n.kind === 'settled' ? settledNotices : openNotices).push(noteNoticeHtml(s, n));
-    if (w.manage && s.ownerUnavailable) out.push(ownershipHtml(w, s));
+    if (w.manage && s.ownerUnavailable) admin.push(ownershipHtml(w, s, sAct(s) || s.since));
     for (const i of s.instances) {
       const n = ['question', 'proposal', 'ask', 'note'].map(k => [k, i.asks.filter(a => a.who === me.email && a.kind === k).length]).filter(([, c]) => c);
-      if (n.length) out.push(`<div class="wt">${at(w, s, i)}: ${n.map(([k, c]) => plural(c, k)).join(', ')} for you</div>`);
-      if (i.recentOutcomes && i.owner === me.email) out.push(`<div class="wt">${at(w, s, i)}: ${i.recentOutcomes} outcome${i.recentOutcomes > 1 ? 's' : ''} recorded</div>`);
+      if (n.length) work.push(`<div class="wt">${at(w, s, i)}: ${n.map(([k, c]) => plural(c, k)).join(', ')} for you${wtTime(i.active)}</div>`);
+      if (i.recentOutcomes && i.owner === me.email) work.push(`<div class="wt">${at(w, s, i)}: ${i.recentOutcomes} outcome${i.recentOutcomes > 1 ? 's' : ''} recorded${wtTime(i.active)}</div>`);
     }
     for (const r of s.requests.filter(() => s.owner === me.email)) {
-      out.push(`<div class="wt">${at(w, s)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)} <button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}">${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></div>`);
+      work.push(`<div class="wt wt-row"><span class="wt-body">${at(w, s)}${wtTime(r.at)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span> `
+        + `<span class="wt-acts"><button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}">${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></span></div>`);
     }
   }
-  for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) out.push(grantHtml(g, 'wt'));
+  for (const w of tree.filter(w => !w.archived && w.manage)) for (const g of w.grants.filter(g => g.state === 'pending')) admin.push(grantHtml(g, 'wt'));
   if (me?.role === 'admin') {
-    for (const r of (me.websiteRequests ?? []).filter(x => x.state === 'pending')) {
-      const host = URL.parse(r.url)?.hostname ?? r.url;
-      out.push(`<div class="wt" data-webreq="${esc(r.id)}">${person(r.by)} proposes website <b>${esc(r.slug)}</b> (${esc(host)})${r.description ? ` — ${esc(r.description)}` : ''}`
-        + ` <button class="btn" data-act="webreq-endorse" data-id="${esc(r.id)}">Endorse\u2026</button>`
-        + `<button class="btn" data-act="webreq-decline" data-id="${esc(r.id)}">Decline</button></div>`);
+    const pendingWebReqs = (me.websiteRequests ?? []).filter(x => x.state === 'pending');
+    const hostOf = r => (URL.parse(r.url)?.hostname ?? r.url).toLowerCase();
+    const hostCounts = new Map();
+    for (const r of pendingWebReqs) {
+      const h = hostOf(r);
+      hostCounts.set(h, (hostCounts.get(h) ?? 0) + 1);
+    }
+    for (const r of pendingWebReqs) {
+      const host = hostOf(r), dup = hostCounts.get(host) ?? 0;
+      const dupChip = dup >= 2 ? ` <span class="wt-dup" title="Multiple pending proposals target this host">${dup} proposals for ${esc(host)}</span>` : '';
+      admin.push(`<div class="wt wt-row" data-webreq="${esc(r.id)}"><span class="wt-body">${person(r.by)} proposes website <b>${esc(r.slug)}</b> (${esc(host)})${dupChip}${r.description ? ` — ${esc(r.description)}` : ''}${wtTime(r.at)}</span> `
+        + `<span class="wt-acts"><button class="btn" data-act="webreq-endorse" data-id="${esc(r.id)}">Endorse\u2026</button> <button class="btn" data-act="webreq-decline" data-id="${esc(r.id)}">Decline</button></span></div>`);
     }
   }
-  out.push(...expired.map(l => `<div class="wt">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}. ${signInHtml(l.id, l.name, 'waiting')}</div>`));
-  const actionable = out.length, fyi = openNotices.length + settledNotices.length;
+  work.push(...expired.map(l => `<div class="wt wt-row"><span class="wt-body">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}.</span> <span class="wt-acts">${signInHtml(l.id, l.name, 'waiting')}</span></div>`));
+  const actionable = work.length + admin.length, fyi = openNotices.length + settledNotices.length;
+  const both = work.length > 0 && admin.length > 0;
+  const bodyHtml = (work.length ? (both ? '<h3 class="wt-section">Your work</h3>' : '') + work.join('') : '')
+    + (admin.length ? (both ? '<h3 class="wt-section">Admin requests</h3>' : '') + admin.join('') : '');
   const settledHtml = settledNotices.length ? `<div class="wt-head"><span class="sub">Settled notes (${settledNotices.length})</span><button class="quiet" data-act="note-dismiss-all">Dismiss all</button></div>` + settledNotices.join('') : '';
-  return { html: out.join('') + openNotices.join('') + settledHtml, count: actionable + fyi, actionable, fyi };
+  return { html: bodyHtml + openNotices.join('') + settledHtml, count: actionable + fyi, actionable, fyi };
 }
 
 // Your own OpenRouter key, if a new one is given, and whether your runs use it; a first one is used at once.
@@ -2189,6 +2384,14 @@ async function onAct(act, el) {
   if (act === 'workspaces') { localStorage.workspaces = el.dataset.id; renderSide(); }
   if (act === 'mine-only') { localStorage[`mine:${me.email}`] = localStorage[`mine:${me.email}`] === 'on' ? '' : 'on'; renderSide(); $('#sortpop [data-act=mine-only]').focus(); }
   if (act === 'order') { localStorage.order = el.dataset.id; renderSide(); }
+  if (act === 'mark-all-read') {
+    const res = await api('/api/seen-all', { method: 'POST', body: '{}' });
+    for (const w of tree) for (const s of w.series) for (const i of s.instances) i.unread = false;
+    $('#sorter').open = false;
+    renderSide();
+    if (res?.marked) toast(`Marked ${plural(res.marked, 'instance')} read`, 'ok');
+    await refresh({ keepOpen: true });
+  }
   // A row's settings and + act on that row, which they open first: after the hash change's own refresh starts, which this one
   // supersedes, so it lands before they act.
   if (['workspace-settings', 'new-task', 'settings', 'new-instance'].includes(act) && el.dataset.id && ![cur?.w.id, cur?.s?.id].includes(el.dataset.id)) {
@@ -2522,7 +2725,12 @@ async function onAct(act, el) {
     renderLog(); renderBar(); renderAudit();
     $('#newcomment')?.focus();
   }
-  if (act === 'toggle-closed') { showClosed[showClosed.has(el.dataset.id) ? 'delete' : 'add'](el.dataset.id); renderSide(); }
+  if (act === 'toggle-closed') {
+    const id = el.dataset.id;
+    if (isClosedOpen(id)) { showClosed.delete(id); if (autoShowClosed === id) autoShowClosed = null; }
+    else showClosed.add(id);
+    renderSide();
+  }
   if (act === 'toggle-archived') { showArchived = !showArchived; renderSide(); }
   if (act === 'add') {
     const p = $('#picker');
@@ -3161,6 +3369,7 @@ new ResizeObserver(placeCard).observe($('#panes'));
 matchMedia('(max-width: 800px)').addEventListener('change', renderPanes);
 
 addEventListener('hashchange', () => {
+  pendingSideSync = true;
   $('#ask').close();
   if (editing) { editing = null; drawn.delete($('#bar')); drawn.delete($('#side')); }
   openItem = null; ui.sect = {}; prevSigs = {}; ui.alone = null;

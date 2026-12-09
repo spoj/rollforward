@@ -15,7 +15,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -2595,6 +2595,21 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else if (url.pathname === '/api/costs') send(res, 200, await costs(me, url.searchParams.get('since') ?? '', url.searchParams.get('tz') ?? ''));
     else if (url.pathname === '/api/activity') send(res, 200, activity(me, url.searchParams.get('since') ?? ''));
     else if (url.pathname === '/api/status') send(res, 200, await status(me));
+    else if (url.pathname === '/api/seen-all') {
+      if (req.method !== 'POST') throw new HttpError(405, 'POST only');
+      const s = seen(me.email), t = treeView(), periods = instancesBySeries(), entries: [string, number][] = [];
+      for (const [sid, ser] of Object.entries(t.series)) {
+        const w = t.workspaces[ser.workspace];
+        if (!w || !canSee(me, w)) continue;
+        for (const inst of periods(sid)) {
+          const last = inst.log.at(-1);
+          if (!last || last.seq <= (s.at[inst.id] ?? 0)) continue;
+          const news = inst.log.findLast(e => e.by !== me.email && e.accepted_by !== me.email && NEWS.includes(e.op));
+          if (news && news.at > s.since && news.seq > (s.at[inst.id] ?? 0)) entries.push([inst.id, last.seq]);
+        }
+      }
+      send(res, 200, { marked: seeMany(me.email, entries) });
+    }
     else if (req.method === 'GET' && url.pathname === '/api/messages' && url.searchParams.get('mine') === '1') {
       const t = treeView(), periods = instancesBySeries();
       send(res, 200, Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace])).flatMap(([id]) =>
@@ -2683,7 +2698,9 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (url.pathname === '/websites' && req.method === 'POST') {
       const data = await json(req);
-      send(res, 200, await addCatalogSite(me, String(data.name ?? ''), data, () => recheckRequest(req)));
+      let pub: string | undefined;
+      try { pub = publicOrigin(); } catch {}
+      send(res, 200, await addCatalogSite(me, String(data.name ?? ''), data, () => recheckRequest(req), { publicUrl: pub, requestHost: req.headers.host, forwardedHost: req.headers['x-forwarded-host'] }));
     }
     else if (/^\/websites\/[^/]+$/.test(url.pathname) && req.method === 'PATCH') {
       const change = await json(req);
@@ -2767,14 +2784,18 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (url.pathname === '/website-requests' && req.method === 'POST') {
       const data = await json(req);
-      send(res, 200, await proposeWebsiteRequest(me, data, () => recheckRequest(req)));
+      let pub: string | undefined;
+      try { pub = publicOrigin(); } catch {}
+      send(res, 200, await proposeWebsiteRequest(me, data, () => recheckRequest(req), { publicUrl: pub, requestHost: req.headers.host, forwardedHost: req.headers['x-forwarded-host'] }));
     }
     else if (/^\/website-requests\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
       send(res, 200, withdrawWebsiteRequest(me, decodeURIComponent(url.pathname.split('/')[2])));
     }
     else if (/^\/website-requests\/[^/]+\/endorse$/.test(url.pathname) && req.method === 'POST') {
       const data = await json(req);
-      send(res, 200, await endorseWebsiteRequest(me, decodeURIComponent(url.pathname.split('/')[2]), data, () => recheckRequest(req)));
+      let pub: string | undefined;
+      try { pub = publicOrigin(); } catch {}
+      send(res, 200, await endorseWebsiteRequest(me, decodeURIComponent(url.pathname.split('/')[2]), data, () => recheckRequest(req), { publicUrl: pub, requestHost: req.headers.host, forwardedHost: req.headers['x-forwarded-host'] }));
     }
     else if (/^\/website-requests\/[^/]+\/decline$/.test(url.pathname) && req.method === 'POST') {
       const data = await json(req);

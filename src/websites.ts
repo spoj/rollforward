@@ -181,6 +181,33 @@ export function saveWebsiteRequests(requests: Record<string, WebsiteRequest>, ac
   return true;
 }
 
+export function extractHostHeaderHostname(rawHost: string | string[] | undefined): string | undefined {
+  const first = (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.split(',')[0]?.trim();
+  if (!first) return undefined;
+  const parsed = URL.parse(`http://${first}`);
+  const host = parsed?.hostname?.toLowerCase().replace(/\.+$/, '');
+  return host || undefined;
+}
+
+export function isSelfRollForwardHost(
+  candidateHost: string,
+  opts?: { publicUrl?: string; requestHost?: string | string[]; forwardedHost?: string | string[] },
+): boolean {
+  const host = candidateHost.trim().toLowerCase().replace(/\.+$/, '');
+  if (!host) return false;
+  const ownHosts = new Set<string>();
+  for (const pub of [opts?.publicUrl, process.env.RF_PUBLIC_URL]) {
+    if (!pub) continue;
+    const h = URL.parse(pub)?.hostname?.toLowerCase().replace(/\.+$/, '');
+    if (h) ownHosts.add(h);
+  }
+  for (const raw of [opts?.requestHost, opts?.forwardedHost]) {
+    const h = extractHostHeaderHostname(raw);
+    if (h) ownHosts.add(h);
+  }
+  return ownHosts.has(host);
+}
+
 /**
  * Expand a catalog website's extra hosts (from referenced packs + explicit hosts + readOnlyHosts),
  * excluding the starting host itself. Deduplicated in stable order.

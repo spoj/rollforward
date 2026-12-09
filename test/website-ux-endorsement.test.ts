@@ -113,8 +113,23 @@ test('proposeWebsiteRequest validates URLs, ceiling, internal hosts, slugs, dedu
     );
   }
 
-  // Rejects RollForward's own host and connection hosts
-  await assert.rejects(proposeWebsiteRequest(alice, { url: 'https://rf.company.test/' }), { status: 400 });
+  // Rejects RollForward's own host via RF_PUBLIC_URL, request Host header, and X-Forwarded-Host header
+  await assert.rejects(
+    proposeWebsiteRequest(alice, { url: 'https://rf.company.test/' }),
+    (err: any) => err?.status === 400 && /RollForward's own host/i.test(err?.message ?? ''),
+  );
+  await assert.rejects(
+    proposeWebsiteRequest(alice, { url: 'https://orbit.neotangent.com/app/' }, undefined, { requestHost: 'orbit.neotangent.com:443' }),
+    (err: any) => err?.status === 400 && /orbit\.neotangent\.com is RollForward's own host/i.test(err?.message ?? ''),
+  );
+  await assert.rejects(
+    proposeWebsiteRequest(alice, { url: 'https://orbit.neotangent.com/' }, undefined, { forwardedHost: 'orbit.neotangent.com, proxy.internal' }),
+    (err: any) => err?.status === 400 && /orbit\.neotangent\.com is RollForward's own host/i.test(err?.message ?? ''),
+  );
+  await assert.rejects(
+    addCatalogSite(admin, 'self-site', { url: 'https://orbit.neotangent.com/' }, undefined, { requestHost: 'orbit.neotangent.com' }),
+    (err: any) => err?.status === 400 && /RollForward's own host/i.test(err?.message ?? ''),
+  );
   await assert.rejects(proposeWebsiteRequest(alice, { url: 'https://graph.microsoft.com/' }), { status: 400 });
 
   // Rejects internal IPs/hosts unless admin-permitted via letIn()
