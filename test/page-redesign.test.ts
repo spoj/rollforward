@@ -585,15 +585,17 @@ test('series credential drafts use the series workspace and filter disabled valu
   } finally { await page.close(); }
 });
 
-test('recurring series settings retain series name, wake and archive controls', async () => {
+test('recurring series settings retain series name, wake summary/manage button and archive controls', async () => {
   const { page } = await openWebsiteTicks();
   try {
     await page.evaluate(() => openSeriesSettings());
     assert.equal(await page.locator('#pv #sname').count(), 1);
-    assert.equal(await page.locator('#pv .wlabel').count(), 1);
-    assert.equal(await page.locator('#pv [data-act=wake-save]').count(), 1);
+    assert.equal(await page.locator('#pv [data-act=manage-wakes]').count(), 1);
     assert.equal(await page.locator('#pv [data-act=archive-series]').count(), 1);
     assert.equal(await page.locator('#pv [data-act=series-credentials]').count(), 1);
+    await page.click('#pv [data-act=manage-wakes]');
+    await page.waitForSelector('#pv [data-act=wake-save]');
+    assert.equal(await page.locator('#pv [data-act=wake-save]').count(), 1);
   } finally { await page.close(); }
 });
 

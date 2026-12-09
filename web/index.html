@@ -497,7 +497,8 @@ function renderSide() {
   const chev = id => `<button class="chev" data-act="expand" data-id="${id}">${shut(id) ? '\u25B8' : '\u25BE'}</button>`;
   const closedToggle = (id, n) => `<button class="quiet closed" data-act="toggle-closed" data-id="${id}">${isClosedOpen(id) ? `${ICON.up}Hide` : `${ICON.down}Show`} closed<span class="tally">${n}</span></button>`;
   const row = i => {
-    const st = i.queued ? '\u29D7 queued' : i.asks.length ? `<span class="cnt" title="${i.asks.length} to answer">${i.asks.length}</span>` : i.wakes[0] ? `<span title="${when(i.wakes[0].at)}">wakes ${soon(i.wakes[0].at)}</span>` : i.status === 'open' ? ''
+    const nextW = i.wakes.find(k => !k.paused), allPausedW = !nextW && i.wakes.length > 0;
+    const st = i.queued ? '\u29D7 queued' : i.asks.length ? `<span class="cnt" title="${i.asks.length} to answer">${i.asks.length}</span>` : nextW ? `<span title="${when(nextW.at)}">wakes ${soon(nextW.at)}</span>` : allPausedW ? '<span title="Schedule paused">paused</span>' : i.status === 'open' ? ''
       : i.deleted ? `<span title="Deleted by ${esc(nameOf(i.deleted.by))} ${when(i.deleted.at)}">deleted</span>`
       : i.outcomes > 0 ? `<span class="corr" title="Read with ${plural(i.outcomes, 'outcome')}">outcome</span>` : i.status;
     return `<a class="row inst ${i.status} ${cur?.i?.id === i.id ? 'on' : ''}" href="#/${i.id}" title="${esc(i.label)}"><span class="nm ${i.unread ? 'b' : ''}"><span class="l">${esc(i.label)}</span>${!i.owner ? '<span class="who" title="No series owner selected">?</span>' : i.owner === me.email || i.deleted ? '' : `<span class="who" title="${esc(nameOf(i.owner))} owns the series">${esc(initials(me.names[i.owner] ?? i.owner))}</span>`}${i.unread && !i.asks.length ? '<span class="dot u"></span>' : ''}</span><span class="n">${st}${i.notes ? ` <span class="note-count">${esc(plural(i.notes, 'note'))}</span>` : ''}</span>${age(i.active, i.running)}</a>`;
@@ -523,7 +524,8 @@ function renderSide() {
     for (const [s, found] of series) {
       const on = cur?.s?.id === s.id, open = s.instances.filter(i => i.status === 'open');
       if (found) opened.add(s.id);
-      const note = s.archived ? 'archived' : s.requests.length ? `<span class="q">${s.requests.length} to start</span>` : open.length && shut(s.id) ? `<span class="tally open" title="${open.length} open">${open.length}</span>` : s.wakes[0] && shut(s.id) ? `<span title="${when(s.wakes[0].at)}">wakes ${soon(s.wakes[0].at)}</span>` : '';
+      const sWakes = seriesWakesOf(s), sNext = sWakes.find(k => !k.paused), sAllPaused = !sNext && sWakes.length > 0;
+      const note = s.archived ? 'archived' : s.requests.length ? `<span class="q">${s.requests.length} to start</span>` : open.length && shut(s.id) ? `<span class="tally open" title="${open.length} open">${open.length}</span>` : sNext && shut(s.id) ? `<span title="${when(sNext.at)}">wakes ${soon(sNext.at)}</span>` : sAllPaused && shut(s.id) ? '<span title="Schedules paused">paused</span>' : '';
       h += `<div class="row ser ${on ? 'on' : ''} ${s.archived ? 'archived' : ''}">${chev(s.id)}<a class="nm" href="#/${s.id}" title="${esc(s.name)}"><span class="l">${esc(s.name)}</span>${dot(s.id, [s])}</a>`
         + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (archived(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
       if (shut(s.id)) continue;
@@ -533,7 +535,11 @@ function renderSide() {
       }
       const closed = s.instances.length - open.length;
       h += '<div class="tree">';
-      for (const k of s.wakes) h += `<div class="row wake"><span class="nm" title="Starts ${esc(k.label)} ${when(k.at)}${k.text ? `: ${esc(k.text)}` : ''}"><span class="l">Starts ${esc(k.label)} ${soon(k.at)}</span></span><span class="n">${k.days ? 'weekly' : 'wake'}</span></div>`;
+      for (const k of s.wakes) {
+        const lbl = k.label ? `Starts ${esc(k.label)}` : 'Starts new instance';
+        const tag = k.paused ? 'paused' : k.monthly ? 'monthly' : k.days ? 'weekly' : 'wake';
+        h += `<div class="row wake${k.paused ? ' paused' : ''}"><span class="nm" title="${lbl} ${when(k.at)}${k.text ? `: ${esc(k.text)}` : ''}"><span class="l">${lbl}${k.paused ? '' : ` ${soon(k.at)}`}</span></span><span class="n">${tag}</span></div>`;
+      }
       for (const r of s.requests) h += reqRow(s, r);
       h += s.instances.filter(i => i.status === 'open' || isClosedOpen(s.id) || i.id === cur?.i?.id).map(row).join('');
       if (closed) h += closedToggle(s.id, closed);
@@ -599,8 +605,8 @@ function renderBar() {
       : noConsent ? `<span>${d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span> · ` : d ? `Last run ${hhmm(d.at)} · ` : 'No run yet: '}${noConsent}</span>`
       : d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
       : d ? `Agent idle · Last run ${hhmm(d.at)}` : 'No run yet';
-    const next = open && cur.i.wakes[0];
-    const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next wake ${when(next.at)}"` : ''}>${ICON.alarm}${next ? `Wakes ${soon(next.at)}` : 'No wake'}</button>` : '';
+    const allW = open ? seriesWakesOf(cur.s) : [], next = allW.find(k => !k.paused), allPaused = !next && allW.length > 0;
+    const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next wake ${when(next.at)}"` : allPaused ? ' title="All schedules are paused"' : ''}>${ICON.alarm}${next ? `Wakes ${soon(next.at)}` : allPaused ? 'Paused' : 'No wake'}</button>` : '';
     const del = cur.w.manage && !gone() ? '<a class="del" data-act="delete" title="For those who manage the workspace: delete it, and all the server holds of it">Delete\u2026</a>' : '';
     const off = data.run ? 'disabled title="Available when the run ends"' : '';
     let btns = wake + del;
@@ -1753,7 +1759,7 @@ function renderPv() {
   if (!pv) return void (d.open && d.close());
   // Your account's dialog: Logins and Tokens, as tabs.
   const account = [['logins', 'Logins'], ['tokens', 'Tokens']], mine = account.some(([k]) => k === pv.settings?.kind);
-  d.className = 'pv' + (pv.settings ? ' small' : '') + (mine || ['workspace', 'waiting', 'notes'].includes(pv.settings?.kind) ? ' wide' : '');
+  d.className = 'pv' + (pv.settings ? ' small' : '') + (mine || ['workspace', 'waiting', 'notes', 'wakes'].includes(pv.settings?.kind) ? ' wide' : '');
   // Keep a live sign-in iframe intact while saving or displaying an inline error; replace only once the sign-in expires or succeeds.
   if (pv.signin && !pv.signinSaved && !pv.signinExpired && d.open && d.dataset.signin === pv.signin && d.querySelector('.pvb iframe')) {
     const saveBtn = d.querySelector('[data-act=signin-save]'), cancelBtn = d.querySelector('[data-act=unpv]'), statusEl = d.querySelector('#signin-status'), errEl = d.querySelector('#pvn');
@@ -1776,7 +1782,7 @@ function renderPv() {
     : `<div class="sub" style="padding:8px 14px">Sign in as you always do, then ${pv.vpn ? 'Connect' : 'Save login'}. Only you see this browser. It closes in <b id="signin-clock"></b>. <span id="signin-status" role="status">${pv.saving ? 'Saving login…' : ''}</span>${!pv.vpn && me.can.includes('keepalive') ? `<label style="display:block;margin-top:6px"><input type="checkbox" id="keep"${pv.keep ? ' checked' : ''}> Keep the login alive until <input type="datetime-local" id="keep-until" value="${esc(pv.keepUntil ?? keepMax)}" max="${keepMax}">, a week at most: the server opens the site every few minutes, so runs while you're away find you signed in.</label>` : ''}</div><div class="pvb"><iframe src="/signins/${pv.signin}/view?drive" title="${esc(pv.title)}" style="width:100%;height:100%;border:0"></iframe></div>`;
   else if (pv.settings?.kind === 'tokens') h += `<div class="pvb vl">${tokensHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'logins') h += `<div class="pvb vl">${loginsHtml(pv.settings)}</div>`;
-  else if (pv.settings?.kind === 'wakes') h += `<div class="pvb vl">${wakesHtml(cur.i.id, cur.i.wakes, false)}</div>`;
+  else if (pv.settings?.kind === 'wakes') h += `<div class="pvb vl">${wakesHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'notes') h += `<div class="pvb vl">${notesHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'waiting') h += `<div class="pvb vl">${waiting().html || '<div class="sub">Nothing waits on you.</div>'}</div>`;
   else if (pv.settings?.kind === 'start') h += `<div class="pvb vl">${startHtml(pv.settings)}</div>`;
@@ -1793,7 +1799,7 @@ function renderPv() {
     if (s.kind === 'series') {
       const canSteerSeries = s.owner === me.email || !!cur.w.manage;
       h += (s.single || !canSteerSeries ? '' : `<h3>Name</h3><input type="text" id="sname" value="${esc(s.name)}">`)
-        + `<h3>Who starts runs</h3>${startsHtml(s)}` + (s.single ? '' : `<h3>Wakes</h3>${wakesHtml(s.id, s.wakes, true)}`)
+        + `<h3>Who starts runs</h3>${startsHtml(s)}<h3>Wakes</h3>${seriesWakesSummaryHtml(s)}`
         + `<h3>Cost</h3><div class="sub">This series' runs have cost ${usd(s.cost, s.estimated)} so far, ${usd(s.cost / Math.max(1, s.closed), s.estimated)} per closed instance.</div>`
         + (cur.w.archived ? (cur.w.manage ? '<div class="row2"><button class="btn" data-act="archive-workspace">Restore workspace</button></div>' : '') : s.single || !canSteerSeries ? '' : `<div class="row2"><button class="btn${s.archived ? '' : ' danger'}" data-act="archive-series">${s.archived ? 'Restore series' : 'Archive series'}</button></div>`);
     }
@@ -1805,7 +1811,7 @@ function renderPv() {
   d.dataset.key = key;
   d.dataset.signin = pv.signin ?? '';
   d.querySelectorAll('.pvb').forEach((b, i) => { if (scrolls[i]) [b.scrollTop, b.scrollLeft] = scrolls[i]; });
-  if (pv.settings?.kind === 'workspace' ? cur.w.archived : pv.settings?.kind === 'series' && archived()) {
+  if (pv.settings?.kind === 'workspace' ? cur.w.archived : ['series', 'wakes'].includes(pv.settings?.kind) && (() => { const w = pv.settings.seriesId ? tree.find(x => x.series.some(s => s.id === pv.settings.seriesId)) : cur.w; const s = pv.settings.seriesId ? w?.series.find(x => x.id === pv.settings.seriesId) : cur.s; return archived(w, s); })()) {
     d.querySelector('.pvb').insertAdjacentHTML('afterbegin', '<div class="sub">Archived · read-only</div>');
     for (const el of d.querySelectorAll('.pvb input, .pvb textarea, .pvb select')) el.disabled = true;
     for (const el of d.querySelectorAll('.pvb button:not([data-act=archive-series]):not([data-act=archive-workspace])')) el.remove();
@@ -1845,10 +1851,13 @@ function startsHtml(s) {
     ...(s.instances ?? []).flatMap(i => (i.wakes ?? []).map(k => ({ ...k, targetLabel: i.label }))),
   ].filter(k => k.request === false);
   const fmtSched = k => {
+    const cadence = typeof formatWakeCadence === 'function'
+      ? formatWakeCadence(k)
+      : `${when(k.at)}${k.days ? ` · ${k.days.join(',')}` : ''}`;
     const parts = [
       `${esc(k.targetLabel)}${k.label ? ` (${esc(k.label)})` : ''}`,
-      `${esc(when(k.at))}${k.deadline ? ` · deadline ${esc(when(k.deadline))}` : ''}`,
-      ...(k.days ? [`${esc(k.days.join(','))}`] : []),
+      `${esc(cadence)}${k.deadline ? ` · deadline ${esc(when(k.deadline))}` : ''}`,
+      ...(k.paused ? ['paused'] : []),
       ...(k.from ? [`by ${esc(k.from)}`] : []),
       ...(k.check ? [`check: ${esc(k.check)}`] : []),
       ...(k.text ? [`"${esc(k.text)}"`] : []),
@@ -1886,18 +1895,203 @@ function notesHtml({ id, w, s, list }) {
     + (shut ? '' : `<h3>Tell this series</h3><textarea id="notetext" rows="3" placeholder="Such as: from October, the bank file comes from the new portal"></textarea><input type="file" id="notefiles" multiple><div class="row2"><button class="btn primary" data-act="note-post">Tell</button></div>`);
 }
 
-// Wakes for an instance or a series, each one-off or weekly on the days ticked at its time, editable in place, and a row to add one.
-// A series' starts the instance it names, a weekly one's label holding the date it first fires or the one before it fires on.
+// Unified series-level wakes: shows all schedules across the series (both series-target "New instance" and
+// instance-target schedules), with Once / Weekly / Monthly recurrence, multi-time-of-day, Pause/Resume, and Edit.
 const WEEK = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
-function wakesHtml(target, list, series) {
-  const owns = cur.s.owner === me.email;
-  const row = (k = {}) => `<div class="wakerow" data-id="${k.id ?? ''}" data-target="${target}"><input type="datetime-local" class="wat" value="${k.at ? localInput(k.at) : ''}">`
-    + (series ? `<input type="text" class="wlabel" placeholder="Label it starts" value="${esc(k.label ?? '')}">` : '')
-    + `<input type="text" class="wtext" maxlength="500" placeholder="Message for the run (optional)" value="${esc(k.text ?? '')}">`
-    + '<div class="row2">' + WEEK.map(d => `<label class="sub"><input type="checkbox" value="${d}" ${k.days?.includes(d) ? 'checked' : ''}>${d[0].toUpperCase() + d.slice(1)}</label>`).join('')
-    + `<button class="btn" data-act="wake-save">${k.id ? 'Save' : 'Add'}</button>${k.id ? '<button class="quiet" data-act="wake-delete">Delete</button>' : ''}</div>${k.id && owns && cur.s.consent?.autonomous && k.request ? '<div class="sub">Each occurrence asks the owner to start it.</div>' : ''}</div>`;
-  const existing = list.map(k => !k.check && (owns || (k.request && k.from === me.email)) ? row(k) : `<div class="wakerow" data-id="${k.id}" data-target="${target}">${when(k.at)}${k.label ? ` · ${esc(k.label)}` : ''}${k.text ? ` · ${esc(k.text)}` : ''}${k.check ? ` · check ${esc(k.check)}${k.deadline ? ` · deadline ${when(k.deadline)}` : ''} (set with rf)` : ''} · ${k.request ? `Request from ${person(k.from)}` : 'Schedule'}${owns || cur.w.manage ? '<button class="quiet" data-act="wake-delete">Delete</button>' : ''}</div>`).join('');
-  return `<div class="sub">${series ? 'Each starts the instance it names, or continues it if the series has it.' : 'Each continues this instance.'} Tick days to repeat it weekly at its time.${owns && cur.s.consent?.autonomous ? '' : ' Each occurrence asks the owner to start it.'}</div>${existing}${row()}`;
+const DAY_LABELS = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' };
+const browserTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } };
+function ordinal(n) {
+  const m = n % 100;
+  return `${n}${m >= 11 && m <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th')}`;
+}
+function formatDaysHuman(days) {
+  if (!days?.length) return '';
+  const set = new Set(days);
+  if (WEEK.every(d => set.has(d))) return 'Every day';
+  if (days.length === 5 && ['mon', 'tue', 'wed', 'thu', 'fri'].every(d => set.has(d))) return 'Mon–Fri';
+  if (days.length === 2 && set.has('sat') && set.has('sun')) return 'Sat–Sun';
+  return WEEK.filter(d => set.has(d)).map(d => DAY_LABELS[d]).join(', ');
+}
+function formatMonthlyHuman(m) {
+  if (!m) return '';
+  if (m.kind === 'day') return `Day ${m.day}`;
+  if (m.kind === 'last') return 'Last day of month';
+  if (m.kind === 'last-workday') return 'Last workday';
+  return `${ordinal(m.n)} workday`;
+}
+function wakeTimeStr(k) {
+  if (k.times?.length) return k.times.join(', ');
+  try {
+    return new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...(k.tz ? { timeZone: k.tz } : {}) }).format(new Date(k.at));
+  } catch {
+    return hhmm(k.at);
+  }
+}
+function formatWakeCadence(k) {
+  if (k.days?.length) return `${formatDaysHuman(k.days)} · ${wakeTimeStr(k)}${k.tz ? ` (${k.tz})` : ''}`;
+  if (k.monthly) return `Monthly · ${formatMonthlyHuman(k.monthly)} · ${wakeTimeStr(k)}${k.tz ? ` (${k.tz})` : ''}`;
+  return `Once · ${when(k.at)}`;
+}
+function seriesWakesOf(s) {
+  if (!s) return [];
+  return [
+    ...(s.wakes ?? []).map(k => ({ ...k, _scope: 'series', _inst: null })),
+    ...(s.instances ?? []).flatMap(i => (i.wakes ?? []).map(k => ({ ...k, _scope: 'instance', _inst: i }))),
+  ].sort((a, b) => (!!a.paused - !!b.paused) || a.at.localeCompare(b.at));
+}
+function seriesWakesSummaryHtml(s) {
+  const all = seriesWakesOf(s), activeCount = all.filter(k => !k.paused).length, pausedCount = all.length - activeCount;
+  const text = !all.length ? 'No schedules set.' : `${plural(activeCount, 'active schedule')}${pausedCount ? ` · ${pausedCount} paused` : ''}`;
+  return `<div class="row2 wakes-summary"><span class="sub">${text}</span><button class="btn" data-act="manage-wakes" data-series="${esc(s.id)}">Manage wakes…</button></div>`;
+}
+function defaultWakeDraft(s, instId) {
+  const openInsts = (s.instances ?? []).filter(i => i.status === 'open');
+  const target = (instId && openInsts.some(i => i.id === instId))
+    ? instId
+    : (s.single && openInsts[0] ? openInsts[0].id : s.id);
+  return {
+    id: '', target, mode: 'once', at: '', days: ['mon', 'tue', 'wed', 'thu', 'fri'],
+    monthlyKind: 'workday-1', monthlyDay: 1, monthlyN: 2,
+    times: ['09:00'], tz: browserTz(), text: '', label: '',
+  };
+}
+function draftFromWake(k) {
+  const mode = k.days?.length ? 'weekly' : k.monthly ? 'monthly' : 'once';
+  const m = k.monthly;
+  const monthlyKind = !m ? 'workday-1' : m.kind === 'day' ? 'day' : m.kind === 'last' ? 'last' : m.kind === 'last-workday' ? 'last-workday' : m.n === 1 ? 'workday-1' : 'workday-n';
+  return {
+    id: k.id, target: k.target, mode,
+    at: mode === 'once' && k.at ? localInput(k.at) : '',
+    days: k.days?.length ? [...k.days] : ['mon', 'tue', 'wed', 'thu', 'fri'],
+    monthlyKind, monthlyDay: m?.kind === 'day' ? m.day : 1, monthlyN: m?.kind === 'workday' ? m.n : 2,
+    times: k.times?.length ? [...k.times] : [wakeTimeStr(k)],
+    tz: k.tz ?? browserTz(), text: k.text ?? '', label: k.label ?? '',
+  };
+}
+function openWakesModal(seriesId = cur.s.id, instId = cur?.i?.status === 'open' && cur?.s?.id === seriesId ? cur.i.id : null) {
+  const w = tree.find(x => x.series.some(s => s.id === seriesId)), s = w?.series.find(x => x.id === seriesId);
+  if (!w || !s) return;
+  const titleName = s.single ? (s.instances[0]?.label ?? s.name) : s.name;
+  pv = { title: `Wakes of ${titleName}`, settings: { kind: 'wakes', seriesId: s.id, instId }, wakeDraft: defaultWakeDraft(s, instId) };
+  renderPv();
+}
+function syncWakeDraftFromDom() {
+  if (!pv?.wakeDraft) return;
+  const form = $('#pv .wake-form');
+  if (!form) return;
+  const d = pv.wakeDraft;
+  const selTarget = form.querySelector('.wtarget');
+  if (selTarget) d.target = selTarget.value;
+  const wat = form.querySelector('.wat');
+  if (wat) d.at = wat.value;
+  const wtext = form.querySelector('.wtext');
+  if (wtext) d.text = wtext.value;
+  const wlabel = form.querySelector('.wlabel');
+  if (wlabel) d.label = wlabel.value;
+  const timeInputs = [...form.querySelectorAll('.wtime')];
+  if (timeInputs.length) d.times = timeInputs.map(el => el.value);
+  const mk = form.querySelector('.wmonthly-kind');
+  if (mk) d.monthlyKind = mk.value;
+  const md = form.querySelector('.wmonthly-day');
+  if (md) d.monthlyDay = Number(md.value) || 1;
+  const mn = form.querySelector('.wmonthly-n');
+  if (mn) d.monthlyN = Number(mn.value) || 1;
+}
+function wakesHtml(cfg) {
+  const w = tree.find(x => x.series.some(s => s.id === cfg.seriesId)), s = w?.series.find(x => x.id === cfg.seriesId);
+  if (!w || !s) return '<div class="sub">Series not found.</div>';
+  const owns = s.owner === me.email, canSteerSeries = owns || !!w.manage;
+  const list = seriesWakesOf(s);
+  const openInsts = s.instances.filter(i => i.status === 'open');
+  if (!pv.wakeDraft) pv.wakeDraft = defaultWakeDraft(s, cfg.instId);
+  const d = pv.wakeDraft;
+  const banner = owns
+    ? (s.consent?.autonomous
+      ? '<span>Runs automatically when due under your current series credentials.</span>'
+      : `<span>${s.consent ? 'Autonomous runs are off — schedules wait as requests until enabled in Series settings.' : 'Waiting for owner consent in Series settings — select credentials and enable autonomous runs.'}</span><button class="quiet" data-act="settings">Series settings</button>`)
+    : `<span>${s.owner ? `Schedules you add are sent as requests to ${person(s.owner)}.` : 'No series owner selected yet.'}</span>`;
+  const cards = !list.length
+    ? `<div class="sub wake-empty">No schedules set for this ${s.single ? 'task' : 'series'} yet.</div>`
+    : `<div class="wake-list">${list.map(k => {
+        const isSeriesTarget = k.target === s.id;
+        const isRollover = !isSeriesTarget && k._inst && k._inst.status !== 'open';
+        const targetChip = isSeriesTarget
+          ? (k.label ? `New instance: ${esc(k.label)}` : 'New instance')
+          : isRollover
+            ? `Rollover: ${esc(k._inst.label)} → new instance`
+            : `Instance: ${esc(k._inst?.label ?? k.target)}`;
+        const canEdit = canSteerSeries || (k.request && k.from === me.email);
+        const recurring = Boolean(k.days?.length || k.monthly);
+        return `<div class="wake-card${k.paused ? ' paused' : ''}${d.id === k.id ? ' editing' : ''}" data-id="${esc(k.id)}" data-target="${esc(k.target)}">`
+          + `<div class="wake-head"><div class="wake-meta">`
+          + `<span class="wake-chip target${isSeriesTarget || isRollover ? ' new-inst' : ''}">${targetChip}</span>`
+          + `<span class="wake-cadence">${esc(formatWakeCadence(k))}</span>`
+          + (recurring && !k.paused ? `<span class="sub wake-next">Next: ${esc(when(k.at))}</span>` : '')
+          + (k.paused ? '<span class="wake-chip paused">Paused</span>' : '')
+          + (k.request ? `<span class="wake-chip req">Request · ${person(k.from)}</span>` : '')
+          + `</div>`
+          + (canEdit ? `<div class="wake-acts">${!k.check ? `<button class="quiet" data-act="wake-edit" data-id="${esc(k.id)}">Edit</button>` : ''}<button class="quiet" data-act="wake-toggle-pause" data-id="${esc(k.id)}">${k.paused ? 'Resume' : 'Pause'}</button><button class="quiet danger-link" data-act="wake-delete" data-id="${esc(k.id)}">Delete</button></div>` : '')
+          + `</div>`
+          + (k.text ? `<div class="wake-msg">${esc(k.text)}</div>` : '')
+          + (k.check ? `<div class="sub wake-check-info">Check: <code>${esc(k.check)}</code>${k.deadline ? ` · deadline ${esc(when(k.deadline))}` : ''}${k.maxStaleMin ? ` · max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? ` · backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` · ${k.skipCount} skipped` : ''} (set with rf)</div>` : '')
+          + `</div>`;
+      }).join('')}</div>`;
+  const targetOpts = [];
+  const editingInst = d.id && d.target !== s.id ? s.instances.find(i => i.id === d.target) : null;
+  if (editingInst && editingInst.status !== 'open') {
+    targetOpts.push(`<option value="${esc(editingInst.id)}"${d.target === editingInst.id ? ' selected' : ''}>Rollover: ${esc(editingInst.label)} → new instance</option>`);
+  }
+  const primaryInst = cfg.instId && openInsts.find(i => i.id === cfg.instId);
+  if (primaryInst) {
+    targetOpts.push(`<option value="${esc(primaryInst.id)}"${d.target === primaryInst.id ? ' selected' : ''}>This instance (${esc(primaryInst.label)})</option>`);
+  }
+  for (const i of openInsts) {
+    if (i.id === primaryInst?.id) continue;
+    targetOpts.push(`<option value="${esc(i.id)}"${d.target === i.id ? ' selected' : ''}>Instance: ${esc(i.label)}</option>`);
+  }
+  if (!s.single || canSteerSeries) {
+    targetOpts.push(`<option value="${esc(s.id)}"${d.target === s.id ? ' selected' : ''}>New instance each time</option>`);
+  }
+  const isSeriesSelected = d.target === s.id;
+  const timesHtml = `<div class="wake-field"><span class="sub">Time(s) of day (${esc(d.tz)})</span><div class="wake-times">`
+    + d.times.map((t, idx) => `<span class="time-chip"><input type="time" class="wtime" value="${esc(t)}">${d.times.length > 1 ? `<button type="button" data-act="wake-remove-time" data-idx="${idx}" title="Remove time">×</button>` : ''}</span>`).join('')
+    + (d.times.length < 24 ? '<button type="button" class="quiet" data-act="wake-add-time">+ Add time</button>' : '')
+    + `</div></div>`;
+  const whenFields = d.mode === 'once'
+    ? `<div class="wake-field"><span class="sub">Date and time</span><input type="datetime-local" class="wat" value="${esc(d.at)}"></div>`
+    : d.mode === 'weekly'
+      ? `<div class="wake-field"><span class="sub">Days</span><div class="wake-days">${WEEK.map(day => `<button type="button" class="day-pill${d.days.includes(day) ? ' on' : ''}" data-act="wake-day" data-day="${day}" aria-pressed="${d.days.includes(day)}">${DAY_LABELS[day]}</button>`).join('')}</div></div>${timesHtml}`
+      : `<div class="wake-field"><span class="sub">Monthly schedule</span><div class="wake-monthly-row"><select class="wmonthly-kind">`
+        + `<option value="workday-1"${d.monthlyKind === 'workday-1' ? ' selected' : ''}>1st workday</option>`
+        + `<option value="workday-n"${d.monthlyKind === 'workday-n' ? ' selected' : ''}>Nth workday</option>`
+        + `<option value="last-workday"${d.monthlyKind === 'last-workday' ? ' selected' : ''}>Last workday</option>`
+        + `<option value="day"${d.monthlyKind === 'day' ? ' selected' : ''}>Day of month (1–31)</option>`
+        + `<option value="last"${d.monthlyKind === 'last' ? ' selected' : ''}>Last day of month</option>`
+        + `</select>`
+        + (d.monthlyKind === 'day' ? `<input type="number" class="wmonthly-day" min="1" max="31" value="${d.monthlyDay}" aria-label="Day of month">` : '')
+        + (d.monthlyKind === 'workday-n' ? `<input type="number" class="wmonthly-n" min="1" max="23" value="${d.monthlyN}" aria-label="Workday number">` : '')
+        + `</div></div>${timesHtml}`;
+  const labelField = isSeriesSelected
+    ? (d.label
+      ? `<div class="wake-field"><span class="sub">Custom label (optional)</span><input type="text" class="wlabel" placeholder="Leave blank for automatic naming" value="${esc(d.label)}"></div>`
+      : `<details class="wake-adv"><summary>Optional custom label</summary><input type="text" class="wlabel" placeholder="Leave blank so each run starts unnamed" value=""></details>`)
+    : '';
+  const form = `<div class="wake-form wakerow" data-id="${esc(d.id)}" data-target="${esc(d.target)}">`
+    + `<h4>${d.id ? 'Edit schedule' : 'Add schedule'}</h4>`
+    + `<div class="wake-field"><span class="sub">Target</span><select class="wtarget">${targetOpts.join('')}</select>`
+    + (s.single && isSeriesSelected ? '<div class="sub wake-promote-note">Promotes this task to a series.</div>' : '')
+    + `</div>`
+    + labelField
+    + `<div class="wake-field"><span class="sub">Repeat</span><div class="wake-seg">`
+    + `<button type="button" class="${d.mode === 'once' ? 'sel' : ''}" data-act="wake-mode" data-mode="once">Once</button>`
+    + `<button type="button" class="${d.mode === 'weekly' ? 'sel' : ''}" data-act="wake-mode" data-mode="weekly">Weekly</button>`
+    + `<button type="button" class="${d.mode === 'monthly' ? 'sel' : ''}" data-act="wake-mode" data-mode="monthly">Monthly</button>`
+    + `</div></div>`
+    + whenFields
+    + `<div class="wake-field"><span class="sub">Message</span><input type="text" class="wtext" maxlength="500" placeholder="Message for the run (optional)" value="${esc(d.text)}"></div>`
+    + `<div class="row2"><button class="btn primary" data-act="wake-save">${d.id ? 'Save changes' : 'Add schedule'}</button>${d.id ? '<button class="btn" data-act="wake-edit-cancel">Cancel</button>' : ''}</div>`
+    + `</div>`;
+  return `<div class="wake-banner">${banner}</div>${cards}${form}`;
 }
 
 // What this workspace's agents read, and which other workspaces' agents read it, as each one's owners let them, choosing among the
@@ -2772,21 +2966,121 @@ async function onAct(act, el) {
     if (!hadConsent && cur?.s?.id === s.id && editable() && !data.run && !data.queued && data.log.some(e => e.op === 'comment' || e.op === 'upload'))
       toast('Series credentials saved — comment or wake the instance to start a run', 'ok');
   }
-  // A wake edited is set anew, then the one it was cancelled, unless setting it moved that one.
-  if (act === 'wake-save' || act === 'wake-delete') {
-    const r = el.closest('.wakerow'), id = r.dataset.id, days = [...r.querySelectorAll('input:checked')].map(c => c.value).join(',');
-    if (act === 'wake-save' && Number.isNaN(Date.parse(r.querySelector('.wat').value))) return toast('Pick a date and time');
-    const made = act === 'wake-save' && await api(`/api/wakes/${r.dataset.target}`, { method: 'PUT', body: JSON.stringify({ at: new Date(r.querySelector('.wat').value).toISOString(), label: r.querySelector('.wlabel')?.value, days, text: r.querySelector('.wtext').value }) });
-    if (id && made.id !== id) await api(`/api/wakes/${id}`, { method: 'DELETE' });
+  if (act === 'wake-mode') {
+    syncWakeDraftFromDom();
+    pv.wakeDraft.mode = el.dataset.mode;
+    return renderPv();
+  }
+  if (act === 'wake-day') {
+    syncWakeDraftFromDom();
+    const day = el.dataset.day, ds = pv.wakeDraft.days;
+    pv.wakeDraft.days = ds.includes(day) ? ds.filter(x => x !== day) : WEEK.filter(x => x === day || ds.includes(x));
+    return renderPv();
+  }
+  if (act === 'wake-add-time') {
+    syncWakeDraftFromDom();
+    if (pv.wakeDraft.times.length < 24) {
+      const last = pv.wakeDraft.times.at(-1) || '09:00';
+      const [h, m] = last.split(':').map(Number);
+      const nextH = Number.isFinite(h) ? (h + 3) % 24 : 12;
+      pv.wakeDraft.times.push(`${String(nextH).padStart(2, '0')}:${String(Number.isFinite(m) ? m : 0).padStart(2, '0')}`);
+    }
+    return renderPv();
+  }
+  if (act === 'wake-remove-time') {
+    syncWakeDraftFromDom();
+    const idx = Number(el.dataset.idx);
+    if (pv.wakeDraft.times.length > 1 && idx >= 0) pv.wakeDraft.times.splice(idx, 1);
+    return renderPv();
+  }
+  if (act === 'wake-edit') {
+    const sid = pv.settings.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
+    const k = seriesWakesOf(s).find(x => x.id === el.dataset.id);
+    if (k) { pv.wakeDraft = draftFromWake(k); renderPv(); }
+    return;
+  }
+  if (act === 'wake-edit-cancel') {
+    const sid = pv.settings.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
+    pv.wakeDraft = defaultWakeDraft(s, pv.settings.instId);
+    return renderPv();
+  }
+  if (act === 'wake-toggle-pause') {
+    const sid = pv.settings.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
+    const k = seriesWakesOf(s).find(x => x.id === el.dataset.id);
+    if (!k) return;
+    await api(`/api/wakes/${k.id}`, { method: 'PATCH', body: JSON.stringify({ paused: !k.paused }) });
     await refresh();
-    if (pv.settings.kind === 'series') await openSeriesSettings();
-    else renderPv();
-    saved();
-  }
-  if (act === 'wakes') {
-    pv = { title: `Wakes of ${cur.i.label}`, settings: { kind: 'wakes' } };
     renderPv();
+    saved();
+    return;
   }
+  if (act === 'wake-delete') {
+    const id = el.dataset.id || el.closest('[data-id]')?.dataset.id;
+    if (!id) return;
+    await api(`/api/wakes/${id}`, { method: 'DELETE' });
+    if (pv?.wakeDraft?.id === id) {
+      const s = tree.flatMap(w => w.series).find(x => x.id === pv.settings.seriesId);
+      pv.wakeDraft = s ? defaultWakeDraft(s, pv.settings.instId) : null;
+    }
+    await refresh();
+    renderPv();
+    saved();
+    return;
+  }
+  if (act === 'wake-save') {
+    syncWakeDraftFromDom();
+    const d = pv.wakeDraft, sid = pv.settings.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
+    if (!d || !s) return;
+    const isSeriesTarget = d.target === s.id;
+    const promote = Boolean(s.single && isSeriesTarget);
+    const body = { text: d.text.trim() || (d.id ? null : undefined), ...(promote && { promote: true }) };
+    if (isSeriesTarget) {
+      if (d.label.trim()) body.label = d.label.trim();
+      else if (d.id) body.label = null;
+    } else if (d.id) {
+      body.label = null;
+    }
+    if (d.mode === 'once') {
+      if (!d.at || Number.isNaN(Date.parse(d.at))) return toast('Pick a date and time');
+      body.at = new Date(d.at).toISOString();
+      if (d.id) { body.days = null; body.monthly = null; body.times = null; }
+    } else {
+      const cleanTimes = d.times.map(t => t.trim()).filter(Boolean);
+      if (!cleanTimes.length) return toast('Add at least one time of day');
+      body.times = cleanTimes;
+      body.tz = d.tz || browserTz();
+      if (d.mode === 'weekly') {
+        if (!d.days.length) return toast('Pick at least one day of the week');
+        body.days = d.days;
+        if (d.id) body.monthly = null;
+      } else {
+        const mk = d.monthlyKind;
+        body.monthly = mk === 'day' ? { kind: 'day', day: d.monthlyDay }
+          : mk === 'last' ? { kind: 'last' }
+          : mk === 'last-workday' ? { kind: 'last-workday' }
+          : mk === 'workday-1' ? { kind: 'workday', n: 1 }
+          : { kind: 'workday', n: d.monthlyN };
+        if (d.id) body.days = null;
+      }
+    }
+    if (d.id) {
+      body.target = d.target;
+      await api(`/api/wakes/${d.id}`, { method: 'PATCH', body: JSON.stringify(body) });
+    } else {
+      await api(`/api/wakes/${d.target}`, { method: 'PUT', body: JSON.stringify(body) });
+    }
+    await refresh();
+    const freshS = tree.flatMap(w => w.series).find(x => x.id === sid);
+    if (freshS) {
+      pv.title = `Wakes of ${freshS.single ? (freshS.instances[0]?.label ?? freshS.name) : freshS.name}`;
+      pv.wakeDraft = defaultWakeDraft(freshS, pv.settings.instId);
+    }
+    renderPv();
+    saved();
+    return;
+  }
+  if (act === 'wakes') openWakesModal(cur.s.id, cur?.i?.status === 'open' ? cur.i.id : null);
+  if (act === 'manage-wakes') openWakesModal(el.dataset.series || cur.s.id, cur?.s?.id === (el.dataset.series || cur.s.id) && cur?.i?.status === 'open' ? cur.i.id : null);
   if (act === 'req-start') go((await api(`/api/requests/${el.dataset.id}`, { method: 'POST', body: '{}' })).id);
   if (act === 'propose') {
     const series = $('#mvwhat').value;
@@ -3487,6 +3781,7 @@ document.addEventListener('change', async ev => {
   }
   if (group) group.querySelector('.tickall').checked = [...group.querySelectorAll('input.tick')].every(k => k.checked);
   if (el.matches('#mvwhat, #mvto')) return mvSay();
+  if (el.matches('.wtarget, .wmonthly-kind') && pv?.settings?.kind === 'wakes') { syncWakeDraftFromDom(); return renderPv(); }
   if (el.id === 'sname') { await api(`/api/series/${own.settings.id}`, { method: 'PUT', body: JSON.stringify({ name: el.value.trim() }) }); own.settings.name = el.value.trim(); own.title = `${own.settings.name} \u00b7 Settings`; }
   else if (el.id === 'wname') { await api(`/api/workspaces/${own.settings.id}`, { method: 'PUT', body: JSON.stringify({ name: el.value.trim() }) }); own.settings.name = el.value.trim(); own.title = `${own.settings.name} \u00b7 Settings`; }
   else if (el.id === 'oruse') await saveKey();

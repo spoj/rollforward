@@ -303,7 +303,7 @@ test("a run meets its walls, wakes itself, and after a series transfer runs only
       () => `rf wake . ${new Date(Date.now() + 8000).toISOString()} the bank file is due 2>&1`,
       'rf wake ../../../Wide/Close now --label 2026-11 2>&1',
       'rf wake . soon 2>&1',
-      'rf wake .. +1d 2>&1',
+      'out=$(rf wake .. +1d 2>&1); echo "$out"; wid=$(echo "$out" | sed -n "s/.*(wake \\([^)]*\\)).*/\\1/p"); [ -n "$wid" ] && rf wake --cancel "$wid" >/dev/null',
       () => `rf comment . --in ${thread} Walls checked. 2>&1`,
       'rf comment . --in c99 x 2>&1',
       'rf show 2>&1 | head -c 200',
@@ -341,7 +341,7 @@ test("a run meets its walls, wakes itself, and after a series transfer runs only
   assert.match(walls.saw[4], /^set: \. wakes at /);
   assert.match(walls.saw[5], /Wide\/Close is in another workspace: you can read it, not wake it/);
   assert.match(walls.saw[6], /at is now, \+<n>m\|h\|d, or a date/);
-  assert.match(walls.saw[7], /name it with a label/);
+  assert.match(walls.saw[7], /^set: \.\. starts a new instance at /);
   assert.match(walls.saw[8], new RegExp(`^said c\\d+, under ${thread}\\s*$`));
   assert.match(walls.saw[9], new RegExp(`no comment c99 to reply under; this instance's threads: ${thread}`));
   assert.match(walls.saw[10], /"rev": \d+,\s+"status": "open"/);

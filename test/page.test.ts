@@ -352,7 +352,7 @@ test("only the series owner closes, from the Close dialog, whose buttons for a t
   await page.waitForSelector('#bar [data-act=series-owner]');
   assert.deepEqual([await page.locator('#bar .btn').allTextContents(), await page.textContent('#bar .state'), await page.locator('#bar .creds').count()], [['No wake', 'Transfer series…'], 'No run yet', 0], 'Bob owns it; a manager may transfer the whole series, not run it');
   await page.click('#bar [data-act=wakes]');
-  assert.equal(await page.textContent('#pv .pvh b'), 'Wakes of 2026-09-06 b', 'a collaborator may propose a wake');
+  assert.equal(await page.textContent('#pv .pvh b'), 'Wakes of Weekly borrowing base', 'a collaborator may propose a wake');
   await page.mouse.click(5, 5);
   await page.click('#bar [data-act=series-owner]');
   await page.selectOption('#ownerto', 'admin@demo.test');
@@ -2214,9 +2214,9 @@ test("a wake carries a message; a series' notes thread takes notes from the side
     await add.locator('.wat').fill('2031-01-06T09:00');
     await add.locator('.wtext').fill('The bank file should be in');
     await add.locator('[data-act=wake-save]').click();
-    await tab.waitForSelector('#pv .wakerow[data-id]:not([data-id=""])');
-    assert.equal(await tab.locator('#pv .wakerow[data-id]:not([data-id=""]) .wtext').inputValue(), 'The bank file should be in');
-    await tab.locator('#pv .wakerow[data-id]:not([data-id=""]) [data-act=wake-delete]').click();
+    await tab.waitForSelector('#pv .wake-card[data-id]');
+    assert.equal(await tab.locator('#pv .wake-card[data-id] .wake-msg').textContent(), 'The bank file should be in');
+    await tab.locator('#pv .wake-card[data-id] [data-act=wake-delete]').click();
     await tab.mouse.click(5, 5);
 
     const count = await tab.evaluate(() => cur.s.notes);
@@ -4300,6 +4300,117 @@ test('Series Notes renders markdown safely with clickable cross-series links and
     assert.equal(auditCheck.imgs, 0);
     assert.equal(auditCheck.xss, undefined);
     assert.ok(!auditCheck.text.includes('**') && !auditCheck.text.includes('## '), `raw markdown should be cleaned up: ${auditCheck.text}`);
+  } finally {
+    await tab.close();
+  }
+});
+
+test('unified series Wakes modal shows series and instance schedules, supports weekly multi-time, monthly, edit/pause/resume/delete, Series settings summary, and auto-promoting an ungrouped task', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState(), viewport: { width: 1280, height: 800 } });
+  try {
+    // Create an isolated workspace + series + open instance owned by admin with autonomous enabled
+    const setup = await page.evaluate(async () => {
+      const { id: ws } = await (await fetch('/api/workspaces', { method: 'POST', body: JSON.stringify({ name: 'UnifiedWakesWS' }) })).json();
+      const { id: sid } = await (await fetch('/api/series', { method: 'POST', body: JSON.stringify({ workspace: ws, name: 'CashOps', logins: [], autonomous: true }) })).json();
+      const { id: inst } = await (await fetch(`/api/series/${sid}`, { method: 'POST', body: JSON.stringify({ label: '2026-12', quiet: true }) })).json();
+      const task = await (await fetch('/api/series', { method: 'POST', body: JSON.stringify({ workspace: ws, single: true, logins: [], autonomous: true }) })).json();
+      return { ws, sid, inst, taskId: task.id, taskInst: task.instance };
+    });
+
+    await tab.goto(`${origin}/#/${setup.inst}`);
+    await tab.waitForSelector('#bar [data-act=wakes]');
+    assert.equal(await tab.textContent('#bar [data-act=wakes]'), 'No wake');
+
+    // Open unified Wakes modal from header
+    await tab.click('#bar [data-act=wakes]');
+    await tab.waitForSelector('#pv[open] .wake-form');
+    assert.equal(await tab.textContent('#pv .pvh b'), 'Wakes of CashOps');
+    assert.match(await tab.textContent('#pv .wake-banner') ?? '', /Runs automatically when due/);
+    assert.doesNotMatch(await tab.textContent('#pv') ?? '', /Each occurrence asks the owner to start it/);
+
+    // 1. Add a "New instance each time" weekly multi-time schedule (Mon–Fri, 10:00 & 13:00)
+    await tab.selectOption('#pv .wake-form .wtarget', setup.sid);
+    await tab.click('#pv .wake-form [data-act=wake-mode][data-mode=weekly]');
+    await tab.fill('#pv .wake-form .wtime >> nth=0', '10:00');
+    await tab.click('#pv .wake-form [data-act=wake-add-time]');
+    await tab.fill('#pv .wake-form .wtime >> nth=1', '13:00');
+    await tab.fill('#pv .wake-form .wtext', 'Pull intraday cash');
+    await tab.click('#pv .wake-form [data-act=wake-save]');
+    await tab.waitForSelector('#pv .wake-card');
+    const card1Text = await tab.locator('#pv .wake-card').first().innerText();
+    assert.match(card1Text, /New instance/);
+    assert.match(card1Text, /Mon–Fri · 10:00, 13:00/);
+    assert.match(card1Text, /Pull intraday cash/);
+
+    // 2. Add a Monthly (1st workday) schedule targeting This instance (2026-12)
+    await tab.selectOption('#pv .wake-form .wtarget', setup.inst);
+    await tab.click('#pv .wake-form [data-act=wake-mode][data-mode=monthly]');
+    await tab.selectOption('#pv .wake-form .wmonthly-kind', 'workday-1');
+    await tab.fill('#pv .wake-form .wtime >> nth=0', '09:00');
+    await tab.fill('#pv .wake-form .wtext', 'Start monthly rec');
+    await tab.click('#pv .wake-form [data-act=wake-save]');
+    await tab.waitForFunction(() => document.querySelectorAll('#pv .wake-card').length === 2);
+    const allCardsText = await tab.locator('#pv .wake-list').innerText();
+    assert.match(allCardsText, /New instance/);
+    assert.match(allCardsText, /Instance: 2026-12/);
+    assert.match(allCardsText, /Monthly · 1st workday · 09:00/);
+    assert.match(allCardsText, /Start monthly rec/);
+
+    // 3. Edit the first schedule cleanly (updates message via PATCH)
+    const seriesCard = tab.locator('#pv .wake-card', { hasText: 'Pull intraday cash' });
+    await seriesCard.locator('[data-act=wake-edit]').click();
+    await tab.waitForSelector('#pv .wake-form h4:text-is("Edit schedule")');
+    await tab.fill('#pv .wake-form .wtext', 'Pull updated cash');
+    await tab.click('#pv .wake-form [data-act=wake-save]');
+    await tab.waitForSelector('#pv .wake-card .wake-msg:text-is("Pull updated cash")');
+
+    // 4. Pause BOTH schedules -> shows Paused badges and header button shows "Paused"
+    for (let i = 0; i < 2; i++) {
+      await tab.locator('#pv .wake-card [data-act=wake-toggle-pause]:text-is("Pause")').first().click();
+      await tab.waitForFunction(n => document.querySelectorAll('#pv .wake-card.paused').length === n, i + 1);
+    }
+    assert.equal(await tab.textContent('#bar [data-act=wakes]'), 'Paused');
+
+    // 5. Resume one schedule -> header button shows "Wakes ..." again
+    await tab.locator('#pv .wake-card.paused [data-act=wake-toggle-pause]:text-is("Resume")').first().click();
+    await tab.waitForFunction(() => document.querySelectorAll('#pv .wake-card.paused').length === 1);
+    assert.match(await tab.textContent('#bar [data-act=wakes]') ?? '', /^Wakes /);
+
+    // 6. Close Wakes modal, open Series settings -> verify compact summary + Manage wakes… button (no duplicate wake form!)
+    await tab.click('#pv [data-act=unpv]');
+    await tab.evaluate(() => openSeriesSettings());
+    await tab.waitForSelector('#pv [data-act=manage-wakes]');
+    assert.equal(await tab.locator('#pv .wake-form').count(), 0, 'Series settings has no duplicate wakes form');
+    assert.match(await tab.locator('#pv .wakes-summary').innerText(), /1 active schedule · 1 paused/);
+    await tab.click('#pv [data-act=manage-wakes]');
+    await tab.waitForSelector('#pv .wake-card');
+
+    // 7. Delete both schedules cleanly
+    while (await tab.locator('#pv .wake-card').count() > 0) {
+      const before = await tab.locator('#pv .wake-card').count();
+      await tab.locator('#pv .wake-card [data-act=wake-delete]').first().click();
+      await tab.waitForFunction(n => document.querySelectorAll('#pv .wake-card').length === n, before - 1);
+    }
+    assert.equal(await tab.textContent('#bar [data-act=wakes]'), 'No wake');
+    await tab.click('#pv [data-act=unpv]');
+
+    // 8. Auto-promote Ungrouped task -> Series when picking "New instance each time"
+    await tab.goto(`${origin}/#/${setup.taskInst}`);
+    await tab.waitForFunction(id => cur?.i?.id === id, setup.taskInst);
+    await tab.waitForSelector('#bar [data-act=wakes]');
+    assert.equal(await tab.evaluate(() => cur.s.single), true);
+    await tab.click('#bar [data-act=wakes]');
+    await tab.waitForSelector('#pv .wake-form .wtarget');
+    await tab.selectOption('#pv .wake-form .wtarget', setup.taskId);
+    await tab.waitForSelector('#pv .wake-promote-note');
+    assert.match(await tab.textContent('#pv .wake-promote-note') ?? '', /Promotes this task to a series/);
+    await tab.click('#pv .wake-form [data-act=wake-mode][data-mode=weekly]');
+    await tab.fill('#pv .wake-form .wtext', 'Auto-promoted recurring run');
+    await tab.click('#pv .wake-form [data-act=wake-save]');
+    await tab.waitForSelector('#pv .wake-card .wake-msg:text-is("Auto-promoted recurring run")');
+    assert.equal(await tab.evaluate(() => cur.s.single), false, 'ungrouped task was atomically promoted to a series');
+    assert.equal(await tab.locator('#pv .wake-promote-note').count(), 0);
   } finally {
     await tab.close();
   }

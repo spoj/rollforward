@@ -34,7 +34,7 @@ import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './serie
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
-import { active, archived, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRetiring, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
+import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -399,7 +399,9 @@ function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakesView())
     .map(([wid, k]) => ({
       id: wid, target: k.target, targetLabel: instById.get(k.target) ?? seriesName,
       at: k.at, ...(k.deadline && { deadline: k.deadline }), ...(k.label && { label: k.label }),
-      ...(k.days && { days: k.days }), from: k.from, ...(k.text && { text: k.text }), ...(k.check && { check: k.check }),
+      ...(k.days && { days: k.days }), ...(k.monthly && { monthly: k.monthly }),
+      ...(k.times && { times: k.times }), ...(k.tz && { tz: k.tz }), ...(k.paused && { paused: true }),
+      from: k.from, ...(k.text && { text: k.text }), ...(k.check && { check: k.check }),
     }));
   const scheduleRevision = createHash('sha256').update(JSON.stringify(schedules)).digest('hex').slice(0, 16);
   return { schedules, scheduleRevision };
@@ -1358,7 +1360,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         && (n.see as { inst?: string } | undefined)?.inst === run.inst.id && (!n.anchor || paths.has(n.anchor.inst)))
         .map(n => ({ ...n, path: (n.anchor ? paths.get(n.anchor.inst)! : path).slice('/work/'.length) }))));
   }
-  if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome', 'rename'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
+  if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome', 'rename'].includes(action)) && !(kind === 'wakes' && ['PUT', 'PATCH', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
   const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
@@ -1801,61 +1803,287 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     return send(res, 200, 'ok');
   }
   if (kind === 'wakes') {
-    // People and runs set wakes, one-off or weekly, each with a short text if they like, and cancel them: PUT names the target, an
-    // open instance, which the wake continues, or a series, which it starts LABEL of; DELETE names the wake. A run wakes only in its
-    // own workspace: it reads others that let it, never acts there.
-    const wake = req.method === 'DELETE' ? wakes().pending[id] : undefined, to = wake?.target ?? id, sid = t.series[to] ? to : instance(to).seriesId;
-    if (req.method === 'DELETE' && !wake) throw new HttpError(404, 'no such wake pending');
+    // People and runs set wakes, one-off, weekly or monthly, each with a short text if they like, edit/pause them (PATCH), and cancel
+    // them (DELETE): PUT names the target, an open instance (which the wake continues) or a series (which starts a new instance, unnamed
+    // or with an optional legacy label); PATCH and DELETE name the wake ID. A run wakes only in its own series.
+    const existing = ['DELETE', 'PATCH'].includes(req.method!) ? wakes().pending[id] : undefined;
+    if (['DELETE', 'PATCH'].includes(req.method!) && !existing) throw new HttpError(404, 'no such wake pending');
+    const to = existing?.target ?? id, sid = t.series[to] ? to : instance(to).seriesId;
     if (!run) mustSee(me, t.workspaces[t.series[sid].workspace]);
     else if (t.series[sid].workspace !== t.series[run.inst.seriesId].workspace) {
       const canRead = reads(t, t.series[run.inst.seriesId].workspace).includes(t.series[sid].workspace);
-      if (req.method === 'DELETE' && !canRead) throw new HttpError(404, 'no such wake pending');
+      if (['DELETE', 'PATCH'].includes(req.method!) && !canRead) throw new HttpError(404, 'no such wake pending');
       throw new HttpError(403, canRead ? `${named(t, sid)} is in another workspace: you can read it, not wake it` : 'that is in another workspace: you can read it if it lets you, not wake it');
     } else if (sid !== run.inst.seriesId) {
       if (req.method === 'DELETE') throw new HttpError(403, 'runs can only cancel wakes in their own series');
+      if (req.method === 'PATCH') throw new HttpError(403, 'runs can only edit wakes in their own series');
       throw new HttpError(403, `${named(t, sid)} is another series: runs can only wake their own series`);
     }
-    if (t.series[to]?.single) throw new HttpError(400, `${t.series[to].name} is a task, with one instance: wake that`);
+    const parseAtMs = (raw: unknown): number => {
+      const w = String(raw ?? '').trim();
+      if (!w) return NaN;
+      if (w === 'now') return Date.now();
+      if (/^\+\d+[mhd]$/.test(w)) return Date.now() + Number(w.slice(1, -1)) * { m: 60e3, h: 3600e3, d: 86400e3 }[w.at(-1) as 'm'];
+      return Date.parse(w);
+    };
+    const checkPromote = (targetId: string, promote: unknown) => {
+      if (!t.series[targetId]?.single) return false;
+      if (promote !== true) throw new HttpError(400, `${t.series[targetId].name} is a task, with one instance: wake that`);
+      if (run) throw new HttpError(403, 'runs cannot promote a task to a series');
+      mustSteer(me, targetId, 'promote this task', t);
+      if (instances(targetId)[0]?.hole) throw new HttpError(409, `${t.series[targetId].name} was deleted`);
+      return true;
+    };
+    const doPromote = (targetId: string) => {
+      const s = t.series[targetId];
+      if (!s?.single) return;
+      delete s.single;
+      saveTree(t);
+      instances(targetId)[0]?.append(by, 'promote', { series: s.name });
+    };
+    const validateCheck = (check: unknown) => {
+      if (typeof check !== 'string' || check.length > 500 || !/^working\/[^\\\x00-\x1f\x7f]+\.(py|ts)$/.test(check)
+        || check.split('/').some(p => !p || p === '.' || p === '..'))
+        throw new HttpError(400, 'check: name one .py or .ts file under working/');
+      return check;
+    };
+    const validateDeadline = (deadline: unknown, hasCheck: boolean, atMs: number) => {
+      const until = typeof deadline === 'string' && /^\d{4}-\d{2}-\d{2}T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(deadline) ? Date.parse(deadline) : NaN;
+      if (!hasCheck || !Number.isFinite(until) || until <= atMs)
+        throw new HttpError(400, 'deadline: a timestamp with its offset, after the scheduled wake and only with a check');
+      return new Date(until).toISOString();
+    };
+    const validateInt = (val: unknown, hasCheck: boolean, min: number, max: number, msg: string) => {
+      const n = typeof val === 'number' ? val : typeof val === 'string' && /^\d+$/.test(val) ? Number(val) : NaN;
+      if (!hasCheck || !Number.isSafeInteger(n) || n < min || n > max) throw new HttpError(400, msg);
+      return n;
+    };
     if (req.method === 'DELETE') {
       const owner = seriesSettings(seriesDir(sid)).owner;
       const mayCancel = run ? run.runner === owner && !!run.authority.autonomous : by === owner || canManage(me, t.workspaces[t.series[sid].workspace]);
-      const ownRequest = !!wake!.request && (run ? wake!.inst === run.inst.id : wake!.from === by);
+      const ownRequest = !!existing!.request && (run ? existing!.inst === run.inst.id : existing!.from === by);
       if (!mayCancel && !ownRequest) throw new HttpError(403, 'only the series owner, a workspace manager, or its authorized autonomous run cancels this schedule');
       // A person's cancellation is theirs in the system's log; a run's is recorded there too, with the wake, its instance and run.
-      if (run) act('agent', { method: 'DELETE', path: url.pathname, wake, inst: run.inst.id, run: run.n });
+      if (run) act('agent', { method: 'DELETE', path: url.pathname, wake: existing, inst: run.inst.id, run: run.n });
       if (!run && !t.series[to] && by === owner) see(by, to, instance(to).log.at(-1)!.seq);
       return void (cancelWake(id), send(res, 200, 'ok'));
     }
-    const { at: when = '', label, days, text, check, deadline, maxStaleMin, backstopHours } = payload, w = String(when);
-    const at = w === 'now' ? Date.now() : /^\+\d+[mhd]$/.test(w) ? Date.now() + Number(w.slice(1, -1)) * { m: 60e3, h: 3600e3, d: 86400e3 }[w.at(-1) as 'm'] : Date.parse(w);
-    if (req.method !== 'PUT' || Number.isNaN(at)) throw new HttpError(400, 'PUT {"at", "label" for a series, "days", "text"}, or DELETE; at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
+    if (req.method === 'PATCH') {
+      const owner = seriesSettings(seriesDir(sid)).owner;
+      const mayEdit = run ? run.runner === owner && !!run.authority.autonomous : by === owner || canManage(me, t.workspaces[t.series[sid].workspace]);
+      const ownRequest = !!existing!.request && (run ? existing!.inst === run.inst.id : existing!.from === by);
+      if (!mayEdit && !ownRequest) throw new HttpError(403, 'only the series owner, a workspace manager, or its authorized autonomous run edits this schedule');
+      if (archived(t, sid)) throw new HttpError(409, `${named(t, sid)} is archived`);
+      let nextTarget = existing!.target;
+      let shouldPromote = false;
+      if ('target' in payload && payload.target !== undefined) {
+        if (typeof payload.target !== 'string' || !payload.target) throw new HttpError(400, 'target: series id or open instance id in the same series');
+        const cand = payload.target;
+        if (cand === sid) {
+          shouldPromote = checkPromote(cand, payload.promote);
+          nextTarget = cand;
+        } else {
+          let ti: Instance;
+          try { ti = instance(cand); } catch { throw new HttpError(400, 'target: unknown instance in this series'); }
+          if (ti.seriesId !== sid || ti.hole) throw new HttpError(403, 'target must belong to the same series');
+          if (cand !== existing!.target && ti.doc.status !== 'open')
+            throw new HttpError(409, `${ti.label} is ${ti.doc.status}: to record an outcome on a closed instance, use rf outcome (or Outcome… on its page)`);
+          nextTarget = cand;
+        }
+      }
+      let nextLabel = existing!.label;
+      if ('label' in payload) {
+        if (payload.label === null || payload.label === '') nextLabel = undefined;
+        else if (!t.series[nextTarget]) throw new HttpError(400, 'label is only valid when targeting a series');
+        else nextLabel = folderName(String(payload.label));
+      } else if (!t.series[nextTarget]) {
+        nextLabel = undefined;
+      }
+      let nextDays = existing!.days;
+      let nextMonthly = existing!.monthly;
+      let nextTimes = existing!.times;
+      let nextTz = existing!.tz;
+      if ('days' in payload) {
+        nextDays = payload.days === null || payload.days === '' || (Array.isArray(payload.days) && !payload.days.length)
+          ? undefined
+          : parseDays(payload.days);
+      }
+      if ('monthly' in payload) {
+        nextMonthly = payload.monthly === null ? undefined : parseMonthly(payload.monthly);
+      }
+      if (nextDays?.length && nextMonthly) throw new HttpError(400, 'choose either weekly days or monthly recurrence, not both');
+      if ('times' in payload) {
+        nextTimes = payload.times === null || (Array.isArray(payload.times) && !payload.times.length)
+          ? undefined
+          : parseTimes(payload.times);
+      }
+      if ('tz' in payload) {
+        nextTz = payload.tz === null || payload.tz === '' ? undefined : validateTz(payload.tz);
+      }
+      const nowRecurring = isRecurring({ days: nextDays, monthly: nextMonthly });
+      if (nextTimes?.length && !nowRecurring) {
+        if ('times' in payload && payload.times !== null) throw new HttpError(400, 'times requires weekly days or monthly recurrence');
+        nextTimes = undefined;
+      }
+      const recurrenceChanged = 'days' in payload || 'monthly' in payload || 'times' in payload || 'tz' in payload;
+      let nextAt = existing!.at;
+      let explicitAt = false;
+      if ('at' in payload && payload.at !== undefined) {
+        if (payload.at === null || payload.at === '' || payload.at === 'next') {
+          if (!nowRecurring) throw new HttpError(400, 'at is required for a one-off wake');
+          const computed = nextOccurrence(new Date(), { days: nextDays, monthly: nextMonthly, times: nextTimes, tz: nextTz, at: existing!.at }, false);
+          if (!computed) throw new HttpError(400, 'could not compute next occurrence');
+          nextAt = computed.toISOString();
+        } else {
+          const parsedMs = parseAtMs(payload.at);
+          if (Number.isNaN(parsedMs)) throw new HttpError(400, 'at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
+          explicitAt = true;
+          const first = new Date(parsedMs);
+          if (nextDays?.length && !nextTimes?.length) {
+            weekly(nextDays, first, nextLabel, nextTz);
+            nextAt = first.toISOString();
+          } else if (nowRecurring) {
+            const snapped = nextOccurrence(first, { days: nextDays, monthly: nextMonthly, times: nextTimes, tz: nextTz, at: first.toISOString() }, true);
+            if (!snapped) throw new HttpError(400, 'could not compute next occurrence');
+            nextAt = snapped.toISOString();
+          } else {
+            nextAt = first.toISOString();
+          }
+        }
+      } else if (recurrenceChanged && nowRecurring) {
+        const computed = nextOccurrence(new Date(), { days: nextDays, monthly: nextMonthly, times: nextTimes, tz: nextTz, at: existing!.at }, false);
+        if (computed) nextAt = computed.toISOString();
+      } else if (nextDays?.length && !nextTimes?.length && ('label' in payload || 'tz' in payload)) {
+        weekly(nextDays, new Date(nextAt), nextLabel, nextTz);
+      }
+      let nextPaused = existing!.paused;
+      if ('paused' in payload) {
+        if (typeof payload.paused !== 'boolean') throw new HttpError(400, 'paused must be a boolean');
+        nextPaused = payload.paused || undefined;
+        if (existing!.paused && !payload.paused && !explicitAt && nowRecurring) {
+          const resumed = resumeSchedule({ at: nextAt, days: nextDays, monthly: nextMonthly, times: nextTimes, tz: nextTz, label: nextLabel });
+          nextAt = resumed.at;
+          if ('label' in resumed) nextLabel = resumed.label;
+        }
+      }
+      let nextText = existing!.text;
+      if ('text' in payload) {
+        if (payload.text === null) nextText = undefined;
+        else if (typeof payload.text !== 'string' || payload.text.length > 500) throw new HttpError(400, "a wake's text is a short message, 500 characters at most");
+        else nextText = payload.text.trim() || undefined;
+      }
+      let nextCheck = existing!.check;
+      let nextDeadline = existing!.deadline;
+      let nextMaxStale = existing!.maxStaleMin;
+      let nextBackstop = existing!.backstopHours;
+      if ('check' in payload) {
+        if (payload.check === null || payload.check === '') {
+          nextCheck = undefined;
+          nextDeadline = undefined;
+          nextMaxStale = undefined;
+          nextBackstop = undefined;
+        } else {
+          nextCheck = validateCheck(payload.check);
+          const ownerCanCheck = run
+            ? run.runner === owner && can(asPerson(owner), 'wake-check')
+            : by === owner && can(me, 'wake-check');
+          if (existing!.request || !ownerCanCheck)
+            throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
+        }
+      }
+      const nextAtMs = Date.parse(nextAt);
+      if ('deadline' in payload) {
+        nextDeadline = payload.deadline === null || payload.deadline === '' ? undefined : validateDeadline(payload.deadline, !!nextCheck, nextAtMs);
+      } else if (nextDeadline && (!nextCheck || Date.parse(nextDeadline) <= nextAtMs)) {
+        nextDeadline = undefined;
+      }
+      if ('maxStaleMin' in payload) {
+        nextMaxStale = payload.maxStaleMin === null ? undefined : validateInt(payload.maxStaleMin, !!nextCheck, 1, 10_080, 'maxStaleMin: an integer from 1 to 10080 minutes, and only with a check');
+      }
+      if ('backstopHours' in payload) {
+        nextBackstop = payload.backstopHours === null ? undefined : validateInt(payload.backstopHours, !!nextCheck, 1, 168, 'backstopHours: an integer from 1 to 168 hours, and only with a check');
+      }
+      const resetDeadlines = explicitAt || recurrenceChanged || nextTarget !== existing!.target || 'check' in payload || 'deadline' in payload;
+      const keepRollover = Boolean(existing!.rollover && nextTarget === existing!.target && nowRecurring);
+      const keepSkips = Boolean(nextCheck && nextCheck === existing!.check && nextTarget === existing!.target && !('check' in payload && !payload.check));
+      const updatedWake: Wake = {
+        target: nextTarget,
+        at: nextAt,
+        from: existing!.from,
+        ...(existing!.request !== undefined && { request: existing!.request }),
+        ...(existing!.inst && { inst: existing!.inst }),
+        ...(existing!.sourceRun !== undefined && { sourceRun: existing!.sourceRun }),
+        ...(existing!.immediate && !recurrenceChanged && !explicitAt && nextAt <= new Date().toISOString() && { immediate: true }),
+        ...(nextLabel !== undefined && { label: nextLabel }),
+        ...(nextDays?.length && { days: nextDays }),
+        ...(nextMonthly && { monthly: nextMonthly }),
+        ...(nextTimes?.length && { times: nextTimes }),
+        ...(nextTz && { tz: nextTz }),
+        ...(nextPaused && { paused: true }),
+        ...(keepRollover && { rollover: true }),
+        ...(nextText && { text: nextText }),
+        ...(nextCheck && { check: nextCheck }),
+        ...(nextDeadline && { deadline: nextDeadline }),
+        ...(nextMaxStale !== undefined && { maxStaleMin: nextMaxStale }),
+        ...(nextBackstop !== undefined && { backstopHours: nextBackstop }),
+        ...(!resetDeadlines && existing!.deadlineTarget && { deadlineTarget: existing!.deadlineTarget }),
+        ...(!resetDeadlines && existing!.deadlineLabel && { deadlineLabel: existing!.deadlineLabel }),
+        ...(keepSkips && existing!.skipCount && { skipCount: existing!.skipCount, skipSince: existing!.skipSince, lastSkipAt: existing!.lastSkipAt, lastSkipMessage: existing!.lastSkipMessage }),
+      };
+      if (shouldPromote) doPromote(sid);
+      const updated = updateWake(id, () => updatedWake);
+      if (run) act('agent', { method: 'PATCH', path: url.pathname, wake: wakes().pending[id], inst: run.inst.id, run: run.n });
+      return send(res, 200, updated);
+    }
+    if (req.method !== 'PUT') throw new HttpError(400, 'PUT {"at", "label" for a series, "days", "monthly", "times", "tz", "text"}, PATCH, or DELETE; at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
+    const shouldPromote = checkPromote(to, payload.promote);
+    const { at: when, label, days, monthly, times, tz, paused, text, check, deadline, maxStaleMin, backstopHours } = payload;
+    const parsedDays = days !== undefined && days !== null && days !== '' && !(Array.isArray(days) && !days.length) ? parseDays(days) : undefined;
+    const parsedMonthly = monthly !== undefined && monthly !== null ? parseMonthly(monthly) : undefined;
+    if (parsedDays?.length && parsedMonthly) throw new HttpError(400, 'choose either weekly days or monthly recurrence, not both');
+    const parsedTimes = times !== undefined && times !== null && !(Array.isArray(times) && !times.length) ? parseTimes(times) : undefined;
+    const parsedTz = tz !== undefined && tz !== null && tz !== '' ? validateTz(tz) : undefined;
+    if (paused !== undefined && typeof paused !== 'boolean') throw new HttpError(400, 'paused must be a boolean');
+    const recurring = isRecurring({ days: parsedDays, monthly: parsedMonthly });
+    if (parsedTimes?.length && !recurring) throw new HttpError(400, 'times requires weekly days or monthly recurrence');
+    const starts = t.series[to] && label !== undefined && label !== null && String(label).trim() !== '' ? folderName(String(label)) : undefined;
+    let first: Date;
+    const rawWhen = when === undefined || when === null ? '' : String(when).trim();
+    if (!rawWhen || rawWhen === 'next') {
+      if (!recurring || !parsedTimes?.length) throw new HttpError(400, 'PUT {"at", "label" for a series, "days", "text"}, or DELETE; at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
+      const computed = nextOccurrence(new Date(), { days: parsedDays, monthly: parsedMonthly, times: parsedTimes, tz: parsedTz }, false);
+      if (!computed) throw new HttpError(400, 'could not compute next occurrence');
+      first = computed;
+    } else {
+      const at = parseAtMs(rawWhen);
+      if (Number.isNaN(at)) throw new HttpError(400, 'PUT {"at", "label" for a series, "days", "text"}, or DELETE; at is now, +<n>m|h|d, or a date and time such as 2026-09-14T07:00+08:00');
+      first = new Date(at);
+      if (parsedDays?.length && !parsedTimes?.length && !parsedMonthly) {
+        weekly(parsedDays, first, starts, parsedTz);
+      } else if (recurring) {
+        const snapped = nextOccurrence(first, { days: parsedDays, monthly: parsedMonthly, times: parsedTimes, tz: parsedTz, at: first.toISOString() }, true);
+        if (!snapped) throw new HttpError(400, 'could not compute next occurrence');
+        first = snapped;
+      }
+    }
     if (text != null && (typeof text !== 'string' || text.length > 500)) throw new HttpError(400, "a wake's text is a short message, 500 characters at most");
-    if (check !== undefined && (typeof check !== 'string' || check.length > 500 || !/^working\/[^\\\x00-\x1f\x7f]+\.(py|ts)$/.test(check)
-      || check.split('/').some(p => !p || p === '.' || p === '..')))
-      throw new HttpError(400, 'check: name one .py or .ts file under working/');
-    const until = typeof deadline === 'string' && /^\d{4}-\d{2}-\d{2}T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(deadline) ? Date.parse(deadline) : NaN;
-    if (deadline !== undefined && (!check || !Number.isFinite(until) || until <= at))
-      throw new HttpError(400, 'deadline: a timestamp with its offset, after the scheduled wake and only with a check');
-    const parsedMaxStale = typeof maxStaleMin === 'number' ? maxStaleMin
-      : typeof maxStaleMin === 'string' && /^\d+$/.test(maxStaleMin) ? Number(maxStaleMin) : NaN;
-    if (maxStaleMin !== undefined && (!check || !Number.isSafeInteger(parsedMaxStale) || parsedMaxStale < 1 || parsedMaxStale > 10_080))
-      throw new HttpError(400, 'maxStaleMin: an integer from 1 to 10080 minutes, and only with a check');
-    const parsedBackstop = typeof backstopHours === 'number' ? backstopHours
-      : typeof backstopHours === 'string' && /^\d+$/.test(backstopHours) ? Number(backstopHours) : NaN;
-    if (backstopHours !== undefined && (!check || !Number.isSafeInteger(parsedBackstop) || parsedBackstop < 1 || parsedBackstop > 168))
-      throw new HttpError(400, 'backstopHours: an integer from 1 to 168 hours, and only with a check');
+    const parsedCheck = check !== undefined ? validateCheck(check) : undefined;
+    const parsedDeadline = deadline !== undefined ? validateDeadline(deadline, !!parsedCheck, first.getTime()) : undefined;
+    const parsedMaxStale = maxStaleMin !== undefined ? validateInt(maxStaleMin, !!parsedCheck, 1, 10_080, 'maxStaleMin: an integer from 1 to 10080 minutes, and only with a check') : undefined;
+    const parsedBackstop = backstopHours !== undefined ? validateInt(backstopHours, !!parsedCheck, 1, 168, 'backstopHours: an integer from 1 to 168 hours, and only with a check') : undefined;
     if (archived(t, sid)) throw new HttpError(409, `${named(t, sid)} is archived`);
-    if (t.series[to] && !label) throw new HttpError(400, `waking a series starts a new instance: name it with a label${run ? '; to wake your own instance, name its folder: .' : ''}`);
     if (!t.series[to] && instance(to).doc.status !== 'open') throw new HttpError(409, `${instance(to).label} is ${instance(to).doc.status}: to record an outcome on a closed instance, use rf outcome (or Outcome… on its page)`);
-    const first = new Date(at), starts = t.series[to] ? folderName(String(label)) : undefined;
-    if (!run && check && !can(me, 'wake-check'))
+    if (!run && parsedCheck && !can(me, 'wake-check'))
       throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
+    if (shouldPromote) doPromote(to);
     const created = setWake(to, {
       at: first.toISOString(), from: run ? `${named(t, run.inst.seriesId)}/${run.inst.label}` : by, ...(run && { inst: run.inst.id }),
-      ...(starts && { label: starts }), ...(days !== undefined && { days: weekly(String(days), first, starts) }), ...(text?.trim() && { text: text.trim() }),
-      ...(check && { check }), ...(deadline !== undefined && { deadline: new Date(until).toISOString() }),
-      ...(maxStaleMin !== undefined && { maxStaleMin: parsedMaxStale }),
-      ...(backstopHours !== undefined && { backstopHours: parsedBackstop }),
+      ...(starts && { label: starts }), ...(parsedDays?.length && { days: parsedDays }),
+      ...(parsedMonthly && { monthly: parsedMonthly }), ...(parsedTimes?.length && { times: parsedTimes }),
+      ...(parsedTz && { tz: parsedTz }), ...(paused && { paused: true }), ...(text?.trim() && { text: text.trim() }),
+      ...(parsedCheck && { check: parsedCheck }), ...(parsedDeadline && { deadline: parsedDeadline }),
+      ...(parsedMaxStale !== undefined && { maxStaleMin: parsedMaxStale }),
+      ...(parsedBackstop !== undefined && { backstopHours: parsedBackstop }),
     }, run ? undefined : me);
     if (run) act('agent', { method: 'PUT', path: url.pathname, wake: wakes().pending[created.id], inst: run.inst.id, run: run.n });
     if (!run && !t.series[to] && by === seriesSettings(seriesDir(sid)).owner) see(by, to, instance(to).log.at(-1)!.seq);
@@ -2295,7 +2523,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
         };
         await inst.close(who, { quiet, allow: allowClose });
-        cancelWakes([inst.id]);
+        onInstanceClosed(inst.id);
         return 'ok';
       }
       throw new HttpError(404, `no action ${action}`);
