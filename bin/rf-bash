@@ -15,7 +15,7 @@ timeout --kill-after=10 "$limit" /bin/bash -c "$2"
 code=$?
 if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
   if [ $(($(date +%s) - started)) -ge "$limit" ]; then
-    echo "rf: stopped after $limit s, the limit on one bash call; its processes were stopped too. Long work can run in the background (nohup ... &) and be checked on in later calls." >&2
+    echo "rf: stopped after $limit s, the limit on one bash call; its processes were stopped too. Long work can run in the background (nohup ... >/tmp/out.log 2>&1 </dev/null &) and be checked on in later calls." >&2
     exit 124
   fi
 fi

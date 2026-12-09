@@ -2260,6 +2260,10 @@ test("task notes use one chronological write API without settling or Waiting on 
     entra.who.as = bob;
     await writer.goto(origin + '/auth/login');
     await Promise.all([owner.goto(origin + '/#/' + instance), writer.goto(origin + '/#/' + instance)]);
+    await Promise.all([
+      owner.waitForSelector('#bar h1 .t:text-is("Messages")'),
+      writer.waitForSelector('#bar h1 .t:text-is("Messages")'),
+    ]);
 
     await writer.locator('#conv .compose.view-only [data-act=notes]').waitFor();
     assert.equal(await writer.locator('#newcomment').count(), 0, 'non-owner sees view-only strip instead of instance composer');

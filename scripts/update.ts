@@ -91,8 +91,26 @@ const stop = releases.findIndex((r: any) => r.prerelease);
 if (stop >= 0) console.log(`${releases[stop].tag_name} needs a person first: ${releases[stop].html_url}`);
 const target: string | undefined = releases.slice(0, stop < 0 ? undefined : stop).map((r: any) => r.tag_name).filter((t: string) => !bad.includes(t)).at(-1);
 if (!target) process.exit(0);
-const checks = (await github(`/commits/${target}/check-runs?per_page=100`)).check_runs;
-if (!checks.length || checks.some((c: any) => c.status !== 'completed' || !['success', 'skipped'].includes(c.conclusion))) {
+const allChecks: any[] = (await github(`/commits/${target}/check-runs?per_page=100`)).check_runs;
+const okCheck = (c: any) => c.status === 'completed' && ['success', 'skipped'].includes(c.conclusion);
+function relevantChecks(runs: any[]): any[] {
+  // Prefer the tag's release check-suite when present so an unrelated flake on a parallel branch-push run on the same SHA cannot permanently block deployment.
+  const releaseSuites = new Set(runs.filter((c: any) => c.name === 'release' && c.status === 'completed' && c.conclusion === 'success' && c.check_suite?.id != null).map((c: any) => c.check_suite.id));
+  if (releaseSuites.size) {
+    const latestSuite = Math.max(...[...releaseSuites].map(Number));
+    const suiteRuns = runs.filter((c: any) => Number(c.check_suite?.id) === latestSuite);
+    if (suiteRuns.length) return suiteRuns;
+  }
+  const latest = new Map<string, any>();
+  for (let i = 0; i < runs.length; i++) {
+    const c = runs[i], key = c.name ? `${c.app?.id ?? ''}:${c.name}` : `#${i}`, prev = latest.get(key);
+    const tC = Date.parse(c.started_at ?? '') || 0, tP = Date.parse(prev?.started_at ?? '') || 0;
+    if (!prev || tC > tP || (tC === tP && Number(c.id ?? i) >= Number(prev.id ?? -1))) latest.set(key, c);
+  }
+  return [...latest.values()];
+}
+const checks = relevantChecks(allChecks);
+if (!checks.length || checks.some((c: any) => !okCheck(c))) {
   console.log(`${target} waits for its checks to pass`);
   process.exit(0);
 }

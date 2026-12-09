@@ -860,3 +860,51 @@ test('T2-3: pre-deploy systemctl stop failure does not blacklist target or run r
     'restarts rollforward so service is not left drained',
   );
 });
+
+test('update deploys a release whose tag check-suite passed even if an unrelated branch-push check on the same SHA failed', () => {
+  const suiteHome = mkdtempSync(join(tmp, 't24-suite-dedup-'));
+  const hook = `
+    import cp from 'node:child_process';
+    import fs from 'node:fs';
+    import timers from 'node:timers/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const commands = [];
+    const exists = fs.existsSync;
+    fs.existsSync = p => String(p).includes('/.agent/') || exists(p);
+    cp.execFileSync = (cmd, args) => {
+      commands.push([cmd, ...args]);
+      if (cmd === 'systemctl') return '';
+      if (cmd !== 'git') throw Error('unexpected command: ' + cmd);
+      if (args[0] === 'describe') return 'v0.5.0';
+      if (args[0] === 'ls-tree') return 'agent/Containerfile';
+      if (args[0] === 'show') return fs.readFileSync(${JSON.stringify(join(app, 'agent', 'Containerfile'))});
+      if (['diff', 'fetch', 'checkout'].includes(args[0])) return '';
+      throw Error('unexpected git command: ' + args);
+    };
+    timers.setTimeout = async () => {};
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/releases')) return Response.json([{ tag_name: 'v0.5.1', body: 'Urgent: ok', html_url: 'mock' }]);
+      if (s.includes('/check-runs')) return Response.json({
+        check_runs: [
+          { id: 101, name: 'test', status: 'completed', conclusion: 'failure', started_at: '2026-12-09T07:28:22Z', check_suite: { id: 10 } },
+          { id: 102, name: 'release', status: 'completed', conclusion: 'skipped', started_at: '2026-12-09T07:39:19Z', check_suite: { id: 10 } },
+          { id: 201, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:28:32Z', check_suite: { id: 20 } },
+          { id: 202, name: 'release', status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:38:20Z', check_suite: { id: 20 } },
+          { id: 203, name: 'rf', status: 'completed', conclusion: 'success', started_at: '2026-12-09T07:38:21Z', check_suite: { id: 20 } },
+        ],
+      });
+      if (s === 'http://health.test/') return new Response('ok');
+      throw Error('unexpected fetch: ' + s);
+    };
+    syncBuiltinESMExports();
+    process.on('exit', () => console.log('T24_RESULT ' + JSON.stringify({ commands })));
+  `;
+  const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, join(app, 'scripts', 'update.ts'), 'http://health.test/'], {
+    cwd: app, env: { ...process.env, HOME: suiteHome }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const report = JSON.parse(result.stdout.match(/T24_RESULT (.*)/)![1]);
+  assert.ok(report.commands.some((c: string[]) => c[0] === 'git' && c[1] === 'checkout' && c[2] === 'v0.5.1'), 'checks out v0.5.1 when release suite passed');
+});
