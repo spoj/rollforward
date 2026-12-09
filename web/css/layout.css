@@ -627,10 +627,11 @@ input[type=checkbox] { accent-color: var(--ink); }
 .post .pb.long.table-preview { max-height: none; overflow: visible; -webkit-mask-image: none; mask-image: none; }
 .post .pa { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 7px; }
 .post .pa .pa-btn { font-family: inherit; font-size: 12px; font-weight: 500; line-height: 1.2; padding: 4px 10px; border-radius: var(--r1); border: 1px solid var(--btn-rule); background: var(--sheet); color: var(--btn-ink); cursor: pointer; white-space: nowrap; }
-.post .pa .pa-btn:hover { border-color: var(--btn-hover-rule); background: var(--hover); }
+.post .pa .pa-btn:not(:disabled):hover { border-color: var(--btn-hover-rule); background: var(--hover); }
 .post .pa .pa-btn.approve { border-color: var(--person); background: var(--person-bg); color: var(--person); font-weight: 600; }
-.post .pa .pa-btn.approve:hover { background: var(--person); color: var(--on-fill); }
-.post .pa .pa-btn.reject:hover { border-color: var(--red); background: var(--red-bg); color: var(--red); }
+.post .pa .pa-btn.approve:not(:disabled):hover { background: var(--person); color: var(--on-fill); }
+.post .pa .pa-btn.reject:not(:disabled):hover { border-color: var(--red); background: var(--red-bg); color: var(--red); }
+.post .pa .pa-btn:disabled { opacity: .45; cursor: default; }
 .post .reply:not([hidden]) { margin-top: 8px; display: grid; gap: 6px; padding-top: 6px; border-top: 1px solid var(--rule); }
 a.more, a.up { display: inline-block; font-size: 12px; color: var(--person); font-weight: 500; cursor: pointer; margin-top: 5px; text-decoration: none; }
 a.more:hover, a.up:hover { text-decoration: underline; }

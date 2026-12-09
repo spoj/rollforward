@@ -280,7 +280,7 @@ function applyLogins({ n, logins }, { render = true } = {}) {
 // What the open instance's data depends on besides its own log: its workspace, its series and its row, your logins and your role. A
 // tree event that changes none of them keeps the instance as it was, which may be several MB, rather than fetching it again.
 // How many rows the event stream has brought (hear(), below), so a refresh knows which came before it asked.
-let aroundSeen = '', minesSeen = null, heard = 0, navAbort = null, auditLoadingPath = '';
+let aroundSeen = '', minesSeen = null, heard = 0, navAbort = null, auditLoadingPath = '', auditReq = 0, auditAbort = null;
 const around = (t, mine, role) => {
   const w = t.find(w => w.id === cur?.w?.id), s = w?.series.find(s => s.id === cur?.s?.id), i = s?.instances.find(i => i.id === cur?.i?.id);
   return JSON.stringify([w && { ...w, series: undefined }, s && { ...s, instances: undefined }, i, mine, role]);
@@ -315,6 +315,7 @@ function syncSidebarHighlight(target) {
       row.querySelector('.dot.u')?.remove();
     }
   }
+  drawn.delete($('#tree'));
 }
 function setNavLoading(on) {
   const bar = $('#bar');
@@ -399,6 +400,7 @@ function navigateToHash() {
   }
   const ctrl = navAbort = new AbortController();
   setNavLoading(true);
+  fullRefreshes++;
   const p = (async () => {
     try {
       const [d, st] = await fetchInstance(path, ctrl.signal);
@@ -415,8 +417,10 @@ function navigateToHash() {
     } catch (err) {
       if (err?.name === 'AbortError') return;
       if (err?.cause === 404 && n === refreshes) return refresh();
+      if (n === refreshes) renderSide();
       throw err;
     } finally {
+      fullRefreshes--;
       if (navAbort === ctrl) navAbort = null;
       if (n === refreshes) setNavLoading(false);
     }
@@ -447,14 +451,12 @@ async function refreshCurrent(targetPath = shown) {
 }
 
 function applySummaryRow(row) {
-  const { seriesNotes, ...sum } = row;
+  if (!row) return false;
   for (const w of tree) for (const s of w.series) {
-    const i = s.instances.find(x => x.id === sum.id);
+    const i = s.instances.find(x => x.id === row.id);
     if (!i) continue;
-    Object.assign(i, sum);
-    if (seriesNotes) Object.assign(s, seriesNotes);
-    labelOf.tree = null;
-    if (minesSeen && me && cur?.i?.id === sum.id) aroundSeen = around(tree, minesSeen, me.role);
+    applyInstanceSummary(s, i, row);
+    if (minesSeen && me && cur?.i?.id === row.id) aroundSeen = around(tree, minesSeen, me.role);
     renderAround(new Set([s.id]));
     return true;
   }
@@ -497,18 +499,17 @@ async function patch(ids) {
   if (fullRefreshes > 0) await latestRefresh;
   const periods = new Map(tree.flatMap(w => w.series.flatMap(s => s.instances.map(i => [i.id, { s, i }]))));
   if (ids.some(id => !periods.has(id))) return refresh({ keepOpen: true });
-  const path = shown, current = ids.includes(cur?.i?.id), n = refreshes, carried = ids.filter(id => carriedRows.has(id)).map(id => carriedRows.get(id)[1]);
+  const path = shown, curId = cur?.i?.id, current = Boolean(curId && path && ids.includes(curId)), n = refreshes, carried = ids.filter(id => carriedRows.has(id)).map(id => carriedRows.get(id)[1]);
   for (const r of carried) carriedRows.delete(r.id);
   const [sums, detail] = await Promise.all([Promise.all(ids.filter(id => !carried.some(r => r.id === id)).map(id => api(`/api/instances/${id}/summary`))), current ? fetchInstance(path) : null]);
-  if (n !== refreshes) return;
+  if (n !== refreshes || (detail && (shown !== path || cur?.i?.id !== curId))) return;
   const touched = new Set();
-  for (const { seriesNotes, ...summary } of [...carried, ...sums]) {
-    const { s, i } = periods.get(summary.id);
-    Object.assign(i, summary);
-    if (seriesNotes) Object.assign(s, seriesNotes);
-    touched.add(s.id);
+  for (const row of [...carried, ...sums]) {
+    const hit = periods.get(row.id);
+    if (!hit) continue;
+    applyInstanceSummary(hit.s, hit.i, row);
+    touched.add(hit.s.id);
   }
-  labelOf.tree = null;
   if (detail) {
     land(cur, path, ...detail);
     if (minesSeen) aroundSeen = around(tree, minesSeen, me.role);
@@ -1228,19 +1229,27 @@ function renderPlayer() {
 
 // The audit shows with the session's steps, fetched for it.
 async function toggleAudit() {
+  auditAbort?.abort();
+  auditAbort = null;
+  const req = ++auditReq;
   ui.audit = !ui.audit;
   $('#log').dataset.end = 'yes';
   if (ui.audit) {
     const p = instPath();
+    const ctrl = auditAbort = new AbortController();
     auditLoadingPath = p;
     renderLog();
     renderAudit();
     try {
-      const t = await api(p + '/trace');
-      if (!ui.audit || !cur?.i || instPath() !== p) return;
+      const t = await api(p + '/trace', { signal: ctrl.signal });
+      if (req !== auditReq || !ui.audit || !cur?.i || instPath() !== p) return;
       [lines, linesKey] = [t, `${p}:${data.log.length}`];
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      throw err;
     } finally {
-      if (auditLoadingPath === p) {
+      if (auditAbort === ctrl) auditAbort = null;
+      if (req === auditReq) {
         auditLoadingPath = '';
         if (ui.audit && cur?.i && instPath() === p) renderAudit();
       }
@@ -1306,7 +1315,8 @@ const crefs = h => h.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|(?<![
 // [name](#cN) links a comment, and [name](../<label>#cN) one of another instance, last, so what its title quotes of the comment is
 // left as it is.
 function inline(s, base, inst, ctx) {
-  let out = s.replace(/!\[([^\]]*)\]\(((?:[^()]|\([^()]*\))+\.(?:png|jpe?g|gif|webp|svg))\)/gi, (m, alt, f) => {
+  let out = s.replace(/(<[^>]*>|`[^`<>]+`)|!\[([^\]<>]*)\]\(((?:[^()<>]|\([^()<>]*\))+\.(?:png|jpe?g|gif|webp|svg))\)/gi, (m, skip, alt, f) => {
+    if (skip) return skip;
     const raw = unesc(f);
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(raw)) return m;
     if (ctx || /^\.\.\/\.\.\/[^/]+\/[^/]+\/(?:upload|working)\//.test(raw)) {
@@ -1331,7 +1341,8 @@ function inline(s, base, inst, ctx) {
     const attr = typeof target === 'string' ? `data-file="${esc(target)}"` : `data-pin="${esc(JSON.stringify(target))}"`;
     return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt}" data-act="preview" ${attr}>`;
   });
-  out = out.replace(/\[([^\]]+)\]\(((?:\.\.\/\.\.\/[^/)]+\/[^/)]+\/|\.\.\/[^/)]+\/)?(?:upload|working)\/(?:[^()]|\([^()]*\))+)\)/g, (m, name, f) => {
+  out = out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>|`[^`<>]+`)|\[((?:[^\]<>]|<(?!\/?a\b)[^>]*>)+)\]\(((?:\.\.\/\.\.\/[^/)<>]+\/[^/)<>]+\/|\.\.\/[^/)<>]+\/)?(?:upload|working)\/(?:[^()<>]|\([^()<>]*\))+)\)/g, (m, skip, name, f) => {
+    if (skip) return skip;
     const raw = unesc(f);
     if (ctx || raw.startsWith('../../')) {
       const hit = resolveRelPath(raw, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
@@ -1340,7 +1351,8 @@ function inline(s, base, inst, ctx) {
     const sub = raw.startsWith('../') ? raw.replace(/^\.\.\/[^/]+\//, '') : raw;
     return cleanSubpath(sub) ? `<a data-act="preview" data-file="${f}">${name}</a>` : m;
   });
-  out = out.replace(/(<[^>]*>)|`([^`]+)`/g, (m, skip, code) => {
+  out = out.replace(/(<a\b[^>]*>)([^]*?)(<\/a>)|(<code>[^]*?<\/code>|<[^>]*>)|`([^`<>]+)`/g, (m, aOpen, aBody, aClose, skip, code) => {
+    if (aOpen) return aOpen + aBody.replace(/(<[^>]*>)|`([^`<>]+)`/g, (_, s2, c2) => s2 || `<code>${c2}</code>`) + aClose;
     if (skip) return skip;
     if (ctx?.seriesNote) {
       const hit = resolveRelPath(unesc(code.trim()), ctx);
@@ -1356,8 +1368,9 @@ function inline(s, base, inst, ctx) {
       return hit ? relLinkHtml(hit) + trail : m;
     });
   }
-  out = out.replace(/(<code>[^]*?<\/code>|<[^>]*>)|\*\*(.+?)\*\*/g, (m, skip, b) => skip || `<strong>${b}</strong>`);
-  return out.replace(/\[([^\]]+)\]\((?:\.\.\/\.\.\/([^/)#]+)\/([^/)#]+)|\.\.\/([^/)#]+))?#c(\d+)\)/g, (_, name, sName, sLabel, label, n) => {
+  out = out.replace(/(<code>[^]*?<\/code>|<[^>]*>)|\*\*((?:(?!\*\*)(?:[^<>]|<code>[^<]*<\/code>|<(?!code>)[^>]*>))+?)\*\*/g, (m, skip, b) => skip || `<strong>${b}</strong>`);
+  return out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|\[((?:[^\]<>]|<(?!\/?a\b)[^>]*>)+)\]\((?:\.\.\/\.\.\/([^/)#<>]+)\/([^/)#<>]+)|\.\.\/([^/)#<>]+))?#c(\d+)\)/g, (m, skip, name, sName, sLabel, label, n) => {
+    if (skip) return skip;
     const w = ctx ? ctx.w : cur?.w, targetS = ctx ? ctx.s : cur?.s;
     const id = sName
       ? w?.series.find(x => esc(x.name) === sName)?.instances.find(i => esc(i.label) === sLabel)?.id
@@ -2193,7 +2206,14 @@ function wakesHtml(cfg) {
           : isRollover
             ? `Rollover: ${esc(k._inst.label)} → new instance`
             : `Instance: ${esc(k._inst?.label ?? k.target)}`;
-        const canEdit = canSteerSeries || (k.request && k.from === me.email);
+        const canEdit = (owns && !k.request) || (k.request && k.from === me.email);
+        const canPause = canEdit || (canSteerSeries && !k.paused);
+        const canDelete = canSteerSeries || (k.request && k.from === me.email);
+        const acts = [
+          canEdit && !k.check ? `<button class="quiet" data-act="wake-edit" data-id="${esc(k.id)}">Edit</button>` : '',
+          canPause ? `<button class="quiet" data-act="wake-toggle-pause" data-id="${esc(k.id)}">${k.paused ? 'Resume' : 'Pause'}</button>` : '',
+          canDelete ? `<button class="quiet danger-link" data-act="wake-delete" data-id="${esc(k.id)}">Delete</button>` : '',
+        ].join('');
         const recurring = Boolean(k.days?.length || k.monthly);
         return `<div class="wake-card${k.paused ? ' paused' : ''}${d.id === k.id ? ' editing' : ''}" data-id="${esc(k.id)}" data-target="${esc(k.target)}">`
           + `<div class="wake-head"><div class="wake-meta">`
@@ -2203,7 +2223,7 @@ function wakesHtml(cfg) {
           + (k.paused ? '<span class="wake-chip paused">Paused</span>' : '')
           + (k.request ? `<span class="wake-chip req">Request · ${person(k.from)}</span>` : '')
           + `</div>`
-          + (canEdit ? `<div class="wake-acts">${!k.check ? `<button class="quiet" data-act="wake-edit" data-id="${esc(k.id)}">Edit</button>` : ''}<button class="quiet" data-act="wake-toggle-pause" data-id="${esc(k.id)}">${k.paused ? 'Resume' : 'Pause'}</button><button class="quiet danger-link" data-act="wake-delete" data-id="${esc(k.id)}">Delete</button></div>` : '')
+          + (acts ? `<div class="wake-acts">${acts}</div>` : '')
           + `</div>`
           + (k.text ? `<div class="wake-msg">${esc(k.text)}</div>` : '')
           + (k.check ? `<div class="sub wake-check-info">Check: <code>${esc(k.check)}</code>${k.deadline ? ` · deadline ${esc(when(k.deadline))}` : ''}${k.maxStaleMin ? ` · max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? ` · backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` · ${k.skipCount} skipped` : ''} (set with rf)</div>` : '')
@@ -2211,7 +2231,7 @@ function wakesHtml(cfg) {
       }).join('')}</div>`;
   const targetOpts = [];
   const editingInst = d.id && d.target !== s.id ? s.instances.find(i => i.id === d.target) : null;
-  if (editingInst && editingInst.status !== 'open') {
+  if (editingInst && editingInst.status !== 'open' && d.mode !== 'once') {
     targetOpts.push(`<option value="${esc(editingInst.id)}"${d.target === editingInst.id ? ' selected' : ''}>Rollover: ${esc(editingInst.label)} → new instance</option>`);
   }
   const primaryInst = cfg.instId && openInsts.find(i => i.id === cfg.instId);
@@ -2249,21 +2269,23 @@ function wakesHtml(cfg) {
       ? `<div class="wake-field"><span class="sub">Custom label (optional)</span><input type="text" class="wlabel" placeholder="Leave blank for automatic naming" value="${esc(d.label)}"></div>`
       : `<details class="wake-adv"><summary>Optional custom label</summary><input type="text" class="wlabel" placeholder="Leave blank so each run starts unnamed" value=""></details>`)
     : '';
-  const form = `<div class="wake-form wakerow" data-id="${esc(d.id)}" data-target="${esc(d.target)}">`
-    + `<h4>${d.id ? 'Edit schedule' : 'Add schedule'}</h4>`
-    + `<div class="wake-field"><span class="sub">Target</span><select class="wtarget">${targetOpts.join('')}</select>`
-    + (s.single && isSeriesSelected ? '<div class="sub wake-promote-note">Promotes this task to a series.</div>' : '')
-    + `</div>`
-    + labelField
-    + `<div class="wake-field"><span class="sub">Repeat</span><div class="wake-seg">`
-    + `<button type="button" class="${d.mode === 'once' ? 'sel' : ''}" data-act="wake-mode" data-mode="once">Once</button>`
-    + `<button type="button" class="${d.mode === 'weekly' ? 'sel' : ''}" data-act="wake-mode" data-mode="weekly">Weekly</button>`
-    + `<button type="button" class="${d.mode === 'monthly' ? 'sel' : ''}" data-act="wake-mode" data-mode="monthly">Monthly</button>`
-    + `</div></div>`
-    + whenFields
-    + `<div class="wake-field"><span class="sub">Message</span><input type="text" class="wtext" maxlength="500" placeholder="Message for the run (optional)" value="${esc(d.text)}"></div>`
-    + `<div class="row2"><button class="btn primary" data-act="wake-save">${d.id ? 'Save changes' : 'Add schedule'}</button>${d.id ? '<button class="btn" data-act="wake-edit-cancel">Cancel</button>' : ''}</div>`
-    + `</div>`;
+  const form = !targetOpts.length && !d.id
+    ? '<div class="sub wake-empty">There is no open instance to schedule — only the owner or a workspace manager can promote a closed task to a series.</div>'
+    : `<div class="wake-form wakerow" data-id="${esc(d.id)}" data-target="${esc(d.target)}">`
+      + `<h4>${d.id ? 'Edit schedule' : 'Add schedule'}</h4>`
+      + `<div class="wake-field"><span class="sub">Target</span><select class="wtarget">${targetOpts.length ? targetOpts.join('') : '<option value="" disabled selected>No open instance available</option>'}</select>`
+      + (s.single && isSeriesSelected ? '<div class="sub wake-promote-note">Promotes this task to a series.</div>' : '')
+      + `</div>`
+      + labelField
+      + `<div class="wake-field"><span class="sub">Repeat</span><div class="wake-seg">`
+      + `<button type="button" class="${d.mode === 'once' ? 'sel' : ''}" data-act="wake-mode" data-mode="once">Once</button>`
+      + `<button type="button" class="${d.mode === 'weekly' ? 'sel' : ''}" data-act="wake-mode" data-mode="weekly">Weekly</button>`
+      + `<button type="button" class="${d.mode === 'monthly' ? 'sel' : ''}" data-act="wake-mode" data-mode="monthly">Monthly</button>`
+      + `</div></div>`
+      + whenFields
+      + `<div class="wake-field"><span class="sub">Message</span><input type="text" class="wtext" maxlength="500" placeholder="Message for the run (optional)" value="${esc(d.text)}"></div>`
+      + `<div class="row2"><button class="btn primary" data-act="wake-save">${d.id ? 'Save changes' : 'Add schedule'}</button>${d.id ? '<button class="btn" data-act="wake-edit-cancel">Cancel</button>' : ''}</div>`
+      + `</div>`;
   return `<div class="wake-banner">${banner}</div>${cards}${form}`;
 }
 
@@ -2854,9 +2876,11 @@ const canPreview = path => typeof path === 'string' && (IMG_EXT.test(path) || SE
 function previewBody(p, inCard = false) {
   if (p.layoutLoading) return '<div class="pvb"><div class="empty" role="status"><span class="spin"></span> Loading…</div></div>';
   if (p.sheets) {
-    const curS = p.sheets[p.sheet], oldS = p.cmp && oldOf(p), waitingSheet = !curS?.rows || (oldS && !oldS.rows);
+    const curS = p.sheets[p.sheet], oldS = p.cmp && oldOf(p);
+    const sheetErr = curS?.error || oldS?.error;
+    const waitingSheet = !sheetErr && (!curS?.rows || (oldS && !oldS.rows));
     return (p.sheets.length > 1 ? `<div class="tabs">${p.sheets.map((s, k) => `<button class="btn ${k === p.sheet ? 'sel' : ''} ${s.state ? 'dim' : ''}" data-act="sheet" data-k="${k}"${s.state ? ' title="Hidden in the workbook"' : ''}>${esc(s.name)}</button>`).join('')}</div>` : '')
-      + `<div class="pvb">${waitingSheet ? '<div class="empty" role="status"><span class="spin"></span> Loading…</div>' : sheetTable(p, curS, (curS.at ?? p.sheet) === 0, inCard)}</div>`;
+      + `<div class="pvb">${sheetErr ? `<div class="empty">${esc(sheetErr)}</div>` : waitingSheet ? '<div class="empty" role="status"><span class="spin"></span> Loading…</div>' : sheetTable(p, curS, (curS.at ?? p.sheet) === 0, inCard)}</div>`;
   }
   if (p.email) {
     const m = p.email;
@@ -3029,7 +3053,7 @@ async function onAct(act, el) {
     if (minesSeen && me) aroundSeen = around(tree, minesSeen, me.role);
   }
   // A row's settings and + act on that row, which they open first: wait for the hashchange navigation to land before acting.
-  if (['workspace-settings', 'new-task', 'settings', 'new-instance'].includes(act) && el.dataset.id && ![cur?.w.id, cur?.s?.id].includes(el.dataset.id)) {
+  if (['workspace-settings', 'new-task', 'settings', 'new-instance'].includes(act) && el.dataset.id && ![cur?.w?.id, cur?.s?.id].includes(el.dataset.id)) {
     const next = `#/${el.dataset.id}`;
     if (location.hash !== next) {
       location.hash = next;
@@ -3038,6 +3062,7 @@ async function onAct(act, el) {
     } else {
       await navigateToHash();
     }
+    if (![cur?.w?.id, cur?.s?.id].includes(el.dataset.id)) return;
   }
   if (act === 'audit') await toggleAudit();
   if (act === 'conv-view') {
@@ -3112,6 +3137,7 @@ async function onAct(act, el) {
     if (!canDecideProposal(data.log[+el.dataset.seq - 1])) return;
     const box = el.closest('.reply'), postEl = box.parentElement, own = draft, path = instPath();
     const siblings = [...postEl.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .pa [data-act=reply]')];
+    const prevDisabled = new Map(siblings.map(b => [b, b.disabled]));
     for (const b of siblings) b.disabled = true;
     try {
       await withBusyLabel(el, act === 'approve' ? 'Approving…' : 'Rejecting…', async () => {
@@ -3121,7 +3147,7 @@ async function onAct(act, el) {
         await refreshCurrent(path);
       });
     } finally {
-      for (const b of siblings) b.disabled = false;
+      for (const b of siblings) b.disabled = prevDisabled.get(b) ?? false;
     }
   }
   // A comment's box, to reply, approve or reject, opened or closed where it is, the others closing; from elsewhere, such as Needs
@@ -3221,7 +3247,18 @@ async function onAct(act, el) {
   }
   if (act === 'wake-mode') {
     syncWakeDraftFromDom();
-    pv.wakeDraft.mode = el.dataset.mode;
+    const d = pv?.wakeDraft;
+    if (!d) return;
+    d.mode = el.dataset.mode;
+    if (d.mode === 'once') {
+      const w = tree.find(x => x.series.some(s => s.id === pv.settings.seriesId));
+      const s = w?.series.find(x => x.id === pv.settings.seriesId);
+      const targetInst = s && d.target !== s.id ? s.instances.find(i => i.id === d.target) : null;
+      if (targetInst && targetInst.status !== 'open') {
+        const canSeriesTarget = !s.single || s.owner === me.email || !!w.manage;
+        d.target = canSeriesTarget ? s.id : (s.instances.find(i => i.status === 'open')?.id ?? '');
+      }
+    }
     return renderPv();
   }
   if (act === 'wake-day') {
@@ -3254,36 +3291,45 @@ async function onAct(act, el) {
   }
   if (act === 'wake-edit-cancel') {
     const sid = pv.settings.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
+    if (!s) return;
     pv.wakeDraft = defaultWakeDraft(s, pv.settings.instId);
     return renderPv();
   }
   if (act === 'wake-toggle-pause') {
-    const sid = pv.settings.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
+    const p = pv, sid = p?.settings?.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
     const k = seriesWakesOf(s).find(x => x.id === el.dataset.id);
     if (!k) return;
     await api(`/api/wakes/${k.id}`, { method: 'PATCH', body: JSON.stringify({ paused: !k.paused }) });
     await refresh();
-    renderPv();
-    saved();
+    if (pv === p) {
+      syncWakeDraftFromDom();
+      renderPv();
+      saved();
+    }
     return;
   }
   if (act === 'wake-delete') {
-    const id = el.dataset.id || el.closest('[data-id]')?.dataset.id;
+    const p = pv, id = el.dataset.id || el.closest('[data-id]')?.dataset.id;
     if (!id) return;
     await api(`/api/wakes/${id}`, { method: 'DELETE' });
-    if (pv?.wakeDraft?.id === id) {
-      const s = tree.flatMap(w => w.series).find(x => x.id === pv.settings.seriesId);
-      pv.wakeDraft = s ? defaultWakeDraft(s, pv.settings.instId) : null;
-    }
     await refresh();
-    renderPv();
-    saved();
+    if (pv === p) {
+      if (p.wakeDraft?.id === id) {
+        const s = tree.flatMap(w => w.series).find(x => x.id === p.settings.seriesId);
+        p.wakeDraft = s ? defaultWakeDraft(s, p.settings.instId) : null;
+      } else {
+        syncWakeDraftFromDom();
+      }
+      renderPv();
+      saved();
+    }
     return;
   }
   if (act === 'wake-save') {
     syncWakeDraftFromDom();
-    const d = pv.wakeDraft, sid = pv.settings.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
+    const p = pv, d = p?.wakeDraft, sid = p?.settings?.seriesId, s = tree.flatMap(w => w.series).find(x => x.id === sid);
     if (!d || !s) return;
+    if (!d.target) return toast('Choose a target');
     const isSeriesTarget = d.target === s.id;
     const promote = Boolean(s.single && isSeriesTarget);
     const body = { text: d.text.trim() || (d.id ? null : undefined), ...(promote && { promote: true }) };
@@ -3323,13 +3369,15 @@ async function onAct(act, el) {
       await api(`/api/wakes/${d.target}`, { method: 'PUT', body: JSON.stringify(body) });
     }
     await refresh();
-    const freshS = tree.flatMap(w => w.series).find(x => x.id === sid);
-    if (freshS) {
-      pv.title = `Wakes of ${freshS.single ? (freshS.instances[0]?.label ?? freshS.name) : freshS.name}`;
-      pv.wakeDraft = defaultWakeDraft(freshS, pv.settings.instId);
+    if (pv === p) {
+      const freshS = tree.flatMap(w => w.series).find(x => x.id === sid);
+      if (freshS) {
+        p.title = `Wakes of ${freshS.single ? (freshS.instances[0]?.label ?? freshS.name) : freshS.name}`;
+        p.wakeDraft = defaultWakeDraft(freshS, p.settings.instId);
+      }
+      renderPv();
+      saved();
     }
-    renderPv();
-    saved();
     return;
   }
   if (act === 'wakes') openWakesModal(cur.s.id, cur?.i?.status === 'open' ? cur.i.id : null);
@@ -3421,7 +3469,15 @@ async function onAct(act, el) {
     const p = pv;
     p.old ??= (await api(fileUrl(p.was, 'preview'))).sheets;
     p.cmp = !p.cmp;
-    await loadSheets(p);
+    const curS = p.sheets[p.sheet], oldS = p.cmp && oldOf(p);
+    if (curS) curS.error = '';
+    if (oldS) oldS.error = '';
+    try {
+      await loadSheets(p);
+    } catch (err) {
+      if (curS && !curS.rows) curS.error = err?.message || 'Failed to load sheet';
+      else if (oldS && !oldS.rows) oldS.error = err?.message || 'Failed to load sheet';
+    }
     if (pv === p) renderPv();
   }
   if (act === 'sheet') {
@@ -3429,8 +3485,15 @@ async function onAct(act, el) {
     p.sheet = k;
     const curS = p.sheets[k], oldS = p.cmp && oldOf(p);
     if (!curS?.rows || (oldS && !oldS.rows)) {
+      if (curS) curS.error = '';
+      if (oldS) oldS.error = '';
       render();
-      await loadSheets(p);
+      try {
+        await loadSheets(p);
+      } catch (err) {
+        if (curS && !curS.rows) curS.error = err?.message || 'Failed to load sheet';
+        else if (oldS && !oldS.rows) oldS.error = err?.message || 'Failed to load sheet';
+      }
       if ((inCard ? cardPv : pv) === top) render();
     } else {
       render();
@@ -4165,6 +4228,9 @@ matchMedia('(max-width: 800px)').addEventListener('change', renderPanes);
 
 addEventListener('hashchange', () => {
   pendingSideSync = true;
+  auditAbort?.abort();
+  auditAbort = null;
+  auditReq++;
   auditLoadingPath = '';
   $('#ask').close();
   if (editing) { editing = null; drawn.delete($('#bar')); drawn.delete($('#side')); }
@@ -4246,7 +4312,10 @@ async function drain() {
 function hear(raw) {
   const { id, summary, seen: isSeen } = raw.startsWith('{') ? JSON.parse(raw) : { id: raw };
   if (isSeen && id !== 'tree') {
-    if (summary) applySummaryRow(summary);
+    if (summary) {
+      if (carriedRows.has(id)) carriedRows.set(id, [++heard, summary]);
+      applySummaryRow(summary);
+    }
     return;
   }
   if (summary) carriedRows.set(id, [++heard, summary]);
