@@ -407,7 +407,7 @@ test('website sign-in needs its own person\'s VPN and routes only its registrabl
 test('VPN own-domain host allowance skips local DNS and internal.json while keeping forbidden host rules', async () => {
   await site();
   process.env.RF_PUBLIC_URL = 'https://rf.client.test';
-  await assert.rejects(addCatalogHost(admin, 'portal', 'rf.client.test'), /rollforward's own/);
+  await assert.rejects(addCatalogHost(admin, 'portal', 'rf.client.test'), /rollforward's own/i);
   await assert.rejects(addCatalogHost(admin, 'portal', 'graph.microsoft.com'), /m365's/);
   await addCatalogHost(admin, 'portal', 'more.client.test');
   assert.equal(lookups.includes('more.client.test'), false);
