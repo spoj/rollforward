@@ -34,7 +34,7 @@ import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './serie
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
-import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isRetiring, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
+import { active, archived, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRetiring, kick, named, noted, queued, recordOutcome, remove, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stop, updating, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1358,7 +1358,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         && (n.see as { inst?: string } | undefined)?.inst === run.inst.id && (!n.anchor || paths.has(n.anchor.inst)))
         .map(n => ({ ...n, path: (n.anchor ? paths.get(n.anchor.inst)! : path).slice('/work/'.length) }))));
   }
-  if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
+  if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome', 'rename'].includes(action)) && !(kind === 'wakes' && ['PUT', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
   const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
@@ -1953,6 +1953,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (action === 'screen') throw new HttpError(405, "GET, or PUT by the instance's own run");
   if (req.method !== 'POST') throw new HttpError(405, 'POST only');
+  if (run && action === 'rename' && run.inst.id !== inst.id) throw new HttpError(403, 'a run can only rename its own instance');
   if (inst.doc.status === 'deleted') throw new HttpError(409, `${inst.label} was deleted: nothing is left of it but its place in its series`);
   if (action === 'delete') {
     // Whoever manages its workspace deletes an instance, in any status, people only: what's going for it is cut, and all the server
@@ -1972,36 +1973,43 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (action === 'rename') {
     const to = folderName(url.searchParams.get('as') ?? '');
     await inOrder(inst.seriesId, async () => {
-      recheckRequest(req);
-      const { who } = mustUnarchived(by, inst.seriesId, me);
-      const liveTree = tree();
-      mustSteer(who, inst.seriesId, 'rename this instance', liveTree);
-      if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
-      if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
-      if (busy(inst.seriesId)) throw new HttpError(409, 'wait for the active run or wake check in this series to finish before renaming');
-      const s = liveTree.series[inst.seriesId];
-      if (s.single && to !== s.name && Object.values(liveTree.series).some(x => x.workspace === s.workspace && x.name === to)) throw new HttpError(409, `${to} exists`);
+      const validate = () => {
+        recheckRequest(req);
+        if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
+        const { who } = mustUnarchived(by, inst.seriesId, me, !!run);
+        const liveTree = tree();
+        if (!run) mustSteer(who, inst.seriesId, 'rename this instance', liveTree);
+        if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
+        if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
+        const s = liveTree.series[inst.seriesId];
+        if (s.single && to !== s.name && Object.values(liveTree.series).some(x => x.workspace === s.workspace && x.name === to)) throw new HttpError(409, `${to} exists`);
+      };
+      validate();
+      if (!run && isMounting(inst.seriesId)) await waitForMount(inst.seriesId);
+      validate();
+      if (isMounting(inst.seriesId)) throw new HttpError(409, 'a run or wake check is starting: try again in a moment');
       const from = inst.label;
       await renameInstance(inst, to, {
         guard: () => {
-          recheckRequest(req);
-          const { who: nowWho } = mustUnarchived(by, inst.seriesId, me);
-          const nowTree = tree();
-          mustSteer(nowWho, inst.seriesId, 'rename this instance', nowTree);
-          if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `${inst.label} is ${inst.closing ? 'closing' : inst.doc.status}: only open instances can be renamed`);
-          if (busy(inst.seriesId)) throw new HttpError(409, 'wait for the active run or wake check in this series to finish before renaming');
-          const nowS = nowTree.series[inst.seriesId];
-          if (nowS.single && to !== nowS.name && Object.values(nowTree.series).some(x => x.workspace === nowS.workspace && x.name === to)) throw new HttpError(409, `${to} exists`);
+          validate();
+          if (isMounting(inst.seriesId)) throw new HttpError(409, 'a run or wake check is starting: try again in a moment');
+        },
+        onRenamed: next => {
+          const afterTree = tree(), afterS = afterTree.series[inst.seriesId];
+          if (afterS?.single) {
+            afterS.name = next;
+            saveTree(afterTree);
+          }
         },
       });
-      const afterTree = tree(), afterS = afterTree.series[inst.seriesId];
-      if (afterS.single) {
-        afterS.name = inst.label;
-        saveTree(afterTree);
+      if (run) {
+        inst.append('agent', 'rename', { from, run: run.n });
+      } else {
+        inst.append(by, 'rename', { from });
+        if (active.get(inst.seriesId)?.inst === inst) kick(inst);
       }
-      inst.append(by, 'rename', { from });
     });
-    return send(res, 200, 'ok');
+    return send(res, 200, { ok: true, label: inst.label });
   }
   if (action === 'outcome') {
     // Free-text outcome annotation on a closed instance (optionally anchored to an item/ref and/or linking a sibling `see` instance).
@@ -2136,7 +2144,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const s = t.series[inst.seriesId], words = text.trim().split(/\s+/).slice(0, 6).join(' ').replace(/^\.+/, '').slice(0, 60);
     if (s.single && !under && words && words !== 'AGENTS.md' && !inst.log.some(e => e.op === 'rename' || (e.op === 'comment' && e !== said && isPerson(e) && !e.parent))) {
       await inOrder(inst.seriesId, async () => {
-        if (inst.hole || inst.doc.status !== 'open' || inst.closing || busy(inst.seriesId)) return;
+        if (inst.hole || inst.doc.status !== 'open' || inst.closing || isMounting(inst.seriesId)) return;
         const liveTree = tree(), liveS = liveTree.series[inst.seriesId];
         if (!liveS?.single) return;
         const from = inst.label, base = folderName(words);
@@ -2144,7 +2152,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         try {
           await renameInstance(inst, base, {
             guard: () => {
-              if (inst.doc.status !== 'open' || inst.closing || busy(inst.seriesId)) throw new HttpError(409, 'busy');
+              if (inst.doc.status !== 'open' || inst.closing || isMounting(inst.seriesId)) throw new HttpError(409, 'busy');
               const nowTree = tree(), nowS = nowTree.series[inst.seriesId];
               if (!nowS?.single) throw new HttpError(409, 'no longer a task');
               const nextName = freeName(nowTree, nowS.workspace, base);

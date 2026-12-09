@@ -34,7 +34,7 @@ function setupRoot(t: { after: (fn: () => void) => void }) {
   return root;
 }
 
-test('O(series) sandbox bind mounts: 50 instances across 2 series emit 2 series RO mounts, RO precedes RW, /pylib outside /work, and permanent 0555 .check/working', async t => {
+test('sandbox bind mounts: other reachable series emit 1 series RO mount, own series pins instances for mid-run rename, RO precedes RW, /pylib outside /work, and permanent 0555 .check/working', async t => {
   const root = setupRoot(t);
   saveTree({
     workspaces: { w: { name: 'Finance', owners: [alice], members: [bob] } },
@@ -71,12 +71,14 @@ test('O(series) sandbox bind mounts: 50 instances across 2 series emit 2 series 
   const lease = authority(openInst);
   const v = seriesView('sa', lease, openInst);
 
-  // Only 2 series content mounts in v.ro (no per-instance mounts, no separate .notes mounts).
+  // Other reachable series (sb, 25 instances) uses 1 content mount; own series (sa, 26 instances + .notes)
+  // pins each entry directly onto /work tmpfs so mid-run renames keep /work/Finance/Payroll/<startLabel> intact.
   const workSeriesMounts = v.ro.filter(([, dst]) => !dst.endsWith('/AGENTS.md'));
-  assert.deepEqual(workSeriesMounts, [
-    [join(seriesDir('sa'), 'content'), '/work/Finance/Payroll'],
-    [join(seriesDir('sb'), 'content'), '/work/Finance/Treasury'],
-  ]);
+  const sbMounts = workSeriesMounts.filter(([, dst]) => dst.startsWith('/work/Finance/Treasury'));
+  const saMounts = workSeriesMounts.filter(([, dst]) => dst.startsWith('/work/Finance/Payroll'));
+  assert.deepEqual(sbMounts, [[join(seriesDir('sb'), 'content'), '/work/Finance/Treasury']]);
+  assert.equal(saMounts.length, 27, 'own series mounts .notes plus 26 non-deleted instances');
+  assert.ok(saMounts.some(([src, dst]) => src === openInst.dir && dst === '/work/Finance/Payroll/A-25'));
   // view.names includes all 51 non-deleted instances (including legacy abandoned) and excludes deleted hole.
   assert.equal(Object.keys(v.names).length, 51);
   assert.equal(v.names['/work/Finance/Payroll/A-legacy-abandoned'], legAb.id);
@@ -100,22 +102,26 @@ test('O(series) sandbox bind mounts: 50 instances across 2 series emit 2 series 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--ro-bind' || args[i] === '--bind') pairs.push([args[i], args[i + 1], args[i + 2]]);
   }
-  const workRo = pairs.filter(([op, , dst]) => op === '--ro-bind' && dst.startsWith('/work/') && !dst.endsWith('/AGENTS.md'));
-  assert.equal(workRo.length, 2, 'exactly 2 series --ro-bind mounts under /work for 51 instances');
+  const workRoSb = pairs.filter(([op, , dst]) => op === '--ro-bind' && dst.startsWith('/work/Finance/Treasury'));
+  assert.equal(workRoSb.length, 1, 'exactly 1 series --ro-bind mount for 25 instances in other reachable series');
 
-  const idxPayrollRo = args.indexOf('/work/Finance/Payroll');
+  const idxOwnInstRo = args.indexOf('/work/Finance/Payroll/A-25');
   const idxWorkingRw = args.indexOf(`${v.instance}/working`);
   const idxRemountWork = args.findIndex((a, i) => a === '--remount-ro' && args[i + 1] === '/work');
-  assert.ok(idxPayrollRo > 0 && idxWorkingRw > idxPayrollRo && idxRemountWork > idxWorkingRw,
-    'series --ro-bind precedes own working/session --bind which precedes --remount-ro /work');
+  assert.ok(idxOwnInstRo > 0 && idxWorkingRw > idxOwnInstRo && idxRemountWork > idxWorkingRw,
+    'instance --ro-bind precedes own working/session --bind which precedes --remount-ro /work');
 
   const pylibMount = pairs.find(([, , dst]) => dst === '/pylib');
   assert.deepEqual(pylibMount, ['--bind', join(seriesDir('sa'), '.pylib'), '/pylib']);
   assert.equal(args[args.indexOf('PYTHONPATH') + 1], '/pylib');
   assert.equal(args[args.indexOf('PIP_TARGET') + 1], '/pylib');
 
-  // Missing-target wake-check uses permanent empty 0555 content/.check/working.
+  // Missing-target wake-check uses 2 series content mounts (O(series)) and permanent empty 0555 content/.check/working.
   const checkView = seriesView('sa', lease);
+  assert.deepEqual(checkView.ro.filter(([, dst]) => !dst.endsWith('/AGENTS.md')), [
+    [join(seriesDir('sa'), 'content'), '/work/Finance/Payroll'],
+    [join(seriesDir('sb'), 'content'), '/work/Finance/Treasury'],
+  ]);
   assert.equal(checkView.instance, '/work/Finance/Payroll/.check');
   const checkWorking = join(seriesDir('sa'), 'content', '.check', 'working');
   assert.equal(statSync(checkWorking).mode & 0o777, 0o555);
@@ -371,7 +377,7 @@ test('decoupled close, kind-free outcomes, legacy projection, prompt injection, 
   assert.doesNotMatch(prompt, /Q0b/);
 });
 
-test('rename returns 409 during active run or closing, and active run /outcome enforces same-series and forces see=run.inst.id', async t => {
+test('rename succeeds during active run, returns 409 while closing, and active run /outcome enforces same-series and forces see=run.inst.id', async t => {
   const tmp = mkdtempSync(join(tmpdir(), 'rf-v2-run-guards-')), root = join(tmp, 'data');
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   const out = execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
@@ -432,9 +438,10 @@ test('rename returns 409 during active run or closing, and active run /outcome e
     active.set('s1', r1); byToken.set(r1.token, r1);
     active.set('s2', r2); byToken.set(r2.token, r2);
 
-    // 1) Active run blocks rename on its series with 409.
-    const renBusy = await fetch(base + '/api/instances/' + open1.id + '/rename?as=2026-02-new', { method: 'POST', headers: { cookie } });
-    assert.equal(renBusy.status, 409);
+    // 1) Active run allows mid-run rename (user and own run), while cross-instance agent rename returns 403.
+    const renBusy = await fetch(base + '/api/instances/' + open1.id + '/rename?as=2026-02-mid', { method: 'POST', headers: { cookie } });
+    assert.equal(renBusy.status, 200);
+    assert.equal(open1.label, '2026-02-mid');
 
     // 2) Active run calling /outcome on closed instance of SAME series succeeds and forces see = open1.id.
     async function callAgent(token, path, body) {
@@ -449,6 +456,11 @@ test('rename returns 409 during active run or closing, and active run /outcome e
       await agentHandler(req, res, new URL(path, base)).catch(e => { status = e.status ?? 500; out = e.message; });
       return { status, body: out };
     }
+    const crossRename = await callAgent('tok-s2', '/api/instances/' + open1.id + '/rename?as=hijack', {});
+    assert.equal(crossRename.status, 403);
+    const ownRename = await callAgent('tok-s1', '/api/instances/' + open1.id + '/rename?as=2026-02-agent', {});
+    assert.equal(ownRename.status, 200, ownRename.body);
+    assert.equal(open1.label, '2026-02-agent');
     const okRun = await callAgent('tok-s1', '/api/instances/' + closed1.id + '/outcome', { text: 'superseded by run' });
     assert.equal(okRun.status, 200, okRun.body);
     const lastOut = closed1.log.findLast(e => e.op === 'outcome');

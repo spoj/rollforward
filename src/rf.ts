@@ -31,6 +31,9 @@ rf comment --mine [--json]
   Commits your instance's whole folder as it is now, in your name, to its history: the folder is a repository, which only the
   server commits; read it with git log, show or diff, such as git diff HEAD -- working. Each run's end commits it too, in your
   name, and an approval and closing, in the name of whoever approved or closed.`,
+  rename: `rf rename LABEL
+  Renames your own open instance (and its task name if this is an ungrouped task) to LABEL. Your running sandbox keeps its
+  start-of-run folder path until this run ends; later runs start under the new label.`,
   wake: `rf wake TARGET AT [--label LABEL] [--days DAYS] [--check PATH [--deadline ISO] [--max-stale MIN] [--backstop-hours H]] [TEXT] | rf wake --cancel ID
   Schedules a later run of your own series, with who woke it and TEXT. Execution requires your series owner's autonomous consent;
   otherwise it waits as a request for that owner. TARGET is . for your own instance, or .. for your series to start a new period
@@ -204,6 +207,21 @@ async function settle() {
   return send('POST', 'api/messages', JSON.stringify({ instance, id, how, text, see }));
 }
 
+async function rename() {
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) return usage('rename');
+  const label = args.join(' ').trim();
+  if (!label) return usage('rename');
+  if (!instance) return { ok: false, text: 'rf rename needs RF_INSTANCE' };
+  const r = await send('POST', `${own}/rename?as=${encodeURIComponent(label)}`);
+  if (!r.ok) return r;
+  let finalLabel = label;
+  try {
+    const parsed = JSON.parse(r.text);
+    if (typeof parsed?.label === 'string' && parsed.label) finalLabel = parsed.label;
+  } catch { /* plain text response */ }
+  return { ok: true, text: `renamed to ${finalLabel}` };
+}
+
 let res;
 const replacement = REPLACEMENTS.get(cmd);
 if (replacement) res = { ok: false, text: replacement };
@@ -213,6 +231,7 @@ else if (cmd === 'comment') res = await comment();
 else if (cmd === 'settle') res = await settle();
 else if (cmd === 'wake') res = await wake();
 else if (cmd === 'outcome') res = await outcome();
+else if (cmd === 'rename') res = await rename();
 else if (cmd === 'commit') {
   const words = args[0] === '-m' ? args.slice(1) : args, message = words.join(' ') === '-' ? readFileSync(0, 'utf8') : words.join(' ');
   res = message.trim() ? await send('POST', `${own}/commit`, JSON.stringify({ message })) : usage('commit');

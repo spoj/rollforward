@@ -224,3 +224,31 @@ test('rf wake rejects missing values for flags including --max-stale and --backs
   }
   assert.deepEqual(calls, [], 'no API calls made when a flag value is missing');
 });
+
+test('rf rename calls POST /api/instances/:id/rename?as=... and handles errors and help', async t => {
+  const { calls, run } = await fake(t, [
+    [200, { ok: true, label: '2026-12-10' }],
+    [200, { ok: true, label: '1209 SCS1' }],
+    [409, '2026-12-10 exists'],
+  ]);
+  assert.deepEqual(await run(['rename', '2026-12-10']), { code: 0, stdout: 'renamed to 2026-12-10\n', stderr: '' });
+  assert.deepEqual(await run(['rename', '1209', 'SCS1']), { code: 0, stdout: 'renamed to 1209 SCS1\n', stderr: '' });
+  assert.deepEqual(await run(['rename', '2026-12-10']), { code: 1, stdout: '', stderr: '2026-12-10 exists\n' });
+  const missing = await run(['rename']);
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /^rf rename LABEL/m);
+  const blank = await run(['rename', '   ']);
+  assert.equal(blank.code, 1);
+  assert.match(blank.stderr, /^rf rename LABEL/m);
+  const noInst = await run(['rename', 'New'], '', '');
+  assert.equal(noInst.code, 1);
+  assert.match(noInst.stderr, /RF_INSTANCE/);
+  const help = await run(['help', 'rename']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /^rf rename LABEL/m);
+  assert.deepEqual(calls, [
+    ['POST', `/api/instances/${instance}/rename?as=2026-12-10`],
+    ['POST', `/api/instances/${instance}/rename?as=1209%20SCS1`],
+    ['POST', `/api/instances/${instance}/rename?as=2026-12-10`],
+  ]);
+});

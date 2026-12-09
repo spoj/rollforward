@@ -388,10 +388,10 @@ test("a copy of an instance closed with an act its run never read starts nothing
   assert.ok(!ops(copy).includes('run'));
 });
 
-test("a task's run sees its own series content mount and reachable series mounts, not their packages", () => {
+test("a task's run sees its own series mounts and reachable series mounts, not their packages", () => {
   const v = view(make('s4', 'Lunch'));
   assert.equal(v.instance, '/work/Acme/Lunch/Lunch');
-  assert.deepEqual(v.ro.map(([, at]) => at).filter(at => at.startsWith('/work/Acme/Lunch')), ['/work/Acme/Lunch']);
+  assert.deepEqual(v.ro.map(([, at]) => at).filter(at => at.startsWith('/work/Acme/Lunch')), ['/work/Acme/Lunch/.notes', '/work/Acme/Lunch/Lunch']);
   assert.ok(v.ro.some(([, at]) => at === '/work/Acme/Bank rec') && !v.ro.some(([, at]) => at.endsWith('/.pylib')), "another series' .pylib is its own runs' code");
 });
 
@@ -629,8 +629,8 @@ test("a run's first message includes its series' chronological notes tail, each 
   assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(renderedHuge), 'truncation splits no UTF-16 surrogate pair');
   const earlier = message(oct, 9, [], true, [{ ...hugeNote, seq: 98, text: 'c'.repeat(10_000), files: [] }, { ...hugeNote, text: 'newest', files: [] }]);
   assert.match(earlier, /n98, from .+, "c{2000}… \(truncated; full note in \.\.\/\.notes\/log\.jsonl\)"; n99/, 'an earlier note shows as much as the tail counts it for');
-  const read = view(oct).ro.filter(([, at]) => /Bank rec|Close/.test(at));
-  assert.deepEqual(read, [[join(book, 'content'), '/work/Acme/Bank rec'], [join(tmp, 'series', 's5', 'content'), '/work/Main/Close']], "series content mounts expose each reachable series' .notes/");
+  const read = view(oct).ro.filter(([, at]) => /Bank rec\/\.notes|Close$/.test(at));
+  assert.deepEqual(read, [[join(book, 'content', '.notes'), '/work/Acme/Bank rec/.notes'], [join(tmp, 'series', 's5', 'content'), '/work/Main/Close']], "mounts expose own series' .notes/ and each other reachable series' content/");
 });
 
 test("a note reaches a run going at once, though it starts none: another person's comment, and a note left on its series (never self-steering own notes)", async () => {

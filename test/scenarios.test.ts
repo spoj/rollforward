@@ -488,30 +488,31 @@ test('a series transfer terminates a run whose in-sandbox Pi is frozen with SIGS
   assert.equal((await (await call('GET', `/api/instances/${id}`)).json()).owner.consent, undefined);
 });
 
-test('people rename the series and workspace mid-run (own-series instance rename returns 409 while busy): the run carries on by the names it started with, and the next run has the new ones', async () => {
+test('people rename the instance, series and workspace mid-run: the run carries on by the names it started with, hears the rename steer, and the next run has the new ones', async () => {
   const { id: ws } = await (await call('POST', '/api/workspaces', { name: 'Named' })).json();
   const { id: series } = await (await call('POST', '/api/series', { workspace: ws, name: 'Before', logins: [], autonomous: true })).json();
   scripts.push({ bash: [], report: 'Nothing to roll forward yet.', saw: [] });
   const { id } = await (await call('POST', `/api/series/${series}`, { label: '2026-11' })).json();
   await runs(id, 1);
   const rename = async () => {
-    assert.equal((await call('POST', `/api/instances/${id}/rename?as=November`)).status, 409, 'own-series instance rename blocked while running');
+    assert.equal((await call('POST', `/api/instances/${id}/rename?as=November`)).status, 200, 'own-series instance rename succeeds mid-run');
     for (const [path, body] of [[`/api/series/${series}`, { name: 'After' }], [`/api/workspaces/${ws}`, { name: 'Renamed' }]] as const)
       assert.equal((await call('PUT', path, body)).status, 200, path);
     return 'pwd; cat names.tsv';
   };
-  const during: Script = { bash: [rename, 'rf wake . +1d 2>&1; rf comment . Cited. 2>&1'], report: 'Renamed under me.', saw: [] };
+  const during: Script = { bash: [rename], report: 'Renamed under me.', saw: [] };
+  const steered: Script = { bash: ['pwd; cat names.tsv', 'rf wake . +1d 2>&1; rf comment . Cited. 2>&1'], report: 'Steered after rename.', saw: [] };
   const next: Script = { bash: ['pwd; cat names.tsv'], report: 'New names.', saw: [] };
-  scripts.push(during, next);
+  scripts.push(during, steered, next);
   assert.equal((await call('POST', `/api/instances/${id}/comment`, { text: 'Go.' })).status, 200);
   await runs(id, 2);
-  const [pwd, ...names] = during.saw[0].trim().split('\n');
+  const [pwd, ...names] = steered.saw[0].trim().split('\n');
   assert.deepEqual([pwd, names.filter(l => l.startsWith(id))], ['/work/Named/Before/2026-11', [`${id}\t/work/Named/Before/2026-11`]]);
-  assert.match(during.saw[1], /^set: \. wakes at .*\nsaid c\d+\s*$/);
+  assert.match(steered.prompt!, /Instance November, run 2\..*"op":"rename","from":"2026-11"/s);
+  assert.match(steered.saw[1], /^set: \. wakes at .*\nsaid c\d+\s*$/);
   const git = (...args: string[]) => execFileSync('git', args, { cwd: instDir(id), encoding: 'utf8' });
   await until("run 2's commit", () => git('log', '-1', '--format=%s') === 'Run 2\n');
   assert.ok(git('show', 'HEAD:names.tsv').includes(`${id}\t/work/Named/Before/2026-11\n`), "the run's commit holds the names its changes were written under");
-  assert.equal((await call('POST', `/api/instances/${id}/rename?as=November`)).status, 200, 'instance rename succeeds once run ends');
   assert.equal((await call('POST', `/api/instances/${id}/comment`, { text: 'Again.' })).status, 200);
   await runs(id, 3);
   const [now, ...renamed] = next.saw[0].trim().split('\n');

@@ -20,7 +20,7 @@ import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
-import { appendMessage, messagesAt, syncNotes, visibleInstanceFiles } from './message-store.ts';
+import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
 import { redactAuditTarget, scrubText } from './redact.ts';
 
 // What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
@@ -57,6 +57,37 @@ export const isRetiring = (instId: string): boolean => [...retiring].some(a => a
 type Check = { id: string; wake: Wake; seriesId: string; label?: string; inst?: Instance; authority: Authority; token: string; cancel: AbortController; signal?: AbortSignal; view?: View; indexes?: Snapshot; indexCut?: AbortController; ended?: Promise<void> };
 const checking = new Map<string, Check>();
 export const busy = (series: string) => active.has(series) || checking.has(series);
+// Brief pre-spawn mount setup guard: covers only the window where a run or wake-check snapshots host folder paths
+// before bwrap finishes binding them (not the full duration of an active Pi run).
+const mounting = new Map<string, Promise<void>>();
+export const isMounting = (seriesId: string): boolean => mounting.has(seriesId);
+export async function waitForMount(seriesId: string, timeoutMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (mounting.has(seriesId)) {
+    const p = mounting.get(seriesId)!;
+    const left = deadline - Date.now();
+    if (left <= 0) return false;
+    let timer: NodeJS.Timeout | undefined;
+    const hit = await Promise.race([
+      p.then(() => false),
+      new Promise<boolean>(ok => { timer = setTimeout(() => ok(true), left); timer.unref(); }),
+    ]);
+    clearTimeout(timer);
+    if (hit) return false;
+  }
+  return true;
+}
+function beginMount(seriesId: string): () => void {
+  const d = Promise.withResolvers<void>();
+  mounting.set(seriesId, d.promise);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (mounting.get(seriesId) === d.promise) mounting.delete(seriesId);
+    d.resolve();
+  };
+}
 
 function sees(i: Instance, t = treeView()) {
   const r = ownerOf(i), owner = asPerson(r.by);
@@ -290,9 +321,14 @@ export function reach(t: Tree, seriesId: string): string[] {
 export const named = (t: Tree, seriesId: string) => `${t.workspaces[t.series[seriesId].workspace].name}/${t.series[seriesId].name}`;
 export const archived = (t: Tree, seriesId: string) => !!(t.series[seriesId].archived || t.workspaces[t.series[seriesId].workspace].archived);
 
-// The run's view of the data, by name, built when it starts: 1 read-only bind mount per reachable series
-// (`series/<sid>/content` -> `/work/<workspace>/<series>`), exposing every non-deleted instance (`<label>/`),
-// `.notes/` and `.check/working/`; plus company and workspace `AGENTS.md` files and the runner's connection env.
+// The run's view of the data, by name, built when it starts:
+// - 1 read-only bind mount per other reachable series (`series/<sid>/content` -> `/work/<workspace>/<series>`),
+//   exposing every non-deleted instance (`<label>/`) and `.notes/`.
+// - For the own series when running an instance (`cwdInst`), each non-deleted instance and `.notes/` are
+//   bind-mounted directly onto the `/work` tmpfs so renaming an open instance on the host mid-run keeps its
+//   start-of-run sandbox path (`/work/<workspace>/<series>/<startLabel>`, `working/`, `session/`) attached to its
+//   inode while host-side reads and commits follow `inst.dir` dynamically.
+// - For a missing-target wake-check (`!cwdInst`), the own series also uses 1 `content/` mount (`.check` never renames).
 export function view(inst: Instance, lease = authority(inst)): View {
   return seriesView(inst.seriesId, lease, inst);
 }
@@ -311,7 +347,18 @@ export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instanc
   const agents = [...new Set(series.map(id => t.series[id].workspace))]
     .map(w => [agentsFile(w), `/work/${t.workspaces[w].name}/AGENTS.md`] as [string, string])
     .filter(([p]) => hasText(p));
-  const seriesMounts = series.map(id => [join(seriesDir(id), 'content'), at(id)] as [string, string]);
+  let seriesMounts: [string, string][];
+  if (cwdInst) {
+    const ownDir = seriesDir(seriesId), ownAt = at(seriesId), ownNotes = notesDir(ownDir);
+    if (existsSync(ownDir) && !existsSync(ownNotes)) mkdirSync(ownNotes, { recursive: true });
+    seriesMounts = [
+      ...(existsSync(ownNotes) ? [[ownNotes, `${ownAt}/.notes`] as [string, string]] : []),
+      ...instances(seriesId).filter(i => !i.hole).map(i => [i.dir, `${ownAt}/${i.label}`] as [string, string]),
+      ...series.slice(1).map(id => [join(seriesDir(id), 'content'), at(id)] as [string, string]),
+    ];
+  } else {
+    seriesMounts = series.map(id => [join(seriesDir(id), 'content'), at(id)] as [string, string]);
+  }
   const target = cwdInst ? `${at(seriesId)}/${cwdInst.label}` : `${at(seriesId)}/.check`;
   const ro: [string, string][] = [...(hasText(agentsFile()) ? [[agentsFile(), '/work/AGENTS.md'] as [string, string]] : []), ...agents, ...seriesMounts];
   return {
@@ -442,24 +489,31 @@ async function begin(inst: Instance, tried: Set<Instance>) {
   if (full()) { queuedWhyMap.set(inst.id, fullWhy()); waiting.add(inst); return; }
   // Losing workspace visibility never chooses a replacement owner.
   if (!sees(inst)) return bail(inst, tried);
-  const n = inst.log.filter(e => e.op === 'run').length + 1;
-  const entries = inst.log.filter(e => e.seq > seen && (e.by !== 'agent' || e.note)), left = seriesConversation(series).notes;
-  const local = new Set(left.filter(e => e.anchor?.inst === inst.id).map(e => e.seq));
-  const work = view(inst, lease);
-  const tail = seriesNotesTail(left);
-  const text = message(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, inst.id)], lease, work.names, tail.omitted);
-  // Authority and carried code are captured before the process starts.
-  // The versions live as its Pi starts, which it uses to its end.
-  const live = skills().map(s => ({ ...s, dir: realpathSync(s.dir) }));
-  const a: Active = {
-    inst, n, runner: lease.owner, authority: lease, token: randomUUID(), view: work, workspace: lease.workspace,
-    sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map([[text, entries.at(-1)!.seq]]), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
-    process: processOf(inst), thread: pending(inst, seen)[0]?.thread as string | undefined,
-  };
-  a.live = () => !a.stopped && active.get(series) === a;
-  active.set(series, a);
-  byToken.set(a.token, a);
-  starting.delete(inst.id);
+  const endMount = beginMount(series);
+  let a: Active, n: number, text: string, live: { id: string; dir: string }[];
+  try {
+    n = inst.log.filter(e => e.op === 'run').length + 1;
+    const entries = inst.log.filter(e => e.seq > seen && (e.by !== 'agent' || e.note)), left = seriesConversation(series).notes;
+    const local = new Set(left.filter(e => e.anchor?.inst === inst.id).map(e => e.seq));
+    const work = view(inst, lease);
+    const tail = seriesNotesTail(left);
+    text = message(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, inst.id)], lease, work.names, tail.omitted);
+    // Authority and carried code are captured before the process starts.
+    // The versions live as its Pi starts, which it uses to its end.
+    live = skills().map(s => ({ ...s, dir: realpathSync(s.dir) }));
+    a = {
+      inst, n, runner: lease.owner, authority: lease, token: randomUUID(), view: work, workspace: lease.workspace,
+      sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map([[text, entries.at(-1)!.seq]]), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
+      process: processOf(inst), thread: pending(inst, seen)[0]?.thread as string | undefined,
+    };
+    a.live = () => !a.stopped && active.get(series) === a;
+    active.set(series, a);
+    byToken.set(a.token, a);
+    starting.delete(inst.id);
+  } catch (err) {
+    endMount();
+    throw err;
+  }
   let settled: Promise<TurnEnd>, loggedRun = false;
   try {
     // Whose OpenRouter key it starts with, its runner's own or the server's (connections.ts), never the key.
@@ -486,15 +540,22 @@ async function begin(inst: Instance, tried: Set<Instance>) {
     started.push(Date.now());
     started.splice(0, started.length - MAX_RUNS);
     a.ready = startRun({ token: a.token, id: inst.id, n, view: a.view, skills: live, onEvent: e => byToken.has(a.token) && heard(byToken.get(a.token)!, e) });
-    a.run = await a.ready;
+    try {
+      a.run = await a.ready;
+    } finally {
+      endMount();
+    }
     // Cut as it started (leases(), remove(), stop()).
     if (a.stopped) return;
     ({ settled } = await a.run.turn(text));
     if (a.stopped) return;
   } catch (err) {
+    endMount();
     if (loggedRun) await finishRun(a, true, String(err));
     else { active.delete(series); byToken.delete(a.token); bail(inst, tried); if (waiting.size) startWaiting(); throw err; }
     return;
+  } finally {
+    endMount();
   }
   flush(a);
   a.timer = setTimeout(() => { finishRun(a, true, 'time limit').catch(e => console.error(`run ${n} of ${inst.id} failed to end`, e)); }, LIMIT_MS);
@@ -1121,6 +1182,7 @@ async function checkWake(c: Check, from: string) {
     if (Date.now() >= expires || !currentCheck(c) || (c.indexes && !c.indexes.valid())) throw new HttpError(409, 'the check can no longer run');
   };
   let result: Awaited<ReturnType<typeof runWakeCheck>> | undefined, failure = '', retryAgainstTarget = false;
+  let endMount = () => {};
   try {
     // The wake stays pending until decided, including across a restart. A slow confirmation or cache copy cannot hold its budget.
     const aborted = Promise.withResolvers<never>(), listen = addAbortListener(signal, () => aborted.reject(signal.reason));
@@ -1130,6 +1192,7 @@ async function checkWake(c: Check, from: string) {
         checkpoint();
         await confirm(lease.owner, checkpoint, signal);
         checkpoint();
+        endMount = beginMount(seriesId);
         const author = wake.inst ? (() => { try { const a = instance(wake.inst); return !a.hole && a.seriesId === seriesId ? a : undefined; } catch { return undefined; } })() : undefined;
         const candidates: (Instance | undefined)[] = inst
           ? [inst, author, closedBefore(inst).at(-1)]
@@ -1167,6 +1230,7 @@ async function checkWake(c: Check, from: string) {
         return script;
       })(), aborted.promise]);
     } catch (e) {
+      endMount();
       failure = e instanceof Error && /stale/i.test(e.message) ? 'index cache is stale' : 'could not prepare the read-only check';
     } finally {
       listen[Symbol.dispose]();
@@ -1176,6 +1240,9 @@ async function checkWake(c: Check, from: string) {
       const live = skills().map(s => ({ id: s.id, dir: realpathSync(s.dir) }));
       try { result = await runWakeCheck({ token, id: inst?.id ?? '', view: c.view!, skills: live, script, signal, checkpoint }); }
       catch (e) { failure = (e as Error).message; }
+      finally { endMount(); }
+    } else {
+      endMount();
     }
     const w = wakes(), at = Date.now(), now = new Date(at).toISOString();
     const liveWake = w.pending[id];
@@ -1233,6 +1300,7 @@ async function checkWake(c: Check, from: string) {
     }
     saveWakes(w);
   } finally {
+    endMount();
     checking.delete(seriesId);
     rmSync(runDir, { recursive: true, force: true });
     if (!stopping) {
