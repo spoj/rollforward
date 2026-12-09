@@ -170,7 +170,8 @@ test('real bwrap sandbox: agent invokes rf rename mid-run, keeps writing working
 
   // Final git commit in the renamed folder holds files written both before and after rename plus session transcript.
   const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
-  await until("run 1's commit", () => git('log', '-1', '--format=%s') === 'Run 1\n');
+  const headSubject = () => { try { return execFileSync('git', ['log', '-1', '--format=%s'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return ''; } };
+  await until("run 1's commit", () => headSubject() === 'Run 1\n');
   assert.equal(git('show', 'HEAD:working/before.txt'), 'before\n');
   assert.equal(git('show', 'HEAD:working/after.txt'), 'after\n');
   assert.equal(git('show', 'HEAD:working/via-env.txt'), 'env\n');
@@ -218,7 +219,8 @@ test('user mid-run rename succeeds, steers active run cleanly, commits to new fo
   const dir = instDir(instId);
   assert.equal(dir, join(root, 'series', series, 'content', '2026-12-11'));
   const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
-  await until("user mid-run commit", () => git('log', '-1', '--format=%s') === 'Run 1\n');
+  const headSubject = () => { try { return execFileSync('git', ['log', '-1', '--format=%s'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return ''; } };
+  await until("user mid-run commit", () => headSubject() === 'Run 1\n');
   assert.equal(git('show', 'HEAD:working/step1.txt'), 'step1\n');
   assert.equal(git('show', 'HEAD:working/post-steer.txt'), 'post-steer\n');
 
@@ -263,7 +265,8 @@ test('single-instance task mid-run rf rename updates both instance label and ser
   const dir = instDir(instId);
   assert.equal(dir, join(root, 'series', sid, 'content', '1209 SCS1'));
   const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
-  await until('task commit', () => git('log', '-1', '--format=%s') === 'Run 1\n');
+  const headSubject = () => { try { return execFileSync('git', ['log', '-1', '--format=%s'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return ''; } };
+  await until('task commit', () => headSubject() === 'Run 1\n');
   assert.equal(git('show', 'HEAD:working/summary.txt'), 'task output\n');
 
   // Owner's first root comment after agent rename must NOT clobber the name the agent set.
