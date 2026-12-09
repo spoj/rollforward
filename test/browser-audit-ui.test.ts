@@ -286,6 +286,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
 
   // Text filter narrows results live
   await page.locator('#ba-q').fill('P0411_W0411A');
+  await page.waitForFunction(() => document.querySelectorAll('#ba-list .ba-card').length === 1);
   assert.equal(await page.locator('#ba-list .ba-card').count(), 1);
 
   // Close modal, switch back to Conversation tab, and verify verbatim HTML-escaped execpolicy scopes render on proposal cards!

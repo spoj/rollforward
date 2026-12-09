@@ -185,7 +185,7 @@ async function api(path, opts) {
   try { return JSON.parse(t); } catch { return t; }
 }
 const writeMessage = body => api('/api/messages', { method: 'POST', body: JSON.stringify(body) });
-addEventListener('unhandledrejection', e => toast(e.reason?.message ?? String(e.reason)));
+addEventListener('unhandledrejection', e => { if (e.reason?.name === 'AbortError') return; toast(e.reason?.message ?? String(e.reason)); });
 
 // The page's address is #/ID, of an instance, a series or a workspace, or #/ID/cN, at a comment of an instance; cur holds the tree's
 // entries for them.
@@ -202,9 +202,42 @@ const steers = () => data?.owner.by === me.email || !!cur?.w.manage;
 
 // Newest activity first, as in a chat: an instance's latest log entry, now while it runs; a series' newest instance's, and a
 // workspace's newest series'. A series' instances keep their labels' order.
-const recent = i => i.running ? new Date().toISOString() : i.active, newest = xs => xs.reduce((m, x) => x > m ? x : m, '');
-const sAct = s => newest(s.instances.map(recent)), wAct = w => newest(w.series.map(sAct)), byAct = f => (a, b) => (f(b) > f(a)) - (f(b) < f(a));
-const sorted = (xs, act, name) => [...xs].sort(localStorage.order === 'name' ? (x, y) => name(x).localeCompare(name(y), undefined, { numeric: true }) : byAct(act));
+const recent = (i, now = new Date().toISOString()) => i.running ? now : i.active;
+const sAct = s => {
+  let m = '', now;
+  for (const i of s.instances) {
+    const a = i.running ? (now ??= new Date().toISOString()) : i.active;
+    if (a > m) m = a;
+  }
+  return m;
+};
+const wAct = w => {
+  let m = '';
+  for (const s of w.series) {
+    const a = sAct(s);
+    if (a > m) m = a;
+  }
+  return m;
+};
+const byAct = f => (a, b) => (f(b) > f(a)) - (f(b) < f(a));
+const byKeyDesc = (a, b) => (b.k > a.k) - (b.k < a.k);
+function sorted(xs, act, name) {
+  if (localStorage.order === 'name') return xs.map(x => ({ x, k: name(x) })).sort((a, b) => a.k.localeCompare(b.k, undefined, { numeric: true })).map(e => e.x);
+  return xs.map(x => ({ x, k: act(x) })).sort(byKeyDesc).map(e => e.x);
+}
+function debounceInput(ms, fn) {
+  let t = null;
+  return ev => {
+    clearTimeout(t);
+    if (ev.target.value === '') return fn(ev);
+    t = setTimeout(() => { t = null; fn(ev); }, ms);
+  };
+}
+async function withBusyLabel(el, label, fn) {
+  const orig = el.textContent;
+  el.textContent = label;
+  try { return await fn(); } finally { el.textContent = orig; }
+}
 // How long ago, compactly, as a row's last activity: now, 5m, 3h, 2d, 7w.
 const initials = name => {
   const w = name.replace(/^v-/i, '').match(/\p{L}+/gu);
@@ -232,14 +265,14 @@ async function readLogins() {
   const n = ++loginReads;
   return { n, logins: await api('/logins') };
 }
-function applyLogins({ n, logins }) {
+function applyLogins({ n, logins }, { render = true } = {}) {
   if (n > loginApplied) {
     loginApplied = n;
     myLogins = logins;
     expired = logins.filter(l => l.expired);
     if (pv?.settings?.logins) pv.settings.logins = logins;
     if (pv?.back?.settings?.logins) pv.back.settings.logins = logins;
-    renderLog();
+    if (render) renderLog();
   }
   return myLogins;
 }
@@ -247,24 +280,70 @@ function applyLogins({ n, logins }) {
 // What the open instance's data depends on besides its own log: its workspace, its series and its row, your logins and your role. A
 // tree event that changes none of them keeps the instance as it was, which may be several MB, rather than fetching it again.
 // How many rows the event stream has brought (hear(), below), so a refresh knows which came before it asked.
-let aroundSeen = '', minesSeen = null, heard = 0;
+let aroundSeen = '', minesSeen = null, heard = 0, navAbort = null, auditLoadingPath = '';
 const around = (t, mine, role) => {
   const w = t.find(w => w.id === cur?.w?.id), s = w?.series.find(s => s.id === cur?.s?.id), i = s?.instances.find(i => i.id === cur?.i?.id);
   return JSON.stringify([w && { ...w, series: undefined }, s && { ...s, instances: undefined }, i, mine, role]);
 };
+function findInTree(t, id) {
+  if (!id) return null;
+  for (const w of t) {
+    if (w.id === id) return [w];
+    for (const s of w.series) {
+      if (s.id === id) return [w, s];
+      for (const i of s.instances) if (i.id === id) return [w, s, i];
+    }
+  }
+  return null;
+}
+function resolveTarget(t, found) {
+  const ws = t.filter(w => !w.archived && (w.mine || localStorage.workspaces === 'all' || !t.some(w => w.mine)));
+  let [w, s, i] = found ?? [sorted(ws, wAct, w => w.name)[0]];
+  s ??= w?.series.filter(s => !s.archived).sort(byAct(sAct))[0];
+  i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
+  return { w, s, i };
+}
+function syncSidebarHighlight(target) {
+  for (const el of $('#tree').querySelectorAll('.row.on')) el.classList.remove('on');
+  if (target.w) $(`#tree .row.ws:has(> a[href="#/${CSS.escape(target.w.id)}"])`)?.classList.add('on');
+  if (target.s && !target.s.single) $(`#tree .row.ser:has(> a[href="#/${CSS.escape(target.s.id)}"])`)?.classList.add('on');
+  if (target.i) {
+    const row = $(`#tree a.row.inst[href="#/${CSS.escape(target.i.id)}"]`);
+    if (row) {
+      row.classList.add('on');
+      row.querySelector('.nm.b')?.classList.remove('b');
+      row.querySelector('.dot.u')?.remove();
+    }
+  }
+}
+function setNavLoading(on) {
+  const bar = $('#bar');
+  if (!bar) return;
+  bar.classList.toggle('loading', on);
+  if (on) {
+    const head = bar.querySelector('.bar-head');
+    if (head && !head.querySelector('.nav-spin')) {
+      head.insertAdjacentHTML('beforeend', '<span class="nav-spin spin" role="status" aria-label="Loading"></span>');
+      drawn.delete(bar);
+    }
+  } else {
+    const sp = bar.querySelector('.nav-spin');
+    if (sp) { sp.remove(); drawn.delete(bar); }
+  }
+}
 // It's passed as a callback too, as .then(refresh), so only { keepOpen: true } keeps the open instance.
 function refresh(how) {
+  navAbort?.abort();
+  navAbort = null;
+  setNavLoading(false);
   const keepOpen = how?.keepOpen === true, n = ++refreshes, asked = heard;
   fullRefreshes++;
   const p = (async () => {
     try {
-      const [t, mine, who] = await Promise.all([api('/api'), readLogins(), api('/me')]);
-      const [id, at] = location.hash.slice(2).split('/'), all = t.flatMap(w => [[w], ...w.series.flatMap(s => [[w, s], ...s.instances.map(i => [w, s, i])])]), found = all.find(e => e.at(-1).id === id);
+      const [t, mine, who] = await Promise.all([api('/api'), how?.mine ? Promise.resolve(how.mine) : readLogins(), api('/me')]);
+      const [id, at] = location.hash.slice(2).split('/'), found = findInTree(t, id);
       // An address that names nothing here opens the sidebar's first workspace, and then names what it shows.
-      const ws = t.filter(w => !w.archived && (w.mine || localStorage.workspaces === 'all' || !t.some(w => w.mine)));
-      let [w, s, i] = found ?? [sorted(ws, wAct, w => w.name)[0]];
-      s ??= w?.series.filter(s => !s.archived).sort(byAct(sAct))[0];
-      i ??= s?.instances.find(i => i.status === 'open') ?? s?.instances.at(-1);
+      const { w, s, i } = resolveTarget(t, found);
       const path = i ? `/api/instances/${i.id}` : '', now = around(t, mine.logins, who.role);
       const kept = keepOpen && data && path === shown && i?.id === cur?.i?.id && now === aroundSeen;
       const [d, st] = kept ? [data, null] : path ? await fetchInstance(path) : [null, null];
@@ -274,13 +353,13 @@ function refresh(how) {
           if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
         }
         [tree, me] = [t, who];
-        applyLogins(mine);
+        applyLogins(mine, { render: false });
         land(w && { w, s, i }, path, d, st);
         for (const [id, [at]] of carriedRows) if (at <= asked) carriedRows.delete(id);
         minesSeen = mine.logins;
         aroundSeen = around(t, mine.logins, who.role);
         if (at && i) showComment(+at.slice(1));
-        if (pv?.settings?.kind === 'logins') {
+        if (!how?.skipLoginsPatch && pv?.settings?.kind === 'logins') {
           const curPv = pv, [sites, grants] = await Promise.all([api('/logins/sites'), api('/grants')]);
           if (pv === curPv && n === refreshes) {
             Object.assign(curPv.settings, { sites, grants });
@@ -295,6 +374,91 @@ function refresh(how) {
   })();
   latestRefresh = p;
   return p;
+}
+
+// Fast 1-round-trip navigation when the hash target is already in the in-memory tree; falls back to full refresh() otherwise.
+function navigateToHash() {
+  navAbort?.abort();
+  navAbort = null;
+  const [id, at] = location.hash.slice(2).split('/');
+  const found = tree.length && me ? findInTree(tree, id) : null;
+  if (!found) return refresh();
+  const { w, s, i } = resolveTarget(tree, found);
+  const path = i ? `/api/instances/${i.id}` : '';
+  const n = ++refreshes;
+  syncSidebarHighlight({ w, s, i });
+  if (!path) {
+    setNavLoading(false);
+    if ((!found?.[2] || at) && w) {
+      const nextHash = `#/${(s ?? w).id}`;
+      if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
+    }
+    land(w && { w, s, i }, '', null, null);
+    aroundSeen = around(tree, minesSeen ?? myLogins, me.role);
+    return latestRefresh = Promise.resolve();
+  }
+  const ctrl = navAbort = new AbortController();
+  setNavLoading(true);
+  const p = (async () => {
+    try {
+      const [d, st] = await fetchInstance(path, ctrl.signal);
+      if (n !== refreshes) return;
+      if ((!found?.[2] || at) && w) {
+        const nextHash = `#/${(i ?? s ?? w).id}`;
+        if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
+      }
+      setNavLoading(false);
+      if (d?.summary && i) applyInstanceSummary(s, i, d.summary);
+      land(w && { w, s, i }, path, d, st);
+      aroundSeen = around(tree, minesSeen ?? myLogins, me.role);
+      if (at && i) showComment(+at.slice(1));
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      if (err?.cause === 404 && n === refreshes) return refresh();
+      throw err;
+    } finally {
+      if (navAbort === ctrl) navAbort = null;
+      if (n === refreshes) setNavLoading(false);
+    }
+  })();
+  latestRefresh = p;
+  return p;
+}
+
+function applyInstanceSummary(s, i, row) {
+  if (!row || !i) return;
+  const { seriesNotes, ...sum } = row;
+  const renamed = sum.label && sum.label !== i.label;
+  Object.assign(i, sum);
+  if (renamed && s?.single) s.name = sum.label;
+  if (seriesNotes && s) Object.assign(s, seriesNotes);
+  labelOf.tree = null;
+}
+
+// Single-instance refresh: fetches only the active instance (+ trace if Audit is open) in 1 round-trip.
+async function refreshCurrent(targetPath = shown) {
+  if (!cur?.i || !targetPath || shown !== targetPath) return;
+  const id = cur.i.id, n = refreshes;
+  const [d, st] = await fetchInstance(targetPath);
+  if (n !== refreshes || shown !== targetPath || cur?.i?.id !== id) return;
+  if (d?.summary) applyInstanceSummary(cur.s, cur.i, d.summary);
+  land(cur, targetPath, d, st);
+  if (minesSeen && me) aroundSeen = around(tree, minesSeen, me.role);
+}
+
+function applySummaryRow(row) {
+  const { seriesNotes, ...sum } = row;
+  for (const w of tree) for (const s of w.series) {
+    const i = s.instances.find(x => x.id === sum.id);
+    if (!i) continue;
+    Object.assign(i, sum);
+    if (seriesNotes) Object.assign(s, seriesNotes);
+    labelOf.tree = null;
+    if (minesSeen && me && cur?.i?.id === sum.id) aroundSeen = around(tree, minesSeen, me.role);
+    renderAround(new Set([s.id]));
+    return true;
+  }
+  return false;
 }
 
 function unfoldPost(seq) {
@@ -359,10 +523,15 @@ function renderAround(series) {
   if (pv?.settings?.kind === 'waiting') renderPv();
 }
 
-// An instance's data, and its trace while the audit shows and the trace may have moved.
-async function fetchInstance(path) {
-  const d = await api(path), key = `${path}:${d.log.length}`;
-  return [d, ui.audit && (d.run || key !== linesKey) ? [await api(path + '/trace'), key] : null];
+// An instance's data, and its trace in parallel while the audit shows.
+async function fetchInstance(path, signal) {
+  const opts = signal ? { signal } : undefined;
+  if (ui.audit) {
+    const [d, tr] = await Promise.all([api(path, opts), api(path + '/trace', opts)]);
+    return [d, [tr, `${path}:${d.log.length}`]];
+  }
+  const d = await api(path, opts);
+  return [d, null];
 }
 
 let checkDelete = null;
@@ -497,13 +666,13 @@ function renderSide() {
   const chev = id => `<button class="chev" data-act="expand" data-id="${id}">${shut(id) ? '\u25B8' : '\u25BE'}</button>`;
   const closedToggle = (id, n) => `<button class="quiet closed" data-act="toggle-closed" data-id="${id}">${isClosedOpen(id) ? `${ICON.up}Hide` : `${ICON.down}Show`} closed<span class="tally">${n}</span></button>`;
   const row = i => {
-    const nextW = i.wakes.find(k => !k.paused), allPausedW = !nextW && i.wakes.length > 0;
+    const ws = i.wakes ?? [], nextW = ws.find(k => !k.paused), allPausedW = !nextW && ws.length > 0;
     const st = i.queued ? '\u29D7 queued' : i.asks.length ? `<span class="cnt" title="${i.asks.length} to answer">${i.asks.length}</span>` : nextW ? `<span title="${when(nextW.at)}">wakes ${soon(nextW.at)}</span>` : allPausedW ? '<span title="Schedule paused">paused</span>' : i.status === 'open' ? ''
       : i.deleted ? `<span title="Deleted by ${esc(nameOf(i.deleted.by))} ${when(i.deleted.at)}">deleted</span>`
       : i.outcomes > 0 ? `<span class="corr" title="Read with ${plural(i.outcomes, 'outcome')}">outcome</span>` : i.status;
     return `<a class="row inst ${i.status} ${cur?.i?.id === i.id ? 'on' : ''}" href="#/${i.id}" title="${esc(i.label)}"><span class="nm ${i.unread ? 'b' : ''}"><span class="l">${esc(i.label)}</span>${!i.owner ? '<span class="who" title="No series owner selected">?</span>' : i.owner === me.email || i.deleted ? '' : `<span class="who" title="${esc(nameOf(i.owner))} owns the series">${esc(initials(me.names[i.owner] ?? i.owner))}</span>`}${i.unread && !i.asks.length ? '<span class="dot u"></span>' : ''}</span><span class="n">${st}${i.notes ? ` <span class="note-count">${esc(plural(i.notes, 'note'))}</span>` : ''}</span>${age(i.active, i.running)}</a>`;
   };
-  const { count: waits, actionable, fyi } = waiting();
+  const { count: waits, actionable, fyi } = waitingCounts();
   let h = waits ? `<div class="row waits"><a class="nm" data-act="waiting">Waiting on you${actionable ? `<span class="q" title="${esc(plural(actionable, 'action'))}"> ${actionable}</span>` : ''}${fyi ? `<span class="fyi" title="${esc(plural(fyi, 'FYI'))}">${actionable ? ' \u00b7 ' : ' '}${fyi}</span>` : ''}</a></div>` : '';
   let shown = 0;
   for (const w of sorted(side, wAct, w => w.name)) {
@@ -769,7 +938,7 @@ function renderPanes() {
     const count = all.length ? `${q ? shown.length : all.filter(i => i.file).length} of ${all.length}` : '';
     return `<div class="ph"><h2>${title}</h2><span class="c">${count}</span>${exec && pane ? `<button class="btn" data-act="add" data-pane="${pane}">${ICON.files}Add files</button>` : ''}</div>`;
   };
-  const adding = pane => uploads.filter(u => u.pane === pane && u.path === instPath()).map(u => `<div class="tile ghost"><div class="ext"><span>UPLOADING</span></div><div class="fn">${esc(u.f.name)}</div><div class="prog"><i style="width:${u.pct}%"></i></div></div>`).join('');
+  const adding = pane => uploads.filter(u => u.pane === pane && u.path === instPath()).map(u => `<div class="tile ghost" data-upload="${u.id}"><div class="ext"><span>UPLOADING</span></div><div class="fn">${esc(u.f.name)}</div><div class="prog"><i style="width:${u.pct}%"></i></div></div>`).join('');
   const files = new Set(items.filter(i => i.file).map(i => fileUrl(i.file))), also = new Map();
   for (const t of threads) for (const p of t.posts) for (const f of p.by === 'agent' ? p.files ?? [] : []) {
     const url = fileUrl(f);
@@ -1022,15 +1191,19 @@ function renderLog(force = false) {
 function renderAudit() {
   $('#audit').hidden = !(ui.audit && data);
   if ($('#audit').hidden) return;
+  const runs = data.log.filter(e => e.op === 'run').length, cost = data.log.reduce((t, e) => t + (e.op === 'done' ? e.cost : 0), 0) + (data.run?.cost ?? 0);
+  const est = data.log.some(e => e.op === 'done' && e.estimated) || data.run?.estimated;
+  if (cur?.i && auditLoadingPath === instPath()) {
+    put($('#audit'), `<div class="sub">${plural(runs, 'run')}, ${usd(cost, est)}</div><div class="empty" role="status"><span class="spin"></span> Loading…</div>`);
+    return;
+  }
   publishedV2 = new Set(data.log.filter(x => x.op === 'browser' && !x.action && x.sessionId).map(x => x.sessionId));
   const res = s => s.result === undefined ? (data.run ? '<span class="spin"></span>' : 'no result') : s.error ? `<span class="bad">${esc(firstLine(s.result) || 'failed')}</span>`
     : s.kind === 'read' ? `${s.lines} lines` : firstLine(s.result) ? esc(firstLine(s.result)) + (s.lines > 1 ? ` +${s.lines - 1} lines` : '') : 'no output';
   const trace = cur?.i && linesKey.startsWith(`${instPath()}:`) ? lines : [];
-  const steps = trace.filter(s => s.kind !== 'user').map(s => ({ at: s.at, html: s.kind === 'say' ? `${actor('agent', s.at)} said ${inlineMd(firstLine(s.text).replace(/^#+\s+/, ''))}`
+  const steps = trace.filter(s => s.kind !== 'user').map(s => ({ at: s.at, ts: Date.parse(s.at), html: s.kind === 'say' ? `${actor('agent', s.at)} said ${inlineMd(firstLine(s.text).replace(/^#+\s+/, ''))}`
     : `<b>${VERB[s.kind] ?? esc(s.kind)}</b> <code>${esc(firstLine(s.kind === 'bash' ? s.text : s.text.split(`/${cur.s.name}/`).pop()))}</code> \u23BF ${res(s)}` }));
-  const rows = [...data.log.map(e => ({ at: e.at, html: logText(e) })), ...steps].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
-  const runs = data.log.filter(e => e.op === 'run').length, cost = data.log.reduce((t, e) => t + (e.op === 'done' ? e.cost : 0), 0) + (data.run?.cost ?? 0);
-  const est = data.log.some(e => e.op === 'done' && e.estimated) || data.run?.estimated;
+  const rows = [...data.log.map(e => ({ at: e.at, ts: Date.parse(e.at), html: logText(e) })), ...steps].sort((a, b) => a.ts - b.ts);
   put($('#audit'), `<div class="sub">${plural(runs, 'run')}, ${usd(cost, est)}</div>` + rows.map(r => `<div class="e"><span class="tm" title="${esc(fullWhen(r.at))}">${shortWhen(r.at)}</span><div>${r.html}</div></div>`).join(''));
   if ($('#log').dataset.end !== 'no') $('#log').scrollTop = $('#log').scrollHeight;
 }
@@ -1056,15 +1229,27 @@ function renderPlayer() {
 // The audit shows with the session's steps, fetched for it.
 async function toggleAudit() {
   ui.audit = !ui.audit;
+  $('#log').dataset.end = 'yes';
   if (ui.audit) {
     const p = instPath();
-    const t = await api(p + '/trace');
-    if (!ui.audit || !cur?.i || instPath() !== p) return;
-    [lines, linesKey] = [t, `${p}:${data.log.length}`];
+    auditLoadingPath = p;
+    renderLog();
+    renderAudit();
+    try {
+      const t = await api(p + '/trace');
+      if (!ui.audit || !cur?.i || instPath() !== p) return;
+      [lines, linesKey] = [t, `${p}:${data.log.length}`];
+    } finally {
+      if (auditLoadingPath === p) {
+        auditLoadingPath = '';
+        if (ui.audit && cur?.i && instPath() === p) renderAudit();
+      }
+    }
+  } else {
+    auditLoadingPath = '';
+    renderLog();
+    renderAudit();
   }
-  $('#log').dataset.end = 'yes';
-  renderLog();
-  renderAudit();
 }
 
 const VERB = { read: 'Read', bash: 'Ran', edit: 'Edited', write: 'Wrote' };
@@ -1235,10 +1420,10 @@ function threadsOf() {
 
 const place = t => t.item ? `On <a data-act="opencard" data-item="${esc(t.item)}">${esc(data.doc.items.find(i => i.id === t.item)?.name ?? t.item)}</a>${t.ref ? ` at ${esc(t.ref)}` : ''}` : 'On the instance';
 
-function threadHtml(t) {
+function threadHtml(t, folds) {
   const state = t.waits ? ` \u00b7 waits on ${who(t.waits)}` : t.pending ? ' \u00b7 <span class="spin"></span> the agent picks it up next' : '';
   return `<div class="thread ${t.waits ? 'waits' : ''}" data-thread="${esc(t.id)}"><div class="on">${place(t)}${state}</div>`
-    + (logIndex().rulesByThread.get(t.id) ?? []).map(processNote).join('') + postHtml(t, t.posts[0], 0) + '</div>';
+    + (logIndex().rulesByThread.get(t.id) ?? []).map(processNote).join('') + postHtml(t, t.posts[0], 0, false, folds) + '</div>';
 }
 
 function noteChip(state) {
@@ -1437,7 +1622,7 @@ function previewMd(text) {
   return out.join('\n').trimEnd();
 }
 
-function postHtml(t, p, depth, flat = false) {
+function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`folds:${cur.i.id}`] ?? '{}')) {
   const kids = flat ? [] : t.posts.filter(k => k.under === p.seq), open = editable(), off = data.run ? ' disabled title="Available when the run ends"' : '';
   // An ask from before questions and proposals, ask true, may have been either.
   const proposal = p.ask === 'proposal' || p.ask === true, kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
@@ -1455,7 +1640,7 @@ function postHtml(t, p, depth, flat = false) {
   const quote = parent ? `<a class="up" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${parent.seq}">\u21a9 ${who(parent.by)} c${parent.seq}: ${esc(firstLine(parent.text))}</a>` : '';
   const gone = p.withdrawn && `withdrawn: ${esc(p.withdrawn.text)}${p.withdrawn.see ? ` \u00b7 see ${cref(p.withdrawn.see, `c${p.withdrawn.see}`)}` : ''}`;
   if (gone && !ui.withdrawn.has(p.seq)) return `<div class="post withdrawn folded" data-seq="${p.seq}" data-act="withdrawn" title="Show what it said"><span class="fold">\u25B8</span>${gone}${kids.length ? ` \u00b7 ${all(p.seq)} more` : ''}</div>`;
-  if (JSON.parse(localStorage[`folds:${cur.i.id}`] ?? '{}')[p.seq] === end(p)) return `<div class="post folded ${kind} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"><button class="fold" data-act="fold" data-seq="${p.seq}" title="Expand">\u25B8</button>${head}${timeHtml(p.at)}${chip}</span> ${esc(firstLine(p.text))}${kids.length ? `<span class="tm"> \u00b7 ${all(p.seq)} more</span>` : ''}</div>`;
+  if (folds[p.seq] === end(p)) return `<div class="post folded ${kind} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"><button class="fold" data-act="fold" data-seq="${p.seq}" title="Expand">\u25B8</button>${head}${timeHtml(p.at)}${chip}</span> ${esc(firstLine(p.text))}${kids.length ? `<span class="tm"> \u00b7 ${all(p.seq)} more</span>` : ''}</div>`;
   const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' && ownsInst() ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
   const canReply = open && p.op === 'comment' && !proposal && canAnswerAsk(p);
   let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
@@ -1467,7 +1652,7 @@ function postHtml(t, p, depth, flat = false) {
   if (canReply) h += box('reply', '', 'Reply', `<button class="btn" data-act="reply-post" data-seq="${p.seq}">Reply</button>`);
   if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve" data-seq="${p.seq}"${off}>Approve</button>`)
     + box('reject', '', 'What is missing or should change, if you like', `<button class="btn" data-act="reject" data-seq="${p.seq}">Reject</button>`);
-  if (kids.length) h += depth < 3 ? `<div class="kids">${kids.map(k => postHtml(t, k, depth + 1)).join('')}</div>` : `<a class="more" data-act="alone" data-seq="${p.seq}">Continue this thread \u2192 ${all(p.seq)} more</a>`;
+  if (kids.length) h += depth < 3 ? `<div class="kids">${kids.map(k => postHtml(t, k, depth + 1, false, folds)).join('')}</div>` : `<a class="more" data-act="alone" data-seq="${p.seq}">Continue this thread \u2192 ${all(p.seq)} more</a>`;
   return h + '</div>';
 }
 
@@ -1500,6 +1685,7 @@ function runHtml(r, latest) {
 function conversationHtml() {
   const open = editable(), name = id => esc(data.doc.items.find(i => i.id === id)?.name ?? id), mine = data.owner.by === me.email;
   const moved = data.log.findLast(e => e.op === 'move'), ix = logIndex(), runs = ix.runs;
+  const folds = JSON.parse(localStorage[`folds:${cur.i.id}`] ?? '{}');
   let h = moved ? `<div class="sub">Moved ${when(moved.at)} from ${esc(moved.from)} to ${esc(moved.to)}, ${who(moved.accepted_by ?? moved.by)} accepting.</div>` : '';
   const alone = ui.alone && threads.find(t => t.posts.some(p => p.seq === ui.alone));
   if (alone) {
@@ -1507,12 +1693,12 @@ function conversationHtml() {
     const p = alone.posts.find(p => p.seq === ui.alone), up = [];
     for (let a = alone.posts.find(x => x.seq === p.under); a; a = alone.posts.find(x => x.seq === a.under)) up.unshift(a);
     return `<a class="more" data-act="alone">\u2190 Back to the conversation</a><div class="thread"><div class="on">${place(alone)}</div>`
-      + up.map(a => `<a class="up" data-act="alone" data-seq="${a.seq}">${who(a.by)}: ${esc(firstLine(a.text))}</a>`).join('') + postHtml(alone, p, 0) + '</div>';
+      + up.map(a => `<a class="up" data-act="alone" data-seq="${a.seq}">${who(a.by)}: ${esc(firstLine(a.text))}</a>`).join('') + postHtml(alone, p, 0, false, folds) + '</div>';
   }
   const ended = r => ix.doneFirst.get(r.run)?.seq ?? Infinity;
   const entries = ui.timeline
-    ? threads.flatMap(t => t.posts.map((p, i) => [p.seq, `<div class="thread tl ${p.waits ? 'waits' : ''}" data-thread="${esc(t.id)}">${t.item ? `<div class="on">${place(t)}</div>` : ''}${i === 0 ? (ix.rulesByThread.get(t.id) ?? []).map(processNote).join('') : ''}${postHtml(t, p, 0, true)}</div>`]))
-    : threads.map(t => [t.posts[0].seq, threadHtml(t)]);
+    ? threads.flatMap(t => t.posts.map((p, i) => [p.seq, `<div class="thread tl ${p.waits ? 'waits' : ''}" data-thread="${esc(t.id)}">${t.item ? `<div class="on">${place(t)}</div>` : ''}${i === 0 ? (ix.rulesByThread.get(t.id) ?? []).map(processNote).join('') : ''}${postHtml(t, p, 0, true, folds)}</div>`]))
+    : threads.map(t => [t.posts[0].seq, threadHtml(t, folds)]);
   h += [...entries, ...runs.map(r => [ended(r), runHtml(r, r === runs.at(-1))])].sort((a, b) => a[0] - b[0]).map(([, x]) => x).join('');
   const first = mine && !runs.length;
   if (open && mine) h += `<div class="compose"><h3>${draft.on ? `Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}` : 'Comment on the instance'}</h3>`
@@ -1770,7 +1956,7 @@ function renderPv() {
     return;
   }
   const keepCapMs = Date.now() + 7 * 864e5 - 120_000, keepMax = localInput(new Date(keepCapMs));
-  let h = `<div class="pvh"><b>${esc(pv.title)}</b><span class="saved"></span>${pv.sheets && /\.(xlsx|xlsm|xls|csv)$/i.test(pv.was ?? '') ? `<button class="btn ${pv.cmp ? 'sel' : ''}" data-act="compare">${pv.cmp ? `Changes since ${esc(fname(pv.was))}` : 'Compare with previous'}</button>` : ''}${(pv.att ?? pv).doc ? '<button class="btn" data-act="layout">Exact layout</button>' : ''}${pv.download ? `<a class="btn" href="${pv.download}">Download</a>` : ''}${pv.signin ? `<button class="btn primary" data-act="signin-save"${pv.signinExpired || pv.saving ? ' disabled' : ''}>${pv.saving ? 'Saving…' : pv.vpn ? 'Connect' : 'Save login'}</button>` : ''}<button class="btn${pv.signin && !pv.signinExpired ? '' : ' primary'}" data-act="unpv"${pv.saving ? ' disabled' : ''}>${pv.signin && !pv.signinExpired ? 'Cancel' : 'Close'}</button></div>`;
+  let h = `<div class="pvh"><b>${esc(pv.title)}</b><span class="saved"></span>${pv.sheets && /\.(xlsx|xlsm|xls|csv)$/i.test(pv.was ?? '') ? `<button class="btn ${pv.cmp ? 'sel' : ''}" data-act="compare">${pv.cmp ? `Changes since ${esc(fname(pv.was))}` : 'Compare with previous'}</button>` : ''}${(pv.att ?? pv).doc ? `<button class="btn" data-act="layout"${(pv.att ?? pv).layoutLoading ? ' disabled' : ''}>${(pv.att ?? pv).layoutLoading ? 'Rendering layout…' : 'Exact layout'}</button>` : ''}${pv.download ? `<a class="btn" href="${pv.download}">Download</a>` : ''}${pv.signin ? `<button class="btn primary" data-act="signin-save"${pv.signinExpired || pv.saving ? ' disabled' : ''}>${pv.saving ? 'Saving…' : pv.vpn ? 'Connect' : 'Save login'}</button>` : ''}<button class="btn${pv.signin && !pv.signinExpired ? '' : ' primary'}" data-act="unpv"${pv.saving ? ' disabled' : ''}>${pv.signin && !pv.signinExpired ? 'Cancel' : 'Close'}</button></div>`;
   if (mine) h += `<div class="pvtabs">${account.map(([k, name]) => `<button class="tab ${pv.settings.kind === k ? 'sel' : ''}" data-act="${k}">${name}</button>`).join('')}</div>`;
   if (pv.att) h += `<div class="sub" style="padding:8px 14px"><a data-act="attachment-back">\u2190 ${esc(pv.title)}</a> \u00b7 ${esc(pv.att.title)}</div>` + previewBody(pv.att);
   else if (pv.browserAudit) h += `<div class="pvb">${browserAuditHtml(pv.browserAudit)}</div>`;
@@ -2156,8 +2342,8 @@ function openWorkspaceSettings() {
   renderPv();
 }
 
-async function openSeriesSettings() {
-  const before = pv, at = location.hash, s = cur.s, logins = applyLogins(await readLogins());
+async function openSeriesSettings(reuseLogins = false) {
+  const before = pv, at = location.hash, s = cur.s, logins = reuseLogins ? myLogins : applyLogins(await readLogins());
   if (pv !== before || location.hash !== at || cur?.s?.id !== s?.id) return;
   pv = { title: 'Series settings', settings: { ...s, kind: 'series', logins, cost: s.instances.reduce((t, i) => t + i.cost, 0), estimated: s.instances.some(i => i.estimated), closed: s.instances.filter(i => i.status === 'closed').length } };
   renderPv();
@@ -2470,6 +2656,32 @@ function noteNoticeHtml(s, n) {
     + `<button class="quiet" data-act="note-dismiss" data-instance="${esc(instance)}" data-id="${esc(n.id)}" data-kind="${esc(n.kind)}" aria-label="Dismiss note notice">Dismiss</button></div>`;
 }
 
+const ASK_KINDS = new Set(['question', 'proposal', 'ask', 'note']);
+// Lightweight counter for renderSide(): exact same counts as waiting(), with zero HTML/date/URL formatting.
+function waitingCounts() {
+  let work = expired.length, admin = 0, fyi = 0;
+  for (const w of tree) {
+    if (w.archived) continue;
+    if (w.manage && w.proposal?.into === w.id) admin++;
+    if (w.manage) for (const g of w.grants) if (g.state === 'pending') admin++;
+    for (const s of w.series) {
+      if (s.archived) continue;
+      fyi += s.noteNotices?.length ?? 0;
+      if (w.manage && s.ownerUnavailable) admin++;
+      if (s.owner === me.email) work += s.requests.length;
+      for (const i of s.instances) {
+        if (i.asks.some(a => a.who === me.email && ASK_KINDS.has(a.kind))) work++;
+        if (i.recentOutcomes && i.owner === me.email) work++;
+      }
+    }
+  }
+  if (me?.role === 'admin') {
+    for (const r of me.websiteRequests ?? []) if (r.state === 'pending') admin++;
+  }
+  const actionable = work + admin;
+  return { count: actionable + fyi, actionable, fyi };
+}
+
 // Asks and other actions (grouped into Your work vs Admin requests when both exist), followed by nonblocking note notices.
 function waiting() {
   const work = [], admin = [];
@@ -2522,9 +2734,11 @@ async function saveKey() {
   const p = pv, n = accountOpens, k = p.settings.logins.find(l => l.id === 'openrouter');
   await api('/logins/openrouter', { method: 'PUT', body: JSON.stringify({ key: $('#orkey')?.value ?? '', enabled: $('#oruse')?.checked ?? !k }) });
   if (pv !== p || n !== accountOpens) return;
-  const next = await openLogins();
-  await refresh();
-  if (next && pv === next) saved();
+  await refresh({ skipLoginsPatch: true });
+  if (pv === p && n === accountOpens) {
+    renderPv();
+    saved();
+  }
 }
 
 async function openLogins(savedSignIn, website) {
@@ -2546,7 +2760,7 @@ async function openLogins(savedSignIn, website) {
 // The page's own dialog, to confirm or to ask for a name: it resolves with what act returns, or null if cancelled. Until act
 // succeeds it stays open, saying why it didn't.
 // A dialog's buttons that have a value act, with the text it asks for, if any, and that value; `html` may hold more of them.
-function ask({ title, text = '', html = '', value, placeholder = '', ok, kind = 'primary', act }) {
+function ask({ title, text = '', html = '', value, placeholder = '', ok, kind = 'primary', act, busyLabel }) {
   const d = $('#ask');
   d.innerHTML = `<form method="dialog"><h3>${esc(title)}</h3>${text ? `<p>${esc(text)}</p>` : ''}${html}`
     + (value === undefined ? '' : `<input type="text" value="${esc(value)}" placeholder="${esc(placeholder)}" required autocomplete="off">`)
@@ -2556,18 +2770,29 @@ function ask({ title, text = '', html = '', value, placeholder = '', ok, kind = 
   input?.select();
   return new Promise(done => {
     d.onclose = () => done(null);
-    d.querySelector('form').onsubmit = async e => {
+    const form = d.querySelector('form');
+    form.onsubmit = async e => {
       if (!e.submitter.value) return;
       e.preventDefault();
-      if (e.submitter.hasAttribute('aria-busy')) return;
-      e.submitter.setAttribute('aria-busy', 'true');
+      if (form.hasAttribute('aria-busy')) return;
+      const submits = [...form.querySelectorAll('button[value]')];
+      const prevDisabled = new Map(submits.map(b => [b, b.disabled]));
+      const origLabel = e.submitter.textContent;
+      form.setAttribute('aria-busy', 'true');
+      for (const b of submits) { b.disabled = true; b.setAttribute('aria-busy', 'true'); }
+      if (busyLabel) e.submitter.textContent = typeof busyLabel === 'function' ? busyLabel(e.submitter.value) : busyLabel;
       try {
         done(await act(input?.value.trim(), e.submitter.value));
         d.close();
       } catch (err) {
         d.querySelector('.err').textContent = err.message;
       } finally {
-        e.submitter.removeAttribute('aria-busy');
+        form.removeAttribute('aria-busy');
+        e.submitter.textContent = origLabel;
+        for (const b of submits) {
+          b.removeAttribute('aria-busy');
+          if (d.open) b.disabled = prevDisabled.get(b) ?? false;
+        }
       }
     };
   });
@@ -2583,9 +2808,13 @@ function editName(el, name, save) {
   const end = async keep => {
     if (editing !== input) return;
     editing = null;
+    input.disabled = true;
+    input.setAttribute('aria-busy', 'true');
     try {
       if (keep && input.value.trim() && input.value.trim() !== name) await save(input.value.trim()).then(refresh);
     } finally {
+      input.disabled = false;
+      input.removeAttribute('aria-busy');
       drawn.delete(host);
       render();
     }
@@ -2620,7 +2849,11 @@ const oldOf = p => p.old.find(o => o.name === p.sheets[p.sheet].name) ?? p.old[p
 
 // A workbook's sheets are read as they're first shown, as is, comparing, the earlier file's.
 async function loadSheets(p) {
-  for (const [src, s] of [[p.src, p.sheets[p.sheet]], [p.was && fileUrl(p.was, 'preview'), p.cmp && oldOf(p)]]) if (s && !s.rows) Object.assign(s, await api(`${src}${src.includes('?') ? '&' : '?'}sheet=${s.at}`));
+  const curS = p.sheets[p.sheet], oldS = p.cmp && oldOf(p), oldSrc = p.was && fileUrl(p.was, 'preview');
+  await Promise.all([
+    curS && !curS.rows ? api(`${p.src}${p.src.includes('?') ? '&' : '?'}sheet=${curS.at}`).then(r => Object.assign(curS, r)) : null,
+    oldS && !oldS.rows && oldSrc ? api(`${oldSrc}${oldSrc.includes('?') ? '&' : '?'}sheet=${oldS.at}`).then(r => Object.assign(oldS, r)) : null,
+  ]);
 }
 
 const IMG_EXT = /\.(png|jpe?g|gif|webp|svg)$/i;
@@ -2632,8 +2865,12 @@ const canPreview = path => typeof path === 'string' && (IMG_EXT.test(path) || SE
 // What a preview shows of its file, or of an attachment in it: a workbook's sheets, an email or HTML file in a frame that runs nothing
 // and loads nothing, an image, or text.
 function previewBody(p, inCard = false) {
-  if (p.sheets) return (p.sheets.length > 1 ? `<div class="tabs">${p.sheets.map((s, k) => `<button class="btn ${k === p.sheet ? 'sel' : ''} ${s.state ? 'dim' : ''}" data-act="sheet" data-k="${k}"${s.state ? ' title="Hidden in the workbook"' : ''}>${esc(s.name)}</button>`).join('')}</div>` : '')
-    + `<div class="pvb">${sheetTable(p, p.sheets[p.sheet], (p.sheets[p.sheet].at ?? p.sheet) === 0, inCard)}</div>`;
+  if (p.layoutLoading) return '<div class="pvb"><div class="empty" role="status"><span class="spin"></span> Loading…</div></div>';
+  if (p.sheets) {
+    const curS = p.sheets[p.sheet], oldS = p.cmp && oldOf(p), waitingSheet = !curS?.rows || (oldS && !oldS.rows);
+    return (p.sheets.length > 1 ? `<div class="tabs">${p.sheets.map((s, k) => `<button class="btn ${k === p.sheet ? 'sel' : ''} ${s.state ? 'dim' : ''}" data-act="sheet" data-k="${k}"${s.state ? ' title="Hidden in the workbook"' : ''}>${esc(s.name)}</button>`).join('')}</div>` : '')
+      + `<div class="pvb">${waitingSheet ? '<div class="empty" role="status"><span class="spin"></span> Loading…</div>' : sheetTable(p, curS, (curS.at ?? p.sheet) === 0, inCard)}</div>`;
+  }
   if (p.email) {
     const m = p.email;
     return `<div class="mh">${Object.entries(m.headers).map(([k, v]) => `<div><b>${esc(k)}</b> ${esc(v)}</div>`).join('')}`
@@ -2702,8 +2939,9 @@ async function preview(path, item) {
   if (pv === p) renderPv();
 }
 
+let uploadSeq = 0;
 async function upload(files, pane, onto) {
-  const path = instPath(), mine = files.map(f => ({ f, pane, path, pct: 0 })), before = new Set(data.doc.items.map(i => i.file));
+  const path = instPath(), mine = files.map(f => ({ id: ++uploadSeq, f, pane, path, pct: 0 })), before = new Set(data.doc.items.map(i => i.file));
   uploads.push(...mine);
   renderPanes();
   for (const u of mine) {
@@ -2711,7 +2949,12 @@ async function upload(files, pane, onto) {
     await new Promise((ok, fail) => {
       const x = new XMLHttpRequest();
       x.open('POST', `${path}/upload?pane=${pane}&name=${enc(u.f.name)}${onto ? '&onto=' + enc(onto) : ''}`);
-      x.upload.onprogress = e => { u.pct = 100 * e.loaded / e.total; renderPanes(); };
+      x.upload.onprogress = e => {
+        if (!e.lengthComputable || !e.total) return;
+        u.pct = 100 * e.loaded / e.total;
+        const bar = $(`#panes [data-upload="${u.id}"] .prog i`);
+        if (bar) bar.style.width = `${u.pct}%`;
+      };
       x.onload = () => (x.status < 300 ? ok() : fail(new Error(x.responseText)));
       x.onerror = () => fail(new Error(`${u.f.name} didn't upload`));
       x.send(u.f);
@@ -2721,6 +2964,7 @@ async function upload(files, pane, onto) {
       uploads = uploads.filter(x => !mine.includes(x));
       break;
     }
+    if (shown === path) renderPanes();
   }
   await refresh();
   if (shown !== path) return;
@@ -2752,7 +2996,7 @@ document.addEventListener('click', async ev => {
   if (site && !ev.target.closest('.info')) pv.shown = [...(pv.shown ?? []).filter(id => id !== site.dataset.shown), ...(!site.open ? [site.dataset.shown] : [])];
   const el = ev.target.closest('[data-act], .tile, .lrow');
   if (!el) {
-    if (!ev.target.closest('#card, dialog')) { openItem = null; renderCard(); renderPanes(); }
+    if (openItem && !ev.target.closest('#card, dialog')) { openItem = null; renderCard(); renderPanes(); }
     return;
   }
   if (!el.dataset.act) {
@@ -2782,22 +3026,31 @@ async function onAct(act, el) {
   if (act === 'mine-only') { localStorage[`mine:${me.email}`] = localStorage[`mine:${me.email}`] === 'on' ? '' : 'on'; renderSide(); $('#sortpop [data-act=mine-only]').focus(); }
   if (act === 'order') { localStorage.order = el.dataset.id; renderSide(); }
   if (act === 'mark-all-read') {
-    const res = await api('/api/seen-all', { method: 'POST', body: '{}' });
-    for (const w of tree) for (const s of w.series) for (const i of s.instances) i.unread = false;
+    const prevUnread = [];
+    for (const w of tree) for (const s of w.series) for (const i of s.instances) if (i.unread) { prevUnread.push(i); i.unread = false; }
     $('#sorter').open = false;
     renderSide();
+    let res;
+    try {
+      res = await api('/api/seen-all', { method: 'POST', body: '{}' });
+    } catch (e) {
+      for (const i of prevUnread) i.unread = true;
+      renderSide();
+      throw e;
+    }
     if (res?.marked) toast(`Marked ${plural(res.marked, 'instance')} read`, 'ok');
-    await refresh({ keepOpen: true });
+    if (minesSeen && me) aroundSeen = around(tree, minesSeen, me.role);
   }
-  // A row's settings and + act on that row, which they open first: after the hash change's own refresh starts, which this one
-  // supersedes, so it lands before they act.
+  // A row's settings and + act on that row, which they open first: wait for the hashchange navigation to land before acting.
   if (['workspace-settings', 'new-task', 'settings', 'new-instance'].includes(act) && el.dataset.id && ![cur?.w.id, cur?.s?.id].includes(el.dataset.id)) {
     const next = `#/${el.dataset.id}`;
     if (location.hash !== next) {
       location.hash = next;
       await new Promise(ok => addEventListener('hashchange', ok, { once: true }));
+      await latestRefresh;
+    } else {
+      await navigateToHash();
     }
-    await refresh();
   }
   if (act === 'audit') await toggleAudit();
   if (act === 'conv-view') {
@@ -2819,7 +3072,13 @@ async function onAct(act, el) {
     draft.on = draft.ref = null;
     renderLog(); renderBar(); placeCard();
   }
-  if (act === 'interrupt') { await api(`${instPath()}/interrupt`, { method: 'POST' }); await refresh(); }
+  if (act === 'interrupt') {
+    const path = instPath();
+    await withBusyLabel(el, 'Stopping…', async () => {
+      await api(`${path}/interrupt`, { method: 'POST' });
+      await refreshCurrent(path);
+    });
+  }
   if (act === 'comment-on') { Object.assign(ui, { open: true, audit: false }); Object.assign(draft, { on: el.dataset.item, ref: null }); renderLog(); renderBar(); renderAudit(); $('#newcomment')?.focus(); }
   if (act === 'notes') await openNotes(el.dataset.id);
   if (act === 'note-dismiss') {
@@ -2834,10 +3093,12 @@ async function onAct(act, el) {
   if (act === 'note-post') {
     const p = pv, { id } = p.settings, text = $('#notetext').value.trim(), files = [];
     if (!text) return;
-    for (const f of $('#notefiles').files) files.push((await api(`/api/series/${id}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
-    await writeMessage({ series: id, text, files });
-    if (pv === p) await openNotes(id);
-    await refresh();
+    await withBusyLabel(el, 'Sending…', async () => {
+      for (const f of $('#notefiles').files) files.push((await api(`/api/series/${id}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
+      await writeMessage({ series: id, text, files });
+      if (pv === p) await openNotes(id);
+      await refresh();
+    });
   }
   if (act === 'comment' || act === 'reply-post') {
     const at = act === 'comment' ? null : el.closest('.reply'), box = at ? at.querySelector('textarea') : $('#newcomment'), text = box.value.trim();
@@ -2845,26 +3106,36 @@ async function onAct(act, el) {
     if (!text) return;
     const instance = cur.i.id, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
     const qEl = $('#comment-quiet'), quiet = ownsInst() && !!qEl?.checked;
-    if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
-    await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
-    if (box.value.trim() === text) box.value = '';
-    if (picked) thumbs(picked, new DataTransfer().files);
-    if (at) at.hidden = true;
-    delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
-    if (own.keptFiles) delete own.keptFiles[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newfiles'];
-    own.replying.delete(+el.dataset.seq);
-    own.on = own.ref = null;
-    await refresh();
+    await withBusyLabel(el, 'Sending…', async () => {
+      if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
+      await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
+      if (box.value.trim() === text) box.value = '';
+      if (picked) thumbs(picked, new DataTransfer().files);
+      if (at) at.hidden = true;
+      delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
+      if (own.keptFiles) delete own.keptFiles[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newfiles'];
+      own.replying.delete(+el.dataset.seq);
+      own.on = own.ref = null;
+      await refreshCurrent(path);
+    });
     if (!quiet && cur?.i?.id === instance && data?.owner?.by === me.email && !data.owner.consent && !data.run)
       toast('Kept as a note — select series credentials, then comment or wake it, to start a run');
   }
   if (act === 'approve' || act === 'reject') {
     if (!canDecideProposal(data.log[+el.dataset.seq - 1])) return;
-    const box = el.closest('.reply'), own = draft;
-    await writeMessage({ instance: cur.i.id, id: `c${el.dataset.seq}`, how: act, text: box.querySelector('textarea').value.trim() });
-    for (const t of box.parentElement.querySelectorAll(':scope > .reply textarea')) t.value = '';
-    own.replying.delete(+el.dataset.seq);
-    await refresh();
+    const box = el.closest('.reply'), postEl = box.parentElement, own = draft, path = instPath();
+    const siblings = [...postEl.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .pa [data-act=reply]')];
+    for (const b of siblings) b.disabled = true;
+    try {
+      await withBusyLabel(el, act === 'approve' ? 'Approving…' : 'Rejecting…', async () => {
+        await writeMessage({ instance: cur.i.id, id: `c${el.dataset.seq}`, how: act, text: box.querySelector('textarea').value.trim() });
+        for (const t of postEl.querySelectorAll(':scope > .reply textarea')) t.value = '';
+        own.replying.delete(+el.dataset.seq);
+        await refreshCurrent(path);
+      });
+    } finally {
+      for (const b of siblings) b.disabled = false;
+    }
   }
   // A comment's box, to reply, approve or reject, opened or closed where it is, the others closing; from elsewhere, such as Needs
   // you, opened, the comment shown alone if it's deeper than the conversation shows, unless a draft holds the conversation still.
@@ -2900,9 +3171,28 @@ async function onAct(act, el) {
     toast(`Copied a link to c${el.dataset.seq}`, 'ok');
   }
   if (act === 'react') {
-    const seq = el.dataset.seq === undefined ? undefined : +el.dataset.seq;
-    await api(`${instPath()}/react`, { method: 'POST', body: JSON.stringify({ ...(seq !== undefined && { on: seq }), up: el.classList.contains('on') ? null : el.dataset.up === 'true' }) });
-    await refresh();
+    const seq = el.dataset.seq === undefined ? undefined : +el.dataset.seq, path = instPath();
+    const wasOn = el.classList.contains('on'), up = wasOn ? null : el.dataset.up === 'true';
+    const other = el.parentElement?.querySelector(`.react[data-act="react"][data-up="${el.dataset.up === 'true' ? 'false' : 'true'}"]`);
+    const otherWasOn = !!other?.classList.contains('on');
+    const bump = (btn, on) => {
+      if (!btn || btn.classList.contains('on') === on) return;
+      btn.classList.toggle('on', on);
+      const m = /^(\S+)(?:\s+(\d+))?$/.exec(btn.textContent.trim());
+      if (!m) return;
+      const next = Math.max(0, (m[2] ? +m[2] : 0) + (on ? 1 : -1));
+      btn.textContent = next ? `${m[1]} ${next}` : m[1];
+    };
+    bump(el, !wasOn);
+    if (!wasOn && otherWasOn) bump(other, false);
+    try {
+      await api(`${path}/react`, { method: 'POST', body: JSON.stringify({ ...(seq !== undefined && { on: seq }), up }) });
+    } catch (e) {
+      bump(el, wasOn);
+      if (otherWasOn) bump(other, true);
+      throw e;
+    }
+    await refreshCurrent(path);
   }
   if (act === 'more') { ui.full.add(+el.dataset.seq); renderLog(); }
   if (act === 'fold') {
@@ -2957,11 +3247,11 @@ async function onAct(act, el) {
       await api(`/api/series/${s.id}/credentials`, { method: 'PUT', body: JSON.stringify(body) });
     } catch (e) {
       await refresh();
-      if (pv?.settings?.kind === 'series') await openSeriesSettings();
+      if (pv?.settings?.kind === 'series') await openSeriesSettings(true);
       throw e;
     }
     await refresh();
-    await openSeriesSettings();
+    await openSeriesSettings(true);
     saved();
     if (!hadConsent && cur?.s?.id === s.id && editable() && !data.run && !data.queued && data.log.some(e => e.op === 'comment' || e.op === 'upload'))
       toast('Series credentials saved — comment or wake the instance to start a run', 'ok');
@@ -3172,9 +3462,16 @@ async function onAct(act, el) {
     if (pv === p) renderPv();
   }
   if (act === 'sheet') {
-    const [top, render] = holder(el), p = Object.assign(top.att ?? top, { sheet: Number(el.dataset.k) });
-    await loadSheets(p);
-    render();
+    const inCard = !!el.closest('#card'), [top, render] = holder(el), p = top.att ?? top, k = Number(el.dataset.k);
+    p.sheet = k;
+    const curS = p.sheets[k], oldS = p.cmp && oldOf(p);
+    if (!curS?.rows || (oldS && !oldS.rows)) {
+      render();
+      await loadSheets(p);
+      if ((inCard ? cardPv : pv) === top) render();
+    } else {
+      render();
+    }
   }
   // An email's attachment shows in its place, as a file of its own would, back to the email from above it.
   if (act === 'attachment') {
@@ -3186,9 +3483,16 @@ async function onAct(act, el) {
   }
   // A Word document as LibreOffice lays it out, its pages as a PDF's.
   if (act === 'layout') {
-    const [top, render] = holder(el), p = top.att ?? top;
-    Object.assign(p, await api(`${p.src}${p.src.includes('?') ? '&' : '?'}layout=1`), { doc: null });
+    const inCard = !!el.closest('#card'), [top, render] = holder(el), p = top.att ?? top;
+    p.layoutLoading = true;
     render();
+    try {
+      const res = await api(`${p.src}${p.src.includes('?') ? '&' : '?'}layout=1`);
+      Object.assign(p, res, { doc: null });
+    } finally {
+      p.layoutLoading = false;
+      if ((inCard ? cardPv : pv) === top) render();
+    }
   }
   if (act === 'attachment-back') {
     const [top, render] = holder(el);
@@ -3280,7 +3584,7 @@ async function onAct(act, el) {
       + `<div class="opts"><label>Series name<input type="text" id="aseries" value="${esc(cur.i.label)}" autocomplete="off"></label>`
       + `<div class="opt"><button class="btn commit" value="series">Start series and close</button><span>this task becomes its first instance, an example for later ones</span></div></div>` : '';
     let closed = false;
-    if ((await ask({ title: `Close ${cur.i.label}?`, text, html, ok: !task && el.textContent, kind: 'commit', act: async (_, how) => {
+    if ((await ask({ title: `Close ${cur.i.label}?`, text, html, ok: !task && el.textContent, kind: 'commit', busyLabel: 'Closing…', act: async (_, how) => {
       if (how === 'series') {
         const raw = $('#aseries').value.trim(), clean = raw.replace(/[/\\\x00-\x1f\x7f\x85\u2028\u2029]/g, '_');
         const bytes = new TextEncoder().encode(clean).length;
@@ -3314,14 +3618,14 @@ async function onAct(act, el) {
   // A closed instance is never changed, but an outcome is read with it: on it or one of its items, at a ref if given, and optionally
   // linking another instance of its series.
   if (act === 'outcome') {
-    const item = data.doc.items.find(i => i.id === el.dataset.item), others = cur.s.instances.filter(i => i.id !== cur.i.id && !i.deleted);
+    const path = instPath(), item = data.doc.items.find(i => i.id === el.dataset.item), others = cur.s.instances.filter(i => i.id !== cur.i.id && !i.deleted);
     const html = '<div class="opts"><label>Outcome<textarea id="ctext" rows="2" required placeholder="What happened after close, or what supersedes it"></textarea></label></div>'
       + (item ? '<div class="opts"><label>At, if somewhere in it<input type="text" id="cref" placeholder="such as Sheet1!C22" autocomplete="off"></label></div>' : '')
       + (others.length ? `<div class="opts"><label>See<select id="csee"><option value="">no other instance</option>${others.map(i => `<option value="${i.id}">${esc(i.label)}</option>`).join('')}</select></label></div>` : '');
     if (await ask({
       title: `Record outcome for ${item ? item.name : cur.i.label}`, text: "It stays as it is; the outcome is read with it, and can't be withdrawn.", html, ok: 'Record outcome',
-      act: () => api(`${instPath()}/outcome`, { method: 'POST', body: JSON.stringify({ text: $('#ctext').value.trim(), ...(item && { item: item.id }), ...($('#cref')?.value.trim() && { ref: $('#cref').value.trim() }), ...($('#csee')?.value && { see: $('#csee').value }) }) }),
-    })) await refresh();
+      act: () => api(`${path}/outcome`, { method: 'POST', body: JSON.stringify({ text: $('#ctext').value.trim(), ...(item && { item: item.id }), ...($('#cref')?.value.trim() && { ref: $('#cref').value.trim() }), ...($('#csee')?.value && { see: $('#csee').value }) }) }),
+    })) await refreshCurrent(path);
   }
   if (act === 'start-series' && await ask({
     title: `Start a series from ${cur.i.label}`, text: 'This task becomes its first instance, an example for later ones.', value: cur.i.label, placeholder: 'Series name', ok: 'Start series',
@@ -3339,7 +3643,7 @@ async function onAct(act, el) {
       title: `Transfer whole series: ${w.name} · ${s.name}`, text: 'Changes the owner of every instance, not just this one. Stops old runs and clears execution consent (pending schedules pause as requests until the new owner opts in). No credentials transfer: the incoming owner must explicitly consent before any run. This starts no run.',
       html: `<select id="ownerto"><option value="">Select the new series owner</option>${people.map(p => `<option value="${esc(p)}">${esc(me.names[p] ? `${called(p)} <${p}>` : p)}</option>`).join('')}</select>`, ok: 'Transfer whole series',
       act: () => api(`${path}/owner`, { method: 'PUT', body: JSON.stringify({ owner: $('#ownerto').value }) }),
-    })) { await refresh(); if (pv?.settings?.kind === 'series') await openSeriesSettings(); }
+    })) { await refresh(); if (pv?.settings?.kind === 'series') await openSeriesSettings(true); }
   }
   if (act === 'start-go') {
     const s = pv.settings, label = $('#slabel')?.value.trim();
@@ -3471,16 +3775,16 @@ async function onAct(act, el) {
     const why = el.closest('.row2').querySelector('input');
     toast((await api('/grants', { method: 'POST', body: JSON.stringify({ site: el.dataset.id, workspace: el.closest('.row2').querySelector('select').value, reason: why.value }) })).said, 'ok');
     why.value = '';
-    if (pv?.settings.kind === 'logins') pv.settings.grants = await api('/grants');
     await refresh();
     if (pv) renderPv();
   }
   if (act === 'grant-approve' || act === 'grant-deny') {
-    await api(`/grants/${el.dataset.id}`, { method: 'POST', body: JSON.stringify({ approve: act === 'grant-approve' }) });
-    await refresh();
-    if (pv.settings.kind === 'workspace') openWorkspaceSettings();
-    else if (pv.settings.kind === 'logins') await openLogins();
-    else renderPv();
+    await withBusyLabel(el, act === 'grant-approve' ? 'Approving…' : 'Denying…', async () => {
+      await api(`/grants/${el.dataset.id}`, { method: 'POST', body: JSON.stringify({ approve: act === 'grant-approve' }) });
+      await refresh();
+    });
+    if (pv?.settings?.kind === 'workspace') openWorkspaceSettings();
+    else if (pv) renderPv();
   }
   if (act === 'grant-revoke') {
     const allGrants = pv?.settings?.kind === 'logins' ? pv.settings.grants : tree.flatMap(w => w.grants);
@@ -3502,9 +3806,8 @@ async function onAct(act, el) {
       await doRevoke();
     }
     await refresh();
-    if (pv.settings.kind === 'workspace') openWorkspaceSettings();
-    else if (pv.settings.kind === 'logins') await openLogins();
-    else renderPv();
+    if (pv?.settings?.kind === 'workspace') openWorkspaceSettings();
+    else if (pv) renderPv();
   }
   if (act === 'signin-save') {
     const p = pv, keep = $('#keep')?.checked, keepUntil = $('#keep-until')?.value, body = p.vpn ? undefined : JSON.stringify({ keepalive: keep ? new Date(keepUntil) : undefined });
@@ -3591,7 +3894,7 @@ async function onAct(act, el) {
       applyLogins(mine);
       renderPv();
     }
-    await refresh();
+    await refresh({ mine });
   }
   if (act === 'web-propose') {
     const sitesObj = pv?.settings?.sites ?? {};
@@ -3695,13 +3998,13 @@ async function onAct(act, el) {
     if (await pending) {
       toast('Website request sent to admins', 'ok');
       await refresh();
-      if (pv?.settings?.kind === 'logins') await openLogins();
+      if (pv?.settings?.kind === 'logins') renderPv();
     }
   }
   if (act === 'webreq-withdraw') {
     await api(`/website-requests/${enc(el.dataset.id)}`, { method: 'DELETE' });
     await refresh();
-    if (pv?.settings?.kind === 'logins') await openLogins();
+    if (pv?.settings?.kind === 'logins') renderPv();
   }
   if (act === 'webreq-endorse') {
     const req = (me.websiteRequests ?? []).find(x => x.id === el.dataset.id);
@@ -3782,29 +4085,59 @@ document.addEventListener('change', async ev => {
   if (group) group.querySelector('.tickall').checked = [...group.querySelectorAll('input.tick')].every(k => k.checked);
   if (el.matches('#mvwhat, #mvto')) return mvSay();
   if (el.matches('.wtarget, .wmonthly-kind') && pv?.settings?.kind === 'wakes') { syncWakeDraftFromDom(); return renderPv(); }
-  if (el.id === 'sname') { await api(`/api/series/${own.settings.id}`, { method: 'PUT', body: JSON.stringify({ name: el.value.trim() }) }); own.settings.name = el.value.trim(); own.title = `${own.settings.name} \u00b7 Settings`; }
-  else if (el.id === 'wname') { await api(`/api/workspaces/${own.settings.id}`, { method: 'PUT', body: JSON.stringify({ name: el.value.trim() }) }); own.settings.name = el.value.trim(); own.title = `${own.settings.name} \u00b7 Settings`; }
-  else if (el.id === 'oruse') await saveKey();
-  else return;
-  if (pv === own) saved();
-  await refresh();
+  if (!['sname', 'wname', 'oruse'].includes(el.id)) return;
+  if (el.disabled || el.hasAttribute('aria-busy')) return;
+  el.disabled = true;
+  el.setAttribute('aria-busy', 'true');
+  try {
+    if (el.id === 'sname') {
+      await api(`/api/series/${own.settings.id}`, { method: 'PUT', body: JSON.stringify({ name: el.value.trim() }) });
+      own.settings.name = el.value.trim();
+      own.title = `${own.settings.name} \u00b7 Settings`;
+    } else if (el.id === 'wname') {
+      await api(`/api/workspaces/${own.settings.id}`, { method: 'PUT', body: JSON.stringify({ name: el.value.trim() }) });
+      own.settings.name = el.value.trim();
+      own.title = `${own.settings.name} \u00b7 Settings`;
+    } else if (el.id === 'oruse') {
+      try {
+        await saveKey();
+      } catch (err) {
+        el.checked = !el.checked;
+        throw err;
+      }
+      return;
+    }
+    if (pv === own) saved();
+    await refresh();
+  } finally {
+    el.disabled = false;
+    el.removeAttribute('aria-busy');
+  }
 });
 // Clear the dialog's state as it hides on Escape; its native close event arrives after another dialog may already be opening.
+const runBaFilter = debounceInput(120, () => {
+  if (!pv?.browserAudit) return;
+  const list = $('#ba-list');
+  if (list) put(list, browserAuditRowsHtml(pv.browserAudit));
+});
+const runWebFilter = debounceInput(80, () => {
+  if (pv?.settings?.kind !== 'logins') return;
+  const list = $('#web-avail-list');
+  if (list) {
+    const { filtered, html } = availableWebsitesRender(pv.settings, pv.webFilter);
+    put(list, html);
+    const btn = $('#pv [data-act="web-propose"]');
+    if (btn) btn.classList.toggle('primary', !filtered.length && Boolean(pv.webFilter.trim()));
+  }
+});
 $('#pv').addEventListener('input', e => {
   if (e.target.id === 'ba-q' && pv?.browserAudit) {
     pv.browserAudit.q = e.target.value;
-    const list = $('#ba-list');
-    if (list) put(list, browserAuditRowsHtml(pv.browserAudit));
+    runBaFilter(e);
   }
   if (e.target.id === 'web-filter' && pv?.settings?.kind === 'logins') {
     pv.webFilter = e.target.value;
-    const list = $('#web-avail-list');
-    if (list) {
-      const { filtered, html } = availableWebsitesRender(pv.settings, pv.webFilter);
-      put(list, html);
-      const btn = $('#pv [data-act="web-propose"]');
-      if (btn) btn.classList.toggle('primary', !filtered.length && Boolean(pv.webFilter.trim()));
-    }
+    runWebFilter(e);
   }
 });
 $('#pv').addEventListener('cancel', e => { e.preventDefault(); closePv(true); });
@@ -3869,6 +4202,7 @@ matchMedia('(max-width: 800px)').addEventListener('change', renderPanes);
 
 addEventListener('hashchange', () => {
   pendingSideSync = true;
+  auditLoadingPath = '';
   $('#ask').close();
   if (editing) { editing = null; drawn.delete($('#bar')); drawn.delete($('#side')); }
   openItem = null; ui.sect = {}; ui.sort = {}; prevSigs = {}; ui.alone = null;
@@ -3879,7 +4213,7 @@ addEventListener('hashchange', () => {
   $('#log').dataset.end = 'yes';
   closePv();
   $('#side').classList.remove('open');
-  refresh();
+  navigateToHash();
 });
 // Keys, while no field has the focus: j and k (or the arrows) move through the sidebar's rows, l opens a row or goes into it, h
 // folds it or goes to its parent, Enter goes to it; c goes to the comment box, ? shows the keys.
@@ -3922,8 +4256,8 @@ addEventListener('keydown', e => {
   else if (ui.open) { ui.open = false; renderLog(); renderBar(); placeCard(); }
 });
 // Microsoft sends people back to #logins after they connect Microsoft 365.
-$('#find').addEventListener('input', renderSide);
-$('#pfilter').addEventListener('input', () => { renderPanes(); placeCard(); });
+$('#find').addEventListener('input', debounceInput(120, renderSide));
+$('#pfilter').addEventListener('input', debounceInput(100, () => { renderPanes(); placeCard(); }));
 const backFromMicrosoft = location.hash === '#logins';
 if (backFromMicrosoft) history.replaceState(null, '', '#/');
 refresh().then(() => backFromMicrosoft && openLogins());
@@ -3947,7 +4281,11 @@ async function drain() {
   drain();
 }
 function hear(raw) {
-  const { id, summary } = raw.startsWith('{') ? JSON.parse(raw) : { id: raw };
+  const { id, summary, seen: isSeen } = raw.startsWith('{') ? JSON.parse(raw) : { id: raw };
+  if (isSeen && id !== 'tree') {
+    if (summary) applySummaryRow(summary);
+    return;
+  }
   if (summary) carriedRows.set(id, [++heard, summary]);
   if (id === 'tree' || id === cur?.i?.id) {
     pend.add(id);

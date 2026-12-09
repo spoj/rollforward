@@ -1421,8 +1421,9 @@ function scheduled(wake: Wake, id: string, from: string, lease: Authority, text 
 }
 
 export function wakeCheckStatus(inst: Instance): { at: string; message: string } | undefined {
+  if (inst.doc.status !== 'open') return;
   const e = inst.log.findLast(e => ['wake-check', 'run', 'authority', 'duplicate'].includes(e.op));
-  if (inst.doc.status === 'open' && e?.op === 'wake-check') return { at: e.at, message: e.message as string };
+  if (e?.op === 'wake-check') return { at: e.at, message: e.message as string };
 }
 
 function currentCheck(c: Check, w = wakesView(), t = treeView()) {

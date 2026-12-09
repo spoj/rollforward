@@ -190,16 +190,19 @@ def workbook(data, part):
                             out['hidden']['rows'].append(r)
                         out['rows'].extend([] for _ in range(r - len(out['rows'])))
                         p.row_counter, p.col_counter, row = r + 1, 0, []
+                        p.data_only = True
                         for cell in el:
-                            at, p.data_only = p.col_counter, False
-                            f = p.parse_cell(cell)
-                            p.col_counter, p.data_only = at, True
+                            at = p.col_counter
                             c = p.parse_cell(cell)
                             v, col = c['value'], c['column'] - 1
                             if col >= COLS:
                                 continue
-                            if v is None and f['data_type'] == 'f':
-                                v = {'f': getattr(f['value'], 'text', str(f['value']))}
+                            if v is None:
+                                p.col_counter, p.data_only = at, False
+                                f = p.parse_cell(cell)
+                                p.data_only = True
+                                if f['data_type'] == 'f':
+                                    v = {'f': getattr(f['value'], 'text', str(f['value']))}
                             row.extend([None] * (col - len(row)))
                             row.append(v)
                             code, bold, fg, bg = style(c['style_id'])

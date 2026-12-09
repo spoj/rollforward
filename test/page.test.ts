@@ -411,7 +411,7 @@ test("a patch waiting for another instance's summary gives way to navigation", a
     await tab.route('**/api/instances/a5c0ff5e1f02/summary', async r => { summaryStarted(); await summaryHeld; await r.continue(); });
     await tab.evaluate(() => { window.pendingPatch = patch(['a5c0ff5e1f00', 'a5c0ff5e1f02']); });
     await summaryReady;
-    await tab.route('**/api', async r => { treeStarted(); await treeHeld; await r.continue(); });
+    await tab.route('**/api/instances/a5c0ff5e1f02', async r => { treeStarted(); await treeHeld; await r.continue(); });
     await tab.evaluate(() => { location.hash = '#/a5c0ff5e1f02'; });
     await treeReady;
     releaseSummary();
@@ -538,10 +538,13 @@ test("the sidebar's filter keeps, as you type, the rows whose names match and wh
   assert.equal(await page.locator('#tree .row.head').count(), 0, 'no heading over the tree');
   const series = () => page.locator('#tree .row.ser .l').allTextContents(), before = await series();
   await page.fill('#find', 'year');
+  await page.waitForFunction(() => [...document.querySelectorAll('#tree .row.ser .l')].map(e => e.textContent).join(',') === 'Year-end pack');
   assert.deepEqual(await series(), ['Year-end pack']);
   await page.fill('#find', '2026-08-23');
+  await page.waitForFunction(() => [...document.querySelectorAll('#tree .row.ser .l')].map(e => e.textContent).join(',') === 'Weekly borrowing base');
   assert.deepEqual([await series(), await page.locator('#tree a.row.inst .l').allTextContents()], [['Weekly borrowing base'], ['2026-08-23']], 'a closed instance that matches, in its series, opened');
   await page.fill('#find', 'nothing like this');
+  await page.waitForSelector('#tree .empty');
   assert.equal(await page.textContent('#tree .empty'), 'Nothing matches.');
   await page.fill('#find', '');
   assert.deepEqual(await series(), before);
@@ -4111,20 +4114,24 @@ test('Outputs and Inputs default to newest-first with process.md pinned first in
 
     // Filter files… filters by destination, headline, source, filename, and updates X of Y.
     await tab.fill('#pfilter', 'bank@demo.test');
+    await tab.waitForFunction(() => document.querySelector('#outs .ph .c')?.textContent === '1 of 3' && document.querySelector('#ins .ph .c')?.textContent === '0 of 2');
     assert.deepEqual(await tab.locator('#outs .tile .fn').allTextContents(), ['Final pack']);
     assert.equal(await tab.textContent('#outs .ph .c'), '1 of 3');
     assert.equal(await tab.textContent('#ins .ph .c'), '0 of 2');
     assert.equal(await tab.locator('#ins .filter-empty').count(), 1);
 
     await tab.fill('#pfilter', 'excess up');
+    await tab.waitForFunction(() => document.querySelector('#outs .tile .fn')?.textContent === 'Final pack' && document.querySelector('#ins .ph .c')?.textContent === '0 of 2');
     assert.deepEqual(await tab.locator('#outs .tile .fn').allTextContents(), ['Final pack']);
     assert.equal(await tab.textContent('#outs .ph .c'), '1 of 3');
 
     await tab.fill('#pfilter', 'erp warehouse');
+    await tab.waitForFunction(() => document.querySelector('#ins .ph .c')?.textContent === '1 of 2');
     assert.deepEqual(await tab.locator('#ins .tile .fn').allTextContents(), ['Latest TB']);
     assert.equal(await tab.textContent('#ins .ph .c'), '1 of 2');
 
     await tab.fill('#pfilter', 'process.md');
+    await tab.waitForFunction(() => document.querySelector('#steps .ph .c')?.textContent === '1 of 3');
     assert.deepEqual(await tab.locator('#steps .tile .fn').allTextContents(), ['Process']);
     assert.equal(await tab.textContent('#steps .ph .c'), '1 of 3');
 
