@@ -1,0 +1,22 @@
+#!/bin/sh
+# Pi's bash tool runs each command as `<shellPath> -c COMMAND`, with no time limit unless the model names one, and its settings
+# (src/runner.ts) make this the shellPath. A command that never ends, such as a loop waiting on `pgrep -f` for a pattern its own
+# command line holds, otherwise holds the run until the run's own limit. timeout puts the command in a process group of its own
+# and stops all of it, what it started in the background too, at RF_BASH_TIMEOUT seconds (default 1200), and the agent gets
+# exit 124 and a line saying so, and carries on. A command's own 124 before the limit is passed on as it is.
+DEFAULT=1200
+case "$RF_BASH_TIMEOUT" in
+  '' | *[!0-9]* | 0) limit=$DEFAULT ;;
+  *) limit=$RF_BASH_TIMEOUT ;;
+esac
+[ "$#" -eq 2 ] && [ "$1" = -c ] || exec /bin/bash "$@"
+started=$(date +%s)
+timeout --kill-after=10 "$limit" /bin/bash -c "$2"
+code=$?
+if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+  if [ $(($(date +%s) - started)) -ge "$limit" ]; then
+    echo "rf: stopped after $limit s, the limit on one bash call; its processes were stopped too. Long work can run in the background (nohup ... &) and be checked on in later calls." >&2
+    exit 124
+  fi
+fi
+exit "$code"

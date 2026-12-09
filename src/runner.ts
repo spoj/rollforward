@@ -99,6 +99,10 @@ function createOomMonitor() {
   return { attach, sample, close, get armed() { return !!eventsFile; }, get sawOom() { return sawOom; } };
 }
 
+// Pi's settings for a run. Its bash tool runs each command through bin/rf-bash, which stops one that outlasts RF_BASH_TIMEOUT.
+export const SHELL_PATH = '/app/bin/rf-bash';
+export const piSettings = { steeringMode: 'all', shellPath: SHELL_PATH } as const;
+
 // The run's view of the data, which the server builds: its own instance at instance, such as /work/<workspace>/<series>/<label>,
 // its working folder, from the folder dir, its series' .pylib from pylib, in ro, every instance in its reach and the AGENTS.md of
 // the company and of each workspace there, each [host path, path inside]; and its environment. Another series' .pylib isn't
@@ -120,7 +124,7 @@ export async function pi(o: { token: string; id: string; n: number; view: View; 
   writeFileSync(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
   await once(listenRun(join(socketDir, 'rf.sock'), o.token), 'listening');
   const local = `http://127.0.0.1:${PORT}`, proxy = `http://rf:${o.token}@127.0.0.1:${PORT}`;
-  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ steeringMode: 'all' }));
+  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(piSettings));
   mkdirSync(join(home, '.officecli'));
   writeFileSync(join(home, '.officecli', 'config.json'), JSON.stringify({ autoUpdate: false }));
   // The authorities a run trusts, the system's and ours, whose certificates the proxy shows for connections' hosts.
@@ -143,7 +147,7 @@ export async function pi(o: { token: string; id: string; n: number; view: View; 
       PLAYWRIGHT_MCP_OUTPUT_DIR: '/tmp/playwright-cli',
       // git reads the instance's repository from working/, across the mount between them.
       GIT_DISCOVERY_ACROSS_FILESYSTEM: '1',
-      RF_URL: local, RF_TOKEN: o.token, RF_BROWSERS: `${local}/browsers/${o.token}`, RF_INSTANCE: o.id, RF_WORKING: `${instance}/working`, RF_SKILLS: '/skills', ...(process.env.RF_TODAY && { RF_TODAY: process.env.RF_TODAY }),
+      RF_URL: local, RF_TOKEN: o.token, RF_BROWSERS: `${local}/browsers/${o.token}`, RF_INSTANCE: o.id, RF_WORKING: `${instance}/working`, RF_SKILLS: '/skills', ...(process.env.RF_TODAY && { RF_TODAY: process.env.RF_TODAY }), ...(process.env.RF_BASH_TIMEOUT && { RF_BASH_TIMEOUT: process.env.RF_BASH_TIMEOUT }),
       HTTPS_PROXY: proxy, HTTP_PROXY: proxy, https_proxy: proxy, http_proxy: proxy, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost', NODE_USE_ENV_PROXY: '1',
       // Stand-ins for the keys of the server's own connections, which its proxy puts in: Pi's own calls to OpenRouter take this one.
       OPENROUTER_API_KEY: 'rf', ...(process.env.EXA_API_KEY && { EXA_API_KEY: 'rf' }),
