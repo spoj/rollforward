@@ -1,0 +1,1036 @@
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { chromium, type Browser, type Page } from 'playwright';
+
+const web = new URL('../web/', import.meta.url);
+const server = createServer((req, res) => {
+  const path = req.url === '/' ? 'index.html' : req.url === '/css/theme.css' ? 'css/theme-default.css' : req.url!.slice(1);
+  res.setHeader('Content-Type', path.endsWith('.css') ? 'text/css' : 'text/html');
+  res.end(readFileSync(new URL(path, web)));
+});
+
+let browser: Browser, origin: string;
+before(async () => {
+  await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok));
+  origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  browser = await chromium.launch();
+});
+after(async () => {
+  await browser?.close();
+  await new Promise<void>(ok => server.close(() => ok()));
+});
+
+const ownerEmail = 'owner@demo.test';
+const managerEmail = 'manager@demo.test';
+const collabEmail = 'collab@demo.test';
+const otherEmail = 'other@demo.test';
+
+const mkInst = (id: string, label: string, overrides: Record<string, unknown> = {}) => ({
+  id,
+  label,
+  status: 'open',
+  asks: [],
+  refused: [],
+  owner: ownerEmail,
+  wakes: [],
+  unread: false,
+  active: '2026-12-09T10:00:00.000Z',
+  ...overrides,
+});
+
+const mkDetail = (id: string, label: string, overrides: Record<string, unknown> = {}) => ({
+  doc: { status: 'open', items: [] },
+  log: [{ seq: 1, at: '2026-12-09T10:00:00.000Z', by: ownerEmail, op: 'create' }],
+  owner: { by: ownerEmail, epoch: 1, since: '2026-12-01T00:00:00.000Z', consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w1', logins: [], autonomous: true }, logins: [], ticked: [] },
+  waiting: [],
+  standing: {},
+  starts: true,
+  sums: {},
+  run: null,
+  queued: false,
+  previous: null,
+  summary: mkInst(id, label),
+  ...overrides,
+});
+
+interface HarnessOpts {
+  email?: string;
+  role?: string;
+  workspaces?: Record<string, unknown>[];
+  details?: Record<string, Record<string, unknown>>;
+  initialHash?: string;
+}
+
+async function openApp(opts: HarnessOpts = {}) {
+  const email = opts.email ?? ownerEmail;
+  const role = opts.role ?? 'user';
+  const workspaces = opts.workspaces ?? [
+    {
+      id: 'w1',
+      name: 'Finance',
+      manage: email === ownerEmail || email === managerEmail,
+      owners: [ownerEmail, managerEmail],
+      members: [collabEmail, otherEmail],
+      archived: false,
+      mine: true,
+      grants: [],
+      reads: [],
+      readers: [],
+      moved: [],
+      agents: '',
+      series: [
+        {
+          id: 's1',
+          name: 'Monthly',
+          owner: ownerEmail,
+          epoch: 1,
+          since: '2026-12-01T00:00:00.000Z',
+          consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w1', logins: [], autonomous: true },
+          archived: false,
+          wakes: [],
+          requests: [],
+          notes: 0,
+          noteNotices: [],
+          instances: [mkInst('i1', '2026-01'), mkInst('i2', '2026-02')],
+        },
+      ],
+    },
+  ];
+  const details: Record<string, Record<string, unknown>> = opts.details ?? {
+    i1: mkDetail('i1', '2026-01'),
+    i2: mkDetail('i2', '2026-02'),
+  };
+  const page = await browser.newPage();
+  const pageErrors: string[] = [];
+  page.on('pageerror', e => pageErrors.push(e.message));
+  const requests: { method: string; path: string; body: unknown }[] = [];
+  const customHandlers: Array<(url: URL, method: string, r: Parameters<Parameters<Page['route']>[1]>[0]) => Promise<boolean> | boolean> = [];
+
+  const responses: Record<string, unknown> = {
+    '/me': {
+      email,
+      name: email.split('@')[0],
+      role,
+      can: [],
+      browsers: false,
+      brand: {},
+      names: { [ownerEmail]: 'Owner', [managerEmail]: 'Manager', [collabEmail]: 'Collab', [otherEmail]: 'Other' },
+    },
+    '/api': workspaces,
+    '/logins': [],
+    '/connections': [],
+    '/grants': [],
+    '/logins/sites': {},
+  };
+
+  await page.route('**/*', async r => {
+    const url = new URL(r.request().url());
+    if (url.origin !== origin) return r.abort();
+    const method = r.request().method();
+    const fullPath = url.pathname + url.search;
+    let body: unknown = null;
+    try { body = r.request().postData() ? r.request().postDataJSON() : null; } catch { body = r.request().postData(); }
+    requests.push({ method, path: fullPath, body });
+
+    for (const fn of customHandlers) {
+      if (await fn(url, method, r)) return;
+    }
+
+    if (url.pathname === '/api/events') {
+      return r.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
+    }
+    if (url.pathname in responses) {
+      return r.fulfill({ json: responses[url.pathname] });
+    }
+    const instMatch = /^\/api\/instances\/([^/]+)$/.exec(url.pathname);
+    if (instMatch && details[instMatch[1]]) {
+      return r.fulfill({ json: details[instMatch[1]] });
+    }
+    const sumMatch = /^\/api\/instances\/([^/]+)\/summary$/.exec(url.pathname);
+    if (sumMatch && details[sumMatch[1]]) {
+      return r.fulfill({ json: details[sumMatch[1]].summary });
+    }
+    const traceMatch = /^\/api\/instances\/([^/]+)\/trace$/.exec(url.pathname);
+    if (traceMatch) {
+      return r.fulfill({ json: [] });
+    }
+    if (url.pathname.startsWith('/api/wakes/')) {
+      return r.fulfill({ json: { ok: true } });
+    }
+    return r.continue();
+  });
+
+  await page.goto(`${origin}/${opts.initialHash ?? '#/i1'}`);
+  await page.waitForSelector('#bar h1');
+  return { page, workspaces, details, responses, requests, customHandlers, pageErrors };
+}
+
+test('[P0] patch() waits on in-flight navigateToHash() and never overwrites cur/data with a stale instance', async () => {
+  const { page, customHandlers, pageErrors } = await openApp();
+  try {
+    // Part A: navigateToHash() increments fullRefreshes so patch() awaits latestRefresh before reading cur/shown.
+    const i2Started = Promise.withResolvers<void>();
+    const i2Release = Promise.withResolvers<void>();
+    let holdI2 = true;
+    customHandlers.push(async (url, _m, r) => {
+      if (holdI2 && url.pathname === '/api/instances/i2') {
+        i2Started.resolve();
+        await i2Release.promise;
+        await r.fulfill({ json: mkDetail('i2', '2026-02') });
+        return true;
+      }
+      return false;
+    });
+
+    await page.click('#tree a.row.inst[href="#/i2"]');
+    await i2Started.promise;
+    assert.equal(await page.evaluate(() => (eval('fullRefreshes') as number)), 1, 'navigateToHash() increments fullRefreshes while in flight');
+
+    // Fire patch(['i1']) while navigateToHash() to i2 is still pending.
+    const patchPromise = page.evaluate(() => (eval('patch') as (ids: string[]) => Promise<void>)(['i1']));
+    i2Release.resolve();
+    holdI2 = false;
+    await patchPromise;
+    await page.waitForSelector('#bar h1 .t:text-is("2026-02")');
+
+    const afterA = await page.evaluate(() => ({
+      curId: (eval('cur') as any)?.i?.id,
+      shown: eval('shown'),
+      fullRefreshes: eval('fullRefreshes'),
+      title: document.querySelector('#bar h1 .t')?.textContent,
+    }));
+    assert.deepEqual(afterA, { curId: 'i2', shown: '/api/instances/i2', fullRefreshes: 0, title: '2026-02' });
+
+    // Part B: patch(['i2']) starts fetching i2 BEFORE navigateToHash() switches to i1; stale i2 fetch finishes late -> must NOT clobber i1.
+    const staleI2Started = Promise.withResolvers<void>();
+    const staleI2Release = Promise.withResolvers<void>();
+    let holdStaleI2 = true;
+    customHandlers.push(async (url, _m, r) => {
+      if (holdStaleI2 && url.pathname === '/api/instances/i2') {
+        staleI2Started.resolve();
+        await staleI2Release.promise;
+        await r.fulfill({ json: mkDetail('i2', '2026-02-STALE') });
+        return true;
+      }
+      return false;
+    });
+
+    const stalePatch = page.evaluate(() => (eval('patch') as (ids: string[]) => Promise<void>)(['i2']));
+    await staleI2Started.promise;
+    await page.click('#tree a.row.inst[href="#/i1"]');
+    await page.waitForSelector('#bar h1 .t:text-is("2026-01")');
+    holdStaleI2 = false;
+    staleI2Release.resolve();
+    await stalePatch;
+
+    const afterB = await page.evaluate(() => ({
+      curId: (eval('cur') as any)?.i?.id,
+      shown: eval('shown'),
+      title: document.querySelector('#bar h1 .t')?.textContent,
+    }));
+    assert.deepEqual(afterB, { curId: 'i1', shown: '/api/instances/i1', title: '2026-01' });
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P0 UI] Wakes modal splits Edit / Pause / Resume / Delete controls across non-owner manager, owner, and collaborator', async () => {
+  const future = '2027-01-15T09:00:00.000Z';
+  const mkWakesWs = (email: string, manage: boolean) => [{
+    id: 'w1',
+    name: 'Finance',
+    manage,
+    owners: [ownerEmail, managerEmail],
+    members: [collabEmail, otherEmail],
+    archived: false,
+    mine: true,
+    grants: [],
+    reads: [],
+    readers: [],
+    moved: [],
+    agents: '',
+    series: [{
+      id: 's1',
+      name: 'Monthly',
+      owner: ownerEmail,
+      epoch: 1,
+      since: '2026-12-01T00:00:00.000Z',
+      consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w1', logins: [], autonomous: true },
+      archived: false,
+      requests: [],
+      notes: 0,
+      noteNotices: [],
+      wakes: [
+        { id: 'wActive', target: 's1', at: future, from: ownerEmail, days: ['mon'], times: ['09:00'], tz: 'UTC', request: false, paused: false },
+        { id: 'wPaused', target: 's1', at: future, from: ownerEmail, days: ['tue'], times: ['09:00'], tz: 'UTC', request: false, paused: true },
+        { id: 'wCheck', target: 's1', at: future, from: ownerEmail, days: ['wed'], times: ['09:00'], tz: 'UTC', request: false, paused: false, check: 'working/c.py' },
+        { id: 'wOtherReqActive', target: 's1', at: future, from: otherEmail, days: ['thu'], times: ['09:00'], tz: 'UTC', request: true, paused: false },
+        { id: 'wOtherReqPaused', target: 's1', at: future, from: otherEmail, days: ['fri'], times: ['09:00'], tz: 'UTC', request: true, paused: true },
+        { id: 'wOwnReqPaused', target: 's1', at: future, from: email, days: ['sat'], times: ['09:00'], tz: 'UTC', request: true, paused: true },
+      ],
+      instances: [mkInst('i1', '2026-01')],
+    }],
+  }];
+
+  const inspectButtons = async (page: Page) => {
+    await page.evaluate(() => (eval('openWakesModal') as (s: string, i: string) => void)('s1', 'i1'));
+    await page.waitForSelector('#pv .wake-card');
+    return page.evaluate(() => Object.fromEntries(
+      [...document.querySelectorAll('#pv .wake-card')].map(card => [
+        card.getAttribute('data-id')!,
+        [...card.querySelectorAll('.wake-acts button')].map(b => b.textContent!.trim()),
+      ]),
+    ));
+  };
+
+  // 1. Non-owner workspace manager: can ONLY Pause active wakes & Delete; never Edit or Resume owner's wakes (can still edit/resume own request)
+  const mgr = await openApp({ email: managerEmail, workspaces: mkWakesWs(managerEmail, true) });
+  try {
+    const btns = await inspectButtons(mgr.page);
+    assert.deepEqual(btns.wActive, ['Pause', 'Delete']);
+    assert.deepEqual(btns.wPaused, ['Delete']);
+    assert.deepEqual(btns.wCheck, ['Pause', 'Delete']);
+    assert.deepEqual(btns.wOtherReqActive, ['Pause', 'Delete']);
+    assert.deepEqual(btns.wOtherReqPaused, ['Delete']);
+    assert.deepEqual(btns.wOwnReqPaused, ['Edit', 'Resume', 'Delete']);
+    assert.deepEqual(mgr.pageErrors, []);
+  } finally {
+    await mgr.page.close();
+  }
+
+  // 2. Series owner: full Edit/Pause/Resume/Delete on own wakes (except Edit hidden on check wake); on others' requests only Pause (when active) + Delete
+  const own = await openApp({ email: ownerEmail, workspaces: mkWakesWs(ownerEmail, false) });
+  try {
+    const btns = await inspectButtons(own.page);
+    assert.deepEqual(btns.wActive, ['Edit', 'Pause', 'Delete']);
+    assert.deepEqual(btns.wPaused, ['Edit', 'Resume', 'Delete']);
+    assert.deepEqual(btns.wCheck, ['Pause', 'Delete']);
+    assert.deepEqual(btns.wOtherReqActive, ['Pause', 'Delete']);
+    assert.deepEqual(btns.wOtherReqPaused, ['Delete']);
+    assert.deepEqual(btns.wOwnReqPaused, ['Edit', 'Resume', 'Delete']);
+    assert.deepEqual(own.pageErrors, []);
+  } finally {
+    await own.page.close();
+  }
+
+  // 3. Plain collaborator: no buttons on others' wakes; Edit/Resume/Delete only on own request
+  const col = await openApp({ email: collabEmail, workspaces: mkWakesWs(collabEmail, false) });
+  try {
+    const btns = await inspectButtons(col.page);
+    assert.deepEqual(btns.wActive, []);
+    assert.deepEqual(btns.wPaused, []);
+    assert.deepEqual(btns.wOtherReqActive, []);
+    assert.deepEqual(btns.wOtherReqPaused, []);
+    assert.deepEqual(btns.wOwnReqPaused, ['Edit', 'Resume', 'Delete']);
+    assert.deepEqual(col.pageErrors, []);
+  } finally {
+    await col.page.close();
+  }
+});
+
+test('[P1] inline() markdown renderer prevents HTML attribute breakout, mid-tag slicing, nested anchors, and code-block corruption', async () => {
+  const details = {
+    i1: mkDetail('i1', '2026-01', {
+      log: [
+        { seq: 1, at: '2026-12-09T10:00:00.000Z', by: ownerEmail, op: 'create' },
+        { seq: 2, at: '2026-12-09T10:01:00.000Z', by: 'agent', op: 'comment', thread: 'c2', text: 'First comment with [link](working/x.csv)' },
+      ],
+    }),
+    i2: mkDetail('i2', '2026-02'),
+  };
+  const { page, pageErrors } = await openApp({ details });
+  try {
+    const result = await page.evaluate(() => {
+      const renderDom = (src: string, seriesNote = false, instArg: string | null = 'i1') => {
+        const div = document.createElement('div');
+        const ctx = seriesNote ? { w: (eval('cur') as any).w, s: (eval('cur') as any).s, noteSeries: (eval('cur') as any).s, inst: 'i1', seriesNote: true } : undefined;
+        div.innerHTML = (eval('md') as any)(src, null, undefined, instArg ?? undefined, ctx);
+        return {
+          html: div.innerHTML,
+          imgs: [...div.querySelectorAll('img')].map(img => ({
+            alt: img.alt,
+            file: img.getAttribute('data-file'),
+            pin: img.getAttribute('data-pin'),
+            onerror: img.getAttribute('onerror'),
+            attrs: [...img.attributes].map(a => a.name).sort(),
+          })),
+          links: [...div.querySelectorAll('a')].map(a => ({
+            text: a.textContent,
+            act: a.getAttribute('data-act'),
+            file: a.getAttribute('data-file'),
+            pin: a.getAttribute('data-pin'),
+            seq: a.getAttribute('data-seq'),
+            nestedA: a.querySelectorAll('a').length,
+            nestedCode: a.querySelectorAll('code').length,
+          })),
+          codes: [...div.querySelectorAll('code')].map(c => ({
+            text: c.textContent,
+            nestedA: c.querySelectorAll('a').length,
+            nestedImg: c.querySelectorAll('img').length,
+            nestedStrong: c.querySelectorAll('strong').length,
+          })),
+          strongs: [...div.querySelectorAll('strong')].map(s => s.textContent),
+        };
+      };
+
+      return {
+        imgPathPass2: renderDom('![pic](working/[x](working/a.csv) onerror=alert(1).png)'),
+        imgPathPass2File: renderDom('![pic](working/[x](working/a.csv) onerror=alert(1).png)', false, null),
+        imgPathPass6: renderDom('![pic](working/[x](#c2) onerror=alert(1).png)'),
+        imgPathPass6File: renderDom('![pic](working/[x](#c2) onerror=alert(1).png)', false, null),
+        linkPathPass6: renderDom('[report](working/[x](#c2).csv)'),
+        codeSpans: renderDom('`[link](working/a.csv)` and `![img](working/a.png)` and `[ref](#c2)` and `**bold**`'),
+        slicePass2Name: renderDom('[prefix ![a](working/foo](working/bar.csv).png)'),
+        slicePass2Path: renderDom('[foo](working/![alt](working/a.png))'),
+        slicePass5Bold: renderDom('**prefix ![a](working/a**b.png) suffix**'),
+        slicePass3Tick: renderDom('![x](working/a`b.png) and `code`'),
+        seriesNoteNestedA: renderDom('[see `../2026-02/working/a.csv`](working/b.csv)', true),
+        validMix: renderDom('**See [the pack](working/pack.csv)**, [`code.csv`](working/code.csv), and [**ref**](#c2).'),
+      };
+    });
+
+    // Pass 2 & Pass 6 must NOT break out of <img data-pin="..." / data-file="...">
+    assert.equal(result.imgPathPass2.imgs.length, 1);
+    assert.equal(result.imgPathPass2.links.length, 0);
+    assert.equal(result.imgPathPass2.imgs[0].onerror, null);
+    assert.equal(result.imgPathPass2.imgs[0].pin, JSON.stringify({ inst: 'i1', path: 'working/[x](working/a.csv) onerror=alert(1).png' }));
+
+    assert.equal(result.imgPathPass2File.imgs.length, 1);
+    assert.equal(result.imgPathPass2File.links.length, 0);
+    assert.equal(result.imgPathPass2File.imgs[0].onerror, null);
+    assert.equal(result.imgPathPass2File.imgs[0].file, 'working/[x](working/a.csv) onerror=alert(1).png');
+
+    assert.equal(result.imgPathPass6.imgs.length, 1);
+    assert.equal(result.imgPathPass6.links.length, 0);
+    assert.equal(result.imgPathPass6.imgs[0].onerror, null);
+    assert.equal(result.imgPathPass6.imgs[0].pin, JSON.stringify({ inst: 'i1', path: 'working/[x](#c2) onerror=alert(1).png' }));
+
+    assert.equal(result.imgPathPass6File.imgs.length, 1);
+    assert.equal(result.imgPathPass6File.links.length, 0);
+    assert.equal(result.imgPathPass6File.imgs[0].onerror, null);
+    assert.equal(result.imgPathPass6File.imgs[0].file, 'working/[x](#c2) onerror=alert(1).png');
+
+    // Pass 6 must NOT break out of <a data-file="..."> or create nested <a>
+    assert.equal(result.linkPathPass6.links.length, 1);
+    assert.equal(result.linkPathPass6.links[0].act, 'preview');
+    assert.equal(result.linkPathPass6.links[0].nestedA, 0);
+    assert.equal(result.linkPathPass6.links[0].file, 'working/[x](#c2).csv');
+
+    // Backtick code blocks must stay untouched by Passes 1, 2, 5, 6
+    assert.equal(result.codeSpans.codes.length, 4);
+    assert.deepEqual(result.codeSpans.codes.map(c => c.text), ['[link](working/a.csv)', '![img](working/a.png)', '[ref](#c2)', '**bold**']);
+    assert.equal(result.codeSpans.links.length, 0);
+    assert.equal(result.codeSpans.imgs.length, 0);
+    assert.equal(result.codeSpans.strongs.length, 0);
+
+    // Mid-tag slicing checks across Passes 2, 3, 5
+    assert.equal(result.slicePass2Name.imgs.length, 1);
+    assert.equal(result.slicePass2Name.links.length, 0);
+    assert.equal(result.slicePass2Path.imgs.length, 1);
+    assert.equal(result.slicePass2Path.links.length, 0);
+    assert.equal(result.slicePass5Bold.imgs.length, 1);
+    assert.equal(result.slicePass5Bold.imgs[0].pin, JSON.stringify({ inst: 'i1', path: 'working/a**b.png' }));
+    assert.equal(result.slicePass5Bold.strongs.length, 1);
+    assert.equal(result.slicePass3Tick.imgs.length, 1);
+    assert.equal(result.slicePass3Tick.imgs[0].pin, JSON.stringify({ inst: 'i1', path: 'working/a`b.png' }));
+    assert.deepEqual(result.slicePass3Tick.codes.map(c => c.text), ['code']);
+
+    // Series note link containing backtick path must not nest <a> inside <a>
+    assert.equal(result.seriesNoteNestedA.links.length, 1);
+    assert.equal(result.seriesNoteNestedA.links[0].nestedA, 0);
+    assert.equal(result.seriesNoteNestedA.links[0].nestedCode, 1);
+
+    // Legitimate markdown combinations continue working
+    assert.equal(result.validMix.links.length, 3);
+    assert.equal(result.validMix.links[0].text, 'the pack');
+    assert.equal(result.validMix.links[1].nestedCode, 1);
+    assert.equal(result.validMix.links[2].act, 'cref');
+    assert.equal(result.validMix.links[2].seq, '2');
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P1 UI] Switching a closed-instance rollover wake to Once retargets away from the closed instance and hides its option', async () => {
+  const future = '2027-01-15T09:00:00.000Z';
+  const workspaces = [{
+    id: 'w1',
+    name: 'Finance',
+    manage: true,
+    owners: [ownerEmail],
+    members: [collabEmail],
+    archived: false,
+    mine: true,
+    grants: [],
+    reads: [],
+    readers: [],
+    moved: [],
+    agents: '',
+    series: [{
+      id: 's1',
+      name: 'Monthly',
+      owner: ownerEmail,
+      epoch: 1,
+      since: '2026-12-01T00:00:00.000Z',
+      consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w1', logins: [], autonomous: true },
+      archived: false,
+      requests: [],
+      notes: 0,
+      noteNotices: [],
+      wakes: [],
+      instances: [
+        mkInst('iClosed', '2026-01', {
+          status: 'closed',
+          wakes: [{ id: 'wRoll', target: 'iClosed', at: future, from: ownerEmail, days: ['mon'], times: ['09:00'], tz: 'UTC', rollover: true }],
+        }),
+        mkInst('iOpen', '2026-02', { status: 'open' }),
+      ],
+    }],
+  }];
+  const details = {
+    iClosed: mkDetail('iClosed', '2026-01', { doc: { status: 'closed', items: [] } }),
+    iOpen: mkDetail('iOpen', '2026-02'),
+  };
+  const { page, pageErrors } = await openApp({ workspaces, details, initialHash: '#/iOpen' });
+  try {
+    await page.evaluate(() => (eval('openWakesModal') as (s: string, i: string) => void)('s1', 'iOpen'));
+    await page.click('#pv .wake-card[data-id="wRoll"] [data-act="wake-edit"]');
+    assert.equal(await page.locator('#pv .wtarget').inputValue(), 'iClosed');
+    assert.equal(await page.locator('#pv .wtarget option[value="iClosed"]').count(), 1);
+
+    await page.click('#pv [data-act="wake-mode"][data-mode="once"]');
+    assert.equal(await page.locator('#pv .wtarget option[value="iClosed"]').count(), 0, 'closed rollover option omitted in Once mode');
+    assert.equal(await page.locator('#pv .wtarget').inputValue(), 's1', 'automatically retargeted to series s1');
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+
+  // Collaborator on a single task (series target not allowed) retargets to first open instance
+  const singleWs = [{
+    ...workspaces[0],
+    manage: false,
+    series: [{
+      ...workspaces[0].series[0],
+      single: true,
+      instances: [
+        mkInst('iClosed', '2026-01', {
+          status: 'closed',
+          wakes: [{ id: 'wRollCollab', target: 'iClosed', at: future, from: collabEmail, request: true, days: ['mon'], times: ['09:00'], tz: 'UTC', rollover: true }],
+        }),
+        mkInst('iOpen', '2026-02', { status: 'open' }),
+      ],
+    }],
+  }];
+  const col = await openApp({ email: collabEmail, workspaces: singleWs, details, initialHash: '#/iOpen' });
+  try {
+    await col.page.evaluate(() => (eval('openWakesModal') as (s: string, i: string) => void)('s1', 'iOpen'));
+    await col.page.click('#pv .wake-card[data-id="wRollCollab"] [data-act="wake-edit"]');
+    assert.equal(await col.page.locator('#pv .wtarget').inputValue(), 'iClosed');
+    await col.page.click('#pv [data-act="wake-mode"][data-mode="once"]');
+    assert.equal(await col.page.locator('#pv .wtarget option[value="iClosed"]').count(), 0);
+    assert.equal(await col.page.locator('#pv .wtarget').inputValue(), 'iOpen', 'retargeted to first open instance when series target is disallowed');
+    assert.deepEqual(col.pageErrors, []);
+  } finally {
+    await col.page.close();
+  }
+});
+
+test('[P1] SSE seen:true updates buffered carriedRows so subsequent patch() does not revert unread to true', async () => {
+  const { page, pageErrors } = await openApp();
+  try {
+    await page.evaluate(() => {
+      // Simulate real event for i2 (unread: true) arriving and buffering into carriedRows
+      const i2 = (eval('tree') as any)[0].series[0].instances[1];
+      (eval('hear') as (raw: string) => void)(JSON.stringify({ id: 'i2', summary: { ...i2, unread: true } }));
+      // Before othersDue drains, seen:true arrives for i2 with unread: false
+      (eval('hear') as (raw: string) => void)(JSON.stringify({ id: 'i2', summary: { ...i2, unread: false }, seen: true }));
+    });
+
+    assert.equal(await page.locator('#tree a.row.inst[href="#/i2"] .dot.u').count(), 0, 'unread dot cleared immediately on seen:true');
+    const carriedUnread = await page.evaluate(() => (eval('carriedRows') as Map<string, [number, any]>).get('i2')?.[1]?.unread);
+    assert.equal(carriedUnread, false, 'carriedRows entry updated to unread:false');
+
+    // Now run patch(['i2']) as drain() would after OTHERS_EVERY_MS
+    await page.evaluate(() => (eval('patch') as (ids: string[]) => Promise<void>)(['i2']));
+    assert.equal(await page.locator('#tree a.row.inst[href="#/i2"] .dot.u').count(), 0, 'patch() does not restore stale unread dot');
+    assert.equal(await page.evaluate(() => (eval('tree') as any)[0].series[0].instances[1].unread), false);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P1] Wakes modal async handlers guard closed pv and preserve unsaved drafts on pause/delete', async () => {
+  const future = '2027-01-15T09:00:00.000Z';
+  const workspaces = [{
+    id: 'w1',
+    name: 'Finance',
+    manage: true,
+    owners: [ownerEmail],
+    members: [],
+    archived: false,
+    mine: true,
+    grants: [],
+    reads: [],
+    readers: [],
+    moved: [],
+    agents: '',
+    series: [{
+      id: 's1',
+      name: 'Monthly',
+      owner: ownerEmail,
+      epoch: 1,
+      since: '2026-12-01T00:00:00.000Z',
+      consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w1', logins: [], autonomous: true },
+      archived: false,
+      requests: [],
+      notes: 0,
+      noteNotices: [],
+      wakes: [
+        { id: 'w1', target: 's1', at: future, from: ownerEmail, days: ['mon'], times: ['09:00'], tz: 'UTC', paused: false },
+        { id: 'w2', target: 's1', at: future, from: ownerEmail, days: ['tue'], times: ['10:00'], tz: 'UTC', paused: false },
+      ],
+      instances: [mkInst('i1', '2026-01')],
+    }],
+  }];
+  const { page, customHandlers, pageErrors } = await openApp({ workspaces });
+  try {
+    // 1. Preserve unsaved form text across wake-toggle-pause and wake-delete
+    await page.evaluate(() => (eval('openWakesModal') as (s: string, i: string) => void)('s1', 'i1'));
+    await page.fill('#pv .wake-form .wtext', 'Unsaved draft message');
+    await page.click('#pv .wake-card[data-id="w1"] [data-act="wake-toggle-pause"]');
+    await page.waitForFunction(() => !document.querySelector('[data-act="wake-toggle-pause"][aria-busy]'));
+    assert.equal(await page.locator('#pv .wake-form .wtext').inputValue(), 'Unsaved draft message', 'draft preserved after wake-toggle-pause');
+
+    await page.click('#pv .wake-card[data-id="w2"] [data-act="wake-delete"]');
+    await page.waitForFunction(() => !document.querySelector('[data-act="wake-delete"][aria-busy]'));
+    assert.equal(await page.locator('#pv .wake-form .wtext').inputValue(), 'Unsaved draft message', 'draft preserved after deleting another wake');
+
+    // 2. Closing modal while wake-save, wake-toggle-pause, or wake-delete is in flight must NOT throw or reopen #pv
+    const holdWakeReq = (methodMatch: string) => {
+      const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      let armed = true;
+      customHandlers.push(async (url, method, r) => {
+        if (armed && method === methodMatch && url.pathname.startsWith('/api/wakes/')) {
+          armed = false;
+          started.resolve();
+          await release.promise;
+          await r.fulfill({ json: { ok: true } });
+          return true;
+        }
+        return false;
+      });
+      return { started, release };
+    };
+
+    const saveHold = holdWakeReq('PUT');
+    await page.fill('#pv .wake-form .wat', '2027-02-01T09:00');
+    await page.click('#pv [data-act="wake-save"]');
+    await saveHold.started.promise;
+    await page.evaluate(() => (eval('closePv') as (b?: boolean) => void)(true));
+    saveHold.release.resolve();
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => eval('pv')), null, 'modal stays closed after in-flight wake-save finishes');
+
+    const pauseHold = holdWakeReq('PATCH');
+    await page.evaluate(() => (eval('openWakesModal') as (s: string, i: string) => void)('s1', 'i1'));
+    await page.click('#pv .wake-card[data-id="w1"] [data-act="wake-toggle-pause"]');
+    await pauseHold.started.promise;
+    await page.evaluate(() => (eval('closePv') as (b?: boolean) => void)(true));
+    pauseHold.release.resolve();
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => eval('pv')), null, 'modal stays closed after in-flight wake-toggle-pause finishes');
+
+    const delHold = holdWakeReq('DELETE');
+    await page.evaluate(() => (eval('openWakesModal') as (s: string, i: string) => void)('s1', 'i1'));
+    await page.click('#pv .wake-card[data-id="w1"] [data-act="wake-delete"]');
+    await delHold.started.promise;
+    await page.evaluate(() => (eval('closePv') as (b?: boolean) => void)(true));
+    delHold.release.resolve();
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => eval('pv')), null, 'modal stays closed after in-flight wake-delete finishes');
+
+    // 3. wake-edit-cancel handles missing series gracefully
+    await page.evaluate(async () => {
+      (eval('openWakesModal') as (s: string, i: string) => void)('s1', 'i1');
+      (eval('pv') as any).settings.seriesId = 'missing-series';
+      const btn = document.createElement('button');
+      await (eval('onAct') as (a: string, el: HTMLElement) => Promise<void>)('wake-edit-cancel', btn);
+    });
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P1] Wakes modal omits Add form for non-owner on closed ungrouped task and guards empty target in wake-save', async () => {
+  const workspaces = [{
+    id: 'w1',
+    name: 'Finance',
+    manage: false,
+    owners: [ownerEmail],
+    members: [collabEmail],
+    archived: false,
+    mine: true,
+    grants: [],
+    reads: [],
+    readers: [],
+    moved: [],
+    agents: '',
+    series: [{
+      id: 'sTask',
+      name: 'One-off Task',
+      single: true,
+      owner: ownerEmail,
+      epoch: 1,
+      since: '2026-12-01T00:00:00.000Z',
+      consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w1', logins: [], autonomous: true },
+      archived: false,
+      requests: [],
+      notes: 0,
+      noteNotices: [],
+      wakes: [],
+      instances: [mkInst('iTask', 'One-off Task', { status: 'closed' })],
+    }],
+  }];
+  const details = { iTask: mkDetail('iTask', 'One-off Task', { doc: { status: 'closed', items: [] } }) };
+  const { page, requests, pageErrors } = await openApp({ email: collabEmail, workspaces, details, initialHash: '#/iTask' });
+  try {
+    await page.evaluate(() => (eval('openWakesModal') as (s: string, i: string | null) => void)('sTask', null));
+    await page.waitForSelector('#pv .wake-banner');
+    assert.equal(await page.locator('#pv .wake-form').count(), 0, 'Add schedule form omitted when no valid target exists');
+    assert.match(await page.locator('#pv').innerText(), /no open instance/i);
+    assert.match(await page.locator('#pv').innerText(), /owner or a workspace manager/i);
+
+    // Direct wake-save guard when d.target is empty -> toasts instead of PUT /api/wakes/
+    requests.length = 0;
+    await page.evaluate(async () => {
+      (eval('pv') as any).wakeDraft.target = '';
+      await (eval('onAct') as (a: string, el: HTMLElement) => Promise<void>)('wake-save', document.createElement('button'));
+    });
+    assert.ok(requests.every(r => !r.path.startsWith('/api/wakes/')), 'no /api/wakes/ request sent when target is empty');
+    assert.ok((await page.locator('#toasts .toast').allTextContents()).some(t => /Choose a target/.test(t)));
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P1] syncSidebarHighlight() invalidates drawn cache and navigateToHash() restores sidebar on fetch error', async () => {
+  const { page, customHandlers, pageErrors } = await openApp();
+  try {
+    await page.evaluate(() => {
+      (eval('tree') as any)[0].series[0].instances[1].unread = true;
+      (eval('renderSide') as () => void)();
+    });
+    assert.equal(await page.locator('#tree a.row.inst[href="#/i1"].on').count(), 1);
+    assert.equal(await page.locator('#tree a.row.inst[href="#/i2"] .dot.u').count(), 1);
+
+    customHandlers.push((url, _m, r) => {
+      if (url.pathname === '/api/instances/i2') {
+        r.fulfill({ status: 500, body: 'Boom' });
+        return true;
+      }
+      return false;
+    });
+
+    await page.click('#tree a.row.inst[href="#/i2"]');
+    await page.waitForSelector('#toasts .toast:has-text("Boom")');
+
+    // Sidebar must have restored highlight to i1 and unread dot to i2 (not left stale by drawn cache!)
+    assert.equal(await page.locator('#tree a.row.inst[href="#/i1"].on').count(), 1, 'highlight restored to i1');
+    assert.equal(await page.locator('#tree a.row.inst[href="#/i2"].on').count(), 0, 'optimistic highlight cleared from failed i2');
+    assert.equal(await page.locator('#tree a.row.inst[href="#/i2"] .dot.u').count(), 1, 'unread dot restored on failed i2');
+    assert.deepEqual(pageErrors, ['Boom']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P1] Sidebar row gear/plus action aborts if navigateToHash() is aborted mid-flight', async () => {
+  const workspaces = [
+    {
+      id: 'w1',
+      name: 'Alpha',
+      manage: true,
+      owners: [ownerEmail],
+      members: [],
+      archived: false,
+      mine: true,
+      grants: [],
+      reads: [],
+      readers: [],
+      moved: [],
+      agents: '',
+      series: [{
+        id: 's1', name: 'Series One', owner: ownerEmail, epoch: 1, since: '2026-12-01T00:00:00.000Z',
+        consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w1', logins: [], autonomous: true },
+        archived: false, wakes: [], requests: [], notes: 0, noteNotices: [],
+        instances: [mkInst('i1', '2026-01')],
+      }],
+    },
+    {
+      id: 'w2',
+      name: 'Beta',
+      manage: true,
+      owners: [ownerEmail],
+      members: [],
+      archived: false,
+      mine: true,
+      grants: [],
+      reads: [],
+      readers: [],
+      moved: [],
+      agents: '',
+      series: [{
+        id: 's2', name: 'Series Two', owner: ownerEmail, epoch: 1, since: '2026-12-01T00:00:00.000Z',
+        consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w2', logins: [], autonomous: true },
+        archived: false, wakes: [], requests: [], notes: 0, noteNotices: [],
+        instances: [mkInst('i2', '2026-02')],
+      }],
+    },
+  ];
+  const { page, customHandlers, pageErrors } = await openApp({ workspaces });
+  try {
+    // Expand w2 and hover s2 so its gear button becomes visible
+    await page.click('#tree .row.ws:has(> a[href="#/w2"]) .chev');
+    await page.waitForSelector('#tree .row.ser:has(> a[href="#/s2"])');
+    await page.hover('#tree .row.ser:has(> a[href="#/s2"])');
+    await page.waitForSelector('#tree [data-act="settings"][data-id="s2"]');
+
+    const i2Started = Promise.withResolvers<void>();
+    const i2Release = Promise.withResolvers<void>();
+    customHandlers.push(async (url, _m, r) => {
+      if (url.pathname === '/api/instances/i2') {
+        i2Started.resolve();
+        await i2Release.promise;
+        try { await r.fulfill({ json: mkDetail('i2', '2026-02') }); } catch {}
+        return true;
+      }
+      return false;
+    });
+
+    // Click s2's gear button, then abort by clicking back to i1 while i2 fetch is still pending
+    await page.click('#tree [data-act="settings"][data-id="s2"]');
+    await i2Started.promise;
+    await page.click('#tree a.row.inst[href="#/i1"]');
+    i2Release.resolve();
+    await page.waitForTimeout(150);
+
+    assert.equal(await page.evaluate(() => eval('pv')), null, 'aborted sidebar gear action must NOT open settings for wrong cur');
+    assert.equal(await page.evaluate(() => (eval('cur') as any)?.s?.id), 's1');
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P2] Reject busy guard preserves disabled Approve button during active run and disabled pa-btn styling applies', async () => {
+  const details = {
+    i1: mkDetail('i1', '2026-01', {
+      run: { n: 1, browsers: [], yours: [], cost: 0 },
+      log: [
+        { seq: 1, at: '2026-12-09T10:00:00.000Z', by: ownerEmail, op: 'create' },
+        { seq: 2, at: '2026-12-09T10:01:00.000Z', by: 'agent', op: 'comment', thread: 'c2', ask: 'proposal', text: 'Send file to bank?' },
+      ],
+      waiting: [{ who: ownerEmail, seq: 2 }],
+      decidableProposals: [2],
+    }),
+  };
+  const { page, customHandlers, pageErrors } = await openApp({ details });
+  try {
+    await page.evaluate(() => { (eval('ui') as any).open = true; (eval('renderLog') as () => void)(); });
+    await page.waitForSelector('#conv .post[data-seq="2"] [data-act="reply"][data-mode="reject"]');
+
+    // Check Approve button is initially disabled during active run
+    assert.equal(await page.locator('#conv .post[data-seq="2"] [data-act="approve"]').isDisabled(), true);
+
+    // Verify CSS disabled styling for .post .pa .pa-btn:disabled
+    const disabledStyle = await page.evaluate(() => {
+      const btn = document.querySelector('#conv .post[data-seq="2"] > .pa .pa-btn.approve') as HTMLButtonElement;
+      btn.disabled = true;
+      const cs = getComputedStyle(btn);
+      const out = { opacity: cs.opacity, cursor: cs.cursor };
+      btn.disabled = false;
+      return out;
+    });
+    assert.equal(disabledStyle.opacity, '0.45');
+    assert.equal(disabledStyle.cursor, 'default');
+
+    // Open Reject box and make POST /api/messages fail so finally runs while DOM stays mounted
+    customHandlers.push((url, method, r) => {
+      if (method === 'POST' && url.pathname === '/api/messages') {
+        r.fulfill({ status: 500, body: 'Temporary failure' });
+        return true;
+      }
+      return false;
+    });
+
+    await page.click('#conv .post[data-seq="2"] > .pa [data-mode="reject"]');
+    await page.click('#conv .post[data-seq="2"] [data-act="reject"]');
+    await page.waitForSelector('#toasts .toast:has-text("Temporary failure")');
+    await page.waitForFunction(() => !document.querySelector('#conv .post[data-seq="2"] [data-act="reject"][aria-busy]'));
+
+    assert.equal(await page.locator('#conv .post[data-seq="2"] [data-act="approve"]').isDisabled(), true, 'Approve stays disabled after Reject busy guard finishes');
+    assert.equal(await page.locator('#conv .post[data-seq="2"] [data-act="reject"]').isDisabled(), false, 'Reject re-enabled after failure');
+    assert.deepEqual(pageErrors, ['Temporary failure']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P2] toggleAudit() rapid toggle ignores stale trace responses and keeps loading state until latest resolves', async () => {
+  const { page, customHandlers, pageErrors } = await openApp();
+  try {
+    await page.evaluate(() => { (eval('ui') as any).open = true; (eval('renderLog') as () => void)(); });
+    let traceCalls = 0;
+    const req1Started = Promise.withResolvers<void>();
+    const req1Release = Promise.withResolvers<void>();
+    const req2Started = Promise.withResolvers<void>();
+    const req2Release = Promise.withResolvers<void>();
+
+    customHandlers.push(async (url, _m, r) => {
+      if (url.pathname === '/api/instances/i1/trace') {
+        const idx = ++traceCalls;
+        if (idx === 1) {
+          req1Started.resolve();
+          await req1Release.promise;
+          try { await r.fulfill({ json: [{ at: '2026-12-09T10:01:00.000Z', kind: 'say', text: 'STALE_TRACE' }] }); } catch {}
+          return true;
+        }
+        req2Started.resolve();
+        await req2Release.promise;
+        await r.fulfill({ json: [{ at: '2026-12-09T10:02:00.000Z', kind: 'say', text: 'FRESH_TRACE' }] });
+        return true;
+      }
+      return false;
+    });
+
+    // Rapidly toggle: Audit (req1) -> Conversation -> Audit (req2)
+    await page.click('#log .seg [data-act="audit"]');
+    await req1Started.promise;
+    await page.click('#log .seg [data-act="audit"]');
+    await page.click('#log .seg [data-act="audit"]');
+    await req2Started.promise;
+
+    // Release stale req1 first; Audit must stay on Loading… and ignore STALE_TRACE
+    req1Release.resolve();
+    await page.waitForTimeout(80);
+    assert.match(await page.locator('#audit').innerText(), /Loading…/, 'stale req1 must not clear req2 loading spinner');
+    assert.doesNotMatch(await page.locator('#audit').innerText(), /STALE_TRACE/);
+
+    // Release fresh req2 -> FRESH_TRACE renders with zero error toasts
+    req2Release.resolve();
+    await page.waitForSelector('#audit:has-text("FRESH_TRACE")');
+    assert.deepEqual(await page.locator('#toasts .toast').allTextContents(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P2] Failed Excel sheet load renders error instead of infinite Loading… and recovers cleanly on retry', async () => {
+  const { page, customHandlers, pageErrors } = await openApp();
+  try {
+    let sheet1Mode: 'err-msg' | 'err-empty' | 'ok' = 'err-msg';
+    customHandlers.push((url, _m, r) => {
+      if (url.pathname.startsWith('/preview/')) {
+        if (url.searchParams.get('sheet') === '1') {
+          if (sheet1Mode === 'err-msg') {
+            r.fulfill({ status: 500, body: 'Corrupt sheet XML' });
+          } else if (sheet1Mode === 'err-empty') {
+            r.fulfill({ status: 500, body: '' });
+          } else {
+            r.fulfill({ json: { name: 'Summary', truncated: false, rows: [['Recovered']] } });
+          }
+          return true;
+        }
+        r.fulfill({ json: { sheets: [{ name: 'Data', at: 0, rows: [['A']] }, { name: 'Summary', at: 1 }] } });
+        return true;
+      }
+      return false;
+    });
+
+    await page.evaluate(() => (eval('preview') as (p: string) => Promise<void>)('working/book.xlsx'));
+    await page.waitForSelector('#pv table.sh td:text-is("A")');
+
+    // First click fails with server message -> renders error instead of staying stuck on Loading…
+    await page.click('#pv .tabs [data-act="sheet"][data-k="1"]');
+    await page.waitForSelector('#pv .pvb .empty:has-text("Corrupt sheet XML")');
+    assert.doesNotMatch(await page.locator('#pv .pvb').innerText(), /Loading…/);
+
+    // Second click fails with empty body -> renders fallback message instead of Loading…
+    sheet1Mode = 'err-empty';
+    await page.click('#pv .tabs [data-act="sheet"][data-k="1"]');
+    await page.waitForSelector('#pv .pvb .empty:has-text("Failed to load sheet")');
+    assert.doesNotMatch(await page.locator('#pv .pvb').innerText(), /Loading…/);
+
+    // Third click succeeds -> clears error and displays rows
+    sheet1Mode = 'ok';
+    await page.click('#pv .tabs [data-act="sheet"][data-k="1"]');
+    await page.waitForSelector('#pv table.sh td:text-is("Recovered")');
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('[P2] applySummaryRow() and patch() propagate s.single task rename to s.name', async () => {
+  const workspaces = [{
+    id: 'w1',
+    name: 'Finance',
+    manage: true,
+    owners: [ownerEmail],
+    members: [],
+    archived: false,
+    mine: true,
+    grants: [],
+    reads: [],
+    readers: [],
+    moved: [],
+    agents: '',
+    series: [{
+      id: 'sSingle',
+      name: 'Initial Task',
+      single: true,
+      owner: ownerEmail,
+      epoch: 1,
+      since: '2026-12-01T00:00:00.000Z',
+      consent: { by: ownerEmail, at: '2026-12-01T00:00:00.000Z', workspace: 'w1', logins: [], autonomous: true },
+      archived: false,
+      requests: [],
+      notes: 0,
+      noteNotices: [],
+      wakes: [],
+      instances: [mkInst('iSingle', 'Initial Task')],
+    }],
+  }];
+  const details = { iSingle: mkDetail('iSingle', 'Initial Task') };
+  const { page, pageErrors } = await openApp({ workspaces, details, initialHash: '#/iSingle' });
+  try {
+    // 1. applySummaryRow() updates s.name when s.single task label changes
+    const afterSummary = await page.evaluate(() => {
+      const s = (eval('tree') as any)[0].series[0], i = s.instances[0];
+      (eval('applySummaryRow') as (r: unknown) => boolean)({ ...i, label: 'Renamed via summary' });
+      return { sName: s.name, iLabel: i.label };
+    });
+    assert.deepEqual(afterSummary, { sName: 'Renamed via summary', iLabel: 'Renamed via summary' });
+
+    // 2. patch() updates s.name when s.single task label changes
+    details.iSingle.summary = mkInst('iSingle', 'Renamed via patch');
+    const afterPatch = await page.evaluate(async () => {
+      await (eval('patch') as (ids: string[]) => Promise<void>)(['iSingle']);
+      const s = (eval('tree') as any)[0].series[0], i = s.instances[0];
+      return { sName: s.name, iLabel: i.label };
+    });
+    assert.deepEqual(afterPatch, { sName: 'Renamed via patch', iLabel: 'Renamed via patch' });
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
