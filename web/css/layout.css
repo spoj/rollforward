@@ -179,12 +179,47 @@ button.twisty:hover { background: var(--rule); color: var(--ink); }
 .mvarrow { grid-area: 2 / 2; align-self: center; color: var(--ink); }
 .mvgo { justify-content: space-between; }
 .mvgo .sub { flex: 1 1 12em; }
-/* A wake: its time and the label it starts side by side and one width, or one over the other where two times wouldn't show whole,
-   then its days and buttons. */
-.wakerow { display: grid; grid-template-columns: repeat(auto-fit, minmax(14em, 1fr)); gap: 8px; }
-.wakerow + .wakerow { padding-top: 10px; border-top: 1px solid var(--rule); }
-.wakerow > input { width: 100%; min-width: 0; }
-.wakerow > .wtext, .wakerow > .row2, .wakerow > .sub { grid-column: 1 / -1; }
+/* Unified series wakes modal */
+.wake-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 8px 10px; border-radius: var(--r1); background: var(--paper); border: 1px solid var(--rule); font-size: 12.5px; color: var(--ink-2); }
+.wake-list { display: grid; gap: 8px; }
+.wake-card { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--rule); border-radius: var(--r1); background: var(--sheet); }
+.wake-card.paused { opacity: .72; background: var(--paper); }
+.wake-card.editing { border-color: var(--person); }
+.wake-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.wake-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }
+.wake-acts { display: inline-flex; flex: none; align-items: center; gap: 4px; white-space: nowrap; }
+.wake-acts .quiet { padding: 2px 6px; font-size: 12px; }
+.wake-acts .quiet.danger-link { color: var(--red); }
+.wake-chip { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 10px; font-size: 11.5px; font-weight: 500; border: 1px solid var(--rule-2); background: var(--paper); color: var(--ink-2); white-space: nowrap; }
+.wake-chip.new-inst { border-color: var(--person); color: var(--person); }
+.wake-chip.paused { border-color: var(--rule-2); color: var(--ink-3); font-style: italic; }
+.wake-chip.req { border-style: dashed; color: var(--ink-3); }
+.wake-cadence { font-size: 13px; font-weight: 500; color: var(--ink); }
+.wake-msg { font-size: 13px; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; }
+.wake-form { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--rule); }
+.wake-form h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.wake-field { display: grid; gap: 4px; }
+.wake-field > .sub { font-size: 12px; }
+.wake-form > input, .wake-form select, .wake-form .wtext, .wake-form .wat { width: 100%; min-width: 0; }
+.wake-seg { display: inline-flex; width: fit-content; border: 1px solid var(--rule-2); border-radius: var(--r1); overflow: hidden; background: var(--paper); }
+.wake-seg button { all: unset; cursor: pointer; padding: 5px 12px; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
+.wake-seg button.sel { background: var(--sheet); color: var(--ink); font-weight: 500; box-shadow: inset 0 0 0 1px var(--rule-2); }
+.wake-days { display: flex; flex-wrap: wrap; gap: 5px; }
+.day-pill { all: unset; display: inline-flex; align-items: center; justify-content: center; padding: 4px 10px; border: 1px solid var(--rule-2); border-radius: 14px; font-size: 12px; color: var(--ink-2); background: var(--paper); cursor: pointer; user-select: none; }
+.day-pill.on { background: var(--person); border-color: var(--person); color: #fff; font-weight: 500; }
+.wake-times { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.time-chip { display: inline-flex; align-items: center; gap: 2px; border: 1px solid var(--rule-2); border-radius: var(--r1); padding: 2px 4px 2px 6px; background: var(--sheet); }
+.time-chip input[type=time] { border: 0; padding: 3px 2px; font: inherit; font-size: 12.5px; background: transparent; color: var(--ink); }
+.time-chip button { all: unset; cursor: pointer; padding: 0 4px; color: var(--ink-3); font-size: 14px; line-height: 1; }
+.time-chip button:hover { color: var(--ink); }
+.wake-monthly-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.wake-monthly-row select { flex: 1 1 12em; }
+.wake-monthly-row input[type=number] { width: 5.5em; font: inherit; padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); background: var(--sheet); color: var(--ink); }
+.wake-adv { font-size: 12px; color: var(--ink-3); }
+.wake-adv summary { cursor: pointer; }
+.wake-adv input { margin-top: 6px; width: 100%; }
+.wakes-summary { justify-content: space-between; }
+.row.wake.paused { opacity: .65; }
 /* The sidebar's foot: Settings, which opens your logins and tokens, the version the server runs, and « to fold the sidebar to a
    rail, as this browser keeps it. */
 .sidefoot { display: grid; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--rule); }

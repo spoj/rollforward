@@ -31,22 +31,24 @@ rf comment --mine [--json]
   Commits your instance's whole folder as it is now, in your name, to its history: the folder is a repository, which only the
   server commits; read it with git log, show or diff, such as git diff HEAD -- working. Each run's end commits it too, in your
   name, and an approval and closing, in the name of whoever approved or closed.`,
-  wake: `rf wake TARGET AT [--label LABEL] [--days DAYS] [--check PATH [--deadline ISO] [--max-stale MIN] [--backstop-hours H]] [TEXT] | rf wake --cancel ID
+  wake: `rf wake TARGET AT [--label LABEL] [--days DAYS] [--times HH:MM,...] [--monthly RULE] [--tz IANA] [--check PATH [--deadline ISO] [--max-stale MIN] [--backstop-hours H]] [TEXT] | rf wake --cancel|--pause|--resume ID
   Schedules a later run of your own series, with who woke it and TEXT. Execution requires your series owner's autonomous consent;
-  otherwise it waits as a request for that owner. TARGET is . for your own instance, or .. for your series to start a new period
-  labelled LABEL; any wake resolving to an existing sibling instance waits as a request for your owner. Runs can only wake their own
+  otherwise it waits as a request for that owner. TARGET is . for your own instance, or .. for your series to start a new instance
+  (unnamed unless --label LABEL is given); any wake resolving to an existing sibling instance waits as a request for your owner. Runs can only wake their own
   series (use rf comment .. or rf comment ../../<series> for read-only series-level notes).
-  AT is now, +<n>m, +<n>h, +<n>d, or a date and time with its offset, such as
-  2026-09-14T07:00+08:00. --days, such as mon-fri or mon,wed,fri, repeats it each week on those days at AT's time; a series'
-  LABEL then holds the date AT falls on, or that of the day before it that it fires on, and moves on with it. A target has as many wakes as are set, firing at least 15 minutes
-  apart; setting a series' wake for a LABEL already pending moves it. Each run's first message lists the wakes pending for
-  its instance and series, by ID, which --cancel cancels. A closed instance can't be woken: to record an outcome on one,
-  use rf outcome PATH TEXT (after opening a new period if needed).
+  AT is now, next, +<n>m, +<n>h, +<n>d, or a date and time with its offset, such as
+  2026-09-14T07:00+08:00. --days, such as mon-fri or mon,wed,fri, repeats it each week on those days; --monthly accepts
+  1st-workday, workday:N, last-workday, last, or day:N. --times, such as 10:00,13:00,16:00, sets multiple 24h times of day
+  in --tz (an IANA timezone such as Asia/Hong_Kong). A series' optional legacy LABEL with a date moves on with weekly days.
+  A target has as many wakes as are set, firing at least 15 minutes apart; setting a series' wake for a LABEL already pending moves it.
+  Each run's first message lists the wakes pending for its instance and series, by ID, which --cancel cancels, --pause pauses,
+  and --resume resumes. A closed instance can't be woken directly (recurring wakes on an open instance roll over to a new instance
+  when closed): to record an outcome on a closed instance, use rf outcome PATH TEXT.
   With the owner's wake-check capability, --check working/FILE.py or working/FILE.ts checks a wake of your own series in the
   read-only sandbox, with rf show, live skills at $RF_SKILLS and the selected indexes. Print just {"decision":"stop","message":"No new files"} or
   {"decision":"continue","message":"New file found"}. Errors or stale index caches (older than 150m by default, or --max-stale MIN)
   fall through to Pi. --deadline TIME (ISO with offset) makes Pi run by that time even if the check would stop; recurring
-  --days checks also fall through to Pi after 24h of skipped checks by default (or --backstop-hours H).`,
+  checks also fall through to Pi after 24h of skipped checks by default (or --backstop-hours H).`,
   outcome: `rf outcome PATH [--on ITEM[@REF]] [--in THREAD] TEXT|-
   Records a free-text outcome on a closed instance of your own series, such as ../<label>, or an item of it, at a place in
   its file if given, as a later entry it keeps; it is never changed. It links your instance, and THREAD of yours, where the
@@ -145,11 +147,28 @@ async function comment() {
   }).join('\n') || 'No messages.' };
 }
 
-// rf wake TARGET AT [--label LABEL] [--days DAYS] [TEXT]: the folder becomes an id, then the wake is set as a person sets one.
+const parseMonthlyFlag = (raw: string) => {
+  const s = raw.trim().toLowerCase();
+  if (s === 'last') return { kind: 'last' };
+  if (s === 'last-workday') return { kind: 'last-workday' };
+  const wd = /^(?:(\d+)(?:st|nd|rd|th)-workday|workday:(\d+))$/.exec(s);
+  if (wd) return { kind: 'workday', n: Number(wd[1] ?? wd[2]) };
+  const day = /^day:(\d+)$/.exec(s);
+  if (day) return { kind: 'day', day: Number(day[1]) };
+  return null;
+};
+const fmtMonthly = (m: { kind: string; day?: number; n?: number }) => {
+  if (m.kind === 'day') return `day ${m.day}`;
+  if (m.kind === 'last') return 'last day';
+  if (m.kind === 'last-workday') return 'last workday';
+  const n = m.n ?? 1, mod100 = n % 100;
+  return `${n}${mod100 >= 11 && mod100 <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th')} workday`;
+};
+// rf wake TARGET AT [--label LABEL] [--days DAYS] [--times HH:MM,...] [--monthly RULE] [--tz IANA] [TEXT]: the folder becomes an id, then the wake is set as a person sets one.
 const wake = async () => {
   const o: Record<string, string> = {}, rest: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    const flag = /^--(label|days|cancel|check|deadline|max-stale|backstop-hours)$/.exec(args[i])?.[1];
+    const flag = /^--(label|days|times|monthly|tz|cancel|pause|resume|check|deadline|max-stale|backstop-hours)$/.exec(args[i])?.[1];
     if (flag) {
       if (args[i + 1] === undefined) return { ok: false, text: `--${flag} takes a value` };
       o[flag] = args[++i];
@@ -157,18 +176,36 @@ const wake = async () => {
     else rest.push(args[i]);
   }
   if (o.cancel !== undefined && !rest.length) return send('DELETE', `api/wakes/${o.cancel}`);
+  if (o.pause !== undefined && !rest.length) {
+    const res = await send('PATCH', `api/wakes/${o.pause}`, JSON.stringify({ paused: true }));
+    if (!res.ok) return res;
+    return { ok: true, text: `paused wake ${o.pause}` };
+  }
+  if (o.resume !== undefined && !rest.length) {
+    const res = await send('PATCH', `api/wakes/${o.resume}`, JSON.stringify({ paused: false }));
+    if (!res.ok) return res;
+    const k = JSON.parse(res.text);
+    return { ok: true, text: `resumed wake ${o.resume} (next ${k.at})` };
+  }
   const [target, at, ...words] = rest;
   if (!target || !at) return usage('wake');
+  let monthly;
+  if (o.monthly !== undefined) {
+    monthly = parseMonthlyFlag(o.monthly);
+    if (!monthly) return { ok: false, text: '--monthly: use 1st-workday, workday:N, last-workday, last, or day:N' };
+  }
+  const times = o.times !== undefined ? o.times.split(',').map(s => s.trim()).filter(Boolean) : undefined;
   const found = await send('GET', `api/resolve?path=${encodeURIComponent(target)}`);
   if (!found.ok) return found;
   const num = (v?: string) => (v === undefined ? undefined : /^\d+$/.test(v) ? Number(v) : v);
   const { id, kind } = JSON.parse(found.text), set = await send('PUT', `api/wakes/${id}`, JSON.stringify({
-    at, label: o.label, days: o.days, check: o.check, deadline: o.deadline,
+    at, label: o.label, days: o.days, monthly, times, tz: o.tz, check: o.check, deadline: o.deadline,
     maxStaleMin: num(o['max-stale']), backstopHours: num(o['backstop-hours']), text: words.join(' ') || undefined,
   }));
   if (!set.ok) return set;
   const k = JSON.parse(set.text);
-  return { ok: true, text: `set: ${target} ${kind === 'series' ? `starts ${k.label}` : 'wakes'} at ${k.at}${k.days ? `, then each ${k.days.join(', ')}` : ''} (wake ${k.id})${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}` };
+  const cadence = `${k.days ? `, then each ${k.days.join(', ')}` : k.monthly ? `, then monthly (${fmtMonthly(k.monthly)})` : ''}${k.times?.length ? ` at ${k.times.join(', ')}` : ''}${k.tz ? ` (${k.tz})` : ''}`;
+  return { ok: true, text: `set: ${target} ${kind === 'series' ? (k.label ? `starts ${k.label}` : 'starts a new instance') : 'wakes'} at ${k.at}${cadence} (wake ${k.id})${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}` };
 };
 
 // rf outcome PATH …: the folder becomes an id, then the free-text outcome goes to that closed instance.

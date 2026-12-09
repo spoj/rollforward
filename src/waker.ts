@@ -3,12 +3,12 @@ import { freemem } from 'node:os';
 import { closeSync, existsSync, fstatSync, mkdirSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
-import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, seriesDir, type Entry, type Instance } from './store.ts';
+import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpError, instance, instances, instancesBySeries, labels, newId, nextFreeLabel as freeLabel, openFile, seriesDir, type Entry, type Instance } from './store.ts';
 import { pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, prune, type Snapshot } from './indexes.ts';
 import { act, canSee, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
-import { asPerson, can, usersView, type User } from './auth.ts';
+import { asPerson, can, usersView, type Me, type User } from './auth.ts';
 import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, type Browsers } from './browsers.ts';
 import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
@@ -54,7 +54,7 @@ const queuedWhyMap = new Map<string, string>();
 const retiring = new Set<Active>();
 export const isRetiring = (instId: string): boolean => [...retiring].some(a => a.inst.id === instId);
 
-type Check = { id: string; wake: Wake; seriesId: string; label?: string; inst?: Instance; authority: Authority; token: string; cancel: AbortController; signal?: AbortSignal; view?: View; indexes?: Snapshot; indexCut?: AbortController; ended?: Promise<void> };
+type Check = { id: string; wake: Wake; seriesId: string; label?: string; inst?: Instance; rolloverFrom?: Instance; authority: Authority; token: string; cancel: AbortController; signal?: AbortSignal; view?: View; indexes?: Snapshot; indexCut?: AbortController; ended?: Promise<void> };
 const checking = new Map<string, Check>();
 export const busy = (series: string) => active.has(series) || checking.has(series);
 
@@ -267,7 +267,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     .map(e => e.skippedChecks as SkippedChecks);
   return `Instance ${inst.label}, run ${n}.`
     + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
-    + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : `starting ${k.label}`} at ${k.at}${k.days ? `, then each ${k.days.join(', ')}` : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
+    + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : k.label ? `starting ${k.label}` : 'starting a new instance'} at ${k.at}${describeCadence(k)}${k.paused ? ' [paused]' : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
     + (outcomes.length ? ` Outcomes on earlier instances: ${outcomes.join('; ')}.` : '')
     + (asks.length ? ` Pending ${asks.length === 1 ? 'reply' : 'replies'}: ${asks.map(({ e, forWho }) => `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, ${JSON.stringify(e.text)}`).join('; ')}.` : '')
     + (series.length ? ` ${first ? 'Series notes' : 'New series notes'}${seriesOmitted ? ` (latest ${series.length} of ${series.length + seriesOmitted}; older in ../.notes/log.jsonl)` : ''}: ${series.map((e, i) => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(clipNote(e.text, i === series.length - 1 ? SERIES_NOTES_TAIL_CHARS : SERIES_NOTE_CHARS))}${noteFiles(e)}${e.request ? ' [request]' : ''}`).join('; ')}.` : '')
@@ -697,7 +697,7 @@ export async function remove(inst: Instance, by: string, fields: () => Record<st
   for (const a of runs) if (hasCalls(a)) await drainCalls(a);
   for (const a of runs) finish(a, true, CUT.deleted);
   const w = wakes();
-  for (const [id, k] of Object.entries(w.pending)) if (k.target === inst.id || (k.target === inst.seriesId && (task || (k.label === inst.label && !k.days)))) delete w.pending[id];
+  for (const [id, k] of Object.entries(w.pending)) if (k.target === inst.id || (k.target === inst.seriesId && (task || (k.label === inst.label && !isRecurring(k))))) delete w.pending[id];
   for (const [id, r] of Object.entries(w.requests)) if (r.inst === inst.id || r.target === inst.id
     || (r.series === inst.seriesId && (task || !r.target && r.label === inst.label))) delete w.requests[id];
   delete w.fired[inst.id];
@@ -791,12 +791,37 @@ function wakeBackstopHours(override?: number): number {
   return Number.isFinite(hours) && hours > 0 ? hours : WAKE_BACKSTOP_HOURS;
 }
 export type SkippedChecks = { count: number; since: string; until: string; lastMessage?: string };
+export type MonthlyRule =
+  | { kind: 'day'; day: number }
+  | { kind: 'last' }
+  | { kind: 'workday'; n: number }
+  | { kind: 'last-workday' };
 export type Wake = {
   target: string; at: string; from: string; immediate?: boolean; label?: string; inst?: string; sourceRun?: number;
-  days?: string[]; text?: string; request?: true; check?: string; deadline?: string;
+  days?: string[]; monthly?: MonthlyRule; times?: string[]; tz?: string; paused?: boolean; rollover?: boolean;
+  text?: string; request?: boolean; check?: string; deadline?: string;
   deadlineTarget?: string; deadlineLabel?: string; maxStaleMin?: number; backstopHours?: number; rev?: number;
   skipCount?: number; skipSince?: string; lastSkipAt?: string; lastSkipMessage?: string;
 };
+export const isRecurring = (k: Pick<Wake, 'days' | 'monthly'>): boolean => Boolean((k.days && k.days.length > 0) || k.monthly);
+function ordinal(n: number): string {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  return `${n}${['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`;
+}
+export function formatMonthly(m: MonthlyRule): string {
+  if (m.kind === 'day') return `day ${m.day}`;
+  if (m.kind === 'last') return 'last day';
+  if (m.kind === 'last-workday') return 'last workday';
+  return `${ordinal(m.n)} workday`;
+}
+function describeCadence(k: Pick<Wake, 'days' | 'monthly' | 'times' | 'tz'>): string {
+  const timePart = k.times?.length ? ` at ${k.times.join(', ')}` : '';
+  const tzPart = k.tz ? ` (${k.tz})` : '';
+  if (k.days?.length) return `, then each ${k.days.join(', ')}${timePart}${tzPart}`;
+  if (k.monthly) return `, then monthly (${formatMonthly(k.monthly)})${timePart}${tzPart}`;
+  return '';
+}
 export type Request = { series: string; label: string; from: string; at: string; inst?: string; text?: string; target?: string; message?: number };
 export type SeriesWakeCheck = {
   at: string; series: string; label: string; schedule: string; check: string;
@@ -914,30 +939,229 @@ export function wakesByTarget(w = wakesView()): (target: string) => (Wake & { id
 const WEEK = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], dayOf = (d: Date) => WEEK[(d.getDay() + 6) % 7];
 const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const dateIn = (label?: string) => label?.match(/\d{4}-\d{2}-\d{2}/)?.[0];
+const serverLocalTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
+function getDtf(tz: string): Intl.DateTimeFormat {
+  let f = dtfCache.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      weekday: 'short',
+      hourCycle: 'h23',
+    });
+    dtfCache.set(tz, f);
+  }
+  return f;
+}
+export function validateTz(tz: unknown): string {
+  if (typeof tz !== 'string' || !tz.trim() || tz.length > 100) throw new HttpError(400, 'tz: must be a valid IANA time zone (such as Asia/Hong_Kong)');
+  const trimmed = tz.trim();
+  try {
+    getDtf(trimmed);
+    return trimmed;
+  } catch {
+    throw new HttpError(400, `tz: unknown IANA time zone ${trimmed}`);
+  }
+}
+type ZonedParts = { year: number; month: number; day: number; hour: number; minute: number; second: number; weekday: string };
+function zonedParts(d: Date, tz: string): ZonedParts {
+  const parts = getDtf(tz).formatToParts(d);
+  let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, weekday = 'mon';
+  for (const p of parts) {
+    if (p.type === 'year') year = Number(p.value);
+    else if (p.type === 'month') month = Number(p.value);
+    else if (p.type === 'day') day = Number(p.value);
+    else if (p.type === 'hour') hour = Number(p.value) % 24;
+    else if (p.type === 'minute') minute = Number(p.value);
+    else if (p.type === 'second') second = Number(p.value);
+    else if (p.type === 'weekday') weekday = p.value.toLowerCase().slice(0, 3);
+  }
+  return { year, month, day, hour, minute, second, weekday };
+}
+function zonedToUtc(y: number, m: number, d: number, H: number, M: number, S: number, tz: string, ms = 0): Date {
+  const targetMs = Date.UTC(y, m - 1, d, H, M, S);
+  const wallMs = (u: number) => {
+    const p = zonedParts(new Date(u), tz);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  };
+  const offsetAt = (u: number) => wallMs(u) - u;
+  const u1 = targetMs - offsetAt(targetMs);
+  const u2 = targetMs - offsetAt(u1);
+  if (wallMs(u2) === targetMs) {
+    const earlier = targetMs - offsetAt(u2 - 3 * 3_600_000);
+    return new Date((earlier < u2 && wallMs(earlier) === targetMs ? earlier : u2) + ms);
+  }
+  if (wallMs(u1) === targetMs) {
+    const earlier = targetMs - offsetAt(u1 - 3 * 3_600_000);
+    return new Date((earlier < u1 && wallMs(earlier) === targetMs ? earlier : u1) + ms);
+  }
+  // Spring-forward gap: use pre-transition offset so wall time shifts forward by the gap duration.
+  return new Date(targetMs - offsetAt(u1 - 3 * 3_600_000) + ms);
+}
+const daysInMonth = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate();
+const weekdayOfYmd = (year: number, month: number, day: number) => WEEK[(new Date(Date.UTC(year, month - 1, day)).getUTCDay() + 6) % 7];
+function addDaysYmd(year: number, month: number, day: number, delta: number) {
+  const d = new Date(Date.UTC(year, month - 1, day + delta));
+  return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+}
+const fmtYmd = (y: number, m: number, d: number) => `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+function ymdInTz(d: Date, tz?: string): string {
+  if (!tz) return ymd(d);
+  const p = zonedParts(d, tz);
+  return fmtYmd(p.year, p.month, p.day);
+}
+function dayOfInTz(d: Date, tz?: string): string {
+  return tz ? zonedParts(d, tz).weekday : dayOf(d);
+}
+function monthlyDayOf(year: number, month: number, rule: MonthlyRule): number {
+  const last = daysInMonth(year, month);
+  if (rule.kind === 'day') return Math.min(rule.day, last);
+  if (rule.kind === 'last') return last;
+  const isWorkday = (d: number) => {
+    const wd = weekdayOfYmd(year, month, d);
+    return wd !== 'sat' && wd !== 'sun';
+  };
+  if (rule.kind === 'last-workday') {
+    for (let d = last; d >= 1; d--) if (isWorkday(d)) return d;
+    return last;
+  }
+  const workdays: number[] = [];
+  for (let d = 1; d <= last; d++) if (isWorkday(d)) workdays.push(d);
+  return workdays[Math.min(rule.n, workdays.length) - 1];
+}
+export function parseDays(input: string | string[]): string[] | undefined {
+  const raw = Array.isArray(input) ? input.join(',') : String(input);
+  const on = new Set<string>();
+  for (const part of raw.toLowerCase().split(',').map(p => p.trim()).filter(Boolean)) {
+    const [a, b = a] = part.split('-').map(d => WEEK.indexOf(d));
+    if (a < 0 || b < 0) throw new HttpError(400, `days: such as mon-fri or mon,wed,fri, not ${raw}`);
+    for (let d = a; on.add(WEEK[d]), d !== b; d = (d + 1) % 7);
+  }
+  const days = WEEK.filter(d => on.has(d));
+  return days.length ? days : undefined;
+}
+export function parseTimes(input: unknown): string[] {
+  if (!Array.isArray(input) || input.length === 0 || input.length > 48)
+    throw new HttpError(400, 'times: an array of 1 to 24 HH:MM times (24-hour, e.g. ["10:00", "13:00"])');
+  const set = new Set<string>();
+  for (const raw of input) {
+    if (typeof raw !== 'string') throw new HttpError(400, 'times: each time must be an HH:MM string');
+    const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(raw.trim());
+    if (!m) throw new HttpError(400, `times: invalid 24h time ${JSON.stringify(raw)} (use HH:MM)`);
+    set.add(`${m[1].padStart(2, '0')}:${m[2]}`);
+  }
+  const sorted = [...set].sort();
+  if (sorted.length < 1 || sorted.length > 24)
+    throw new HttpError(400, 'times: an array of 1 to 24 unique HH:MM times');
+  return sorted;
+}
+export function parseMonthly(input: unknown): MonthlyRule {
+  if (!input || typeof input !== 'object' || Array.isArray(input))
+    throw new HttpError(400, 'monthly: expected { kind: "day", day } | { kind: "last" } | { kind: "workday", n } | { kind: "last-workday" }');
+  const obj = input as Record<string, unknown>;
+  if (obj.kind === 'day') {
+    const day = Number(obj.day);
+    if (!Number.isSafeInteger(day) || day < 1 || day > 31) throw new HttpError(400, 'monthly.day: integer from 1 to 31');
+    return { kind: 'day', day };
+  }
+  if (obj.kind === 'last') return { kind: 'last' };
+  if (obj.kind === 'workday') {
+    const n = Number(obj.n);
+    if (!Number.isSafeInteger(n) || n < 1 || n > 23) throw new HttpError(400, 'monthly.n: integer from 1 to 23');
+    return { kind: 'workday', n };
+  }
+  if (obj.kind === 'last-workday') return { kind: 'last-workday' };
+  throw new HttpError(400, `monthly.kind: expected day, last, workday, or last-workday, not ${String(obj.kind)}`);
+}
 // The next of `days` after d, or by -1 the one before it, at d's time of day.
-function step(d: Date, days: string[], by: 1 | -1): Date {
-  const n = new Date(d);
-  do n.setDate(n.getDate() + by); while (!days.includes(dayOf(n)));
-  return n;
+function step(d: Date, days: string[], by: 1 | -1, tz?: string): Date {
+  if (!tz) {
+    const n = new Date(d);
+    do n.setDate(n.getDate() + by); while (!days.includes(dayOf(n)));
+    return n;
+  }
+  const p = zonedParts(d, tz);
+  let cur = { year: p.year, month: p.month, day: p.day };
+  do cur = addDaysYmd(cur.year, cur.month, cur.day, by); while (!days.includes(weekdayOfYmd(cur.year, cur.month, cur.day)));
+  return zonedToUtc(cur.year, cur.month, cur.day, p.hour, p.minute, p.second, tz);
+}
+export function nextOccurrence(
+  fromDate: Date,
+  schedule: { days?: string[]; monthly?: MonthlyRule; times?: string[]; tz?: string; at?: string },
+  inclusive = false,
+): Date | undefined {
+  const { days, monthly, times } = schedule;
+  if ((!days || !days.length) && !monthly) return undefined;
+  const tz = schedule.tz || serverLocalTz();
+  const fromMs = fromDate.getTime();
+  const slots = times?.length
+    ? [...times].sort().map(t => {
+        const [h, m] = t.split(':').map(Number);
+        return { hour: h, minute: m, second: 0, ms: 0 };
+      })
+    : (() => {
+        const ref = schedule.at ? new Date(schedule.at) : fromDate;
+        const validRef = Number.isNaN(ref.getTime()) ? fromDate : ref;
+        const rp = zonedParts(validRef, tz);
+        return [{ hour: rp.hour, minute: rp.minute, second: rp.second, ms: validRef.getUTCMilliseconds() }];
+      })();
+  const p = zonedParts(fromDate, tz);
+  const ok = (cand: Date) => (inclusive ? cand.getTime() >= fromMs : cand.getTime() > fromMs);
+  if (days?.length) {
+    for (let offset = 0; offset <= 8; offset++) {
+      const day = addDaysYmd(p.year, p.month, p.day, offset);
+      if (!days.includes(weekdayOfYmd(day.year, day.month, day.day))) continue;
+      for (const s of slots) {
+        const cand = zonedToUtc(day.year, day.month, day.day, s.hour, s.minute, s.second, tz, s.ms);
+        if (ok(cand)) return cand;
+      }
+    }
+    return undefined;
+  }
+  if (monthly) {
+    for (let mo = 0; mo <= 24; mo++) {
+      const year = p.year + Math.floor((p.month - 1 + mo) / 12);
+      const month = ((p.month - 1 + mo) % 12) + 1;
+      const day = monthlyDayOf(year, month, monthly);
+      for (const s of slots) {
+        const cand = zonedToUtc(year, month, day, s.hour, s.minute, s.second, tz, s.ms);
+        if (ok(cand)) return cand;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function resumeSchedule(k: Pick<Wake, 'at' | 'days' | 'monthly' | 'times' | 'tz' | 'label'>, now = new Date()): { at: string; label?: string } {
+  if (!isRecurring(k) || Date.parse(k.at) > now.getTime()) return { at: k.at, ...(k.label !== undefined && { label: k.label }) };
+  const was = new Date(k.at), next = nextOccurrence(now, k, false);
+  if (!next) return { at: k.at, ...(k.label !== undefined && { label: k.label }) };
+  const date = dateIn(k.label);
+  const nextLabel = date && k.days?.length
+    ? (() => {
+        const wasYmd = ymdInTz(was, k.tz), nextYmd = ymdInTz(next, k.tz);
+        if (wasYmd === nextYmd) return k.label;
+        return k.label!.replace(date, date === wasYmd ? nextYmd : ymdInTz(step(next, k.days, -1, k.tz), k.tz));
+      })()
+    : k.label;
+  return { at: next.toISOString(), ...(nextLabel !== undefined && { label: nextLabel }) };
 }
 
 // The days a wake first due `at` recurs on, from mon-fri or mon,wed,fri, or none from '', with a series' label's date checked.
-export function weekly(text: string, at: Date, label?: string): string[] | undefined {
-  const on = new Set<string>();
-  for (const part of text.toLowerCase().split(',').map(p => p.trim()).filter(Boolean)) {
-    const [a, b = a] = part.split('-').map(d => WEEK.indexOf(d));
-    if (a < 0 || b < 0) throw new HttpError(400, `days: such as mon-fri or mon,wed,fri, not ${text}`);
-    for (let d = a; on.add(WEEK[d]), d !== b; d = (d + 1) % 7);
-  }
-  const days = WEEK.filter(d => on.has(d)), date = dateIn(label);
-  if (!days.length) return undefined;
-  if (!days.includes(dayOf(at))) throw new HttpError(400, `${ymd(at)} is a ${dayOf(at)}, not one of the days it recurs on`);
-  if (label !== undefined && date !== ymd(at) && date !== ymd(step(at, days, -1)))
-    throw new HttpError(400, `a weekly wake's label holds the date it first fires, ${ymd(at)}, or the one before it that it fires on, ${ymd(step(at, days, -1))}`);
+export function weekly(text: string | string[], at: Date, label?: string, tz?: string): string[] | undefined {
+  const days = parseDays(text), date = dateIn(label);
+  if (!days) return undefined;
+  const atDay = dayOfInTz(at, tz), atYmd = ymdInTz(at, tz);
+  if (!days.includes(atDay)) throw new HttpError(400, `${atYmd} is a ${atDay}, not one of the days it recurs on`);
+  const prevYmd = ymdInTz(step(at, days, -1, tz), tz);
+  if (label !== undefined && date !== atYmd && date !== prevYmd)
+    throw new HttpError(400, `a weekly wake's label holds the date it first fires, ${atYmd}, or the one before it that it fires on, ${prevYmd}`);
   return days;
 }
 
-// A series' one-off wake for a label pending already moves it, or is one a weekly wake starting that label has made; any other adds
+// A series' one-off wake for a label pending already moves it, or is one a recurring wake starting that label has made; any other adds
 // up, unless the same is pending, to 20 a target.
 export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me): Wake & { id: string } {
   const w = wakes(), t = treeView(), sid = t.series[target] ? target : instance(target).seriesId, s = seriesSettings(seriesDir(sid));
@@ -953,17 +1177,17 @@ export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me)
     : wake.from === s.owner;
   if (wake.check && (!owned || immediate || !can(effectiveOwner, 'wake-check')))
     throw new HttpError(403, 'a wake check needs a scheduled wake of your own series and the wake-check capability');
-  const k: Wake = { ...wake, target, immediate: immediate || undefined, request: !owned, ...(source && { sourceRun: source.n }) }, labelled = k.label !== undefined && !k.days;
-  // A weekly one keeps its time of day; fire() spaces it.
-  if (!k.days && !k.immediate) k.at = new Date(Math.min(k.deadline ? Date.parse(k.deadline) : Infinity, Math.max(Date.parse(k.at), Date.parse(w.fired[target] ?? '1970-01-01') + SPACING_MS))).toISOString();
+  const k: Wake = { ...wake, target, immediate: immediate || undefined, request: !owned, ...(source && { sourceRun: source.n }) }, recurring = isRecurring(k), labelled = k.label !== undefined && !recurring;
+  // A recurring one keeps its time of day; fire() spaces it.
+  if (!recurring && !k.immediate) k.at = new Date(Math.min(k.deadline ? Date.parse(k.deadline) : Infinity, Math.max(Date.parse(k.at), Date.parse(w.fired[target] ?? '1970-01-01') + SPACING_MS))).toISOString();
   const [id = newId(), was] = Object.entries(w.pending).find(([, p]) => p.target === target && p.label === k.label
     && !!p.immediate === !!k.immediate && !!p.request === !!k.request
     && !!p.inst === !!k.inst
     && (!k.request || (p.from === k.from && p.inst === k.inst))
-    && (labelled || (p.at === k.at && String(p.days) === String(k.days)))) ?? [];
+    && (labelled || (p.at === k.at && String(p.days) === String(k.days) && JSON.stringify(p.monthly ?? null) === JSON.stringify(k.monthly ?? null) && String(p.times) === String(k.times) && (p.tz ?? '') === (k.tz ?? '')))) ?? [];
   if (!was && Object.values(w.pending).filter(p => p.target === target).length >= MAX_WAKES) throw new HttpError(409, `${MAX_WAKES} wakes are pending for it: cancel one first`);
-  if (!(labelled && was?.days)) {
-    const preserveSkip = !!(was?.days && k.days && was.check && k.check && was.skipCount && was.skipSince);
+  if (!(labelled && was && isRecurring(was))) {
+    const preserveSkip = !!(was && isRecurring(was) && recurring && was.check && k.check && was.skipCount && was.skipSince);
     const rev = (k.check || was?.check || was?.rev !== undefined) ? (was?.rev ?? 0) + 1 : undefined;
     w.pending[id] = {
       ...k,
@@ -975,6 +1199,18 @@ export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me)
   return publicWake(id, w.pending[id]);
 }
 
+export function updateWake(id: string, updater: (was: Wake) => Wake): Wake & { id: string } {
+  const w = wakes(), was = w.pending[id];
+  if (!was) throw new HttpError(404, 'no such wake pending');
+  const next = updater(was);
+  if (next.target !== was.target && Object.values(w.pending).filter(p => p.target === next.target).length >= MAX_WAKES)
+    throw new HttpError(409, `${MAX_WAKES} wakes are pending for it: cancel one first`);
+  const rev = (next.check || was.check || was.rev !== undefined) ? (was.rev ?? 0) + 1 : undefined;
+  w.pending[id] = { ...next, ...(rev !== undefined && { rev }) };
+  saveWakes(w);
+  return publicWake(id, w.pending[id]);
+}
+
 export function cancelWake(id: string) {
   const w = wakes();
   delete w.pending[id];
@@ -982,11 +1218,40 @@ export function cancelWake(id: string) {
 }
 
 // Every wake and request for these series and instances, as they close or are archived.
-export function cancelWakes(targets: string[]) {
-  const w = wakes();
+export function cancelWakes(targets: string[], opts?: { preserveRollover?: boolean }) {
+  const w = wakes(), t = opts?.preserveRollover ? treeView() : undefined;
   let changed = false;
-  for (const [id, k] of Object.entries(w.pending)) if (targets.includes(k.target)) { delete w.pending[id]; changed = true; }
+  for (const [id, k] of Object.entries(w.pending)) {
+    if (!targets.includes(k.target)) continue;
+    if (opts?.preserveRollover && isRecurring(k) && k.rollover === true) {
+      const sid = t!.series[k.target] ? k.target : (() => { try { return instance(k.target).seriesId; } catch { return undefined; } })();
+      if (sid && t!.series[sid] && !t!.series[sid].single && !archived(t!, sid)) continue;
+    }
+    delete w.pending[id];
+    changed = true;
+  }
   for (const [id, r] of Object.entries(w.requests)) if ([r.series, r.target].some(x => targets.includes(x!))) { delete w.requests[id]; changed = true; }
+  if (changed) saveWakes(w);
+}
+
+// When an open instance is intentionally closed, mark its recurring wakes for rollover (on multi-instance series)
+// and remove one-off wakes and instance-targeted requests.
+export function onInstanceClosed(instId: string) {
+  const w = wakes(), t = treeView(), inst = instance(instId), s = t.series[inst.seriesId];
+  const allowRollover = Boolean(s && !s.single && !archived(t, inst.seriesId));
+  let changed = false;
+  for (const [id, k] of Object.entries(w.pending)) {
+    if (k.target !== instId) continue;
+    if (allowRollover && isRecurring(k)) {
+      if (!k.rollover || k.immediate) { k.rollover = true; delete k.immediate; changed = true; }
+    } else {
+      delete w.pending[id];
+      changed = true;
+    }
+  }
+  for (const [id, r] of Object.entries(w.requests)) {
+    if (r.target === instId) { delete w.requests[id]; changed = true; }
+  }
   if (changed) saveWakes(w);
 }
 
@@ -1068,13 +1333,26 @@ function clearSkipStreak(inst: Instance) {
 
 function advanceWake(w: Wakes, id: string, wake: Wake) {
   const { deadlineTarget, deadlineLabel, skipCount: _c, skipSince: _s, lastSkipAt: _a, lastSkipMessage: _m, ...k } = wake;
-  // A backstop never edits the weekly schedule's time or label, including if an older server reads it.
+  // A backstop never edits the recurring schedule's time or label, including if an older server reads it.
   if (deadlineTarget || deadlineLabel) { w.pending[id] = k; return; }
   delete w.pending[id];
-  if (!k.days) return;
-  const was = new Date(k.at), next = step(was, k.days, 1), date = dateIn(k.label);
-  w.pending[id] = { ...k, immediate: undefined,
-    at: next.toISOString(), ...(date && { label: k.label!.replace(date, ymd(date === ymd(was) ? next : was)) }) };
+  if (!isRecurring(k)) return;
+  const was = new Date(k.at), next = nextOccurrence(was, k, false);
+  if (!next) return;
+  const date = dateIn(k.label);
+  const nextLabel = date && k.days?.length
+    ? (() => {
+        const wasYmd = ymdInTz(was, k.tz), nextYmd = ymdInTz(next, k.tz);
+        if (wasYmd === nextYmd) return k.label;
+        return k.label!.replace(date, date === wasYmd ? nextYmd : wasYmd);
+      })()
+    : k.label;
+  w.pending[id] = {
+    ...k,
+    immediate: undefined,
+    at: next.toISOString(),
+    ...(nextLabel !== undefined ? { label: nextLabel } : {}),
+  };
 }
 
 function scheduled(wake: Wake, id: string, from: string, lease: Authority, text = wake.text): Woken {
@@ -1134,6 +1412,7 @@ async function checkWake(c: Check, from: string) {
         const candidates: (Instance | undefined)[] = inst
           ? [inst, author, closedBefore(inst).at(-1)]
           : [
+              c.rolloverFrom,
               author,
               ...instances(seriesId)
                 .filter(i => i.doc.status === 'closed' && !i.isLegacyAbandoned() && (!c.label || i.label.localeCompare(c.label, 'en', { numeric: true }) < 0))
@@ -1213,7 +1492,9 @@ async function checkWake(c: Check, from: string) {
           Object.assign(next, skipState);
           if (next.at > liveWake.deadline) {
             if (inst) next.deadlineTarget = inst.id;
-            else next.deadlineLabel = c.label;
+            else if (c.rolloverFrom) next.deadlineTarget = c.rolloverFrom.id;
+            else if (c.label) next.deadlineLabel = c.label;
+            else next.deadlineTarget = seriesId;
           }
         }
       } else if (next) {
@@ -1226,9 +1507,18 @@ async function checkWake(c: Check, from: string) {
       if (inst) {
         wakeWith(inst, [wakeEntry]);
       } else if (instances(seriesId).filter(i => i.doc.status === 'open').length < MAX_OPEN) {
-        startWith(seriesId, c.label!, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
+        const spawnLabel = c.label ?? freeLabel(seriesId, 'Untitled');
+        const created = startWith(seriesId, spawnLabel, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
+        if (c.rolloverFrom) {
+          w.fired[created.id] = now;
+          if (w.pending[id]) {
+            w.pending[id].target = created.id;
+            delete w.pending[id].rollover;
+            if (w.pending[id].inst) { w.pending[id].inst = created.id; delete w.pending[id].sourceRun; }
+          }
+        }
       } else {
-        addRequest(w, { series: seriesId, label: c.label!, from, at: now, ...(liveWake.inst && { inst: liveWake.inst }), ...(liveWake.text && { text: liveWake.text }) }, !!liveWake.days);
+        addRequest(w, { series: seriesId, label: c.label ?? freeLabel(seriesId, 'Untitled'), from, at: now, ...(liveWake.inst && { inst: liveWake.inst }), ...(liveWake.text && { text: liveWake.text }) }, isRecurring(liveWake));
       }
     }
     saveWakes(w);
@@ -1257,15 +1547,17 @@ export function fire() {
   if (stopping) return;
   startWaiting();
   const w = wakes(), now = new Date().toISOString(), t = treeView();
-  const ready = Object.entries(w.pending).map(([id, wake]) => ({ id, wake, at: wake.deadlineTarget || wake.deadlineLabel ? wake.deadline! : wake.at }))
+  const ready = Object.entries(w.pending)
+    .filter(([, wake]) => !wake.paused)
+    .map(([id, wake]) => ({ id, wake, at: wake.deadlineTarget || wake.deadlineLabel ? wake.deadline! : wake.at }))
     .filter(k => k.at <= now).sort((a, b) => a.at.localeCompare(b.at));
   let changed = false;
   for (const { id, wake } of ready) {
     try {
-      const { days } = wake, target = wake.deadlineTarget ?? wake.target, label = wake.deadlineTarget ? undefined : (wake.deadlineLabel ?? wake.label);
+      const recurring = isRecurring(wake), target = wake.deadlineTarget ?? wake.target, label = wake.deadlineTarget ? undefined : (wake.deadlineLabel ?? wake.label);
       const deadline = !!wake.deadline && wake.deadline <= now, backstop = deadline && (wake.deadlineTarget || wake.deadlineLabel || wake.at <= wake.deadline!);
       const backstopHrs = wakeBackstopHours(wake.backstopHours);
-      const recurringDue = !!days && !deadline && !!wake.skipCount && !!wake.skipSince
+      const recurringDue = recurring && !deadline && !!wake.skipCount && !!wake.skipSince
         && (Date.parse(now) - Date.parse(wake.skipSince) >= backstopHrs * 3_600_000);
       if (!wake.immediate && !backstop && !recurringDue && Date.parse(w.fired[target] ?? '1970-01-01') + SPACING_MS > Date.parse(now)) continue;
       // One a person set goes only while they may see its workspace, and a run's only for its own series.
@@ -1289,29 +1581,44 @@ export function fire() {
         continue;
       }
       const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
-      const known = t.series[target] ? instances(target).find(i => !i.hole && i.label === label)?.id : target, knownInst = known ? instance(known) : undefined;
+      const known = t.series[target] ? (label ? instances(target).find(i => !i.hole && i.label === label)?.id : undefined) : target, knownInst = known ? instance(known) : undefined;
+      if (knownInst?.hole) {
+        delete w.pending[id];
+        changed = true;
+        continue;
+      }
       // Defer without consuming or advancing the wake while a close/abandon is still committing or packing.
       if (knownInst?.closing) continue;
+      const closedInstanceTarget = Boolean(!t.series[target] && knownInst && knownInst.doc.status !== 'open');
+      const isRollover = Boolean(closedInstanceTarget && recurring && wake.rollover === true && !t.series[targetSeries].single);
+      if (closedInstanceTarget && !isRollover) {
+        delete w.pending[id];
+        changed = true;
+        console.log(`a wake for ${named(t, knownInst!.seriesId)}/${knownInst!.label} found it ${knownInst!.doc.status}, so it woke nothing`);
+        continue;
+      }
       // Where the run that set it is now, though it was renamed or moved since.
       const from = src ? `${named(t, src.seriesId)}/${src.label}` : wake.from;
-      const siblingWake = Boolean(wake.inst && known && known !== wake.inst);
+      const siblingWake = Boolean(wake.inst && known && known !== wake.inst && !isRollover);
       const authorized = !siblingWake && wake.request === false && !!s.consent && s.consent.by === s.owner && s.consent.workspace === wsId
         && !!owner && canSee(owner, ws)
         && (s.consent.autonomous || (!!wake.immediate && !wake.inst && wake.from === s.owner));
       if (!authorized) {
         advanceWake(w, id, wake);
         changed = true;
-        if (knownInst && knownInst.doc.status !== 'open') {
+        if (!isRollover && knownInst && knownInst.doc.status !== 'open') {
           console.log(`a wake for ${named(t, knownInst.seriesId)}/${knownInst.label} found it ${knownInst.doc.status}, so it woke nothing`);
           continue;
         }
-        const reqTarget = known ?? (t.series[target] ? undefined : target);
-        const reqLabel = knownInst ? knownInst.label : (label ?? instance(target).label);
-        addRequest(w, { series: targetSeries, label: reqLabel, ...(reqTarget && { target: reqTarget }), from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) }, !!days, days ? newId() : id);
+        const reqTarget = isRollover ? undefined : (known ?? (t.series[target] ? undefined : target));
+        const reqLabel = isRollover
+          ? freeLabel(targetSeries, 'Untitled')
+          : knownInst ? knownInst.label : (label ?? freeLabel(targetSeries, 'Untitled'));
+        addRequest(w, { series: targetSeries, label: reqLabel, ...(reqTarget && { target: reqTarget }), from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) }, recurring, recurring ? newId() : id);
         continue;
       }
       const lease = authority(targetSeries);
-      const inst = knownInst;
+      const inst = isRollover ? undefined : knownInst;
       if (inst && wake.skipSince && inst.log.some(e => e.op === 'run' && Date.parse(e.at) > Date.parse(wake.skipSince!))) {
         delete wake.skipCount;
         delete wake.skipSince;
@@ -1319,13 +1626,17 @@ export function fire() {
         delete wake.lastSkipMessage;
         changed = true;
       }
-      const recurringBackstop = !!days && !deadline && !!wake.skipCount && !!wake.skipSince
+      const recurringBackstop = recurring && !deadline && !!wake.skipCount && !!wake.skipSince
         && (Date.parse(now) - Date.parse(wake.skipSince) >= backstopHrs * 3_600_000);
-      const canStart = inst ? inst.doc.status === 'open' : instances(target).filter(i => i.doc.status === 'open').length < MAX_OPEN;
+      const canStart = inst ? inst.doc.status === 'open' : instances(targetSeries).filter(i => i.doc.status === 'open').length < MAX_OPEN;
       if (canStart && wake.check && !deadline && !recurringBackstop && !wake.immediate && can(owner, 'wake-check') && (!inst || active.get(targetSeries)?.inst !== inst && !due(inst))) {
         if (busy(targetSeries) || full() || [...retiring].some(a => a.inst.seriesId === targetSeries)) continue;
         // Do not create a new open instance before the check decides `continue`: a `stop` leaves zero empty instances on disk.
-        const c: Check = { id, wake, seriesId: targetSeries, label: inst?.label ?? label, inst, authority: lease, token: randomUUID(), cancel: new AbortController() };
+        const c: Check = {
+          id, wake, seriesId: targetSeries, label: inst?.label ?? (isRollover ? undefined : label), inst,
+          ...(isRollover && { rolloverFrom: knownInst }),
+          authority: lease, token: randomUUID(), cancel: new AbortController(),
+        };
         checking.set(targetSeries, c);
         c.ended = checkWake(c, from).catch(e => console.error(`a wake check for ${inst?.id ?? targetSeries} failed to settle`, e));
         continue;
@@ -1335,7 +1646,7 @@ export function fire() {
       w.fired[target] = now;
       if (!canStart) {
         if (inst) console.log(`a wake found ${named(t, inst.seriesId)}/${inst.label} ${inst.doc.status}, so it woke nothing`);
-        else addRequest(w, { series: target, label: label!, from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) }, !!days);
+        else addRequest(w, { series: targetSeries, label: (isRollover ? undefined : label) ?? freeLabel(targetSeries, 'Untitled'), from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) }, recurring);
       } else {
         const skippedChecks = skippedOf(wake, now);
         const wakeText = recurringBackstop
@@ -1343,7 +1654,18 @@ export function fire() {
           : wake.text;
         const entry = { ...scheduled(wake, id, from, lease, wakeText), ...(skippedChecks && { skippedChecks }) };
         if (inst) wakeWith(inst, [entry]);
-        else startWith(target, label!, wake.inst ? 'agent' : wake.from, [entry]);
+        else {
+          const spawnLabel = (isRollover ? undefined : label) ?? freeLabel(targetSeries, 'Untitled');
+          const created = startWith(targetSeries, spawnLabel, wake.inst ? 'agent' : wake.from, [entry]);
+          if (isRollover) {
+            w.fired[created.id] = now;
+            if (w.pending[id]) {
+              w.pending[id].target = created.id;
+              delete w.pending[id].rollover;
+              if (w.pending[id].inst) { w.pending[id].inst = created.id; delete w.pending[id].sourceRun; }
+            }
+          }
+        }
       }
     } catch (e) {
       console.error(`wake ${id} failed to fire`, e);
@@ -1465,9 +1787,9 @@ export function recover(after?: ReapWait) {
   // A deletion a restart cut is done: what's left of its folder goes.
   const t = treeView();
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => i.hole)) inst.clear();
-  // Prune any pending wakes targeting instances that are already closed (including legacy abandoned).
+  // Prune pending wakes targeting already-closed instances, preserving intentionally closed rollover wakes.
   const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && i.doc.status === 'closed').map(i => i.id));
-  if (terminal.length) cancelWakes(terminal);
+  if (terminal.length) cancelWakes(terminal, { preserveRollover: true });
   const isHandle = Boolean(after && typeof after === 'object' && !('then' in after));
   const globalWait = (isHandle ? (after as { closed?: Promise<unknown> }).closed : after as Promise<unknown> | undefined)?.catch(() => {});
   const closedFor = isHandle ? (after as { closedFor?: (instId: string) => Promise<unknown> | undefined }).closedFor : undefined;

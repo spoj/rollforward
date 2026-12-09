@@ -792,6 +792,20 @@ function freeLabel(seriesId: string, label: string): string {
   return name;
 }
 
+// A free instance label in a series: base, else base 2, 3 and on, bounded to 200 UTF-8 bytes.
+export function nextFreeLabel(seriesId: string, base = 'Untitled'): string {
+  const clean = folderName(base), taken = new Set(instances(seriesId).filter(i => !i.hole).map(i => i.label));
+  const contentDir = join(seriesDir(seriesId), 'content');
+  const fit = (suffix: string) => {
+    let s = '';
+    for (const c of clean) if (Buffer.byteLength(s + c + suffix) <= 200) s += c; else break;
+    return s + suffix;
+  };
+  let n = fit('');
+  for (let k = 2; taken.has(n) || Boolean(lstatSync(join(contentDir, n), { throwIfNoEntry: false })); k++) n = fit(` ${k}`);
+  return n;
+}
+
 // A new instance starts empty. Its creator is recorded separately from its series owner.
 export function createInstance(seriesId: string, label: string, by: string): Instance {
   const name = freeLabel(seriesId, label), id = newId(), stage = join(root, '.tmp', id);

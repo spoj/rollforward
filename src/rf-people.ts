@@ -90,14 +90,15 @@ rf grant approve|deny ID [TEXT]   a request to use a website in a workspace you 
 rf grant revoke ID                a grant pending or approved, yours or in a workspace you own; its runs' browsers close
 rf outcome PATH TEXT [--item ID] [--ref REF] [--see LABEL]   records a free-text outcome on a closed instance, or its item ID
                                   at REF, optionally linking LABEL, another instance of its series; it can't be withdrawn
-rf wake PATH AT [TEXT] [--label LABEL] [--days DAYS] [--check PATH [--deadline ISO] [--max-stale MIN] [--backstop-hours H]] | rf wake --cancel ID
-                                  AT now, +<n>m|h|d or a date; PATH an open instance, or a series with LABEL; TEXT a short
-                                  message for the run; the owner's now starts under current consent without autonomous opt-in;
-                                  later or agent-set wakes need it. Collaborators' wakes are requests. DAYS, such as mon-fri,
-                                  repeats weekly at AT's time. With the owner's wake-check capability, --check working/FILE.py (or .ts)
-                                  gates a scheduled wake; optional --deadline TIME (ISO with offset) runs Pi even if the check stops,
-                                  --max-stale MIN overrides the 150m M365 index staleness cap, and --backstop-hours H overrides the
-                                  24h recurring skip backstop.
+rf wake PATH AT [TEXT] [--label LABEL] [--days DAYS] [--times HH:MM,...] [--monthly RULE] [--tz IANA] [--check PATH [--deadline ISO] [--max-stale MIN] [--backstop-hours H]] | rf wake --cancel ID
+                                  AT now, +<n>m|h|d or a date (or next with --times); PATH an open instance, or a series (optional LABEL); TEXT a short
+                                  message for the run; --pause ID and --resume ID pause or resume a wake. The owner's now starts under
+                                  current consent without autonomous opt-in; later or agent-set wakes need it. Collaborators' wakes are
+                                  requests. DAYS (mon-fri) repeats weekly; --monthly accepts 1st-workday, workday:N, last-workday, last,
+                                  or day:N; --times (10:00,13:00) sets multiple 24h times in --tz (IANA timezone). With wake-check,
+                                  --check working/FILE.py (or .ts) gates a scheduled wake; optional --deadline TIME (ISO with offset) runs
+                                  Pi even if the check stops, --max-stale MIN overrides the 150m M365 index staleness cap, and
+                                  --backstop-hours H overrides the 24h recurring skip backstop.
 rf agents [WORKSPACE] [--set FILE|-]     the company's AGENTS.md, or a workspace's; setting the company's is for admins
 rf readers WORKSPACE [add|remove OTHER]   the workspaces whose agents read WORKSPACE and those its own read, as each one's
                                   owners let them; its owners let OTHER's agents read it, one they see, and its owners or
@@ -445,6 +446,13 @@ const consent = (offers: string[]) => `, series credentials: ${offers.join(', ')
 
 // Times as this machine's clock reads them, and lengths of time and costs, for the views.
 const when = (iso: string) => new Date(iso).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' });
+const fmtMonthly = (m: { kind: string; day?: number; n?: number }) => {
+  if (m.kind === 'day') return `day ${m.day}`;
+  if (m.kind === 'last') return 'last day';
+  if (m.kind === 'last-workday') return 'last workday';
+  const n = m.n ?? 1, mod100 = n % 100;
+  return `${n}${mod100 >= 11 && mod100 <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th')} workday`;
+};
 const grantText = (g: any) => `${g.description}${g.flags?.length ? ` Flags: ${g.flags.join('; ')}.` : ''}${g.adminOnly ? ` ${g.adminWhy}.` : ''}`;
 const took = (s: number) => s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}` : `${Math.floor(s / 86400)}d${Math.floor((s % 86400) / 3600)}h`;
 const usd = (n: number, est?: boolean) => `${est ? '~' : ''}${n < 0 ? '-$' + (-n).toFixed(2) : '$' + n.toFixed(2)}`;
@@ -704,7 +712,7 @@ if (cmd === 'login') {
   else for (const r of rows) {
     console.log(plain(r.deleted ? `${r.path}  deleted by ${r.deleted.by} ${when(r.deleted.at)}` : r.status ? `${r.path}  ${r.status}${r.running ? ', running' : ''}${r.asks ? `, ${r.asks} asks waiting` : ''}, owner ${r.owner}` : `${r.path}${r.requests ? `  ${r.requests} asking to start` : ''}`));
     if (r.wakeCheck) console.log(`  Wake check stopped: ${clip(plain(r.wakeCheck.message).replace(/[\t\n]+/g, ' '), TEXT_COLS)}`);
-    for (const k of r.wakes) console.log(plain(`  wake ${k.id} ${k.at}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : ''}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`));
+    for (const k of r.wakes) console.log(plain(`  wake ${k.id} ${k.at}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : k.monthly ? `, then monthly (${fmtMonthly(k.monthly)})` : ''}${k.times?.length ? ` at ${k.times.join(', ')}` : ''}${k.tz ? ` (${k.tz})` : ''}${k.paused ? ' [paused]' : ''}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`));
   }
 } else if (cmd === 'waiting' && flags['dismiss-settled'] && !args.length) {
   const res = await (await post('/api/messages', { dismissAll: 'settled' })).json();
@@ -1225,15 +1233,32 @@ else if (cmd === 'comment' && args.length < 2) {
 } else if (cmd === 'wake' && typeof flags.cancel === 'string' && !args.length) {
   await api(`/api/wakes/${flags.cancel}`, { method: 'DELETE' });
   console.log('cancelled');
+} else if (cmd === 'wake' && typeof flags.pause === 'string' && !args.length) {
+  await post(`/api/wakes/${flags.pause}`, { paused: true }, 'PATCH');
+  console.log('paused');
+} else if (cmd === 'wake' && typeof flags.resume === 'string' && !args.length) {
+  const w = await (await post(`/api/wakes/${flags.resume}`, { paused: false }, 'PATCH')).json();
+  console.log(`resumed ${w.id} (next ${w.at})`);
 } else if (cmd === 'wake' && [2, 3].includes(args.length)) {
   const { series, inst } = await find(args[0]);
-  const at = args[1] === 'now' ? Date.now() : args[1].startsWith('+') ? Date.now() + Number(args[1].slice(1, -1)) * { m: 60e3, h: 3600e3, d: 86400e3 }[args[1].at(-1)!]! : Date.parse(args[1]);
+  const atArg = args[1];
+  const atMs = atArg === 'now' ? Date.now() : /^\+\d+[mhd]$/.test(atArg) ? Date.now() + Number(atArg.slice(1, -1)) * { m: 60e3, h: 3600e3, d: 86400e3 }[atArg.at(-1)!]! : Date.parse(atArg);
+  const at = atArg === 'next' ? 'next' : Number.isNaN(atMs) ? atArg : new Date(atMs).toISOString();
   const num = (v: string | true | undefined) => (typeof v !== 'string' ? undefined : /^\d+$/.test(v) ? Number(v) : v);
+  let monthly;
+  if (typeof flags.monthly === 'string') {
+    const s = flags.monthly.trim().toLowerCase();
+    const wd = /^(?:(\d+)(?:st|nd|rd|th)-workday|workday:(\d+))$/.exec(s);
+    const day = /^day:(\d+)$/.exec(s);
+    monthly = s === 'last' ? { kind: 'last' } : s === 'last-workday' ? { kind: 'last-workday' } : wd ? { kind: 'workday', n: Number(wd[1] ?? wd[2]) } : day ? { kind: 'day', day: Number(day[1]) } : null;
+    if (!monthly) throw new Error('--monthly: use 1st-workday, workday:N, last-workday, last, or day:N');
+  }
+  const times = typeof flags.times === 'string' ? flags.times.split(',').map(s => s.trim()).filter(Boolean) : undefined;
   const w = await (await post(`/api/wakes/${inst?.id ?? series.id}`, {
-    at: new Date(at).toISOString(), label: flags.label, days: flags.days, text: args[2], check: flags.check, deadline: flags.deadline,
+    at, label: flags.label, days: flags.days, monthly, times, tz: flags.tz, text: args[2], check: flags.check, deadline: flags.deadline,
     maxStaleMin: num(flags['max-stale']), backstopHours: num(flags['backstop-hours']),
   }, 'PUT')).json();
-  console.log(`wake ${w.id} at ${w.at}${w.days ? `, then each ${w.days.join(', ')}` : ''}${w.check ? `; check ${w.check}${w.deadline ? ` until ${w.deadline}` : ''}${w.maxStaleMin ? `, max-stale ${w.maxStaleMin}m` : ''}${w.backstopHours ? `, backstop ${w.backstopHours}h` : ''}` : ''}`);
+  console.log(`wake ${w.id} at ${w.at}${w.days ? `, then each ${w.days.join(', ')}` : w.monthly ? `, then monthly (${fmtMonthly(w.monthly)})` : ''}${w.times?.length ? ` at ${w.times.join(', ')}` : ''}${w.tz ? ` (${w.tz})` : ''}${w.check ? `; check ${w.check}${w.deadline ? ` until ${w.deadline}` : ''}${w.maxStaleMin ? `, max-stale ${w.maxStaleMin}m` : ''}${w.backstopHours ? `, backstop ${w.backstopHours}h` : ''}` : ''}`);
 } else if (cmd === 'agents' && args.length <= 1) {
   const ws = args[0] === undefined ? undefined : await workspaceNamed(args[0]);
   if (typeof flags.set !== 'string') console.log(ws ? ws.agents : (await get('/agents')).text);
@@ -1436,7 +1461,7 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
   if (flags.json) console.log(JSON.stringify(rows, null, 1));
   else for (const r of rows) {
     console.log(plain(`${r.path}  last woken ${r.fired ? when(r.fired) : 'never'}${r.wakes.length || r.requests.length ? '' : ', none pending'}`));
-    for (const k of r.wakes) console.log(plain(`  wake ${k.id} ${when(k.at)}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : ''}, set by ${k.from}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`));
+    for (const k of r.wakes) console.log(plain(`  wake ${k.id} ${when(k.at)}${k.label ? ` starts ${k.label}` : ''}${k.days ? `, then each ${k.days.join(', ')}` : k.monthly ? `, then monthly (${fmtMonthly(k.monthly)})` : ''}${k.times?.length ? ` at ${k.times.join(', ')}` : ''}${k.tz ? ` (${k.tz})` : ''}${k.paused ? ' [paused]' : ''}, set by ${k.from}${k.text ? `: ${k.text}` : ''}${k.check ? `; check ${k.check}${k.deadline ? ` until ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}` : ''}`));
     for (const q of r.requests) console.log(plain(`  request ${q.id} to ${q.target ? 'wake' : 'start'} ${q.label}, from ${q.from} since ${when(q.at)}, waits on ${q.who ?? 'anyone'}${q.text ? `: ${q.text}` : ''}`));
   }
 } else if (cmd === 'activity' && args.length <= 1) {
