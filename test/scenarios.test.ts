@@ -344,7 +344,7 @@ test("a run meets its walls, wakes itself, and after a series transfer runs only
   assert.match(walls.saw[7], /^set: \.\. starts a new instance at /);
   assert.match(walls.saw[8], new RegExp(`^said c\\d+, under ${thread}\\s*$`));
   assert.match(walls.saw[9], new RegExp(`no comment c99 to reply under; this instance's threads: ${thread}`));
-  assert.match(walls.saw[10], /"rev": \d+,\s+"status": "open"/);
+  assert.match(walls.saw[10], /"rev":\s*\d+,\s*"status":\s*"open"/);
   assert.match(walls.saw[11], /stranger@example.com can't see this instance; ask its series owner, admin@demo.test/);
   assert.match(walls.saw[12], /^asked c\d+\s*$/);
   assert.match(walls.saw[13], /no item nope/);
