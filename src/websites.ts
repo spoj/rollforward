@@ -1,5 +1,5 @@
 import { readJson, readView, writeJson } from './system.ts';
-import { normalizeHostname } from './shared/hosts.ts';
+import { coversHostPattern, normalizeHostname } from './shared/hosts.ts';
 
 export type HostPack = {
   description?: string;
@@ -181,12 +181,25 @@ export function saveWebsiteRequests(requests: Record<string, WebsiteRequest>, ac
   return true;
 }
 
+export function extractHostHeaderHostnames(rawHost: string | string[] | undefined): string[] {
+  if (rawHost === undefined) return [];
+  const out: string[] = [];
+  const items = Array.isArray(rawHost) ? rawHost : [rawHost];
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    for (const seg of item.split(',')) {
+      const trimmed = seg.trim();
+      if (!trimmed) continue;
+      const parsed = URL.parse(`http://${trimmed}`);
+      const host = parsed?.hostname?.toLowerCase().replace(/\.+$/, '');
+      if (host && !out.includes(host)) out.push(host);
+    }
+  }
+  return out;
+}
+
 export function extractHostHeaderHostname(rawHost: string | string[] | undefined): string | undefined {
-  const first = (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.split(',')[0]?.trim();
-  if (!first) return undefined;
-  const parsed = URL.parse(`http://${first}`);
-  const host = parsed?.hostname?.toLowerCase().replace(/\.+$/, '');
-  return host || undefined;
+  return extractHostHeaderHostnames(rawHost)[0];
 }
 
 export function isSelfRollForwardHost(
@@ -202,10 +215,13 @@ export function isSelfRollForwardHost(
     if (h) ownHosts.add(h);
   }
   for (const raw of [opts?.requestHost, opts?.forwardedHost]) {
-    const h = extractHostHeaderHostname(raw);
-    if (h) ownHosts.add(h);
+    for (const h of extractHostHeaderHostnames(raw)) ownHosts.add(h);
   }
-  return ownHosts.has(host);
+  if (ownHosts.has(host)) return true;
+  for (const ownHost of ownHosts) {
+    if (coversHostPattern(host, ownHost)) return true;
+  }
+  return false;
 }
 
 /**

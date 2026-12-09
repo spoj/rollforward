@@ -40,7 +40,8 @@ export function logins(email: string): Login[] {
     if (l.kind !== 'service') return l;
     byName ??= new Map(connections().map(c => [c.name, c]));
     const c = byName.get(l.id);
-    return { ...l, offers: c?.type === 'service' ? service.login(c).offers : [] };
+    const fresh = c?.type === 'service' ? service.login(c) : undefined;
+    return { ...l, ...(fresh && { name: fresh.name }), offers: fresh ? fresh.offers : [] };
   });
 }
 
