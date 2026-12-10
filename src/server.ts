@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agentsFile, closedBefore, createInstance, ensureSeriesContent, keep, renameInstance, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, folderName, seriesDir, seriesIndexStats, verifyIndexes, type Entry, type Instance } from './store.ts';
-import { AGENT, commit, committed, refused } from './git.ts';
+import { AGENT, commit, committed, drainGit, refused } from './git.ts';
 import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
@@ -337,7 +337,7 @@ function names(me: Me) {
 
 // What makes an instance new to a person, when someone else or the agent did it: a run's end, a comment, an approval, a rejection, a
 // withdrawal, an upload, an assign, a close, a deletion, or a move to another workspace that someone else accepted.
-const NEWS = ['done', 'comment', 'signoff', 'reject', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move'];
+const NEWS = ['done', 'comment', 'signoff', 'reject', 'dismiss', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move'];
 
 // What an instance's runs cost, since its latest duplication, a deleted one's as its deletion kept it.
 const costOf = (i: Instance) => +i.log.slice(i.log.findLastIndex(e => e.op === 'duplicate') + 1).reduce((t, e) => t + (['done', 'delete'].includes(e.op) ? e.cost as number : 0), 0).toFixed(6);
@@ -351,15 +351,17 @@ const settingsKeys = new WeakMap<object, string>();
 const settingsKey = (s: Readonly<SeriesSettings>) => { let k = settingsKeys.get(s); if (k === undefined) settingsKeys.set(s, k = JSON.stringify(s)); return k; };
 function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
   const email = me.email, by = settings.owner ?? '', freshPass = bypassing();
-  const key = `${i.askRev}:${i.outcomeRev}:${i.copied}:${settingsKey(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
+  const a = active.get(i.seriesId), runSeen = a?.inst === i ? a.seen : 0;
+  const key = `${i.doc.status}:${i.askRev}:${i.outcomeRev}:${i.copied}:${settingsKey(settings)}:${workspace}:${seen(by).at[i.id]}:${runSeen}`;
   const s = seen(email), last = i.log.at(-1), seenSeq = s.at[i.id] ?? 0;
   let unread = false;
-  if (last && last.at > s.since && last.seq > seenSeq) {
+  if (last && last.at > s.since && (last.seq > seenSeq || last.op === 'corrected' || last.op === 'said')) {
     const scan = freshPass ? i.log : i.newsEntries;
     for (let idx = scan.length - 1; idx >= 0; idx--) {
       const e = scan[idx];
+      if (freshPass && !NEWS.includes(e.op)) continue;
       if (e.seq <= seenSeq) break;
-      if (e.by !== email && e.accepted_by !== email && (!freshPass || NEWS.includes(e.op))) {
+      if (e.by !== email && e.accepted_by !== email) {
         unread = e.at > s.since;
         break;
       }
@@ -968,17 +970,30 @@ function evictTraceInstance(id: string) {
   sessions.delete(id);
 }
 
-function trimTraceCache(keepId: string) {
+function trimTraceCache(keepId: string, keepFiles?: Set<string>) {
   for (const id of [...sessions.keys()]) {
     if (sessions.size <= MAX_TRACE_CACHE && totalTraceBytes <= MAX_TRACE_BYTES) break;
     if (id === keepId && sessions.size > 1) continue;
     if (id === keepId) break;
     evictTraceInstance(id);
   }
+  if (totalTraceBytes > MAX_TRACE_BYTES) {
+    const kept = sessions.get(keepId);
+    if (kept) {
+      for (const [f, s] of [...kept.files.entries()]) {
+        if (totalTraceBytes <= MAX_TRACE_BYTES) break;
+        if (keepFiles?.has(f)) continue;
+        kept.bytes -= s.bytes;
+        totalTraceBytes -= s.bytes;
+        kept.files.delete(f);
+      }
+      if (totalTraceBytes > MAX_TRACE_BYTES) evictTraceInstance(keepId);
+    }
+  }
 }
 
 function sessionRunNumber(filename: string): number | null {
-  const m = /_run-(\d+)-/.exec(filename);
+  const m = /_run-(\d+)(?:-|\.jsonl$)/.exec(filename);
   return m ? Number(m[1]) : null;
 }
 
@@ -996,35 +1011,41 @@ function sessionTrace(inst: Instance, entry: { files: Map<string, Session>; byte
     }
     let s = entry.files.get(f);
     if (!s || s.ino !== ino || size < s.end) {
-      if (s) { entry.bytes -= s.bytes; totalTraceBytes -= s.bytes; }
+      if (s) { entry.bytes -= s.bytes; totalTraceBytes -= s.bytes; entry.files.delete(f); }
       entry.files.set(f, s = { ino, end: 0, out: [], calls: new Map(), bytes: 0 });
+    } else {
+      entry.files.delete(f);
+      entry.files.set(f, s);
     }
     const beforeBytes = s.bytes;
     const buf = Buffer.allocUnsafe(65536);
     let carry: Buffer[] = [], carried = 0, drop = false;
-    for (let pos = s.end; pos < size;) {
-      const n = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
-      if (!n) break;
-      let from = 0;
-      for (let nl; (nl = buf.indexOf(10, from)) !== -1 && nl < n; from = nl + 1) {
-        if (!drop && carried + nl - from <= maxLine) {
-          const line = Buffer.concat([...carry, buf.subarray(from, nl)]).toString('utf8');
-          if (line) traced(s, line);
+    try {
+      for (let pos = s.end; pos < size;) {
+        const n = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+        if (!n) break;
+        let from = 0;
+        for (let nl; (nl = buf.indexOf(10, from)) !== -1 && nl < n; from = nl + 1) {
+          if (!drop && carried + nl - from <= maxLine) {
+            const line = Buffer.concat([...carry, buf.subarray(from, nl)]).toString('utf8');
+            if (line) traced(s, line);
+          }
+          carry = [];
+          carried = 0;
+          drop = false;
+          s.end = pos + nl + 1;
         }
-        carry = [];
-        carried = 0;
-        drop = false;
-        s.end = pos + nl + 1;
+        if (from < n && !drop) {
+          if (carried + n - from > maxLine) { carry = []; carried = 0; drop = true; }
+          else { carry.push(Buffer.from(buf.subarray(from, n))); carried += n - from; }
+        }
+        pos += n;
       }
-      if (from < n && !drop) {
-        if (carried + n - from > maxLine) { carry = []; carried = 0; drop = true; }
-        else { carry.push(Buffer.from(buf.subarray(from, n))); carried += n - from; }
-      }
-      pos += n;
+    } finally {
+      const delta = s.bytes - beforeBytes;
+      entry.bytes += delta;
+      totalTraceBytes += delta;
     }
-    const delta = s.bytes - beforeBytes;
-    entry.bytes += delta;
-    totalTraceBytes += delta;
     const runNum = sessionRunNumber(f);
     if (s.calls.size && runNum !== null && runNum !== activeRunNum && logIndex(inst.log).byOp.get('done')?.some(e => e.run === runNum)) s.calls.clear();
     return s.out;
@@ -1050,7 +1071,7 @@ function trace(inst: Instance, onlyRun?: number) {
   const a = active.get(inst.seriesId), activeRunNum = a?.inst === inst ? a.n : undefined;
   const files = onlyRun === undefined ? allFiles : allFiles.filter(f => sessionRunNumber(f) === onlyRun);
   const out = files.flatMap(f => sessionTrace(inst, entry, f, activeRunNum));
-  trimTraceCache(inst.id);
+  trimTraceCache(inst.id, new Set(files));
   return out;
 }
 
@@ -2370,7 +2391,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const stOf = standingOf(inst), said = new Map(inst.log.flatMap(e => { const st = stOf(e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id);
-    return send(res, 200, { doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
+    return send(res, 200, { delta: true, doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
       run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], browserIds: Object.fromEntries(mine.browsers?.watchable() ?? []), yours: mine.browsers?.yours(by) ?? [] } : null,
       queued: !!queued(inst), owner: who, previous: prev, sums: itemSums,
@@ -2393,7 +2414,36 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (afterCount < 0 || afterCount > inst.log.length || inst.hole || inst.doc.status === 'deleted') {
       return send(res, 200, { reset: true });
     }
+    const docRevBefore = inst.doc.rev, logLenBefore = inst.log.length;
+    const rawPre = inst.log.slice(afterCount);
+    if (rawPre.some(e => e.op === 'authority' || e.op === 'duplicate' || e.op === 'delete' || e.op === 'close')) {
+      return send(res, 200, { reset: true });
+    }
+    const prevLabelParam = url.searchParams.get('prevLabel');
+    const prevChangedBefore = prevLabelParam !== null && prevLabelParam !== (closedBefore(inst).at(-1)?.label ?? '');
+    const filesMayHaveChanged = docRev !== docRevBefore || prevChangedBefore || active.get(inst.seriesId)?.inst === inst
+      || rawPre.some(e => e.op === 'done' || e.op === 'commit' || e.op === 'point' || e.op === 'upload');
+    let itemSums: Record<string, string | undefined> | undefined;
+    let prev: Awaited<ReturnType<typeof previous>> | undefined;
+    if (filesMayHaveChanged) {
+      const items = inst.doc.items;
+      itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst, i.file!)])));
+      prev = await previous(inst, items, itemSums);
+    }
+    // Re-validate visibility and state synchronously after disk I/O with no further awaits.
+    const liveTree = treeView(), s = liveTree.series[inst.seriesId];
+    if (!s) throw new HttpError(404, 'not found');
+    mustSee(me, liveTree.workspaces[s.workspace]);
+    if (afterCount > inst.log.length || inst.hole || inst.doc.status === 'deleted' || inst.doc.rev !== docRevBefore) {
+      return send(res, 200, { reset: true });
+    }
     const rawNew = inst.log.slice(afterCount);
+    if (inst.log.length !== logLenBefore) {
+      const concurrent = rawNew.slice(logLenBefore - afterCount);
+      if (concurrent.some(e => e.op === 'done' || e.op === 'commit' || e.op === 'point' || e.op === 'upload')) {
+        return send(res, 200, { reset: true });
+      }
+    }
     if (rawNew.some(e => e.op === 'authority' || e.op === 'duplicate' || e.op === 'delete' || e.op === 'close')) {
       return send(res, 200, { reset: true });
     }
@@ -2412,25 +2462,15 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           const e = inst.log[k];
           if (e.op === 'corrected' || e.op === 'said') continue;
           if (e.seq > newSeen) break;
-          if ((e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note))) && !stOf(e)) {
+          if ((e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject', 'dismiss'].includes(e.op) && (isPerson(e) || !!e.note))) && !stOf(e)) {
             return send(res, 200, { reset: true });
           }
         }
       }
     }
     const docChanged = docRev !== inst.doc.rev;
-    const prevLabelParam = url.searchParams.get('prevLabel');
-    const prevChanged = prevLabelParam !== null && prevLabelParam !== (closedBefore(inst).at(-1)?.label ?? '');
-    const filesMayHaveChanged = docChanged || prevChanged || rawNew.some(e => e.op === 'done' || e.op === 'commit' || e.op === 'point' || e.op === 'upload');
-    let itemSums: Record<string, string | undefined> | undefined;
-    let prev: Awaited<ReturnType<typeof previous>> | undefined;
-    if (filesMayHaveChanged) {
-      const items = inst.doc.items;
-      itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst, i.file!)])));
-      prev = await previous(inst, items, itemSums);
-    }
     if (!verifyOnly && url.searchParams.get('peek') !== '1' && inst.log.length) see(by, inst.id, inst.log.at(-1)!.seq);
-    const liveTree = treeView(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
+    const liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
     const openNow = inst.doc.status === 'open';
     const settings = seriesSettings(inst.series()), us = usersView();
     const who = owner(inst, liveTree, settings, us), current = { ...who, workspace: s.workspace };
@@ -2520,7 +2560,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     });
     for (const p of readdirSync(previews)) if (p.startsWith(inst.id + '-')) rmSync(join(previews, p));
     for (const k of sums.keys()) if (k.startsWith(inst.id + ':')) sums.delete(k);
-    sessions.delete(inst.id);
+    evictTraceInstance(inst.id);
     return send(res, 200, 'ok');
   }
   if (action === 'rename') {
@@ -2986,7 +3026,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       if (req.method !== 'GET' || p === redirectPath() && url.searchParams.has('state') ||
         !(['/', '/me', '/logins', '/brand/logo', '/favicon.ico', '/guide', '/api', '/api/events', '/api/status', '/api/files', '/api/runs', '/api/activity', '/api/messages'].includes(p)
           || /^\/(?:css\/|files\/|api\/series\/[\w-]+\/files\/)/.test(p)
-          || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace))?|series\/[\w-]+\/notes)$/.test(p)))
+          || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace|delta))?|series\/[\w-]+\/notes)$/.test(p)))
         throw new HttpError(503, 'verification only: no work starts and no writes are accepted');
     }
     const site = req.headers['sec-fetch-site'];
@@ -3562,7 +3602,7 @@ process.on('SIGTERM', async () => {
   browserReap?.stop();
   if (verifyOnly) process.exit();
   stop();
-  await Promise.all([callsAnswered(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000)]);
+  await Promise.all([callsAnswered(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000), drainGit(10_000)]);
   flushExecPolicyCacheSync();
   process.exit();
 });

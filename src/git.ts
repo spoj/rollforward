@@ -22,7 +22,8 @@ const HOLES = 4n << 30n;
 const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
 const git = async (dir: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd: dir, env })).stdout.trim();
 const queue = new Map<string, Promise<unknown>>();
-const commitsSinceRepack = new Map<string, number>();
+const repackState = new Map<string, { commits: number; baselinePacks: number }>();
+let inFlight = 0, repacksPaused = false;
 const GIT_ATTRIBUTES = 'log.jsonl delta\nscreen.json delta\n';
 const PRUNE_INTERVAL_MS = 7 * 86400e3;
 
@@ -46,25 +47,30 @@ function ensureGitMeta(dir: string) {
 
 function packCount(dir: string): number {
   const packDir = join(dir, '.git', 'objects', 'pack');
-  try { return readdirSync(packDir).filter(f => f.endsWith('.pack')).length; } catch { return 0; }
+  try { return readdirSync(packDir).filter(f => /^pack-[0-9a-f]+\.pack$/.test(f)).length; } catch { return 0; }
 }
 
-async function maybeRepack(dir: string) {
-  const nextCount = (commitsSinceRepack.get(dir) ?? 0) + 1;
-  commitsSinceRepack.set(dir, nextCount);
-  if (nextCount < repackCommitThreshold() && packCount(dir) < repackPackThreshold()) return;
+async function maybeRepack(id: string, dir: string) {
+  if (repacksPaused || gone.has(id)) return;
+  const st = repackState.get(id) ?? { commits: 0, baselinePacks: packCount(dir) };
+  st.commits++;
+  repackState.set(id, st);
+  const packLimit = repackPackThreshold();
+  if (st.commits < repackCommitThreshold() && packCount(dir) < Math.max(packLimit, st.baselinePacks + packLimit)) return;
   try {
     await git(dir, '-c', 'pack.windowMemory=256m', '-c', 'pack.packSizeLimit=512m', '-c', 'pack.threads=1', 'repack', '-d', '--geometric=2', '--quiet');
-    commitsSinceRepack.set(dir, 0);
     const stamp = join(dir, '.git', 'rf-pruned');
     let pruneDue = true;
     try { pruneDue = Date.now() - statSync(stamp).mtimeMs >= PRUNE_INTERVAL_MS; } catch {}
-    if (pruneDue) {
+    if (pruneDue && !repacksPaused && !gone.has(id)) {
       await git(dir, 'prune', '--expire=2.days.ago');
       writeFileSync(stamp, `${new Date().toISOString()}\n`);
     }
   } catch (e) {
     console.error(`git geometric repack failed in ${dir}`, e);
+  } finally {
+    st.commits = 0;
+    st.baselinePacks = packCount(dir);
   }
 }
 
@@ -75,9 +81,26 @@ export function cleanupStaleGitFiles(dir: string) {
   const packDir = join(dir, '.git', 'objects', 'pack');
   try {
     for (const f of readdirSync(packDir)) {
-      if (/^tmp_(pack|idx|obj)_/.test(f)) rmSync(join(packDir, f), { force: true });
+      if (/^(?:tmp_(?:pack|idx|obj|rev|bitmap|mtimes)_|\.tmp-\d+-pack-)/.test(f)) rmSync(join(packDir, f), { force: true });
     }
   } catch {}
+}
+
+export const gitIdle = () => inFlight === 0;
+export function pauseRepacks(on: boolean) { repacksPaused = on; }
+export async function drainGit(timeoutMs = 10_000): Promise<void> {
+  repacksPaused = true;
+  const pending = [...queue.values()];
+  if (!pending.length) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>(ok => { timer = setTimeout(ok, timeoutMs); timer.unref(); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function resolveDir(id: string): string {
@@ -91,12 +114,16 @@ function resolveDir(id: string): string {
 // left behind goes.
 export function pack(id: string) {
   if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
+  inFlight++;
   const next = (queue.get(id) ?? Promise.resolve()).then(() => {
     const dir = resolveDir(id);
-    commitsSinceRepack.set(dir, 0);
-    return git(dir, 'gc', '-q', '--prune=now');
+    return git(dir, 'gc', '-q', '--prune=now').then(out => {
+      repackState.set(id, { commits: 0, baselinePacks: packCount(dir) });
+      return out;
+    });
   });
-  queue.set(id, next.catch(() => {}));
+  const tracked = next.catch(() => {}).finally(() => { inFlight--; });
+  queue.set(id, tracked);
   return next;
 }
 
@@ -107,13 +134,15 @@ export type CommitGuard = { allow: () => void; onPublished?: (hash: string) => v
 export function commit(id: string, who: Who, message: string, after?: Promise<unknown>, guard?: CommitGuard): Promise<string> {
   if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
   let committedDir = '';
+  inFlight++;
   const next = (queue.get(id) ?? Promise.resolve()).then(() => after).then(() => {
     syncInstanceLog(id);
     committedDir = resolveDir(id);
     return snapshot(committedDir, who, message, guard);
   });
-  const tail = next.then(() => { if (committedDir && !gone.has(id)) return maybeRepack(committedDir); }, () => {});
-  queue.set(id, tail.catch(() => {}));
+  const tail = next.then(() => { if (committedDir && !gone.has(id)) return maybeRepack(id, committedDir); }, () => {});
+  const tracked = tail.catch(() => {}).finally(() => { inFlight--; });
+  queue.set(id, tracked);
   return next;
 }
 
@@ -124,6 +153,7 @@ export const committed = (id: string) => queue.get(id);
 const gone = new Set<string>();
 export function forget(id: string): Promise<unknown> {
   gone.add(id);
+  repackState.delete(id);
   return queue.get(id) ?? Promise.resolve();
 }
 

@@ -136,7 +136,7 @@ export function validateMessage(m: unknown, where: string, live = false): assert
       || (e.source !== undefined && (typeof e.source !== 'string' || !/^[\w-]+$/.test(e.source)))
       : !positive(e.request) || !['started', 'dismissed'].includes(e.how as string))))
     throw new Error(`${where}: invalid request entry`);
-  if (e.op === 'dismiss' && (!positive(e.on) || e.files !== undefined || (e.quiet !== undefined && typeof e.quiet !== 'boolean')))
+  if (e.op === 'dismiss' && (!positive(e.on) || typeof e.thread !== 'string' || !/^c[1-9]\d*$/.test(e.thread) || e.files !== undefined || (e.quiet !== undefined && typeof e.quiet !== 'boolean')))
     throw new Error(`${where}: invalid dismiss entry`);
   if ((e.text !== undefined && typeof e.text !== 'string') || ((e.op === 'comment' || note) && typeof e.text !== 'string')
     || (e.op === 'wake-check' && typeof e.message !== 'string'))

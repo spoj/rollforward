@@ -507,7 +507,7 @@ function capSignedProposals(items: SignedProposalItem[], maxItems = 5, maxTotalC
 // cannot replay, resolved proposals are pruned from the map, and short acknowledgment-only replies do not evict
 // substantive standing owner instructions.
 // The scan is kept per log, owner and epoch, and goes on from where it stopped, so each write reads only the entries since.
-const TRIVIAL_ACK_RE = /^(ok(ay)?|thanks?( you)?|thx|ty|got it|looks? good|lgtm|great|nice|cool|sure|noted|done|good|yes|yep|yeah|no|nope|好|好的|收到|谢谢|謝謝|可以|没问题|沒問題|👍+|👌+)[.!?。！,\s]*$/i;
+const TRIVIAL_ACK_RE = /^(ok(ay)?|thanks?( you)?|thx|ty|got it|looks? good|lgtm|great|nice|cool|sure|noted|good|yes|yep|yeah|好|好的|收到|谢谢|謝謝|可以|没问题|沒問題|👍+|👌+)[.!?。！,\s]*$/i;
 const isTrivialAck = (text: string) => text.length <= 24 && TRIVIAL_ACK_RE.test(text);
 type SignedProposalRecord = SignedProposalItem & { seq: number };
 type AuthorityScan = {
@@ -573,32 +573,21 @@ export function instanceAuthorityContext(
       const text = typeof e.text === 'string' ? e.text.trim() : '';
       if (!text) continue;
       if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
-        const bucket = isTrivialAck(text) ? st.ackComments : st.ownerComments;
+        const bucket = e.parent === undefined && isTrivialAck(text) ? st.ackComments : st.ownerComments;
         bucket.push(text);
         if (bucket.length > 64) bucket.splice(0, bucket.length - 32);
       } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && e.execpolicy === undefined && matchesActiveEpoch(e)) {
         st.proposals.set(e.seq, text);
       }
-    } else if (
-      e.op === 'signoff'
-      && isPerson(e)
-      && !e.note
-      && !e.informs
-      && e.by.toLowerCase() === ownerLower
-      && matchesActiveEpoch(e)
-    ) {
-      if (typeof e.on === 'number') {
-        const propText = st.proposals.get(e.on);
-        st.proposals.delete(e.on);
-        if (e.approved !== false && propText) {
-          const note = typeof e.text === 'string' ? e.text.trim() : '';
-          st.signed.push(note ? { seq: e.seq, proposal: propText, note } : { seq: e.seq, proposal: propText });
-        }
+    } else if (e.op === 'signoff' && isPerson(e) && !e.note && !e.informs && typeof e.on === 'number') {
+      const propText = st.proposals.get(e.on);
+      st.proposals.delete(e.on);
+      if (e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e) && e.approved !== false && propText) {
+        const note = typeof e.text === 'string' ? e.text.trim() : '';
+        st.signed.push(note ? { seq: e.seq, proposal: propText, note } : { seq: e.seq, proposal: propText });
       }
-    } else if ((e.op === 'reject' || e.op === 'dismiss') && typeof e.on === 'number') {
-      if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
-        st.proposals.delete(e.on);
-      }
+    } else if ((e.op === 'reject' || e.op === 'dismiss') && isPerson(e) && !e.note && !e.informs && typeof e.on === 'number') {
+      st.proposals.delete(e.on);
     } else if (e.op === 'withdraw' && e.by === 'agent' && typeof e.on === 'number') {
       st.proposals.delete(e.on);
     } else if (e.op === 'done' && !e.aborted && !e.error && st.signed.length) {

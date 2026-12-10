@@ -883,7 +883,7 @@ export async function renameInstance(inst: Instance, label: string, opts?: { int
   changes.emit('change', inst.id);
 }
 
-export const NEWS_OPS = new Set(['done', 'comment', 'signoff', 'reject', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move']);
+export const NEWS_OPS = new Set(['done', 'comment', 'signoff', 'reject', 'dismiss', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move']);
 const ASK_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'resolve', 'close', 'abandon', 'dismiss', 'done', 'run', 'authority', 'duplicate', 'create', 'upload', 'attach', 'react', 'rename', 'interrupt', 'promote', 'delete']);
 const CONV_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'resolve', 'close', 'abandon', 'dismiss', 'run', 'authority', 'duplicate', 'delete']);
 const OUTCOME_OPS = new Set(['outcome', 'correction', 'abandon', 'duplicate', 'delete']);
@@ -1013,7 +1013,7 @@ export class Instance {
   append(by: string, op: string, fields: Record<string, unknown> = {}, opts?: { sync?: boolean }): Entry {
     // Nothing more is said of a deleted instance, such as by a run its deletion cut, as it ends.
     if (this.hole) return { seq: 0, at: new Date().toISOString(), by, op, ...fields };
-    const s = ['upload', 'comment', 'signoff', 'reject'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
+    const s = ['upload', 'comment', 'signoff', 'reject', 'dismiss'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
     const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === treeView().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
     if (instanceMessage(e)) {
       const m = appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;

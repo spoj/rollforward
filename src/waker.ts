@@ -13,7 +13,7 @@ import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserMa
 import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
-import { AGENT, cleanupStaleGitFiles, commit, committed, forget } from './git.ts';
+import { AGENT, cleanupStaleGitFiles, commit, committed, forget, gitIdle, pauseRepacks } from './git.ts';
 import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, sameAuthority, type Login } from './logins.ts';
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
@@ -108,7 +108,7 @@ const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?:
 // Human acts carry the owner/epoch at append time; autonomous entries carry an immutable lease.
 export type Standing = { word: 'runner' | 'answer' | 'note'; starts: boolean };
 // Whether an entry can stand at all: a wake, or a person's or a note's upload, comment, signoff or reject.
-const stands = (e: Entry) => e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note));
+const stands = (e: Entry) => e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject', 'dismiss'].includes(e.op) && (isPerson(e) || !!e.note));
 export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): Standing | undefined {
   if (!stands(e)) return undefined;
   if (inst.doc.status !== 'open') return e.note ? { word: 'note', starts: false } : undefined;
@@ -795,10 +795,11 @@ export function drain() {
   if (!DRAIN_MS) return;
   const was = draining;
   clearTimeout(draining);
-  draining = setTimeout(() => { draining = undefined; changes.emit('change', 'tree'); startWaiting(); }, DRAIN_MS).unref();
+  pauseRepacks(true);
+  draining = setTimeout(() => { draining = undefined; pauseRepacks(false); changes.emit('change', 'tree'); startWaiting(); }, DRAIN_MS).unref();
   if (!was) changes.emit('change', 'tree');
 }
-export const drained = () => !!draining && !active.size && !retiring.size && !checking.size;
+export const drained = () => !!draining && !active.size && !retiring.size && !checking.size && gitIdle();
 // The runs a drain waits for, or null with none.
 export const updating = () => (draining ? new Set([...active.values(), ...retiring]).size + checking.size : null);
 
