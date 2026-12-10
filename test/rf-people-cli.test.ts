@@ -1314,6 +1314,7 @@ test('rf pull skips instance-root session/browser (preserving working/browser an
     for await (const c of req) chunks.push(c as Buffer);
     const u = new URL(req.url!, 'http://127.0.0.1');
     res.setHeader('content-type', 'application/json');
+    if (u.pathname === '/me') return void res.end(JSON.stringify({ email: 'carol@demo.test', role: 'user', can: [] }));
     if (u.pathname === '/api') return void res.end(JSON.stringify([{
       id: 'w1', name: 'ws', archived: false, series: [{
         id: 's1', name: 'session', archived: false, owner: 'carol@demo.test', requests: [], wakes: [],
@@ -1446,6 +1447,60 @@ test('rf pull skips instance-root session/browser (preserving working/browser an
   fullGets = 0;
   const out405 = await followUntil('fallback after reset or 405');
   assert.match(out405, /sibling outcome/, 'corrected entry with low sibling seq still printed on fallback');
+});
+
+test('rf dismiss posts quiet how:dismiss to /api/messages, prints confirmation or --json, and rejects --wake/--wait/invalid ids', async t => {
+  const posted: unknown[] = [];
+  const srv = createHttpServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const u = new URL(req.url!, 'http://127.0.0.1');
+    res.setHeader('content-type', 'application/json');
+    if (u.pathname === '/me') return void res.end(JSON.stringify({ email: 'carol@demo.test', role: 'user', can: [] }));
+    if (u.pathname === '/api') return void res.end(JSON.stringify([{
+      id: 'w1', name: 'ws', archived: false, series: [{
+        id: 's1', name: 'ser', archived: false, owner: 'carol@demo.test', requests: [], wakes: [],
+        instances: [{ id: 'inst1', label: 'p', status: 'open', owner: 'carol@demo.test', asks: [], wakes: [] }],
+      }],
+    }]));
+    if (req.method === 'POST' && u.pathname === '/api/messages') {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      posted.push(body);
+      return void res.end(JSON.stringify({ ok: true, id: body.id, seq: 9 }));
+    }
+    res.statusCode = 404; res.end('not found');
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  const home = join(tmp, 'home-dismiss-cli');
+  mkdirSync(join(home, '.config'), { recursive: true });
+  writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({ url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, token: 'tok' }));
+
+  const ok1 = await runRf(home, ['dismiss', 'ws/ser/p', 'c4', 'No longer needed']);
+  assert.equal(ok1.code, 0, ok1.stderr);
+  assert.equal(ok1.stdout.trim(), 'dismissed c4');
+  assert.deepEqual(posted[0], { instance: 'inst1', id: 'c4', how: 'dismiss', text: 'No longer needed' });
+
+  const okJson = await runRf(home, ['dismiss', 'ws/ser/p', 'c5', '--json']);
+  assert.equal(okJson.code, 0, okJson.stderr);
+  assert.deepEqual(JSON.parse(okJson.stdout), { ok: true, id: 'c5', seq: 9 });
+  assert.deepEqual(posted[1], { instance: 'inst1', id: 'c5', how: 'dismiss' });
+
+  const badWake = await runRf(home, ['dismiss', 'ws/ser/p', 'c4', '--wake']);
+  assert.equal(badWake.code, 1);
+  assert.match(badWake.stderr, /always quiet/);
+
+  const badWait = await runRf(home, ['dismiss', 'ws/ser/p', 'c4', '--wait']);
+  assert.equal(badWait.code, 1);
+  assert.match(badWait.stderr, /always quiet/);
+
+  const badId = await runRf(home, ['dismiss', 'ws/ser/p', 'n4']);
+  assert.equal(badId.code, 1);
+  assert.match(badId.stderr, /name a comment cN/);
+
+  const help = await runRf(home, ['help', 'dismiss']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /rf dismiss PATH cN \[TEXT\]/);
 });
 
 

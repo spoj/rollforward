@@ -190,6 +190,42 @@ export function seriesConversation(id: string, periods = instances(id), epoch = 
   return memo('series conversations', conversations, id, key, () => conversation(rows, periods, epoch));
 }
 
+export const PROMPT_ASKS_MAX_COUNT = 20;
+export const PROMPT_ASKS_MAX_CHARS = 6000;
+export const PROMPT_OUTCOMES_MAX_COUNT = 10;
+export const PROMPT_OUTCOMES_MAX_CHARS = 3000;
+export const PROMPT_HERE_MAX_COUNT = 20;
+export const PROMPT_HERE_MAX_CHARS = 6000;
+
+function clipPromptText(raw: unknown, max: number, suffix: string): string {
+  const str = String(raw ?? '');
+  if (str.length <= max) return str;
+  let end = max;
+  const c = str.charCodeAt(end - 1);
+  if (c >= 0xd800 && c <= 0xdbff) end--;
+  return `${str.slice(0, end)}\u2026 (${suffix})`;
+}
+
+function tailPromptItems<T>(
+  items: readonly T[],
+  format: (item: T, maxLen: number) => string,
+  maxCount: number,
+  maxChars: number,
+): { shown: string[]; total: number; omitted: number } {
+  if (!items.length) return { shown: [], total: 0, omitted: 0 };
+  const picked: string[] = [];
+  let chars = 0;
+  for (let i = items.length - 1; i >= 0 && picked.length < maxCount; i--) {
+    const budget = picked.length === 0 ? maxChars : Math.min(2000, Math.max(200, maxChars - chars));
+    const s = format(items[i], budget);
+    if (picked.length > 0 && chars + s.length + 2 > maxChars) break;
+    picked.push(s);
+    chars += s.length + 2;
+  }
+  picked.reverse();
+  return { shown: picked, total: items.length, omitted: items.length - picked.length };
+}
+
 // Messages describe the captured lease, never a later-expanded series selection.
 export function message(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}, seriesOmitted = 0): string {
   const t = treeView(), us = usersView(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
@@ -203,8 +239,9 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     }
     return offers.has(l) ? `${l} (${offers.get(l)})` : l;
   };
-  // Outcomes recorded on closed instances before it, so context isn't lost on roll-forward.
-  const outcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => {
+  // Outcomes recorded on closed instances before it, so context isn't lost on roll-forward (bounded on long series).
+  const allOutcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => ({ i, e })));
+  const outcomesTail = tailPromptItems(allOutcomes, ({ i, e }, maxLen) => {
     const see = e.see;
     const seeLabel = see && (() => {
       try {
@@ -213,8 +250,9 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
         return s.seriesId === inst.seriesId ? s.label : `${t.series[s.seriesId]?.name ?? ''}/${s.label}`.replace(/^\//, '');
       } catch { return see.label; }
     })();
-    return `${i.label}${e.item ? ` ${e.item}${e.ref ? `@${e.ref}` : ''}` : ''}: ${JSON.stringify(e.text)}${see ? `, see ${seeLabel}${see.thread ? ` ${see.thread}` : ''}` : ''}`;
-  }));
+    const clipped = clipPromptText(e.text, maxLen, 'truncated; full outcome in earlier log.jsonl');
+    return `${i.label}${e.item ? ` ${e.item}${e.ref ? `@${e.ref}` : ''}` : ''}: ${JSON.stringify(clipped)}${see ? `, see ${seeLabel}${see.thread ? ` ${see.thread}` : ''}` : ''}`;
+  }, PROMPT_OUTCOMES_MAX_COUNT, PROMPT_OUTCOMES_MAX_CHARS);
   const from = (e: Note) => {
     if (e.by !== 'agent') return who(e.by);
     const see = e.see as { inst: string; label: string } | undefined;
@@ -277,7 +315,13 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     const forWho = askWaitsOn(inst.log, inst.copied, e, curAuth);
     return forWho ? [{ e, forWho }] : [];
   }) : [];
+  const asksTail = tailPromptItems(asks, ({ e, forWho }, maxLen) =>
+    `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, ${JSON.stringify(clipPromptText(e.text, maxLen, 'truncated; full ask in log.jsonl'))}`,
+    PROMPT_ASKS_MAX_COUNT, PROMPT_ASKS_MAX_CHARS);
   const series = open.filter(e => !e.anchor), here = open.filter(e => e.anchor);
+  const hereTail = tailPromptItems(here, (e, maxLen) =>
+    `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, ${JSON.stringify(clipPromptText(e.text, maxLen, 'truncated; full note in log.jsonl'))}${files(e).map(f => `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`).join('')}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`,
+    PROMPT_HERE_MAX_COUNT, PROMPT_HERE_MAX_CHARS);
   const owner = first ? asPerson(by) : null;
   const catalog = first && by && lease.workspace ? catalogSitesView() : undefined;
   const untickedApproved = catalog
@@ -299,10 +343,10 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   return `Instance ${inst.label}, run ${n}.`
     + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : k.label ? `starting ${k.label}` : 'starting a new instance'} at ${k.at}${describeCadence(k)}${k.paused ? ' [paused]' : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
-    + (outcomes.length ? ` Outcomes on earlier instances: ${outcomes.join('; ')}.` : '')
-    + (asks.length ? ` Pending ${asks.length === 1 ? 'reply' : 'replies'}: ${asks.map(({ e, forWho }) => `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, ${JSON.stringify(e.text)}`).join('; ')}.` : '')
+    + (outcomesTail.shown.length ? ` Outcomes on earlier instances${outcomesTail.omitted ? ` (latest ${outcomesTail.shown.length} of ${outcomesTail.total}; older in earlier instances' log.jsonl)` : ''}: ${outcomesTail.shown.join('; ')}.` : '')
+    + (asksTail.shown.length ? ` Pending ${asksTail.total === 1 ? 'reply' : 'replies'}${asksTail.omitted ? ` (latest ${asksTail.shown.length} of ${asksTail.total}; older in log.jsonl)` : ''}: ${asksTail.shown.join('; ')}.` : '')
     + (series.length ? ` ${first ? 'Series notes' : 'New series notes'}${seriesOmitted ? ` (latest ${series.length} of ${series.length + seriesOmitted}; older in ../.notes/log.jsonl)` : ''}: ${series.map((e, i) => `n${e.seq}, from ${from(e)} at ${e.at}, ${JSON.stringify(clipNote(e.text, i === series.length - 1 ? SERIES_NOTES_TAIL_CHARS : SERIES_NOTE_CHARS))}${noteFiles(e)}${e.request ? ' [request]' : ''}`).join('; ')}.` : '')
-    + (here.length ? ` Open notes on this instance: ${here.map(e => `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, ${JSON.stringify(e.text)}${files(e).map(f => `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`).join('')}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`).join('; ')}.` : '')
+    + (hereTail.shown.length ? ` Open notes on this instance${hereTail.omitted ? ` (latest ${hereTail.shown.length} of ${hereTail.total}; older in log.jsonl)` : ''}: ${hereTail.shown.join('; ')}.` : '')
     + (skipped.length ? ` Skipped wake checks before this run: ${skipped.map(s => `${s.count} (${s.since} to ${s.until}${s.lastMessage ? `, last: ${JSON.stringify(s.lastMessage)}` : ''})`).join('; ')}.` : '')
     + ' New log entries:\n'
     + entries.filter(told).map(e => JSON.stringify({ ...e, ...(stOf(e)?.word === 'note' && { note: true }),

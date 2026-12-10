@@ -50,6 +50,7 @@ rf approve PATH cN [TEXT] [--yes] [--wake]   records content approval of proposa
                                   and asks to confirm, or takes --yes
 rf reject PATH cN [TEXT] [--wake]   rejects the agent's proposal cN, with feedback on missing information or changes;
                                   revised work takes a new proposal
+rf dismiss PATH cN [TEXT]         the series owner quietly drops a waiting question or proposal cN; always quiet, never starts a run
 rf react PATH [cN] up|down|none   your thumbs up or down on comment cN, or on the instance, or none; quiet, open or closed
 rf close PATH [--as-series NAME]  the series owner freezes it as the record and an example,
                                   approving nothing; a task closes as a one-off, or as the first instance of the series NAME it
@@ -236,7 +237,8 @@ The copy is read-only: only rf's commands change what's on the server.
 Usual work
 - What waits on me: rf waiting, then rf show PATH, which names each comment that waits by its id. Note notices are FYI.
 - Answer a question: rf comment PATH --in cN --wait TEXT, which prints what the agent says back. Decide a proposal:
-  rf approve PATH cN [TEXT] --wake, for the agent to go ahead, or rf reject PATH cN [TEXT] --wake. Close an
+  rf approve PATH cN [TEXT] --wake, for the agent to go ahead, or rf reject PATH cN [TEXT] --wake, or rf dismiss PATH cN [TEXT]
+  to quietly drop a stale question or proposal without starting a run. Close an
   instance once it's the record: rf close PATH. Record a post-close outcome: rf outcome PATH TEXT.
 - Transfer a whole series, as its current owner or workspace manager: rf series owner SERIES EMAIL. The incoming owner
   selects credentials with rf series credentials SERIES --set OFFER,... (or --clear for none; --autonomous false to opt out of scheduled/autonomous runs).
@@ -963,6 +965,12 @@ else if (cmd === 'comment' && args.length < 2) {
   }
   await post('/api/messages', { instance: inst.id, id: args[1], how: cmd, text: args[2], quiet: !flags.wake });
   console.log(`${cmd === 'approve' ? 'approved' : 'rejected'} ${args[1]}`);
+} else if (cmd === 'dismiss' && [2, 3].includes(args.length)) {
+  if (flags.wake || flags.wait) throw new Error('rf dismiss is always quiet; it never starts a run');
+  if (!/^c[1-9]\d*$/.test(args[1])) throw new Error('name a comment cN');
+  const { inst } = await instanceAt(args[0]);
+  const res = await (await post('/api/messages', { instance: inst.id, id: args[1], how: 'dismiss', ...(args[2] !== undefined && { text: args[2] }) })).json();
+  console.log(flags.json ? JSON.stringify(res, null, 1) : `dismissed ${args[1]}`);
 } else if (['close', 'interrupt'].includes(cmd) && args.length === 1) {
   const { series, at } = await instanceAt(args[0]);
   await post(`${at}/${cmd}`, { quiet: !flags.wake });

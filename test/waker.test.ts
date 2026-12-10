@@ -1165,3 +1165,66 @@ test('held verifies current login state in logins(who) so re-signed-in logins do
   assert.equal(held(inst, 'web:erp', alice, true, undefined, undefined, undefined, true, snapExpired), true);
   assert.equal(held(inst, 'web:erp', alice, true, undefined, undefined, undefined, true, snapFresh), false);
 });
+
+test('message() bounds Run-1 asks (20/6k), outcomes (10/3k), and legacy open instance notes (20/6k) with overflow counts', async () => {
+  writeFileSync(join(personDir(alice), 'logins.json'), '[]');
+  const t = tree();
+  saveTree({ workspaces: t.workspaces, series: { ...t.series, sBound: { name: 'Bounded', workspace: 'w' } } });
+  mkdirSync(join(tmp, 'series', 'sBound'), { recursive: true });
+  ownSeries('sBound', alice);
+  const closed = make('sBound', '2026-01');
+  await closed.close({ email: alice, name: 'Alice' });
+  for (let k = 1; k <= 14; k++) recordOutcome(closed, alice, { text: `Outcome number ${k}` });
+
+  const cur = make('sBound', '2026-02');
+  const lease = authority(cur);
+  for (let k = 1; k <= 25; k++) {
+    const seq = cur.log.length + 1;
+    cur.append('agent', 'comment', {
+      thread: `c${seq}`,
+      text: `Pending question #${k}`,
+      ask: 'question',
+      run: 1,
+      authorityOwner: alice,
+      authorityEpoch: lease.epoch,
+    });
+  }
+  const openHere = Array.from({ length: 24 }, (_, idx) => ({
+    seq: idx + 1,
+    id: `c${idx + 1}` as const,
+    at: '2026-02-01T00:00:00.000Z',
+    by: 'bob@demo.test',
+    op: 'comment',
+    text: `Legacy note #${idx + 1}`,
+    anchor: { inst: cur.id, seq: idx + 1, label: cur.label },
+  }));
+
+  const prompt = message(cur, 1, [], true, openHere, lease);
+  assert.match(prompt, /Outcomes on earlier instances \(latest 10 of 14; older in earlier instances' log\.jsonl\):/);
+  assert.ok(!prompt.includes('Outcome number 1"'), 'oldest outcomes dropped');
+  assert.ok(prompt.includes('Outcome number 14"'), 'newest outcome kept');
+
+  assert.match(prompt, /Pending replies \(latest 20 of 25; older in log\.jsonl\):/);
+  assert.ok(!prompt.includes('Pending question #1"'), 'oldest asks dropped');
+  assert.ok(prompt.includes('Pending question #25"'), 'newest ask kept');
+
+  assert.match(prompt, /Open notes on this instance \(latest 20 of 24; older in log\.jsonl\):/);
+  assert.ok(!prompt.includes('Legacy note #1"'), 'oldest legacy notes dropped');
+  assert.ok(prompt.includes('Legacy note #24"'), 'newest legacy note kept');
+
+  // Oversized single ask is clipped surrogate-safely within char budget.
+  const hugeInst = make('sBound', '2026-03');
+  const hugeSeq = hugeInst.log.length + 1;
+  hugeInst.append('agent', 'comment', {
+    thread: `c${hugeSeq}`,
+    text: 'A'.repeat(5999) + '\u{1F600}' + 'B'.repeat(4000),
+    ask: 'question',
+    run: 1,
+    authorityOwner: alice,
+    authorityEpoch: lease.epoch,
+  });
+  const hugePrompt = message(hugeInst, 1, [], true, [], lease);
+  assert.match(hugePrompt, /truncated; full ask in log\.jsonl/);
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(hugePrompt), false, 'no split surrogate pair');
+  await settle();
+});
