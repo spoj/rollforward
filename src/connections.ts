@@ -503,8 +503,22 @@ function capSignedProposals(items: SignedProposalItem[], maxItems = 5, maxTotalC
 // comments, non-owner comments, owner notes (`note`/`informs`), pre-consent comments (missing `authorityEpoch`
 // when server-stamped with `authorityOwner`), mismatched-epoch entries, unapproved proposals, legacy scoped
 // proposals (`execpolicy` field), or working/process.md.
+// On long-lived instances, signed proposals retire once a clean `done` run has seen them so months-old approvals
+// cannot replay, resolved proposals are pruned from the map, and short acknowledgment-only replies do not evict
+// substantive standing owner instructions.
 // The scan is kept per log, owner and epoch, and goes on from where it stopped, so each write reads only the entries since.
-type AuthorityScan = { idx: number; epoch?: number; proposals: Map<number, string>; ownerComments: string[]; signed: SignedProposalItem[] };
+const TRIVIAL_ACK_RE = /^(ok(ay)?|thanks?( you)?|thx|ty|got it|looks? good|lgtm|great|nice|cool|sure|noted|done|good|yes|yep|yeah|no|nope|好|好的|收到|谢谢|謝謝|可以|没问题|沒問題|👍+|👌+)[.!?。！,\s]*$/i;
+const isTrivialAck = (text: string) => text.length <= 24 && TRIVIAL_ACK_RE.test(text);
+type SignedProposalRecord = SignedProposalItem & { seq: number };
+type AuthorityScan = {
+  idx: number;
+  epoch?: number;
+  sawBoundary: boolean;
+  proposals: Map<number, string>;
+  ownerComments: string[];
+  ackComments: string[];
+  signed: SignedProposalRecord[];
+};
 const authorityScans = new WeakMap<readonly Entry[], Map<string, AuthorityScan>>();
 export function instanceAuthorityContext(
   inst: Instance,
@@ -524,7 +538,9 @@ export function instanceAuthorityContext(
   if (!scans) authorityScans.set(log, scans = new Map());
   const key = `${ownerLower}\n${opts?.epoch ?? ''}`, cached = scans.get(key);
   const resumable = cached && cached.idx <= log.length && (cached.idx === 0 || log[cached.idx - 1].seq <= uptoSeq);
-  const st: AuthorityScan = resumable ? cached : { idx: 0, epoch: opts?.epoch, proposals: new Map(), ownerComments: [], signed: [] };
+  const st: AuthorityScan = resumable
+    ? cached
+    : { idx: 0, epoch: opts?.epoch, sawBoundary: false, proposals: new Map(), ownerComments: [], ackComments: [], signed: [] };
   if (!resumable) scans.set(key, st);
 
   const matchesActiveEpoch = (e: { authorityOwner?: unknown; authorityEpoch?: unknown }) => {
@@ -532,7 +548,9 @@ export function instanceAuthorityContext(
       if (typeof e.authorityOwner !== 'string' || e.authorityOwner.toLowerCase() !== ownerLower) return false;
       if (typeof e.authorityEpoch !== 'number') return false;
       if (st.epoch !== undefined && e.authorityEpoch !== st.epoch) return false;
-    } else if (typeof e.authorityEpoch === 'number' && st.epoch !== undefined && e.authorityEpoch !== st.epoch) {
+    } else if (typeof e.authorityEpoch === 'number') {
+      if (st.epoch !== undefined && e.authorityEpoch !== st.epoch) return false;
+    } else if (opts?.epoch !== undefined && opts.epoch > 1 && !st.sawBoundary) {
       return false;
     }
     return true;
@@ -543,15 +561,21 @@ export function instanceAuthorityContext(
     if (e.op === 'duplicate' || e.op === 'authority') {
       st.proposals.clear();
       st.ownerComments = [];
+      st.ackComments = [];
       st.signed = [];
-      if (opts?.epoch === undefined && e.op === 'authority' && typeof e.epoch === 'number') st.epoch = e.epoch;
+      if (e.op === 'authority') {
+        if (opts?.epoch === undefined && typeof e.epoch === 'number') st.epoch = e.epoch;
+        st.sawBoundary = opts?.epoch === undefined || e.epoch === opts.epoch;
+      }
       continue;
     }
     if (e.op === 'comment') {
       const text = typeof e.text === 'string' ? e.text.trim() : '';
       if (!text) continue;
       if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
-        st.ownerComments.push(text);
+        const bucket = isTrivialAck(text) ? st.ackComments : st.ownerComments;
+        bucket.push(text);
+        if (bucket.length > 64) bucket.splice(0, bucket.length - 32);
       } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && e.execpolicy === undefined && matchesActiveEpoch(e)) {
         st.proposals.set(e.seq, text);
       }
@@ -561,22 +585,31 @@ export function instanceAuthorityContext(
       && !e.note
       && !e.informs
       && e.by.toLowerCase() === ownerLower
-      && e.approved !== false
       && matchesActiveEpoch(e)
     ) {
       if (typeof e.on === 'number') {
         const propText = st.proposals.get(e.on);
-        if (propText) {
+        st.proposals.delete(e.on);
+        if (e.approved !== false && propText) {
           const note = typeof e.text === 'string' ? e.text.trim() : '';
-          st.signed.push(note ? { proposal: propText, note } : { proposal: propText });
+          st.signed.push(note ? { seq: e.seq, proposal: propText, note } : { seq: e.seq, proposal: propText });
         }
       }
+    } else if ((e.op === 'reject' || e.op === 'dismiss') && typeof e.on === 'number') {
+      if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
+        st.proposals.delete(e.on);
+      }
+    } else if (e.op === 'withdraw' && e.by === 'agent' && typeof e.on === 'number') {
+      st.proposals.delete(e.on);
+    } else if (e.op === 'done' && !e.aborted && !e.error && st.signed.length) {
+      const retiredUpTo = typeof e.seen === 'number' ? e.seen : e.seq;
+      st.signed = st.signed.filter(s => s.seq > retiredUpTo);
     }
   }
 
   return {
     autonomous,
-    ownerInstructions: capScrubbedItems(st.ownerComments, 5, 1500),
+    ownerInstructions: capScrubbedItems(st.ownerComments.length ? st.ownerComments : st.ackComments, 5, 1500),
     signedProposals: capSignedProposals(st.signed, 5, 1500),
   };
 }

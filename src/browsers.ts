@@ -2920,8 +2920,8 @@ export async function judgeBrowserSession(
     for (const e of inst.log) {
       if (e.seq <= runEntry.seq) continue;
       if (e.op === 'authority' || e.op === 'duplicate' || e.op === 'run') break;
-      uptoSeq = e.seq;
       if (e.op === 'done' && e.run === manifest.run) break;
+      uptoSeq = e.seq;
     }
   }
   const authority = resolveBrowserDecide()

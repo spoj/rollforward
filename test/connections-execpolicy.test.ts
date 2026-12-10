@@ -2068,3 +2068,48 @@ test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified si
     configureExecPolicy(reloadExecPolicyConfig());
   }
 });
+
+test('instanceAuthorityContext retires acted-on signoffs after clean done, preserves standing directives past casual acks, and rejects unstamped pre-v0.7 entries at epoch > 1', () => {
+  const at = new Date().toISOString();
+  const stamp = { authorityOwner: ALICE, authorityEpoch: 2 };
+  const log: any[] = [
+    { seq: 1, at, by: ALICE, op: 'comment', text: 'Pre-v0.7 unstamped rule' },
+    { seq: 2, at, by: ALICE, op: 'comment', text: 'Send weekly cash summary to cfo@demo.test every Friday', ...stamp },
+    { seq: 3, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Wire $50,000 to Acme Jan invoice', authorityEpoch: 2 },
+    { seq: 4, at, by: ALICE, op: 'signoff', on: 3, text: 'Approved for Jan', ...stamp },
+    { seq: 5, at, by: 'server', op: 'run', run: 2 },
+    { seq: 6, at, by: 'server', op: 'done', run: 2, seen: 4, cost: 0.1, aborted: false, error: 'timeout' },
+  ];
+  const inst = { seriesId: '', log } as unknown as Instance;
+
+  // 1. Pre-v0.7 unstamped comment rejected at epoch > 1; signoff survives failed run for retry.
+  let ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
+  assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday']);
+  assert.deepEqual(ctx.signedProposals, ['Wire $50,000 to Acme Jan invoice [owner signoff: Approved for Jan]']);
+
+  // 2. Clean done with seen >= 4 retires the Jan signoff; a late signoff arriving past seen survives for next run.
+  log.push(
+    { seq: 7, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Send Feb report', authorityEpoch: 2 },
+    { seq: 8, at, by: ALICE, op: 'signoff', on: 7, text: 'Approved for Feb', ...stamp },
+    { seq: 9, at, by: 'server', op: 'done', run: 3, seen: 4, cost: 0.1, aborted: false },
+  );
+  ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
+  assert.deepEqual(ctx.signedProposals, ['Send Feb report [owner signoff: Approved for Feb]']);
+
+  // 3. Clean done seeing seq 8 retires Feb too; dismissed/rejected/withdrawn proposals cannot be signed later.
+  log.push(
+    { seq: 10, at, by: 'server', op: 'done', run: 4, seen: 8, cost: 0.1, aborted: false },
+    { seq: 11, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Dismissed action', authorityEpoch: 2 },
+    { seq: 12, at, by: ALICE, op: 'dismiss', on: 11, quiet: true, ...stamp },
+    { seq: 13, at, by: ALICE, op: 'signoff', on: 11, text: 'Late stale signoff', ...stamp },
+  );
+  ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
+  assert.deepEqual(ctx.signedProposals, []);
+
+  // 4. Casual acknowledgment replies do not evict substantive standing owner directives.
+  for (const [offset, ack] of ['ok', 'thanks!', 'Looks good', '收到', '👍', 'got it.'].entries()) {
+    log.push({ seq: 14 + offset, at, by: ALICE, op: 'comment', text: ack, ...stamp });
+  }
+  ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
+  assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday']);
+});
