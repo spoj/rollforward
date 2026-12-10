@@ -1500,3 +1500,122 @@ test('inline quiet Dismiss in #needs/posts and split Waiting on you (Proposals v
     await page.close();
   }
 });
+
+test('PROD-BROWSE-POLISH: Audit wraps long tokens, done.seen clears stale spinners, Receipt survives from-all, List fits 1440px, and Logins passwords live in forms', async () => {
+  const longToken = 'AQMkADY3OTkBZWMzLTIxZTAtNDBhOC1hZjBkLWM3YzBhMWI3M2Y1NABGAAADKbcJdXD7ZUqyEcGfLvBeGQcAqvBrM'.repeat(3);
+  const items = [
+    { id: 'in1', kind: 'input', name: 'Source_Alpha_Long_Unbroken_Identifier_20261210', file: 'working/source_alpha_20261210.csv' },
+    { id: 'in2', kind: 'input', name: 'Source Beta', file: 'working/source_beta.csv' },
+    { id: 'in3', kind: 'input', name: 'Source Gamma', file: 'working/source_gamma.csv' },
+    { id: 'in4', kind: 'input', name: 'Source Delta', file: 'working/source_delta.csv' },
+    {
+      id: 'out1', kind: 'output',
+      name: `Approve_Draft_Long_Unbroken_Batch_${'PCHK20261210000049'.repeat(2)}`,
+      file: `working/out/approve_draft_${'PCHK20261210000049'.repeat(2)}.xlsx`,
+      destination: 'Air8_Platform/Repayment_Batch_Management/Saved_Not_Submitted/Subfolder_Long_Unbroken_Path',
+      headline: `Total_repayment_GBP30754_51_${'SG5IT2612030091T'.repeat(3)}`,
+      from: ['in1', 'in2', 'in3', 'in4'],
+    },
+  ];
+  const detail = mkDetail('i1', '2026-01', {
+    doc: { rev: 7, status: 'open', items },
+    log: [
+      { seq: 1, at: '2026-12-10T07:00:00Z', by: ownerEmail, op: 'create', logins: [] },
+      { seq: 2, at: '2026-12-10T08:00:00Z', by: ownerEmail, op: 'comment', thread: 'c2', item: 'out1', text: 'Already handled in run 1 without in-thread reply' },
+      { seq: 3, at: '2026-12-10T08:01:00Z', by: 'server', op: 'run', run: 1, runner: ownerEmail },
+      { seq: 4, at: '2026-12-10T08:02:00Z', by: 'agent', op: 'point', item: 'out1', file: items[4].file },
+      { seq: 5, at: '2026-12-10T08:03:00Z', by: 'agent', op: 'delivered', item: 'out1', to: 'Air8 platform, Repayment Batch Management', receipt: 'Repayment batch PCHK20261210000049 saved', run: 1 },
+      { seq: 6, at: '2026-12-10T08:04:00Z', by: 'server', op: 'done', run: 1, aborted: false, seen: 2, cost: 0.12 },
+      { seq: 7, at: '2026-12-10T09:00:00Z', by: ownerEmail, op: 'comment', thread: 'c7', text: 'Fresh comment posted after run 1' },
+    ],
+    standing: { 2: 'runner', 7: 'runner' },
+  });
+
+  const { page, pageErrors, customHandlers } = await openApp({ details: { i1: detail } });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  customHandlers.push(async (url, _m, r) => {
+    if (url.pathname === '/api/instances/i1/trace') {
+      await r.fulfill({ json: [{ kind: 'bash', at: '2026-12-10T08:01:10Z', text: `cd working; KID='${longToken}'`, result: `{'id': '${longToken}'}`, lines: 1 }] });
+      return true;
+    }
+    if (url.pathname.startsWith('/preview/')) {
+      await r.fulfill({ json: { kind: 'text', text: 'preview body' } });
+      return true;
+    }
+    if (url.pathname === '/api/logins') {
+      await r.fulfill({ json: { logins: [], websites: { portal: { url: 'https://portal.example.test', header: 'API-Key', status: 'active' } }, grants: [], websiteRequests: [], tokens: [] } });
+      return true;
+    }
+    return false;
+  });
+
+  try {
+    await page.waitForSelector('#conv .thread[data-thread="c2"]');
+
+    // 1. Stale thread c2 (seq 2 <= done.seen 2) has NO pending spinner; fresh thread c7 (seq 7 > done.seen 2) STILL has one.
+    const c2Text = await page.locator('#conv .thread[data-thread="c2"]').innerText();
+    assert.doesNotMatch(c2Text, /picks it up next/, 'processed thread c2 must not spin forever');
+    assert.equal(await page.locator('#conv .thread[data-thread="c2"] .spin').count(), 0);
+    const c7Text = await page.locator('#conv .thread[data-thread="c7"]').innerText();
+    assert.match(c7Text, /picks it up next/, 'unprocessed thread c7 must keep pending indicator');
+    assert.equal(await page.locator('#conv .thread[data-thread="c7"] .spin').count(), 1);
+
+    // 2. Delivered tile card: c2 card preview also has NO spinner, and Receipt <details> survives from-all (+1 more / Show fewer)
+    await page.click('#outs .tile[data-item="out1"]');
+    await page.waitForSelector('#card:not([hidden])');
+    assert.equal(await page.locator('#card .nb .spin').count(), 0, 'card thread preview must not show stale spinner');
+    assert.equal(await page.locator('#card .from-chip').count(), 3);
+    await page.click('#card details.rcpt summary');
+    assert.equal(await page.locator('#card details.rcpt').evaluate(el => (el as HTMLDetailsElement).open), true);
+    await page.click('#card [data-act="from-all"]');
+    assert.equal(await page.locator('#card .from-chip').count(), 4);
+    assert.equal(await page.locator('#card details.rcpt').evaluate(el => (el as HTMLDetailsElement).open), true, 'expanding Made from must keep Receipt open');
+    await page.click('#card [data-act="from-all"]');
+    assert.equal(await page.locator('#card .from-chip').count(), 3);
+    assert.equal(await page.locator('#card details.rcpt').evaluate(el => (el as HTMLDetailsElement).open), true, 'collapsing Made from must keep Receipt open');
+    // Closing Receipt then toggling from-all keeps it closed
+    await page.click('#card details.rcpt summary');
+    await page.click('#card [data-act="from-all"]');
+    assert.equal(await page.locator('#card details.rcpt').evaluate(el => (el as HTMLDetailsElement).open), false);
+    // Closing and reopening card resets Receipt to closed
+    await page.click('#card details.rcpt summary');
+    await page.click('#card [data-act="uncard"]');
+    await page.waitForSelector('#card', { state: 'hidden' });
+    await page.click('#outs .tile[data-item="out1"]');
+    await page.waitForSelector('#card:not([hidden])');
+    assert.equal(await page.locator('#card details.rcpt').evaluate(el => (el as HTMLDetailsElement).open), false, 'reopened card starts with Receipt collapsed');
+    await page.click('#card [data-act="uncard"]');
+
+    // 3. Audit pane wraps long unbroken tokens with zero horizontal overflow
+    await page.click('#lh [data-act="audit"]');
+    await page.waitForSelector('#audit:not([hidden]) .e code');
+    const auditOv = await page.locator('#audit').evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+    assert.ok(auditOv.sw <= auditOv.cw + 1, `Audit must not overflow horizontally: scrollWidth=${auditOv.sw} clientWidth=${auditOv.cw}`);
+
+    // 4. List view Outputs table fits within #outs at 1440x900 with zero overflow
+    await page.click('[data-act="view"][data-id="list"]');
+    await page.waitForSelector('#outs .lst-wrap .lst .lrow');
+    const listOv = await page.evaluate(() => {
+      const outs = document.querySelector('#outs')!;
+      const wrap = document.querySelector('#outs .lst-wrap')!;
+      return { outsOv: outs.scrollWidth - outs.clientWidth, wrapOv: wrap.scrollWidth - wrap.clientWidth };
+    });
+    assert.ok(listOv.outsOv <= 1, `List #outs must not overflow horizontally: ov=${listOv.outsOv}`);
+    assert.ok(listOv.wrapOv <= 1, `List table must fit inside .lst-wrap at 1440px: ov=${listOv.wrapOv}`);
+    await page.click('[data-act="view"][data-id="tiles"]');
+
+    // 5. Logins modal password fields live inside <form> elements
+    await page.click('[data-act="logins"]');
+    await page.waitForSelector('#pv[open]');
+    await page.click('#pv [data-act="logins-show"][data-id="key"]');
+    await page.waitForSelector('#pv #orkey');
+    const orphanPasswords = await page.evaluate(() =>
+      [...document.querySelectorAll('#pv input[type="password"]')].filter(el => !el.closest('form')).map(el => el.id),
+    );
+    assert.deepEqual(orphanPasswords, [], 'all password fields in Logins modal must be contained in a <form>');
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});

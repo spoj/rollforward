@@ -928,7 +928,7 @@ function logIndex() {
   if (logIx?.log === log && logIx.n === log.length) return logIx;
   const from = log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
   const ix = {
-    log, n: log.length, copied: from, bySeq: new Map(), itemHistory: new Map(), outcomes: [], outcomeItems: new Set(), delivered: new Map(), versions: new Map(), uploads: new Map(), points: new Map(), itemAt: new Map(),
+    log, n: log.length, copied: from, seen: from, bySeq: new Map(), itemHistory: new Map(), outcomes: [], outcomeItems: new Set(), delivered: new Map(), versions: new Map(), uploads: new Map(), points: new Map(), itemAt: new Map(),
     runs: [], runFirst: new Map(), runLast: new Map(), doneFirst: new Map(), makers: [], verdicts: new Map(), reacts: new Map(), rulesByThread: new Map(), expiredLast: new Map(),
   };
   for (const e of log) {
@@ -973,6 +973,8 @@ function logIndex() {
     if (op === 'done') {
       if (!ix.doneFirst.has(e.run)) ix.doneFirst.set(e.run, e);
       if (e.rules) group(ix.rulesByThread, e.thread, e);
+      const doneSeen = typeof e.seen === 'number' ? e.seen : (e.aborted || e.error ? 0 : e.seq);
+      if (doneSeen > ix.seen) ix.seen = doneSeen;
     }
     if (MAKERS.includes(op)) ix.makers.push(e);
     if (op === 'verdict' && !ix.verdicts.has(e.decisionId)) ix.verdicts.set(e.decisionId, e);
@@ -1146,7 +1148,7 @@ function listHtml(pane, xs) {
     + `<td><span class="fn">${esc(r.name)}</span>${r.i.file ? `<span class="file">${esc(fname(r.i.file))}</span>` : ''}</td><td>${esc(r.where)}</td>`
     + `<td>${r.i.file ? `<b>${person(r.p.by)}</b>${r.p.at ? ` ${timeHtml(r.p.at)}` : ''}` : r.i.kind === 'input' ? 'Missing' : 'Not built yet'}</td>${pane === 'out' ? `<td class="headline">${esc(r.headline)}</td>` : ''}<td>${r.changed}</td>`
     + `<td class="${r.asks ? 'q' : ''}">${r.asks ? `${r.asks} to answer` : r.on.length ? plural(r.on.length, 'comment') : ''}</td></tr>`;
-  return `<table class="lst"><tr>${cols.map(([k, name]) => `<th data-act="sort" data-pane="${pane}" data-key="${k}" ${s?.key === k ? `aria-sort="${s.dir > 0 ? 'ascending' : 'descending'}"` : ''} ${k === 'changed' && was ? `title="Since ${esc(was.label)}"` : ''}>${name}</th>`).join('')}</tr>${rows.map(tr).join('')}</table>`;
+  return `<div class="lst-wrap"><table class="lst"><tr>${cols.map(([k, name]) => `<th data-act="sort" data-pane="${pane}" data-key="${k}" ${s?.key === k ? `aria-sort="${s.dir > 0 ? 'ascending' : 'descending'}"` : ''} ${k === 'changed' && was ? `title="Since ${esc(was.label)}"` : ''}>${name}</th>`).join('')}</tr>${rows.map(tr).join('')}</table></div>`;
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -1681,9 +1683,10 @@ function threadsOf() {
     // A sign-off with approved false is rf 0.12's reject.
     else t.posts.push({ ...e, under, text: `${e.op === 'reject' || e.approved === false ? 'Rejected' : 'Approved'}${e.text ? `: ${e.text}` : ''}` });
   }
+  const seen = logIndex().seen;
   for (const t of out.values()) Object.assign(t, {
     waits: t.posts.find(p => p.waits)?.waits ?? null,
-    pending: open && !['resolve', 'dismiss'].includes(t.last.op) && ['runner', 'answer'].includes(data.standing[t.last.seq]),
+    pending: open && !['resolve', 'dismiss'].includes(t.last.op) && t.last.seq > seen && ['runner', 'answer'].includes(data.standing[t.last.seq]),
   });
   return [...out.values()];
 }
@@ -2004,9 +2007,11 @@ function renderCard() {
   const item = openItem && data?.doc.items.find(i => i.id === openItem);
   if (!item) {
     card.hidden = true;
+    card.dataset.item = '';
     cardPv = null;
     return;
   }
+  const keepRcpt = !card.hidden && card.dataset.item === item.id && Boolean(card.querySelector('details.rcpt')?.open);
   // On a desktop, the card shows its file's preview, which scrolls inside it; a phone's opens it in full.
   const open = editable(), wide = item.file && innerWidth > 800;
   if (wide && cardPv?.path !== item.file) {
@@ -2055,7 +2060,13 @@ function renderCard() {
   if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
   if (data.doc.status === 'closed' && !archived() && steers()) h += `<button class="btn" data-act="outcome" data-item="${esc(item.id)}">Outcome\u2026</button>`;
   h += `<button class="btn primary" data-act="uncard" style="margin-left:auto">Close</button></div>`;
+  const cardChanged = drawn.get(card) !== h;
   put(card, h);
+  if (cardChanged && keepRcpt) {
+    const rcpt = card.querySelector('details.rcpt');
+    if (rcpt) rcpt.open = true;
+  }
+  card.dataset.item = item.id;
   card.hidden = false;
   if (wide && (cardPv.att ?? cardPv).pdf) watchPages(card, cardPv.att ?? cardPv);
   placeCard();
@@ -2736,7 +2747,7 @@ function websiteHelpers(s) {
     const endorsedReq = !l && isCanonical ? endorsedBySlug.get(siteCatalog) : undefined;
     const summaryDesc = inPicker && w.description ? ` <span class="sub">· ${esc(w.description)}</span>` : '';
     return `<details class="website" data-shown="${esc(key)}" ${shown(key) ? 'open' : ''}><summary><b>${esc(handle)}</b> <span class="sub" data-site-summary="${esc(n)}">${esc(host)}${archived ? ' · archived' : ''} · ${l ? l.expired ? 'expired' : 'signed in' : 'not signed in'} · ${gs.length ? ['approved', 'pending'].map(state => gs.filter(g => g.state === state).length ? `${gs.filter(g => g.state === state).length} ${state}` : '').filter(Boolean).join(', ') : 'no workspace access'}</span>${summaryDesc}</summary><div class="website-body"><div class="sub">${esc(w.url || 'Archived deployment website')}${l ? ` · ${l.expired ? 'expired' : `since ${esc(when(l.since))}${keepText}`}` : ''}</div>${w.description ? `<div class="sub">${esc(w.description)}</div>` : ''}${endorsedReq ? `<div class="sub">Endorsed — ready to sign in <button class="quiet" style="display:inline;padding:0 4px" data-act="webreq-withdraw" data-id="${esc(endorsedReq.id)}">Dismiss</button></div>` : ''}${w.catalogSite && w.catalogSite !== handle ? `<div class="sub">Account on ${esc(w.catalogSite)}</div>` : ''}${me.can.includes('vpn') && w.via ? `<div class="sub website-via">Via ${esc(w.via)} VPN</div>` : ''}`
-      + (!archived && w.header ? `<input type="password" id="hdr-${esc(n)}" placeholder="${l ? `New ${esc(w.header)}, if any` : `Your ${esc(w.header)}`}" autocomplete="off" style="display:block;width:100%;margin-top:6px">` : '')
+      + (!archived && w.header ? `<form><input type="password" id="hdr-${esc(n)}" placeholder="${l ? `New ${esc(w.header)}, if any` : `Your ${esc(w.header)}`}" autocomplete="off" style="display:block;width:100%;margin-top:6px"></form>` : '')
       + `<div class="row2">${archived || handleOccupied ? '' : (!l && w.handle && w.handle !== siteCatalog
         ? `<button class="btn" data-act="web-signin" data-id="${esc(siteCatalog)}" data-restore-handle="${esc(handle)}" data-row="${esc(n)}" data-name="${esc(handle)}">Sign in</button>`
         : `<button class="btn" data-act="web-signin" data-id="${esc(handle)}" data-row="${esc(n)}" data-name="${esc(handle)}">${l ? 'Sign in again' : 'Sign in'}</button>`)}${l ? signOut(l.id) : ''}</div>`
@@ -2895,7 +2906,7 @@ function loginsHtml(s) {
   h += line('Model key', !k ? "the server's" : k.enabled ? `yours${k.expired ? ', out of credits' : ''}` : "the server's · yours saved",
     (k ? `<label><input type="checkbox" id="oruse" ${k.enabled ? 'checked' : ''}> use mine</label>` : '') + `<button class="quiet" data-act="logins-show" data-id="key">${k ? 'Change' : 'Add mine'}</button>`);
   if (shown('key')) h += `<div class="sub">Runs you run use the server's OpenRouter key, or your own: on yours, one that runs out of credits waits for you.</div>`
-    + `<div class="row2"><input type="password" id="orkey" placeholder="${k ? 'A new OpenRouter key' : 'Your OpenRouter key'}" autocomplete="off" style="flex:1"><button class="btn" data-act="orkey-save">Save</button>${k ? signOut('openrouter').replace('Sign out', 'Remove') : ''}</div>`;
+    + `<div class="row2"><form style="display:contents"><input type="password" id="orkey" placeholder="${k ? 'A new OpenRouter key' : 'Your OpenRouter key'}" autocomplete="off" style="flex:1"></form><button class="btn" data-act="orkey-save">Save</button>${k ? signOut('openrouter').replace('Sign out', 'Remove') : ''}</div>`;
   return h;
 }
 
@@ -4612,6 +4623,7 @@ $('#pv').addEventListener('input', e => {
     runWebFilter(e);
   }
 });
+$('#pv').addEventListener('submit', e => e.preventDefault());
 $('#pv').addEventListener('cancel', e => { e.preventDefault(); closePv(true); });
 $('#pv').addEventListener('close', () => pv && !$('#pv').open && closePv(true));
 $('#pv').addEventListener('click', e => {
