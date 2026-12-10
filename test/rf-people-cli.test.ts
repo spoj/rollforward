@@ -1304,49 +1304,69 @@ test('rf logins omits kept alive note for expired logins even when keepalive dea
   assert.doesNotMatch(r.stdout, /kept alive until/);
 });
 
-test('rf dismiss posts how:dismiss, rf pull skips session/browser unless --all and streams files, and rf log --follow uses /delta', async t => {
-  const posted: unknown[] = [];
+test('rf pull skips instance-root session/browser (preserving working/browser and session-named series), rf cat streams, rf log --follow handles /delta + 405 + reset + corrected, and rf activity formats dismiss', async t => {
   const fileQueries: string[] = [];
-  let deltaHits = 0;
+  let deltaMode: 'delta' | 'reset' | '405' = 'delta';
+  let deltaHits = 0, fullGets = 0;
   const at = '2026-12-10T08:00:00.000Z';
   const srv = createHttpServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
-    const raw = Buffer.concat(chunks).toString();
     const u = new URL(req.url!, 'http://127.0.0.1');
     res.setHeader('content-type', 'application/json');
     if (u.pathname === '/api') return void res.end(JSON.stringify([{
       id: 'w1', name: 'ws', archived: false, series: [{
-        id: 's1', name: 'ser', archived: false, owner: 'carol@demo.test', requests: [], wakes: [],
+        id: 's1', name: 'session', archived: false, owner: 'carol@demo.test', requests: [], wakes: [],
         instances: [{ id: 'inst1', label: 'p', status: 'open', owner: 'carol@demo.test', asks: [], wakes: [] }],
       }],
     }]));
-    if (req.method === 'POST' && u.pathname === '/api/messages') {
-      posted.push(JSON.parse(raw));
-      return void res.end(JSON.stringify({ ok: true }));
+    if (u.pathname === '/api/activity') {
+      return void res.end(JSON.stringify([{
+        path: 'ws/session/p',
+        entries: [{ at, by: 'carol@demo.test', op: 'dismiss', on: 4, text: 'stale ask' }],
+      }]));
     }
     if (u.pathname === '/api/files') {
       fileQueries.push(u.search);
       const ex = new Set(u.searchParams.getAll('exclude'));
+      const reqPath = u.searchParams.get('path') ?? '';
       const all = [
-        { path: 'ws/ser/p/log.jsonl', size: 12, mtime: at, url: '/files/inst1/log.jsonl' },
-        { path: 'ws/ser/p/session/run1.jsonl', size: 10, mtime: at, url: '/files/inst1/session/run1.jsonl' },
-        { path: 'ws/ser/p/browser/shot1.jpg', size: 8, mtime: at, url: '/files/inst1/browser/shot1.jpg' },
+        { path: 'ws/session/p/log.jsonl', size: 12, mtime: at, url: '/files/inst1/log.jsonl' },
+        { path: 'ws/session/p/working/browser/report.txt', size: 11, mtime: at, url: '/files/inst1/working/browser/report.txt' },
+        { path: 'ws/session/p/session/run1.jsonl', size: 10, mtime: at, url: '/files/inst1/session/run1.jsonl' },
+        { path: 'ws/session/p/browser/shot1.jpg', size: 8, mtime: at, url: '/files/inst1/browser/shot1.jpg' },
       ];
-      return void res.end(JSON.stringify(all.filter(f => !f.path.split('/').some(seg => ex.has(seg)))));
+      return void res.end(JSON.stringify(all.filter(f => {
+        if (reqPath && f.path !== reqPath && !f.path.startsWith(reqPath + '/')) return false;
+        const top = f.path.split('/')[3];
+        const targetTop = reqPath.split('/')[3] ?? '';
+        return !(ex.has(top) && top !== targetTop);
+      })));
     }
     if (u.pathname.startsWith('/files/inst1/')) {
       res.setHeader('content-type', 'application/octet-stream');
-      return void res.end(u.pathname.endsWith('log.jsonl') ? 'hello-stream' : u.pathname.endsWith('run1.jsonl') ? 'session-ok' : 'shot-bytes');
+      return void res.end(
+        u.pathname.endsWith('log.jsonl') ? 'hello-stream'
+        : u.pathname.endsWith('report.txt') ? 'nested-keep'
+        : u.pathname.endsWith('run1.jsonl') ? 'session-ok'
+        : 'shot-bytes',
+      );
     }
     if (u.pathname === '/api/instances/inst1') {
-      return void res.end(JSON.stringify({
-        doc: { rev: 1, status: 'open', items: [] },
-        log: [{ seq: 1, at, by: 'carol@demo.test', op: 'create' }],
-      }));
+      fullGets++;
+      const log: any[] = [{ seq: 1, at, by: 'carol@demo.test', op: 'create' }];
+      if (fullGets >= 2) {
+        log.push(
+          { seq: 1, at, by: 'carol@demo.test', op: 'corrected', inst: 'other', text: 'sibling outcome' },
+          { seq: 2, at, by: 'carol@demo.test', op: 'comment', text: 'fallback after reset or 405' },
+        );
+      }
+      return void res.end(JSON.stringify({ doc: { rev: 1, status: 'open', items: [] }, log }));
     }
     if (u.pathname === '/api/instances/inst1/delta') {
       deltaHits++;
+      if (deltaMode === '405') { res.statusCode = 405; return void res.end('POST only'); }
+      if (deltaMode === 'reset') return void res.end(JSON.stringify({ reset: true }));
       return void res.end(JSON.stringify({
         reset: false,
         afterCount: Number(u.searchParams.get('afterCount')),
@@ -1361,41 +1381,71 @@ test('rf dismiss posts how:dismiss, rf pull skips session/browser unless --all a
   mkdirSync(join(home, '.config'), { recursive: true });
   writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({ url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, token: 'tok' }));
 
-  // 1. rf dismiss
-  const dis = await runRf(home, ['dismiss', 'ws/ser/p', 'c4', 'stale ask']);
-  assert.equal(dis.code, 0, dis.stderr);
-  assert.match(dis.stdout, /dismissed c4/);
-  assert.deepEqual(posted[0], { instance: 'inst1', id: 'c4', how: 'dismiss', text: 'stale ask', quiet: true });
+  // 1. rf activity formats op: dismiss cleanly
+  const act = await runRf(home, ['activity']);
+  assert.equal(act.code, 0, act.stderr);
+  assert.match(act.stdout, /carol@demo\.test  dismisses c4: stale ask/);
 
-  // 2. rf pull default skips session/browser and streams file content; --all includes them
-  const dest1 = join(tmp, 'pull-default'), dest2 = join(tmp, 'pull-all');
-  const p1 = await runRf(home, ['pull', 'ws/ser/p/', dest1]);
+  // 2. rf cat streams remote file via f.url
+  const catRes = await runRf(home, ['cat', 'ws/session/p/working/browser/report.txt']);
+  assert.equal(catRes.code, 0, catRes.stderr);
+  assert.equal(catRes.stdout, 'nested-keep');
+
+  // 3. rf pull skips ONLY instance-root session/ and browser/ (preserving session-named series & working/browser/*),
+  //    --delete preserves previously pulled local session/, direct PATH/session targeting pulls session/, and --all pulls everything.
+  const dest1 = join(tmp, 'pull-default'), dest2 = join(tmp, 'pull-all'), dest3 = join(tmp, 'pull-direct-session');
+  const p1 = await runRf(home, ['pull', 'ws/session/p/', dest1]);
   assert.equal(p1.code, 0, p1.stderr);
   assert.equal(readFileSync(join(dest1, 'log.jsonl'), 'utf8'), 'hello-stream');
+  assert.equal(readFileSync(join(dest1, 'working', 'browser', 'report.txt'), 'utf8'), 'nested-keep');
   assert.equal(existsSync(join(dest1, 'session')), false);
   assert.equal(existsSync(join(dest1, 'browser')), false);
-  assert.match(fileQueries[0], /exclude=session/);
-  assert.match(fileQueries[0], /exclude=browser/);
+  assert.match(fileQueries.at(-1)!, /exclude=session/);
+  assert.match(fileQueries.at(-1)!, /exclude=browser/);
 
-  const p2 = await runRf(home, ['pull', 'ws/ser/p/', dest2, '--all']);
-  assert.equal(p2.code, 0, p2.stderr);
-  assert.equal(readFileSync(join(dest2, 'session', 'run1.jsonl'), 'utf8'), 'session-ok');
-  assert.equal(readFileSync(join(dest2, 'browser', 'shot1.jpg'), 'utf8'), 'shot-bytes');
-  assert.doesNotMatch(fileQueries[1], /exclude=session/);
+  // Pull --all into dest1, then pull again with --delete (without --all): local session/ and browser/ are preserved!
+  const pAll = await runRf(home, ['pull', 'ws/session/p/', dest1, '--all']);
+  assert.equal(pAll.code, 0, pAll.stderr);
+  assert.equal(readFileSync(join(dest1, 'session', 'run1.jsonl'), 'utf8'), 'session-ok');
+  assert.equal(readFileSync(join(dest1, 'browser', 'shot1.jpg'), 'utf8'), 'shot-bytes');
+  const pDel = await runRf(home, ['pull', 'ws/session/p/', dest1, '--delete']);
+  assert.equal(pDel.code, 0, pDel.stderr);
+  assert.equal(existsSync(join(dest1, 'session', 'run1.jsonl')), true, '--delete preserves default-excluded local session/');
+  assert.equal(existsSync(join(dest1, 'browser', 'shot1.jpg')), true, '--delete preserves default-excluded local browser/');
 
-  // 3. rf log --follow polls /delta
-  const child = spawn(process.execPath, [join(import.meta.dirname, '..', 'src', 'rf-people.ts'), 'log', 'ws/ser/p', '--follow'], {
-    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config') },
-  });
-  let out = '';
-  child.stdout.on('data', d => { out += d; });
-  await new Promise<void>((ok, fail) => {
-    const timer = setTimeout(() => { child.kill(); fail(new Error(`timed out waiting for delta log output: ${out}`)); }, 8000);
-    child.stdout.on('data', () => {
-      if (out.includes('streamed via delta')) { clearTimeout(timer); child.kill(); ok(); }
+  // Direct targeting of PATH/session pulls session/ even without --all
+  const pDirect = await runRf(home, ['pull', 'ws/session/p/session/', dest3]);
+  assert.equal(pDirect.code, 0, pDirect.stderr);
+  assert.equal(readFileSync(join(dest3, 'run1.jsonl'), 'utf8'), 'session-ok');
+
+  // Pulling parent '/' preserves series named 'session' and working/browser/* while omitting instance-root session/ & browser/
+  const pRoot = await runRf(home, ['pull', '/', dest2]);
+  assert.equal(pRoot.code, 0, pRoot.stderr);
+  assert.equal(readFileSync(join(dest2, 'ws', 'session', 'p', 'working', 'browser', 'report.txt'), 'utf8'), 'nested-keep');
+  assert.equal(existsSync(join(dest2, 'ws', 'session', 'p', 'session')), false);
+
+  // 4. rf log --follow polls /delta, AND gracefully falls back on HTTP 405 without crashing (and handles corrected seq)
+  const followUntil = async (want: string, extraArgs: string[] = []) => {
+    const child = spawn(process.execPath, [join(import.meta.dirname, '..', 'src', 'rf-people.ts'), 'log', 'ws/session/p', '--follow', ...extraArgs], {
+      env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config') },
     });
-  });
-  assert.ok(deltaHits >= 1, 'rf log --follow polled /delta');
+    let out = '', err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    await new Promise<void>((ok, fail) => {
+      const timer = setTimeout(() => { child.kill(); fail(new Error(`timed out waiting for ${want}: out=${out} err=${err}`)); }, 8000);
+      child.on('exit', code => { if (!out.includes(want)) { clearTimeout(timer); fail(new Error(`exited ${code}: out=${out} err=${err}`)); } });
+      child.stdout.on('data', () => { if (out.includes(want)) { clearTimeout(timer); child.kill(); ok(); } });
+    });
+    return out;
+  };
+  await followUntil('streamed via delta');
+  assert.ok(deltaHits >= 1);
+
+  deltaMode = '405';
+  fullGets = 0;
+  const out405 = await followUntil('fallback after reset or 405');
+  assert.match(out405, /sibling outcome/, 'corrected entry with low sibling seq still printed on fallback');
 });
 
 

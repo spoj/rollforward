@@ -50,7 +50,6 @@ rf approve PATH cN [TEXT] [--yes] [--wake]   records content approval of proposa
                                   and asks to confirm, or takes --yes
 rf reject PATH cN [TEXT] [--wake]   rejects the agent's proposal cN, with feedback on missing information or changes;
                                   revised work takes a new proposal
-rf dismiss PATH cN [TEXT] [--wake]  dismisses an ask or proposal cN without approving or rejecting it
 rf react PATH [cN] up|down|none   your thumbs up or down on comment cN, or on the instance, or none; quiet, open or closed
 rf close PATH [--as-series NAME]  the series owner freezes it as the record and an example,
                                   approving nothing; a task closes as a one-off, or as the first instance of the series NAME it
@@ -224,8 +223,8 @@ What rf pull copies, the folders as the agent sees them
                              commit, point and item (the screen changing), run, done (its cost, or error), close, outcome, and the rest
     upload/                  what people uploaded, their comments' attachments in upload/attachments/
     working/                 what the agent made, its scripts, and process.md, how it does this series
-    session/                 each run's transcript: every message and tool call
-    browser/                 each run's browser requests, and its screenshots
+    session/                 each run's transcript: every message and tool call (skipped by default unless --all or directly targeted)
+    browser/                 each run's browser requests, and its screenshots (skipped by default unless --all or directly targeted)
     names.tsv                each instance in the latest run's reach, id<TAB>/work/<workspace>/<series>/<label>: names can
                              change, so where a path in a file doesn't match, look its id up in the names.tsv of the commit
                              that last changed the file (git log -1 -- FILE, then git show H:names.tsv), and its name now in
@@ -608,11 +607,16 @@ async function pull(path: string, dir: string) {
   const max = flags['max-size'] === undefined ? Infinity : Number(size[1]) * 1024 ** ' KMG'.indexOf(size[2].toUpperCase() || ' ');
   const segs = from ? from.split('/') : [], targetTop = segs.length >= 4 ? segs[3] : '';
   const defaultExcludes = flags.all ? [] : ['session', 'browser'].filter(d => d !== targetTop);
-  const allExcludes = [...new Set([...excludes, ...defaultExcludes])];
-  const globs = compileGlobs(allExcludes);
-  const excluded = (rel: string) => globs.some(([whole, re]) => rel.split('/').some((name, k, all) => re.test(whole ? all.slice(0, k + 1).join('/') : name)));
+  const userGlobs = compileGlobs(excludes);
+  const userExcluded = (r: string) => userGlobs.some(([whole, re]) => r.split('/').some((name, k, all) => re.test(whole ? all.slice(0, k + 1).join('/') : name)));
+  const isDefaultExcluded = (r: string, isDir = false) => {
+    if (!defaultExcludes.length) return false;
+    const full = [...segs, ...(r ? r.split('/') : [])];
+    return defaultExcludes.includes(full[3]) && (full.length >= 5 || (isDir && full.length === 4));
+  };
+  const excluded = (r: string, isDir = false) => userExcluded(r) || isDefaultExcluded(r, isDir);
   const qs = new URLSearchParams({ path: from });
-  for (const ex of allExcludes) if (/^[A-Za-z0-9._-]+$/.test(ex)) qs.append('exclude', ex);
+  for (const ex of [...new Set([...excludes, ...defaultExcludes])]) if (/^[A-Za-z0-9._-]+$/.test(ex)) qs.append('exclude', ex);
   const list: { path: string; size: number; mtime: string; url?: string; text?: string }[] = await get(`/api/files?${qs}`);
   if (!list.length) throw new Error(`nothing you can see at ${path}`);
   const to = existsSync(dir) ? realpathSync(dir) : resolve(dir);
@@ -678,7 +682,7 @@ async function pull(path: string, dir: string) {
     // Windows' and macOS's disks ignore case, as the fetches above did: a file renamed only in case is kept, as fetched.
     const mine = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap(e => {
       const full = join(d, e.name), r = relative(into, full).split(sep).join('/');
-      return excluded(r) ? [] : e.isDirectory() ? mine(full) : [full];
+      return excluded(r, e.isDirectory()) ? [] : e.isDirectory() ? mine(full) : [full];
     });
     for (const p of mine(into)) {
       const r = relative(into, p).split(sep).join('/');
@@ -690,9 +694,9 @@ async function pull(path: string, dir: string) {
     const prune = (d: string) => {
       for (const e of readdirSync(d, { withFileTypes: true })) {
         const full = join(d, e.name), r = relative(into, full).split(sep).join('/');
-        if (e.isDirectory() && !excluded(r)) prune(full);
+        if (e.isDirectory() && !excluded(r, true)) prune(full);
       }
-      if (d !== into && !excluded(relative(into, d).split(sep).join('/')) && !readdirSync(d).length) rmdirSync(d);
+      if (d !== into && !excluded(relative(into, d).split(sep).join('/'), true) && !readdirSync(d).length) rmdirSync(d);
     };
     if (!dry) {
       prune(into);
@@ -799,25 +803,33 @@ if (cmd === 'login') {
   }
 } else if (cmd === 'log' && args.length === 1) {
   const { at } = await instanceAt(args[0]);
-  let since = Number(flags.since ?? 0), count = -1, docRev = -1;
+  let since = Number(flags.since ?? 0), count = -1, docRev = -1, useDelta = true;
   for (; ; await new Promise(ok => setTimeout(ok, 3000))) {
     let fresh: any[] | null = null;
-    if (count >= 0) {
-      const res = await api(`${at}/delta?afterCount=${count}&docRev=${docRev}`, {}, [404]);
-      if (res.ok) {
+    if (count >= 0 && useDelta) {
+      const res = await api(`${at}/delta?afterCount=${count}&docRev=${docRev}`, {}, [404, 405]);
+      if (res.status === 404 || res.status === 405) {
+        useDelta = false;
+      } else if (res.ok) {
         const delta = await res.json();
         if (delta && !delta.reset && delta.afterCount === count) {
+          const base = count;
           count += delta.entries.length;
           if (delta.doc) docRev = delta.doc.rev;
-          fresh = delta.entries.filter((e: any) => e.op === 'corrected' || e.op === 'said' || e.seq > since);
+          fresh = delta.entries.filter((e: any, j: number) => (e.op === 'corrected' || e.op === 'said' ? base + j + 1 > since : e.seq > since));
         }
       }
     }
     if (!fresh) {
       const d = await get(at);
+      const prevCount = count;
       count = d.log.length;
       docRev = d.doc?.rev ?? 0;
-      fresh = d.log.filter((e: any) => e.seq > since);
+      if (prevCount >= 0 && d.log.length >= prevCount) {
+        fresh = d.log.slice(prevCount).filter((e: any, j: number) => (e.op === 'corrected' || e.op === 'said' ? prevCount + j + 1 > since : e.seq > since));
+      } else {
+        fresh = d.log.filter((e: any, i: number) => (e.op === 'corrected' || e.op === 'said' ? i + 1 > since : e.seq > since));
+      }
     }
     for (const e of fresh) {
       const { seq, at, by, op, text, ...rest } = e;
@@ -951,10 +963,6 @@ else if (cmd === 'comment' && args.length < 2) {
   }
   await post('/api/messages', { instance: inst.id, id: args[1], how: cmd, text: args[2], quiet: !flags.wake });
   console.log(`${cmd === 'approve' ? 'approved' : 'rejected'} ${args[1]}`);
-} else if (cmd === 'dismiss' && [2, 3].includes(args.length)) {
-  const { inst } = await instanceAt(args[0]);
-  await post('/api/messages', { instance: inst.id, id: args[1], how: 'dismiss', text: args[2], quiet: !flags.wake });
-  console.log(`dismissed ${args[1]}`);
 } else if (['close', 'interrupt'].includes(cmd) && args.length === 1) {
   const { series, at } = await instanceAt(args[0]);
   await post(`${at}/${cmd}`, { quiet: !flags.wake });
@@ -1540,6 +1548,7 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
         : e.op === 'correction' ? `marks ${e.kind ?? 'outcome'}: ${firstLine(String(e.text ?? ''), 200)}`
         : e.op === 'signoff' ? `approves${e.on != null ? ` c${e.on}` : ''}${e.text ? `: ${firstLine(String(e.text), 200)}` : ''}`
         : e.op === 'reject' ? `rejects${e.on != null ? ` c${e.on}` : ''}${e.text ? `: ${firstLine(String(e.text), 200)}` : ''}`
+        : e.op === 'dismiss' ? `dismisses${e.on != null ? ` c${e.on}` : ''}${e.text ? `: ${firstLine(String(e.text), 200)}` : ''}`
         : e.op === 'withdraw' ? `withdraws${e.on != null ? ` c${e.on}` : ''}${e.text ? `: ${firstLine(String(e.text), 200)}` : ''}`
         : e.op === 'react' ? `${e.up === null ? 'clears reaction' : e.up ? 'gives thumbs up' : 'gives thumbs down'} on ${e.on != null ? `c${e.on}` : 'it'}`
         : e.op === 'delivered' ? `delivers ${e.item}${e.to ? ` to ${e.to}` : ''}${e.receipt ? ` (${firstLine(String(e.receipt), 200)})` : ''}`

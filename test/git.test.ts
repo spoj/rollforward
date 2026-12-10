@@ -119,13 +119,15 @@ test('periodic geometric repack runs serialized on the commit queue, sets delta 
     const packs = readdirSync(packDir).filter(f => f.endsWith('.pack'));
     assert.ok(packs.length >= 1 && packs.length <= 2, `expected geometric repack to consolidate packs, got ${packs.length}`);
     assert.ok(existsSync(join(dir, '.git', 'rf-pruned')), 'weekly prune stamp recorded');
-    // Stale tmp pack/idx/lock files are removed while real packs stay untouched.
+    // Stale tmp pack/idx/lock files (including git repack's .tmp-<pid>-pack-*) are removed while real packs stay untouched.
     writeFileSync(join(packDir, 'tmp_pack_stale'), 'x');
     writeFileSync(join(packDir, 'tmp_idx_stale'), 'x');
+    writeFileSync(join(packDir, '.tmp-99999-pack-abcdef.pack'), 'x');
     writeFileSync(join(dir, '.git', 'gc.pid'), '12345');
     cleanupStaleGitFiles(dir);
     assert.equal(existsSync(join(packDir, 'tmp_pack_stale')), false);
     assert.equal(existsSync(join(packDir, 'tmp_idx_stale')), false);
+    assert.equal(existsSync(join(packDir, '.tmp-99999-pack-abcdef.pack')), false);
     assert.equal(existsSync(join(dir, '.git', 'gc.pid')), false);
     assert.deepEqual(readdirSync(packDir).filter(f => f.endsWith('.pack')), packs);
   } finally {

@@ -2106,10 +2106,27 @@ test('instanceAuthorityContext retires acted-on signoffs after clean done, prese
   ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
   assert.deepEqual(ctx.signedProposals, []);
 
-  // 4. Casual acknowledgment replies do not evict substantive standing owner directives.
+  // 4. Casual standalone acknowledgments do not evict substantive standing owner directives,
+  //    but negative refusals ("No"/"Nope") and direct replies (parent set) ARE preserved!
   for (const [offset, ack] of ['ok', 'thanks!', 'Looks good', '收到', '👍', 'got it.'].entries()) {
     log.push({ seq: 14 + offset, at, by: ALICE, op: 'comment', text: ack, ...stamp });
   }
   ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
   assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday']);
+
+  log.push(
+    { seq: 20, at, by: ALICE, op: 'comment', text: 'No', ...stamp },
+    { seq: 21, at, by: ALICE, op: 'comment', parent: 11, text: 'ok', ...stamp },
+  );
+  ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
+  assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday', 'No', 'ok']);
+
+  // 5. Colleague reject/dismiss prunes st.proposals cleanly without granting owner signoff.
+  log.push(
+    { seq: 22, at, by: 'agent', op: 'comment', ask: 'proposal', to: 'colleague@demo.test', text: 'Colleague proposal', authorityEpoch: 2 },
+    { seq: 23, at, by: 'colleague@demo.test', op: 'reject', on: 22, text: 'Not approved', ...stamp },
+    { seq: 24, at, by: ALICE, op: 'signoff', on: 22, text: 'Late attempt', ...stamp },
+  );
+  ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
+  assert.deepEqual(ctx.signedProposals, []);
 });

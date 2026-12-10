@@ -1202,3 +1202,127 @@ test('UI tightening: compact Output tiles, 3-row preview card replacing Destinat
     await page.close();
   }
 });
+
+test('multi-run lazy Audit (5 runs & >25 runs), Load earlier draft preservation, /delta live merge, >200-deep thread, and op:dismiss rendering', async () => {
+  const mkMultiRunLog = (nRuns: number) => {
+    const out: Record<string, unknown>[] = [{ seq: 1, at: '2026-12-01T00:00:00.000Z', by: ownerEmail, op: 'create' }];
+    let seq = 2;
+    // Proposal + dismiss entry to verify reader-floor rendering in Conversation & Audit
+    out.push({ seq: seq++, at: '2026-12-01T00:01:00.000Z', by: 'agent', op: 'comment', thread: 'c2', ask: 'proposal', text: 'Send draft?' });
+    out.push({ seq: seq++, at: '2026-12-01T00:02:00.000Z', by: ownerEmail, op: 'dismiss', thread: 'c2', on: 2, quiet: true, text: 'Not needed' });
+    for (let r = 1; r <= nRuns; r++) {
+      const mm = String(r % 60).padStart(2, '0');
+      out.push({ seq: seq++, at: `2026-12-02T01:${mm}:00.000Z`, by: 'server', op: 'run', run: r, runner: ownerEmail });
+      out.push({ seq: seq++, at: `2026-12-02T01:${mm}:10.000Z`, by: 'server', op: 'done', run: r, seen: seq - 2, cost: 0.01, aborted: false });
+    }
+    return out;
+  };
+  const log5 = mkMultiRunLog(5);
+  const log27 = mkMultiRunLog(27);
+  // Add 210 extra comment threads to log27 so c2 is >200 items back (tests >200-deep act === 'thread'!)
+  let s27 = log27.length + 1;
+  for (let k = 1; k <= 210; k++) {
+    log27.push({ seq: s27, at: '2026-12-03T00:00:00.000Z', by: ownerEmail, op: 'comment', thread: `c${s27}`, text: `Filler thread ${k}` });
+    s27++;
+  }
+
+  const traceHits: string[] = [];
+  let deltaHits = 0;
+  const details = {
+    i1: mkDetail('i1', '2026-01', { delta: true, doc: { rev: 1, status: 'open', items: [] }, log: log5 }),
+    i2: mkDetail('i2', '2026-02', { delta: true, doc: { rev: 1, status: 'open', items: [] }, log: log27 }),
+  };
+  const { page, customHandlers, pageErrors } = await openApp({ details });
+  try {
+    customHandlers.push(async (url, _m, r) => {
+      if (url.pathname.endsWith('/trace')) {
+        traceHits.push(url.pathname + url.search);
+        const run = url.searchParams.get('run') ?? 'all';
+        await r.fulfill({ json: [{ kind: 'say', at: '2026-12-02T01:00:05.000Z', text: `Trace step for run ${run}` }] });
+        return true;
+      }
+      if (url.pathname === '/api/instances/i1/delta') {
+        deltaHits++;
+        const afterCount = Number(url.searchParams.get('afterCount'));
+        const nextSeq = afterCount + 1;
+        await r.fulfill({
+          json: {
+            reset: false,
+            afterCount,
+            entries: [{ seq: nextSeq, at: '2026-12-04T00:00:00.000Z', by: ownerEmail, op: 'comment', thread: `c${nextSeq}`, text: 'Live delta message' }],
+            standingDelta: { [nextSeq]: 'runner' },
+            owner: details.i1.owner,
+            waiting: [],
+            decidableProposals: [],
+            answerableAsks: [],
+            noteStates: {},
+            noteNotices: [],
+            held: [],
+            starts: true,
+            run: null,
+            queued: false,
+            summary: details.i1.summary,
+          },
+        });
+        return true;
+      }
+      return false;
+    });
+
+    // 1. op:dismiss renders cleanly in Conversation
+    await page.waitForSelector('#conv .thread[data-thread="c2"]');
+    assert.match(await page.locator('#conv .thread[data-thread="c2"]').innerText(), /Dismissed: Not needed/);
+
+    // 2. Live /delta merge via patch(['i1']) appends new entry without full GET
+    await page.evaluate(async () => { await (eval('patch') as (ids: string[]) => Promise<void>)(['i1']); });
+    await page.waitForSelector('#conv:has-text("Live delta message")');
+    assert.equal(deltaHits, 1);
+
+    // 3. Multi-run Audit on 5 runs: only Run 5 trace fetched up front, ALL 5 runs start expanded, and Run 5 can be collapsed without snapping back open!
+    await page.click('#log .seg [data-act="audit"]');
+    await page.waitForSelector('#audit .audit-run[data-run="5"]');
+    assert.deepEqual(traceHits, ['/api/instances/i1/trace?run=5']);
+    assert.equal(await page.locator('#audit .audit-run[aria-expanded="true"]').count(), 5);
+    assert.match(await page.locator('#audit').innerText(), /dismissed c2/);
+    // Collapse Run 5 -> stays collapsed (4 expanded)
+    await page.click('#audit .audit-run[data-run="5"]');
+    assert.equal(await page.locator('#audit .audit-run[data-run="5"]').getAttribute('aria-expanded'), 'false');
+    // Click Run 2 (expanded, needs trace) -> lazily fetches ?run=2
+    await page.click('#audit .audit-run[data-run="2"]');
+    await page.waitForSelector('#audit:has-text("Trace step for run 2")');
+
+    // 4. Switch to i2 (27 runs): >25 runs starts with ONLY Run 27 expanded, and collapsing Run 27 leaves 0 expanded (never snaps back open!)
+    await page.click('#tree a.row.inst[href="#/i2"]');
+    await page.waitForSelector('#audit .audit-run[data-run="27"]');
+    assert.equal(await page.locator('#audit .audit-run[aria-expanded="true"]').count(), 1);
+    assert.equal(await page.locator('#audit .audit-run[data-run="27"]').getAttribute('aria-expanded'), 'true');
+    await page.click('#audit .audit-run[data-run="27"]');
+    assert.equal(await page.locator('#audit .audit-run[aria-expanded="true"]').count(), 0, 'collapsing the sole open run stays collapsed');
+
+    // 5. Switch to Conversation on i2: 'Load earlier' preserves active #newcomment draft & quiet checkbox!
+    await page.click('#log .seg [data-act="audit"]');
+    await page.waitForSelector('#conv button[data-act="conv-more"]');
+    await page.fill('#newcomment', 'Unsent draft survives load earlier');
+    await page.check('#comment-quiet');
+    await page.click('#conv button[data-act="conv-more"]');
+    assert.equal(await page.inputValue('#newcomment'), 'Unsent draft survives load earlier');
+    assert.equal(await page.isChecked('#comment-quiet'), true);
+    await page.fill('#newcomment', '');
+
+    // 6. Opening a >200-deep thread via act === 'thread' sets alone mode with data-thread attribute intact
+    await page.evaluate(() => {
+      const btn = document.createElement('button');
+      btn.dataset.act = 'thread';
+      btn.dataset.thread = 'c2';
+      document.body.appendChild(btn);
+      btn.click();
+      btn.remove();
+    });
+    await page.waitForSelector('#conv .thread[data-thread="c2"]');
+    assert.match(await page.locator('#conv .thread[data-thread="c2"]').innerText(), /Dismissed: Not needed/);
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});

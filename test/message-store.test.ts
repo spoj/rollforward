@@ -424,12 +424,14 @@ test('reader floor validates, projects, and resolves op: dismiss and tolerates o
   assert.equal(answered(inst.log, ask, inst.log.length, by), false);
   assert.equal(answered(inst.log, q, inst.log.length, by), false);
 
-  // Invalid dismiss entries (missing `on`, or carrying `files`) are rejected by validateMessage.
+  // Invalid dismiss entries (missing `on`, missing `thread`, or carrying `files`) are rejected by validateMessage.
   assert.throws(() => inst.append(by, 'dismiss', { thread: ask.thread, quiet: true }), /invalid dismiss entry/);
+  assert.throws(() => inst.append(by, 'dismiss', { on: ask.seq, quiet: true }), /invalid dismiss entry/);
   assert.throws(() => inst.append(by, 'dismiss', { thread: ask.thread, on: ask.seq, quiet: true, files: ['upload/attachments/a.txt'] }), /invalid dismiss entry/);
 
-  // Valid dismiss entries project cleanly, mark asks answered, settle noteFor as aside, and survive --verify-only reload.
-  inst.append(by, 'dismiss', { thread: ask.thread, on: ask.seq, quiet: true, text: 'Not needed', noteDecision: true, noteFor: `c${note.seq}` });
+  // Valid dismiss entries project cleanly, carry authorityEpoch stamping, mark asks answered, settle noteFor as aside, and survive --verify-only reload.
+  const d1 = inst.append(by, 'dismiss', { thread: ask.thread, on: ask.seq, quiet: true, text: 'Not needed', noteDecision: true, noteFor: `c${note.seq}` });
+  assert.equal(d1.authorityOwner, by);
   inst.append(by, 'dismiss', { thread: q.thread, on: q.seq, quiet: true });
   assert.equal(answered(inst.log, ask, inst.log.length, by), true);
   assert.equal(answered(inst.log, q, inst.log.length, by), true);
@@ -438,10 +440,12 @@ test('reader floor validates, projects, and resolves op: dismiss and tolerates o
   const settledNote = conv.notes.find(n => n.id === `c${note.seq}`);
   assert.equal(settledNote?.settled?.op, 'aside');
 
-  // put() records item metadata on remove.
+  // put() tolerates legacy status: 'closed' / 'abandoned' on open instances and records item metadata on remove.
   writeFileSync(join(inst.dir, 'working', 'out.csv'), 'a\n');
-  inst.put(JSON.stringify({ rev: inst.doc.rev, items: [{ id: 'out1', name: 'Output One', kind: 'output', file: 'working/out.csv' }] }), 1);
-  inst.put(JSON.stringify({ rev: inst.doc.rev, items: [] }), 1);
+  inst.put(JSON.stringify({ rev: inst.doc.rev, status: 'closed', items: [{ id: 'out1', name: 'Output One', kind: 'output', file: 'working/out.csv' }] }), 1);
+  assert.equal(inst.doc.status, 'open');
+  inst.put(JSON.stringify({ rev: inst.doc.rev, status: 'abandoned', items: [] }), 1);
+  assert.equal(inst.doc.status, 'open');
   const rem = inst.log.findLast(e => e.op === 'remove')!;
   assert.equal(rem.item, 'out1');
   assert.equal(rem.name, 'Output One');

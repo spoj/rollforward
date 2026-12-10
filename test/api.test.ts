@@ -2745,6 +2745,10 @@ test('GET /api/instances/:id/delta returns incremental patches matching full GET
   const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'D1', quiet: true }))).json();
 
   const initial = await json(`/api/instances/${inst}`);
+  assert.equal(initial.delta, true, 'GET /api/instances/:id advertises delta support');
+  // browser-audit list pagination parameters return { sessions, total, offset, limit }
+  const baPage = await json(`/api/instances/${inst}/browser-audit?offset=0&limit=10`);
+  assert.deepEqual(baPage, { sessions: [], total: 0, offset: 0, limit: 10 });
   // Missing or invalid afterCount resets cleanly.
   assert.equal((await json(`/api/instances/${inst}/delta`)).reset, true);
   assert.equal((await json(`/api/instances/${inst}/delta?afterCount=999&docRev=${initial.doc.rev}`)).reset, true);
