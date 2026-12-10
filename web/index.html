@@ -444,7 +444,7 @@ function applyInstanceSummary(s, i, row) {
 async function refreshCurrent(targetPath = shown) {
   if (!cur?.i || !targetPath || shown !== targetPath) return;
   const id = cur.i.id, n = refreshes;
-  const [d, st] = await fetchInstance(targetPath);
+  const [d, st] = await fetchInstance(targetPath, undefined, true);
   if (n !== refreshes || shown !== targetPath || cur?.i?.id !== id) return;
   if (d?.summary) applyInstanceSummary(cur.s, cur.i, d.summary);
   land(cur, targetPath, d, st);
@@ -502,7 +502,7 @@ async function patch(ids) {
   if (ids.some(id => !periods.has(id))) return refresh({ keepOpen: true });
   const path = shown, curId = cur?.i?.id, current = Boolean(curId && path && ids.includes(curId)), n = refreshes, carried = ids.filter(id => carriedRows.has(id)).map(id => carriedRows.get(id)[1]);
   for (const r of carried) carriedRows.delete(r.id);
-  const [sums, detail] = await Promise.all([Promise.all(ids.filter(id => !carried.some(r => r.id === id)).map(id => api(`/api/instances/${id}/summary`))), current ? fetchInstance(path) : null]);
+  const [sums, detail] = await Promise.all([Promise.all(ids.filter(id => !carried.some(r => r.id === id)).map(id => api(`/api/instances/${id}/summary`))), current ? fetchInstance(path, undefined, true) : null]);
   if (n !== refreshes || (detail && (shown !== path || cur?.i?.id !== curId))) return;
   const touched = new Set();
   for (const row of [...carried, ...sums]) {
@@ -539,9 +539,47 @@ function resetAuditFor(path) {
 }
 
 // An instance's data, and its trace in parallel while the audit shows (latest run only on multi-run instances).
-async function fetchInstance(path, signal) {
+// When refreshing the currently open instance, fetch only the incremental /delta (falling back to full GET on reset or older servers).
+async function fetchInstance(path, signal, useDelta = false) {
   const opts = signal ? { signal } : undefined;
-  const d = await api(path, opts);
+  let d = null;
+  if (useDelta && path === shown && data && Array.isArray(data.log) && data.doc && Number.isInteger(data.doc.rev) && data.doc.status !== 'deleted') {
+    try {
+      const prevLabel = encodeURIComponent(data.previous?.label ?? '');
+      const delta = await api(`${path}/delta?afterCount=${data.log.length}&docRev=${data.doc.rev}&prevLabel=${prevLabel}`, opts);
+      const nextDoc = delta?.doc ?? data.doc;
+      const ownerSame = delta?.owner?.by === data.owner?.by
+        && delta?.owner?.epoch === data.owner?.epoch
+        && !!delta?.owner?.consent === !!data.owner?.consent
+        && !!delta?.owner?.consent?.autonomous === !!data.owner?.consent?.autonomous;
+      const statusSame = !delta?.summary?.status || delta.summary.status === nextDoc.status;
+      if (delta && !delta.reset && delta.afterCount === data.log.length && ownerSame && statusSame) {
+        d = {
+          ...data,
+          doc: nextDoc,
+          sums: delta.sums ?? data.sums,
+          previous: delta.previous !== undefined ? delta.previous : data.previous,
+          log: delta.entries?.length ? [...data.log, ...delta.entries] : data.log,
+          standing: delta.standing ?? { ...data.standing, ...(delta.standingDelta ?? {}) },
+          wakeCheck: delta.wakeCheck,
+          starts: delta.starts,
+          run: delta.run,
+          queued: delta.queued,
+          owner: delta.owner,
+          waiting: delta.waiting,
+          decidableProposals: delta.decidableProposals,
+          answerableAsks: delta.answerableAsks,
+          noteStates: delta.noteStates,
+          noteNotices: delta.noteNotices,
+          held: delta.held,
+          summary: delta.summary,
+        };
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+    }
+  }
+  if (!d) d = await api(path, opts);
   if (!ui.audit) return [d, null];
   resetAuditFor(path);
   const nums = auditRunList(d);

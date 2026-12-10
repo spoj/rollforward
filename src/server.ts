@@ -2377,6 +2377,83 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       summary: { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
         noteNotices: archived(liveTree, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } } });
   }
+  if (action === 'delta' && req.method === 'GET' && !run) {
+    const afterParam = url.searchParams.get('afterCount');
+    const afterCount = afterParam !== null && /^\d+$/.test(afterParam) ? Number(afterParam) : -1;
+    const docRevParam = url.searchParams.get('docRev');
+    const docRev = docRevParam !== null && /^\d+$/.test(docRevParam) ? Number(docRevParam) : NaN;
+    if (afterCount < 0 || afterCount > inst.log.length || inst.hole || inst.doc.status === 'deleted') {
+      return send(res, 200, { reset: true });
+    }
+    const rawNew = inst.log.slice(afterCount);
+    if (rawNew.some(e => e.op === 'authority' || e.op === 'duplicate' || e.op === 'delete' || e.op === 'close')) {
+      return send(res, 200, { reset: true });
+    }
+    const stOf = standingOf(inst);
+    const hasDone = rawNew.some(e => e.op === 'done');
+    if (hasDone) {
+      const ix = logIndex(inst.log);
+      if (inst.doc.status !== 'open' || (ix.byOp.get('authority')?.length ?? 0) > 0) {
+        return send(res, 200, { reset: true });
+      }
+      const dones = ix.byOp.get('done') ?? [];
+      const prevSeen = Math.max((dones.findLast(e => e.seq <= afterCount)?.seen as number | undefined) ?? 0, inst.copied);
+      const newSeen = Math.max((dones.at(-1)?.seen as number | undefined) ?? 0, inst.copied);
+      if (newSeen > prevSeen) {
+        for (let k = Math.max(0, prevSeen); k < Math.min(inst.log.length, afterCount); k++) {
+          const e = inst.log[k];
+          if (e.op === 'corrected' || e.op === 'said') continue;
+          if (e.seq > newSeen) break;
+          if ((e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note))) && !stOf(e)) {
+            return send(res, 200, { reset: true });
+          }
+        }
+      }
+    }
+    const docChanged = docRev !== inst.doc.rev;
+    const prevLabelParam = url.searchParams.get('prevLabel');
+    const prevChanged = prevLabelParam !== null && prevLabelParam !== (closedBefore(inst).at(-1)?.label ?? '');
+    const filesMayHaveChanged = docChanged || prevChanged || rawNew.some(e => e.op === 'done' || e.op === 'commit' || e.op === 'point' || e.op === 'upload');
+    let itemSums: Record<string, string | undefined> | undefined;
+    let prev: Awaited<ReturnType<typeof previous>> | undefined;
+    if (filesMayHaveChanged) {
+      const items = inst.doc.items;
+      itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst, i.file!)])));
+      prev = await previous(inst, items, itemSums);
+    }
+    if (!verifyOnly && url.searchParams.get('peek') !== '1' && inst.log.length) see(by, inst.id, inst.log.at(-1)!.seq);
+    const liveTree = treeView(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
+    const openNow = inst.doc.status === 'open';
+    const settings = seriesSettings(inst.series()), us = usersView();
+    const who = owner(inst, liveTree, settings, us), current = { ...who, workspace: s.workspace };
+    const standingDelta = Object.fromEntries(rawNew.flatMap(e => { const st = stOf(e); return st ? [[e.seq, st.word]] : []; }));
+    const entries = rawNew.map(e => standingDelta[e.seq] === 'note' ? { ...e, note: true } : e);
+    const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
+    const on = discussion.notes.filter(n => n.anchor?.inst === inst.id);
+    return send(res, 200, {
+      reset: false,
+      afterCount,
+      entries,
+      ...(docChanged && { doc: inst.doc }),
+      ...(filesMayHaveChanged && { sums: itemSums, previous: prev }),
+      standingDelta,
+      wakeCheck: wakeCheckStatus(inst),
+      starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
+      run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], browserIds: Object.fromEntries(mine.browsers?.watchable() ?? []), yours: mine.browsers?.yours(by) ?? [] } : null,
+      queued: !!queued(inst),
+      owner: who,
+      waiting: waits(inst, s.workspace, settings).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
+      decidableProposals: openNow && who.by
+        ? inst.log.filter(e => decidable(inst, e, by, current, discussion.notes)).map(e => e.seq) : [],
+      answerableAsks: openNow && who.by && by !== who.by
+        ? inst.log.filter(e => e.ask === 'question' && askWaitsOn(inst.log, inst.copied, e, current) === by).map(e => e.seq) : [],
+      noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
+      noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(on, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
+      held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by, true, liveTree, settings, us)),
+      summary: { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
+        noteNotices: archived(liveTree, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } },
+    });
+  }
   if (action === 'trace') {
     const runParam = url.searchParams.get('run');
     if (runParam !== null) {

@@ -2730,3 +2730,47 @@ test('POST /api/seen-all marks caller visible unread instances read without affe
   assert.equal(selfRes.status, 400);
   assert.match(await selfRes.text(), /orbit\.neotangent\.com is RollForward's own host/i);
 });
+
+test('GET /api/instances/:id/delta returns incremental patches matching full GET and resets on authority/close/invalid', async () => {
+  const { id: ws } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'DeltaWs' }))).json();
+  const { id: sid } = await (await call('POST', '/api/series', JSON.stringify({ workspace: ws, name: 'DeltaSeries', logins: [], autonomous: false }))).json();
+  const { id: inst } = await (await call('POST', `/api/series/${sid}`, JSON.stringify({ label: 'D1', quiet: true }))).json();
+
+  const initial = await json(`/api/instances/${inst}`);
+  // Missing or invalid afterCount resets cleanly.
+  assert.equal((await json(`/api/instances/${inst}/delta`)).reset, true);
+  assert.equal((await json(`/api/instances/${inst}/delta?afterCount=999&docRev=${initial.doc.rev}`)).reset, true);
+  assert.equal((await json(`/api/instances/${inst}/delta?afterCount=-1&docRev=${initial.doc.rev}`)).reset, true);
+
+  // Append a quiet comment: /delta returns only the new entry, omits doc/sums/previous when rev unchanged.
+  assert.equal((await call('POST', `/api/instances/${inst}/comment`, JSON.stringify({ text: 'Delta comment 1', quiet: true }))).status, 200);
+  const d1 = await json(`/api/instances/${inst}/delta?afterCount=${initial.log.length}&docRev=${initial.doc.rev}&prevLabel=`);
+  const full1 = await json(`/api/instances/${inst}`);
+  assert.equal(d1.reset, false);
+  assert.equal(d1.afterCount, initial.log.length);
+  assert.equal(d1.entries.length, full1.log.length - initial.log.length);
+  assert.equal(d1.doc, undefined, 'unchanged doc omitted from delta');
+  assert.equal(d1.sums, undefined, 'unchanged sums omitted from delta');
+  assert.equal(d1.previous, undefined, 'unchanged previous omitted from delta');
+  assert.deepEqual([...initial.log, ...d1.entries], full1.log);
+  assert.deepEqual({ ...initial.standing, ...d1.standingDelta }, full1.standing);
+  assert.deepEqual(d1.waiting, full1.waiting);
+  assert.deepEqual(d1.summary, full1.summary);
+
+  // Run an actual agent turn: /delta includes sums + previous + new entries matching full GET.
+  assert.equal((await call('POST', `/api/instances/${inst}/comment`, JSON.stringify({ text: 'Trigger run for delta' }))).status, 200);
+  await ran(`/api/instances/${inst}`);
+  const d2 = await json(`/api/instances/${inst}/delta?afterCount=${full1.log.length}&docRev=${full1.doc.rev}&prevLabel=`);
+  const full2 = await json(`/api/instances/${inst}`);
+  assert.equal(d2.reset, false);
+  assert.ok(d2.entries.some((e: any) => e.op === 'done'));
+  assert.deepEqual([...full1.log, ...d2.entries], full2.log);
+  assert.deepEqual({ ...full1.standing, ...d2.standingDelta }, full2.standing);
+  assert.deepEqual(d2.sums, full2.sums);
+  assert.deepEqual(d2.previous, full2.previous);
+
+  // Close triggers reset: true so client refreshes status and standing cleanly.
+  assert.equal((await call('POST', `/api/instances/${inst}/close`, JSON.stringify({ quiet: true }))).status, 200);
+  const dClose = await json(`/api/instances/${inst}/delta?afterCount=${full2.log.length}&docRev=${full2.doc.rev}`);
+  assert.equal(dClose.reset, true);
+});
