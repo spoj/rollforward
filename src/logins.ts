@@ -165,7 +165,7 @@ export function sameAuthority(inst: Instance | string, lease: Authority, t?: Tre
 // Current consent authorizes a new run; execution uses only its captured, still-valid lease.
 export function lender(inst: Instance, run?: number): { by: string; logins: string[] } {
   if (inst.id === 'try') {
-    const started = inst.log.find(e => e.op === 'run' && e.run === run)!, lease = started.authority as Authority;
+    const started = logIndex(inst.log).runs.get(run)?.[0]!, lease = started.authority as Authority;
     const p = asPerson(lease.owner);
     if (!p || p.role !== 'admin') throw new HttpError(403, 'try requires an enabled admin');
     return { by: lease.owner, logins: lease.logins };
@@ -174,7 +174,7 @@ export function lender(inst: Instance, run?: number): { by: string; logins: stri
     const lease = authority(inst);
     return { by: lease.owner, logins: lease.logins };
   }
-  const started = inst.log.find(e => e.op === 'run' && e.run === run)!, lease = started.authority as Authority | undefined;
+  const started = logIndex(inst.log).runs.get(run)?.[0]!, lease = started.authority as Authority | undefined;
   if (!lease || started.runner !== lease.owner || !sameAuthority(inst, lease))
     throw new HttpError(403, `run ${run}'s series authority has ended`);
   return { by: lease.owner, logins: [...lease.logins] };
@@ -225,7 +225,7 @@ changes.on('change', (id: string) => {
 export function resumeCopy(inst: Instance, run?: number): string {
   let autonomous = false;
   if (inst.id !== 'try' && run !== undefined) {
-    const started = inst.log.find(e => e.op === 'run' && e.run === run);
+    const started = logIndex(inst.log).runs.get(run)?.[0];
     const lease = started?.authority as Authority | undefined;
     if (lease?.autonomous) {
       try { autonomous = Boolean(ownerOf(inst).consent?.autonomous); } catch {}

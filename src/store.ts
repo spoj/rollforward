@@ -885,6 +885,11 @@ export async function renameInstance(inst: Instance, label: string, opts?: { int
   changes.emit('change', inst.id);
 }
 
+export const NEWS_OPS = new Set(['done', 'comment', 'signoff', 'reject', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move']);
+const ASK_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'resolve', 'close', 'abandon', 'dismiss', 'done', 'run', 'authority', 'duplicate', 'create', 'upload', 'attach', 'react', 'rename', 'interrupt', 'promote', 'delete']);
+const CONV_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'resolve', 'close', 'abandon', 'dismiss', 'run', 'authority', 'duplicate', 'delete']);
+const OUTCOME_OPS = new Set(['outcome', 'correction', 'abandon', 'duplicate', 'delete']);
+
 export class Instance {
   dir: string;
   id: string;
@@ -895,6 +900,17 @@ export class Instance {
   // of a log thousands long.
   private copiedSeq: number;
   closing = false;
+  // Semantic revision counters and incremental summaries updated in O(1) per appended entry so proxy call/send/shot entries do not
+  // invalidate sidebar, waiting or conversation caches.
+  private statsLog: readonly Entry[] | null = null;
+  private statsLen = 0;
+  private _askRev = 0;
+  private _convRev = 0;
+  private _outcomeRev = 0;
+  private _cost = 0;
+  private _estimated = false;
+  private _acted = new Set<string>();
+  private _news: Entry[] = [];
 
   constructor(id: string, dir: string, state?: { doc: Doc; log: Entry[] }) {
     this.id = id;
@@ -907,7 +923,47 @@ export class Instance {
       const terminal = this.log.findLast(e => e.seq > this.copiedSeq && (e.op === 'close' || e.op === 'abandon'));
       if (terminal) this.doc = { ...this.doc, status: 'closed' };
     }
+    this.syncStats();
   }
+
+  private applyStat(e: Entry) {
+    if (ASK_OPS.has(e.op)) this._askRev++;
+    if (CONV_OPS.has(e.op)) this._convRev++;
+    if (OUTCOME_OPS.has(e.op)) this._outcomeRev++;
+    if (e.op === 'duplicate') {
+      this._cost = 0;
+      this._estimated = false;
+    } else if (e.op === 'done' || e.op === 'delete') {
+      this._cost += (e.cost as number | undefined) ?? 0;
+      if (e.estimated === true) this._estimated = true;
+    }
+    if (e.by !== 'server' && e.by !== 'agent') this._acted.add(e.by);
+    if (NEWS_OPS.has(e.op)) this._news.push(e);
+  }
+
+  private syncStats() {
+    const log = this.log;
+    if (this.statsLog !== log || this.statsLen > log.length) {
+      this.statsLog = log;
+      this.statsLen = 0;
+      this._cost = 0;
+      this._estimated = false;
+      this._acted.clear();
+      this._news.length = 0;
+      this._askRev++;
+      this._convRev++;
+      this._outcomeRev++;
+    }
+    while (this.statsLen < log.length) this.applyStat(log[this.statsLen++]);
+  }
+
+  get askRev(): number { this.syncStats(); return this._askRev; }
+  get convRev(): number { this.syncStats(); return this._convRev; }
+  get outcomeRev(): number { this.syncStats(); return this._outcomeRev; }
+  get totalCost(): number { this.syncStats(); return +this._cost.toFixed(6); }
+  get costEstimated(): boolean { this.syncStats(); return this._estimated; }
+  get actedPeople(): ReadonlySet<string> { this.syncStats(); return this._acted; }
+  get newsEntries(): readonly Entry[] { this.syncStats(); return this._news; }
 
   syncLog() { this.projection.sync(); }
   markLogClean() { this.projection.markClean(); }
@@ -961,10 +1017,15 @@ export class Instance {
     if (this.hole) return { seq: 0, at: new Date().toISOString(), by, op, ...fields };
     const s = ['upload', 'comment', 'signoff', 'reject'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
     const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === treeView().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
-    if (instanceMessage(e)) return appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;
+    if (instanceMessage(e)) {
+      const m = appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;
+      this.syncStats();
+      return m;
+    }
     appendLine(eventsFile(this.series(), this.id), safeEntryJson(e), 0o600, op === 'close' || Boolean(opts?.sync));
     if (e.op === 'duplicate') this.copiedSeq = e.seq;
     this.projection.update(e);
+    this.syncStats();
     changes.emit('change', this.id);
     return e;
   }
@@ -1053,6 +1114,7 @@ export class Instance {
     this.copiedSeq = 0;
     this.doc = { rev: this.doc.rev, status: 'deleted', items: [] };
     this.projection.update([e]);
+    this.syncStats();
     purgeMessages(this.series(), this.id, this.label, !!tree().series[this.seriesId]?.single);
     return e;
   }

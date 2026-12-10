@@ -10,21 +10,30 @@ export type LogIndex = {
   runs: Map<unknown, Entry[]>;
   threads: Map<unknown, Entry[]>;
   accepted: Map<string, number[]>;
+  bySeq: Map<number, Entry>;
   memo: Map<string, unknown>;
 };
-const logIndexes = new WeakMap<readonly Entry[], { n: number; index: LogIndex }>();
+const logIndexes = new WeakMap<readonly Entry[], { n: number; first?: Entry; last?: Entry; index: LogIndex }>();
 const add = <K, V>(map: Map<K, V[]>, k: K, v: V) => { const l = map.get(k); if (l) l.push(v); else map.set(k, [v]); };
 export function logIndex(log: readonly Entry[]): LogIndex {
   const was = logIndexes.get(log);
-  if (was?.n === log.length) return was.index;
-  const index: LogIndex = { byOp: new Map(), runs: new Map(), threads: new Map(), accepted: new Map(), memo: new Map() };
-  for (const e of log) {
+  if (was && was.n === log.length && was.first === log[0] && was.last === log[was.n - 1]) return was.index;
+  const incremental = Boolean(was && was.n < log.length && was.first === log[0] && (was.n === 0 || was.last === log[was.n - 1]));
+  const index: LogIndex = incremental
+    ? was!.index
+    : { byOp: new Map(), runs: new Map(), threads: new Map(), accepted: new Map(), bySeq: new Map(), memo: new Map() };
+  let clearMemo = false;
+  for (let i = incremental ? was!.n : 0; i < log.length; i++) {
+    const e = log[i];
     add(index.byOp, e.op, e);
-    if (e.op === 'run') add(index.runs, e.run, e);
+    if (e.op === 'run') { add(index.runs, e.run, e); clearMemo = true; }
+    else if (e.op === 'done' || e.op === 'authority' || e.op === 'duplicate') clearMemo = true;
     add(index.threads, e.thread, e);
     if (e.op === 'close' && Array.isArray(e.accepted)) for (const id of e.accepted) add(index.accepted, String(id), e.seq);
+    if (!index.bySeq.has(e.seq) || (e.op !== 'corrected' && e.op !== 'said')) index.bySeq.set(e.seq, e);
   }
-  logIndexes.set(log, { n: log.length, index });
+  if (incremental && clearMemo) index.memo.clear();
+  logIndexes.set(log, { n: log.length, first: log[0], last: log[log.length - 1], index });
   return index;
 }
 // The last of `list` at or before seq `upto`.
@@ -38,8 +47,10 @@ export function lastUpTo(list: readonly Entry[] | undefined, upto: number): Entr
   return list[lo - 1];
 }
 
-export function commentAt(log: Entry[], id: unknown): Entry | undefined {
-  return log.find(e => e.op === 'comment' && `c${e.seq}` === id);
+export function commentAt(log: readonly Entry[], id: unknown): Entry | undefined {
+  if (typeof id !== 'string' || !/^c[1-9]\d*$/.test(id)) return undefined;
+  const e = logIndex(log).bySeq.get(Number(id.slice(1)));
+  return e?.op === 'comment' ? e : undefined;
 }
 
 type Proof = { owner?: string | null; epoch?: number; workspace?: string };

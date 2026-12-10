@@ -15,7 +15,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, bypassing, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -32,7 +32,7 @@ import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
 import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './monitor.ts';
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
-import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
+import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, logIndex, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
 import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stepWeeklyLabel, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
 
@@ -99,6 +99,7 @@ if (!verifyOnly && !existsSync(join(root, '.rf', 'connections.json'))) writeJson
 
 // A file's sha256, kept by its inode, size and nanosecond change times once a second old, as each view of an instance compares its
 // files again; streamed, as a run may leave a file of any size.
+const MAX_SUMS_CACHE = 10_000;
 const sums = new Map<string, [string, string]>();
 async function sha256(inst: Instance, file: string): Promise<string | undefined> {
   const fd = openFile(inst.dir, file);
@@ -108,12 +109,18 @@ async function sha256(inst: Instance, file: string): Promise<string | undefined>
   const fresh = st.ctimeNs > BigInt(Date.now() - 1000) * 1_000_000n, hit = sums.get(cacheKey);
   if (hit?.[0] === key) {
     closeSync(fd);
+    sums.delete(cacheKey);
+    sums.set(cacheKey, hit);
     return hit[1];
   }
   const hash = createHash('sha256');
   for await (const chunk of createReadStream('', { fd })) hash.update(chunk);
   const sum = hash.digest('hex');
-  if (!fresh) sums.set(cacheKey, [key, sum]);
+  if (!fresh) {
+    if (sums.has(cacheKey)) sums.delete(cacheKey);
+    sums.set(cacheKey, [key, sum]);
+    while (sums.size > MAX_SUMS_CACHE) sums.delete(sums.keys().next().value!);
+  }
   return sum;
 }
 
@@ -288,7 +295,7 @@ const waited = new Map<string, { key: string; value: { who: string; e: Entry }[]
 function waits(inst: Instance, workspace: string, settings = seriesSettings(inst.series())): { who: string; e: Entry }[] {
   if (inst.doc.status !== 'open') return [];
   const by = settings.owner ?? '', a = active.get(inst.seriesId), opened = seen(by).at[inst.id] ?? 0, runSeen = a?.inst === inst ? a.seen : 0;
-  const key = `${inst.log.length}:${inst.copied}:${settingsKey(settings)}:${workspace}:${opened}:${runSeen}`;
+  const key = `${inst.askRev}:${inst.copied}:${settingsKey(settings)}:${workspace}:${opened}:${runSeen}`;
   return memo('waits', waited, inst.id, key, () => waitsOn(inst, by, opened, runSeen, { epoch: settings.epoch, workspace }));
 }
 
@@ -312,7 +319,7 @@ function guard(before: string[], after: string[], force: unknown) {
 }
 
 // The cached sidebar projection also depends on series authority, including consent additions that keep the same epoch.
-const kept = new WeakMap<Instance, { key: string; active: string; asks: { who: string; kind: string }[]; owner: string; acted: string[]; cost: number; estimated: boolean; outcomes: number; otherOutcomes: string[] }>();
+const kept = new WeakMap<Instance, { key: string; asks: { who: string; kind: string }[]; owner: string; outcomes: number; otherOutcomes: string[] }>();
 function owner(inst: Instance, t?: Tree, settings?: SeriesSettings, us = usersView()) {
   const s = settings ?? seriesSettings(inst.series()), r = ownerOf(inst, t, s), offers = logins(r.by).flatMap(l => l.offers);
   return { ...r, name: us[r.by]?.name ?? r.by, since: s.since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
@@ -343,32 +350,38 @@ const estimatedOf = (i: Instance) => i.log.slice(i.log.findLastIndex(e => e.op =
 const settingsKeys = new WeakMap<object, string>();
 const settingsKey = (s: Readonly<SeriesSettings>) => { let k = settingsKeys.get(s); if (k === undefined) settingsKeys.set(s, k = JSON.stringify(s)); return k; };
 function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
-  const email = me.email, by = settings.owner ?? '';
-  const key = `${i.log.length}:${i.doc.rev}:${settingsKey(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
+  const email = me.email, by = settings.owner ?? '', freshPass = bypassing();
+  const key = `${i.askRev}:${i.outcomeRev}:${i.copied}:${settingsKey(settings)}:${workspace}:${seen(by).at[i.id]}:${active.get(i.seriesId)?.seen}`;
   const s = seen(email), last = i.log.at(-1), seenSeq = s.at[i.id] ?? 0;
   let unread = false;
   if (last && last.at > s.since && last.seq > seenSeq) {
-    for (let idx = i.log.length - 1; idx >= 0; idx--) {
-      const e = i.log[idx];
+    const scan = freshPass ? i.log : i.newsEntries;
+    for (let idx = scan.length - 1; idx >= 0; idx--) {
+      const e = scan[idx];
       if (e.seq <= seenSeq) break;
-      if (e.by !== email && e.accepted_by !== email && NEWS.includes(e.op)) {
+      if (e.by !== email && e.accepted_by !== email && (!freshPass || NEWS.includes(e.op))) {
         unread = e.at > s.since;
         break;
       }
     }
   }
-  let k = kept.get(i);
+  let k = freshPass ? undefined : kept.get(i);
   if (k?.key !== key) {
     const out = i.outcomes();
-    kept.set(i, k = {
-      key, active: i.log.at(-1)!.at, asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })),
-      owner: by, acted: [...new Set(i.log.filter(isPerson).map(e => e.by))], cost: costOf(i), estimated: estimatedOf(i),
-      outcomes: out.length, otherOutcomes: out.filter(e => e.by !== by && e.by !== 'server' && i.log[e.seq - 1]?.op !== 'abandon').map(e => e.at),
-    });
+    k = {
+      key,
+      asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })),
+      owner: by,
+      outcomes: out.length,
+      otherOutcomes: out.filter(e => e.by !== by && e.by !== 'server' && i.log[e.seq - 1]?.op !== 'abandon').map(e => e.at),
+    };
+    if (!freshPass) kept.set(i, k);
   }
+  const cost = freshPass ? costOf(i) : i.totalCost;
+  const estimated = freshPass ? estimatedOf(i) : i.costEstimated;
   return {
     id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.get(i.seriesId)?.inst === i, queued: !!queued(i),
-    asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost: k.cost, ...(k.estimated && { estimated: true }), active: k.active,
+    asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost, ...(estimated && { estimated: true }), active: last!.at,
     unread, outcomes: k.outcomes,
     // A deleted instance's hole: who deleted it, and when.
     deleted: i.hole ? { by: i.log[0].by, at: i.log[0].at } : null,
@@ -460,7 +473,7 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
       };
     });
 
-    const mine = w.owners.includes(me.email) || series.some(s => s.owner === me.email || instancesOf(s.id).some(i => kept.get(i)!.acted.includes(me.email)));
+    const mine = w.owners.includes(me.email) || series.some(s => s.owner === me.email || instancesOf(s.id).some(i => bypassing() ? i.log.some(e => isPerson(e) && e.by === me.email) : i.actedPeople.has(me.email)));
     return {
       id, name: w.name, archived: !!w.archived, owners: w.owners, members: w.members, manage: canManage(me, w), agents: fileView(agentsFile(id), () => text(agentsFile(id)), 'agents/*.md'), mine,
       proposal: open.find(p => p.id === id || p.into === id) ?? null, moved: (w.moved ?? []).filter(m => fresh(m.at)),
@@ -524,55 +537,117 @@ async function cacheCheck(by: Me, body: Record<string, unknown>) {
 // as its deletion kept them, for the totals: when, how each ended, its cost and whose it was.
 type RunRow = { run: number; at: string; outcome: string; failure: string | null; seconds: number; cost: number; estimated?: true; runner: string; initiator?: string; provenance?: unknown; started: { op: string; by: string } | null; error: string | null };
 type CachedRun = RunRow & { key?: 'own' | 'shared'; exaCost?: number; openrouterByDay?: Record<string, { cost: number; estimated?: true }> };
-const runsKept = new WeakMap<Instance, { log: object; len: number; rows: CachedRun[] }>();
+type InternalRun = {
+  run: number;
+  at: string;
+  atMs: number;
+  lastAtMs: number;
+  done?: Entry;
+  runner: string;
+  initiator?: string;
+  provenance?: unknown;
+  started: { op: string; by: string } | null;
+  key?: 'own' | 'shared';
+  exaCost: number;
+  openrouterByDay?: Record<string, { cost: number; estimated?: true }>;
+  materialized?: CachedRun;
+};
+type RunsCache = { log: object; len: number; baseSeq: number; byRun: Map<number, InternalRun>; list: InternalRun[] };
+const runsKept = new WeakMap<Instance, RunsCache>();
+
+function materializeRun(r: InternalRun, activeRun?: Active): CachedRun {
+  const going = !r.done && !!activeRun && activeRun.n === r.run;
+  if (!going && r.materialized) return r.materialized;
+  const d = r.done;
+  const error = d?.error as string | undefined;
+  const outcome = going ? 'running' : !d ? 'cut' : !error ? (d.aborted ? 'interrupted' : 'done') : (Object.values(CUT).includes(error) || LEGACY_CUT.includes(error)) ? 'cut' : 'failed';
+  const estimated = d ? d.estimated === true : going && !!activeRun?.estimated;
+  const exaCost = +r.exaCost.toFixed(6);
+  let openrouterByDay: Record<string, { cost: number; estimated?: true }> | undefined;
+  if (r.openrouterByDay) {
+    openrouterByDay = Object.create(null);
+    for (const [day, v] of Object.entries(r.openrouterByDay)) {
+      openrouterByDay![day] = { cost: +v.cost.toFixed(6), ...(v.estimated && { estimated: true as const }) };
+    }
+  }
+  const row: CachedRun = {
+    run: r.run, at: r.at, outcome,
+    failure: outcome !== 'failed' ? null : d?.oom ? 'memory' : /\b402\b|credits/i.test(error!) ? 'credits' : /\b403\b|terms of service|usage polic|flagged/i.test(error!) ? 'policy' : error === 'time limit' ? 'time limit' : 'other',
+    seconds: Math.round(((d ? Date.parse(d.at) : going ? Date.now() : r.lastAtMs) - r.atMs) / 1000),
+    cost: d ? d.cost as number : going ? +activeRun!.cost.toFixed(6) : 0,
+    ...(estimated && { estimated: true as const }),
+    runner: r.runner,
+    ...(r.initiator !== undefined && { initiator: r.initiator }),
+    ...(r.provenance && { provenance: r.provenance }),
+    started: r.started,
+    error: error ?? null,
+    ...(r.key && { key: r.key }),
+    ...(exaCost && { exaCost }),
+    ...(openrouterByDay && { openrouterByDay }),
+  };
+  if (!going) r.materialized = row;
+  return row;
+}
 
 function cachedRunsOf(i: Instance): CachedRun[] {
-  const a = active.get(i.seriesId), runningHere = a?.inst === i;
-  const hit = !runningHere && runsKept.get(i);
-  if (hit && hit.log === i.log && hit.len === i.log.length) return hit.rows;
-  let rows: CachedRun[];
-  if (i.hole) {
-    rows = ((i.log[0].runs ?? []) as CachedRun[]).map(r => ({ ...r, started: null, error: null }));
-  } else {
-    const slice = i.log.slice(i.log.findLastIndex(e => e.op === 'duplicate') + 1);
-    rows = slice.filter(r => r.op === 'run').map(r => {
-      const d = slice.find(e => e.op === 'done' && e.run === r.run);
-      const cause = slice.find(e => e.seq === (r.provenance as { cause?: number } | undefined)?.cause);
-      // A run with no done is going only if it's the one going here; any other ended unlogged, cut, as its last entry tells.
-      const going = !d && runningHere && a.n === r.run, end = d ?? (going ? undefined : slice.findLast(e => e.run === r.run) ?? r);
-      const error = d?.error as string | undefined, outcome = going ? 'running' : !d ? 'cut' : !error ? (d.aborted ? 'interrupted' : 'done') : (Object.values(CUT).includes(error) || LEGACY_CUT.includes(error)) ? 'cut' : 'failed';
-      const estimated = d ? d.estimated === true : going && !!a.estimated;
-      const exaCost = +slice.reduce((t, e) => t + (e.op === 'call' && e.run === r.run && e.name === 'exa' ? (e.cost as number | undefined) ?? 0 : 0), 0).toFixed(6);
-      const calls = r.key === 'own' ? [] : slice.filter(e => e.op === 'call' && e.run === r.run && e.name === 'openrouter');
-      let openrouterByDay: Record<string, { cost: number; estimated?: true }> | undefined;
-      if (calls.length) {
-        openrouterByDay = Object.create(null);
-        for (const e of calls) {
-          const day = e.at.slice(0, 10), prev = openrouterByDay![day] ??= { cost: 0 };
-          prev.cost += (e.cost as number | undefined) ?? 0;
-          if (e.estimated) prev.estimated = true;
-        }
-        for (const d of Object.values(openrouterByDay!)) d.cost = +d.cost.toFixed(6);
-      }
-      return {
-        run: r.run as number, at: r.at, outcome,
-        failure: outcome !== 'failed' ? null : d?.oom ? 'memory' : /\b402\b|credits/i.test(error!) ? 'credits' : /\b403\b|terms of service|usage polic|flagged/i.test(error!) ? 'policy' : error === 'time limit' ? 'time limit' : 'other',
-        seconds: Math.round(((end ? Date.parse(end.at) : Date.now()) - Date.parse(r.at)) / 1000),
-        cost: d ? d.cost as number : going ? +a.cost.toFixed(6) : 0,
-        ...(estimated && { estimated: true as const }),
-        runner: (r.runner as string | undefined) ?? runnerAt(i.log, r.seq),
-        ...(typeof r.initiator === 'string' && { initiator: r.initiator }),
-        ...(r.provenance && { provenance: r.provenance }),
-        started: cause ? { op: cause.op, by: cause.op === 'wake' ? cause.from as string : cause.by } : null,
-        error: error ?? null,
-        ...(r.key && { key: r.key as 'own' | 'shared' }),
-        ...(exaCost && { exaCost }),
-        ...(openrouterByDay && { openrouterByDay }),
-      };
-    });
+  if (i.hole) return ((i.log[0].runs ?? []) as CachedRun[]).map(r => ({ ...r, started: null, error: null }));
+  const a = active.get(i.seriesId), activeRun = a?.inst === i ? a : undefined;
+  let c = runsKept.get(i);
+  if (!c || c.log !== i.log || c.len > i.log.length) {
+    c = { log: i.log, len: 0, baseSeq: 0, byRun: new Map(), list: [] };
+    runsKept.set(i, c);
   }
-  if (!runningHere) runsKept.set(i, { log: i.log, len: i.log.length, rows });
-  return rows;
+  if (c.len < i.log.length) {
+    const ix = logIndex(i.log);
+    for (; c.len < i.log.length; c.len++) {
+      const e = i.log[c.len];
+      if (e.op === 'duplicate') {
+        c.baseSeq = e.seq;
+        c.byRun.clear();
+        c.list.length = 0;
+        continue;
+      }
+      if (e.op === 'run') {
+        const causeSeq = (e.provenance as { cause?: number } | undefined)?.cause;
+        const cause = typeof causeSeq === 'number' && causeSeq > c.baseSeq ? ix.bySeq.get(causeSeq) : undefined;
+        const atMs = Date.parse(e.at);
+        const rec: InternalRun = {
+          run: e.run as number,
+          at: e.at,
+          atMs,
+          lastAtMs: atMs,
+          runner: (e.runner as string | undefined) ?? runnerAt(i.log, e.seq),
+          ...(typeof e.initiator === 'string' && { initiator: e.initiator }),
+          ...(e.provenance && { provenance: e.provenance }),
+          started: cause ? { op: cause.op, by: cause.op === 'wake' ? cause.from as string : cause.by } : null,
+          ...(e.key && { key: e.key as 'own' | 'shared' }),
+          exaCost: 0,
+        };
+        c.byRun.set(rec.run, rec);
+        c.list.push(rec);
+        continue;
+      }
+      if (typeof e.run === 'number') {
+        const rec = c.byRun.get(e.run);
+        if (!rec) continue;
+        rec.lastAtMs = Date.parse(e.at);
+        rec.materialized = undefined;
+        if (e.op === 'done') {
+          rec.done = e;
+        } else if (e.op === 'call') {
+          if (e.name === 'exa') rec.exaCost += (e.cost as number | undefined) ?? 0;
+          else if (e.name === 'openrouter' && rec.key !== 'own') {
+            const day = e.at.slice(0, 10);
+            rec.openrouterByDay ??= Object.create(null);
+            const prev = rec.openrouterByDay![day] ??= { cost: 0 };
+            prev.cost += (e.cost as number | undefined) ?? 0;
+            if (e.estimated) prev.estimated = true;
+          }
+        }
+      }
+    }
+  }
+  return c.list.map(r => materializeRun(r, activeRun));
 }
 
 type WakeCheckRow = Omit<RunRow, 'run'> & { run: null; outcome: 'wake-check-stop'; message?: string };
@@ -758,8 +833,9 @@ async function status(me: Me) {
   const settingsOf = (sid: string) => { let s = settingsCache.get(sid); if (!s) settingsCache.set(sid, s = seriesSettings(seriesDir(sid))); return s; };
   const listed = listing(me, { t, w8, us, instancesOf, settingsOf });
   const seen = Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace]));
-  const seenIds = new Set(seen.map(([sid]) => sid));
-  const open = seen.flatMap(([sid]) => instancesOf(sid).filter(i => i.doc.status === 'open'));
+  const activeSeries = seen.filter(([, s]) => !s.archived && !t.workspaces[s.workspace].archived);
+  const activeIds = new Set(activeSeries.map(([sid]) => sid));
+  const open = activeSeries.flatMap(([sid]) => instancesOf(sid).filter(i => i.doc.status === 'open'));
   const openByOwner = new Map<string, Instance[]>();
   for (const i of open) {
     const by = settingsOf(i.seriesId).owner ?? '';
@@ -785,7 +861,7 @@ async function status(me: Me) {
       who, login: l.name,
       holding: (openByOwner.get(who) ?? []).filter(i => held(i, l.id, who, true, t, settingsOf(i.seriesId), us, true, l)).map(path),
     }))),
-    requests: Object.values(w8.requests).filter(r => seenIds.has(r.series)).map(r => ({
+    requests: Object.values(w8.requests).filter(r => activeIds.has(r.series)).map(r => ({
       who: settingsOf(r.series).owner ?? null, path: named(t, r.series), label: requestLabel(r), from: r.from, at: r.at, ...(r.target && { target: r.target }),
     })),
     refused: [],
@@ -832,28 +908,45 @@ function* jsonlLines(dir: string, name: string): Generator<string> {
 }
 
 type TraceLine = { kind: string; text: string; at?: string; result?: string; lines?: number; error?: boolean };
-type Session = { ino: number; end: number; out: TraceLine[]; calls: Map<string, TraceLine> };
+type Session = { ino: number; end: number; out: TraceLine[]; calls: Map<string, TraceLine>; bytes: number };
 
-function traced(s: Pick<Session, 'out' | 'calls'>, line: string) {
+function traceLineBytes(t: TraceLine): number {
+  return (t.text?.length ?? 0) + (t.result?.length ?? 0) + 128;
+}
+
+function traced(s: Pick<Session, 'out' | 'calls' | 'bytes'>, line: string) {
   let e;
   try { e = JSON.parse(line); } catch { return; }
   if (e?.type !== 'message' || !e.message || typeof e.message !== 'object') return;
   const m = e.message, { out, calls } = s;
-  if (m.role === 'user') out.push({ kind: 'user', at: e.timestamp, text: typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.map((b: { text?: unknown }) => typeof b?.text === 'string' ? b.text : '').join('') : '' });
+  if (m.role === 'user') {
+    const item: TraceLine = { kind: 'user', at: e.timestamp, text: typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.map((b: { text?: unknown }) => typeof b?.text === 'string' ? b.text : '').join('') : '' };
+    out.push(item);
+    s.bytes += traceLineBytes(item);
+  }
   if (m.role === 'assistant' && Array.isArray(m.content)) for (const b of m.content) {
     if (!b || typeof b !== 'object') continue;
-    if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) out.push({ kind: 'say', at: e.timestamp, text: b.text });
+    if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+      const item: TraceLine = { kind: 'say', at: e.timestamp, text: b.text };
+      out.push(item);
+      s.bytes += traceLineBytes(item);
+    }
     if (b.type === 'toolCall' && typeof b.name === 'string') {
       const args = b.arguments && typeof b.arguments === 'object' ? b.arguments : {};
-      out.push({ kind: b.name, at: e.timestamp, text: typeof args.command === 'string' ? args.command : typeof args.path === 'string' ? args.path : JSON.stringify(args) });
-      if (typeof b.id === 'string') calls.set(b.id, out.at(-1)!);
+      const item: TraceLine = { kind: b.name, at: e.timestamp, text: typeof args.command === 'string' ? args.command : typeof args.path === 'string' ? args.path : JSON.stringify(args) };
+      out.push(item);
+      s.bytes += traceLineBytes(item);
+      if (typeof b.id === 'string') calls.set(b.id, item);
     }
   }
   if (m.role === 'toolResult') {
     const hit = typeof m.toolCallId === 'string' ? calls.get(m.toolCallId) : undefined;
     if (!hit) return;
+    calls.delete(m.toolCallId as string);
     const text = Array.isArray(m.content) ? m.content.map((b: { text?: unknown }) => typeof b?.text === 'string' ? b.text : '').join('') : '';
-    Object.assign(hit, { result: text.slice(0, 4000), lines: text.trimEnd().split('\n').length, error: !!m.isError });
+    const res = text.slice(0, 4000);
+    s.bytes += res.length - (hit.result?.length ?? 0);
+    Object.assign(hit, { result: res, lines: text.trimEnd().split('\n').length, error: !!m.isError });
   }
 }
 
@@ -861,20 +954,49 @@ function traced(s: Pick<Session, 'out' | 'calls'>, line: string) {
 // all that is read again. One over 64 MiB, which jsonlLines() samples, is read whole each time; a line a restart cut left half
 // written is skipped, as Pi skips it, and one not yet ended waits for its newline.
 const MAX_TRACE_CACHE = 50;
-const sessions = new Map<string, Map<string, Session>>();
-function sessionTrace(inst: Instance, kept: Map<string, Session>, f: string): TraceLine[] {
+const MAX_TRACE_BYTES = 20 << 20;
+const sessions = new Map<string, { files: Map<string, Session>; bytes: number }>();
+let totalTraceBytes = 0;
+
+function evictTraceInstance(id: string) {
+  const prev = sessions.get(id);
+  if (!prev) return;
+  totalTraceBytes -= prev.bytes;
+  sessions.delete(id);
+}
+
+function trimTraceCache(keepId: string) {
+  for (const id of [...sessions.keys()]) {
+    if (sessions.size <= MAX_TRACE_CACHE && totalTraceBytes <= MAX_TRACE_BYTES) break;
+    if (id === keepId && sessions.size > 1) continue;
+    if (id === keepId) break;
+    evictTraceInstance(id);
+  }
+}
+
+function sessionRunNumber(filename: string): number | null {
+  const m = /_run-(\d+)-/.exec(filename);
+  return m ? Number(m[1]) : null;
+}
+
+function sessionTrace(inst: Instance, entry: { files: Map<string, Session>; bytes: number }, f: string, activeRunNum?: number): TraceLine[] {
   const rel = `session/${f}`, fd = openFile(inst.dir, rel);
   if (fd === undefined) return [];
   try {
     const { ino, size } = fstatSync(fd), maxLine = 8 << 20;
     if (size > 64 << 20) {
-      kept.delete(f);
-      const whole = { out: [], calls: new Map() };
+      const old = entry.files.get(f);
+      if (old) { entry.bytes -= old.bytes; totalTraceBytes -= old.bytes; entry.files.delete(f); }
+      const whole = { out: [] as TraceLine[], calls: new Map<string, TraceLine>(), bytes: 0 };
       for (const line of jsonlLines(inst.dir, rel)) traced(whole, line);
       return whole.out;
     }
-    let s = kept.get(f);
-    if (!s || s.ino !== ino || size < s.end) kept.set(f, s = { ino, end: 0, out: [], calls: new Map() });
+    let s = entry.files.get(f);
+    if (!s || s.ino !== ino || size < s.end) {
+      if (s) { entry.bytes -= s.bytes; totalTraceBytes -= s.bytes; }
+      entry.files.set(f, s = { ino, end: 0, out: [], calls: new Map(), bytes: 0 });
+    }
+    const beforeBytes = s.bytes;
     const buf = Buffer.allocUnsafe(65536);
     let carry: Buffer[] = [], carried = 0, drop = false;
     for (let pos = s.end; pos < size;) {
@@ -897,24 +1019,36 @@ function sessionTrace(inst: Instance, kept: Map<string, Session>, f: string): Tr
       }
       pos += n;
     }
+    const delta = s.bytes - beforeBytes;
+    entry.bytes += delta;
+    totalTraceBytes += delta;
+    const runNum = sessionRunNumber(f);
+    if (s.calls.size && runNum !== null && runNum !== activeRunNum && logIndex(inst.log).byOp.get('done')?.some(e => e.run === runNum)) s.calls.clear();
     return s.out;
   } finally { closeSync(fd); }
 }
 
-function trace(inst: Instance) {
+function trace(inst: Instance, onlyRun?: number) {
   const dir = join(inst.dir, 'session');
   if (inst.doc.status === 'deleted' || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
-    sessions.delete(inst.id);
+    evictTraceInstance(inst.id);
     return [];
   }
-  const files = readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort();
-  let kept = sessions.get(inst.id);
-  if (kept) sessions.delete(inst.id);
-  else kept = new Map();
-  sessions.set(inst.id, kept);
-  while (sessions.size > MAX_TRACE_CACHE) sessions.delete(sessions.keys().next().value!);
-  for (const f of kept.keys()) if (!files.includes(f)) kept.delete(f);
-  return files.flatMap(f => sessionTrace(inst, kept, f));
+  const allFiles = readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort();
+  let entry = sessions.get(inst.id);
+  if (entry) sessions.delete(inst.id);
+  else entry = { files: new Map(), bytes: 0 };
+  sessions.set(inst.id, entry);
+  for (const [f, s] of entry.files) if (!allFiles.includes(f)) {
+    entry.bytes -= s.bytes;
+    totalTraceBytes -= s.bytes;
+    entry.files.delete(f);
+  }
+  const a = active.get(inst.seriesId), activeRunNum = a?.inst === inst ? a.n : undefined;
+  const files = onlyRun === undefined ? allFiles : allFiles.filter(f => sessionRunNumber(f) === onlyRun);
+  const out = files.flatMap(f => sessionTrace(inst, entry, f, activeRunNum));
+  trimTraceCache(inst.id);
+  return out;
 }
 
 // Files by hand, never into a link: a run may have made links anywhere in working/. Nothing named as git takes a .git, such as the

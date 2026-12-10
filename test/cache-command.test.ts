@@ -85,3 +85,16 @@ test('the caches keep agreeing with what they are made from as things change', a
   const v = await json('POST', '/cache/verify', {});
   assert.deepEqual(v, { agrees: true, differs: [] });
 });
+
+test('/api/status excludes asks and failures from archived series and workspaces', async () => {
+  const created = await json('POST', '/api/series', { workspace: space, name: 'ArchStatus', logins: [], autonomous: false });
+  const inst = await json('POST', `/api/series/${created.id}`, { label: '2026-12' });
+  assert.equal((await call('POST', `/api/instances/${inst.id}/comment`, { text: 'Need help', quiet: true })).status, 200);
+  assert.equal((await call('PUT', `/api/series/${created.id}`, { archived: true })).status, 200);
+  const st = await json('GET', '/api/status');
+  assert.equal(st.asks.some((a: { path: string }) => a.path.includes('ArchStatus')), false);
+  assert.equal(st.failed.some((f: { path: string }) => f.path.includes('ArchStatus')), false);
+  assert.equal(st.queued.some((q: { path: string }) => q.path.includes('ArchStatus')), false);
+  const r = await json('POST', '/cache/check', { email: bob });
+  assert.equal(r.endpoints[0].agrees, true, `differs at ${r.endpoints[0].differsAt}`);
+});

@@ -10,7 +10,8 @@ import { seriesSettings } from '../src/series.ts';
 import { ownSeries } from './owner-fixture.ts';
 
 const { standingOf, pending } = await import('../src/waker.ts');
-const { waitsOn, decidable, askWaitsOn } = await import('../src/messages.ts');
+const { waitsOn, decidable, askWaitsOn, commentAt, logIndex } = await import('../src/messages.ts');
+const { lender } = await import('../src/logins.ts');
 const tmp = mkdtempSync(join(tmpdir(), 'rf-log-scale-')), alice = 'alice@demo.test', bob = 'bob@demo.test';
 after(() => rmSync(tmp, { recursive: true, force: true }));
 checkAuthorityFormat(tmp);
@@ -63,4 +64,26 @@ test('an 8,000-entry log with 200 asks: what waits, what stands and what is deci
   const asks = timed(() => [log.filter(e => decidable(inst, e, alice, current, [])), log.filter(e => e.ask === 'question' && askWaitsOn(log, inst.copied, e, current) === bob)]);
   assert.ok(asks.ms < 100, `decidable and answerable asks took ${asks.ms.toFixed(1)} ms`);
   assert.deepEqual(asks.value.map(l => l.length), [0, 0], 'each ask is answered or decided');
+});
+
+test('incremental logIndex, O(1) commentAt/lender, and semantic revs ignore proxy call noise', () => {
+  const askBefore = inst.askRev, convBefore = inst.convRev, outBefore = inst.outcomeRev;
+  const firstAsk = log.find(e => e.ask)!;
+  // Simulate a historical colliding `corrected` seq; commentAt must still resolve the real comment.
+  log.push({ seq: firstAsk.seq, at, by: alice, op: 'corrected', inst: 'other', label: 'old' } as Entry);
+  assert.equal(commentAt(log, `c${firstAsk.seq}`), firstAsk);
+
+  // Append 500 noisy proxy call/send/shot entries: semantic counters stay flat and incremental logIndex stays fast.
+  const t0 = performance.now();
+  for (let k = 0; k < 500; k++) {
+    push({ by: 'server', op: 'call', run: 200, name: 'openrouter', method: 'POST', path: '/v1/chat/completions', status: 200, bytes: 1200, cost: 0.001 });
+    const ix = logIndex(log);
+    assert.equal(ix.runs.get(200)?.[0]?.run, 200);
+  }
+  const ms = performance.now() - t0;
+  assert.ok(ms < 100, `500 incremental logIndex updates took ${ms.toFixed(1)} ms`);
+  assert.equal(inst.askRev, askBefore, 'proxy call entries do not bump askRev');
+  assert.equal(inst.convRev, convBefore, 'proxy call entries do not bump convRev');
+  assert.equal(inst.outcomeRev, outBefore, 'proxy call entries do not bump outcomeRev');
+  assert.equal(lender(inst, 200).by, alice);
 });

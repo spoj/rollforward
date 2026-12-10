@@ -186,7 +186,7 @@ const told = (e: Entry) => isPerson(e) || !!e.note || ['wake', 'wake-check', 'ex
 const conversations = new Map<string, { key: string; value: ReturnType<typeof conversation> }>();
 export function seriesConversation(id: string, periods = instances(id), epoch = seriesSettings(seriesDir(id)).epoch) {
   const rows = messagesAt(seriesDir(id));
-  const key = `${rows.length}:${rows.at(-1)?.id ?? 0}:${epoch}:${periods.map(i => `${i.id},${i.label},${i.doc.status},${i.copied},${i.log.length},${i.hole ? 1 : 0}`).join(';')}`;
+  const key = `${rows.length}:${rows.at(-1)?.id ?? 0}:${epoch}:${periods.map(i => `${i.id},${i.label},${i.doc.status},${i.copied},${i.convRev},${i.hole ? 1 : 0}`).join(';')}`;
   return memo('series conversations', conversations, id, key, () => conversation(rows, periods, epoch));
 }
 
