@@ -95,7 +95,7 @@ let cardPv = null;
 // autoShowClosed tracks a series/workspace auto-expanded while viewing a closed instance (cleared when navigating away).
 let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, showClosed = new Set(), autoShowClosed = null, pendingSideSync = true, showArchived = false, pv = null, me = null;
 let auditRuns = new Map(), auditOpen = new Set(), auditLoadingRuns = new Set(), auditIncomplete = new Set(), auditInst = '', auditInitialized = false, auditLastRun = 0;
-const AUDIT_LAZY_RUNS = 5, AUDIT_COLLAPSE_RUNS = 25;
+const AUDIT_LAZY_RUNS = 10, AUDIT_COLLAPSE_RUNS = 25;
 const CONV_WINDOW = 40, CONV_DEEP_LIMIT = 200;
 let convLimit = CONV_WINDOW, convInst = '';
 const isClosedOpen = id => showClosed.has(id) || autoShowClosed === id;
@@ -1351,7 +1351,7 @@ function renderLog(force = false) {
 }
 
 // The audit, the panel's other side: the log and the agent's session, oldest first, one plain line each.
-// On instances with 5+ runs, only the latest run's session trace is fetched up front; past 25 runs, older runs start collapsed
+// On instances with 10+ runs, only the latest run's session trace is fetched up front; past 25 runs, older runs start collapsed
 // and lazily expand + fetch their session trace on click.
 function renderAudit() {
   $('#audit').hidden = !(ui.audit && data);

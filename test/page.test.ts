@@ -3327,7 +3327,7 @@ test('toggleAudit() ignores stale trace responses after switching instances', as
     await tab.goto(`${origin}/#/a5c0ff5e1f00`);
     await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
     if (!await tab.locator('#log.open').count()) await tab.click('#bar [data-act=panel]');
-    await tab.route('**/api/instances/a5c0ff5e1f00/trace', async route => {
+    await tab.route('**/api/instances/a5c0ff5e1f00/trace*', async route => {
       traceStarted.resolve();
       await releaseTrace.promise;
       await route.fulfill({ json: [{ kind: 'say', at: '2026-08-01T09:11:00.000Z', text: 'STALE_A_TRACE' }] });

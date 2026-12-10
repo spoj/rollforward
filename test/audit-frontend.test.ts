@@ -1203,7 +1203,7 @@ test('UI tightening: compact Output tiles, 3-row preview card replacing Destinat
   }
 });
 
-test('multi-run lazy Audit (5 runs & >25 runs), Load earlier draft preservation, /delta live merge, >200-deep thread, and op:dismiss rendering', async () => {
+test('multi-run lazy Audit (10 runs & >25 runs), Load earlier draft preservation, /delta live merge, >200-deep thread, and op:dismiss rendering', async () => {
   const mkMultiRunLog = (nRuns: number) => {
     const out: Record<string, unknown>[] = [{ seq: 1, at: '2026-12-01T00:00:00.000Z', by: ownerEmail, op: 'create' }];
     let seq = 2;
@@ -1217,7 +1217,7 @@ test('multi-run lazy Audit (5 runs & >25 runs), Load earlier draft preservation,
     }
     return out;
   };
-  const log5 = mkMultiRunLog(5);
+  const log10 = mkMultiRunLog(10);
   const log27 = mkMultiRunLog(27);
   // Add 210 extra comment threads to log27 so c2 is >200 items back (tests >200-deep act === 'thread'!)
   let s27 = log27.length + 1;
@@ -1229,7 +1229,7 @@ test('multi-run lazy Audit (5 runs & >25 runs), Load earlier draft preservation,
   const traceHits: string[] = [];
   let deltaHits = 0;
   const details = {
-    i1: mkDetail('i1', '2026-01', { delta: true, doc: { rev: 1, status: 'open', items: [] }, log: log5 }),
+    i1: mkDetail('i1', '2026-01', { delta: true, doc: { rev: 1, status: 'open', items: [] }, log: log10 }),
     i2: mkDetail('i2', '2026-02', { delta: true, doc: { rev: 1, status: 'open', items: [] }, log: log27 }),
   };
   const { page, customHandlers, pageErrors } = await openApp({ details });
@@ -1278,15 +1278,15 @@ test('multi-run lazy Audit (5 runs & >25 runs), Load earlier draft preservation,
     await page.waitForSelector('#conv:has-text("Live delta message")');
     assert.equal(deltaHits, 1);
 
-    // 3. Multi-run Audit on 5 runs: only Run 5 trace fetched up front, ALL 5 runs start expanded, and Run 5 can be collapsed without snapping back open!
+    // 3. Multi-run Audit on 10 runs: only Run 10 trace fetched up front, ALL 10 runs start expanded, and Run 10 can be collapsed without snapping back open!
     await page.click('#log .seg [data-act="audit"]');
-    await page.waitForSelector('#audit .audit-run[data-run="5"]');
-    assert.deepEqual(traceHits, ['/api/instances/i1/trace?run=5']);
-    assert.equal(await page.locator('#audit .audit-run[aria-expanded="true"]').count(), 5);
+    await page.waitForSelector('#audit .audit-run[data-run="10"]');
+    assert.deepEqual(traceHits, ['/api/instances/i1/trace?run=10']);
+    assert.equal(await page.locator('#audit .audit-run[aria-expanded="true"]').count(), 10);
     assert.match(await page.locator('#audit').innerText(), /dismissed c2/);
-    // Collapse Run 5 -> stays collapsed (4 expanded)
-    await page.click('#audit .audit-run[data-run="5"]');
-    assert.equal(await page.locator('#audit .audit-run[data-run="5"]').getAttribute('aria-expanded'), 'false');
+    // Collapse Run 10 -> stays collapsed (9 expanded)
+    await page.click('#audit .audit-run[data-run="10"]');
+    assert.equal(await page.locator('#audit .audit-run[data-run="10"]').getAttribute('aria-expanded'), 'false');
     // Click Run 2 (expanded, needs trace) -> lazily fetches ?run=2
     await page.click('#audit .audit-run[data-run="2"]');
     await page.waitForSelector('#audit:has-text("Trace step for run 2")');
