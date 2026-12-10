@@ -1,10 +1,12 @@
 // rf for people: what the page does, from a shell or a desktop agent, as you, with a personal token made on the page (Tokens).
 // Published to npm as @rfany/rf, from cli/. PATH is workspace/series/label, as `rf ls` prints it.
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
+import { chmodSync, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
 
 // A failure is one line, rf's own or the server's, never a stack.
@@ -23,11 +25,12 @@ rf show PATH [--json]             an instance: its items, the threads that wait 
 rf log PATH [--since SEQ] [--follow] [--json]   its log, a line an entry, after SEQ; --follow prints more as they come;
                                   --json prints the entries as they are, a line each
 rf cat PATH/FILE                  one file, to stdout
-rf pull PATH DIR [--delete] [-n|--dry-run] [--exclude PATTERN]... [--max-size SIZE]
-                                  PATH's files into DIR as rsync copies them, whole, if their size or time differ: PATH/ fills DIR,
-                                  PATH makes DIR/<its name>, / is all you see; --delete removes what the server no longer has;
-                                  --max-size skips files bigger than SIZE, such as 50M; on Windows and macOS, of two names
-                                  that differ only in case, the second is skipped
+rf pull PATH DIR [--all] [--delete] [-n|--dry-run] [--exclude PATTERN]... [--max-size SIZE]
+                                  PATH's files into DIR as rsync copies them, streamed to disk, if their size or time differ:
+                                  PATH/ fills DIR, PATH makes DIR/<its name>, / is all you see; session/ and browser/ are skipped
+                                  by default unless --all is passed (or directly targeted); --delete removes what the server no
+                                  longer has; --max-size skips files bigger than SIZE, such as 50M; on Windows and macOS, of two
+                                  names that differ only in case, the second is skipped
 rf help [COMMAND]                 how rollforward works and how to use rf, for an agent, or COMMAND's usage
 rf --version                      rf's own version, to tell whether it's older than what the guide names
 rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose] [--to EMAIL] [--for cN] [--request] [--wake|--wait] TEXT
@@ -47,6 +50,7 @@ rf approve PATH cN [TEXT] [--yes] [--wake]   records content approval of proposa
                                   and asks to confirm, or takes --yes
 rf reject PATH cN [TEXT] [--wake]   rejects the agent's proposal cN, with feedback on missing information or changes;
                                   revised work takes a new proposal
+rf dismiss PATH cN [TEXT] [--wake]  dismisses an ask or proposal cN without approving or rejecting it
 rf react PATH [cN] up|down|none   your thumbs up or down on comment cN, or on the instance, or none; quiet, open or closed
 rf close PATH [--as-series NAME]  the series owner freezes it as the record and an example,
                                   approving nothing; a task closes as a one-off, or as the first instance of the series NAME it
@@ -247,7 +251,7 @@ Usual work
 - Tell a series something for its runs, or while no instance is open: rf comment SERIES TEXT, which starts no run.
   rf comment SERIES lists its chronological notes; rf comment --mine lists your notes. Series notes are never settled.
 - Read what a run did: rf show PATH for its last run, rf log PATH for every entry, --follow as they come, and rf cat PATH/FILE
-  for a file; rf pull PATH/ DIR copies the folder, with session/ for every step.
+  for a file; rf pull PATH/ DIR copies the folder (pass --all to include session/ and browser/ transcripts).
 
 Watching over it, for admins and power users; each sees what the caller sees
 - What's stuck: rf status lists low OpenRouter credit (for admins), runs going, flagging those past --long MIN (30); queued runs, since when and why: their series is
@@ -515,36 +519,55 @@ const since = encodeURIComponent(/^\d{4}-\d{2}-\d{2}$/.test(String(flags.since))
 const runsIn = async (path = '') => (await get(`/api/runs?since=${since}`))
   .filter(r => !path || r.path === path.replace(/\/+$/, '') || r.path.startsWith(path.replace(/\/+$/, '') + '/'));
 
-function write(path: string, data: string | Uint8Array, mtime: string) {
+function finishTempWrite(tmp: string, path: string, mtime: string) {
+  utimesSync(tmp, new Date(mtime), new Date(mtime));
+  chmodSync(tmp, 0o444);
+  try {
+    renameSync(tmp, path);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+      const cur = lstatSync(path, { throwIfNoEntry: false });
+      if (cur && !cur.isSymbolicLink() && cur.isFile()) {
+        const oldMode = cur.mode;
+        chmodSync(path, 0o644);
+        try {
+          renameSync(tmp, path);
+        } catch (retryErr) {
+          try { chmodSync(path, oldMode); } catch {}
+          throw retryErr;
+        }
+        return;
+      }
+    }
+    throw e;
+  }
+}
+
+function prepareTempWrite(path: string): string {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
   const existing = lstatSync(path, { throwIfNoEntry: false });
   if (existing?.isSymbolicLink()) throw new Error(`${path} is a symlink: remove it or pull into another directory`);
-  const tmp = join(dir, `.rf-pull-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  return join(dir, `.rf-pull-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+}
+
+function write(path: string, data: string | Uint8Array, mtime: string) {
+  const tmp = prepareTempWrite(path);
   try {
     writeFileSync(tmp, data, { flag: 'wx', mode: 0o600 });
-    utimesSync(tmp, new Date(mtime), new Date(mtime));
-    chmodSync(tmp, 0o444);
-    try {
-      renameSync(tmp, path);
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
-        const cur = lstatSync(path, { throwIfNoEntry: false });
-        if (cur && !cur.isSymbolicLink() && cur.isFile()) {
-          const oldMode = cur.mode;
-          chmodSync(path, 0o644);
-          try {
-            renameSync(tmp, path);
-          } catch (retryErr) {
-            try { chmodSync(path, oldMode); } catch {}
-            throw retryErr;
-          }
-          return;
-        }
-      }
-      throw e;
-    }
+    finishTempWrite(tmp, path, mtime);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+async function writeStream(path: string, body: ReadableStream<Uint8Array>, mtime: string) {
+  const tmp = prepareTempWrite(path);
+  try {
+    await pipeline(Readable.fromWeb(body as unknown as Parameters<typeof Readable.fromWeb>[0]), createWriteStream(tmp, { flags: 'wx', mode: 0o600 }));
+    finishTempWrite(tmp, path, mtime);
   } catch (e) {
     rmSync(tmp, { force: true });
     throw e;
@@ -573,10 +596,9 @@ const under = (base: string, rel: string) => {
 
 // rsync's --exclude, simply: a pattern without / matches any one name on the path, one with / the path from the pull's top; * and ?
 // stop at /, ** doesn't. A folder it matches takes what's in it along.
-const globs = excludes.map(p => [p.replace(/^\/|\/$/g, '').includes('/'), new RegExp(`^${p.replace(/^\/|\/$/g, '').replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '\0').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\0/g, '.*')}$`)] as const);
-const excluded = (rel: string) => globs.some(([whole, re]) => rel.split('/').some((name, k, all) => re.test(whole ? all.slice(0, k + 1).join('/') : name)));
+const compileGlobs = (patterns: string[]) => patterns.map(p => [p.replace(/^\/|\/$/g, '').includes('/'), new RegExp(`^${p.replace(/^\/|\/$/g, '').replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '\0').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\0/g, '.*')}$`)] as const);
 
-// Copies PATH's files into DIR as rsync does, from the server only and whole: a file whose size or time differ from the server's is
+// Copies PATH's files into DIR as rsync does, from the server only and streamed to disk: a file whose size or time differ from the server's is
 // fetched, and given the server's time, so the next pull compares against it. Nothing is kept besides the files. DIR may be a link, as the
 // person who names it chose; no folder in it may.
 async function pull(path: string, dir: string) {
@@ -584,7 +606,14 @@ async function pull(path: string, dir: string) {
   const size = /^(\d+)([KMG]?)$/i.exec(String(flags['max-size'] ?? '0'));
   if (!size) throw new Error(`--max-size: a size such as 500K, 50M or 2G, not ${flags['max-size']}`);
   const max = flags['max-size'] === undefined ? Infinity : Number(size[1]) * 1024 ** ' KMG'.indexOf(size[2].toUpperCase() || ' ');
-  const list: { path: string; size: number; mtime: string; url?: string; text?: string }[] = await get(`/api/files?path=${encodeURIComponent(from)}`);
+  const segs = from ? from.split('/') : [], targetTop = segs.length >= 4 ? segs[3] : '';
+  const defaultExcludes = flags.all ? [] : ['session', 'browser'].filter(d => d !== targetTop);
+  const allExcludes = [...new Set([...excludes, ...defaultExcludes])];
+  const globs = compileGlobs(allExcludes);
+  const excluded = (rel: string) => globs.some(([whole, re]) => rel.split('/').some((name, k, all) => re.test(whole ? all.slice(0, k + 1).join('/') : name)));
+  const qs = new URLSearchParams({ path: from });
+  for (const ex of allExcludes) if (/^[A-Za-z0-9._-]+$/.test(ex)) qs.append('exclude', ex);
+  const list: { path: string; size: number; mtime: string; url?: string; text?: string }[] = await get(`/api/files?${qs}`);
   if (!list.length) throw new Error(`nothing you can see at ${path}`);
   const to = existsSync(dir) ? realpathSync(dir) : resolve(dir);
   const into = !from || at.endsWith('/') ? to : under(to, from.slice(from.lastIndexOf('/') + 1)), rel = (f: { path: string }) => f.path.slice(from ? from.length + 1 : 0);
@@ -625,7 +654,14 @@ async function pull(path: string, dir: string) {
     fetches.push(async () => {
       console.log(`${st?.isFile() ? 'changed' : 'new'}  ${f.path}`);
       try {
-        if (!dry) write(local, f.text ?? new Uint8Array(await (await api(f.url!)).arrayBuffer()), f.mtime);
+        if (!dry) {
+          if (f.text !== undefined) write(local, f.text, f.mtime);
+          else {
+            const res = await api(f.url!);
+            if (res.body) await writeStream(local, res.body, f.mtime);
+            else write(local, new Uint8Array(await res.arrayBuffer()), f.mtime);
+          }
+        }
         fetched++;
       } catch (e) {
         failed++;
@@ -763,19 +799,42 @@ if (cmd === 'login') {
   }
 } else if (cmd === 'log' && args.length === 1) {
   const { at } = await instanceAt(args[0]);
-  for (let since = Number(flags.since ?? 0); ; await new Promise(ok => setTimeout(ok, 3000))) {
-    const fresh = (await get(at)).log.filter(e => e.seq > since);
+  let since = Number(flags.since ?? 0), count = -1, docRev = -1;
+  for (; ; await new Promise(ok => setTimeout(ok, 3000))) {
+    let fresh: any[] | null = null;
+    if (count >= 0) {
+      const res = await api(`${at}/delta?afterCount=${count}&docRev=${docRev}`, {}, [404]);
+      if (res.ok) {
+        const delta = await res.json();
+        if (delta && !delta.reset && delta.afterCount === count) {
+          count += delta.entries.length;
+          if (delta.doc) docRev = delta.doc.rev;
+          fresh = delta.entries.filter((e: any) => e.op === 'corrected' || e.op === 'said' || e.seq > since);
+        }
+      }
+    }
+    if (!fresh) {
+      const d = await get(at);
+      count = d.log.length;
+      docRev = d.doc?.rev ?? 0;
+      fresh = d.log.filter((e: any) => e.seq > since);
+    }
     for (const e of fresh) {
       const { seq, at, by, op, text, ...rest } = e;
       console.log(flags.json ? JSON.stringify(e) : plain(`${seq}  ${when(at)}  ${by}  ${op}${Object.keys(rest).length ? `  ${JSON.stringify(rest)}` : ''}${text ? `  ${firstLine(String(text), 200)}` : ''}`));
+      if (op !== 'corrected' && op !== 'said' && seq > since) since = seq;
     }
-    since = fresh.at(-1)?.seq ?? since;
     if (!flags.follow) break;
   }
 } else if (cmd === 'cat' && args.length === 1) {
   const path = args[0].replace(/^\/+|\/+$/g, ''), [f, ...more] = await get(`/api/files?path=${encodeURIComponent(path)}`);
   if (!f || f.path !== path || more.length) throw new Error(f ? `${args[0]} is a folder: rf pull it` : `nothing you can see at ${args[0]}`);
-  process.stdout.write(f.text ?? Buffer.from(await (await api(f.url)).arrayBuffer()));
+  if (f.text !== undefined) process.stdout.write(f.text);
+  else {
+    const res = await api(f.url);
+    if (res.body) await pipeline(Readable.fromWeb(res.body as unknown as Parameters<typeof Readable.fromWeb>[0]), process.stdout, { end: false });
+    else process.stdout.write(Buffer.from(await res.arrayBuffer()));
+  }
 } else if (cmd === 'pull' && args.length === 2) await pull(args[0], args[1]);
 else if (cmd === 'comment' && args.length < 2) {
   if (Object.keys(flags).some(f => !['json', 'mine'].includes(f)) || (flags.mine ? args.length !== 0 : !args[0]))
@@ -892,6 +951,10 @@ else if (cmd === 'comment' && args.length < 2) {
   }
   await post('/api/messages', { instance: inst.id, id: args[1], how: cmd, text: args[2], quiet: !flags.wake });
   console.log(`${cmd === 'approve' ? 'approved' : 'rejected'} ${args[1]}`);
+} else if (cmd === 'dismiss' && [2, 3].includes(args.length)) {
+  const { inst } = await instanceAt(args[0]);
+  await post('/api/messages', { instance: inst.id, id: args[1], how: 'dismiss', text: args[2], quiet: !flags.wake });
+  console.log(`dismissed ${args[1]}`);
 } else if (['close', 'interrupt'].includes(cmd) && args.length === 1) {
   const { series, at } = await instanceAt(args[0]);
   await post(`${at}/${cmd}`, { quiet: !flags.wake });

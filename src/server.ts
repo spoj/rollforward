@@ -1057,7 +1057,7 @@ function trace(inst: Instance, onlyRun?: number) {
 // Files by hand, never into a link: a run may have made links anywhere in working/. Nothing named as git takes a .git, such as the
 // instance's history or a run's .GIT/, which is one on a disk that ignores case, is copied.
 // Asynchronous, as an instance's working/ may hold tens of thousands of files, which no other request should wait for.
-async function walk(dir: string): Promise<string[]> {
+async function walk(dir: string, skipTop?: Set<string>): Promise<string[]> {
   let entries: Dir;
   try { entries = await opendir(dir); }
   catch (e) { if (['EACCES', 'ENOENT'].includes((e as NodeJS.ErrnoException).code!)) return []; throw e; }
@@ -1066,16 +1066,20 @@ async function walk(dir: string): Promise<string[]> {
   // In readdir's order, its names' bytes'.
   for (const d of listed.sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)))) {
     if (refused(d.name, false)) continue;
-    if (d.isDirectory()) out.push(...await walk(join(dir, d.name)));
-    else if (d.isFile()) out.push(join(dir, d.name));
+    if (d.isDirectory()) {
+      if (skipTop?.has(d.name)) continue;
+      out.push(...await walk(join(dir, d.name)));
+    } else if (d.isFile()) out.push(join(dir, d.name));
   }
   return out;
 }
 
 // What rf pull copies: every file under `path` that `me` sees, in the layout runs see (workspace/series/label/ and the instance's own
 // files), with its size and time; the AGENTS.md files whole, and each instance file at its /files address.
-async function pullable(me: Me, path: string) {
+// Optional `excludes` skips matching top-level instance subdirectories (e.g. session, browser) before walking them unless targeted.
+async function pullable(me: Me, path: string, excludes: string[] = []) {
   const t = treeView(), out: { path: string; size: number; mtime: string; url?: string; text?: string }[] = [];
+  const skipTop = new Set(excludes.filter(e => /^[A-Za-z0-9._-]+$/.test(e)));
   // A name that isn't UTF-8, as unzipping an old archive leaves, reads back as another name, which no file has: it is left out.
   const add = async (at: string, file: string, more: { url?: string; text?: string }) => {
     const st = await stat(file).catch(() => undefined);
@@ -1098,7 +1102,11 @@ async function pullable(me: Me, path: string) {
           await add(`${at}/instance.json`, join(dir, 'instance.json'), { text: text(join(dir, 'instance.json')) });
           await add(`${at}/screen.json`, join(dir, 'screen.json'), { text: JSON.stringify(inst.doc) });
           await add(`${at}/log.jsonl`, join(dir, 'log.jsonl'), { text: JSON.stringify(inst.log[0]) + '\n' });
-        } else for (const f of await walk(dir)) await add(`${at}/${relative(dir, f).split(sep).join('/')}`, f, { url: `/files/${inst.id}/${relative(dir, f).split(sep).map(encodeURIComponent).join('/')}` });
+        } else {
+          const targetTop = path.startsWith(at + '/') ? path.slice(at.length + 1).split('/')[0] : '';
+          const skip = skipTop.size ? new Set([...skipTop].filter(x => x !== targetTop)) : undefined;
+          for (const f of await walk(dir, skip)) await add(`${at}/${relative(dir, f).split(sep).join('/')}`, f, { url: `/files/${inst.id}/${relative(dir, f).split(sep).map(encodeURIComponent).join('/')}` });
+        }
       }
     }
   }
@@ -3148,7 +3156,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (url.pathname === '/api/events') events(me, req, res, url.searchParams.get('v') === '2');
     else if (url.pathname === '/api') send(res, 200, listing(me));
-    else if (url.pathname === '/api/files') send(res, 200, await pullable(me, url.searchParams.get('path') ?? ''));
+    else if (url.pathname === '/api/files') send(res, 200, await pullable(me, url.searchParams.get('path') ?? '', url.searchParams.getAll('exclude')));
     else if (url.pathname === '/api/runs') send(res, 200, runs(me, url.searchParams.get('since') ?? ''));
     else if (url.pathname === '/api/costs') send(res, 200, await costs(me, url.searchParams.get('since') ?? '', url.searchParams.get('tz') ?? ''));
     else if (url.pathname === '/api/activity') send(res, 200, activity(me, url.searchParams.get('since') ?? ''));
