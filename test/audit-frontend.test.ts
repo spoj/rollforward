@@ -1269,9 +1269,11 @@ test('multi-run lazy Audit (10 runs & >25 runs), Load earlier draft preservation
       return false;
     });
 
-    // 1. op:dismiss renders cleanly in Conversation
+    // 1. op:dismiss renders cleanly in Conversation with zero pending spinner
     await page.waitForSelector('#conv .thread[data-thread="c2"]');
-    assert.match(await page.locator('#conv .thread[data-thread="c2"]').innerText(), /Dismissed: Not needed/);
+    const c2Text = await page.locator('#conv .thread[data-thread="c2"]').innerText();
+    assert.match(c2Text, /Dismissed: Not needed/);
+    assert.doesNotMatch(c2Text, /picks it up next/, 'dismissed thread never shows pending spinner');
 
     // 2. Live /delta merge via patch(['i1']) appends new entry without full GET
     await page.evaluate(async () => { await (eval('patch') as (ids: string[]) => Promise<void>)(['i1']); });
@@ -1320,6 +1322,134 @@ test('multi-run lazy Audit (10 runs & >25 runs), Load earlier draft preservation
     });
     await page.waitForSelector('#conv .thread[data-thread="c2"]');
     assert.match(await page.locator('#conv .thread[data-thread="c2"]').innerText(), /Dismissed: Not needed/);
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('inline quiet Dismiss in #needs/posts and split Waiting on you (Proposals vs Questions + >7d bulk dismiss)', async () => {
+  const tenDaysAgo = new Date(Date.now() - 10 * 86400e3).toISOString();
+  const oneHourAgo = new Date(Date.now() - 3600e3).toISOString();
+  const messagesPosted: any[] = [];
+  const log1: any[] = [
+    { seq: 1, at: tenDaysAgo, by: ownerEmail, op: 'create' },
+    { seq: 2, at: tenDaysAgo, by: 'agent', op: 'comment', thread: 'c2', ask: 'proposal', text: 'Send old wire?' },
+    { seq: 3, at: tenDaysAgo, by: 'agent', op: 'comment', thread: 'c3', ask: 'question', text: 'Old question from 10d ago?' },
+    { seq: 4, at: oneHourAgo, by: 'agent', op: 'comment', thread: 'c4', ask: 'question', text: 'Fresh question from 1h ago?' },
+    { seq: 5, at: tenDaysAgo, by: 'agent', op: 'comment', thread: 'c5', ask: true, text: 'Legacy ask from 10d ago?' },
+  ];
+  let curAsks = [
+    { who: ownerEmail, kind: 'proposal', seq: 2, at: tenDaysAgo, excerpt: 'Send old wire?' },
+    { who: ownerEmail, kind: 'question', seq: 3, at: tenDaysAgo, excerpt: 'Old question from 10d ago?' },
+    { who: ownerEmail, kind: 'question', seq: 4, at: oneHourAgo, excerpt: 'Fresh question from 1h ago?' },
+    { who: ownerEmail, kind: 'ask', seq: 5, at: tenDaysAgo, excerpt: 'Legacy ask from 10d ago?' },
+  ];
+  const buildDetail = () => mkDetail('i1', '2026-01', {
+    delta: false,
+    doc: { rev: 1, status: 'open', items: [] },
+    log: [...log1],
+    waiting: curAsks.map(a => ({ who: a.who, seq: a.seq })),
+    decidableProposals: curAsks.filter(a => a.kind === 'proposal' || a.kind === 'ask').map(a => a.seq),
+    dismissibleAsks: curAsks.map(a => a.seq),
+    summary: { id: 'i1', label: '2026-01', status: 'open', rev: 1, running: false, queued: false, asks: curAsks, wakes: [], fired: null, owner: ownerEmail, cost: 0, active: oneHourAgo, unread: false, outcomes: 0, deleted: null, recentOutcomes: 0 },
+  });
+  const treePayload = () => [{
+    id: 'w1', name: 'Ops', archived: false, owners: [ownerEmail], members: [], manage: true, mine: true,
+    agents: '', proposal: null, moved: [], reads: [], readers: [], grants: [],
+    series: [{
+      id: 's1', name: 'Recon', archived: false, single: false, owner: ownerEmail, ownerUnavailable: false,
+      epoch: 1, since: tenDaysAgo, consent: { by: ownerEmail, workspace: 'w1', logins: [], autonomous: false, at: tenDaysAgo },
+      scheduleRevision: '0', wakes: [], fired: null, notes: 0, noteNotices: [], requests: [],
+      instances: [buildDetail().summary],
+    }, {
+      id: 's2', name: 'CollabSeries', archived: false, single: false, owner: 'other@demo.test', ownerUnavailable: false,
+      epoch: 1, since: tenDaysAgo, consent: { by: 'other@demo.test', workspace: 'w1', logins: [], autonomous: false, at: tenDaysAgo },
+      scheduleRevision: '0', wakes: [], fired: null, notes: 0, noteNotices: [], requests: [],
+      instances: [{
+        id: 'i2', label: '2026-01', status: 'open', rev: 1, running: false, queued: false,
+        asks: [{ who: ownerEmail, kind: 'question', seq: 2, at: tenDaysAgo, excerpt: 'Named collab question' }],
+        wakes: [], fired: null, owner: 'other@demo.test', cost: 0, active: tenDaysAgo, unread: false, outcomes: 0, deleted: null, recentOutcomes: 0,
+      }],
+    }],
+  }];
+
+  const { page, customHandlers, pageErrors } = await openApp({ details: { i1: buildDetail() } });
+  try {
+    customHandlers.push(async (url, method, r) => {
+      if (url.pathname === '/api' && method === 'GET') {
+        await r.fulfill({ json: treePayload() });
+        return true;
+      }
+      if (url.pathname === '/api/instances/i1' && method === 'GET') {
+        await r.fulfill({ json: buildDetail() });
+        return true;
+      }
+      if (url.pathname === '/api/messages' && method === 'POST') {
+        const body = r.request().postDataJSON();
+        messagesPosted.push(body);
+        if (body.how === 'dismiss') {
+          const seq = Number(String(body.id).slice(1));
+          curAsks = curAsks.filter(a => a.seq !== seq);
+          log1.push({ seq: log1.length + 1, at: new Date().toISOString(), by: ownerEmail, op: 'dismiss', thread: `c${seq}`, on: seq, quiet: true });
+          await r.fulfill({ json: { ok: true, id: body.id, seq: log1.length } });
+          return true;
+        }
+        if (Array.isArray(body.dismissAsks)) {
+          const dismissed: any[] = [];
+          for (const pair of body.dismissAsks) {
+            const seq = Number(String(pair.id).slice(1));
+            curAsks = curAsks.filter(a => a.seq !== seq);
+            log1.push({ seq: log1.length + 1, at: new Date().toISOString(), by: ownerEmail, op: 'dismiss', thread: `c${seq}`, on: seq, quiet: true });
+            dismissed.push({ instance: pair.instance, id: pair.id, seq: log1.length });
+          }
+          await r.fulfill({ json: { dismissed, skipped: [] } });
+          return true;
+        }
+      }
+      return false;
+    });
+
+    await page.evaluate(() => (eval('refresh') as () => Promise<void>)());
+    await page.waitForSelector('#needs [data-act="ask-dismiss"]');
+
+    // 1. #needs strip and postHtml() both show inline Dismiss buttons for series owner
+    assert.equal(await page.locator('#needs [data-act="ask-dismiss"]').count(), 4);
+    assert.equal(await page.locator('#conv .post[data-seq="4"] .pa [data-act="ask-dismiss"]').count(), 1);
+
+    // 2. Open Waiting on you: Proposals (2, NO bulk dismiss!) vs Questions (3 total: 2 owned + 1 collaborator-named without Dismiss!)
+    await page.click('#tree [data-act="waiting"]');
+    await page.waitForSelector('#pv .wt-sub-propose');
+    assert.match(await page.locator('#pv .wt-sub-propose').innerText(), /Proposals \(2\)/);
+    assert.equal(await page.locator('#pv .wt-sub-propose button').count(), 0, 'Proposals NEVER have a bulk dismiss button');
+    assert.match(await page.locator('#pv .wt-sub-ask').innerText(), /Questions \(3\)/);
+    // Only 1 owned old question (>7d) qualifies for bulk dismiss — collaborator's 10d-old question in s2 MUST NOT be included!
+    assert.match(await page.locator('#pv [data-act="ask-dismiss-old"]').innerText(), /Dismiss old questions \(>7d\) \(1\)/);
+    assert.equal(await page.locator('#pv .wt-question[data-inst="i2"] [data-act="ask-dismiss"]').count(), 0, 'non-owner never sees Dismiss button');
+
+    // 3. Confirmed bulk dismiss old questions (>7d) sends ONLY owned c3
+    await page.click('#pv [data-act="ask-dismiss-old"]');
+    await page.waitForSelector('#ask[open]');
+    await page.click('#ask button[value="ok"]');
+    await page.waitForSelector('#ask', { state: 'hidden' });
+    assert.deepEqual(messagesPosted[0], { dismissAsks: [{ instance: 'i1', id: 'c3' }] });
+    assert.equal(await page.locator('#pv [data-act="ask-dismiss-old"]').count(), 0);
+    assert.equal(await page.locator('#pv .wt-proposal').count(), 2, 'proposals untouched by bulk question dismiss');
+
+    // 4. Per-item inline Dismiss on Proposal c2 inside Waiting on you posts quiet how:dismiss
+    await page.click('#pv .wt-proposal[data-seq="2"] [data-act="ask-dismiss"]');
+    await page.waitForFunction(() => document.querySelectorAll('#pv .wt-proposal').length === 1);
+    assert.deepEqual(messagesPosted[1], { instance: 'i1', id: 'c2', how: 'dismiss' });
+
+    // 5. Inline Dismiss in #conv post clears open reply draft & shows no spinner
+    await page.click('#pv [data-act="unpv"]');
+    await page.click('#conv .post[data-seq="4"] .pa [data-act="reply"]');
+    await page.fill('#conv .post[data-seq="4"] .reply textarea', 'Half typed reply');
+    await page.click('#conv .post[data-seq="4"] .pa [data-act="ask-dismiss"]');
+    await page.waitForSelector('#conv .thread[data-thread="c4"]:has-text("Dismissed")');
+    assert.deepEqual(messagesPosted[2], { instance: 'i1', id: 'c4', how: 'dismiss' });
+    assert.doesNotMatch(await page.locator('#conv .thread[data-thread="c4"]').innerText(), /picks it up next/);
 
     assert.deepEqual(pageErrors, []);
   } finally {

@@ -126,6 +126,13 @@ a { color: inherit; }
 .svc-meta { padding-top: 2px; font-size: 12px; }
 .svc-meta code { font: 11.5px var(--mono); }
 .vl > .wt-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 10px 0 4px; border-bottom: 1px solid var(--rule); }
+.vl > .wt-subhead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 10px 0 4px; border-bottom: 1px solid var(--rule); font-size: 12px; font-weight: 600; }
+.vl > .wt-subhead.wt-sub-propose { color: var(--propose); }
+.vl > .wt-subhead.wt-sub-ask { color: var(--red); }
+.wt-tag { display: inline-block; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; padding: 1px 5px; border-radius: var(--r1); margin-right: 4px; }
+.wt-tag.propose { color: var(--propose); background: var(--propose-bg); }
+.wt-tag.ask { color: var(--red); background: var(--red-bg); }
+.wt-excerpt { color: var(--ink-2); }
 .vl > .note-notice { display: flex; align-items: baseline; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--rule); }
 .vl > .note-notice > span { flex: 1; min-width: 0; }
 .note-notice > b, .needs > .note-notice > b { color: var(--ink-3); font-size: 12px; }
@@ -663,6 +670,8 @@ input[type=checkbox] { accent-color: var(--ink); }
 .post .pa .pa-btn.approve { border-color: var(--person); background: var(--person-bg); color: var(--person); font-weight: 600; }
 .post .pa .pa-btn.approve:not(:disabled):hover { background: var(--person); color: var(--on-fill); }
 .post .pa .pa-btn.reject:not(:disabled):hover { border-color: var(--red); background: var(--red-bg); color: var(--red); }
+.post .pa .pa-btn.dismiss { border-color: transparent; background: transparent; color: var(--ink-3); font-weight: 400; }
+.post .pa .pa-btn.dismiss:not(:disabled):hover { border-color: var(--rule); background: var(--hover); color: var(--ink); }
 .post .pa .pa-btn:disabled { opacity: .45; cursor: default; }
 .post .reply:not([hidden]) { margin-top: 8px; display: grid; gap: 6px; padding-top: 6px; border-top: 1px solid var(--rule); }
 a.more, a.up { display: inline-block; font-size: 12px; color: var(--person); font-weight: 500; cursor: pointer; margin-top: 5px; text-decoration: none; }

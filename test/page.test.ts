@@ -3203,7 +3203,7 @@ test('Waiting on you ignores series notes, separates red actionable count from l
     assert.equal(await writer.locator('.row.waits .q').count(), 0, 'FYIs alone never show a red actionable badge');
     assert.equal((await writer.locator('.row.waits .fyi').innerText()).trim(), '3');
 
-    // 2. Add actionable rows: asks on 1 instance + 1 request = 2 actionable rows, alongside 3 FYIs
+    // 2. Add actionable rows: 1 question + 1 proposal + 1 request = 3 actionable rows, alongside 3 FYIs
     await writer.evaluate(([s2, i1, email]) => {
       const s = tree.flatMap(w => w.series).find(x => x.id === s2);
       const inst = tree.flatMap(w => w.series).flatMap(x => x.instances).find(x => x.id === i1);
@@ -3212,7 +3212,7 @@ test('Waiting on you ignores series notes, separates red actionable count from l
       me.role = 'admin';
       renderSide();
     }, [s2, i1, noteWriter]);
-    assert.equal((await writer.locator('.row.waits .q').innerText()).trim(), '2', 'red badge counts actionable rows, never FYIs');
+    assert.equal((await writer.locator('.row.waits .q').innerText()).trim(), '3', 'red badge counts actionable rows, never FYIs');
     assert.equal((await writer.locator('.row.waits .fyi').innerText()).trim(), '· 3', 'FYIs show separately in muted style');
     await writer.evaluate(([s2, i1]) => {
       const s = tree.flatMap(w => w.series).find(x => x.id === s2);

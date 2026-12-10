@@ -599,6 +599,7 @@ async function fetchInstance(path, signal, useDelta = false) {
             waiting: delta.waiting,
             decidableProposals: delta.decidableProposals,
             answerableAsks: delta.answerableAsks,
+            dismissibleAsks: delta.dismissibleAsks ?? [],
             noteStates: delta.noteStates,
             noteNotices: delta.noteNotices,
             held: delta.held,
@@ -1280,6 +1281,7 @@ function logText(e) {
 }
 
 const canDecideProposal = e => !!data.decidableProposals?.includes(e.seq);
+const canDismissAsk = e => editable() && !!data.dismissibleAsks?.includes(e.seq);
 
 // Threads and expired logins that need you, with nonblocking note notices alongside.
 function renderNeeds() {
@@ -1287,10 +1289,11 @@ function renderNeeds() {
   put($('#draining'), me.draining == null ? '' : `An update is waiting for ${plural(me.draining, 'run')} to finish; new runs start after it.`);
   const held = data?.owner.by === me.email ? (data.held ?? []).map(l => lastExpired(l, me.email)).filter(Boolean) : [];
   const act = (e, mode, name) => `<button class="btn ${mode === 'reply' ? 'reply-to' : ''}" data-act="reply" data-mode="${mode}" data-seq="${e.seq}">${name}</button>`;
+  const dismissBtn = e => canDismissAsk(e) ? `<button class="quiet" data-act="ask-dismiss" data-instance="${esc(cur.i.id)}" data-seq="${e.seq}" title="Quietly drop this without starting a run">Dismiss</button>` : '';
   const h = (data ? data.waiting.filter(w => w.who === me.email).map(w => logAt(w.seq)).filter(Boolean) : []).map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(firstLine(e.text))}</span>`
     + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
       : e.ask === 'proposal' || e.ask === true ? (canDecideProposal(e) ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`)
-      : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + '</div>').join('')
+      : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + dismissBtn(e) + '</div>').join('')
     + (data?.noteNotices ?? []).map(n => noteNoticeHtml(cur.s, n)).join('')
     + (cur?.s ? ownershipHtml(cur.w, cur.s) : '')
     + held.map(e => `<div><b>Login</b><span>${e.login === 'openrouter' ? 'Your OpenRouter key is out of credits' : `Your ${esc(e.name)} login has expired`}: ${willAutoResume(e) ? 'this instance resumes automatically once you save a new one' : 'sign in again, then comment or wake this instance to resume'}</span>${signInHtml(e.login, e.name, 'needs')}</div>`).join('');
@@ -1680,7 +1683,7 @@ function threadsOf() {
   }
   for (const t of out.values()) Object.assign(t, {
     waits: t.posts.find(p => p.waits)?.waits ?? null,
-    pending: open && t.last.op !== 'resolve' && ['runner', 'answer'].includes(data.standing[t.last.seq]),
+    pending: open && !['resolve', 'dismiss'].includes(t.last.op) && ['runner', 'answer'].includes(data.standing[t.last.seq]),
   });
   return [...out.values()];
 }
@@ -1914,12 +1917,14 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
   if (folds[p.seq] === end(p)) return `<div class="post folded ${kind} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"><button class="fold" data-act="fold" data-seq="${p.seq}" title="Expand">\u25B8</button>${head}${timeHtml(p.at)}${chip}</span> ${esc(firstLine(p.text))}${kids.length ? `<span class="tm"> \u00b7 ${all(p.seq)} more</span>` : ''}</div>`;
   const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' && ownsInst() ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
   const canReply = open && p.op === 'comment' && !proposal && canAnswerAsk(p);
+  const canDismiss = open && p.op === 'comment' && canDismissAsk(p) && !p.withdrawn;
   let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
     + `<div class="pb ${agentMd ? 'say ' : ''}${long ? 'long' : ''}${tablePreview ? ' table-preview' : ''}">${p.see ? esc(p.text) : crefs(agentMd ? md(bodyText) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (proposal && p.execpolicy ? execPolicyScopeHtml(p.execpolicy) : '')
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
-  if (p.op === 'comment' && (canReply || decides)) h += `<div class="pa">${canReply ? `<button class="pa-btn reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
-    + `${decides ? `<button class="pa-btn approve" data-act="reply" data-mode="approve" data-seq="${p.seq}">Approve\u2026</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}">Reject\u2026</button>` : ''}</div>`;
+  if (p.op === 'comment' && (canReply || decides || canDismiss)) h += `<div class="pa">${canReply ? `<button class="pa-btn reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
+    + `${decides ? `<button class="pa-btn approve" data-act="reply" data-mode="approve" data-seq="${p.seq}">Approve\u2026</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}">Reject\u2026</button>` : ''}`
+    + `${canDismiss ? `<button class="pa-btn dismiss" data-act="ask-dismiss" data-instance="${esc(cur.i.id)}" data-seq="${p.seq}" title="Quietly drop this without starting a run">Dismiss</button>` : ''}</div>`;
   if (canReply) h += box('reply', '', 'Reply', `<button class="btn" data-act="reply-post" data-seq="${p.seq}">Reply</button>`);
   if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve" data-seq="${p.seq}"${off}>Approve</button>`)
     + box('reject', '', 'What is missing or should change, if you like', `<button class="btn" data-act="reject" data-seq="${p.seq}">Reject</button>`);
@@ -2967,6 +2972,7 @@ function noteNoticeHtml(s, n) {
 }
 
 const ASK_KINDS = new Set(['question', 'proposal', 'ask', 'note']);
+const OLD_QUESTION_MS = 7 * 86400e3;
 // Lightweight counter for renderSide(): exact same counts as waiting(), with zero HTML/date/URL formatting.
 function waitingCounts() {
   let work = expired.length, admin = 0, fyi = 0;
@@ -2980,7 +2986,7 @@ function waitingCounts() {
       if (w.manage && s.ownerUnavailable) admin++;
       if (s.owner === me.email) work += s.requests.length;
       for (const i of s.instances) {
-        if (i.asks.some(a => a.who === me.email && ASK_KINDS.has(a.kind))) work++;
+        for (const a of i.asks) if (a.who === me.email && ASK_KINDS.has(a.kind)) work++;
         if (i.recentOutcomes && i.owner === me.email) work++;
       }
     }
@@ -2992,10 +2998,13 @@ function waitingCounts() {
   return { count: actionable + fyi, actionable, fyi };
 }
 
-// Asks and other actions (grouped into Your work vs Admin requests when both exist), followed by nonblocking note notices.
+// Asks (split into Proposals vs Questions with quiet inline Dismiss, plus >7d bulk dismiss for Questions only) and other actions,
+// grouped into Your work vs Admin requests when both exist, followed by nonblocking note notices.
 function waiting() {
-  const work = [], admin = [];
-  const at = (w, s, i) => `<a href="#/${i?.id ?? w.id}">${esc(w.name)}${s.single ? '' : ' · ' + esc(s.name)}${i ? ' · ' + esc(i.label) : ''}</a>`;
+  const proposalRows = [], questionRows = [], otherWork = [], admin = [];
+  let oldQuestionCount = 0;
+  const nowMs = Date.now();
+  const at = (w, s, i, seq) => `<a href="#/${i ? `${i.id}${seq ? `/c${seq}` : ''}` : w.id}">${esc(w.name)}${s.single ? '' : ' · ' + esc(s.name)}${i ? ' · ' + esc(i.label) : ''}</a>`;
   for (const { proposal: p } of tree.filter(w => !w.archived && w.manage && w.proposal?.into === w.id)) {
     admin.push(`<div class="wt wt-row"><span class="wt-body">${person(p.by)} proposes ${proposalText(p)}${wtTime(p.at)}</span> `
       + `<span class="wt-acts"><button class="btn" data-act="accept" data-id="${p.id}">Accept…</button> <button class="btn" data-act="proposal-drop" data-id="${p.id}">Decline</button></span></div>`);
@@ -3005,12 +3014,26 @@ function waiting() {
     for (const n of s.noteNotices ?? []) (n.kind === 'settled' ? settledNotices : openNotices).push(noteNoticeHtml(s, n));
     if (w.manage && s.ownerUnavailable) admin.push(ownershipHtml(w, s, sAct(s) || s.since));
     for (const i of s.instances) {
-      const n = ['question', 'proposal', 'ask', 'note'].map(k => [k, i.asks.filter(a => a.who === me.email && a.kind === k).length]).filter(([, c]) => c);
-      if (n.length) work.push(`<div class="wt">${at(w, s, i)}: ${n.map(([k, c]) => plural(c, k)).join(', ')} for you${wtTime(i.active)}</div>`);
-      if (i.recentOutcomes && i.owner === me.email) work.push(`<div class="wt">${at(w, s, i)}: ${i.recentOutcomes} outcome${i.recentOutcomes > 1 ? 's' : ''} recorded${wtTime(i.active)}</div>`);
+      for (const a of i.asks) {
+        if (a.who !== me.email || !ASK_KINDS.has(a.kind)) continue;
+        const whenAt = a.at ?? i.active;
+        const canDis = s.owner === me.email && i.status === 'open' && Number.isInteger(a.seq) && a.seq > 0;
+        const actBtn = canDis ? ` <span class="wt-acts"><button class="quiet" data-act="ask-dismiss" data-instance="${esc(i.id)}" data-seq="${a.seq}" title="Quietly drop this without starting a run">Dismiss</button></span>` : '';
+        const excerpt = a.excerpt ? `: <span class="wt-excerpt">${esc(a.excerpt)}</span>` : '';
+        if (a.kind === 'proposal' || a.kind === 'ask') {
+          const label = a.kind === 'proposal' ? 'Proposal' : 'Ask';
+          proposalRows.push(`<div class="wt wt-row wt-proposal" data-inst="${esc(i.id)}"${a.seq ? ` data-seq="${a.seq}"` : ''}><span class="wt-body"><b class="wt-tag propose">${label}</b> ${at(w, s, i, a.seq)}${excerpt || `: ${label.toLowerCase()} for you`}${wtTime(whenAt)}</span>${actBtn}</div>`);
+        } else if (a.kind === 'question') {
+          if (canDis && a.at && (nowMs - Date.parse(a.at)) >= OLD_QUESTION_MS) oldQuestionCount++;
+          questionRows.push(`<div class="wt wt-row wt-question" data-inst="${esc(i.id)}"${a.seq ? ` data-seq="${a.seq}"` : ''}><span class="wt-body"><b class="wt-tag ask">Question</b> ${at(w, s, i, a.seq)}${excerpt || ': question for you'}${wtTime(whenAt)}</span>${actBtn}</div>`);
+        } else {
+          otherWork.push(`<div class="wt">${at(w, s, i, a.seq)}${excerpt || ': reply for you'}${wtTime(whenAt)}</div>`);
+        }
+      }
+      if (i.recentOutcomes && i.owner === me.email) otherWork.push(`<div class="wt">${at(w, s, i)}: ${i.recentOutcomes} outcome${i.recentOutcomes > 1 ? 's' : ''} recorded${wtTime(i.active)}</div>`);
     }
     for (const r of s.requests.filter(() => s.owner === me.email)) {
-      work.push(`<div class="wt wt-row"><span class="wt-body">${at(w, s)}${wtTime(r.at)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span> `
+      otherWork.push(`<div class="wt wt-row"><span class="wt-body">${at(w, s)}${wtTime(r.at)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span> `
         + `<span class="wt-acts"><button class="btn" data-act="req-start" data-ws="${esc(w.id)}" data-id="${esc(r.id)}">${r.target ? 'Wake' : 'Start'}</button> <button class="quiet" data-act="req-drop" data-id="${esc(r.id)}">Dismiss</button></span></div>`);
     }
   }
@@ -3030,10 +3053,16 @@ function waiting() {
         + `<span class="wt-acts"><button class="btn" data-act="webreq-endorse" data-id="${esc(r.id)}">Endorse\u2026</button> <button class="btn" data-act="webreq-decline" data-id="${esc(r.id)}">Decline</button></span></div>`);
     }
   }
-  work.push(...expired.map(l => `<div class="wt wt-row"><span class="wt-body">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}.</span> <span class="wt-acts">${signInHtml(l.id, l.name, 'waiting')}</span></div>`));
-  const actionable = work.length + admin.length, fyi = openNotices.length + settledNotices.length;
-  const both = work.length > 0 && admin.length > 0;
-  const bodyHtml = (work.length ? (both ? '<h3 class="wt-section">Your work</h3>' : '') + work.join('') : '')
+  otherWork.push(...expired.map(l => `<div class="wt wt-row"><span class="wt-body">Your ${l.kind === 'key' ? 'OpenRouter key is out of credits' : `${esc(l.name)} login has expired`}.</span> <span class="wt-acts">${signInHtml(l.id, l.name, 'waiting')}</span></div>`));
+  const workCount = proposalRows.length + questionRows.length + otherWork.length;
+  const actionable = workCount + admin.length, fyi = openNotices.length + settledNotices.length;
+  const both = workCount > 0 && admin.length > 0;
+  const proposalsHtml = proposalRows.length
+    ? `<div class="wt-subhead wt-sub-propose"><span>Proposals (${proposalRows.length})</span></div>` + proposalRows.join('') : '';
+  const questionsHtml = questionRows.length
+    ? `<div class="wt-subhead wt-sub-ask"><span>Questions (${questionRows.length})</span>${oldQuestionCount ? `<button class="quiet" data-act="ask-dismiss-old">Dismiss old questions (&gt;7d) (${oldQuestionCount})</button>` : ''}</div>` + questionRows.join('') : '';
+  const workHtml = proposalsHtml + questionsHtml + otherWork.join('');
+  const bodyHtml = (workCount ? (both ? '<h3 class="wt-section">Your work</h3>' : '') + workHtml : '')
     + (admin.length ? (both ? '<h3 class="wt-section">Admin requests</h3>' : '') + admin.join('') : '');
   const settledHtml = settledNotices.length ? `<div class="wt-head"><span class="sub">Settled notes (${settledNotices.length})</span><button class="quiet" data-act="note-dismiss-all">Dismiss all</button></div>` + settledNotices.join('') : '';
   return { html: bodyHtml + openNotices.join('') + settledHtml, count: actionable + fyi, actionable, fyi };
@@ -3416,6 +3445,59 @@ async function onAct(act, el) {
   if (act === 'note-dismiss-all') {
     await writeMessage({ dismissAll: 'settled' });
     await refresh();
+  }
+  if (act === 'ask-dismiss') {
+    const instance = el.dataset.instance, seq = +el.dataset.seq;
+    if (!instance || !seq) return;
+    const postEl = el.closest('.post');
+    const siblings = postEl ? [...postEl.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .reply [data-act=reply-post], :scope > .pa [data-act=reply], :scope > .pa [data-act=ask-dismiss]')] : [el];
+    const prevDisabled = new Map(siblings.map(b => [b, b.disabled]));
+    for (const b of siblings) b.disabled = true;
+    try {
+      await withBusyLabel(el, 'Dismissing\u2026', async () => {
+        await writeMessage({ instance, id: `c${seq}`, how: 'dismiss' });
+        if (cur?.i?.id === instance) {
+          const openPost = postEl ?? $(`#conv .post[data-seq="${seq}"]`);
+          if (openPost) for (const t of openPost.querySelectorAll(':scope > .reply textarea')) t.value = '';
+          draft.replying.delete(seq);
+          delete draft.kept[`${seq}:reply`];
+          delete draft.kept[`${seq}:approve`];
+          delete draft.kept[`${seq}:reject`];
+          await refreshCurrent(instPath());
+          if (pv?.settings?.kind === 'waiting') renderPv();
+        } else {
+          await refresh();
+        }
+      });
+    } finally {
+      for (const b of siblings) b.disabled = prevDisabled.get(b) ?? false;
+    }
+  }
+  if (act === 'ask-dismiss-old') {
+    const nowMs = Date.now(), pairs = [], insts = new Set();
+    for (const w of tree) if (!w.archived) for (const s of w.series) if (!s.archived && s.owner === me.email) {
+      for (const i of s.instances) if (i.status === 'open') {
+        for (const a of i.asks) {
+          if (a.who === me.email && a.kind === 'question' && a.seq && a.at && (nowMs - Date.parse(a.at)) >= OLD_QUESTION_MS) {
+            pairs.push({ instance: i.id, id: `c${a.seq}` });
+            insts.add(i.id);
+          }
+        }
+      }
+    }
+    if (!pairs.length) return;
+    const batch = pairs.slice(0, 100);
+    const extra = pairs.length > 100 ? ` (first 100 of ${pairs.length})` : '';
+    await ask({
+      title: 'Dismiss old questions?',
+      text: `Quietly dismiss ${plural(batch.length, 'question')}${extra} older than 7 days across ${plural(insts.size, 'instance')}? Proposals are never bulk-dismissed, and no runs will start.`,
+      ok: 'Dismiss',
+      busyLabel: 'Dismissing\u2026',
+      act: async () => {
+        await writeMessage({ dismissAsks: batch });
+        await refresh();
+      },
+    });
   }
   if (act === 'note-post') {
     const p = pv, { id } = p.settings, text = $('#notetext').value.trim(), files = [];
