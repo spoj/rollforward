@@ -459,4 +459,14 @@ test('reader floor validates, projects, and resolves op: dismiss and tolerates o
   openStore(root, undefined, true);
   const reloaded = instance(inst.id);
   assert.equal(reloaded.log.filter(e => e.op === 'dismiss').length, 2);
+
+  // Historical op: abandon also answers prior asks and floors waitsOn so legacy abandoned instances never resurrect asks.
+  const abandonedLog = [
+    { seq: 1, at: '2026-08-01T00:00:00.000Z', by, op: 'create' },
+    { seq: 2, at: '2026-08-01T00:01:00.000Z', by: 'agent', op: 'comment', thread: 'c2', text: 'Need info?', ask: 'question', run: 1, authorityOwner: by, authorityEpoch: 1 },
+    { seq: 3, at: '2026-08-01T00:02:00.000Z', by: 'colleague@demo.test', op: 'comment', thread: 'c2', parent: 2, text: 'Reply' },
+    { seq: 4, at: '2026-08-01T00:03:00.000Z', by, op: 'abandon' },
+  ];
+  assert.equal(answered(abandonedLog, abandonedLog[1], abandonedLog.length, by), true);
+  assert.deepEqual(waitsOn({ log: abandonedLog, copied: 0 }, by, 0, 0, { epoch: 1, workspace: 'w' }), []);
 });

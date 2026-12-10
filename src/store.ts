@@ -883,7 +883,7 @@ export async function renameInstance(inst: Instance, label: string, opts?: { int
   changes.emit('change', inst.id);
 }
 
-export const NEWS_OPS = new Set(['done', 'comment', 'signoff', 'reject', 'dismiss', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move']);
+export const NEWS_OPS = new Set(['done', 'comment', 'signoff', 'reject', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move']);
 const ASK_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'resolve', 'close', 'abandon', 'dismiss', 'done', 'run', 'authority', 'duplicate', 'create', 'upload', 'attach', 'react', 'rename', 'interrupt', 'promote', 'delete']);
 const CONV_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'resolve', 'close', 'abandon', 'dismiss', 'run', 'authority', 'duplicate', 'delete']);
 const OUTCOME_OPS = new Set(['outcome', 'correction', 'abandon', 'duplicate', 'delete']);
@@ -909,6 +909,7 @@ export class Instance {
   private _estimated = false;
   private _acted = new Set<string>();
   private _news: Entry[] = [];
+  private _activeAt = '';
 
   constructor(id: string, dir: string, state?: { doc: Doc; log: Entry[] }) {
     this.id = id;
@@ -937,6 +938,7 @@ export class Instance {
     }
     if (e.by !== 'server' && e.by !== 'agent') this._acted.add(e.by);
     if (NEWS_OPS.has(e.op)) this._news.push(e);
+    if (e.op !== 'dismiss' || !this._activeAt) this._activeAt = e.at;
   }
 
   private syncStats() {
@@ -948,6 +950,7 @@ export class Instance {
       this._estimated = false;
       this._acted.clear();
       this._news.length = 0;
+      this._activeAt = '';
       this._askRev++;
       this._convRev++;
       this._outcomeRev++;
@@ -962,6 +965,7 @@ export class Instance {
   get costEstimated(): boolean { this.syncStats(); return this._estimated; }
   get actedPeople(): ReadonlySet<string> { this.syncStats(); return this._acted; }
   get newsEntries(): readonly Entry[] { this.syncStats(); return this._news; }
+  get activeAt(): string { this.syncStats(); return this._activeAt || this.log.at(-1)?.at || ''; }
 
   syncLog() { this.projection.sync(); }
   markLogClean() { this.projection.markClean(); }

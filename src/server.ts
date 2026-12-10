@@ -32,7 +32,7 @@ import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
 import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './monitor.ts';
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
-import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, isPerson, logIndex, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
+import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, dismissible, isPerson, logIndex, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, notesDir } from './message-store.ts';
 import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stepWeeklyLabel, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
 
@@ -319,7 +319,15 @@ function guard(before: string[], after: string[], force: unknown) {
 }
 
 // The cached sidebar projection also depends on series authority, including consent additions that keep the same epoch.
-const kept = new WeakMap<Instance, { key: string; asks: { who: string; kind: string }[]; owner: string; outcomes: number; otherOutcomes: string[] }>();
+const kept = new WeakMap<Instance, { key: string; asks: { who: string; kind: string; seq: number; at: string; excerpt: string }[]; owner: string; outcomes: number; otherOutcomes: string[] }>();
+function askExcerpt(text: unknown): string {
+  const line = String(text ?? '').split(/\r?\n/).find(l => l.trim())?.trim() ?? '';
+  if (line.length <= 140) return line;
+  let end = 140;
+  const c = line.charCodeAt(end - 1);
+  if (c >= 0xd800 && c <= 0xdbff) end--;
+  return line.slice(0, end) + '\u2026';
+}
 function owner(inst: Instance, t?: Tree, settings?: SeriesSettings, us = usersView()) {
   const s = settings ?? seriesSettings(inst.series()), r = ownerOf(inst, t, s), offers = logins(r.by).flatMap(l => l.offers);
   return { ...r, name: us[r.by]?.name ?? r.by, since: s.since, ticked: r.logins.map(id => offers.find(o => o.id === id)?.name ?? id) };
@@ -337,7 +345,7 @@ function names(me: Me) {
 
 // What makes an instance new to a person, when someone else or the agent did it: a run's end, a comment, an approval, a rejection, a
 // withdrawal, an upload, an assign, a close, a deletion, or a move to another workspace that someone else accepted.
-const NEWS = ['done', 'comment', 'signoff', 'reject', 'dismiss', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move'];
+const NEWS = ['done', 'comment', 'signoff', 'reject', 'withdraw', 'upload', 'takeover', 'assign', 'authority', 'close', 'abandon', 'delete', 'move'];
 
 // What an instance's runs cost, since its latest duplication, a deleted one's as its deletion kept it.
 const costOf = (i: Instance) => +i.log.slice(i.log.findLastIndex(e => e.op === 'duplicate') + 1).reduce((t, e) => t + (['done', 'delete'].includes(e.op) ? e.cost as number : 0), 0).toFixed(6);
@@ -372,7 +380,13 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), setti
     const out = i.outcomes();
     k = {
       key,
-      asks: waits(i, workspace, settings).map(({ who, e }) => ({ who, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note' })),
+      asks: waits(i, workspace, settings).map(({ who, e }) => ({
+        who,
+        kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note',
+        seq: e.seq,
+        at: e.at,
+        excerpt: askExcerpt(e.text),
+      })),
       owner: by,
       outcomes: out.length,
       otherOutcomes: out.filter(e => e.by !== by && e.by !== 'server' && i.log[e.seq - 1]?.op !== 'abandon').map(e => e.at),
@@ -381,9 +395,10 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), setti
   }
   const cost = freshPass ? costOf(i) : i.totalCost;
   const estimated = freshPass ? estimatedOf(i) : i.costEstimated;
+  const activeAt = freshPass ? (i.log.findLast(e => e.op !== 'dismiss') ?? last)!.at : i.activeAt;
   return {
     id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.get(i.seriesId)?.inst === i, queued: !!queued(i),
-    asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost, ...(estimated && { estimated: true }), created: i.log[0].at, active: last!.at,
+    asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost, ...(estimated && { estimated: true }), created: i.log[0].at, active: activeAt,
     unread, outcomes: k.outcomes,
     // A deleted instance's hole: who deleted it, and when.
     deleted: i.hole ? { by: i.log[0].by, at: i.log[0].at } : null,
@@ -1598,6 +1613,64 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       }
       return send(res, 200, { dismissed });
     }
+    if (unified && payload.dismissAsks !== undefined) {
+      if (run) throw new HttpError(403, 'runs cannot dismiss asks');
+      if (Object.keys(payload).some(k => !['dismissAsks', 'text', 'quiet'].includes(k)))
+        throw new HttpError(400, 'dismissAsks takes only dismissAsks and optional text');
+      if (payload.quiet !== undefined && typeof payload.quiet !== 'boolean') throw new HttpError(400, 'quiet must be a boolean');
+      if (payload.quiet === false) throw new HttpError(400, 'dismiss is always quiet');
+      if (payload.text !== undefined && typeof payload.text !== 'string') throw new HttpError(400, 'text must be a string');
+      if (!Array.isArray(payload.dismissAsks) || payload.dismissAsks.length < 1 || payload.dismissAsks.length > 100)
+        throw new HttpError(400, 'dismissAsks takes 1 to 100 { instance, id } entries');
+      const pairs: { instance: string; id: string }[] = [];
+      for (const item of payload.dismissAsks) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)
+          || Object.keys(item).some(k => k !== 'instance' && k !== 'id')
+          || typeof item.instance !== 'string' || !/^[\w-]+$/.test(item.instance)
+          || typeof item.id !== 'string' || !/^c[1-9]\d*$/.test(item.id)) {
+          throw new HttpError(400, 'each dismissAsks item must be { instance, id: "cN" }');
+        }
+        pairs.push({ instance: item.instance, id: item.id });
+      }
+      const note = typeof payload.text === 'string' ? payload.text.trim() : '';
+      const by = me.email;
+      const dismissed: { instance: string; id: string; seq: number }[] = [];
+      const skipped: { instance: string; id: string; reason: string }[] = [];
+      for (const pair of pairs) {
+        let instObj: Instance | undefined;
+        try { instObj = instance(pair.instance); } catch { instObj = undefined; }
+        const preTree = instObj ? tree() : undefined;
+        const preS = instObj && preTree ? preTree.series[instObj.seriesId] : undefined;
+        const preW = preS && preTree ? preTree.workspaces[preS.workspace] : undefined;
+        if (!instObj || !preS || !preW || !canSee(me, preW)) {
+          skipped.push({ instance: pair.instance, id: pair.id, reason: 'not dismissible' });
+          continue;
+        }
+        const did = await inOrder(instObj.id, async () => {
+          const freshMe = recheckRequest(req, true)!;
+          const liveTree = tree(), liveS = liveTree.series[instObj!.seriesId], liveW = liveS && liveTree.workspaces[liveS.workspace];
+          if (!liveS || !liveW || !canSee(freshMe, liveW) || liveW.archived || liveS.archived
+            || instObj!.hole || instObj!.doc.status !== 'open' || instObj!.closing) return null;
+          const settings = seriesSettings(instObj!.series());
+          if (!settings.owner || settings.owner !== by) return null;
+          const target = commentAt(instObj!.log, pair.id);
+          const current = { by: settings.owner, epoch: settings.epoch, workspace: liveS.workspace };
+          if (!target || !dismissible(instObj!, target, by, current)) return null;
+          const settlesNote = Boolean(target.noteFor && typeof settings.epoch === 'number' && target.noteEpoch === settings.epoch);
+          const entry = instObj!.append(by, 'dismiss', {
+            thread: target.thread,
+            on: target.seq,
+            quiet: true,
+            ...(note && { text: note }),
+            ...(settlesNote && { noteDecision: true, noteFor: target.noteFor }),
+          });
+          return entry.seq;
+        });
+        if (did !== null) dismissed.push({ instance: pair.instance, id: pair.id, seq: did });
+        else skipped.push({ instance: pair.instance, id: pair.id, reason: 'not dismissible' });
+      }
+      return send(res, 200, { dismissed, skipped });
+    }
     const inst = payload.instance, sid = payload.series;
     if ((inst === undefined) === (sid === undefined) || typeof (inst ?? sid) !== 'string' || !/^[\w-]+$/.test(inst ?? sid))
       throw new HttpError(400, 'name exactly one instance or series id');
@@ -1608,12 +1681,20 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       other = payload.id;
       if (typeof other !== 'string' || !/^[cn][1-9]\d*$/.test(other)) throw new HttpError(400, 'name a comment cN or a note nN');
       if (other[0] === 'c' && inst === undefined) throw new HttpError(400, 'cN needs its instance');
-      if (dismiss !== undefined ? (how !== undefined || !['open', 'settled'].includes(dismiss)) : !['approve', 'reject', 'taken', 'aside', 'withdrawn'].includes(how))
+      if (dismiss !== undefined ? (how !== undefined || !['open', 'settled'].includes(dismiss)) : !['approve', 'reject', 'dismiss', 'taken', 'aside', 'withdrawn'].includes(how))
         throw new HttpError(400, 'invalid message decision');
-      if (['approve', 'reject', 'withdrawn'].includes(how)) {
-        if (other[0] !== 'c') throw new HttpError(400, 'only a question or proposal can be decided or withdrawn');
-        if (how === 'withdrawn' ? run?.inst.id !== inst : !!run) throw new HttpError(403, 'a run withdraws its own asks; people approve or reject');
-        action = how === 'approve' ? 'signoff' : how === 'withdrawn' ? 'withdraw' : 'reject';
+      if (['approve', 'reject', 'dismiss', 'withdrawn'].includes(how)) {
+        if (other[0] !== 'c') throw new HttpError(400, 'only a question or proposal can be decided, dismissed, or withdrawn');
+        if (how === 'dismiss') {
+          if (run) throw new HttpError(403, 'runs cannot dismiss asks; use rf settle cN withdrawn TEXT');
+          if (payload.quiet !== undefined && typeof payload.quiet !== 'boolean') throw new HttpError(400, 'quiet must be a boolean');
+          if (payload.quiet === false) throw new HttpError(400, 'dismiss is always quiet');
+          if (payload.files !== undefined) throw new HttpError(400, 'dismiss takes no files');
+          if (payload.text !== undefined && typeof payload.text !== 'string') throw new HttpError(400, 'text must be a string');
+        } else if (how === 'withdrawn' ? run?.inst.id !== inst : !!run) {
+          throw new HttpError(403, 'a run withdraws its own asks; people approve or reject');
+        }
+        action = how === 'approve' ? 'signoff' : how === 'withdrawn' ? 'withdraw' : how === 'dismiss' ? 'dismiss' : 'reject';
         payload.thread = other;
       } else {
         if (other[0] === 'n') throw new HttpError(400, 'series notes are a chronological log and cannot be settled');
@@ -2400,6 +2481,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         ? inst.log.filter(e => decidable(inst, e, by, current, discussion.notes)).map(e => e.seq) : [],
       answerableAsks: openNow && who.by && by !== who.by
         ? inst.log.filter(e => e.ask === 'question' && askWaitsOn(inst.log, inst.copied, e, current) === by).map(e => e.seq) : [],
+      dismissibleAsks: openNow && who.by && by === who.by
+        ? inst.log.filter(e => dismissible(inst, e, by, current)).map(e => e.seq) : [],
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
       noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(on, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
       held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by, true, liveTree, settings, us)),
@@ -2462,7 +2545,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           const e = inst.log[k];
           if (e.op === 'corrected' || e.op === 'said') continue;
           if (e.seq > newSeen) break;
-          if ((e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject', 'dismiss'].includes(e.op) && (isPerson(e) || !!e.note))) && !stOf(e)) {
+          if ((e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note))) && !stOf(e)) {
             return send(res, 200, { reset: true });
           }
         }
@@ -2495,6 +2578,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         ? inst.log.filter(e => decidable(inst, e, by, current, discussion.notes)).map(e => e.seq) : [],
       answerableAsks: openNow && who.by && by !== who.by
         ? inst.log.filter(e => e.ask === 'question' && askWaitsOn(inst.log, inst.copied, e, current) === by).map(e => e.seq) : [],
+      dismissibleAsks: openNow && who.by && by === who.by
+        ? inst.log.filter(e => dismissible(inst, e, by, current)).map(e => e.seq) : [],
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
       noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(on, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
       held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by, true, liveTree, settings, us)),
@@ -2632,7 +2717,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     inst.append(by, 'react', { ...(on !== undefined && { on }), up });
     return send(res, 200, 'ok');
   }
-  if (!['attach', 'upload', 'comment', 'commit', 'signoff', 'reject', 'withdraw', 'interrupt', 'close'].includes(action ?? ''))
+  if (!['attach', 'upload', 'comment', 'commit', 'signoff', 'reject', 'dismiss', 'withdraw', 'interrupt', 'close'].includes(action ?? '') || (action === 'dismiss' && !unified))
     throw new HttpError(404, `no action ${action}`);
   if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
   // A quiet act, by quiet in its body or, for an upload, in its query, starts nothing: its entry says so, and its next run reads it.
@@ -2775,12 +2860,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const hash = await commit(inst.id, AGENT, message);
     inst.append('agent', 'commit', { run: run.n, message, commit: hash });
     return send(res, 200, `committed ${hash}`);
-  } else if (['signoff', 'reject', 'withdraw', 'interrupt', 'close'].includes(action)) {
+  } else if (['signoff', 'reject', 'dismiss', 'withdraw', 'interrupt', 'close'].includes(action)) {
     const out = await inOrder(inst.id, async () => {
       const recheck = () => {
         recheckRequest(req);
         if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
         const { ws, who } = mustUnarchived(by, inst.seriesId, me, !!run);
+        if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
         if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
         const cur = active.get(inst.seriesId);
         return { ws, who, mine: cur?.inst === inst ? cur : undefined };
@@ -2792,6 +2878,36 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (action === 'close' && !isRetiring(inst.id) && hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
       }
       const { thread, text, approved } = payload;
+      if (action === 'dismiss') {
+        const target = commentAt(inst.log, thread);
+        const askTarget = target?.by === 'agent' && target.ask ? target : undefined;
+        if (!askTarget) throw new HttpError(409, `${thread} is no question or proposal of the agent's`);
+        const liveTree = tree(), s = seriesSettings(inst.series()), workspace = liveTree.series[inst.seriesId].workspace;
+        if (!s.owner) throw new HttpError(403, `${noOwnerHint(liveTree.workspaces[workspace])}; leave feedback or requests in Series Notes`);
+        if (by !== s.owner) throw new HttpError(403, `only the series owner, ${s.owner}, can dismiss asks`);
+        const current = { by: s.owner, epoch: s.epoch, workspace };
+        if (!dismissible(inst, askTarget, by, current)) {
+          if (askTarget.seq <= inst.copied) throw new HttpError(409, `${thread} is from before this instance was copied`);
+          if (!currentMessage(inst.log, askTarget, current)) throw new HttpError(409, `${thread} is from an earlier series authority`);
+          if (inst.log.some(e => e.op === 'withdraw' && e.on === askTarget.seq)) throw new HttpError(409, `the agent withdrew ${thread}`);
+          const decided = inst.log.find(e => e.on === askTarget.seq && (e.op === 'signoff' || e.op === 'reject' || e.op === 'dismiss'));
+          if (decided) throw new HttpError(409, `${thread} was ${decided.op === 'signoff' ? 'approved' : decided.op === 'dismiss' ? 'dismissed' : 'rejected'} already, by ${decided.by}`);
+          const closed = inst.log.find(e => e.op === 'close' && (e.accepted as string[] | undefined)?.includes(thread));
+          if (closed) throw new HttpError(409, `${thread} was accepted as done at the close, by ${closed.by}`);
+          if (askAnswered(inst.log, askTarget, inst.log.length, s.owner)) throw new HttpError(409, `${thread} is already resolved`);
+          throw new HttpError(409, `${thread} is no longer waiting`);
+        }
+        const note = typeof text === 'string' ? text.trim() : '';
+        const settlesNote = Boolean(askTarget.noteFor && typeof s.epoch === 'number' && askTarget.noteEpoch === s.epoch);
+        const entry = inst.append(by, 'dismiss', {
+          thread: askTarget.thread,
+          on: askTarget.seq,
+          quiet: true,
+          ...(note && { text: note }),
+          ...(settlesNote && { noteDecision: true, noteFor: askTarget.noteFor }),
+        });
+        return { ok: true, id: thread, seq: entry.seq };
+      }
       const target = action === 'signoff' || action === 'reject' ? commentAt(inst.log, thread) : undefined;
       const ask = target?.by === 'agent' && (target.ask === true || target.ask === 'proposal') ? target : undefined;
       const currentProposal = () => {
@@ -2803,8 +2919,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (decidable(inst, ask, by, current, notes)) return;
         if (!currentMessage(inst.log, ask, current)) throw new HttpError(409, 'the proposal is from an earlier series authority');
         if (inst.log.some(e => e.op === 'withdraw' && e.on === ask.seq)) throw new HttpError(409, `the agent withdrew ${thread}`);
-        const decided = inst.log.find(e => e.on === ask.seq && (e.op === 'signoff' || e.op === 'reject'));
-        if (decided) throw new HttpError(409, `${thread} was ${decided.op === 'signoff' ? 'approved' : 'rejected'} already, by ${decided.by}`);
+        const decided = inst.log.find(e => e.on === ask.seq && (e.op === 'signoff' || e.op === 'reject' || e.op === 'dismiss'));
+        if (decided) throw new HttpError(409, `${thread} was ${decided.op === 'signoff' ? 'approved' : decided.op === 'dismiss' ? 'dismissed' : 'rejected'} already, by ${decided.by}`);
         const closed = inst.log.find(e => e.op === 'close' && (e.accepted as string[] | undefined)?.includes(thread));
         if (closed) throw new HttpError(409, `${thread} was accepted as done at the close, by ${closed.by}`);
         if (ask.seq <= inst.copied) throw new HttpError(409, `${thread} is from before this instance was copied`);

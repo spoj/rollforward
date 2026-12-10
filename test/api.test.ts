@@ -109,6 +109,10 @@ before(async () => {
   t.series.dl_s3 = { name: 'S3', workspace: 'dismisslegacy' };
   t.workspaces.actws = { name: 'ActivityOpsWS', owners: [adminEmail], members: [], archived: true };
   t.series.act_s1 = { name: 'ActSeries', workspace: 'actws' };
+  t.workspaces.dismissws = { name: 'DismissWs', owners: [adminEmail], members: [bob], archived: true };
+  t.series.dm_s1 = { name: 'DismissSeries', workspace: 'dismissws' };
+  t.workspaces.dismisspriv = { name: 'DismissPrivWs', owners: ['dismiss-carol@demo.test'], members: [], archived: true };
+  t.series.dm_p1 = { name: 'PrivSeries', workspace: 'dismisspriv' };
   writeLegacyFixtureTree(root, t);
   for (const [id, sid, writerEmail, texts] of [
     ['dl_i1', 'dl_s1', bob, ['Legacy advice 1', 'Legacy advice 2']],
@@ -172,6 +176,32 @@ before(async () => {
     writeFileSync(join(root, 'series', sid, 'series.json'), JSON.stringify({ version: 1, owner: adminEmail, epoch: 1, since }));
   mkdirSync(join(root, 'series', 'act_s1'), { recursive: true });
   writeFileSync(join(root, 'series', 'act_s1', 'series.json'), JSON.stringify({ version: 1, owner: adminEmail, epoch: 1, since }));
+  mkdirSync(join(root, 'series', 'dm_s1'), { recursive: true });
+  writeFileSync(join(root, 'series', 'dm_s1', 'series.json'), JSON.stringify({ version: 1, owner: adminEmail, epoch: 1, since }));
+  const dmInst = join(root, 'instances', 'dm_i1');
+  mkdirSync(join(dmInst, 'working'), { recursive: true });
+  writeFileSync(join(dmInst, 'instance.json'), JSON.stringify({ label: 'D1', series: 'dm_s1' }));
+  writeFileSync(join(dmInst, 'screen.json'), JSON.stringify({ rev: 1, status: 'open', items: [] }));
+  writeFileSync(join(dmInst, 'log.jsonl'), [
+    { seq: 1, at: '2026-09-01T00:00:00.000Z', by: adminEmail, op: 'create', logins: [] },
+    { seq: 2, at: '2026-09-01T00:01:00.000Z', by: 'agent', op: 'comment', thread: 'c2', text: 'Old question 1?\nSecond line', ask: 'question', run: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
+    { seq: 3, at: '2026-09-01T00:02:00.000Z', by: 'agent', op: 'comment', thread: 'c3', text: 'Send external email?', ask: 'proposal', run: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
+    { seq: 4, at: '2026-09-01T00:03:00.000Z', by: 'agent', op: 'comment', thread: 'c4', text: 'Legacy ask item', ask: true, run: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
+    { seq: 5, at: '2026-09-01T00:04:00.000Z', by: 'agent', op: 'comment', thread: 'c5', text: 'Question for Bob?', ask: 'question', to: bob, run: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
+    { seq: 6, at: '2026-09-01T00:05:00.000Z', by: 'agent', op: 'comment', thread: 'c6', text: 'Need Bob input', ask: 'question', to: bob, run: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
+    { seq: 7, at: '2026-09-01T00:06:00.000Z', by: bob, op: 'comment', thread: 'c7', text: 'Legacy FYI note', informs: true },
+    { seq: 8, at: '2026-09-01T00:07:00.000Z', by: 'agent', op: 'comment', thread: 'c8', text: 'Act on legacy FYI?', ask: 'proposal', run: 1, noteFor: 'c7', noteEpoch: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
+  ].map(e => JSON.stringify(e) + '\n').join(''));
+  mkdirSync(join(root, 'series', 'dm_p1'), { recursive: true });
+  writeFileSync(join(root, 'series', 'dm_p1', 'series.json'), JSON.stringify({ version: 1, owner: 'dismiss-carol@demo.test', epoch: 1, since }));
+  const dmPriv = join(root, 'instances', 'dm_pi1');
+  mkdirSync(join(dmPriv, 'working'), { recursive: true });
+  writeFileSync(join(dmPriv, 'instance.json'), JSON.stringify({ label: 'P1', series: 'dm_p1' }));
+  writeFileSync(join(dmPriv, 'screen.json'), JSON.stringify({ rev: 1, status: 'open', items: [] }));
+  writeFileSync(join(dmPriv, 'log.jsonl'), [
+    { seq: 1, at: '2026-09-01T00:00:00.000Z', by: 'dismiss-carol@demo.test', op: 'create', logins: [] },
+    { seq: 2, at: '2026-09-01T00:01:00.000Z', by: 'agent', op: 'comment', thread: 'c2', text: 'Carol secret question?', ask: 'question', run: 1, authorityOwner: 'dismiss-carol@demo.test', authorityEpoch: 1 },
+  ].map(e => JSON.stringify(e) + '\n').join(''));
   const actInst = join(root, 'instances', 'act000000001');
   mkdirSync(actInst, { recursive: true });
   writeFileSync(join(actInst, 'instance.json'), JSON.stringify({ label: 'Ops', series: 'act_s1' }));
@@ -485,7 +515,7 @@ test("a legacy takeover keeps read history and named questions, but retires the 
   assert.deepEqual(noteNotices.map(n => [n.id, n.by, n.kind]), [['c8', bob, 'open']], 'opening does not settle the migrated note');
   assert.deepEqual([standing, log.filter((e: { op: string; by: string }) => e.op === 'comment' && e.by !== 'agent').map((e: { note?: boolean }) => !!e.note)], [{ 8: 'note' }, [false, false, true]]);
   const asks = (await workspaces(c)).find((w: { id: string }) => w.id === '01d7a4e00001').series[0].instances.find((i: { id: string }) => i.id === '01d7a4e00003').asks;
-  assert.deepEqual(asks, [{ who: CAROL, kind: 'question' }], 'unstamped legacy question waits on owner rather than collaborator');
+  assert.deepEqual(asks.map(({ who, kind, seq, excerpt }: any) => ({ who, kind, seq, excerpt })), [{ who: CAROL, kind: 'question', seq: 5, excerpt: 'Which account?' }], 'unstamped legacy question waits on owner rather than collaborator');
   assert.equal((await call('POST', `${path}/comment`, JSON.stringify({ thread: 'c5', text: 'The HSBC one.' }), e)).status, 403, 'unstamped legacy question has no collaborator write path; owner reissues');
   assert.equal((await call('POST', `${path}/close`, undefined, c)).status, 200);
 });
@@ -2785,4 +2815,105 @@ test('GET /api/instances/:id/delta returns incremental patches matching full GET
   assert.equal((await call('POST', `/api/instances/${inst}/close`, JSON.stringify({ quiet: true }))).status, 200);
   const dClose = await json(`/api/instances/${inst}/delta?afterCount=${full2.log.length}&docRev=${full2.doc.rev}`);
   assert.equal(dClose.reset, true);
+});
+
+test('POST /api/messages quiet dismiss: owner-only, all ask shapes, silent invariants, noteFor settlement, and opaque batch dismissAsks', async () => {
+  const bobEmail = bob, carolEmail = 'dismiss-carol@demo.test';
+  const bCookie = sessionOf(await login(bobEmail))!, cCookie = sessionOf(await login(carolEmail))!;
+  const ws = 'dismissws', sid = 'dm_s1', instId = 'dm_i1', privWs = 'dismisspriv', privInstId = 'dm_pi1';
+  assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ archived: false }))).status, 200);
+  assert.equal((await call('PUT', `/api/series/${sid}/credentials`, JSON.stringify({ logins: [], autonomous: false }))).status, 200);
+  assert.equal((await call('PUT', `/api/workspaces/${privWs}`, JSON.stringify({ archived: false }), cCookie)).status, 200);
+  const q1Seq = 2, p1Seq = 3, legacyAskSeq = 4, qToBobSeq = 5, qAnsweredByBobSeq = 6, legacyNoteSeq = 7, pNoteSeq = 8, privQSeq = 2;
+
+  // Bob reads the instance once, replies to qAnsweredByBob (unread by admin!), then re-reads so Bob's unread dot is false before admin dismisses.
+  await call('GET', `/api/instances/${instId}`, undefined, bCookie);
+  const bobReply = await call('POST', '/api/messages', JSON.stringify({ instance: instId, thread: `c${qAnsweredByBobSeq}`, text: 'Bob answered!', quiet: true }), bCookie);
+  assert.equal(bobReply.status, 200, await bobReply.text());
+  await call('GET', `/api/instances/${instId}`, undefined, bCookie);
+
+  // Record active timestamp before dismiss (must NOT move on dismiss!).
+  const beforeRow = (await workspaces()).find((w: any) => w.id === ws).series.find((s: any) => s.id === sid).instances.find((i: any) => i.id === instId);
+  const activeBefore = beforeRow.active;
+  assert.ok(beforeRow.asks.some((a: any) => a.seq === q1Seq && a.kind === 'question' && a.excerpt === 'Old question 1?'));
+  assert.ok(beforeRow.asks.some((a: any) => a.seq === p1Seq && a.kind === 'proposal'));
+
+  // Validation guards: quiet: false -> 400; files -> 400; non-owner (even named --to Bob!) -> 403; non-ask -> 409; direct legacy path -> 404.
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss', quiet: false }))).status, 400);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss', files: ['upload/attachments/a.txt'] }))).status, 400);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${qToBobSeq}`, how: 'dismiss' }), bCookie)).status, 403, 'collaborator named on --to cannot quietly dismiss');
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss' }), bCookie)).status, 403, 'non-owner cannot dismiss');
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${legacyNoteSeq}`, how: 'dismiss' }))).status, 409, 'non-ask comment cannot be dismissed');
+  assert.equal((await call('POST', `/api/instances/${instId}/dismiss`, JSON.stringify({ thread: `c${q1Seq}` }))).status, 404, 'no legacy /dismiss path');
+
+  // Owner quietly dismisses q1, p1 (with note), legacyAsk, and pNote (settles legacyNote as aside).
+  const d1 = await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss' }));
+  assert.equal(d1.status, 200);
+  const d1Body = await d1.json();
+  assert.equal(d1Body.ok, true);
+  assert.equal(d1Body.id, `c${q1Seq}`);
+
+  // Duplicate dismiss -> 409; signoff/reject on dismissed proposal -> 409
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss' }))).status, 409);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${p1Seq}`, how: 'dismiss', text: 'Already handled' }))).status, 200);
+  const lateSignoff = await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${p1Seq}`, how: 'approve', quiet: true }));
+  assert.equal(lateSignoff.status, 409);
+  assert.match(await lateSignoff.text(), /was dismissed already/);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${legacyAskSeq}`, how: 'dismiss' }))).status, 200);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${pNoteSeq}`, how: 'dismiss' }))).status, 200);
+
+  // Verify silent invariants BEFORE admin opens the instance:
+  // 1) No run started / queued
+  const st = await json('/api/status');
+  assert.equal(st.running.some((r: any) => r.path === 'DismissWs/DismissSeries/D1'), false);
+  assert.equal(st.queued.some((r: any) => r.path === 'DismissWs/DismissSeries/D1'), false);
+  // 2) Bob's unread collaborator reply is STILL waiting on admin (not swallowed by dismiss!)
+  const afterAdminRow = (await workspaces()).find((w: any) => w.id === ws).series.find((s: any) => s.id === sid).instances.find((i: any) => i.id === instId);
+  assert.ok(afterAdminRow.asks.some((a: any) => a.who === adminEmail && a.kind === 'note'), 'unread collaborator reply survives quiet dismiss');
+  // 3) active timestamp did NOT advance on dismiss (no sidebar yank!)
+  assert.equal(afterAdminRow.active, activeBefore, 'dismiss must not bump instance active timestamp');
+  // 4) Bob does NOT get a blue unread dot from admin's quiet dismiss!
+  const afterBobRow = (await workspaces(bCookie)).find((w: any) => w.id === ws).series.find((s: any) => s.id === sid).instances.find((i: any) => i.id === instId);
+  assert.equal(afterBobRow.unread, false, 'dismiss must not trigger teammate unread blue dots');
+  // 5) Dismiss entries are NOT in standing (no fake UI pending spinner), and legacyNote settled as aside
+  const detail = await json(`/api/instances/${instId}?peek=1`);
+  for (const e of detail.log.filter((x: any) => x.op === 'dismiss')) {
+    assert.equal(detail.standing[e.seq], undefined, 'dismiss must not produce standing entry');
+    assert.equal(e.quiet, true);
+  }
+  assert.equal(detail.noteStates[`c${legacyNoteSeq}`]?.op, 'aside', 'dismissing noteFor proposal settles legacy note as aside');
+  assert.deepEqual(detail.dismissibleAsks, [qToBobSeq]);
+  // 6) Activity log records dismiss entries with thread, on, text
+  const activity = await json('/api/activity');
+  const dmActivity = activity.find((x: any) => x.path === 'DismissWs/DismissSeries/D1');
+  assert.ok(dmActivity?.entries.some((e: any) => e.op === 'dismiss' && e.on === p1Seq && e.thread === `c${p1Seq}` && e.text === 'Already handled'));
+
+  // Bounded batch dismissAsks: validation + cross-workspace oracle prevention!
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ dismissAsks: [] }))).status, 400);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ dismissAsks: [{ instance: instId, id: `c${qToBobSeq}` }], quiet: false }))).status, 400);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ dismissAsks: Array.from({ length: 101 }, () => ({ instance: instId, id: 'c1' })) }))).status, 400);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ dismissAsks: [{ instance: instId, id: 'n1' }] }))).status, 400);
+
+  // Batch with: 1 valid ask (qToBob), 1 duplicate of same ask, 1 already-dismissed ask, 1 non-existent instance, 1 invisible Carol instance (cross-workspace!)
+  const batchRes = await call('POST', '/api/messages', JSON.stringify({
+    dismissAsks: [
+      { instance: instId, id: `c${qToBobSeq}` },
+      { instance: instId, id: `c${qToBobSeq}` },
+      { instance: instId, id: `c${q1Seq}` },
+      { instance: 'nonexistent123', id: 'c1' },
+      { instance: privInstId, id: `c${privQSeq}` },
+    ],
+    text: 'Batch cleanup',
+  }));
+  assert.equal(batchRes.status, 200);
+  const batch = await batchRes.json();
+  assert.equal(batch.dismissed.length, 1);
+  assert.equal(batch.dismissed[0].instance, instId);
+  assert.equal(batch.dismissed[0].id, `c${qToBobSeq}`);
+  assert.equal(batch.skipped.length, 4);
+  // Every skipped entry (duplicate, already dismissed, nonexistent, cross-workspace) returns the EXACT SAME opaque reason!
+  assert.deepEqual(new Set(batch.skipped.map((x: any) => x.reason)), new Set(['not dismissible']));
+  // Carol's private ask was NOT touched
+  const privDetail = await (await call('GET', `/api/instances/${privInstId}?peek=1`, undefined, cCookie)).json();
+  assert.equal(privDetail.log.some((e: any) => e.op === 'dismiss'), false);
 });

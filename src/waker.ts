@@ -108,7 +108,7 @@ const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?:
 // Human acts carry the owner/epoch at append time; autonomous entries carry an immutable lease.
 export type Standing = { word: 'runner' | 'answer' | 'note'; starts: boolean };
 // Whether an entry can stand at all: a wake, or a person's or a note's upload, comment, signoff or reject.
-const stands = (e: Entry) => e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject', 'dismiss'].includes(e.op) && (isPerson(e) || !!e.note));
+const stands = (e: Entry) => e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note));
 export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): Standing | undefined {
   if (!stands(e)) return undefined;
   if (inst.doc.status !== 'open') return e.note ? { word: 'note', starts: false } : undefined;

@@ -194,3 +194,87 @@ test('invalid signoff cannot delay Interrupt revocation when confirmation starts
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('quiet dismiss never steers an active run and serializes cleanly against concurrent signoff under inOrder', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rf-dismiss-race-'));
+  try {
+    execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { mock } from 'node:test';
+      import { mkdirSync, writeFileSync } from 'node:fs';
+      import { createServer } from 'node:net';
+      import { idp } from './test/idp.ts';
+      const root = ${JSON.stringify(root)}, admin = 'admin@demo.test';
+      const entra = await idp(), probe = createServer();
+      await new Promise(ok => probe.listen(0, '127.0.0.1', ok));
+      const port = probe.address().port, base = 'http://127.0.0.1:' + port;
+      await new Promise(ok => probe.close(ok));
+      Object.assign(process.env, entra.env(base), { RF_ADMINS: admin, RF_HOST: '127.0.0.1', RF_MAX_RUNS: '2', RF_MIN_FREE_GB: '0', RF_SCRATCH: root + '/scratch' });
+      for (const name of ['RF_BROWSER_URL', 'RF_TUNNEL_URL', 'OPENROUTER_API_KEY', 'EXA_API_KEY']) delete process.env[name];
+      const sandbox = await import('./src/sandbox.ts'), runner = await import('./src/runner.ts'), authEntra = await import('./src/entra.ts');
+      const turned = Promise.withResolvers(), finishTurn = Promise.withResolvers();
+      let steered = 0;
+      mock.module('./src/entra.ts', { namedExports: { ...authEntra, confirm: async () => {} } });
+      mock.module('./src/runner.ts', { namedExports: { ...runner, startRun: async ({ token }) => {
+        sandbox.listenRun(root + '/run.sock', token);
+        return {
+          turn: async () => { turned.resolve(); return { settled: finishTurn.promise }; },
+          steer: async () => { steered++; },
+          interrupt: async () => { finishTurn.resolve({ cost: 0, estimated: false }); },
+          stop: async () => {},
+        };
+      } } });
+      const { initSystem, saveTree, writeJson } = await import('./src/system.ts');
+      const { openStore, createInstance } = await import('./src/store.ts');
+      const { ownSeries } = await import('./test/owner-fixture.ts');
+      initSystem(root);
+      openStore(root);
+      saveTree({ workspaces: { w: { name: 'Work', owners: [admin], members: [] } }, series: { s: { name: 'Series', workspace: 'w' } } });
+      writeJson('users.json', { [admin]: { role: 'admin' } });
+      mkdirSync(root + '/series/s', { recursive: true });
+      ownSeries('s', admin);
+      process.argv = [process.execPath, 'src/server.ts', root, String(port)];
+      const ready = Promise.withResolvers();
+      mock.method(console, 'log', line => { if (String(line).startsWith('rollforward on')) ready.resolve(); });
+      await import('./src/server.ts');
+      await ready.promise;
+      const cookie = (await entra.signIn(base, admin)).headers.getSetCookie().find(c => c.startsWith('rf_session=')).split(';')[0];
+      const { kick, active } = await import('./src/waker.ts');
+      const inst = createInstance('s', 'ActiveDismiss', admin);
+      const q = inst.append('agent', 'comment', { thread: 'c2', text: 'Stale ask during run?', ask: 'question', run: 1, authorityOwner: admin, authorityEpoch: 1 });
+      inst.append(admin, 'comment', { thread: 'c3', text: 'Start run' });
+      kick(inst);
+      await turned.promise;
+      assert.ok(active.get('s')?.inst === inst, 'run is active');
+
+      // Dismiss during active run succeeds 200 immediately and NEVER calls steer()!
+      const dRes = await fetch(base + '/api/messages', {
+        method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ instance: inst.id, id: 'c' + q.seq, how: 'dismiss' }),
+      });
+      assert.equal(dRes.status, 200);
+      assert.equal(steered, 0, 'dismiss during active run must never steer');
+
+      // End run, then race signoff vs dismiss on the SAME proposal under inOrder: exactly one wins 200, the other gets 409!
+      finishTurn.resolve({ cost: 0, estimated: false });
+      for (let i = 0; i < 40 && active.get('s'); i++) await new Promise(r => setTimeout(r, 50));
+      assert.equal(active.get('s'), undefined);
+      const propSeq = inst.log.length + 1;
+      const prop = inst.append('agent', 'comment', { thread: 'c' + propSeq, text: 'Approve concurrent?', ask: 'proposal', run: 1, authorityOwner: admin, authorityEpoch: 1 });
+      writeFileSync(inst.dir + '/working/out.txt', 'ok');
+      const [rSign, rDis] = await Promise.all([
+        fetch(base + '/api/messages', { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ instance: inst.id, id: 'c' + prop.seq, how: 'approve', quiet: true }) }),
+        fetch(base + '/api/messages', { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ instance: inst.id, id: 'c' + prop.seq, how: 'dismiss' }) }),
+      ]);
+      const statuses = [rSign.status, rDis.status].sort();
+      assert.deepEqual(statuses, [200, 409], 'exactly one of concurrent signoff vs dismiss wins under inOrder');
+      const resolutions = inst.log.filter(e => e.on === prop.seq && (e.op === 'signoff' || e.op === 'dismiss'));
+      assert.equal(resolutions.length, 1, 'no double resolution recorded in log');
+      process.exit(0);
+    `], { cwd: join(import.meta.dirname, '..'), timeout: 20_000, stdio: 'pipe' });
+  } catch (e) {
+    assert.fail((e as { stderr: Buffer }).stderr.toString());
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

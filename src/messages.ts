@@ -117,6 +117,10 @@ export function decidable(inst: Pick<Instance, 'id' | 'log' | 'copied'>, e: Entr
     )));
 }
 
+export function dismissible(inst: Pick<Instance, 'id' | 'log' | 'copied'>, e: Entry, by: string, current: Current): boolean {
+  return Boolean(by && current.by && by === current.by && askWaitsOn(inst.log, inst.copied, e, current));
+}
+
 function replyTarget(log: readonly Entry[], e: Entry) {
   const on = e.parent ?? e.on;
   return on !== undefined ? log[(on as number) - 1]
@@ -141,21 +145,22 @@ function responds(log: readonly Entry[], c: Entry, e: Entry, owner?: string): bo
 export function answered(log: readonly Entry[], c: Entry, upto = log.length, owner?: string): boolean {
   const ix = logIndex(log);
   return !!ix.accepted.get(`c${c.seq}`)?.some(seq => seq > c.seq && seq <= upto)
+    || !!ix.byOp.get('abandon')?.some(e => e.seq > c.seq && e.seq <= upto)
     || !!ix.threads.get(c.thread)?.some(e => e.seq > c.seq && e.seq <= upto && responds(log, c, e, owner));
 }
 
 export function answers(inst: History, e: Entry, current?: Current): Entry | undefined {
-  if (!isPerson(e) || !e.thread || !['comment', 'signoff', 'reject', 'dismiss'].includes(e.op)) return undefined;
+  if (!isPerson(e) || !e.thread || !['comment', 'signoff', 'reject'].includes(e.op)) return undefined;
   const { log, copied } = inst, ask = replyTarget(log, e);
   if (ask?.op !== 'comment' || ask.by !== 'agent' || !ask.ask || ask.seq <= copied || ask.seq >= e.seq ||
     !responds(log, ask, e, current?.by)) return undefined;
   if (e.op !== 'comment') {
     const asked = messageAuthority(log, ask, e.seq), replied = messageAuthority(log, e, e.seq);
-    if ((e.op !== 'dismiss' && ask.ask === 'question') || asked.stale || replied.stale || conflicts(asked, replied)) return undefined;
+    if (ask.ask === 'question' || asked.stale || replied.stale || conflicts(asked, replied)) return undefined;
   }
   if (current && e.by !== current.by) {
     if (e.op === 'comment' && Array.isArray(e.files) && e.files.length > 0) return undefined;
-    const kind = e.op === 'comment' || (e.op === 'dismiss' && ask.ask === 'question') ? 'question' : 'proposal';
+    const kind = e.op === 'comment' ? 'question' : 'proposal';
     if (!namedTo(log, copied, e.by, ask, current, kind, e.seq - 1)) return undefined;
   }
   return (!current || currentMessage(log, ask, current) && currentMessage(log, e, current)) &&
@@ -165,7 +170,7 @@ export function answers(inst: History, e: Entry, current?: Current): Entry | und
 export function binds(inst: History, e: Entry, owner: string | undefined, current: Current & { epoch: number }): 'runner' | 'answer' | 'note' {
   if (e.informs || e.note) return 'note';
   if (e.by === owner) {
-    if (e.op === 'signoff' || e.op === 'reject' || e.op === 'dismiss') {
+    if (e.op === 'signoff' || e.op === 'reject') {
       const ask = replyTarget(inst.log, e);
       if (ask?.by === 'agent' && ask.ask && (ask.seq <= inst.copied || !currentMessage(inst.log, ask, current))) return 'note';
     }
@@ -178,7 +183,8 @@ export function binds(inst: History, e: Entry, owner: string | undefined, curren
 export function waitsOn(inst: History, owner: string, opened: number, runSeen: number, current?: Omit<Current, 'by'>): { who: string; e: Entry }[] {
   const read = Math.max(inst.copied, opened, runSeen,
     ...inst.log.filter(e => e.op === 'done').map(e => (e.seen as number | undefined) ?? 0),
-    inst.log.findLast(e => e.by === owner && ['create', 'comment', 'upload', 'attach', 'signoff', 'reject', 'dismiss', 'react', 'rename', 'interrupt', 'promote'].includes(e.op))?.seq ?? 0);
+    inst.log.findLast(e => e.op === 'close' || e.op === 'abandon')?.seq ?? 0,
+    inst.log.findLast(e => e.by === owner && ['create', 'comment', 'upload', 'attach', 'signoff', 'reject', 'react', 'rename', 'interrupt', 'promote'].includes(e.op))?.seq ?? 0);
   const now = { ...current, by: owner };
   const out: { who: string; e: Entry }[] = [];
   for (const e of inst.log) {

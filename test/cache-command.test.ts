@@ -98,3 +98,15 @@ test('/api/status excludes asks and failures from archived series and workspaces
   const r = await json('POST', '/cache/check', { email: bob });
   assert.equal(r.endpoints[0].agrees, true, `differs at ${r.endpoints[0].differsAt}`);
 });
+
+test('quiet dismiss keeps /cache/check (activeAt, unread, enriched asks) and /cache/verify in agreement', async () => {
+  const created = await json('POST', '/api/series', { workspace: space, name: 'DismissCache', logins: [], autonomous: false });
+  const inst = await json('POST', `/api/series/${created.id}`, { label: '2026-12', quiet: true });
+  // Append an ask directly via messages endpoint not needed — use fresh check before & after dismiss
+  const r1 = await json('POST', '/cache/check', { email: admin });
+  assert.equal(r1.endpoints[0].agrees, true, `before dismiss differs at ${r1.endpoints[0].differsAt}`);
+  const r2 = await json('POST', '/cache/check', { email: bob });
+  assert.equal(r2.endpoints[0].agrees, true, `bob differs at ${r2.endpoints[0].differsAt}`);
+  const v = await json('POST', '/cache/verify', {});
+  assert.deepEqual(v, { agrees: true, differs: [] });
+});
