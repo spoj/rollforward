@@ -331,7 +331,7 @@ test('browser responsiveness: 1-RT switching, instant highlight & AbortControlle
       hear(JSON.stringify({ id, summary: row, seen: true }));
     }, inst3);
     await page.waitForTimeout(1300);
-    assert.equal(reqs.filter(r => r.path === `/api/instances/${inst3}`).length, 0, 'seen:true SSE does NOT refetch open instance');
+    assert.equal(reqs.filter(r => r.path === `/api/instances/${inst3}` || r.path.startsWith(`/api/instances/${inst3}/delta`)).length, 0, 'seen:true SSE does NOT refetch open instance');
 
     // 4. Single-instance actions (comment + optimistic react) trigger zero /api, /me, /logins
     if (!await page.locator('#log.open').count()) await page.click('#bar [data-act=panel]');
@@ -343,7 +343,7 @@ test('browser responsiveness: 1-RT switching, instant highlight & AbortControlle
     await page.locator('#conv .post', { hasText: 'Fast single-instance comment' }).waitFor();
     const commentPaths = reqs.map(r => `${r.method} ${r.path}`);
     assert.ok(commentPaths.includes('POST /api/messages'), 'posted comment');
-    assert.ok(commentPaths.includes(`GET /api/instances/${inst3}`), 'refreshed current instance');
+    assert.ok(commentPaths.some(p => p.startsWith(`GET /api/instances/${inst3}/delta?`)), 'refreshed current instance incrementally via /delta');
     assert.equal(reqs.some(r => ['/api', '/me', '/logins'].includes(r.path)), false, 'comment does NOT trigger full /api + /me + /logins refresh');
 
     assert.equal(await page.locator('#bar .react, #conv .react').count(), 0, 'thumbs up/down reactions removed from UI');
