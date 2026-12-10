@@ -2374,7 +2374,15 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       summary: { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
         noteNotices: archived(liveTree, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } } });
   }
-  if (action === 'trace') return send(res, 200, trace(inst));
+  if (action === 'trace') {
+    const runParam = url.searchParams.get('run');
+    if (runParam !== null) {
+      const n = Number(runParam);
+      if (!Number.isInteger(n) || n < 1) throw new HttpError(400, 'invalid run');
+      return send(res, 200, trace(inst, n));
+    }
+    return send(res, 200, trace(inst));
+  }
   if (action === 'browser-audit' && req.method === 'GET' && !run) {
     if (inst.doc.status === 'deleted') throw new HttpError(404, 'the instance was deleted');
     const sid = url.searchParams.get('session');
@@ -2391,7 +2399,14 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const limit = Number(url.searchParams.get('limit') ?? 500) || 500;
       return send(res, 200, readBrowserAudit(inst, sid, { offset, limit }));
     }
-    return send(res, 200, { sessions: listBrowserAudits(inst.id) });
+    const all = listBrowserAudits(inst.id);
+    const offsetParam = url.searchParams.get('offset'), limitParam = url.searchParams.get('limit');
+    if (offsetParam !== null || limitParam !== null) {
+      const offset = Math.max(0, Number(offsetParam ?? 0) || 0);
+      const limit = Math.min(500, Math.max(1, Number(limitParam ?? 100) || 100));
+      return send(res, 200, { sessions: all.slice(offset, offset + limit), total: all.length, offset, limit });
+    }
+    return send(res, 200, { sessions: all });
   }
   if (action === 'summary') return send(res, 200, rowOf(inst, me, t));
   // The screen: anyone who sees the instance reads it; only its own run writes it.

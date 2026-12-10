@@ -2371,6 +2371,14 @@ test('GET /trace reads only what a session appended since, its tool results reac
   writeFileSync(`${path}.new`, user('replaced'));
   renameSync(`${path}.new`, path);
   assert.deepEqual(await texts(), ['replaced']);
+
+  // Per-run filtering via ?run=<n> returns only matching session files and rejects invalid run numbers.
+  writeFileSync(join(sdir, '2026-12-10T01-00-00Z_run-1-aaaa.jsonl'), user('run one'));
+  writeFileSync(join(sdir, '2026-12-10T02-00-00Z_run-2-bbbb.jsonl'), user('run two'));
+  assert.deepEqual((await json(`/api/instances/${inst}/trace?run=1`)).map((l: { text: string }) => l.text), ['run one']);
+  assert.deepEqual((await json(`/api/instances/${inst}/trace?run=2`)).map((l: { text: string }) => l.text), ['run two']);
+  assert.equal((await call('GET', `/api/instances/${inst}/trace?run=0`)).status, 400);
+  assert.equal((await call('GET', `/api/instances/${inst}/trace?run=abc`)).status, 400);
 });
 
 test('updating company or workspace AGENTS.md replaces the file atomically without mutating an open descriptor', async () => {

@@ -543,8 +543,13 @@ iframe.mail { width: 100%; border: 0; background: var(--doc); }
 .corrs .by { flex: none; color: var(--ink-3); font-size: 12px; }
 .corr { color: var(--amber); font-weight: 600; }
 .audit { padding-bottom: 12px; }
-.audit > .sub { padding: 10px 20px 4px; }
+.audit > .sub { padding: 10px 20px 4px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .audit .e { grid-template-columns: 92px minmax(0, 1fr); gap: 8px; padding: 4px 20px; font-size: 12.5px; }
+.audit-run { display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 7px 20px; border: 0; border-top: 1px solid var(--rule); background: var(--paper); color: var(--ink-2); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
+.audit-run:hover { background: var(--hover); color: var(--ink); }
+.audit-run .tm { color: var(--ink-3); font-size: 12px; flex: none; }
+.audit-run b { color: var(--ink); font-weight: 600; }
+.audit-run .meta { margin-left: auto; color: var(--ink-3); font-size: 11.5px; white-space: nowrap; }
 .ba-wrap { padding: 14px 18px; display: flex; flex-direction: column; gap: 12px; }
 .ba-meta { display: flex; flex-direction: column; gap: 8px; border-bottom: 1px solid var(--rule); padding-bottom: 10px; }
 .ba-integ { font-size: 12.5px; font-weight: 600; }
