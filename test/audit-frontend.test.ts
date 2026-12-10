@@ -1034,3 +1034,81 @@ test('[P2] applySummaryRow() and patch() propagate s.single task rename to s.nam
     await page.close();
   }
 });
+
+test('infinite-instance frontend: conversation windowing, bySeq with colliding corrected seq, itemHistory off-screen fallback, and Also used cap', async () => {
+  const log: Record<string, unknown>[] = [
+    { seq: 1, at: '2026-12-01T00:00:00.000Z', by: ownerEmail, op: 'create' },
+    // Upload + point + remove for a historical u2 upload item (no item op)
+    { seq: 2, at: '2026-12-01T00:01:00.000Z', by: ownerEmail, op: 'upload', file: 'upload/oct_bank.csv', pane: 'in', onto: null, sha256: 'abc' },
+    { seq: 3, at: '2026-12-01T00:01:01.000Z', by: 'server', op: 'point', item: 'u2', file: 'upload/oct_bank.csv', cause: 2 },
+    { seq: 4, at: '2026-12-01T00:02:00.000Z', by: 'agent', op: 'remove', item: 'u2' },
+    // Named agent item + remove with metadata
+    { seq: 5, at: '2026-12-01T00:03:00.000Z', by: 'agent', op: 'item', item: 'old-report', name: 'October Report', kind: 'output', file: 'working/oct_report.txt' },
+    { seq: 6, at: '2026-12-01T00:04:00.000Z', by: 'agent', op: 'remove', item: 'old-report', name: 'October Report', kind: 'output', file: 'working/oct_report.txt' },
+    // Comment on removed upload item u2 (waiting on owner -> pinned even outside 40-item window!)
+    { seq: 7, at: '2026-12-01T00:05:00.000Z', by: 'agent', op: 'comment', thread: 'c7', item: 'u2', ask: 'question', text: 'Check October bank upload please' },
+    // Colliding corrected entry sharing seq: 7 (must NOT clobber c7 in bySeq!)
+    { seq: 7, at: '2026-12-01T00:05:30.000Z', by: ownerEmail, op: 'corrected', inst: 'i2', label: '2026-02', text: 'Outcome on i2' },
+    // Comment on removed agent item with 7 cited files for Also used cap
+    { seq: 9, at: '2026-12-01T00:06:00.000Z', by: 'agent', op: 'comment', thread: 'c9', item: 'old-report', text: 'Cited files on old report, see c7', files: ['working/a1.txt', 'working/a2.txt', 'working/a3.txt', 'working/a4.txt', 'working/a5.txt', 'working/a6.txt', 'working/a7.txt'] },
+  ];
+  let seq = 10;
+  for (let i = 1; i <= 50; i++) {
+    log.push({ seq: seq++, at: `2026-12-02T00:${String(Math.floor(i / 2)).padStart(2, '0')}:${String((i % 2) * 30).padStart(2, '0')}.000Z`, by: ownerEmail, op: 'comment', thread: `c${seq - 1}`, text: `Turn ${i}` });
+  }
+  const details = {
+    i1: mkDetail('i1', '2026-01', {
+      doc: { rev: 3, status: 'open', items: [] },
+      log,
+      waiting: [{ who: ownerEmail, seq: 7 }],
+    }),
+  };
+  const { page, customHandlers, pageErrors } = await openApp({ details });
+  try {
+    customHandlers.push(async (url, _m, r) => {
+      if (url.pathname === '/preview/i1/upload/oct_bank.csv') {
+        await r.fulfill({ json: { sheets: [{ name: 'oct_bank', rows: [['date', 'amount'], ['2026-10-01', 100]] }] } });
+        return true;
+      }
+      return false;
+    });
+
+    // Conversation windowing: 52 threads total -> 40 latest + 1 pinned waiting thread (c7) visible; Load earlier button shows 11 more.
+    const loadBtn = page.locator('#conv button[data-act="conv-more"]');
+    await loadBtn.waitFor();
+    assert.match(await loadBtn.innerText(), /Load earlier \(11 more\)/);
+    // Pinned waiting thread c7 is visible and shows recovered upload stem name + (off screen)!
+    const c7On = page.locator('#conv .thread[data-thread="c7"] .on');
+    await c7On.waitFor();
+    assert.match(await c7On.innerText(), /oct_bank \(off screen\)/);
+
+    // Clicking off-screen opencard opens Preview on its last file instead of dead click!
+    await c7On.locator('a[data-act="opencard"]').click();
+    await page.waitForSelector('#pv[open] .pvb:has-text("2026-10-01")');
+    await page.click('#pv [data-act="unpv"]');
+
+    // Clicking Load earlier reveals remaining 11 threads (including c9 with October Report (off screen) and valid c7 cref!)
+    await loadBtn.click();
+    assert.equal(await loadBtn.count(), 0);
+    const c9 = page.locator('#conv .thread[data-thread="c9"]');
+    await c9.waitFor();
+    assert.match(await c9.locator('.on').innerText(), /October Report \(off screen\)/);
+    // Verify c7 cref resolved via bySeq despite colliding corrected entry with seq 7
+    const c7Ref = c9.locator('a.cref[data-seq="7"]');
+    assert.equal(await c7Ref.count(), 1);
+    assert.match((await c7Ref.getAttribute('title')) ?? '', /Check October bank upload please/);
+
+    // Also used capped at latest 5 + Show all (7)
+    const alsoRows = page.locator('#ins .also > div:not(.ah)');
+    assert.equal(await alsoRows.count(), 5);
+    const alsoBtn = page.locator('#ins .also [data-act="also-all"]');
+    assert.equal(await alsoBtn.innerText(), 'Show all (7)');
+    await alsoBtn.click();
+    assert.equal(await alsoRows.count(), 7);
+    assert.equal(await alsoBtn.innerText(), 'Show fewer');
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});

@@ -95,6 +95,8 @@ let cardPv = null;
 // autoShowClosed tracks a series/workspace auto-expanded while viewing a closed instance (cleared when navigating away).
 let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), autoShowClosed = null, pendingSideSync = true, showArchived = false, pv = null, me = null;
 let auditRuns = new Map(), auditOpen = new Set(), auditLoadingRuns = new Set(), auditInst = '';
+const CONV_WINDOW = 40, CONV_DEEP_LIMIT = 200;
+let convLimit = CONV_WINDOW, convInst = '';
 const isClosedOpen = id => showClosed.has(id) || autoShowClosed === id;
 let seen = {}, prevSigs = {}, uploads = [], shown = '', refreshes = 0, fullRefreshes = 0, latestRefresh = Promise.resolve(), threads = [], publishedV2 = new Set();
 // Each instance keeps its conversation's boxes, picked files and place to comment while the page stays open.
@@ -155,7 +157,7 @@ function toast(text, kind = '') {
 // one you took control of, as instance/site; full, the long comments opened in full; alone, the comment the conversation shows
 // alone, with what hangs under it, when a thread runs deeper than the panel shows; and withdrawn, those withdrawn opened to show
 // what they said.
-const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set() };
+const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false };
 const drawn = new WeakMap();
 
 function put(el, html) {
@@ -477,6 +479,20 @@ function unfoldPost(seq) {
   return { t, depth };
 }
 
+function ensureSeqVisible(seq) {
+  const id = cur?.i?.id ?? '';
+  if (convInst !== id) { convInst = id; convLimit = CONV_WINDOW; }
+  const items = convDescriptors();
+  const idx = items.findIndex(x => x.hasSeq(seq));
+  if (idx < 0) return false;
+  const dist = items.length - idx;
+  if (dist > convLimit) {
+    if (dist <= CONV_DEEP_LIMIT) convLimit = dist;
+    else { ui.alone = seq; return true; }
+  }
+  return false;
+}
+
 // A comment brought into view and marked a moment: the panel open on the conversation, its thread unfolded and withdrawn asks opened
 // down to it, shown alone from it if it's deeper than the conversation shows; a half-written reply holds the conversation still, as it was.
 function showComment(seq) {
@@ -484,6 +500,7 @@ function showComment(seq) {
   if (!info) return;
   closePv();
   Object.assign(ui, { open: true, audit: false, alone: !ui.timeline && info.depth > 4 ? seq : null });
+  if (!ui.alone) ensureSeqVisible(seq);
   renderLog(); renderBar(); renderAudit();
   const el = $(`#conv .post[data-seq="${seq}"]`);
   if (!el) return;
@@ -633,6 +650,11 @@ function land(next, path, d, st) {
     }
     draft = drafts.get(path);
     $('#conv').replaceWith(open ? draft.el : draft.el.cloneNode(false));
+  }
+  if (path !== shown) {
+    ui.alsoAll = false;
+    convLimit = CONV_WINDOW;
+    convInst = next?.i?.id ?? '';
   }
   [cur, data, shown] = [next, d, path];
   publishedV2 = new Set((data?.log ?? []).filter(x => x.op === 'browser' && !x.action && x.sessionId).map(x => x.sessionId));
@@ -887,20 +909,43 @@ function logIndex() {
   if (logIx?.log === log && logIx.n === log.length) return logIx;
   const from = log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
   const ix = {
-    log, n: log.length, copied: from, outcomes: [], outcomeItems: new Set(), delivered: new Map(), versions: new Map(), uploads: new Map(), points: new Map(), itemAt: new Map(),
+    log, n: log.length, copied: from, bySeq: new Map(), itemHistory: new Map(), outcomes: [], outcomeItems: new Set(), delivered: new Map(), versions: new Map(), uploads: new Map(), points: new Map(), itemAt: new Map(),
     runs: [], runFirst: new Map(), runLast: new Map(), doneFirst: new Map(), makers: [], verdicts: new Map(), reacts: new Map(), rulesByThread: new Map(), expiredLast: new Map(),
   };
   for (const e of log) {
     const op = e.op;
+    if (op !== 'corrected' && op !== 'said') ix.bySeq.set(e.seq, e);
+    else if (!ix.bySeq.has(e.seq)) ix.bySeq.set(e.seq, e);
     if (op === 'upload' && !ix.uploads.has(e.file)) ix.uploads.set(e.file, e);
     if (op === 'point') {
       if (e.file) {
         ix.points.set(e.file, e);
         ix.versions.set(e.item, (ix.versions.get(e.item) ?? 0) + 1);
       }
-      if (e.item) ix.itemAt.set(e.item, e);
+      if (e.item) {
+        ix.itemAt.set(e.item, e);
+        const prev = ix.itemHistory.get(e.item);
+        let name = prev?.name;
+        if (!name && e.cause) {
+          const up = ix.bySeq.get(e.cause);
+          if (up?.op === 'upload' && up.file) {
+            const base = fname(up.file), dot = base.lastIndexOf('.');
+            name = dot > 0 && base.length - dot <= 20 ? base.slice(0, dot) : base;
+          }
+        }
+        if (!name && e.file) name = fname(e.file);
+        ix.itemHistory.set(e.item, { id: e.item, name: name ?? e.item, kind: prev?.kind, file: e.file ?? prev?.file, removed: false });
+      }
     }
-    if (op === 'item' && e.item) ix.itemAt.set(e.item, e);
+    if (op === 'item' && e.item) {
+      ix.itemAt.set(e.item, e);
+      const prev = ix.itemHistory.get(e.item);
+      ix.itemHistory.set(e.item, { id: e.item, name: e.name ?? prev?.name ?? e.item, kind: e.kind ?? prev?.kind, file: e.file ?? prev?.file, removed: false });
+    }
+    if (op === 'remove' && e.item) {
+      const prev = ix.itemHistory.get(e.item);
+      ix.itemHistory.set(e.item, { id: e.item, name: e.name ?? prev?.name ?? e.item, kind: e.kind ?? prev?.kind, file: e.file ?? prev?.file, removed: true });
+    }
     if (op === 'run') {
       ix.runs.push(e);
       if (!ix.runFirst.has(e.run)) ix.runFirst.set(e.run, e);
@@ -923,6 +968,13 @@ function logIndex() {
   }
   return logIx = ix;
 }
+const logAt = seq => logIndex().bySeq.get(seq);
+function itemInfo(id) {
+  const live = data?.doc?.items?.find(i => i.id === id);
+  if (live) return { live: true, item: live, name: live.name, file: live.file };
+  const hist = logIndex().itemHistory.get(id);
+  return hist ? { live: false, item: hist, name: hist.name, file: hist.file } : null;
+}
 // The last a login expired, not yet left, for a runner.
 const lastExpired = (login, runner) => logIndex().expiredLast.get(`${login}\n${runner}`);
 const willAutoResume = e => {
@@ -930,8 +982,8 @@ const willAutoResume = e => {
   const run = e.run && logIndex().runFirst.get(e.run);
   return Boolean((e.authority ?? run?.authority)?.autonomous);
 };
-// The entry a cN names: entry N is the log's Nth (data.log[seq - 1], as crefs read it).
-const commentAt = c => { const e = data.log[Number(c?.slice(1)) - 1]; return e && `c${e.seq}` === c ? e : undefined; };
+// The entry a cN names, looked up via logIndex().bySeq.
+const commentAt = c => { const n = Number(c?.slice(1)); const e = Number.isInteger(n) ? logAt(n) : undefined; return e && `c${e.seq}` === c ? e : undefined; };
 
 // A copy, which earlier versions made, starts its own history at its latest duplicate entry: what came before is the copied instance's, settled.
 const copied = () => logIndex().copied;
@@ -1004,8 +1056,14 @@ function renderPanes() {
     const url = fileUrl(f);
     if (!files.has(url) && !also.has(url)) also.set(url, [f, t]);
   }
-  const via = t => t.item ? `on <a data-act="opencard" data-item="${esc(t.item)}">${esc(items.find(i => i.id === t.item)?.name ?? t.item)}</a>` : `in <a data-act="thread" data-thread="${esc(t.id)}">a comment</a>`;
-  const alsoUsed = also.size ? `<div class="also"><div class="ah">Also used</div>${[...also.values()].map(([f, t]) => `<div>${attachmentHtml(f)} <span class="via">· cited ${via(t)}</span></div>`).join('')}</div>` : '';
+  const via = t => {
+    if (!t.item) return `in <a data-act="thread" data-thread="${esc(t.id)}">a comment</a>`;
+    const info = itemInfo(t.item);
+    return `on <a data-act="opencard" data-item="${esc(t.item)}">${esc(info?.name ?? t.item)}</a>${info && !info.live ? ' <span class="off-screen">(off screen)</span>' : ''}`;
+  };
+  const alsoList = [...also.values()], alsoShown = ui.alsoAll || alsoList.length <= 5 ? alsoList : alsoList.slice(-5);
+  const alsoToggle = alsoList.length > 5 ? ` <button class="also-toggle" data-act="also-all">${ui.alsoAll ? 'Show fewer' : `Show all (${alsoList.length})`}</button>` : '';
+  const alsoUsed = alsoList.length ? `<div class="also"><div class="ah">Also used${alsoToggle}</div>${alsoShown.map(([f, t]) => `<div>${attachmentHtml(f)} <span class="via">· cited ${via(t)}</span></div>`).join('')}</div>` : '';
   const body = (pane, xs, all) => q && !xs.length && all.length
     ? '<div class="empty filter-empty">No matching files.</div>'
     : `${list ? listHtml(pane, xs) : ''}<div class="tiles">${list ? '' : xs.map(tile).join('')}${adding(pane)}</div>`;
@@ -1117,14 +1175,14 @@ function callVerdictHtml(e) {
 
 function logText(e) {
   const w = e.see && e.op === 'comment' ? agentOf(e) : actor(e.by, e.at, e.run);
-  const item = id => esc(data.doc.items.find(i => i.id === id)?.name ?? id);
+  const item = id => esc(itemInfo(id)?.name ?? id);
   const f = e.file ? `<div class="f"><a data-act="preview" data-file="${esc(e.file)}">${esc(e.file)}</a></div>` : '';
   return {
     create: () => `${w} opened the instance`,
     upload: () => `${w} uploaded ${e.pane === 'out' ? 'an output' : 'an input'}${e.onto ? ' onto ' + item(e.onto) : ''}${f}`,
     point: () => `${w} ${e.file ? 'showed' : 'cleared'} ${item(e.item)}${e.was ? `<div class="d">Replacing ${esc(fname(e.was))}</div>` : ''}${f}`,
     item: () => `${w} set up ${esc(e.name)}${e.from?.length ? `<div class="d">From ${e.from.map(item).join(', ')}</div>` : ''}${e.headline ? `<div class="d">${esc(e.headline)}</div>` : ''}${e.source ? `<div class="d">Source: ${esc(e.source)}</div>` : ''}${e.destination ? `<div class="d">Destination: ${esc(e.destination)}</div>` : ''}`,
-    remove: () => `${w} removed ${esc(e.item)} from the screen`,
+    remove: () => `${w} removed ${e.name ? esc(e.name) : item(e.item)} from the screen`,
     run: () => `Run ${e.run} started${e.runner ? ` for ${person(e.runner)}` : ''}${data.run?.n === e.run ? ` \u00b7 ${usd(data.run.cost, data.run.estimated)} so far` : ''}`,
     start: () => {
       const label = { done: 'finished without Pi', handoff: 'handed off to Pi', failed: `failed${e.exitCode != null ? ` (exit ${e.exitCode})` : e.signal ? ` (${esc(e.signal)})` : ''}, handed off to Pi`, oom: 'out of memory' }[e.outcome] ?? esc(e.outcome ?? '');
@@ -1185,7 +1243,7 @@ function renderNeeds() {
   put($('#draining'), me.draining == null ? '' : `An update is waiting for ${plural(me.draining, 'run')} to finish; new runs start after it.`);
   const held = data?.owner.by === me.email ? (data.held ?? []).map(l => lastExpired(l, me.email)).filter(Boolean) : [];
   const act = (e, mode, name) => `<button class="btn ${mode === 'reply' ? 'reply-to' : ''}" data-act="reply" data-mode="${mode}" data-seq="${e.seq}">${name}</button>`;
-  const h = (data ? data.waiting.filter(w => w.who === me.email).map(w => data.log[w.seq - 1]).filter(Boolean) : []).map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(firstLine(e.text))}</span>`
+  const h = (data ? data.waiting.filter(w => w.who === me.email).map(w => logAt(w.seq)).filter(Boolean) : []).map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(firstLine(e.text))}</span>`
     + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
       : e.ask === 'proposal' || e.ask === true ? (canDecideProposal(e) ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`)
       : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + '</div>').join('')
@@ -1449,12 +1507,12 @@ const relLinkHtml = (hit, label = esc(fname(hit.path))) =>
 // A link to comment cN of this instance or another of its series: a click shows it there; hovering names who wrote it and its first
 // words, another instance's once its log is fetched.
 const cref = (seq, text, inst = cur?.i?.id) => {
-  const e = inst && inst === cur?.i?.id && data?.log[seq - 1];
+  const e = inst && inst === cur?.i?.id && logAt(seq);
   return `<a class="cref" data-act="cref" data-inst="${esc(inst)}" data-seq="${seq}"${e?.op === 'comment' ? ` title="${esc(`${nameOf(e.by)}: ${firstLine(e.text).slice(0, 80)}`)}"` : ''}>${text}</a>`;
 };
 // A bare cN in a post, a comment of this instance, links it, but not as part of an address, a query, an entity or a cell's; a link's or
 // code's text stays as it is.
-const crefs = h => h.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|(?<![\w/.#=&;!:?-])c(\d+)\b(?![\w-]|\.\w)/g, (m, skip, n) => skip || data.log[n - 1]?.op !== 'comment' ? m : cref(+n, m));
+const crefs = h => h.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|(?<![\w/.#=&;!:?-])c(\d+)\b(?![\w-]|\.\w)/g, (m, skip, n) => skip || logAt(+n)?.op !== 'comment' ? m : cref(+n, m));
 // A file in the agent's markdown, by its path in the instance, ../<label>/… in another of its series, or ../../<series>/<label>/… in
 // another series of its workspace: [name](working/x.csv) links it, opening the preview, and an image, ![name](working/x.png) or
 // relative to a markdown file, shows as a thread's file does (external, absolute, or escaping paths stay literal); a path may hold
@@ -1579,7 +1637,11 @@ function threadsOf() {
   return [...out.values()];
 }
 
-const place = t => t.item ? `On <a data-act="opencard" data-item="${esc(t.item)}">${esc(data.doc.items.find(i => i.id === t.item)?.name ?? t.item)}</a>${t.ref ? ` at ${esc(t.ref)}` : ''}` : 'On the instance';
+const place = t => {
+  if (!t.item) return 'On the instance';
+  const info = itemInfo(t.item);
+  return `On <a data-act="opencard" data-item="${esc(t.item)}">${esc(info?.name ?? t.item)}</a>${info && !info.live ? ' <span class="off-screen">(off screen)</span>' : ''}${t.ref ? ` at ${esc(t.ref)}` : ''}`;
+};
 
 function threadHtml(t, folds) {
   const state = t.waits ? ` \u00b7 waits on ${who(t.waits)}` : t.pending ? ' \u00b7 <span class="spin"></span> the agent picks it up next' : '';
@@ -1828,12 +1890,38 @@ function runHtml(r, latest) {
   return body ? `<details class="runl" data-key="run${r.run}" ${ui.sect[`run${r.run}`] ?? latest ? 'open' : ''}><summary>${line}</summary>${body}</details>` : `<div class="runl">${line}</div>`;
 }
 
+function convDescriptors() {
+  const ix = logIndex(), runs = ix.runs;
+  const ended = r => ix.doneFirst.get(r.run)?.seq ?? Infinity;
+  const entries = ui.timeline
+    ? threads.flatMap(t => t.posts.map((p, i) => ({
+        seq: p.seq,
+        pinned: Boolean(p.waits || draft?.replying?.has(p.seq)),
+        hasSeq: s => p.seq === s,
+        render: folds => `<div class="thread tl ${p.waits ? 'waits' : ''}" data-thread="${esc(t.id)}">${t.item ? `<div class="on">${place(t)}</div>` : ''}${i === 0 ? (ix.rulesByThread.get(t.id) ?? []).map(processNote).join('') : ''}${postHtml(t, p, 0, true, folds)}</div>`,
+      })))
+    : threads.map(t => ({
+        seq: t.posts[0].seq,
+        pinned: Boolean(t.waits || t.posts.some(p => draft?.replying?.has(p.seq))),
+        hasSeq: s => t.posts.some(p => p.seq === s),
+        render: folds => threadHtml(t, folds),
+      }));
+  const runEntries = runs.map(r => ({
+    seq: ended(r),
+    pinned: false,
+    hasSeq: () => false,
+    render: () => runHtml(r, r === runs.at(-1)),
+  }));
+  return [...entries, ...runEntries].sort((a, b) => a.seq - b.seq);
+}
+
 // The conversation, as a chat reads: the threads and the runs among them, oldest first, a thread where its root was said and a run
 // where it ended; and at the panel's foot, kept there as it scrolls, the box to comment on the instance.
 function conversationHtml() {
-  const open = editable(), name = id => esc(data.doc.items.find(i => i.id === id)?.name ?? id), mine = data.owner.by === me.email;
+  const open = editable(), name = id => esc(itemInfo(id)?.name ?? id), mine = data.owner.by === me.email;
   const moved = data.log.findLast(e => e.op === 'move'), ix = logIndex(), runs = ix.runs;
   const folds = JSON.parse(localStorage[`folds:${cur.i.id}`] ?? '{}');
+  if (convInst !== cur.i.id) { convInst = cur.i.id; convLimit = CONV_WINDOW; }
   let h = moved ? `<div class="sub">Moved ${when(moved.at)} from ${esc(moved.from)} to ${esc(moved.to)}, ${who(moved.accepted_by ?? moved.by)} accepting.</div>` : '';
   const alone = ui.alone && threads.find(t => t.posts.some(p => p.seq === ui.alone));
   if (alone) {
@@ -1843,11 +1931,12 @@ function conversationHtml() {
     return `<a class="more" data-act="alone">\u2190 Back to the conversation</a><div class="thread"><div class="on">${place(alone)}</div>`
       + up.map(a => `<a class="up" data-act="alone" data-seq="${a.seq}">${who(a.by)}: ${esc(firstLine(a.text))}</a>`).join('') + postHtml(alone, p, 0, false, folds) + '</div>';
   }
-  const ended = r => ix.doneFirst.get(r.run)?.seq ?? Infinity;
-  const entries = ui.timeline
-    ? threads.flatMap(t => t.posts.map((p, i) => [p.seq, `<div class="thread tl ${p.waits ? 'waits' : ''}" data-thread="${esc(t.id)}">${t.item ? `<div class="on">${place(t)}</div>` : ''}${i === 0 ? (ix.rulesByThread.get(t.id) ?? []).map(processNote).join('') : ''}${postHtml(t, p, 0, true, folds)}</div>`]))
-    : threads.map(t => [t.posts[0].seq, threadHtml(t, folds)]);
-  h += [...entries, ...runs.map(r => [ended(r), runHtml(r, r === runs.at(-1))])].sort((a, b) => a[0] - b[0]).map(([, x]) => x).join('');
+  const all = convDescriptors();
+  const cutoff = Math.max(0, all.length - convLimit);
+  const visible = all.filter((x, idx) => idx >= cutoff || x.pinned);
+  const hiddenCount = all.length - visible.length;
+  if (hiddenCount > 0) h += `<button class="btn load-earlier" data-act="conv-more">Load earlier (${hiddenCount} more)</button>`;
+  h += visible.map(x => x.render(folds)).join('');
   const first = mine && !runs.length;
   if (open && mine) h += `<div class="compose"><h3>${draft.on ? `Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}` : 'Comment on the instance'}</h3>`
     + (!data.starts ? '<div class="sub">Save series credentials to start runs</div>' : '')
@@ -3282,7 +3371,7 @@ async function onAct(act, el) {
       toast('Kept as a note — select series credentials, then comment or wake it, to start a run');
   }
   if (act === 'approve' || act === 'reject') {
-    if (!canDecideProposal(data.log[+el.dataset.seq - 1])) return;
+    if (!canDecideProposal(logAt(+el.dataset.seq))) return;
     const box = el.closest('.reply'), postEl = box.parentElement, own = draft, path = instPath();
     const siblings = [...postEl.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .pa [data-act=reply]')];
     const prevDisabled = new Map(siblings.map(b => [b, b.disabled]));
@@ -3327,6 +3416,15 @@ async function onAct(act, el) {
     await toggleAuditRun(+el.dataset.run);
     return;
   }
+  if (act === 'conv-more') {
+    const logEl = $('#log'), prevH = logEl.scrollHeight, prevTop = logEl.scrollTop;
+    logEl.dataset.end = 'no';
+    convLimit += CONV_WINDOW;
+    renderLog(true);
+    logEl.scrollTop = prevTop + (logEl.scrollHeight - prevH);
+    return;
+  }
+  if (act === 'also-all') { ui.alsoAll = !ui.alsoAll; renderPanes(); return; }
   if (act === 'cref') {
     if (el.dataset.inst === cur?.i?.id) showComment(+el.dataset.seq);
     else location.hash = `#/${el.dataset.inst}/c${el.dataset.seq}`;
@@ -3352,7 +3450,19 @@ async function onAct(act, el) {
     ui.sort[pane] = { key, dir: was?.key === key ? -was.dir : 1 };
     renderPanes();
   }
-  if (act === 'opencard') { openItem = el.dataset.item; markSeen(data.doc.items.filter(i => i.id === openItem)); renderPanes(); renderCard(); }
+  if (act === 'opencard') {
+    const info = itemInfo(el.dataset.item);
+    if (info?.live) {
+      openItem = el.dataset.item;
+      markSeen(data.doc.items.filter(i => i.id === openItem));
+      renderPanes();
+      renderCard();
+    } else if (info?.file) {
+      await preview(info.file);
+    } else {
+      toast(`${info?.name ?? el.dataset.item} was removed from the screen`, 'ok');
+    }
+  }
   if (act === 'preview') await preview(el.dataset.pin ? JSON.parse(el.dataset.pin) : el.dataset.file, data?.doc.items.find(i => i.id === el.dataset.item));
   if (act === 'unpv') closePv(true);
   if (act === 'settings') await openSeriesSettings();
@@ -3689,6 +3799,7 @@ async function onAct(act, el) {
     closePv();
     Object.assign(ui, { open: true, audit: false, alone: null });
     draft.on = draft.ref = null;
+    ensureSeqVisible(+el.dataset.thread.slice(1));
     renderLog(); renderBar(); renderAudit();
     const t = $(`#conv .thread[data-thread="${CSS.escape(el.dataset.thread)}"]`), box = t?.querySelector(`.post[data-seq="${el.dataset.thread.slice(1)}"] > .reply[data-mode="reply"]`);
     t?.scrollIntoView({ block: 'center' });
@@ -3755,7 +3866,7 @@ async function onAct(act, el) {
   }
   // A task closes as a one-off, or as the first instance of a series it becomes.
   if (act === 'close') {
-    const asks = data.waiting.map(w => data.log[w.seq - 1]).filter(e => e.ask), task = cur.s.single;
+    const asks = data.waiting.map(w => logAt(w.seq)).filter(e => e?.ask), task = cur.s.single;
     const text = [task ? 'It becomes the record, approving nothing.' : "It becomes this period's record and an example for later instances, approving nothing.",
       asks.length && 'Closing accepts what the agent did for each ask still waiting:\n' + asks.map(e => `• ${firstLine(e.text)}`).join('\n')].filter(Boolean).join('\n\n');
     const html = task ? `<div class="opt"><button class="btn commit" value="close">Close task</button><span>closes it as a one-off</span></div>`
