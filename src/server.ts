@@ -381,7 +381,7 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), setti
   const estimated = freshPass ? estimatedOf(i) : i.costEstimated;
   return {
     id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.get(i.seriesId)?.inst === i, queued: !!queued(i),
-    asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost, ...(estimated && { estimated: true }), active: last!.at,
+    asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost, ...(estimated && { estimated: true }), created: i.log[0].at, active: last!.at,
     unread, outcomes: k.outcomes,
     // A deleted instance's hole: who deleted it, and when.
     deleted: i.hole ? { by: i.log[0].by, at: i.log[0].at } : null,
@@ -686,18 +686,18 @@ function runs(me: Me, since: string) {
 
 // What people and the agent said, what people uploaded, closed and deleted, and each run's failure, per instance `me` sees, since
 // `since`.
-const ACTIVITY_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'react', 'outcome', 'delivered', 'interrupt']);
+const ACTIVITY_OPS = new Set(['comment', 'signoff', 'reject', 'withdraw', 'dismiss', 'react', 'outcome', 'delivered', 'interrupt']);
 function activity(me: Me, since: string) {
   const t = treeView();
   return Object.entries(t.series).filter(([, s]) => canSee(me, t.workspaces[s.workspace])).flatMap(([sid]) => instances(sid).map(i => ({
     path: `${named(t, sid)}/${i.label}`,
     entries: i.log.filter(e => e.at >= since && ((e.op === 'done' && e.error) || ACTIVITY_OPS.has(e.op) || (isPerson(e) && ['upload', 'close', 'abandon', 'delete'].includes(e.op)))).map(e => ({
       at: e.at, by: e.by, op: e.op,
-      ...(e.text !== undefined && ['comment', 'signoff', 'reject', 'withdraw', 'outcome'].includes(e.op) && { text: e.text }),
+      ...(e.text !== undefined && ['comment', 'signoff', 'reject', 'withdraw', 'dismiss', 'outcome'].includes(e.op) && { text: e.text }),
       ...(e.op === 'upload' && { file: e.file }),
       ...(e.op === 'done' && { run: e.run, error: e.error }),
-      ...(e.thread !== undefined && ['signoff', 'reject', 'withdraw'].includes(e.op) && { thread: e.thread }),
-      ...(e.on !== undefined && ['signoff', 'reject', 'withdraw', 'react'].includes(e.op) && { on: e.on }),
+      ...(e.thread !== undefined && ['signoff', 'reject', 'withdraw', 'dismiss'].includes(e.op) && { thread: e.thread }),
+      ...(e.on !== undefined && ['signoff', 'reject', 'withdraw', 'dismiss', 'react'].includes(e.op) && { on: e.on }),
       ...(e.op === 'signoff' && e.commit !== undefined && { commit: e.commit }),
       ...(e.op === 'withdraw' && e.see !== undefined && { see: e.see }),
       ...(e.op === 'react' && { up: e.up }),
@@ -853,7 +853,10 @@ async function status(me: Me) {
     ownership: listed.filter(w => w.manage && !w.archived).flatMap(w => w.series.filter(s => !s.archived && s.ownerUnavailable).map(s => ({ id: s.id, path: `${w.name}/${s.name}`, text: s.owner ? `${us[s.owner]?.name ?? s.owner} can no longer run ${s.name}` : `${s.name} has no owner` }))),
     noteNotices,
     asks: [
-      ...open.flatMap(i => waits(i, t.series[i.seriesId].workspace, settingsOf(i.seriesId)).map(({ who, e }) => ({ who, path: path(i), since: e.at, text: e.text as string, note: e.by !== 'agent' || !e.ask }))),
+      ...open.flatMap(i => waits(i, t.series[i.seriesId].workspace, settingsOf(i.seriesId)).map(({ who, e }) => ({
+        who, path: path(i), instance: i.id, id: `c${e.seq}`, kind: e.ask === true ? 'ask' : (e.ask as string | undefined) ?? 'note',
+        since: e.at, text: e.text as string, note: e.by !== 'agent' || !e.ask,
+      }))),
       // rf 0.19.2 reads only asks; projected notices are not actionable asks.
       ...noteNotices.filter(n => n.kind === 'open').map(n => ({ who: me.email, path: n.path, since: n.at, text: n.text, note: true, legacyNotice: true })),
     ],

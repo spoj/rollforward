@@ -125,7 +125,7 @@ function replyTarget(log: readonly Entry[], e: Entry) {
 
 function responds(log: readonly Entry[], c: Entry, e: Entry, owner?: string): boolean {
   if (e.thread !== c.thread) return false;
-  if (e.on === c.seq) return ['signoff', 'reject', 'withdraw'].includes(e.op);
+  if (e.on === c.seq) return ['signoff', 'reject', 'withdraw', 'dismiss'].includes(e.op);
   const legacy = e.parent === undefined && e.on === undefined;
   if (legacy && (e.op === 'signoff' || e.op === 'resolve')) return true;
   if (e.op !== 'comment' || !legacy && e.parent !== c.seq || c.ask === 'proposal') return false;
@@ -234,13 +234,13 @@ export function conversation(rows: readonly MessageRow[], instances: readonly In
         if (e.noteEpoch === epoch && !proof.stale && (proof.epoch === undefined || proof.epoch === epoch) && i.doc.status === 'open' && !answered(i.log, e))
           note.proposal = { inst: i.id, seq: e.seq, label: i.label };
       }
-    } else if (i && (e.op === 'signoff' || e.op === 'reject') && e.noteDecision === true) {
+    } else if (i && (e.op === 'signoff' || e.op === 'reject' || e.op === 'dismiss') && e.noteDecision === true) {
       const note = typeof e.noteFor === 'string'
         ? (e.noteFor.startsWith('c') && typeof e.on === 'number' && e.on > i.copied ? notes.get(`${i.id}/${e.noteFor}`) : undefined)
         : proposals.get(`${scope}/${e.on}`);
       if (note && !note.settled) {
         note.settled = { seq: e.seq, op: e.op === 'signoff' ? 'taken' : 'aside', at: e.at, by: e.by,
-          text: e.op === 'signoff' ? 'The owner approved the proposal.' : 'The owner rejected the proposal.', see: { inst: i.id, label: i.label, thread: `c${e.on}` } };
+          text: e.op === 'signoff' ? 'The owner approved the proposal.' : e.op === 'dismiss' ? 'The owner dismissed the proposal.' : 'The owner rejected the proposal.', see: { inst: i.id, label: i.label, thread: `c${e.on}` } };
         delete note.proposal;
       }
     }

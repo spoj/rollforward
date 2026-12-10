@@ -1099,6 +1099,7 @@ function logText(e) {
     close: () => `${w} closed the instance${e.accepted ? `<div class="d">Accepting what the agent did for ${e.accepted.length} ask${e.accepted.length > 1 ? 's' : ''} still waiting</div>` : ''}${e.commit ? `<div class="d">Commit <code>${e.commit.slice(0, 7)}</code></div>` : ''}`,
     signoff: () => `${w} ${e.approved === false ? 'rejected' : 'approved'}${e.on ? ` c${e.on}` : ''}<div class="d">${e.text ? `${esc(e.text)} · ` : ''}Commit <code>${e.commit.slice(0, 7)}</code></div>`,
     reject: () => `${w} rejected c${e.on}${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
+    dismiss: () => `${w} dismissed c${e.on}${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
     withdraw: () => `${w} withdrew c${e.on}${e.see ? `, answered in c${e.see}` : ''}<div class="d">${esc(e.text)}</div>`,
     commit: () => e.error ? `${e.run ? `Run ${e.run}'s changes weren't` : "What's above wasn't"} committed<div class="d">${esc(e.error)}</div>` : `${w} committed the folder<div class="d">${esc(e.message)} · Commit <code>${e.commit.slice(0, 7)}</code></div>`,
     abandon: () => `${w} abandoned the instance`,
@@ -1519,16 +1520,17 @@ function attachmentHtml(file, inline = false) {
 function threadsOf() {
   const out = new Map(), open = editable(), waiting = new Map((data?.waiting ?? []).map(w => [w.seq, w.who]));
   for (const e of data?.log ?? []) {
-    if (!['comment', 'resolve', 'signoff', 'reject', 'withdraw'].includes(e.op)) continue;
+    if (!['comment', 'resolve', 'signoff', 'reject', 'withdraw', 'dismiss'].includes(e.op)) continue;
     if (!out.has(e.thread)) out.set(e.thread, { id: e.thread, item: e.item, ref: e.ref, posts: [] });
     const t = out.get(e.thread), root = +e.thread.slice(1);
     t.last = e;
     if (e.op === 'resolve') continue;
     if (e.op === 'withdraw') { t.posts.find(p => p.seq === e.on).withdrawn = e; continue; }
-    // Where it hangs: under its parent, an approval or a rejection under its proposal; from before replies named what they answer,
+    // Where it hangs: under its parent, an approval, rejection or dismissal under its ask; from before replies named what they answer,
     // under the first.
     const under = e.parent ?? e.on ?? (e.seq === root ? undefined : root);
     if (e.op === 'comment') t.posts.push({ ...e, under, waits: waiting.get(e.seq) });
+    else if (e.op === 'dismiss') t.posts.push({ ...e, under, text: `Dismissed${e.text ? `: ${e.text}` : ''}` });
     // A sign-off with approved false is rf 0.12's reject.
     else t.posts.push({ ...e, under, text: `${e.op === 'reject' || e.approved === false ? 'Rejected' : 'Approved'}${e.text ? `: ${e.text}` : ''}` });
   }

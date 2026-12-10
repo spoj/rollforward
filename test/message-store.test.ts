@@ -414,3 +414,45 @@ test("dismissing notices tells the dismisser's pages alone, never every listener
   assert.deepEqual(heard, []);
   assert.deepEqual(seen, [`${by} tree`, `${by} tree`]);
 });
+
+test('reader floor validates, projects, and resolves op: dismiss and tolerates open screen.json after historical close', async t => {
+  const { answered, conversation, waitsOn } = await import('../src/messages.ts');
+  const { dir, root, inst } = fixture(t);
+  const note = inst.append('colleague@demo.test', 'comment', { text: 'Legacy note', thread: 'c2', informs: true });
+  const ask = inst.append('agent', 'comment', { thread: 'c3', text: 'Send report?', ask: 'proposal', run: 1, noteFor: `c${note.seq}`, noteEpoch: 1, authorityOwner: by, authorityEpoch: 1 });
+  const q = inst.append('agent', 'comment', { thread: 'c4', text: 'Which entity?', ask: 'question', run: 1, authorityOwner: by, authorityEpoch: 1 });
+  assert.equal(answered(inst.log, ask, inst.log.length, by), false);
+  assert.equal(answered(inst.log, q, inst.log.length, by), false);
+
+  // Invalid dismiss entries (missing `on`, or carrying `files`) are rejected by validateMessage.
+  assert.throws(() => inst.append(by, 'dismiss', { thread: ask.thread, quiet: true }), /invalid dismiss entry/);
+  assert.throws(() => inst.append(by, 'dismiss', { thread: ask.thread, on: ask.seq, quiet: true, files: ['upload/attachments/a.txt'] }), /invalid dismiss entry/);
+
+  // Valid dismiss entries project cleanly, mark asks answered, settle noteFor as aside, and survive --verify-only reload.
+  inst.append(by, 'dismiss', { thread: ask.thread, on: ask.seq, quiet: true, text: 'Not needed', noteDecision: true, noteFor: `c${note.seq}` });
+  inst.append(by, 'dismiss', { thread: q.thread, on: q.seq, quiet: true });
+  assert.equal(answered(inst.log, ask, inst.log.length, by), true);
+  assert.equal(answered(inst.log, q, inst.log.length, by), true);
+  assert.deepEqual(waitsOn(inst, by, 0, 0, { epoch: 1, workspace: 'w' }), []);
+  const conv = conversation(messagesAt(dir), [inst], 1);
+  const settledNote = conv.notes.find(n => n.id === `c${note.seq}`);
+  assert.equal(settledNote?.settled?.op, 'aside');
+
+  // put() records item metadata on remove.
+  writeFileSync(join(inst.dir, 'working', 'out.csv'), 'a\n');
+  inst.put(JSON.stringify({ rev: inst.doc.rev, items: [{ id: 'out1', name: 'Output One', kind: 'output', file: 'working/out.csv' }] }), 1);
+  inst.put(JSON.stringify({ rev: inst.doc.rev, items: [] }), 1);
+  const rem = inst.log.findLast(e => e.op === 'remove')!;
+  assert.equal(rem.item, 'out1');
+  assert.equal(rem.name, 'Output One');
+  assert.equal(rem.kind, 'output');
+  assert.equal(rem.file, 'working/out.csv');
+
+  // Read-only --verify-only accepts op: dismiss rows AND an open screen.json with a historical close entry.
+  inst.append(by, 'close', { commit: '0'.repeat(40) });
+  inst.syncLog();
+  replaceReadOnly(join(inst.dir, 'screen.json'), JSON.stringify({ rev: inst.doc.rev, status: 'open', items: [] }, null, 1));
+  openStore(root, undefined, true);
+  const reloaded = instance(inst.id);
+  assert.equal(reloaded.log.filter(e => e.op === 'dismiss').length, 2);
+});

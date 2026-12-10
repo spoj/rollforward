@@ -469,10 +469,8 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
           if (existsSync(notesDir(sdir))) repairs.push(`${notesDir(sdir)}: deleted task notes not cleared`);
         }
       } else {
-        const copiedSeq = log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
-        const terminal = log.findLast(e => e.seq > copiedSeq && (e.op === 'close' || e.op === 'abandon'));
-        const expectedStatus = terminal ? 'closed' : doc.status;
-        if (doc.status !== expectedStatus) repairs.push(`${instDir}/screen.json: status ${doc.status} does not match ${expectedStatus}`);
+        // Non-deleted instances tolerate both 'open' and 'closed' on disk (reader floor for future close-less cutover).
+        if (doc.status === 'deleted') repairs.push(`${instDir}/screen.json: non-deleted instance has deleted status`);
         if (new Projection(() => join(instDir, 'log.jsonl'), log).needsSync()) repairs.push(`${instDir}/log.jsonl: projection out of sync`);
       }
     }
@@ -1173,7 +1171,7 @@ export class Instance {
     if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new HttpError(400, 'screen must be an object');
     if (doc.rev == null) throw new HttpError(400, 'missing rev: take it from rf show and merge');
     if (doc.rev !== this.doc.rev) throw new HttpError(409, `stale rev ${doc.rev}: each put and upload moves the screen on: run rf show and merge`);
-    if (doc.status !== undefined && doc.status !== this.doc.status) throw new HttpError(400, 'status is set by the server; leave it out or as it is');
+    if (doc.status !== undefined && doc.status !== this.doc.status && !(this.doc.status === 'open' && ['closed', 'abandoned'].includes(doc.status as string))) throw new HttpError(400, 'status is set by the server; leave it out or as it is');
     if (!Array.isArray(doc.items)) throw new HttpError(400, 'items must be an array');
     const errors: string[] = [], ids = new Set<string>();
     const old = new Map(this.doc.items.map(i => [i.id, i]));
@@ -1213,7 +1211,7 @@ export class Instance {
       if (!o || o.name !== i.name || o.kind !== i.kind || JSON.stringify(o.from) !== JSON.stringify(i.from) || o.headline !== i.headline || o.source !== i.source || o.destination !== i.destination)
         this.append('agent', 'item', { run, item: i.id, name: i.name, kind: i.kind, from: i.from, headline: i.headline, source: i.source, destination: i.destination });
     }
-    for (const o of this.doc.items) if (!ids.has(o.id)) this.append('agent', 'remove', { run, item: o.id });
+    for (const o of this.doc.items) if (!ids.has(o.id)) this.append('agent', 'remove', { run, item: o.id, name: o.name, kind: o.kind, ...(o.file !== null && { file: o.file }) });
     this.doc = { rev: this.doc.rev, status: this.doc.status, items: doc.items };
     this.save();
     return this.doc.rev;

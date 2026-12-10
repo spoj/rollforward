@@ -6,7 +6,7 @@ import { appendLine, changes, replaceFile } from './system.ts';
 export type MessageAnchor = { instance?: string; item?: string; ref?: string };
 export type StoredMessage = { id: number; anchor: MessageAnchor; kind: string; entry: Entry; legacyOpen?: true };
 
-export const instanceMessage = (e: Entry) => ['comment', 'signoff', 'reject', 'withdraw', 'wake-check', 'settle'].includes(e.op) || e.op === 'wake' && typeof e.check === 'string';
+export const instanceMessage = (e: Entry) => ['comment', 'signoff', 'reject', 'withdraw', 'dismiss', 'wake-check', 'settle'].includes(e.op) || e.op === 'wake' && typeof e.check === 'string';
 export const seriesNote = (op: string) => ['note', 'taken', 'aside'].includes(op);
 export const unprojectedMessage = (op: string) => ['request', 'request-decision', 'dismiss-note', 'note-verdict'].includes(op);
 export const eventsFile = (dir: string, instance: string) => join(dir, 'events', instance, 'events.jsonl');
@@ -136,6 +136,8 @@ export function validateMessage(m: unknown, where: string, live = false): assert
       || (e.source !== undefined && (typeof e.source !== 'string' || !/^[\w-]+$/.test(e.source)))
       : !positive(e.request) || !['started', 'dismissed'].includes(e.how as string))))
     throw new Error(`${where}: invalid request entry`);
+  if (e.op === 'dismiss' && (!positive(e.on) || e.files !== undefined || (e.quiet !== undefined && typeof e.quiet !== 'boolean')))
+    throw new Error(`${where}: invalid dismiss entry`);
   if ((e.text !== undefined && typeof e.text !== 'string') || ((e.op === 'comment' || note) && typeof e.text !== 'string')
     || (e.op === 'wake-check' && typeof e.message !== 'string'))
     throw new Error(`${where}: invalid message text`);
@@ -199,7 +201,7 @@ export function projectInstance(where: string, events: readonly Entry[], message
 
 function verdictTarget(e: Entry): number | undefined {
   if (e.op === 'note-verdict') return e.on as number;
-  if (e.noteDecision === true && (e.op === 'signoff' || e.op === 'reject') && typeof e.noteFor === 'string' && /^n[1-9]\d*$/.test(e.noteFor))
+  if (e.noteDecision === true && (e.op === 'signoff' || e.op === 'reject' || e.op === 'dismiss') && typeof e.noteFor === 'string' && /^n[1-9]\d*$/.test(e.noteFor))
     return Number(e.noteFor.slice(1));
 }
 
