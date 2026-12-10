@@ -681,6 +681,8 @@ export const instanceDirOf = (id: string) => cache.get(id)?.dir;
 // AGENTS.md files: agents/company.md, the admins', and agents/<workspace id>.md, each workspace's owners'.
 export const agentsFile = (id = 'company') => join(root, 'agents', `${id}.md`);
 
+export const findInstance = (id: string): Instance | undefined => cache.get(id);
+
 export function instance(id: string): Instance {
   const inst = cache.get(id);
   if (!inst) throw new HttpError(404, `no instance ${id}`);
@@ -938,7 +940,7 @@ export class Instance {
     }
     if (e.by !== 'server' && e.by !== 'agent') this._acted.add(e.by);
     if (NEWS_OPS.has(e.op)) this._news.push(e);
-    if (e.op !== 'dismiss' || !this._activeAt) this._activeAt = e.at;
+    if (e.op !== 'dismiss') this._activeAt = e.at;
   }
 
   private syncStats() {

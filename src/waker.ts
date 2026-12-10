@@ -107,8 +107,8 @@ const isOomRecovery = (e: Entry) => e.op === 'wake' && (e.recovery as { reason?:
 
 // Human acts carry the owner/epoch at append time; autonomous entries carry an immutable lease.
 export type Standing = { word: 'runner' | 'answer' | 'note'; starts: boolean };
-// Whether an entry can stand at all: a wake, or a person's or a note's upload, comment, signoff or reject.
-const stands = (e: Entry) => e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note));
+// Whether an entry can stand at all: a wake, or a person's or a note's upload, comment, signoff, reject or dismiss.
+const stands = (e: Entry) => e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject', 'dismiss'].includes(e.op) && (isPerson(e) || !!e.note));
 export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): Standing | undefined {
   if (!stands(e)) return undefined;
   if (inst.doc.status !== 'open') return e.note ? { word: 'note', starts: false } : undefined;
@@ -118,6 +118,7 @@ export function standing(inst: Instance, e: Entry, upto = inst.log.length, t?: T
   const lease = e.authority as Authority | undefined;
   const stale = e.op === 'wake' ? !lease || !sameAuthority(inst, lease, t, settings, us) : epoch !== r.epoch;
   if ((e.seq < line && e.seq <= readAt(inst, line)) || (stale && e.seq <= seenBefore(inst))) return undefined;
+  if (e.op === 'dismiss') return (e.seq < line || stale || e.by !== r.by || e.informs || e.note) ? { word: 'note', starts: false } : undefined;
   const sameSeries = !e.inst || (() => { try { return instance(e.inst as string).seriesId === inst.seriesId; } catch { return false; } })();
   const hasConsent = !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace;
   const target = e.seq > inst.log.length && e.op !== 'wake' && isPerson(e)
@@ -197,18 +198,37 @@ export const PROMPT_OUTCOMES_MAX_CHARS = 3000;
 export const PROMPT_HERE_MAX_COUNT = 20;
 export const PROMPT_HERE_MAX_CHARS = 6000;
 
-function clipPromptText(raw: unknown, max: number, suffix: string): string {
-  const str = String(raw ?? '');
-  if (str.length <= max) return str;
-  let end = max;
-  const c = str.charCodeAt(end - 1);
-  if (c >= 0xd800 && c <= 0xdbff) end--;
-  return `${str.slice(0, end)}\u2026 (${suffix})`;
+function jsonCodeUnitLen(code: number): number {
+  if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x0c || code === 0x0a || code === 0x0d || code === 0x09) return 2;
+  if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) return 6;
+  return 1;
 }
 
+function jsonClipPromptText(raw: unknown, maxJsonChars: number, suffix: string): string {
+  const str = String(raw ?? '');
+  const full = JSON.stringify(str);
+  if (full.length <= maxJsonChars) return full;
+  const tail = `\u2026 (${suffix})`;
+  const tailJsonLen = JSON.stringify(tail).length - 2;
+  const budget = Math.max(0, maxJsonChars - 2 - tailJsonLen);
+  let used = 0, end = 0;
+  while (end < str.length) {
+    const code = str.charCodeAt(end);
+    const isSurrogatePair = code >= 0xd800 && code <= 0xdbff && end + 1 < str.length
+      && str.charCodeAt(end + 1) >= 0xdc00 && str.charCodeAt(end + 1) <= 0xdfff;
+    const step = isSurrogatePair ? 2 : 1;
+    const add = isSurrogatePair ? 2 : jsonCodeUnitLen(code);
+    if (used + add > budget) break;
+    used += add;
+    end += step;
+  }
+  return JSON.stringify(str.slice(0, end) + tail);
+}
+
+type PromptPart = { prefix: string; text: unknown; postfix?: string; suffix: string };
 function tailPromptItems<T>(
   items: readonly T[],
-  format: (item: T, maxLen: number) => string,
+  build: (item: T) => PromptPart,
   maxCount: number,
   maxChars: number,
 ): { shown: string[]; total: number; omitted: number } {
@@ -216,11 +236,31 @@ function tailPromptItems<T>(
   const picked: string[] = [];
   let chars = 0;
   for (let i = items.length - 1; i >= 0 && picked.length < maxCount; i--) {
-    const budget = picked.length === 0 ? maxChars : Math.min(2000, Math.max(200, maxChars - chars));
-    const s = format(items[i], budget);
-    if (picked.length > 0 && chars + s.length + 2 > maxChars) break;
+    const sep = picked.length > 0 ? 2 : 0;
+    const { prefix, text, postfix = '', suffix } = build(items[i]);
+    const overhead = prefix.length + postfix.length;
+    const remaining = maxChars - chars - sep;
+    const rawJson = JSON.stringify(String(text ?? ''));
+    const full = `${prefix}${rawJson}${postfix}`;
+    if (picked.length === 0) {
+      const cap = Math.max(2, maxChars - overhead);
+      const s = full.length <= maxChars ? full : `${prefix}${jsonClipPromptText(text, cap, suffix)}${postfix}`;
+      picked.push(s);
+      chars = s.length;
+      continue;
+    }
+    if (full.length <= remaining) {
+      picked.push(full);
+      chars += sep + full.length;
+      continue;
+    }
+    const textBudget = Math.min(2000, remaining - overhead);
+    const tailLen = JSON.stringify(`\u2026 (${suffix})`).length;
+    if (textBudget < tailLen + 16) break;
+    const s = `${prefix}${jsonClipPromptText(text, textBudget, suffix)}${postfix}`;
+    if (chars + sep + s.length > maxChars) break;
     picked.push(s);
-    chars += s.length + 2;
+    chars += sep + s.length;
   }
   picked.reverse();
   return { shown: picked, total: items.length, omitted: items.length - picked.length };
@@ -241,17 +281,22 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   };
   // Outcomes recorded on closed instances before it, so context isn't lost on roll-forward (bounded on long series).
   const allOutcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => ({ i, e })));
-  const outcomesTail = tailPromptItems(allOutcomes, ({ i, e }, maxLen) => {
+  const reachableSeries = allOutcomes.length ? new Set([inst.seriesId, ...reach(t, inst.seriesId)]) : undefined;
+  const outcomesTail = tailPromptItems(allOutcomes, ({ i, e }) => {
     const see = e.see;
     const seeLabel = see && (() => {
       try {
         const s = instance(see.inst);
-        if (s.hole) return see.label;
+        if (s.hole || !reachableSeries!.has(s.seriesId)) return see.label;
         return s.seriesId === inst.seriesId ? s.label : `${t.series[s.seriesId]?.name ?? ''}/${s.label}`.replace(/^\//, '');
       } catch { return see.label; }
     })();
-    const clipped = clipPromptText(e.text, maxLen, 'truncated; full outcome in earlier log.jsonl');
-    return `${i.label}${e.item ? ` ${e.item}${e.ref ? `@${e.ref}` : ''}` : ''}: ${JSON.stringify(clipped)}${see ? `, see ${seeLabel}${see.thread ? ` ${see.thread}` : ''}` : ''}`;
+    return {
+      prefix: `${i.label}${e.item ? ` ${e.item}${e.ref ? `@${e.ref}` : ''}` : ''}: `,
+      text: e.text,
+      postfix: see ? `, see ${seeLabel}${see.thread ? ` ${see.thread}` : ''}` : '',
+      suffix: 'truncated; full outcome in earlier log.jsonl',
+    };
   }, PROMPT_OUTCOMES_MAX_COUNT, PROMPT_OUTCOMES_MAX_CHARS);
   const from = (e: Note) => {
     if (e.by !== 'agent') return who(e.by);
@@ -315,13 +360,30 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     const forWho = askWaitsOn(inst.log, inst.copied, e, curAuth);
     return forWho ? [{ e, forWho }] : [];
   }) : [];
-  const asksTail = tailPromptItems(asks, ({ e, forWho }, maxLen) =>
-    `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, ${JSON.stringify(clipPromptText(e.text, maxLen, 'truncated; full ask in log.jsonl'))}`,
-    PROMPT_ASKS_MAX_COUNT, PROMPT_ASKS_MAX_CHARS);
+  const asksTail = tailPromptItems(asks, ({ e, forWho }) => ({
+    prefix: `c${e.seq}, ${e.ask === 'proposal' ? 'proposal' : 'question'} for ${who(forWho)}, `,
+    text: e.text,
+    suffix: 'truncated; full ask in log.jsonl',
+  }), PROMPT_ASKS_MAX_COUNT, PROMPT_ASKS_MAX_CHARS);
   const series = open.filter(e => !e.anchor), here = open.filter(e => e.anchor);
-  const hereTail = tailPromptItems(here, (e, maxLen) =>
-    `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, ${JSON.stringify(clipPromptText(e.text, maxLen, 'truncated; full note in log.jsonl'))}${files(e).map(f => `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`).join('')}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`,
-    PROMPT_HERE_MAX_COUNT, PROMPT_HERE_MAX_CHARS);
+  const hereFiles = (e: Note) => {
+    const fs = files(e);
+    const shown: string[] = [];
+    let chars = 0;
+    for (const f of fs) {
+      const part = `, ${typeof f === 'string' ? f : f.inst === inst.id ? f.path : `${paths.get(f.inst)}/${f.path}`}`;
+      if (shown.length >= 20 || (shown.length > 0 && chars + part.length > SERIES_NOTE_CHARS)) break;
+      shown.push(part);
+      chars += part.length;
+    }
+    return shown.join('') + (shown.length < fs.length ? `, (+${fs.length - shown.length} more in log.jsonl)` : '');
+  };
+  const hereTail = tailPromptItems(here, e => ({
+    prefix: `${e.id}, on ${e.anchor!.label}${e.anchor!.item ? ` ${e.anchor!.item}` : ''}${e.anchor!.ref ? `@${e.anchor!.ref}` : ''}, from ${from(e)} at ${e.at}, `,
+    text: e.text,
+    postfix: `${hereFiles(e)}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`,
+    suffix: 'truncated; full note in log.jsonl',
+  }), PROMPT_HERE_MAX_COUNT, PROMPT_HERE_MAX_CHARS);
   const owner = first ? asPerson(by) : null;
   const catalog = first && by && lease.workspace ? catalogSitesView() : undefined;
   const untickedApproved = catalog
@@ -444,8 +506,8 @@ function flush(a: Active) {
   const steerTail = seriesNotesTail(newSeries);
   const freshLocal = openNotes(all, a.inst.id).filter(e => e.seq > a.sent);
   const fresh = [...steerTail.shown, ...freshLocal];
-  // What it is told of reaches it at once, notes too.
-  if (!entries.some(told) && !fresh.length) {
+  // What it is told of reaches it at once, notes too (never steering solely for a quiet dismiss).
+  if (!entries.some(e => told(e) && e.op !== 'dismiss') && !fresh.length) {
     a.noted = newSeriesAll.at(-1)?.seq ?? a.noted;
     return;
   }
@@ -1839,7 +1901,7 @@ function hasLoginHold(inst: Instance): boolean {
 // What reads a log, due() and hasLoginHold(), goes last, as a sweep asks this of every task.
 function isIdleUngroupedEligible(sid: string, inst: Instance, now: number, idleMs: number, allowedOwners?: Set<string>, ignoreClosing = false, t = treeView(), w = wakesView()): boolean {
   if (inst.hole || (!ignoreClosing && inst.closing) || inst.doc.status !== 'open') return false;
-  const lastMs = Date.parse(inst.log.at(-1)?.at ?? '');
+  const lastMs = Date.parse(inst.activeAt);
   if (!Number.isFinite(lastMs) || now - lastMs < idleMs) return false;
   const s = t.series[sid];
   if (!s || !s.single || archived(t, sid) || busy(sid)) return false;

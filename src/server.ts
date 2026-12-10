@@ -8,7 +8,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentsFile, closedBefore, createInstance, ensureSeriesContent, keep, renameInstance, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, folderName, seriesDir, seriesIndexStats, verifyIndexes, type Entry, type Instance } from './store.ts';
+import { agentsFile, closedBefore, createInstance, ensureSeriesContent, findInstance, keep, renameInstance, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, folderName, seriesDir, seriesIndexStats, verifyIndexes, type Entry, type Instance } from './store.ts';
 import { AGENT, commit, committed, drainGit, refused } from './git.ts';
 import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
@@ -33,7 +33,7 @@ import { find, killTree, sample, startOf, type Monitor, type Sandbox } from './m
 import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './series.ts';
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, dismissible, isPerson, logIndex, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
-import { appendMessage, notesDir } from './message-store.ts';
+import { appendMessage, noteEntries, notesDir } from './message-store.ts';
 import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stepWeeklyLabel, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
 
 const root = resolve(process.argv[2]);
@@ -327,6 +327,20 @@ function askExcerpt(text: unknown): string {
   const c = line.charCodeAt(end - 1);
   if (c >= 0xd800 && c <= 0xdbff) end--;
   return line.slice(0, end) + '\u2026';
+}
+
+function shouldSettleNoteOnDismiss(inst: Instance, askTarget: Entry, epoch: unknown): boolean {
+  if (typeof askTarget.noteFor !== 'string' || typeof epoch !== 'number' || askTarget.noteEpoch !== epoch) return false;
+  if (/^n[1-9]\d*$/.test(askTarget.noteFor)) {
+    const n = Number(askTarget.noteFor.slice(1));
+    return Number.isSafeInteger(n) && noteEntries(inst.series())[n - 1]?.op === 'note';
+  }
+  if (/^c[1-9]\d*$/.test(askTarget.noteFor)) {
+    return seriesConversation(inst.seriesId, undefined, epoch).notes.some(
+      n => n.id === askTarget.noteFor && n.anchor?.inst === inst.id && !n.settled && n.proposal?.inst === inst.id && n.proposal.seq === askTarget.seq,
+    );
+  }
+  return false;
 }
 function owner(inst: Instance, t?: Tree, settings?: SeriesSettings, us = usersView()) {
   const s = settings ?? seriesSettings(inst.series()), r = ownerOf(inst, t, s), offers = logins(r.by).flatMap(l => l.offers);
@@ -1634,30 +1648,29 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       }
       const note = typeof payload.text === 'string' ? payload.text.trim() : '';
       const by = me.email;
+      const preTree = treeView();
       const dismissed: { instance: string; id: string; seq: number }[] = [];
       const skipped: { instance: string; id: string; reason: string }[] = [];
       for (const pair of pairs) {
-        let instObj: Instance | undefined;
-        try { instObj = instance(pair.instance); } catch { instObj = undefined; }
-        const preTree = instObj ? tree() : undefined;
-        const preS = instObj && preTree ? preTree.series[instObj.seriesId] : undefined;
-        const preW = preS && preTree ? preTree.workspaces[preS.workspace] : undefined;
+        const instObj = findInstance(pair.instance);
+        const preS = instObj ? preTree.series[instObj.seriesId] : undefined;
+        const preW = preS ? preTree.workspaces[preS.workspace] : undefined;
         if (!instObj || !preS || !preW || !canSee(me, preW)) {
           skipped.push({ instance: pair.instance, id: pair.id, reason: 'not dismissible' });
           continue;
         }
         const did = await inOrder(instObj.id, async () => {
           const freshMe = recheckRequest(req, true)!;
-          const liveTree = tree(), liveS = liveTree.series[instObj!.seriesId], liveW = liveS && liveTree.workspaces[liveS.workspace];
+          const liveTree = treeView(), liveS = liveTree.series[instObj.seriesId], liveW = liveS && liveTree.workspaces[liveS.workspace];
           if (!liveS || !liveW || !canSee(freshMe, liveW) || liveW.archived || liveS.archived
-            || instObj!.hole || instObj!.doc.status !== 'open' || instObj!.closing) return null;
-          const settings = seriesSettings(instObj!.series());
+            || instObj.hole || instObj.doc.status !== 'open' || instObj.closing) return null;
+          const settings = seriesSettings(instObj.series());
           if (!settings.owner || settings.owner !== by) return null;
-          const target = commentAt(instObj!.log, pair.id);
+          const target = commentAt(instObj.log, pair.id);
           const current = { by: settings.owner, epoch: settings.epoch, workspace: liveS.workspace };
-          if (!target || !dismissible(instObj!, target, by, current)) return null;
-          const settlesNote = Boolean(target.noteFor && typeof settings.epoch === 'number' && target.noteEpoch === settings.epoch);
-          const entry = instObj!.append(by, 'dismiss', {
+          if (!target || !dismissible(instObj, target, by, current)) return null;
+          const settlesNote = shouldSettleNoteOnDismiss(instObj, target, settings.epoch);
+          const entry = instObj.append(by, 'dismiss', {
             thread: target.thread,
             on: target.seq,
             quiet: true,
@@ -2531,6 +2544,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       return send(res, 200, { reset: true });
     }
     const stOf = standingOf(inst);
+    const settings = seriesSettings(inst.series());
     const hasDone = rawNew.some(e => e.op === 'done');
     if (hasDone) {
       const ix = logIndex(inst.log);
@@ -2545,7 +2559,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           const e = inst.log[k];
           if (e.op === 'corrected' || e.op === 'said') continue;
           if (e.seq > newSeen) break;
-          if ((e.op === 'wake' || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note))) && !stOf(e)) {
+          if ((e.op === 'wake'
+            || (['upload', 'comment', 'signoff', 'reject'].includes(e.op) && (isPerson(e) || !!e.note))
+            || (e.op === 'dismiss' && (isPerson(e) || !!e.note) && (e.authorityEpoch !== settings.epoch || e.by !== settings.owner || !!e.informs || !!e.note))) && !stOf(e)) {
             return send(res, 200, { reset: true });
           }
         }
@@ -2555,7 +2571,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (!verifyOnly && url.searchParams.get('peek') !== '1' && inst.log.length) see(by, inst.id, inst.log.at(-1)!.seq);
     const liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
     const openNow = inst.doc.status === 'open';
-    const settings = seriesSettings(inst.series()), us = usersView();
+    const us = usersView();
     const who = owner(inst, liveTree, settings, us), current = { ...who, workspace: s.workspace };
     const standingDelta = Object.fromEntries(rawNew.flatMap(e => { const st = stOf(e); return st ? [[e.seq, st.word]] : []; }));
     const entries = rawNew.map(e => standingDelta[e.seq] === 'note' ? { ...e, note: true } : e);
@@ -2879,12 +2895,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       }
       const { thread, text, approved } = payload;
       if (action === 'dismiss') {
+        const liveTree = treeView(), s = seriesSettings(inst.series()), workspace = liveTree.series[inst.seriesId].workspace;
+        if (!s.owner) throw new HttpError(403, `${noOwnerHint(liveTree.workspaces[workspace])}; leave feedback or requests in Series Notes`);
+        if (by !== s.owner) throw new HttpError(403, `only the series owner, ${s.owner}, can dismiss asks`);
         const target = commentAt(inst.log, thread);
         const askTarget = target?.by === 'agent' && target.ask ? target : undefined;
         if (!askTarget) throw new HttpError(409, `${thread} is no question or proposal of the agent's`);
-        const liveTree = tree(), s = seriesSettings(inst.series()), workspace = liveTree.series[inst.seriesId].workspace;
-        if (!s.owner) throw new HttpError(403, `${noOwnerHint(liveTree.workspaces[workspace])}; leave feedback or requests in Series Notes`);
-        if (by !== s.owner) throw new HttpError(403, `only the series owner, ${s.owner}, can dismiss asks`);
         const current = { by: s.owner, epoch: s.epoch, workspace };
         if (!dismissible(inst, askTarget, by, current)) {
           if (askTarget.seq <= inst.copied) throw new HttpError(409, `${thread} is from before this instance was copied`);
@@ -2898,7 +2914,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           throw new HttpError(409, `${thread} is no longer waiting`);
         }
         const note = typeof text === 'string' ? text.trim() : '';
-        const settlesNote = Boolean(askTarget.noteFor && typeof s.epoch === 'number' && askTarget.noteEpoch === s.epoch);
+        const settlesNote = shouldSettleNoteOnDismiss(inst, askTarget, s.epoch);
         const entry = inst.append(by, 'dismiss', {
           thread: askTarget.thread,
           on: askTarget.seq,

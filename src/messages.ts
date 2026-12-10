@@ -118,7 +118,11 @@ export function decidable(inst: Pick<Instance, 'id' | 'log' | 'copied'>, e: Entr
 }
 
 export function dismissible(inst: Pick<Instance, 'id' | 'log' | 'copied'>, e: Entry, by: string, current: Current): boolean {
-  return Boolean(by && current.by && by === current.by && askWaitsOn(inst.log, inst.copied, e, current));
+  return Boolean(
+    by && current.by && by === current.by
+    && typeof e.thread === 'string' && /^c[1-9]\d*$/.test(e.thread)
+    && askWaitsOn(inst.log, inst.copied, e, current),
+  );
 }
 
 function replyTarget(log: readonly Entry[], e: Entry) {
