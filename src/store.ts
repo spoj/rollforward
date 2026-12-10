@@ -911,7 +911,7 @@ export class Instance {
   private _estimated = false;
   private _acted = new Set<string>();
   private _news: Entry[] = [];
-  private _activeAt = '';
+  private _activeEntry: Entry | undefined;
 
   constructor(id: string, dir: string, state?: { doc: Doc; log: Entry[] }) {
     this.id = id;
@@ -940,7 +940,7 @@ export class Instance {
     }
     if (e.by !== 'server' && e.by !== 'agent') this._acted.add(e.by);
     if (NEWS_OPS.has(e.op)) this._news.push(e);
-    if (e.op !== 'dismiss') this._activeAt = e.at;
+    if (e.op !== 'dismiss') this._activeEntry = e;
   }
 
   private syncStats() {
@@ -952,7 +952,7 @@ export class Instance {
       this._estimated = false;
       this._acted.clear();
       this._news.length = 0;
-      this._activeAt = '';
+      this._activeEntry = undefined;
       this._askRev++;
       this._convRev++;
       this._outcomeRev++;
@@ -967,7 +967,7 @@ export class Instance {
   get costEstimated(): boolean { this.syncStats(); return this._estimated; }
   get actedPeople(): ReadonlySet<string> { this.syncStats(); return this._acted; }
   get newsEntries(): readonly Entry[] { this.syncStats(); return this._news; }
-  get activeAt(): string { this.syncStats(); return this._activeAt || this.log.at(-1)?.at || ''; }
+  get activeAt(): string { this.syncStats(); return (this._activeEntry ?? this.log.at(-1))?.at || ''; }
 
   syncLog() { this.projection.sync(); }
   markLogClean() { this.projection.markClean(); }
