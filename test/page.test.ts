@@ -1798,7 +1798,7 @@ for (const act of ['comment-on', 'thread', 'comment-cell']) test(`${act} from a 
   } finally { await tab.close(); }
 });
 
-test("an instance is its Inputs, Steps and Outputs, left to right, each heading whole over its tiles; hovering an item marks what it's made from, which its card names; the list view, kept in this browser, shows each slice as a list, one over the other, sorting by a column", async () => {
+test("an instance is its Inputs, Steps and Outputs, left to right, each heading whole over its tiles; hovering an item uses normal hover without shading lineage while its card names what it's made from; the list view, kept in this browser, shows each slice as a list, one over the other, sorting by a column", async () => {
   await page.evaluate(() => location.hash === '#/3d70f7ca6f20' || new Promise(ok => { addEventListener('hashchange', ok, { once: true }); location.hash = '#/3d70f7ca6f20'; }));
   await page.waitForSelector('#steps .tile .fn:text-is("Eligible AR")');
   await page.setViewportSize({ width: 1280, height: 300 });
@@ -1808,8 +1808,8 @@ test("an instance is its Inputs, Steps and Outputs, left to right, each heading 
   assert.deepEqual(await page.locator('#ins .tile .fn').allTextContents(), ['Inventory at cost', 'AR aging']);
   assert.deepEqual(await page.locator('#outs .tile .fn').allTextContents(), ['Borrowing base']);
   await page.hover('#outs .tile[data-item=borrowing-base]');
-  assert.deepEqual(await page.locator('#panes .made').evaluateAll(els => els.map(e => (e as HTMLElement).dataset.item)), ['inventory', 'ar-aging', 'eligible'], 'through the step too');
-  assert.deepEqual(await page.locator('#panes .far').evaluateAll(els => els.map(e => (e as HTMLElement).dataset.item)), ['ar-aging'], 'what its sources are made from, fainter');
+  assert.equal(await page.locator('#panes .made').count(), 0, 'normal hover does not shade lineage tiles');
+  assert.equal(await page.locator('#panes .far').count(), 0, 'normal hover does not shade far lineage tiles');
   await page.click('#view [data-id=list]');
   assert.equal(await page.evaluate(() => localStorage.view), 'list');
   assert.deepEqual(await page.locator('#ins .lst th').allTextContents(), ['Name', 'Source', 'By', 'Changed', 'Threads']);

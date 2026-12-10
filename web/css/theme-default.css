@@ -15,15 +15,14 @@
   --primary: var(--ink); --primary-hover: #2b3039; --person-hover: #1a3eae; --on-fill: #fff;
   --btn-ink: var(--ink); --btn-rule: var(--rule-2); --btn-hover-rule: var(--ink-3); --seg-ink: var(--ink-3); --seg-sel-ink: var(--ink);
   --danger-ink: var(--red); --danger-rule: var(--red); --danger-bg: var(--sheet);
-  /* A tile or a list's row under the pointer, picked, and what it's made from, near and far. */
-  --hover-rule: var(--ink); --on-rule: var(--ink); --made-rule: var(--ink-2); --made-far-rule: var(--rule-2);
+  /* A tile or a list's row under the pointer and picked. */
+  --hover-rule: var(--ink); --on-rule: var(--ink);
   /* The top bar's app name and avatar, the sidebar's foot and counts, and the sign-in pages' ground. */
   --app-ink: var(--ink); --avatar-bg: var(--rule); --avatar-ink: var(--ink); --foot-ink: var(--ink-2); --version-bg: var(--sheet);
   --num-bg: var(--ink-3); --open-bg: var(--ink-2); --signin-bg: var(--paper);
-  /* States: a danger's hover, an ask's band, a proposal's violet and its band, a correction's amber, a delivery's green, what a file
-     is made from, a changed cell. */
+  /* States: a danger's hover, an ask's band, a proposal's violet and its band, a correction's amber, a delivery's green, a changed cell. */
   --red-bg: #fdf1f0; --ask-bg: #fff8f6; --propose: #6a3fc1; --propose-bg: #f7f4fd; --amber: #b45309; --amber-bg: #fff7ed; --corr-bg: #fffbeb; --green: #1f6f43;
-  --made: #eef0f3; --made-far: #f5f6f8; --tile-made: #f1f3f5; --tile-made-far: #f6f7f8; --changed: #fdf0c4; --chip: #eceff3;
+  --changed: #fdf0c4; --chip: #eceff3;
   /* A document's pages and a browser's screen keep grounds of their own. */
   --doc: #fff; --screen: #222;
   --backdrop: rgba(21,24,29,.3); --shadow-inset: inset 0 1px 2px rgba(0,0,0,.08); --shadow-menu: 0 6px 18px rgba(0, 0, 0, .12);

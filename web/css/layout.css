@@ -373,8 +373,6 @@ button.release:hover { text-decoration: underline; }
 .lrow { cursor: pointer; }
 .lrow:hover { background: var(--selected); box-shadow: inset 3px 0 0 var(--hover-rule); }
 .lrow.on, .lrow.drag { background: var(--selected); }
-.lrow.made { background: var(--made); box-shadow: inset 3px 0 0 var(--made-rule); }
-.lrow.made.far { background: var(--made-far); box-shadow: none; }
 .lrow .fn { display: block; }
 .lst td:first-child { min-width: 9em; }
 .lrow .file { display: block; font-size: 11.5px; }
@@ -392,23 +390,26 @@ button.release:hover { text-decoration: underline; }
 .ph h2 { margin: 0; font-size: 15px; font-weight: 600; }
 .ph .c { font-size: 13px; color: var(--ink-3); }
 .ph .btn { margin-left: auto; padding: 4px 10px; font-size: 12px; }
-.tile { position: relative; z-index: 2; background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--r1); padding: 11px 12px 10px; min-height: 96px; display: flex; flex-direction: column; gap: 4px; cursor: pointer; text-align: left; }
+.tile { position: relative; z-index: 2; background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--r1); padding: 10px 12px 9px; min-height: 88px; display: flex; flex-direction: column; gap: 4px; cursor: pointer; text-align: left; }
 .tile.on, .tile.drag { border-color: var(--on-rule); box-shadow: 0 0 0 1px var(--on-rule); }
-.ext { font: 500 10px/1 var(--mono); letter-spacing: .04em; color: var(--ink-3); display: flex; justify-content: space-between; align-items: baseline; }
+.ext { font: 500 10px/1.2 var(--mono); letter-spacing: .04em; color: var(--ink-3); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.ext-r { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.tile-st { font: 500 11px/1.2 var(--sans); letter-spacing: 0; white-space: nowrap; }
+.tile-st.pending { color: var(--ink-3); }
 .nc { font: 500 11.5px/1 var(--sans); letter-spacing: 0; color: var(--ink-3); padding-right: 10px; }
 .nc.q, .legend .tri.q { color: var(--red); border-top-color: var(--red); }
 .fn { font-size: 13px; font-weight: 500; line-height: 1.32; word-break: break-word; }
+.tile .fn { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .file { font-size: 12px; color: var(--ink-3); word-break: break-word; }
 .tile.person .fn, .tile.person .meta b { color: var(--person); }
-.meta { margin-top: auto; font-size: 12px; color: var(--ink-3); }
+.meta { margin-top: auto; font-size: 11.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .meta b { font-weight: 500; color: var(--ink); }
+.meta .meta-dst { color: var(--ink-3); }
 .corner { position: absolute; top: -1px; right: -1px; width: 0; height: 0; border-top: 12px solid var(--ink-3); border-left: 12px solid transparent; border-top-right-radius: var(--r1); }
 .tile.ghost { background: transparent; border: 1px dashed var(--rule-2); }
 .tile.ghost .fn { color: var(--ink-2); font-weight: 400; }
-/* Hovering a tile or a row marks it, what it's made from, and, fainter, what those are made from, all the way back. */
+/* Hovering a tile outlines only the hovered tile. */
 .tile:not(.on):hover { border-color: var(--hover-rule); }
-.tile.made { border-color: var(--made-rule); background: var(--tile-made); }
-.tile.made.far { border-color: var(--made-far-rule); background: var(--tile-made-far); }
 .tile.fresh::before { content: ''; position: absolute; top: 9px; left: -4px; width: 7px; height: 7px; border-radius: 50%; background: var(--ink); }
 .tile.flash { animation: flash 1.4s ease-out; }
 @keyframes flash { from { box-shadow: 0 0 0 4px var(--rule-2); } }
@@ -421,10 +422,11 @@ button.release:hover { text-decoration: underline; }
 .toast { background: var(--red); color: var(--on-fill); padding: 9px 14px; border-radius: var(--r1); font-size: 13px; max-width: min(560px, 92vw); white-space: pre-wrap; animation: fade 6s forwards; }
 .toast.ok { background: var(--ink); }
 @keyframes fade { 85% { opacity: 1; } to { opacity: 0; } }
-.hl { font-size: 12px; line-height: 1.35; }
-.dst, .sent { font-size: 11.5px; color: var(--ink-2); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.hl { font-size: 12px; line-height: 1.35; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hl.muted { color: var(--ink-3); }
+.dst, .sent { font-size: 11.5px; color: var(--ink-2); }
 .sent { color: var(--green); }
-.src { font-size: 11.5px; color: var(--ink-3); word-break: break-all; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.src { font-size: 11.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .also { margin-top: 16px; font-size: 12.5px; display: grid; gap: 4px; }
 .also .ah { font-size: 12px; color: var(--ink-3); display: flex; align-items: baseline; gap: 8px; }
 .also .also-toggle { border: 0; background: none; padding: 0; font: inherit; font-size: 11.5px; color: var(--ink-2); text-decoration: underline; cursor: pointer; }
@@ -495,7 +497,10 @@ iframe.mail { width: 100%; border: 0; background: var(--doc); }
 .empty { color: var(--ink-3); font-size: 13px; padding: 40px 28px; }
 
 .card { position: fixed; z-index: 20; width: 396px; max-height: 80dvh; overflow: auto; overflow-x: hidden; overflow-wrap: anywhere; background: var(--sheet); border: 1px solid var(--rule-2); border-radius: var(--r2); box-shadow: var(--shadow-card); padding: 14px 16px 12px; }
-.card .cf { font-weight: 600; font-size: 13px; word-break: break-word; }
+.card .cf-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.card .cf { font-weight: 600; font-size: 13.5px; line-height: 1.3; word-break: break-word; min-width: 0; }
+.card .card-st { flex: none; font-size: 12px; font-weight: 500; white-space: nowrap; }
+.card .card-st.pending { color: var(--ink-3); }
 .card.wide { width: 600px; }
 @media (min-width: 801px) {
   .card.wide.sheet { width: min(920px, 82vw); }
@@ -508,9 +513,26 @@ iframe.mail { width: 100%; border: 0; background: var(--doc); }
 .cpv .pvb::-webkit-scrollbar { width: 8px; height: 8px; }
 .cpv .pvb::-webkit-scrollbar-track { background: var(--rule); }
 .cpv .pvb::-webkit-scrollbar-thumb { background: var(--edge); border: 2px solid var(--rule); border-radius: 5px; }
-.card .cp { font-size: 12px; color: var(--ink-3); margin: 2px 0 10px; }
+.card .cp { font-size: 12px; color: var(--ink-3); margin: 2px 0 6px; line-height: 1.4; }
 .card .cp b { font-weight: 500; color: var(--ink); }
 .card .cp b.p { color: var(--person); }
+.card .cp-dest { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 0 0 6px; }
+.card .cp-dest-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.card .rcpt { display: inline-block; font-size: 11.5px; }
+.card .rcpt summary { cursor: pointer; color: var(--ink-3); text-decoration: underline; list-style: none; }
+.card .rcpt summary::-webkit-details-marker { display: none; }
+.card .rcpt summary:hover { color: var(--ink); }
+.card .rcpt[open] { width: 100%; }
+.card .rcpt-body { margin-top: 4px; padding: 6px 8px; background: var(--paper); border: 1px solid var(--rule); border-radius: var(--r1); display: grid; gap: 4px; font-size: 11.5px; color: var(--ink-2); }
+.card .rcpt-id { font: 11px/1.35 var(--mono); color: var(--ink-3); word-break: break-all; }
+.card .cp-from { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 0 0 8px; }
+.card .from-lbl { flex: none; }
+.card .from-chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.card .from-chip { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 7px; border-radius: var(--r1); background: var(--chip); border: 1px solid var(--rule); color: var(--ink-2); text-decoration: none; font-size: 11.5px; line-height: 1.45; }
+.card .from-chip:hover { border-color: var(--hover-rule); color: var(--ink); }
+.card .from-more { border: 1px solid var(--rule); background: var(--paper); color: var(--ink-2); border-radius: var(--r1); padding: 1px 7px; font: inherit; font-size: 11.5px; cursor: pointer; }
+.card .from-more:hover { border-color: var(--hover-rule); color: var(--ink); }
+.json-tbl td { max-width: 280px; white-space: normal; overflow-wrap: break-word; }
 .nb { border-top: 1px solid var(--rule); padding: 10px 0 2px; font-size: 13px; white-space: pre-wrap; }
 .ref { font: 500 11px/1.6 var(--mono); color: var(--ink); background: var(--chip); border-radius: 3px; padding: 1px 5px; margin-right: 6px; }
 .nb.waits { border-left: 3px solid var(--red); padding-left: 8px; }

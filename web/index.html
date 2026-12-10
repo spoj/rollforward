@@ -93,7 +93,7 @@ const ext = f => (f && f.includes('.') ? f.split('.').pop() : '').toUpperCase();
 let cardPv = null;
 // showClosed holds the series, and the workspaces for their Ungrouped tasks, whose closed instances the sidebar lists.
 // autoShowClosed tracks a series/workspace auto-expanded while viewing a closed instance (cleared when navigating away).
-let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, hover = null, showClosed = new Set(), autoShowClosed = null, pendingSideSync = true, showArchived = false, pv = null, me = null;
+let tree = [], expired = [], myLogins = [], cur = null, data = null, lines = [], linesKey = '', openItem = null, showClosed = new Set(), autoShowClosed = null, pendingSideSync = true, showArchived = false, pv = null, me = null;
 let auditRuns = new Map(), auditOpen = new Set(), auditLoadingRuns = new Set(), auditInst = '';
 const CONV_WINDOW = 40, CONV_DEEP_LIMIT = 200;
 let convLimit = CONV_WINDOW, convInst = '';
@@ -157,7 +157,7 @@ function toast(text, kind = '') {
 // one you took control of, as instance/site; full, the long comments opened in full; alone, the comment the conversation shows
 // alone, with what hangs under it, when a thread runs deeper than the panel shows; and withdrawn, those withdrawn opened to show
 // what they said.
-const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false };
+const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false, fromAll: null };
 const drawn = new WeakMap();
 
 function put(el, html) {
@@ -990,6 +990,22 @@ const copied = () => logIndex().copied;
 const outcomesOf = () => logIndex().outcomes;
 const outcomeText = e => e.op === 'abandon' ? 'abandoned' : e.op === 'correction' && e.kind ? `${e.kind}: ${e.text}` : e.text;
 
+function shortLeaf(s) {
+  if (!s) return '';
+  const clean = String(s).replace(/\s*\(after sign-off\)\s*$/i, '').trim();
+  const parts = clean.split(/\s*\/\s*/).filter(Boolean);
+  const leaf = parts.length > 1 ? `\u2026/${parts.at(-1)}` : clean;
+  return leaf.length > 56 ? leaf.slice(0, 55) + '\u2026' : leaf;
+}
+function shortPath(s) {
+  if (!s) return '';
+  const clean = String(s).replace(/\s*\(after sign-off\)\s*$/i, '').trim();
+  const parts = clean.split(/\s*\/\s*/).filter(Boolean);
+  if (parts.length >= 3) return `${parts[0]} / \u2026 / ${parts.at(-1)}`;
+  return clean;
+}
+const redundantHeadline = (name, hl) => !hl || String(hl).trim().toLowerCase() === String(name ?? '').trim().toLowerCase();
+
 function tile(item) {
   const ix = logIndex(), on = talkOn(item.id), open = on.filter(t => t.waits).length, fixed = ix.outcomeItems.has(item.id);
   const count = (fixed ? '<span class="corr">Outcome</span> ' : '') + (open ? `${open} to answer` : on.length ? `${on.length} comment${on.length > 1 ? 's' : ''}` : '');
@@ -1000,7 +1016,28 @@ function tile(item) {
   }
   const p = provenance(item.file), sent = ix.delivered.get(item.id)?.at(-1);
   const v = ix.versions.get(item.id) ?? 0;
-  return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' · v' + v : ''}</span><span class="nc ${open ? 'q' : ''}">${count}</span></div><div class="fn">${esc(item.name)}</div><div class="file">${esc(fname(item.file))}</div>${item.headline ? `<div class="hl">${esc(item.headline)}</div>` : ''}${item.source ? `<div class="src">${esc(item.source)}</div>` : ''}${item.destination ? `<div class="dst" title="${esc(item.destination)}">\u2192 ${esc(item.destination)}</div>` : ''}${sent ? `<div class="sent" title="${esc(sent.receipt)}${sent.at ? ` \u00b7 ${esc(fullWhen(sent.at))}` : ''}">Sent ${shortWhen(sent.at)} to ${esc(sent.to)}</div>` : ''}<div class="meta"><b>${person(p.by)}</b>${p.at ? ` · ${timeHtml(p.at)}` : ''}</div></div>`;
+  const fileTip = `${item.name} (${fname(item.file)})`;
+  const destFull = sent ? sent.to : item.destination;
+  const statusChip = sent
+    ? `<span class="sent tile-st" title="Sent to ${esc(sent.to)}${sent.at ? ` \u00b7 ${esc(fullWhen(sent.at))}` : ''}${sent.receipt ? ` \u00b7 ${esc(sent.receipt)}` : ''}">\u2713 Sent ${shortWhen(sent.at)}</span>`
+    : item.kind === 'output' && item.destination
+      ? `<span class="tile-st pending" title="${esc(item.destination)}">Pending</span>`
+      : '';
+  const showHl = !redundantHeadline(item.name, item.headline);
+  let subHtml = '';
+  let metaExtra = '';
+  if (item.kind === 'output') {
+    if (showHl) {
+      subHtml = `<div class="hl" title="${esc(item.headline)}">${esc(item.headline)}</div>`;
+      if (destFull) metaExtra = ` <span class="meta-dst" title="${esc(destFull)}">\u00b7 ${esc(shortLeaf(destFull))}</span>`;
+    } else if (destFull) {
+      subHtml = `<div class="hl muted" title="${esc(destFull)}">\u2192 ${esc(shortLeaf(destFull))}</div>`;
+    }
+  } else {
+    if (showHl) subHtml = `<div class="hl" title="${esc(item.headline)}">${esc(item.headline)}</div>`;
+    else if (item.source) subHtml = `<div class="src" title="${esc(item.source)}">${esc(shortPath(item.source))}</div>`;
+  }
+  return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}" title="${esc(fileTip)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' \u00b7 v' + v : ''}</span><span class="ext-r">${count ? `<span class="nc ${open ? 'q' : ''}">${count}</span>` : ''}${statusChip}</span></div><div class="fn">${esc(item.name)}</div>${subHtml}<div class="meta"><b>${person(p.by)}</b>${p.at ? ` \u00b7 ${timeHtml(p.at)}` : ''}${metaExtra}</div></div>`;
 }
 
 const isProcessStep = i => i.kind === 'step' && i.file === 'working/process.md';
@@ -1073,7 +1110,6 @@ function renderPanes() {
   put($('#outs'), head('Outputs', outs, outsAll, 'out') + body('out', outs, outsAll));
   put($('#steps'), head('Steps', steps, stepsAll) + body('step', steps, stepsAll));
   prevSigs = Object.fromEntries(items.map(i => [i.id, sig(i)]));
-  light();
 }
 
 // A slice as a dense list: a row an item, in the screen's order until a heading sorts it, a second click reversing it. A row with no
@@ -1092,16 +1128,6 @@ function listHtml(pane, xs) {
     + `<td>${r.i.file ? `<b>${person(r.p.by)}</b>${r.p.at ? ` ${timeHtml(r.p.at)}` : ''}` : r.i.kind === 'input' ? 'Missing' : 'Not built yet'}</td>${pane === 'out' ? `<td class="headline">${esc(r.headline)}</td>` : ''}<td>${r.changed}</td>`
     + `<td class="${r.asks ? 'q' : ''}">${r.asks ? `${r.asks} to answer` : r.on.length ? plural(r.on.length, 'comment') : ''}</td></tr>`;
   return `<table class="lst"><tr>${cols.map(([k, name]) => `<th data-act="sort" data-pane="${pane}" data-key="${k}" ${s?.key === k ? `aria-sort="${s.dir > 0 ? 'ascending' : 'descending'}"` : ''} ${k === 'changed' && was ? `title="Since ${esc(was.label)}"` : ''}>${name}</th>`).join('')}</tr>${rows.map(tr).join('')}</table>`;
-}
-
-// Hovering a tile or a row marks what it's made from, and, fainter, what those are made from, all the way back.
-function light() {
-  const from = id => data?.doc.items.find(i => i.id === id)?.from ?? [], near = new Set(from(hover)), up = new Set(), climb = id => { for (const f of from(id)) if (!up.has(f)) { up.add(f); climb(f); } };
-  if (hover) climb(hover);
-  for (const el of document.querySelectorAll('#panes :is(.tile, .lrow)[data-item]')) {
-    el.classList.toggle('made', up.has(el.dataset.item));
-    el.classList.toggle('far', up.has(el.dataset.item) && !near.has(el.dataset.item));
-  }
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -1963,15 +1989,31 @@ function renderCard() {
   const sheet = wide && (Boolean((cardPv?.att ?? cardPv)?.sheets) || SHEET_EXT.test(item.file));
   card.classList.toggle('wide', !!wide);
   card.classList.toggle('sheet', !!sheet);
-  let h = `<div class="cf">${esc(item.file ? fname(item.file) : item.name)}</div>`;
+  const deliveries = logIndex().delivered.get(item.id) ?? [], latestSent = deliveries.at(-1);
+  const statusHtml = latestSent
+    ? `<span class="sent card-st" title="${esc(fullWhen(latestSent.at))}">\u2713 Sent ${shortWhen(latestSent.at)}</span>`
+    : item.kind === 'output' && item.file && item.destination
+      ? '<span class="card-st pending">Pending</span>'
+      : '';
+  let h = `<div class="cf-row"><div class="cf" title="${esc(item.name)}">${esc(item.name)}</div>${statusHtml}</div>`;
   if (item.file) {
     const p = provenance(item.file), sw = shortWhen(p.at);
-    h += `<div class="cp"><b class="${p.person ? 'p' : ''}">${person(p.by)}</b> ${p.person ? 'uploaded' : 'made'} it${sw ? ` ${sw.includes(',') ? 'on' : 'at'} ${timeHtml(p.at)}` : ''} · ${esc(item.name)}${item.source ? `<br>${esc(item.source)}` : ''}`
-      + (item.kind === 'output' ? `<br>Destination: ${item.destination ? esc(item.destination) : 'stays here'}` : '')
-      + (logIndex().delivered.get(item.id) ?? []).map(e => `<br><span class="sent">Sent to ${esc(e.to)} ${when(e.at)} · ${esc(e.receipt)}</span>`).join('') + '</div>';
+    h += `<div class="cp">${esc(fname(item.file))} \u00b7 <b class="${p.person ? 'p' : ''}">${person(p.by)}</b> ${p.person ? 'uploaded' : 'made'} it${sw ? ` ${sw.includes(',') ? 'on' : 'at'} ${timeHtml(p.at)}` : ''}${item.source ? ` \u00b7 <span title="${esc(item.source)}">${esc(shortPath(item.source))}</span>` : ''}</div>`;
+    if (deliveries.length) {
+      const rcptRows = deliveries.map(e => `<div><b>${esc(e.to)}</b> \u00b7 ${when(e.at)}${e.receipt ? `<div class="rcpt-id">${esc(e.receipt)}</div>` : ''}</div>`).join('');
+      h += `<div class="cp cp-dest"><span class="sent cp-dest-line" title="${esc(latestSent.to)}">\u2192 ${esc(shortPath(latestSent.to))}${deliveries.length > 1 ? ` (${deliveries.length} sends)` : ''}</span><details class="rcpt"><summary title="Delivery receipt">Receipt</summary><div class="rcpt-body">${rcptRows}</div></details></div>`;
+    } else if (item.kind === 'output') {
+      const dest = item.destination || 'stays here';
+      h += `<div class="cp cp-dest">Destination: <span class="cp-dest-line" title="${esc(dest)}">${esc(item.destination ? shortPath(item.destination) : dest)}</span></div>`;
+    }
   } else h += `<div class="cp">${item.kind === 'input' ? 'Expected input, not there yet' : `${item.kind === 'step' ? 'Step' : 'Output'} not built yet`}</div>`;
   const from = (item.from ?? []).map(f => data.doc.items.find(i => i.id === f)).filter(Boolean);
-  if (from.length) h += `<div class="cp">Made from ${from.map(f => `<a data-act="opencard" data-item="${esc(f.id)}">${esc(f.name)}</a>`).join(', ')}</div>`;
+  if (from.length) {
+    const showAllFrom = ui.fromAll === item.id || from.length <= 3;
+    const shownFrom = showAllFrom ? from : from.slice(0, 3);
+    const moreBtn = from.length > 3 ? `<button class="from-more" data-act="from-all" data-item="${esc(item.id)}">${showAllFrom ? 'Show fewer' : `+${from.length - 3} more`}</button>` : '';
+    h += `<div class="cp cp-from"><span class="from-lbl">Made from</span> <span class="from-chips">${shownFrom.map(f => `<a class="from-chip" data-act="opencard" data-item="${esc(f.id)}" title="${esc(f.name)}">${esc(f.name)}</a>`).join('')}${moreBtn}</span></div>`;
+  }
   if (wide) h += `<div class="cpv">${cardPv.att ? `<div class="sub"><a data-act="attachment-back">\u2190 ${esc(cardPv.title)}</a> \u00b7 ${esc(cardPv.att.title)}</div>` : ''}${previewBody(cardPv.att ?? cardPv, true)}</div>`;
   // The item's open threads, each as it began, with where it stands.
   for (const t of talkOn(item.id)) {
@@ -3130,7 +3172,21 @@ function previewBody(p, inCard = false) {
   if (p.doc) return `<div class="pvb doc">${p.doc.map(b => b.h ? `<h${b.h}>${esc(b.text)}</h${b.h}>` : b.table ? `<table>${b.table.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</table>`
     : b.li !== undefined ? `<p class="li" style="margin-left:${18 + b.level * 18}px">${esc(b.li)}</p>` : `<p>${esc(b.p)}</p>`).join('')}</div>`;
   if (p.pdf) return `<div class="pvb pages">${Array.from({ length: p.pdf.pages }, (_, k) => `<img data-page="${k + 1}" alt="Page ${k + 1}"${p.pdf.shown[k + 1] ? ` src="${esc(p.pdf.shown[k + 1])}"` : ''}>`).join('')}</div>`;
-  if (p.text !== undefined) return `<div class="pvb">${p.md ? `<div class="say">${md(p.text, p.item && talkOn(p.item), p.path, p.inst)}</div>` : `<pre>${esc(p.text)}</pre>`}</div>`;
+  if (p.text !== undefined) {
+    if (p.md) return `<div class="pvb"><div class="say">${md(p.text, p.item && talkOn(p.item), p.path, p.inst)}</div></div>`;
+    if (/\.json$/i.test(p.path ?? '') && p.text.length < 512_000) {
+      try {
+        const parsed = JSON.parse(p.text);
+        const grid = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' && Array.isArray(parsed.values) ? parsed.values : null);
+        if (grid && grid.length && grid.every(r => Array.isArray(r) && r.every(c => c == null || typeof c !== 'object'))) {
+          const cap = grid.slice(0, 200);
+          return `<div class="pvb"><table class="sh json-tbl">${cap.map((r, i) => `<tr><td class="rn">${i + 1}</td>${r.map(c => `<td${typeof c === 'number' ? ' class="num"' : ''}>${esc(c == null ? '' : String(c))}</td>`).join('')}</tr>`).join('')}</table>${grid.length > cap.length ? `<div class="empty">Showing the first ${cap.length} of ${grid.length} rows.</div>` : ''}</div>`;
+        }
+        return `<div class="pvb"><pre>${esc(JSON.stringify(parsed, null, 2))}</pre></div>`;
+      } catch {}
+    }
+    return `<div class="pvb"><pre>${esc(p.text)}</pre></div>`;
+  }
   return `<div class="pvb"><div class="empty">${p.loading ? 'Loading…' : p.error ? esc(p.error) : 'No preview for this kind of file. Download it instead.'}</div></div>`;
 }
 // A PDF's pages, each fetched as it scrolls into view and kept apart from those the preview came with, so a card drawn again on each
@@ -3425,6 +3481,7 @@ async function onAct(act, el) {
     return;
   }
   if (act === 'also-all') { ui.alsoAll = !ui.alsoAll; renderPanes(); return; }
+  if (act === 'from-all') { ui.fromAll = ui.fromAll === el.dataset.item ? null : el.dataset.item; renderCard(); return; }
   if (act === 'cref') {
     if (el.dataset.inst === cur?.i?.id) showComment(+el.dataset.seq);
     else location.hash = `#/${el.dataset.inst}/c${el.dataset.seq}`;
@@ -3442,7 +3499,7 @@ async function onAct(act, el) {
     renderLog();
   }
   if (act === 'alone') { ui.alone = el.dataset.seq ? +el.dataset.seq : null; renderLog(); $('#log').scrollTop = 0; }
-  if (act === 'uncard') { openItem = null; renderCard(); renderPanes(); }
+  if (act === 'uncard') { openItem = null; ui.fromAll = null; renderCard(); renderPanes(); }
   if (act === 'view') { localStorage.view = el.dataset.id; renderPanes(); placeCard(); }
   if (act === 'item-order') { localStorage.itemOrder = el.dataset.id; ui.sort = {}; renderPanes(); placeCard(); }
   if (act === 'sort') {
@@ -4481,11 +4538,6 @@ $('#log').addEventListener('paste', e => {
 addEventListener('dragover', e => { if (!e.defaultPrevented) { e.preventDefault(); e.dataTransfer.dropEffect = 'none'; } });
 addEventListener('drop', e => e.preventDefault());
 $('#panes').addEventListener('scroll', placeCard, true);
-$('#panes').addEventListener('mouseover', e => {
-  const id = e.target.closest('.tile, .lrow')?.dataset.item ?? null;
-  if (id !== hover) { hover = id; light(); }
-});
-$('#panes').addEventListener('mouseleave', () => { hover = null; light(); });
 new ResizeObserver(placeCard).observe($('#panes'));
 matchMedia('(max-width: 800px)').addEventListener('change', renderPanes);
 
@@ -4497,7 +4549,7 @@ addEventListener('hashchange', () => {
   auditLoadingPath = '';
   $('#ask').close();
   if (editing) { editing = null; drawn.delete($('#bar')); drawn.delete($('#side')); }
-  openItem = null; ui.sect = {}; ui.sort = {}; prevSigs = {}; ui.alone = null;
+  openItem = null; ui.fromAll = null; ui.sect = {}; ui.sort = {}; prevSigs = {}; ui.alone = null;
   if ($('#pfilter')) $('#pfilter').value = '';
   ui.full.clear();
   ui.withdrawn.clear();

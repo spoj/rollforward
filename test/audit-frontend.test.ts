@@ -1112,3 +1112,93 @@ test('infinite-instance frontend: conversation windowing, bySeq with colliding c
     await page.close();
   }
 });
+
+test('UI tightening: compact Output tiles, 3-row preview card replacing Destination with Sent + collapsible Receipt, Made from chips (+N more), JSON table, and no lineage hover shading', async () => {
+  const details = {
+    i1: mkDetail('i1', '2026-01', {
+      doc: {
+        rev: 2,
+        status: 'open',
+        items: [
+          { id: 'in1', kind: 'input', name: 'Mails 09-12', file: 'upload/mails.csv' },
+          { id: 'in2', kind: 'input', name: 'Log book (live)', file: 'working/logbook.xlsx' },
+          { id: 'in3', kind: 'input', name: 'Log book judgments', file: 'working/judgments.md' },
+          { id: 'in4', kind: 'input', name: 'FX table December', file: 'working/fx.csv' },
+          {
+            id: 'out-sent',
+            kind: 'output',
+            name: 'Log book rows 09-12 → LogBook A301:E332',
+            file: 'working/rows_20261209_values.json',
+            headline: '32 rows for 09-12',
+            destination: 'OneDrive FNA hold payment / Shared / 2026 Hold Request Ticket log book update by AI.xlsx (after sign-off)',
+            from: ['in1', 'in2', 'in3', 'in4'],
+          },
+          {
+            id: 'out-pending',
+            kind: 'output',
+            name: 'Pending summary pack',
+            file: 'working/summary_pack.json',
+            destination: 'OneDrive Finance / Monthly / Summary.xlsx',
+          },
+        ],
+      },
+      log: [
+        { seq: 1, at: '2026-12-09T08:00:00.000Z', by: ownerEmail, op: 'create' },
+        { seq: 2, at: '2026-12-09T08:55:00.000Z', by: 'agent', op: 'point', item: 'out-sent', file: 'working/rows_20261209_values.json' },
+        { seq: 3, at: '2026-12-09T08:56:00.000Z', by: 'agent', op: 'point', item: 'out-pending', file: 'working/summary_pack.json' },
+        { seq: 4, at: '2026-12-09T09:41:00.000Z', by: 'agent', op: 'delivered', item: 'out-sent', to: 'OneDrive FNA hold payment / Shared / 2026 Hold Request Ticket log book update by AI.xlsx', receipt: 'item 01ERYYIF567890ABCDEF · eTag "v123"' },
+      ],
+    }),
+  };
+  const { page, customHandlers, pageErrors } = await openApp({ details });
+  try {
+    customHandlers.push(async (url, _m, r) => {
+      if (url.pathname === '/files/i1/working/rows_20261209_values.json') {
+        await r.fulfill({ contentType: 'application/json', body: JSON.stringify({ values: [['Ticket', 'Amount'], ['T-101', 450]] }) });
+        return true;
+      }
+      return false;
+    });
+
+    // 1. Sent Output tile: compact ✓ Sent badge, no raw filename element, no stacked grey .dst line
+    const sentTile = page.locator('#outs .tile[data-item="out-sent"]');
+    await sentTile.waitFor();
+    assert.equal(await sentTile.locator('.file').count(), 0, 'raw filename dropped from tile');
+    assert.equal(await sentTile.locator('.dst').count(), 0, 'grey destination not stacked on tile');
+    assert.match(await sentTile.locator('.sent').innerText(), /✓ Sent/);
+    assert.match((await sentTile.getAttribute('title')) ?? '', /rows_20261209_values\.json/);
+
+    // 2. Unsent Output tile with destination shows Pending
+    const pendTile = page.locator('#outs .tile[data-item="out-pending"]');
+    assert.equal(await pendTile.locator('.tile-st.pending').innerText(), 'Pending');
+
+    // 3. Normal hover only — hovering out-sent does NOT add .made or .far to its inputs
+    await sentTile.hover();
+    assert.equal(await page.locator('#panes .made').count(), 0);
+    assert.equal(await page.locator('#panes .far').count(), 0);
+
+    // 4. Open preview card: human title in .cf, green delivery replaces Destination, receipt collapsed, Made from chips collapse past 3, JSON 2D array renders as table
+    await sentTile.click();
+    await page.waitForSelector('#card .cf');
+    assert.equal(await page.locator('#card .cf').innerText(), 'Log book rows 09-12 → LogBook A301:E332');
+    assert.match(await page.locator('#card .cp').first().innerText(), /rows_20261209_values\.json/);
+    assert.doesNotMatch(await page.locator('#card .cp-dest').innerText(), /Destination:/, 'green Sent replaces grey Destination once delivered');
+    assert.match(await page.locator('#card .cp-dest .sent').innerText(), /OneDrive FNA hold payment \/ … \/ 2026 Hold Request Ticket log book update by AI\.xlsx/);
+    assert.equal(await page.locator('#card details.rcpt').getAttribute('open'), null, 'raw receipt collapsed by default');
+    await page.click('#card details.rcpt summary');
+    assert.match(await page.locator('#card .rcpt-body').innerText(), /01ERYYIF567890ABCDEF/);
+
+    // Made from chips: 3 visible + "+1 more" button -> clicking expands to all 4
+    assert.equal(await page.locator('#card .from-chip').count(), 3);
+    assert.equal(await page.locator('#card .from-more').innerText(), '+1 more');
+    await page.click('#card .from-more');
+    assert.equal(await page.locator('#card .from-chip').count(), 4);
+
+    // JSON values array renders as table inside card preview
+    await page.waitForSelector('#card .cpv table.json-tbl td:text-is("T-101")');
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
