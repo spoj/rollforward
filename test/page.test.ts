@@ -764,7 +764,7 @@ test("an ask from before questions and proposals shows the files it links and th
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f00'; });
   await page.waitForSelector('#log.open');
   await page.locator('#needs', { hasText: 'The pack is ready to send to the bank.' }).waitFor();
-  assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nApprove\u2026\nReject\u2026');
+  assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nApprove\u2026\nReject\u2026\nDismiss');
   const thread = page.locator('#log .thread', { hasText: 'The pack is ready to send to the bank.' });
   await thread.waitFor();
   assert.equal(await page.textContent('#bar .ptog .badge'), String(await page.locator('#log .post.waits').count()), "the panel's toggle counts what waits there");
@@ -781,7 +781,7 @@ test("an ask from before questions and proposals shows the files it links and th
   }
   assert.ok(runs >= 1, 'the fixture has a run since the ask');
   assert.match(since, new RegExp(`waits on you · ${runs} runs? since`), 'what it links may have changed since');
-  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026'], 'an old ask takes a decision too');
+  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026', 'Dismiss'], 'an old ask takes a decision too');
   // Uninvited non-owner sees no Approve/Reject buttons, while a named --to addressee does.
   await page.evaluate(() => {
     (window as any).__origOwner = data.owner;
@@ -827,7 +827,7 @@ test("a question asks, with Reply alone; a proposal offers only Approve and Reje
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f07'; });
   await page.waitForSelector('#log.open');
   await page.locator('#needs', { hasText: 'Which account' }).waitFor();
-  assert.equal(await page.locator('#needs').innerText(), 'Question\nWhich account does it go to? See c2.\nReply\nProposal\nI will send [the pack](working/pack.csv) to the bank, as [last month](../December#c2).\nApprove\u2026\nReject\u2026');
+  assert.equal(await page.locator('#needs').innerText(), 'Question\nWhich account does it go to? See c2.\nReply\nDismiss\nProposal\nI will send [the pack](working/pack.csv) to the bank, as [last month](../December#c2).\nApprove\u2026\nReject\u2026\nDismiss');
   const question = page.locator('#conv .post[data-seq="3"]'), proposal = page.locator('#conv .post[data-seq="4"]'), label = (post: typeof question) => post.evaluate(e => {
     const s = getComputedStyle(e.querySelector(':scope > b')!, '::after');
     return [s.content, s.color, getComputedStyle(e).backgroundColor];
@@ -835,8 +835,8 @@ test("a question asks, with Reply alone; a proposal offers only Approve and Reje
   const [asks, proposes] = [await label(question), await label(proposal)];
   assert.deepEqual([asks[0], proposes[0]], ['" asks"', '" proposes"']);
   assert.ok(asks[1] !== proposes[1] && asks[2] !== proposes[2], `a proposal looks apart from a question: ${asks} ${proposes}`);
-  assert.deepEqual(await question.locator(':scope > .pa button').allInnerTexts(), ['Reply'], 'a question is answered, never approved');
-  assert.deepEqual(await proposal.locator(':scope > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026']);
+  assert.deepEqual(await question.locator(':scope > .pa button').allInnerTexts(), ['Reply', 'Dismiss'], 'a question is answered, never approved');
+  assert.deepEqual(await proposal.locator(':scope > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026', 'Dismiss']);
   assert.equal(await proposal.locator(':scope > .reply[data-mode=reply]').count(), 0);
   const open = proposal.locator(':scope > .reply:not([hidden])');
   await page.click('.tile[data-item=notes]');

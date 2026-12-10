@@ -109,7 +109,7 @@ before(async () => {
   t.series.dl_s3 = { name: 'S3', workspace: 'dismisslegacy' };
   t.workspaces.actws = { name: 'ActivityOpsWS', owners: [adminEmail], members: [], archived: true };
   t.series.act_s1 = { name: 'ActSeries', workspace: 'actws' };
-  t.workspaces.dismissws = { name: 'DismissWs', owners: [adminEmail], members: [bob], archived: true };
+  t.workspaces.dismissws = { name: 'DismissWs', owners: [adminEmail], members: [], archived: true };
   t.series.dm_s1 = { name: 'DismissSeries', workspace: 'dismissws' };
   t.workspaces.dismisspriv = { name: 'DismissPrivWs', owners: ['dismiss-carol@demo.test'], members: [], archived: true };
   t.series.dm_p1 = { name: 'PrivSeries', workspace: 'dismisspriv' };
@@ -191,6 +191,8 @@ before(async () => {
     { seq: 6, at: '2026-09-01T00:05:00.000Z', by: 'agent', op: 'comment', thread: 'c6', text: 'Need Bob input', ask: 'question', to: bob, run: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
     { seq: 7, at: '2026-09-01T00:06:00.000Z', by: bob, op: 'comment', thread: 'c7', text: 'Legacy FYI note', informs: true },
     { seq: 8, at: '2026-09-01T00:07:00.000Z', by: 'agent', op: 'comment', thread: 'c8', text: 'Act on legacy FYI?', ask: 'proposal', run: 1, noteFor: 'c7', noteEpoch: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
+    { seq: 9, at: '2026-09-01T00:08:00.000Z', by: 'agent', op: 'comment', thread: 'c9', text: 'Act on series note?', ask: 'proposal', run: 1, noteFor: 'n1', noteEpoch: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
+    { seq: 10, at: '2026-09-01T00:09:00.000Z', by: 'agent', op: 'comment', thread: 'c10', text: 'Dangling note ref?', ask: 'proposal', run: 1, noteFor: 'n999', noteEpoch: 1, authorityOwner: adminEmail, authorityEpoch: 1 },
   ].map(e => JSON.stringify(e) + '\n').join(''));
   mkdirSync(join(root, 'series', 'dm_p1'), { recursive: true });
   writeFileSync(join(root, 'series', 'dm_p1', 'series.json'), JSON.stringify({ version: 1, owner: 'dismiss-carol@demo.test', epoch: 1, since }));
@@ -2822,9 +2824,11 @@ test('POST /api/messages quiet dismiss: owner-only, all ask shapes, silent invar
   const bCookie = sessionOf(await login(bobEmail))!, cCookie = sessionOf(await login(carolEmail))!;
   const ws = 'dismissws', sid = 'dm_s1', instId = 'dm_i1', privWs = 'dismisspriv', privInstId = 'dm_pi1';
   assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ archived: false }))).status, 200);
+  assert.equal((await call('PUT', `/api/workspaces/${ws}`, JSON.stringify({ owners: [adminEmail], members: [bobEmail] }))).status, 200);
   assert.equal((await call('PUT', `/api/series/${sid}/credentials`, JSON.stringify({ logins: [], autonomous: false }))).status, 200);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ series: sid, text: 'Series note n1' }))).status, 200);
   assert.equal((await call('PUT', `/api/workspaces/${privWs}`, JSON.stringify({ archived: false }), cCookie)).status, 200);
-  const q1Seq = 2, p1Seq = 3, legacyAskSeq = 4, qToBobSeq = 5, qAnsweredByBobSeq = 6, legacyNoteSeq = 7, pNoteSeq = 8, privQSeq = 2;
+  const q1Seq = 2, p1Seq = 3, legacyAskSeq = 4, qToBobSeq = 5, qAnsweredByBobSeq = 6, legacyNoteSeq = 7, pNoteSeq = 8, pSeriesNoteSeq = 9, pDanglingNoteSeq = 10, privQSeq = 2;
 
   // Bob reads the instance once, replies to qAnsweredByBob (unread by admin!), then re-reads so Bob's unread dot is false before admin dismisses.
   await call('GET', `/api/instances/${instId}`, undefined, bCookie);
@@ -2843,15 +2847,28 @@ test('POST /api/messages quiet dismiss: owner-only, all ask shapes, silent invar
   assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss', files: ['upload/attachments/a.txt'] }))).status, 400);
   assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${qToBobSeq}`, how: 'dismiss' }), bCookie)).status, 403, 'collaborator named on --to cannot quietly dismiss');
   assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss' }), bCookie)).status, 403, 'non-owner cannot dismiss');
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: 'c999', how: 'dismiss' }), bCookie)).status, 403, 'QD-4: owner check runs before target existence check');
   assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${legacyNoteSeq}`, how: 'dismiss' }))).status, 409, 'non-ask comment cannot be dismissed');
   assert.equal((await call('POST', `/api/instances/${instId}/dismiss`, JSON.stringify({ thread: `c${q1Seq}` }))).status, 404, 'no legacy /dismiss path');
 
-  // Owner quietly dismisses q1, p1 (with note), legacyAsk, and pNote (settles legacyNote as aside).
+  // Snapshot before dismiss to test /delta parity immediately after dismiss!
+  const beforeDetail = await json(`/api/instances/${instId}?peek=1`);
+
+  // Owner quietly dismisses q1, p1 (with note), legacyAsk, pNote (c7 -> aside), pSeriesNote (n1 -> noteDecision), and pDanglingNote (n999 -> safe 200 without noteDecision!).
   const d1 = await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss' }));
   assert.equal(d1.status, 200);
   const d1Body = await d1.json();
   assert.equal(d1Body.ok, true);
   assert.equal(d1Body.id, `c${q1Seq}`);
+
+  // TEST-03: /delta immediately after dismiss returns reset:false, includes dismiss with no standingDelta, and matches dismissibleAsks with full GET!
+  const dAfter = await json(`/api/instances/${instId}/delta?afterCount=${beforeDetail.log.length}&docRev=${beforeDetail.doc.rev}&prevLabel=&peek=1`);
+  const fullAfterD1 = await json(`/api/instances/${instId}?peek=1`);
+  assert.equal(dAfter.reset, false);
+  assert.equal(dAfter.entries.length, 1);
+  assert.equal(dAfter.entries[0].op, 'dismiss');
+  assert.equal(dAfter.standingDelta[dAfter.entries[0].seq], undefined);
+  assert.deepEqual(dAfter.dismissibleAsks, fullAfterD1.dismissibleAsks);
 
   // Duplicate dismiss -> 409; signoff/reject on dismissed proposal -> 409
   assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${q1Seq}`, how: 'dismiss' }))).status, 409);
@@ -2861,6 +2878,8 @@ test('POST /api/messages quiet dismiss: owner-only, all ask shapes, silent invar
   assert.match(await lateSignoff.text(), /was dismissed already/);
   assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${legacyAskSeq}`, how: 'dismiss' }))).status, 200);
   assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${pNoteSeq}`, how: 'dismiss' }))).status, 200);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${pSeriesNoteSeq}`, how: 'dismiss' }))).status, 200);
+  assert.equal((await call('POST', '/api/messages', JSON.stringify({ instance: instId, id: `c${pDanglingNoteSeq}`, how: 'dismiss' }))).status, 200, 'QD-1: dangling noteFor dismisses cleanly without 500');
 
   // Verify silent invariants BEFORE admin opens the instance:
   // 1) No run started / queued
@@ -2916,4 +2935,23 @@ test('POST /api/messages quiet dismiss: owner-only, all ask shapes, silent invar
   // Carol's private ask was NOT touched
   const privDetail = await (await call('GET', `/api/instances/${privInstId}?peek=1`, undefined, cCookie)).json();
   assert.equal(privDetail.log.some((e: any) => e.op === 'dismiss'), false);
+
+  // QD-2 / TEST-03: non-admin Bob querying invisible privInstId vs nonexistent123 gets identical opaque skipped reasons!
+  const bobBatch = await (await call('POST', '/api/messages', JSON.stringify({
+    dismissAsks: [
+      { instance: privInstId, id: `c${privQSeq}` },
+      { instance: 'nonexistent123', id: 'c1' },
+      { instance: instId, id: `c${qToBobSeq}` },
+    ],
+  }), bCookie)).json();
+  assert.deepEqual(bobBatch.dismissed, []);
+  assert.deepEqual(bobBatch.skipped.map((x: any) => x.reason), ['not dismissible', 'not dismissible', 'not dismissible']);
+  // Verify pSeriesNoteSeq stamped noteDecision+noteFor while pDanglingNoteSeq omitted them.
+  const finalDetail = await json(`/api/instances/${instId}?peek=1`);
+  const dSeriesNote = finalDetail.log.find((e: any) => e.op === 'dismiss' && e.on === pSeriesNoteSeq);
+  const dDangling = finalDetail.log.find((e: any) => e.op === 'dismiss' && e.on === pDanglingNoteSeq);
+  assert.equal(dSeriesNote?.noteDecision, true);
+  assert.equal(dSeriesNote?.noteFor, 'n1');
+  assert.equal(dDangling?.noteDecision, undefined);
+  assert.equal(dDangling?.noteFor, undefined);
 });

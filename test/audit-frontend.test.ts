@@ -1346,8 +1346,9 @@ test('inline quiet Dismiss in #needs/posts and split Waiting on you (Proposals v
     { who: ownerEmail, kind: 'question', seq: 4, at: oneHourAgo, excerpt: 'Fresh question from 1h ago?' },
     { who: ownerEmail, kind: 'ask', seq: 5, at: tenDaysAgo, excerpt: 'Legacy ask from 10d ago?' },
   ];
+  let deltaHits = 0;
   const buildDetail = () => mkDetail('i1', '2026-01', {
-    delta: false,
+    delta: true,
     doc: { rev: 1, status: 'open', items: [] },
     log: [...log1],
     waiting: curAsks.map(a => ({ who: a.who, seq: a.seq })),
@@ -1386,6 +1387,33 @@ test('inline quiet Dismiss in #needs/posts and split Waiting on you (Proposals v
         await r.fulfill({ json: buildDetail() });
         return true;
       }
+      if (url.pathname === '/api/instances/i1/delta' && method === 'GET') {
+        deltaHits++;
+        const afterCount = Number(url.searchParams.get('afterCount'));
+        const det = buildDetail();
+        await r.fulfill({
+          json: {
+            reset: false,
+            afterCount,
+            entries: det.log.slice(afterCount),
+            standingDelta: {},
+            wakeCheck: null,
+            starts: true,
+            run: null,
+            queued: false,
+            owner: det.owner,
+            waiting: det.waiting,
+            decidableProposals: det.decidableProposals,
+            answerableAsks: [],
+            dismissibleAsks: det.dismissibleAsks,
+            noteStates: {},
+            noteNotices: [],
+            held: [],
+            summary: det.summary,
+          },
+        });
+        return true;
+      }
       if (url.pathname === '/api/messages' && method === 'POST') {
         const body = r.request().postDataJSON();
         messagesPosted.push(body);
@@ -1418,17 +1446,23 @@ test('inline quiet Dismiss in #needs/posts and split Waiting on you (Proposals v
     assert.equal(await page.locator('#needs [data-act="ask-dismiss"]').count(), 4);
     assert.equal(await page.locator('#conv .post[data-seq="4"] .pa [data-act="ask-dismiss"]').count(), 1);
 
+    // FE-2 regression: open an inline reply draft on c3 (10d-old question) BEFORE bulk dismissing >7d questions!
+    await page.click('#conv .post[data-seq="3"] .pa [data-act="reply"]');
+    await page.fill('#conv .post[data-seq="3"] .reply textarea', 'Draft on old question');
+
     // 2. Open Waiting on you: Proposals (2, NO bulk dismiss!) vs Questions (3 total: 2 owned + 1 collaborator-named without Dismiss!)
     await page.click('#tree [data-act="waiting"]');
     await page.waitForSelector('#pv .wt-sub-propose');
     assert.match(await page.locator('#pv .wt-sub-propose').innerText(), /Proposals \(2\)/);
     assert.equal(await page.locator('#pv .wt-sub-propose button').count(), 0, 'Proposals NEVER have a bulk dismiss button');
     assert.match(await page.locator('#pv .wt-sub-ask').innerText(), /Questions \(3\)/);
+    assert.equal(await page.locator('#pv .wt-proposal[data-seq="2"] a').getAttribute('href'), '#/i1/c2');
+    assert.equal(await page.locator('#pv .wt-question[data-seq="3"] a').getAttribute('href'), '#/i1/c3');
     // Only 1 owned old question (>7d) qualifies for bulk dismiss — collaborator's 10d-old question in s2 MUST NOT be included!
     assert.match(await page.locator('#pv [data-act="ask-dismiss-old"]').innerText(), /Dismiss old questions \(>7d\) \(1\)/);
     assert.equal(await page.locator('#pv .wt-question[data-inst="i2"] [data-act="ask-dismiss"]').count(), 0, 'non-owner never sees Dismiss button');
 
-    // 3. Confirmed bulk dismiss old questions (>7d) sends ONLY owned c3
+    // 3. Confirmed bulk dismiss old questions (>7d) sends ONLY owned c3 AND clears open draft so #conv redraws with Dismissed!
     await page.click('#pv [data-act="ask-dismiss-old"]');
     await page.waitForSelector('#ask[open]');
     await page.click('#ask button[value="ok"]');
@@ -1436,20 +1470,30 @@ test('inline quiet Dismiss in #needs/posts and split Waiting on you (Proposals v
     assert.deepEqual(messagesPosted[0], { dismissAsks: [{ instance: 'i1', id: 'c3' }] });
     assert.equal(await page.locator('#pv [data-act="ask-dismiss-old"]').count(), 0);
     assert.equal(await page.locator('#pv .wt-proposal').count(), 2, 'proposals untouched by bulk question dismiss');
+    await page.waitForSelector('#conv .thread[data-thread="c3"]:has-text("Dismissed")');
 
-    // 4. Per-item inline Dismiss on Proposal c2 inside Waiting on you posts quiet how:dismiss
+    // 4. Per-item inline Dismiss on Proposal c2 inside Waiting on you posts quiet how:dismiss and merges /delta dismissibleAsks
     await page.click('#pv .wt-proposal[data-seq="2"] [data-act="ask-dismiss"]');
     await page.waitForFunction(() => document.querySelectorAll('#pv .wt-proposal').length === 1);
     assert.deepEqual(messagesPosted[1], { instance: 'i1', id: 'c2', how: 'dismiss' });
+    assert.ok(deltaHits >= 1, 'inline dismiss on open instance refreshes via /delta with updated dismissibleAsks');
 
-    // 5. Inline Dismiss in #conv post clears open reply draft & shows no spinner
-    await page.click('#pv [data-act="unpv"]');
+    // TEST-04: Clicking #/i1/c5 link inside Waiting on you closes #pv, opens #conv, and highlights c5
+    await page.click('#pv .wt-proposal[data-seq="5"] a[href="#/i1/c5"]');
+    await page.waitForSelector('#pv', { state: 'hidden' });
+    await page.waitForSelector('#conv .post[data-seq="5"]');
+
+    // 5. FE-1 regression: inline Dismiss in #conv post clears open reply draft INCLUDING attached file so #conv redraws cleanly!
     await page.click('#conv .post[data-seq="4"] .pa [data-act="reply"]');
     await page.fill('#conv .post[data-seq="4"] .reply textarea', 'Half typed reply');
+    await page.locator('#conv .post[data-seq="4"] .reply input[type="file"]').setInputFiles({
+      name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment'),
+    });
     await page.click('#conv .post[data-seq="4"] .pa [data-act="ask-dismiss"]');
     await page.waitForSelector('#conv .thread[data-thread="c4"]:has-text("Dismissed")');
     assert.deepEqual(messagesPosted[2], { instance: 'i1', id: 'c4', how: 'dismiss' });
     assert.doesNotMatch(await page.locator('#conv .thread[data-thread="c4"]').innerText(), /picks it up next/);
+    assert.equal(await page.locator('#conv .post[data-seq="4"] .pa [data-act="ask-dismiss"]').count(), 0);
 
     assert.deepEqual(pageErrors, []);
   } finally {

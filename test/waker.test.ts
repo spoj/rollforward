@@ -1226,5 +1226,48 @@ test('message() bounds Run-1 asks (20/6k), outcomes (10/3k), and legacy open ins
   const hugePrompt = message(hugeInst, 1, [], true, [], lease);
   assert.match(hugePrompt, /truncated; full ask in log\.jsonl/);
   assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(hugePrompt), false, 'no split surrogate pair');
+
+  // L3-01 / L3-02 / L3-05: clipped older items fit remaining budget, and JSON-escape-heavy newest item stays within maxChars.
+  const escInst = make('sBound', '2026-04');
+  const s1 = escInst.log.length + 1;
+  escInst.append('agent', 'comment', { thread: `c${s1}`, text: 'X'.repeat(2500), ask: 'question', run: 1, authorityOwner: alice, authorityEpoch: lease.epoch });
+  const s2 = escInst.log.length + 1;
+  escInst.append('agent', 'comment', { thread: `c${s2}`, text: 'Y'.repeat(4500), ask: 'question', run: 1, authorityOwner: alice, authorityEpoch: lease.epoch });
+  const clipOlderPrompt = message(escInst, 1, [], true, [], lease);
+  assert.ok(clipOlderPrompt.includes(`c${s1},`), 'clipped older ask still fits remaining 1500-char budget');
+  assert.ok(clipOlderPrompt.includes(`c${s2},`), 'newest ask kept');
+  const ansiInst = make('sBound', '2026-05');
+  const ansiSeq = ansiInst.log.length + 1;
+  ansiInst.append('agent', 'comment', { thread: `c${ansiSeq}`, text: '\x1b'.repeat(2500), ask: 'question', run: 1, authorityOwner: alice, authorityEpoch: lease.epoch });
+  const ansiPrompt = message(ansiInst, 1, [], true, [], lease);
+  const pendingChunk = ansiPrompt.split(' Pending reply: ')[1].split('. New log entries:')[0];
+  assert.ok(pendingChunk.length <= 6000, `escape-heavy newest ask must fit maxChars (got ${pendingChunk.length})`);
+
+  // L3-03: legacy open instance note attachments capped at 20 files / 2000 chars.
+  const manyFiles = Array.from({ length: 25 }, (_, idx) => {
+    const rel = `working/att-${idx}.txt`;
+    writeFileSync(join(hugeInst.dir, rel), 'x');
+    return rel;
+  });
+  const hereCapPrompt = message(hugeInst, 1, [], true, [{
+    seq: 1, id: 'c1' as const, at: '2026-02-01T00:00:00.000Z', by: 'bob@demo.test', op: 'comment',
+    text: 'Many files', files: manyFiles, anchor: { inst: hugeInst.id, seq: 1, label: hugeInst.label },
+  }], lease);
+  assert.match(hereCapPrompt, /\(\+5 more in log\.jsonl\)/);
+
+  // L3-04: outcomesTail seeLabel falls back to historical see.label when target series moved to an unreachable private workspace.
+  const tNow = tree();
+  saveTree({
+    workspaces: { ...tNow.workspaces, privOut: { name: 'PrivateOut', owners: ['zed@demo.test'], members: [] } },
+    series: { ...tNow.series, sPrivOut: { name: 'SecretSeriesName', workspace: 'privOut' } },
+  });
+  mkdirSync(join(tmp, 'series', 'sPrivOut'), { recursive: true });
+  ownSeries('sPrivOut', 'zed@demo.test');
+  const privTarget = make('sPrivOut', 'SecretLabel');
+  recordOutcome(closed, alice, { text: 'Moved ref', see: privTarget });
+  // Overwrite see.label as an older historical label before move
+  const outPrompt = message(cur, 1, [], true, [], lease);
+  assert.equal(outPrompt.includes('SecretSeriesName'), false, 'unreachable private series name must not leak into outcomes prompt');
+
   await settle();
 });

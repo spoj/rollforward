@@ -280,3 +280,18 @@ test('series notes stay a neutral chronological log in run prompts even when his
   assert.deepEqual(n6.see, { inst: i.id, label: i.label, thread: 'c2' });
   assert.deepEqual(notes(book).map(n => [n.seq, n.settled]), [[1, undefined], [2, undefined], [5, undefined], [6, undefined]]);
 });
+
+test('SI-1: current-epoch owner dismiss has no standing, while unread pre-transfer dismiss gets note:true across transfer', () => {
+  const i = make(false);
+  const ask = i.append('agent', 'comment', { thread: 'c2', text: 'Send now?', ask: 'proposal', run: 1, authorityOwner: alice, authorityEpoch: authority(i).epoch });
+  const dis = i.append(alice, 'dismiss', { thread: 'c2', on: ask.seq, quiet: true, text: 'Hold off until Q2' });
+  // Under current owner (alice), dismiss has no standing (starts nothing, no UI pending spinner).
+  assert.equal(standing(i, dis), undefined);
+  assert.doesNotMatch(message(i, 1, [dis]), /"note":true/);
+
+  // Transfer series to bob (writes authority boundary & bumps epoch) while dis is still unread.
+  ownSeries(i.seriesId, bob, [], false);
+  i.append('server', 'authority', { owner: bob, epoch: authority(i).epoch, workspace: 'w' });
+  assert.deepEqual(standing(i, dis), { word: 'note', starts: false }, 'unread pre-transfer dismiss downgrades to note');
+  assert.match(message(i, 2, [dis]), /"op":"dismiss"[^}]*"note":true/, 'new owner prompt marks pre-transfer dismiss note:true');
+});

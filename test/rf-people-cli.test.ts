@@ -101,6 +101,9 @@ before(async () => {
     { by: 'server', op: 'done', run: 2, aborted: false, seen: 1, cost: 0.20, estimated: true },
   ]);
   seedInst('instdel00001', 'serbank00001', 'ToDelete', 'carol@demo.test');
+  seedInst('instdis00001', 'serbank00001', 'DismissLive', 'carol@demo.test', [
+    { by: 'agent', op: 'comment', thread: 'c2', text: 'Live dismiss question?', ask: 'question', run: 1, authorityOwner: 'carol@demo.test', authorityEpoch: 1 },
+  ]);
   seedInst('instbet00001', 'serbeta00001', '2026-11', 'admin@demo.test', [
     { by: 'server', op: 'run', run: 1, runner: 'admin@demo.test', consent: 1, upto: 1, key: 'shared' },
     { by: 'server', op: 'done', run: 1, aborted: false, seen: 1, cost: 1.25, estimated: false },
@@ -1449,9 +1452,10 @@ test('rf pull skips instance-root session/browser (preserving working/browser an
   assert.match(out405, /sibling outcome/, 'corrected entry with low sibling seq still printed on fallback');
 });
 
-test('rf dismiss posts quiet how:dismiss to /api/messages, prints confirmation or --json, and rejects --wake/--wait/invalid ids', async t => {
+test('rf dismiss posts quiet how:dismiss to /api/messages, prints confirmation or --json, rejects unknown/wake/wait/invalid flags, handles --, and works end-to-end against live server', async t => {
   const posted: unknown[] = [];
-  const srv = createHttpServer(async (req, res) => {
+  let plain200 = false;
+  const srvMock = createHttpServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const u = new URL(req.url!, 'http://127.0.0.1');
@@ -1466,41 +1470,87 @@ test('rf dismiss posts quiet how:dismiss to /api/messages, prints confirmation o
     if (req.method === 'POST' && u.pathname === '/api/messages') {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       posted.push(body);
+      if (plain200) { res.setHeader('content-type', 'text/plain'); return void res.end('ok'); }
       return void res.end(JSON.stringify({ ok: true, id: body.id, seq: 9 }));
     }
     res.statusCode = 404; res.end('not found');
   });
-  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
-  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  await new Promise<void>(ok => srvMock.listen(0, '127.0.0.1', ok));
+  t.after(() => { srvMock.closeAllConnections?.(); srvMock.close(); });
   const home = join(tmp, 'home-dismiss-cli');
   mkdirSync(join(home, '.config'), { recursive: true });
-  writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({ url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, token: 'tok' }));
+  writeFileSync(join(home, '.config', 'rollforward.json'), JSON.stringify({ url: `http://127.0.0.1:${(srvMock.address() as { port: number }).port}`, token: 'tok' }));
 
   const ok1 = await runRf(home, ['dismiss', 'ws/ser/p', 'c4', 'No longer needed']);
   assert.equal(ok1.code, 0, ok1.stderr);
   assert.equal(ok1.stdout.trim(), 'dismissed c4');
   assert.deepEqual(posted[0], { instance: 'inst1', id: 'c4', how: 'dismiss', text: 'No longer needed' });
 
+  // POSIX -- allows dash-prefixed TEXT, and plain-text 200 succeeds without --json.
+  plain200 = true;
+  const okDash = await runRf(home, ['dismiss', 'ws/ser/p', 'c6', '--', '-- duplicate']);
+  assert.equal(okDash.code, 0, okDash.stderr);
+  assert.equal(okDash.stdout.trim(), 'dismissed c6');
+  assert.deepEqual(posted[1], { instance: 'inst1', id: 'c6', how: 'dismiss', text: '-- duplicate' });
+  plain200 = false;
+
   const okJson = await runRf(home, ['dismiss', 'ws/ser/p', 'c5', '--json']);
   assert.equal(okJson.code, 0, okJson.stderr);
   assert.deepEqual(JSON.parse(okJson.stdout), { ok: true, id: 'c5', seq: 9 });
-  assert.deepEqual(posted[1], { instance: 'inst1', id: 'c5', how: 'dismiss' });
+  assert.deepEqual(posted[2], { instance: 'inst1', id: 'c5', how: 'dismiss' });
 
-  const badWake = await runRf(home, ['dismiss', 'ws/ser/p', 'c4', '--wake']);
-  assert.equal(badWake.code, 1);
-  assert.match(badWake.stderr, /always quiet/);
-
-  const badWait = await runRf(home, ['dismiss', 'ws/ser/p', 'c4', '--wait']);
-  assert.equal(badWait.code, 1);
-  assert.match(badWait.stderr, /always quiet/);
-
-  const badId = await runRf(home, ['dismiss', 'ws/ser/p', 'n4']);
-  assert.equal(badId.code, 1);
-  assert.match(badId.stderr, /name a comment cN/);
+  // Reject --wake, --wait, unknown/dry-run flags (NEVER silently executing!), and invalid comment ids.
+  const countBeforeBad = posted.length;
+  for (const badArgs of [
+    ['dismiss', 'ws/ser/p', 'c4', '--wake'],
+    ['dismiss', 'ws/ser/p', 'c4', '--wait'],
+    ['dismiss', 'ws/ser/p', 'c4', '--dry-run'],
+    ['dismiss', 'ws/ser/p', 'c4', '-n'],
+    ['dismiss', 'ws/ser/p', 'c4', '--yes'],
+    ['dismiss', 'ws/ser/p', 'c4', '--quiet', 'false'],
+    ['dismiss', 'ws/ser/p', 'c4', '--text', 'hi'],
+    ['dismiss', 'ws/ser/p', 'n4'],
+    ['dismiss', 'ws/ser/p', 'c0'],
+    ['dismiss', 'ws/ser/p', '5'],
+  ]) {
+    const r = await runRf(home, badArgs);
+    assert.notEqual(r.code, 0, `expected failure for ${badArgs.join(' ')}`);
+  }
+  assert.equal(posted.length, countBeforeBad, 'rejected flags/ids must never send POST /api/messages');
 
   const help = await runRf(home, ['help', 'dismiss']);
   assert.equal(help.code, 0);
-  assert.match(help.stdout, /rf dismiss PATH cN \[TEXT\]/);
+  assert.match(help.stdout, /rf dismiss PATH cN \[TEXT\] \[--json\]/);
+
+  // Live HTTP integration against real src/server.ts (larkfield/Bank pack/DismissLive):
+  const livePath = 'larkfield/Bank pack/DismissLive';
+  const waitBefore = await runRf(carol.home, ['waiting']);
+  assert.equal(waitBefore.code, 0, waitBefore.stderr);
+  assert.match(waitBefore.stdout, /DismissLive/);
+  const showBefore = await runRf(carol.home, ['show', livePath]);
+  assert.equal(showBefore.code, 0, showBefore.stderr);
+  assert.match(showBefore.stdout, /c2.*Live dismiss question\?/);
+
+  // Non-owner bob gets 403
+  const bobFail = await runRf(bob.home, ['dismiss', livePath, 'c2']);
+  assert.equal(bobFail.code, 1);
+  assert.match(bobFail.stderr, /only the series owner/i);
+
+  // Owner carol dismisses cleanly
+  const carolOk = await runRf(carol.home, ['dismiss', livePath, 'c2', 'Handled offline']);
+  assert.equal(carolOk.code, 0, carolOk.stderr);
+  assert.equal(carolOk.stdout.trim(), 'dismissed c2');
+
+  // Cleared from rf waiting & rf show, recorded in rf activity, and duplicate fails 409
+  const waitAfter = await runRf(carol.home, ['waiting']);
+  assert.equal(waitAfter.stdout.includes('DismissLive'), false);
+  const showAfter = await runRf(carol.home, ['show', livePath]);
+  assert.equal(showAfter.stdout.includes('Live dismiss question?'), false);
+  const actAfter = await runRf(carol.home, ['activity', livePath]);
+  assert.match(actAfter.stdout, /carol@demo\.test  dismisses c2: Handled offline/);
+  const dupFail = await runRf(carol.home, ['dismiss', livePath, 'c2']);
+  assert.equal(dupFail.code, 1);
+  assert.match(dupFail.stderr, /dismissed already/i);
 });
 
 

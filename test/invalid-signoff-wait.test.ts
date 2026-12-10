@@ -239,7 +239,7 @@ test('quiet dismiss never steers an active run and serializes cleanly against co
       await import('./src/server.ts');
       await ready.promise;
       const cookie = (await entra.signIn(base, admin)).headers.getSetCookie().find(c => c.startsWith('rf_session=')).split(';')[0];
-      const { kick, active } = await import('./src/waker.ts');
+      const { kick, active, noted } = await import('./src/waker.ts');
       const inst = createInstance('s', 'ActiveDismiss', admin);
       const q = inst.append('agent', 'comment', { thread: 'c2', text: 'Stale ask during run?', ask: 'question', run: 1, authorityOwner: admin, authorityEpoch: 1 });
       inst.append(admin, 'comment', { thread: 'c3', text: 'Start run' });
@@ -247,13 +247,14 @@ test('quiet dismiss never steers an active run and serializes cleanly against co
       await turned.promise;
       assert.ok(active.get('s')?.inst === inst, 'run is active');
 
-      // Dismiss during active run succeeds 200 immediately and NEVER calls steer()!
+      // Dismiss during active run succeeds 200 immediately and NEVER calls steer() — even if flush(a) fires via noted()!
       const dRes = await fetch(base + '/api/messages', {
         method: 'POST', headers: { cookie, 'content-type': 'application/json' },
         body: JSON.stringify({ instance: inst.id, id: 'c' + q.seq, how: 'dismiss' }),
       });
       assert.equal(dRes.status, 200);
-      assert.equal(steered, 0, 'dismiss during active run must never steer');
+      noted('s');
+      assert.equal(steered, 0, 'dismiss during active run must never steer, even after noted()/flush()');
 
       // End run, then race signoff vs dismiss on the SAME proposal under inOrder: exactly one wins 200, the other gets 409!
       finishTurn.resolve({ cost: 0, estimated: false });

@@ -100,13 +100,70 @@ test('/api/status excludes asks and failures from archived series and workspaces
 });
 
 test('quiet dismiss keeps /cache/check (activeAt, unread, enriched asks) and /cache/verify in agreement', async () => {
-  const created = await json('POST', '/api/series', { workspace: space, name: 'DismissCache', logins: [], autonomous: false });
-  const inst = await json('POST', `/api/series/${created.id}`, { label: '2026-12', quiet: true });
-  // Append an ask directly via messages endpoint not needed — use fresh check before & after dismiss
-  const r1 = await json('POST', '/cache/check', { email: admin });
-  assert.equal(r1.endpoints[0].agrees, true, `before dismiss differs at ${r1.endpoints[0].differsAt}`);
-  const r2 = await json('POST', '/cache/check', { email: bob });
-  assert.equal(r2.endpoints[0].agrees, true, `bob differs at ${r2.endpoints[0].differsAt}`);
-  const v = await json('POST', '/cache/verify', {});
-  assert.deepEqual(v, { agrees: true, differs: [] });
+  const { initSystem, saveTree, writeJson } = await import('../src/system.ts');
+  const { createInstance, openStore } = await import('../src/store.ts');
+  const { ownSeries } = await import('./owner-fixture.ts');
+  const subTmp = mkdtempSync(join(tmpdir(), 'rf-cache-dismiss-')), subRoot = join(subTmp, 'data');
+  const subProbe = createServer();
+  await new Promise<void>(ok => subProbe.listen(0, '127.0.0.1', ok));
+  const subPort = (subProbe.address() as { port: number }).port;
+  await new Promise<void>(ok => subProbe.close(() => ok()));
+  const subBase = `http://127.0.0.1:${subPort}`;
+  const subEntra = await idp();
+  let subProc: ChildProcess | undefined;
+  try {
+    initSystem(subRoot);
+    openStore(subRoot);
+    saveTree({ workspaces: { w: { name: 'CacheWs', owners: [admin], members: [bob] } }, series: { s: { name: 'DismissCache', workspace: 'w' } } });
+    writeJson('users.json', { [admin]: { role: 'admin', name: 'Admin' }, [bob]: { role: 'user', name: 'Bob' } });
+    ownSeries('s', admin, [], false);
+    const inst = createInstance('s', '2026-12', admin);
+    const q = inst.append('agent', 'comment', { thread: 'c2', text: 'Question line 1\nLine 2', ask: 'question', run: 1, authorityOwner: admin, authorityEpoch: 1 });
+    inst.append('agent', 'comment', { thread: 'c3', text: 'Proposal line 1', ask: 'proposal', run: 1, authorityOwner: admin, authorityEpoch: 1 });
+    inst.syncLog();
+
+    const env = { ...process.env, ...subEntra.env(subBase), RF_ADMINS: admin, RF_MAX_RUNS: '0', RF_MIN_FREE_GB: '0', RF_SCRATCH: join(subTmp, 'scratch') };
+    for (const key of ['OPENROUTER_API_KEY', 'EXA_API_KEY', 'RF_BROWSER_URL', 'RF_TUNNEL_URL']) delete env[key];
+    subProc = spawn(process.execPath, ['src/server.ts', subRoot, String(subPort)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    await new Promise<void>((ok, fail) => {
+      subProc!.stdout!.on('data', d => String(d).includes('rollforward on') && ok());
+      subProc!.once('exit', code => fail(new Error(`sub-server exited ${code}`)));
+    });
+    const ck = async (who: string) => (await subEntra.signIn(subBase, who)).headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
+    const [ac, bc] = [await ck(admin), await ck(bob)];
+    const req = (m: string, p: string, b?: unknown, c = ac) => fetch(subBase + p, { method: m, headers: { cookie: c }, ...(b !== undefined && { body: JSON.stringify(b) }) });
+
+    // Bob views the instance to set his seen watermark before dismiss.
+    assert.equal((await req('GET', `/api/instances/${inst.id}`, undefined, bc)).status, 200);
+    const rowBefore = (await (await req('GET', '/api', undefined, ac)).json())[0].series[0].instances[0];
+    assert.equal(rowBefore.asks.length, 2);
+    assert.equal(rowBefore.asks[0].excerpt, 'Question line 1');
+
+    // Warm vs fresh /cache/check agreement BEFORE dismiss (with non-empty enriched asks).
+    for (const who of [admin, bob]) {
+      const r = await (await req('POST', '/cache/check', { email: who })).json();
+      assert.equal(r.endpoints[0].agrees, true, `before dismiss (${who}) differs at ${r.endpoints[0].differsAt}`);
+    }
+
+    // Quietly dismiss q via HTTP API.
+    const dRes = await req('POST', '/api/messages', { instance: inst.id, id: `c${q.seq}`, how: 'dismiss' });
+    assert.equal(dRes.status, 200);
+
+    // Active timestamp did not advance, Bob stayed unread=false, and cached vs fresh agree 100%!
+    const rowAfterAdmin = (await (await req('GET', '/api', undefined, ac)).json())[0].series[0].instances[0];
+    const rowAfterBob = (await (await req('GET', '/api', undefined, bc)).json())[0].series[0].instances[0];
+    assert.equal(rowAfterAdmin.active, rowBefore.active);
+    assert.equal(rowAfterAdmin.asks.length, 1);
+    assert.equal(rowAfterBob.unread, false);
+    for (const who of [admin, bob]) {
+      const r = await (await req('POST', '/cache/check', { email: who })).json();
+      assert.equal(r.endpoints[0].agrees, true, `after dismiss (${who}) differs at ${r.endpoints[0].differsAt}`);
+    }
+    const v = await (await req('POST', '/cache/verify', {})).json();
+    assert.deepEqual(v, { agrees: true, differs: [] });
+  } finally {
+    if (subProc?.exitCode === null) { subProc.kill('SIGTERM'); await once(subProc, 'exit'); }
+    subEntra.close();
+    rmSync(subTmp, { recursive: true, force: true });
+  }
 });

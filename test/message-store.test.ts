@@ -469,4 +469,14 @@ test('reader floor validates, projects, and resolves op: dismiss and tolerates o
   ];
   assert.equal(answered(abandonedLog, abandonedLog[1], abandonedLog.length, by), true);
   assert.deepEqual(waitsOn({ log: abandonedLog, copied: 0 }, by, 0, 0, { epoch: 1, workspace: 'w' }), []);
+
+  // TEST-03: purgeMessages converts a dismissed noteFor:'n1' proposal on a deleted instance into note-verdict (how: 'aside').
+  const { purgeMessages } = await import('../src/message-store.ts');
+  const f2 = fixture(t);
+  appendMessage(f2.dir, {}, { seq: 1, at: '2026-09-01T00:00:00.000Z', by, op: 'note', text: 'Series note 1' });
+  const pN = f2.inst.append('agent', 'comment', { thread: 'c2', text: 'Act on n1?', ask: 'proposal', run: 1, noteFor: 'n1', noteEpoch: 1, authorityOwner: by, authorityEpoch: 1 });
+  f2.inst.append(by, 'dismiss', { thread: 'c2', on: pN.seq, quiet: true, text: 'Dropped', noteDecision: true, noteFor: 'n1' });
+  purgeMessages(f2.dir, f2.inst.id);
+  const afterPurge = messagesAt(f2.dir);
+  assert.ok(afterPurge.some(m => m.entry.op === 'note-verdict' && m.entry.on === 1 && m.entry.how === 'aside'));
 });
