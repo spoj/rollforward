@@ -1281,7 +1281,7 @@ function logText(e) {
 }
 
 const canDecideProposal = e => !!data.decidableProposals?.includes(e.seq);
-const canDismissAsk = e => editable() && !!data.dismissibleAsks?.includes(e.seq);
+const canDismissAsk = e => editable() && ownsInst() && !!data.dismissibleAsks?.includes(e.seq);
 
 // Threads and expired logins that need you, with nonblocking note notices alongside.
 function renderNeeds() {
@@ -3446,23 +3446,38 @@ async function onAct(act, el) {
     await writeMessage({ dismissAll: 'settled' });
     await refresh();
   }
+  const clearAskDraft = (instance, seq, postEl = null) => {
+    const path = `/api/instances/${instance}`;
+    const d = cur?.i?.id === instance ? draft : drafts.get(path);
+    const targetPost = postEl ?? (cur?.i?.id === instance ? $(`#conv .post[data-seq="${seq}"]`) : d?.el?.querySelector(`.post[data-seq="${seq}"]`));
+    if (targetPost) {
+      for (const r of targetPost.querySelectorAll(':scope > .reply')) r.hidden = true;
+      for (const t of targetPost.querySelectorAll(':scope > .reply textarea')) t.value = '';
+      for (const f of targetPost.querySelectorAll(':scope > .reply input[type=file]')) {
+        if (f.files.length) thumbs(f, new DataTransfer().files);
+      }
+    }
+    if (d) {
+      d.replying.delete(seq);
+      for (const mode of ['reply', 'approve', 'reject']) {
+        delete d.kept[`${seq}:${mode}`];
+        if (d.keptFiles) delete d.keptFiles[`${seq}:${mode}`];
+      }
+    }
+  };
   if (act === 'ask-dismiss') {
     const instance = el.dataset.instance, seq = +el.dataset.seq;
     if (!instance || !seq) return;
     const postEl = el.closest('.post');
-    const siblings = postEl ? [...postEl.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .reply [data-act=reply-post], :scope > .pa [data-act=reply], :scope > .pa [data-act=ask-dismiss]')] : [el];
+    const openPost = postEl ?? (cur?.i?.id === instance ? $(`#conv .post[data-seq="${seq}"]`) : null);
+    const siblings = [...new Set([el, ...(openPost ? openPost.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .reply [data-act=reply-post], :scope > .pa [data-act=reply], :scope > .pa [data-act=ask-dismiss]') : [])])];
     const prevDisabled = new Map(siblings.map(b => [b, b.disabled]));
     for (const b of siblings) b.disabled = true;
     try {
       await withBusyLabel(el, 'Dismissing\u2026', async () => {
         await writeMessage({ instance, id: `c${seq}`, how: 'dismiss' });
+        clearAskDraft(instance, seq, openPost);
         if (cur?.i?.id === instance) {
-          const openPost = postEl ?? $(`#conv .post[data-seq="${seq}"]`);
-          if (openPost) for (const t of openPost.querySelectorAll(':scope > .reply textarea')) t.value = '';
-          draft.replying.delete(seq);
-          delete draft.kept[`${seq}:reply`];
-          delete draft.kept[`${seq}:approve`];
-          delete draft.kept[`${seq}:reject`];
           await refreshCurrent(instPath());
           if (pv?.settings?.kind === 'waiting') renderPv();
         } else {
@@ -3474,27 +3489,28 @@ async function onAct(act, el) {
     }
   }
   if (act === 'ask-dismiss-old') {
-    const nowMs = Date.now(), pairs = [], insts = new Set();
+    const nowMs = Date.now(), pairs = [];
     for (const w of tree) if (!w.archived) for (const s of w.series) if (!s.archived && s.owner === me.email) {
       for (const i of s.instances) if (i.status === 'open') {
         for (const a of i.asks) {
-          if (a.who === me.email && a.kind === 'question' && a.seq && a.at && (nowMs - Date.parse(a.at)) >= OLD_QUESTION_MS) {
+          if (a.who === me.email && a.kind === 'question' && Number.isInteger(a.seq) && a.seq > 0 && a.at && (nowMs - Date.parse(a.at)) >= OLD_QUESTION_MS) {
             pairs.push({ instance: i.id, id: `c${a.seq}` });
-            insts.add(i.id);
           }
         }
       }
     }
     if (!pairs.length) return;
     const batch = pairs.slice(0, 100);
+    const batchInsts = new Set(batch.map(p => p.instance));
     const extra = pairs.length > 100 ? ` (first 100 of ${pairs.length})` : '';
     await ask({
       title: 'Dismiss old questions?',
-      text: `Quietly dismiss ${plural(batch.length, 'question')}${extra} older than 7 days across ${plural(insts.size, 'instance')}? Proposals are never bulk-dismissed, and no runs will start.`,
+      text: `Quietly dismiss ${plural(batch.length, 'question')}${extra} older than 7 days across ${plural(batchInsts.size, 'instance')}? Proposals are never bulk-dismissed, and no runs will start.`,
       ok: 'Dismiss',
       busyLabel: 'Dismissing\u2026',
       act: async () => {
-        await writeMessage({ dismissAsks: batch });
+        const res = await writeMessage({ dismissAsks: batch });
+        for (const item of res?.dismissed ?? batch) clearAskDraft(item.instance, +String(item.id).slice(1));
         await refresh();
       },
     });
@@ -3533,7 +3549,7 @@ async function onAct(act, el) {
   if (act === 'approve' || act === 'reject') {
     if (!canDecideProposal(logAt(+el.dataset.seq))) return;
     const box = el.closest('.reply'), postEl = box.parentElement, own = draft, path = instPath();
-    const siblings = [...postEl.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .pa [data-act=reply]')];
+    const siblings = [...postEl.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .pa [data-act=reply], :scope > .pa [data-act=ask-dismiss]')];
     const prevDisabled = new Map(siblings.map(b => [b, b.disabled]));
     for (const b of siblings) b.disabled = true;
     try {
