@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -22,6 +22,63 @@ const HOLES = 4n << 30n;
 const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
 const git = async (dir: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd: dir, env })).stdout.trim();
 const queue = new Map<string, Promise<unknown>>();
+const commitsSinceRepack = new Map<string, number>();
+const GIT_ATTRIBUTES = 'log.jsonl delta\nscreen.json delta\n';
+const PRUNE_INTERVAL_MS = 7 * 86400e3;
+
+const repackPackThreshold = () => {
+  const n = Number(process.env.RF_GIT_REPACK_PACKS);
+  return Number.isInteger(n) && n > 0 ? n : 24;
+};
+const repackCommitThreshold = () => {
+  const n = Number(process.env.RF_GIT_REPACK_COMMITS);
+  return Number.isInteger(n) && n > 0 ? n : 50;
+};
+
+function ensureGitMeta(dir: string) {
+  const info = join(dir, '.git', 'info'), attr = join(info, 'attributes');
+  try {
+    if (existsSync(attr) && readFileSync(attr, 'utf8') === GIT_ATTRIBUTES) return;
+    mkdirSync(info, { recursive: true });
+    writeFileSync(attr, GIT_ATTRIBUTES);
+  } catch (e) { console.error(`failed to update ${attr}`, e); }
+}
+
+function packCount(dir: string): number {
+  const packDir = join(dir, '.git', 'objects', 'pack');
+  try { return readdirSync(packDir).filter(f => f.endsWith('.pack')).length; } catch { return 0; }
+}
+
+async function maybeRepack(dir: string) {
+  const nextCount = (commitsSinceRepack.get(dir) ?? 0) + 1;
+  commitsSinceRepack.set(dir, nextCount);
+  if (nextCount < repackCommitThreshold() && packCount(dir) < repackPackThreshold()) return;
+  try {
+    await git(dir, '-c', 'pack.windowMemory=256m', '-c', 'pack.packSizeLimit=512m', '-c', 'pack.threads=1', 'repack', '-d', '--geometric=2', '--quiet');
+    commitsSinceRepack.set(dir, 0);
+    const stamp = join(dir, '.git', 'rf-pruned');
+    let pruneDue = true;
+    try { pruneDue = Date.now() - statSync(stamp).mtimeMs >= PRUNE_INTERVAL_MS; } catch {}
+    if (pruneDue) {
+      await git(dir, 'prune', '--expire=2.days.ago');
+      writeFileSync(stamp, `${new Date().toISOString()}\n`);
+    }
+  } catch (e) {
+    console.error(`git geometric repack failed in ${dir}`, e);
+  }
+}
+
+export function cleanupStaleGitFiles(dir: string) {
+  for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock', 'refs/rf/staged']) {
+    rmSync(join(dir, '.git', f), { force: true });
+  }
+  const packDir = join(dir, '.git', 'objects', 'pack');
+  try {
+    for (const f of readdirSync(packDir)) {
+      if (/^tmp_(pack|idx|obj)_/.test(f)) rmSync(join(packDir, f), { force: true });
+    }
+  } catch {}
+}
 
 function resolveDir(id: string): string {
   const dir = instanceDirOf(id);
@@ -34,7 +91,11 @@ function resolveDir(id: string): string {
 // left behind goes.
 export function pack(id: string) {
   if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
-  const next = (queue.get(id) ?? Promise.resolve()).then(() => git(resolveDir(id), 'gc', '-q', '--prune=now'));
+  const next = (queue.get(id) ?? Promise.resolve()).then(() => {
+    const dir = resolveDir(id);
+    commitsSinceRepack.set(dir, 0);
+    return git(dir, 'gc', '-q', '--prune=now');
+  });
   queue.set(id, next.catch(() => {}));
   return next;
 }
@@ -45,12 +106,14 @@ export function pack(id: string) {
 export type CommitGuard = { allow: () => void; onPublished?: (hash: string) => void };
 export function commit(id: string, who: Who, message: string, after?: Promise<unknown>, guard?: CommitGuard): Promise<string> {
   if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
+  let committedDir = '';
   const next = (queue.get(id) ?? Promise.resolve()).then(() => after).then(() => {
     syncInstanceLog(id);
-    const dir = resolveDir(id);
-    return snapshot(dir, who, message, guard);
+    committedDir = resolveDir(id);
+    return snapshot(committedDir, who, message, guard);
   });
-  queue.set(id, next.catch(() => {}));
+  const tail = next.then(() => { if (committedDir && !gone.has(id)) return maybeRepack(committedDir); }, () => {});
+  queue.set(id, tail.catch(() => {}));
   return next;
 }
 
@@ -192,6 +255,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
     await git(dir, 'config', 'core.bigFileThreshold', '64m');
     await git(dir, 'config', 'gc.auto', '0');
   }
+  ensureGitMeta(dir);
   const parent = await resolveMain(dir);
   const cache = join(dir, '.git', 'rf-seen.json'), now: Seen = new Map();
   let cached: unknown;

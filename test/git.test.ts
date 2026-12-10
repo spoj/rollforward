@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { commit, forget, pack } from '../src/git.ts';
+import { cleanupStaleGitFiles, commit, committed, forget, pack } from '../src/git.ts';
 
 const git = (dir: string, ...args: string[]) => execFileSync('git', args, { cwd: dir, maxBuffer: 64 << 20 });
 
@@ -102,4 +102,35 @@ test('commit and pack refuse an unknown relative instance id instead of targetin
   const who = { name: 'Agent', email: 'agent@x' };
   await assert.rejects(commit('nonexistent-id-1234', who, 'Run 1'), /no directory for instance nonexistent-id-1234/);
   await assert.rejects(pack('nonexistent-id-1234'), /no directory for instance nonexistent-id-1234/);
+});
+
+test('periodic geometric repack runs serialized on the commit queue, sets delta attributes, and recover cleans tmp packs', async () => {
+  const prev = process.env.RF_GIT_REPACK_COMMITS;
+  process.env.RF_GIT_REPACK_COMMITS = '3';
+  const dir = mkdtempSync(join(tmpdir(), 'rf-git-repack-')), who = { name: 'Agent', email: 'agent@x' };
+  try {
+    for (let i = 1; i <= 3; i++) {
+      writeFileSync(join(dir, 'log.jsonl'), `${'{"seq":' + i + '}\n'.repeat(20)}`);
+      await commit(dir, who, `Run ${i}`);
+    }
+    await committed(dir);
+    assert.equal(readFileSync(join(dir, '.git', 'info', 'attributes'), 'utf8'), 'log.jsonl delta\nscreen.json delta\n');
+    const packDir = join(dir, '.git', 'objects', 'pack');
+    const packs = readdirSync(packDir).filter(f => f.endsWith('.pack'));
+    assert.ok(packs.length >= 1 && packs.length <= 2, `expected geometric repack to consolidate packs, got ${packs.length}`);
+    assert.ok(existsSync(join(dir, '.git', 'rf-pruned')), 'weekly prune stamp recorded');
+    // Stale tmp pack/idx/lock files are removed while real packs stay untouched.
+    writeFileSync(join(packDir, 'tmp_pack_stale'), 'x');
+    writeFileSync(join(packDir, 'tmp_idx_stale'), 'x');
+    writeFileSync(join(dir, '.git', 'gc.pid'), '12345');
+    cleanupStaleGitFiles(dir);
+    assert.equal(existsSync(join(packDir, 'tmp_pack_stale')), false);
+    assert.equal(existsSync(join(packDir, 'tmp_idx_stale')), false);
+    assert.equal(existsSync(join(dir, '.git', 'gc.pid')), false);
+    assert.deepEqual(readdirSync(packDir).filter(f => f.endsWith('.pack')), packs);
+  } finally {
+    if (prev === undefined) delete process.env.RF_GIT_REPACK_COMMITS;
+    else process.env.RF_GIT_REPACK_COMMITS = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

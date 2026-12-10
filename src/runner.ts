@@ -138,12 +138,18 @@ export type View = { instance: string; dir: string; pylib: string; ro: [string, 
 // files from / down to the instance. Each run starts a session of its own, its transcript in the instance's session/ beside the
 // earlier runs'. Pi starts from a transcript there with its session's id, so the id is one no earlier run, which could write
 // there, knew. The skills are the versions live as it starts, read-only at /skills/<id>, so a push applies from the next run.
+function writeIfChanged(path: string, data: Buffer | string) {
+  const buf = typeof data === 'string' ? Buffer.from(data) : data;
+  try { if (readFileSync(path).equals(buf)) return; } catch {}
+  writeFileSync(path, buf);
+}
+
 export async function pi(o: { token: string; id: string; n: number; view: View; skills: { id: string; dir: string }[] }): Promise<RpcClient> {
   const run = join(scratch, 'runs', o.token), home = join(run, 'home'), agentDir = join(home, '.pi', 'agent'), tmp = join(run, 'tmp');
   const { instance, dir, pylib } = o.view, working = join(dir, 'working'), session = join(dir, 'session');
   const socketDir = join(run, 'socket');
   for (const d of [agentDir, tmp, pylib, working, session, socketDir]) mkdirSync(d, { recursive: true });
-  writeFileSync(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
+  writeIfChanged(join(dir, 'names.tsv'), Object.entries(o.view.names).map(([at, id]) => `${id}\t${at}\n`).join(''));
   await once(listenRun(join(socketDir, 'rf.sock'), o.token), 'listening');
   const local = `http://127.0.0.1:${PORT}`, proxy = `http://rf:${o.token}@127.0.0.1:${PORT}`;
   writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(runPiSettings()));
@@ -253,7 +259,7 @@ export function pylib(dir: string, instance: string): string {
   lines.sort(Buffer.compare);
   if (walked > PYLIB_ENTRIES) lines.push(Buffer.from(`\t\tthe listing stops at ${PYLIB_ENTRIES} entries\n`));
   const list = Buffer.concat(lines);
-  writeFileSync(join(instance, 'pylib.tsv'), list);
+  writeIfChanged(join(instance, 'pylib.tsv'), list);
   return createHash('sha256').update(list).digest('hex');
 }
 

@@ -13,7 +13,7 @@ import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserMa
 import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
-import { AGENT, commit, committed, forget } from './git.ts';
+import { AGENT, cleanupStaleGitFiles, commit, committed, forget } from './git.ts';
 import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, sameAuthority, type Login } from './logins.ts';
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
@@ -1885,7 +1885,7 @@ export function recover(after?: ReapWait) {
   const initialPending = isHandle ? (after as { pending?: ReadonlySet<string> }).pending : undefined;
   const pendingAudits = new Set<string>([...(initialPending ?? []), ...pendingBrowserAuditInsts()]);
   for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => !i.hole)) {
-    for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock', 'refs/rf/staged']) rmSync(join(inst.dir, '.git', f), { force: true });
+    cleanupStaleGitFiles(inst.dir);
     if (inst.doc.status !== 'open') continue;
     const run = inst.log.findLast(e => e.op === 'run' || e.op === 'done');
     const hadPendingAudit = pendingAudits.has(inst.id);
