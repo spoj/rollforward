@@ -210,21 +210,35 @@ export function pylib(dir: string, instance: string): string {
   const lines: Buffer[] = [], slash = Buffer.from('/'), O_PATH = 0o10000000;
   let walked = 0;
   const openDir = (at: Buffer) => {
-    const p = openSync(at, O_PATH | constants.O_NOFOLLOW), self = `/proc/self/fd/${p}`;
+    const p = openSync(at, O_PATH | constants.O_NOFOLLOW | constants.O_DIRECTORY), self = `/proc/self/fd/${p}`;
     try {
       const st = fstatSync(p);
+      if (!st.isDirectory()) throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
       if ((st.mode & 0o700) !== 0o700) chmodSync(self, (st.mode | 0o700) & 0o7777);
       return openSync(self, constants.O_RDONLY | constants.O_DIRECTORY);
     } finally { closeSync(p); }
+  };
+  const wipeUnasked = (at: Buffer) => {
+    for (let tries = 0; ; tries++) {
+      try {
+        wipe(at);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        const retryable = code === 'ENOENT' || code === 'ENOTEMPTY' || code === 'EISDIR' || code === 'ENOTDIR'
+          || (err instanceof Error && /a folder moved during deletion/.test(err.message));
+        if (!retryable || tries >= 5) throw err;
+      }
+      if (!lstatSync(at, { throwIfNoEntry: false })) return;
+      if (tries >= 5) throw new Error('a folder moved during deletion');
+    }
   };
   let dfd = openDir(Buffer.from(dir)), rel = Buffer.alloc(0);
   try {
     const top = readdirSync(`/proc/self/fd/${dfd}`, { withFileTypes: true, encoding: 'buffer' }).filter(e => {
       const name = e.name as unknown as Buffer;
       if (!UNASKED.test(name.toString('latin1'))) return true;
-      try { wipe(Buffer.concat([Buffer.from(`/proc/self/fd/${dfd}/`), name])); } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      }
+      wipeUnasked(Buffer.concat([Buffer.from(`/proc/self/fd/${dfd}/`), name]));
+      return false;
     });
     const stack = [{ name: Buffer.alloc(0), entries: top, stat: fstatSync(dfd) }];
     while (stack.length) {

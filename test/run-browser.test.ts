@@ -30,7 +30,7 @@ import { changes, initSystem, rfDir, saveTree, tree, writeJson } from '../src/sy
 // headers it was given and the sessions it closed, lists those in `listed`, and answers a browser's state as `back` says and its
 // tab as `shown` does, and its request log as `requested`.
 const state = (value: string, domain = '.example.com') => ({ cookies: [{ name: 'sid', value, domain, path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [] });
-let page = Buffer.from('page 1'), back: unknown = { cookies: [], origins: [] }, listed: string[] = [], shown = { url: '', password: false }, pageHandler: (() => { url: string; password: boolean }) | undefined;
+let page = Buffer.from('page 1'), back: unknown = { cookies: [], origins: [] }, listed: string[] = [], shown = { url: '', password: false }, pageHandler: (() => { url?: string; password?: boolean; _status?: number; error?: string }) | undefined;
 const plain = [{ method: 'GET', url: 'https://crm.example.com/', status: 200 }];
 let requested: object[] = plain, closeGate: Promise<void> | undefined;
 const states: unknown[] = [], headers: unknown[] = [], deleted: string[] = [], starts: string[] = [], publics: boolean[] = [];
@@ -115,7 +115,11 @@ const service = createServer(async (req, res) => {
     return res.writeHead(200).end(JSON.stringify(Object.fromEntries(hosts.map(h => [h, blocked[h] ?? false]))));
   }
   if (path === '/sessions') return res.writeHead(200).end(JSON.stringify(listed.map(id => ({ id }))));
-  if (path === '/sessions/b9/page') return res.writeHead(200).end(JSON.stringify(pageHandler ? pageHandler() : shown));
+  if (path === '/sessions/b9/page') {
+    const out = pageHandler ? pageHandler() : shown;
+    if ('_status' in out && out._status) return res.writeHead(out._status).end(JSON.stringify({ error: out.error ?? 'error' }));
+    return res.writeHead(200).end(JSON.stringify(out));
+  }
   if (path.startsWith('/sessions/') && path.endsWith('/log')) {
     if (u.searchParams.has('after')) {
       const after = Number(u.searchParams.get('after') ?? '0');
@@ -135,7 +139,7 @@ const service = createServer(async (req, res) => {
 }).on('upgrade', (req, socket) => socket.end(`HTTP/1.1 101 Switching Protocols\r\n\r\nservice got ${req.url}`));
 await new Promise<void>(ok => service.listen(0, '127.0.0.1', ok));
 Object.assign(process.env, { RF_BROWSER_URL: `http://127.0.0.1:${(service.address() as { port: number }).port}`, RF_BROWSER_IDLE_MS: '300', RF_BROWSER_CLOSE_MS: '500' });
-const { Browsers, catalogSitesView, endSignIn, isSignIn, keepAlive, probeCapabilities, reap, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
+const { Browsers, cancelUnpermittedKeepAlives, catalogSitesView, endSignIn, isSignIn, keepAlive, probeCapabilities, reap, setCatalogSite, startSignIn } = await import('../src/browsers.ts');
 await probeCapabilities();
 const { seedCatalogSites } = await import('./catalog-fixture.ts');
 const { upstreams } = await import('../src/connections.ts');
@@ -712,6 +716,98 @@ test('keepAlive preserves site hosts/packs for silent SSO redirects, settles bac
     await keepAlive(new Date(baseT.getTime() + 180_000));
     assert.equal(polls, 1, 'unallowed host breaks immediately without polling');
     assert.equal(logins(uOther).find(l => l.id === 'web:ssoapp')!.expired, true);
+
+    // 5. Transient Playwright navigation error ("Execution context was destroyed, most likely because of a navigation") during silent SSO -> retries and settles cleanly!
+    const { setDisallowed } = await import('../src/connections.ts');
+    saveLogin(uOk, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify(state('prior-nav')));
+    polls = 0;
+    back = state('nav-refreshed');
+    pageHandler = () => {
+      polls++;
+      if (polls === 1) return { url: 'https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize', password: false };
+      if (polls === 2) return { _status: 500, error: 'page.isVisible: Execution context was destroyed, most likely because of a navigation' };
+      return { url: 'https://app.example.com/home', password: false };
+    };
+    await keepAlive(new Date(baseT.getTime() + 20 * 60_000));
+    assert.equal(polls, 3, 'retried transient Playwright navigation 500 and settled back onto app origin');
+    assert.equal(logins(uOk).find(l => l.id === 'web:ssoapp')!.expired, undefined);
+    assert.deepEqual(JSON.parse(secret(uOk, 'web:ssoapp')), state('nav-refreshed'));
+
+    // 6. Mid-turn secondary-host disallow + cancelUnpermittedKeepAlives() immediately aborts settle without expiring!
+    process.env.RF_KEEPALIVE_SETTLE_MS = '10000';
+    process.env.RF_KEEPALIVE_POLL_MS = '2000';
+    saveLogin(uOk, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify(state('prior-cancel')));
+    polls = 0;
+    deleted.length = 0;
+    const cancelAt = Date.now();
+    pageHandler = () => {
+      polls++;
+      if (polls === 1) {
+        setTimeout(() => {
+          setDisallowed(['login.microsoftonline.com']);
+          void cancelUnpermittedKeepAlives();
+        }, 30);
+      }
+      return { url: 'https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize', password: false };
+    };
+    try {
+      await keepAlive(new Date(baseT.getTime() + 40 * 60_000));
+    } finally {
+      setDisallowed([]);
+    }
+    assert.ok(Date.now() - cancelAt < 1500, 'mid-turn secondary-host disallow woke and closed keepalive immediately');
+    assert.ok(deleted.includes('b9'), 'session closed immediately on policyStale cancellation');
+    assert.equal(logins(uOk).find(l => l.id === 'web:ssoapp')!.expired, undefined, 'mid-turn policy revocation must not mark login expired');
+    assert.deepEqual(JSON.parse(secret(uOk, 'web:ssoapp')), state('prior-cancel'));
+
+    // 7. Temporary secondary-host disallow blocking silent SSO document nav -> schedules retry, never marks healthy login expired!
+    process.env.RF_KEEPALIVE_SETTLE_MS = '300';
+    process.env.RF_KEEPALIVE_POLL_MS = '25';
+    saveLogin(uOk, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify({
+      cookies: [
+        { name: 'sid', value: 'app-ok', domain: 'app.example.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' },
+        { name: 'sso', value: 'sso-ok', domain: 'login.microsoftonline.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' },
+      ],
+      origins: [],
+    }));
+    const prevReq = requested;
+    setDisallowed(['login.microsoftonline.com']);
+    requested = [{ method: 'GET', url: 'https://login.microsoftonline.com/tenant/oauth2/authorize?state=<str>', dest: 'document', status: 403, blocked: 'disallowed by policy', dispatch: 'not_dispatched' }];
+    pageHandler = () => ({ url: 'https://login.microsoftonline.com/tenant/oauth2/authorize?state=secret', password: false });
+    try {
+      await keepAlive(new Date(baseT.getTime() + 60 * 60_000));
+    } finally {
+      requested = prevReq;
+      setDisallowed([]);
+    }
+    assert.equal(logins(uOk).find(l => l.id === 'web:ssoapp')!.expired, undefined, 'temporary secondary-host proxy block must not permanently expire login');
+
+    // 8. Empty RF_KEEPALIVE_SETTLE_MS="" falls back to default (not 0ms), and blob:/ftp:/empty URLs are rejected cleanly without TypeError!
+    process.env.RF_KEEPALIVE_SETTLE_MS = '';
+    process.env.RF_KEEPALIVE_POLL_MS = '20';
+    saveLogin(uOk, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify(state('prior-empty-env')));
+    polls = 0;
+    back = state('empty-env-ok');
+    pageHandler = () => {
+      polls++;
+      return polls === 1
+        ? { url: 'https://login.microsoftonline.com/tenant/oauth2', password: false }
+        : { url: 'https://app.example.com/home', password: false };
+    };
+    await keepAlive(new Date(baseT.getTime() + 80 * 60_000));
+    assert.equal(polls, 2, 'empty RF_KEEPALIVE_SETTLE_MS="" must not collapse settle window to 0ms');
+    assert.equal(logins(uOk).find(l => l.id === 'web:ssoapp')!.expired, undefined);
+
+    process.env.RF_KEEPALIVE_SETTLE_MS = '300';
+    saveLogin(uOk, { ...website('ssoapp', 'SSO App') }, JSON.stringify(state('pause-uok')));
+    for (const [idx, badUrl] of ['blob:https://app.example.com/fake-uuid', 'ftp://login.microsoftonline.com/file', ''].entries()) {
+      saveLogin(uOther, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify(state(`prior-bad-${idx}`)));
+      polls = 0;
+      pageHandler = () => { polls++; return { url: badUrl, password: false }; };
+      await keepAlive(new Date(baseT.getTime() + (100 + idx * 20) * 60_000));
+      assert.equal(polls, 1, `non-http/empty URL ${JSON.stringify(badUrl)} breaks immediately`);
+      assert.equal(logins(uOther).find(l => l.id === 'web:ssoapp')!.expired, true, `${JSON.stringify(badUrl)} is not treated as a healthy settled page`);
+    }
   } finally {
     writeJson('grants.json', everyone);
     pageHandler = origHandler;

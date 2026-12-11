@@ -32,7 +32,7 @@ with open(__file__, 'rb') as f:
 exec(code)
 `;
 
-export async function runWakeCheck(o: { token: string; id: string; view: View; skills?: { id: string; dir: string }[]; script: string; signal: AbortSignal; checkpoint?: () => void }): Promise<{ decision: 'continue' | 'stop'; message: string }> {
+export async function runWakeCheck(o: { token: string; id: string; view: View; skills?: { id: string; dir: string }[]; script: string; signal: AbortSignal; checkpoint?: () => void; onMounted?: () => void }): Promise<{ decision: 'continue' | 'stop'; message: string }> {
   const { token, id, view, script, signal } = o, ext = posix.extname(script);
   if (ext !== '.py' && ext !== '.ts') throw new Error('unsupported script type');
   const run = join(scratch, 'runs', token), dir = join(run, 'socket');
@@ -63,6 +63,7 @@ export async function runWakeCheck(o: { token: string; id: string; view: View; s
       const server = listenRun(join(dir, 'rf.sock'), token);
       listening = true;
       await once(server, 'listening');
+      if (o.onMounted) server.once('connection', () => o.onMounted?.());
       const scope = (process.env.RF_SANDBOX_SCOPE ?? SCOPE).match(/\S+/g) ?? [];
       const [cmd, ...args] = [
         ...scope, 'env', '-i', 'bwrap', '--args', '3', '--',

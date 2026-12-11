@@ -447,7 +447,7 @@ export function view(inst: Instance, lease = authority(inst)): View {
 
 export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instance): View {
   const t = treeView(), at = (id: string) => `/work/${named(t, id)}`, series = [seriesId, ...reach(t, seriesId)];
-  const names = Object.fromEntries(series.flatMap(id => instances(id).filter(i => !i.hole).map(i => {
+  const names = Object.fromEntries(series.flatMap(id => instances(id).filter(i => !i.hole && i.doc.status !== 'deleted').map(i => {
     i.syncLog();
     return [`${at(id)}/${i.label}`, i.id];
   })));
@@ -465,7 +465,7 @@ export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instanc
     if (existsSync(ownDir) && !existsSync(ownNotes)) mkdirSync(ownNotes, { recursive: true });
     seriesMounts = [
       ...(existsSync(ownNotes) ? [[ownNotes, `${ownAt}/.notes`] as [string, string]] : []),
-      ...instances(seriesId).filter(i => !i.hole).map(i => [i.dir, `${ownAt}/${i.label}`] as [string, string]),
+      ...instances(seriesId).filter(i => !i.hole && i.doc.status !== 'deleted').map(i => [i.dir, `${ownAt}/${i.label}`] as [string, string]),
       ...series.slice(1).map(id => [join(seriesDir(id), 'content'), at(id)] as [string, string]),
     ];
   } else {
@@ -521,13 +521,38 @@ function flush(a: Active) {
 }
 
 // What a timer starts, as a kick's, logs what fails rather than ending the server.
-const starting = new Set<string>();
+const starting = new Map<string, Set<symbol>>();
+const pendingRestart = new Set<string>();
+const startingCount = () => {
+  let n = 0;
+  for (const s of starting.values()) n += s.size;
+  return n;
+};
+const dropStarting = (instId: string, token: symbol): boolean => {
+  const s = starting.get(instId);
+  if (!s || !s.delete(token)) return false;
+  if (s.size === 0) starting.delete(instId);
+  return true;
+};
 const start = (inst: Instance) => {
-  starting.add(inst.id);
-  return begin(inst)
+  clearTimeout(debounce.get(inst.id));
+  debounce.delete(inst.id);
+  if (stopping || busyInst(inst.id)) return Promise.resolve();
+  if (starting.has(inst.id)) {
+    pendingRestart.add(inst.id);
+    return Promise.resolve();
+  }
+  const token = Symbol(inst.id);
+  starting.set(inst.id, new Set([token]));
+  return begin(inst, token)
     .catch(e => console.error(`a run of ${inst.id} failed to start`, e))
     .finally(() => {
-      if (starting.delete(inst.id) && waiting.size) startWaiting();
+      const dropped = dropStarting(inst.id, token);
+      if (pendingRestart.delete(inst.id) && !stopping && !busyInst(inst.id) && due(inst)) {
+        void start(inst);
+      } else if (dropped && waiting.size) {
+        startWaiting();
+      }
     });
 };
 
@@ -537,19 +562,33 @@ function bail(inst: Instance) {
   changes.emit('change', inst.id);
 }
 
-function snapshotPylib(pylibDir: string, instDir: string, seriesId: string, self: Active): string {
+const hasSiblingPylibWriter = (seriesId: string, instId: string) =>
+  activeInSeries(seriesId).some(a => a.inst.id !== instId)
+  || [...retiring].some(a => a.inst.seriesId === seriesId && a.inst.id !== instId);
+
+const isPylibMoveRace = (err: unknown) => {
+  if (!(err instanceof Error)) return false;
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === 'ENOTEMPTY' || /a folder moved during (the Python package listing|deletion)/.test(err.message);
+};
+
+async function snapshotPylib(pylibDir: string, inst: Instance): Promise<string> {
+  const delays = [25, 50, 100, 200];
   for (let attempt = 0; ; attempt++) {
     try {
-      return pylib(pylibDir, instDir);
+      return pylib(pylibDir, inst.dir);
     } catch (err) {
-      if (attempt < 3 && err instanceof Error && /a folder moved during the Python package listing/.test(err.message)
-        && activeInSeries(seriesId).some(a => a !== self)) continue;
+      if (attempt < delays.length && isPylibMoveRace(err) && hasSiblingPylibWriter(inst.seriesId, inst.id)) {
+        await new Promise(r => setTimeout(r, delays[attempt]));
+        if (stopping || inst.doc.status !== 'open' || inst.hole) throw err;
+        continue;
+      }
       throw err;
     }
   }
 }
 
-async function begin(inst: Instance) {
+async function begin(inst: Instance, startToken?: symbol): Promise<void> {
   const instId = inst.id, series = inst.seriesId;
   // No replacement writer starts until every old process, browser, and commit of this instance has retired.
   if ([...retiring].some(a => a.inst.id === instId) && (!queuedWhyMap.has(instId) || queuedWhyMap.get(instId) === 'starting')) {
@@ -557,7 +596,7 @@ async function begin(inst: Instance) {
   }
   await Promise.all([...retiring].filter(a => a.inst.id === instId).map(a => a.ended));
   await committed(instId);
-  if ([...retiring].some(a => a.inst.id === instId)) return begin(inst);
+  if ([...retiring].some(a => a.inst.id === instId)) return begin(inst, startToken);
   const lastRun = inst.log.findLast(e => e.op === 'run');
   const seen = seenBefore(inst);
   // A kick that starts nothing ends the instance's queued state all the same: pages that showed it should hear.
@@ -582,7 +621,7 @@ async function begin(inst: Instance) {
     const left = !!(e as { left?: boolean }).left && ownerOf(inst).by === runner;
     if (stopping || inst.doc.status !== 'open' || (!left && !due(inst))) return bail(inst);
     if (!left && !sameAuthority(inst, lease)) return bail(inst);
-    if (!left && ((e as { superseded?: boolean }).superseded || [...retiring].some(a => a.inst.id === instId) || inst.log.findLast(e => e.op === 'run') !== lastRun || pending(inst, Math.max(seen, stopped(inst))).at(-1) !== cause)) return begin(inst);
+    if (!left && ((e as { superseded?: boolean }).superseded || [...retiring].some(a => a.inst.id === instId) || inst.log.findLast(e => e.op === 'run') !== lastRun || pending(inst, Math.max(seen, stopped(inst))).at(-1) !== cause)) return begin(inst, startToken);
     if ((e as HttpError).status !== 401) {
       console.error(`a run of ${instId} waits a minute: Microsoft didn't confirm ${runner}'s sign-in`, e);
       queuedWhyMap.set(instId, 'Microsoft sign-in confirmation retry');
@@ -591,18 +630,41 @@ async function begin(inst: Instance) {
     inst.append('server', 'expired', { cause: cause.seq, login: 'entra', name: 'rollforward', runner, authority: lease, initiator, error: (e as Error).message, ...((e as { left?: boolean }).left && { left: true }) });
     return bail(inst);
   }
-  if (stopping || busyInst(instId) || !due(inst)) {
-    if (!stopping && due(inst)) {
-      const cBusy = checking.get(instId);
-      if (cBusy) queuedWhyMap.set(instId, `checking a scheduled wake for ${cBusy.inst?.label ?? cBusy.label ?? inst.label}`);
+  const recheckReady = (): 'ok' | 'bail' | 'retry' | 'wait' => {
+    if (stopping || busyInst(instId) || !due(inst)) {
+      if (!stopping && due(inst)) {
+        const cBusy = checking.get(instId);
+        if (cBusy) queuedWhyMap.set(instId, `checking a scheduled wake for ${cBusy.inst?.label ?? cBusy.label ?? inst.label}`);
+      }
+      return 'bail';
     }
-    return bail(inst);
+    if (!sameAuthority(inst, lease)) return 'bail';
+    if ([...retiring].some(a => a.inst.id === instId) || inst.log.findLast(e => e.op === 'run') !== lastRun || pending(inst, Math.max(seen, stopped(inst))).at(-1) !== cause) return 'retry';
+    if (full()) return 'wait';
+    // Losing workspace visibility never chooses a replacement owner.
+    if (!sees(inst)) return 'bail';
+    return 'ok';
+  };
+  const preState = recheckReady();
+  if (preState === 'bail') return bail(inst);
+  if (preState === 'retry') return begin(inst, startToken);
+  if (preState === 'wait') { queuedWhyMap.set(instId, fullWhy()); waiting.add(inst); return; }
+  let pylibHash: string;
+  try {
+    pylibHash = await snapshotPylib(join(seriesDir(series), '.pylib'), inst);
+  } catch (err) {
+    if (!stopping && inst.doc.status === 'open' && !inst.hole && isPylibMoveRace(err) && hasSiblingPylibWriter(series, instId) && due(inst)) {
+      queuedWhyMap.set(instId, 'waiting for a sibling run’s Python package update');
+      setTimeout(() => kick(inst), 1000).unref();
+      return;
+    }
+    if (stopping || inst.doc.status !== 'open' || inst.hole) return bail(inst);
+    throw err;
   }
-  if (!sameAuthority(inst, lease)) return bail(inst);
-  if ([...retiring].some(a => a.inst.id === instId) || inst.log.findLast(e => e.op === 'run') !== lastRun || pending(inst, Math.max(seen, stopped(inst))).at(-1) !== cause) return begin(inst);
-  if (full()) { queuedWhyMap.set(instId, fullWhy()); waiting.add(inst); return; }
-  // Losing workspace visibility never chooses a replacement owner.
-  if (!sees(inst)) return bail(inst);
+  const postState = recheckReady();
+  if (postState === 'bail') return bail(inst);
+  if (postState === 'retry') return begin(inst, startToken);
+  if (postState === 'wait') { queuedWhyMap.set(instId, fullWhy()); waiting.add(inst); return; }
   const endMount = beginMount(series);
   let a: Active, n: number, text: string, live: { id: string; dir: string }[];
   try {
@@ -623,7 +685,7 @@ async function begin(inst: Instance) {
     a.live = () => !a.stopped && active.get(instId) === a;
     active.set(instId, a);
     byToken.set(a.token, a);
-    starting.delete(instId);
+    if (startToken) dropStarting(instId, startToken);
   } catch (err) {
     endMount();
     throw err;
@@ -638,7 +700,7 @@ async function begin(inst: Instance) {
     const queuedMs = Number.isFinite(sinceMs) ? Math.max(0, Date.now() - sinceMs) : 0;
     const queuedWhy = queuedWhyMap.get(instId) ?? 'immediate';
     queuedWhyMap.delete(instId);
-    inst.append('server', 'run', { run: n, runner: lease.owner, initiator, authority: lease, provenance: { cause: cause.seq, ...(cause.op === 'wake' && { from: cause.from, schedule: cause.schedule, inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery }) }, agents, pylib: snapshotPylib(a.view.pylib, inst.dir, series, a), upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
+    inst.append('server', 'run', { run: n, runner: lease.owner, initiator, authority: lease, provenance: { cause: cause.seq, ...(cause.op === 'wake' && { from: cause.from, schedule: cause.schedule, inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery }) }, agents, pylib: pylibHash, upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
     loggedRun = true;
     clearSkipStreak(inst);
     // Copies of the indexes of what its runner ticked, on the indexes' own disk, read-only at $RF_INDEX.
@@ -750,7 +812,6 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
   revokeRun(a);
   const series = a.inst.seriesId;
   active.delete(a.inst.id);
-  starting.delete(a.inst.id);
   const prevDone = a.inst.log.findLast(e => e.seq > a.inst.copied && e.op === 'done');
   const closing = a.browsers?.end().catch(e => a.inst.append('server', 'browsers', { run: a.n, error: e.message }));
   // The rules it added to the process, or reworded, for the thread whose entry started it, where they were likely agreed.
@@ -859,6 +920,7 @@ function cut(a: Active, why: string) {
 export async function remove(inst: Instance, by: string, fields: () => Record<string, unknown>): Promise<Entry> {
   const t = treeView(), task = !!t.series[inst.seriesId].single;
   inst.doc.status = 'deleted';
+  const preDeleteMounts = [...(mounting.get(inst.seriesId) ?? [])];
   clearTimeout(debounce.get(inst.id));
   debounce.delete(inst.id);
   waiting.delete(inst);
@@ -878,7 +940,11 @@ export async function remove(inst: Instance, by: string, fields: () => Record<st
   const commits = forget(inst.id), deleted = inst.markDeleted(by, fields());
   releasePendingBrowserAuditWaiters(inst.id);
   act(by, { method: 'POST', path: `/api/instances/${inst.id}/delete`, deleted: `${named(t, inst.seriesId)}/${inst.label}` });
-  await Promise.all([...[...retiring].filter(a => a.inst === inst).map(a => a.ended), ...checks.map(c => c.ended), commits, waitForMount(inst.seriesId)]);
+  // Re-scan checks after markDeleted() in case any check populated c.view during drainCalls().
+  const moreChecks = [...checking.values()].filter(c => c.inst === inst || (c.view && Object.values(c.view.names).includes(inst.id)));
+  for (const c of moreChecks) c.cancel.abort();
+  const allChecks = [...new Set([...checks, ...moreChecks])];
+  await Promise.all([...[...retiring].filter(a => a.inst === inst).map(a => a.ended), ...allChecks.map(c => c.ended), commits, ...preDeleteMounts]);
   inst.clear();
   purgeBrowserManifests(inst.id);
   return deleted;
@@ -918,7 +984,7 @@ export const updating = () => (draining ? new Set([...active.values(), ...retiri
 // Each that starts holds a slot until its run is active or it waits again.
 function startWaiting() {
   for (const i of waiting) {
-    if (full(starting.size)) break;
+    if (full(startingCount())) break;
     waiting.delete(i);
     start(i);
   }
@@ -1591,8 +1657,17 @@ async function checkWake(c: Check, from: string) {
     signal.throwIfAborted();
     if (Date.now() >= expires || !currentCheck(c) || (c.indexes && !c.indexes.valid())) throw new HttpError(409, 'the check can no longer run');
   };
-  let result: Awaited<ReturnType<typeof runWakeCheck>> | undefined, failure = '', retryAgainstTarget = false;
+  let result: Awaited<ReturnType<typeof runWakeCheck>> | undefined, failure = '', retryAgainstTarget = false, deferredActiveHost = false;
+  let host: Instance | undefined;
   let endMount = () => {}, createdInst: Instance | undefined;
+  const hostBusy = (h?: Instance) => Boolean(h && h.doc.status === 'open' && (active.has(h.id) || isRetiring(h.id)));
+  const checkHostNotBusy = () => {
+    checkpoint();
+    if (hostBusy(host)) {
+      deferredActiveHost = true;
+      throw new HttpError(409, 'wake check host is running');
+    }
+  };
   try {
     // The wake stays pending until decided, including across a restart. A slow confirmation or cache copy cannot hold its budget.
     const aborted = Promise.withResolvers<never>(), listen = addAbortListener(signal, () => aborted.reject(signal.reason));
@@ -1603,7 +1678,7 @@ async function checkWake(c: Check, from: string) {
         await confirm(lease.owner, checkpoint, signal);
         checkpoint();
         endMount = beginMount(seriesId);
-        const author = wake.inst ? (() => { try { const a = instance(wake.inst); return !a.hole && a.seriesId === seriesId ? a : undefined; } catch { return undefined; } })() : undefined;
+        const author = wake.inst ? (() => { try { const a = instance(wake.inst); return !a.hole && a.doc.status !== 'deleted' && a.seriesId === seriesId ? a : undefined; } catch { return undefined; } })() : undefined;
         const candidates: (Instance | undefined)[] = inst
           ? [inst, author, closedBefore(inst).at(-1)]
           : [
@@ -1616,25 +1691,28 @@ async function checkWake(c: Check, from: string) {
                 .filter(i => i.doc.status === 'open' && (!c.label || i.label.localeCompare(c.label, 'en', { numeric: true }) < 0))
                 .sort((a, b) => b.label.localeCompare(a.label, 'en', { numeric: true })),
             ];
-        let host: Instance | undefined;
         for (const i of candidates) {
-          if (!i || i.seriesId !== seriesId || i.hole || i.isLegacyAbandoned()) continue;
+          if (!i || i.seriesId !== seriesId || i.hole || i.doc.status === 'deleted' || i.isLegacyAbandoned()) continue;
           const fd = openFile(i.dir, wake.check!);
           if (fd === undefined) continue;
           closeSync(fd);
           host = i;
           break;
         }
+        if (hostBusy(host)) {
+          deferredActiveHost = true;
+          return;
+        }
         const v = c.view = inst ? view(inst, lease) : seriesView(seriesId, lease);
-        const hostPath = host && Object.keys(v.names).find(p => v.names[p] === host.id);
+        const hostPath = host && Object.keys(v.names).find(p => v.names[p] === host!.id);
         const script = hostPath ? `${hostPath}/${wake.check}` : undefined;
         if (!script) { failure = 'script not found in working/'; return; }
         mkdirSync(index, { recursive: true });
         const indexes = await prepare(inst ?? seriesId, index, lease, signal, wake.maxStaleMin);
-        checkpoint();
+        checkHostNotBusy();
         if (indexes) {
           c.indexes = indexes;
-          checkpoint();
+          checkHostNotBusy();
           v.ro.push([index, '/index']);
           v.env.RF_INDEX = '/index';
         }
@@ -1642,16 +1720,23 @@ async function checkWake(c: Check, from: string) {
       })(), aborted.promise]);
     } catch (e) {
       endMount();
+      if (deferredActiveHost) return;
       failure = e instanceof Error && /stale/i.test(e.message) ? 'index cache is stale' : 'could not prepare the read-only check';
     } finally {
       listen[Symbol.dispose]();
     }
+    if (deferredActiveHost) {
+      endMount();
+      return;
+    }
     if (script) {
-      // Wait for the sandbox's exit, not merely for the abort, before allowing a normal run of this series.
+      // Release the series mount barrier once bwrap has mounted and bridged, while keeping checking[c.key] until exit.
       const live = skills().map(s => ({ id: s.id, dir: realpathSync(s.dir) }));
-      try { result = await runWakeCheck({ token, id: inst?.id ?? '', view: c.view!, skills: live, script, signal, checkpoint }); }
-      catch (e) { failure = (e as Error).message; }
-      finally { endMount(); }
+      try { result = await runWakeCheck({ token, id: inst?.id ?? '', view: c.view!, skills: live, script, signal, checkpoint: checkHostNotBusy, onMounted: endMount }); }
+      catch (e) {
+        if (deferredActiveHost) return;
+        failure = (e as Error).message;
+      } finally { endMount(); }
     } else {
       endMount();
     }
@@ -1704,7 +1789,9 @@ async function checkWake(c: Check, from: string) {
       const skippedChecks = skippedOf(liveWake, now);
       const wakeEntry = { ...scheduled(liveWake, id, from, lease, text), ...(!forced && { check: liveWake.check, note: true }), ...(skippedChecks && { skippedChecks }) };
       if (inst) {
+        const hadQueuedWhy = queuedWhyMap.has(inst.id);
         wakeWith(inst, [wakeEntry]);
+        if (!hadQueuedWhy) queuedWhyMap.delete(inst.id);
       } else if (instances(seriesId).filter(i => i.doc.status === 'open').length < MAX_OPEN) {
         const spawnLabel = c.label ?? freeLabel(seriesId, 'Untitled');
         const created = createdInst = startWith(seriesId, spawnLabel, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
@@ -1838,7 +1925,7 @@ export function fire() {
       const canStart = inst ? inst.doc.status === 'open' : instances(targetSeries).filter(i => i.doc.status === 'open').length < MAX_OPEN;
       const checkKey = inst ? inst.id : targetSeries;
       if (canStart && wake.check && !deadline && !recurringBackstop && !wake.immediate && can(owner, 'wake-check') && (!inst || (!active.has(inst.id) && !due(inst)))) {
-        if (checking.has(checkKey) || (inst ? (active.has(inst.id) || [...retiring].some(a => a.inst.id === inst.id)) : false) || full()) continue;
+        if (checking.has(checkKey) || (inst ? (active.has(inst.id) || [...retiring].some(a => a.inst.id === inst.id)) : false) || full(startingCount())) continue;
         // Do not create a new open instance before the check decides `continue`: a `stop` leaves zero empty instances on disk.
         const c: Check = {
           id, key: checkKey, wake, seriesId: targetSeries, label: inst?.label ?? (isRollover ? undefined : label), inst,

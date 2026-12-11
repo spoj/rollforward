@@ -4554,14 +4554,22 @@ export class Browsers {
 // most KEEPALIVE_TURNS at once, whichever sweep started them, so a round of slow pages takes minutes, not a site's idle timeout; a
 // sweep doesn't wait for another's turns. A turn that fails comes again KEEPALIVE_RETRY_MS later, or `every` if sooner, not a round.
 const KEEPALIVE_TURNS = 8, KEEPALIVE_RETRY_MS = 2 * 60_000;
+const KEEPALIVE_SETTLE_MAX_MS = 240_000, KEEPALIVE_POLL_MAX_MS = 60_000;
 const keepaliveSettleMs = () => {
-  const n = Number(process.env.RF_KEEPALIVE_SETTLE_MS ?? 15_000);
-  return Number.isFinite(n) && n >= 0 ? n : 15_000;
+  const raw = process.env.RF_KEEPALIVE_SETTLE_MS?.trim();
+  if (!raw) return 15_000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, KEEPALIVE_SETTLE_MAX_MS) : 15_000;
 };
 const keepalivePollMs = () => {
-  const n = Number(process.env.RF_KEEPALIVE_POLL_MS ?? 500);
-  return Number.isFinite(n) && n >= 1 ? n : 500;
+  const raw = process.env.RF_KEEPALIVE_POLL_MS?.trim();
+  if (!raw) return 500;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, KEEPALIVE_POLL_MAX_MS) : 500;
 };
+const isTransientNavError = (e: unknown): boolean =>
+  e instanceof HttpError && !sessionGone(e)
+  && /execution context was destroyed|most likely because of a navigation|frame was detached|cannot find context/i.test(e.message);
 const nextTurn = new Map<string, number>();
 type ActiveKeepAlive = {
   email: string;
@@ -4569,9 +4577,11 @@ type ActiveKeepAlive = {
   catalogId: string;
   sessionId?: string;
   cancelled: boolean;
+  policyAborted?: boolean;
   wake?: () => void;
   closing?: Promise<void>;
   current: () => boolean;
+  policyStale?: () => boolean;
 };
 const queuedKeepAlives = new Set<string>();
 const activeKeepAlives = new Map<string, ActiveKeepAlive>();
@@ -4587,7 +4597,10 @@ export async function cancelUnpermittedKeepAlives(filter?: { email?: string; sit
         && (!filter.site || ka.site === filter.site)
         && (!filter.catalogId || ka.catalogId === filter.catalogId));
     if (!matchesFilter) continue;
-    if (!ka.current()) {
+    const permLost = !ka.current();
+    const stale = !permLost && !!ka.policyStale?.();
+    if (permLost || stale) {
+      if (stale) ka.policyAborted = true;
       ka.cancelled = true;
       ka.wake?.();
       if (ka.sessionId && !ka.closing) {
@@ -4621,7 +4634,11 @@ export async function keepAlive(now?: Date) {
     const epoch = loginEpoch(email, site, catalogId, login, w);
     const current = () => {
       const p = asPerson(email), after = logins(email).find(l => l.id === login.id), latest = getCatalogSite(catalogId);
-      return !!p && can(p, 'keepalive') && !!latest && latest.status === 'active' && !after?.expired && loginEpoch(email, site, catalogId, after, latest) === epoch && (after?.keepalive ?? '') > nowIso() && approved(site, email, undefined, after) && !isHostDisallowed(new URL(latest.url).hostname);
+      if (!p || !can(p, 'keepalive') || !latest || latest.status !== 'active' || after?.expired
+        || loginEpoch(email, site, catalogId, after, latest) !== epoch || (after?.keepalive ?? '') <= nowIso()
+        || !approved(site, email, undefined, after)) return false;
+      const host = new URL(latest.url).hostname;
+      return !isHostDisallowed(host) && !matchesAnyHost(except(), host);
     };
     if (!current()) { releaseRef(); continue; }
     const other = leases.get(key);
@@ -4661,9 +4678,21 @@ export async function keepAlive(now?: Date) {
         }
         const kaSite = { ...w, url: page.href };
         const kaAllowed = allowedHosts(kaSite);
+        const kaInternal = internalHosts(kaSite);
+        const kaPolicyRev = policyRevision(w.packs ?? []);
         const kaCeilingRev = ceilingRev();
         const kaDisallow = Object.freeze([...disallowedView()]);
         const hardEx = except();
+        ka.policyStale = () => {
+          if (ceilingRev() !== kaCeilingRev) return true;
+          const latest = getCatalogSite(catalogId);
+          if (!latest) return true;
+          const latestSite = { ...latest, url: page.href };
+          const nowAllowed = new Set(allowedHosts(latestSite));
+          return policyRevision(latest.packs ?? []) !== kaPolicyRev
+            || internalHosts(latestSite).join(',') !== kaInternal.join(',')
+            || kaAllowed.some(h => !nowAllowed.has(h));
+        };
         const rawSealed = JSON.parse(secret(email, login.id));
         const kaState = trimBrowserState(rawSealed, kaAllowed, hardEx, kaDisallow);
         const turnNowSec = nowMs() / 1000;
@@ -4676,26 +4705,46 @@ export async function keepAlive(now?: Date) {
         const id = await open(catalogId, kaSite, 300, kaState, via);
         ka.sessionId = id;
         let shown: { url: string; password: boolean } | undefined, state: unknown, closeLog: Entry[] = [];
+        const sleepSettle = (ms: number) => new Promise<void>(ok => {
+          const t = setTimeout(() => { ka!.wake = undefined; ok(); }, ms);
+          t.unref();
+          ka!.wake = () => { clearTimeout(t); ka!.wake = undefined; ok(); };
+        });
         try {
           const settleDeadline = Date.now() + keepaliveSettleMs();
           const pollMs = keepalivePollMs();
           for (;;) {
-            if (ka.cancelled || !current()) return;
-            shown = await browserJson('GET', `/sessions/${id}/page`);
-            if (ka.cancelled || !shown || !current()) return;
+            if (ka.cancelled || !current()) break;
+            if (ka.policyStale()) { ka.policyAborted = true; break; }
+            try {
+              shown = await browserJson('GET', `/sessions/${id}/page`);
+            } catch (e) {
+              if (ka.cancelled || !current()) break;
+              if (ka.policyStale()) { ka.policyAborted = true; break; }
+              const remain = settleDeadline - Date.now();
+              if (isTransientNavError(e) && remain > 0) {
+                await sleepSettle(Math.min(pollMs, remain));
+                continue;
+              }
+              throw e;
+            }
+            if (ka.cancelled || !shown || !current()) break;
+            if (ka.policyStale()) { ka.policyAborted = true; break; }
             const curUrl = URL.parse(shown.url);
-            if (shown.password || !curUrl || curUrl.origin === page.origin) break;
-            const onAllowedHost = matchesAnyHost(kaAllowed, curUrl.hostname)
+            if (shown.password || !curUrl) break;
+            const isHttp = curUrl.protocol === 'https:' || curUrl.protocol === 'http:';
+            if (curUrl.protocol === page.protocol && curUrl.origin === page.origin) break;
+            const onAllowedHost = isHttp
+              && matchesAnyHost(kaAllowed, curUrl.hostname)
               && !isDisallowedHost(kaDisallow, curUrl.hostname)
+              && !isHostDisallowed(curUrl.hostname)
+              && !matchesAnyHost(hardEx, curUrl.hostname)
+              && !matchesAnyHost(except(), curUrl.hostname)
               && !isLogoutUrl(shown.url);
             if (!onAllowedHost) break;
             const remain = settleDeadline - Date.now();
             if (remain <= 0) break;
-            await new Promise<void>(ok => {
-              const t = setTimeout(() => { ka!.wake = undefined; ok(); }, Math.min(pollMs, remain));
-              t.unref();
-              ka!.wake = () => { clearTimeout(t); ka!.wake = undefined; ok(); };
-            });
+            await sleepSettle(Math.min(pollMs, remain));
           }
         } finally {
           ka.wake = undefined;
@@ -4711,26 +4760,35 @@ export async function keepAlive(now?: Date) {
             ({ state, log: closeLog } = await closingP);
           }
         }
-        if (ka.cancelled || !shown || !current()) return;
-        // S1-11: Do not persist expiry or overwrite state if ceilingRev changed during the keepalive turn.
-        if (ceilingRev() !== kaCeilingRev) {
+        // S1-11: Do not persist expiry or overwrite state if ceiling/policy changed during the keepalive turn.
+        if ((ka.policyAborted || ka.policyStale()) && current()) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
           return;
         }
-        const after = logins(email).find(l => l.id === login.id)!, at = new URL(shown.url);
+        if (ka.cancelled || !shown || !current()) return;
+        const after = logins(email).find(l => l.id === login.id)!, at = URL.parse(shown.url);
+        const onTargetOrigin = !!at && at.protocol === page.protocol && at.origin === page.origin;
         const hitLogoutNav = closeLog.some(e => e && !e.blocked && e.dispatch !== 'not_dispatched' && e.dispatch !== 'unknown' && (
           e.logoutNav === true ||
           (!(typeof e.extractorV === 'number' && e.extractorV >= 2) && typeof e.url === 'string' && (!e.dest || e.dest === 'document') && isLogoutPath(e.url))
         ));
-        const shownSan = isLogoutUrl(shown.url) ? sanitizeUrl(shown.url).url : '';
-        const shownWasProxyBlocked = Boolean(shownSan) && at.origin === page.origin && !shown.password && !hitLogoutNav &&
-          closeLog.some(e => e && Boolean(e.blocked) && e.dispatch === 'not_dispatched' && (!e.dest || e.dest === 'document') && typeof e.url === 'string' && e.url === shownSan) &&
-          !closeLog.some(e => e && !e.blocked && e.dispatch !== 'not_dispatched' && typeof e.url === 'string' && e.url === shownSan);
+        const shownSan = at ? sanitizeUrl(shown.url).url : '';
+        const hasBlockedDoc = (u: string) => Boolean(u)
+          && closeLog.some(e => e && Boolean(e.blocked) && e.dispatch === 'not_dispatched' && (!e.dest || e.dest === 'document') && typeof e.url === 'string' && e.url === u)
+          && !closeLog.some(e => e && !e.blocked && e.dispatch !== 'not_dispatched' && typeof e.url === 'string' && e.url === u);
+        const shownWasProxyBlocked = !shown.password && !hitLogoutNav && !!at && (
+          (onTargetOrigin && isLogoutUrl(shown.url) && hasBlockedDoc(shownSan))
+          || (!onTargetOrigin
+            && (at.protocol === 'https:' || at.protocol === 'http:')
+            && matchesAnyHost(effectiveSiteHosts(w), at.hostname)
+            && (isDisallowedHost(kaDisallow, at.hostname) || matchesAnyHost(hardEx, at.hostname))
+            && hasBlockedDoc(shownSan))
+        );
         if (shownWasProxyBlocked) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
           return;
         }
-        const pageOver = shown.password || at.origin !== page.origin || isLogoutUrl(shown.url) || hitLogoutNav;
+        const pageOver = shown.password || !onTargetOrigin || isLogoutUrl(shown.url) || hitLogoutNav;
         if (!pageOver && state == null) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
           return;
@@ -4741,9 +4799,11 @@ export async function keepAlive(now?: Date) {
         const emptyState = mergedResult != null && !hasUsableBrowserState(loadedUsable ? mergedResult.freshTrimmed : mergedResult.state, saveNowSec);
         const over = pageOver || emptyState;
         saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(mergedResult!.state));
-        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${redactAuditTarget(at.origin + at.pathname)}`);
+        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${at ? redactAuditTarget(at.origin + at.pathname) : redactAuditTarget(shown.url || '(empty)')}`);
       } catch (e) {
-        if (!ka?.cancelled) {
+        if (ka?.policyAborted && current()) {
+          nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
+        } else if (!ka?.cancelled) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
           console.error(`keeping ${email}'s login to ${site} alive: ${scrubFreeTextSecrets((e as Error)?.message ?? String(e))}`);
         }

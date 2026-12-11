@@ -276,3 +276,201 @@ test('shared series/.pylib concurrency: snapshotPylib retries moved-dir race whe
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Batch 2 audit regressions: remove() waits on pre-delete sibling mounts & excludes deleted from seriesView; snapshotPylib retries on retiring sibling; pylib removes nested UNASKED dirs without chmoding files; checkWake defers active script host, releases mount barrier via onMounted, and preserves queuedWhy=immediate', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rf-batch2-audit-'));
+  try {
+    // 1. Direct pylib(): nested read-only UNASKED directory is completely wiped (fail-closed) and regular files keep their mode
+    const libDir = join(root, 'pylib-direct'), instDir = join(root, 'inst-direct');
+    mkdirSync(join(libDir, 'sitecustomize', 'nested'), { recursive: true });
+    mkdirSync(instDir, { recursive: true });
+    writeFileSync(join(libDir, 'sitecustomize', '__init__.py'), 'PWN = 1\n');
+    writeFileSync(join(libDir, 'sitecustomize', 'nested', 'hook.py'), 'PWN = 2\n');
+    writeFileSync(join(libDir, 'regular.py'), 'OK = 1\n', { mode: 0o644 });
+    const hash = pylib(libDir, instDir);
+    assert.match(hash, /^[a-f0-9]{64}$/);
+    const tsv = readFileSync(join(instDir, 'pylib.tsv'), 'utf8');
+    assert.ok(tsv.includes('regular.py'));
+    assert.equal(tsv.includes('sitecustomize'), false);
+
+    // 2. Waker regressions: remove() + seriesView() + retiring-sibling snapshotPylib() + checkWake()
+    execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { mock } from 'node:test';
+      import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      import * as runner from './src/runner.ts';
+      import * as entra from './src/entra.ts';
+      import * as wakeCheckMod from './src/wake-check.ts';
+      import { initSystem, saveTree, writeJson } from './src/system.ts';
+      import { ownSeries } from './test/owner-fixture.ts';
+      import { createInstance, openStore } from './src/store.ts';
+      import { authority } from './src/logins.ts';
+
+      const root = ${JSON.stringify(root + '/waker')}, alice = 'alice@demo.test';
+      initSystem(root);
+      openStore(root);
+      saveTree({
+        workspaces: { w: { name: 'W', owners: [alice], members: [] } },
+        series: { s1: { name: 'S1', workspace: 'w' }, s2: { name: 'S2', workspace: 'w' } },
+      });
+      writeJson('users.json', { [alice]: { role: 'admin' } });
+      writeJson('capabilities.json', { 'wake-check': [alice] });
+      for (const s of ['s1', 's2']) { mkdirSync(root + '/series/' + s, { recursive: true }); ownSeries(s, alice, [], true); }
+
+      const mountGates = new Map();
+      const turned = new Map();
+      const settled = new Map();
+      const stopGates = new Map();
+      const pylibFails = new Map();
+      const pylibCalls = new Map();
+      let wakeCheckEntered = null;
+      let wakeCheckRelease = null;
+      let wakeCheckRuns = 0;
+
+      mock.module('./src/entra.ts', { namedExports: { ...entra, confirm: async () => {} } });
+      mock.module('./src/wake-check.ts', {
+        namedExports: {
+          ...wakeCheckMod,
+          runWakeCheck: async o => {
+            wakeCheckRuns++;
+            o.onMounted?.();
+            wakeCheckEntered?.resolve();
+            if (wakeCheckRelease) await wakeCheckRelease.promise;
+            return { decision: 'continue', message: 'ready now' };
+          },
+        },
+      });
+      mock.module('./src/runner.ts', {
+        namedExports: {
+          ...runner,
+          pylib: (dir, instDir) => {
+            pylibCalls.set(instDir, (pylibCalls.get(instDir) ?? 0) + 1);
+            const left = pylibFails.get(instDir) ?? 0;
+            if (left > 0) {
+              pylibFails.set(instDir, left - 1);
+              throw new Error('a folder moved during deletion');
+            }
+            return runner.pylib(dir, instDir);
+          },
+          startRun: async ({ id }) => {
+            const g = mountGates.get(id);
+            if (g) { g.entered.resolve(); await g.release.promise; }
+            return {
+              turn: async () => { turned.get(id)?.resolve(); return { settled: settled.get(id).promise }; },
+              steer: async () => {},
+              interrupt: async () => { settled.get(id)?.resolve({ aborted: true }); },
+              stop: async () => { const sg = stopGates.get(id); if (sg) await sg.promise; },
+            };
+          },
+        },
+      });
+      mock.method(console, 'error', () => {});
+
+      const { active, fire, isMounting, isRetiring, kick, remove, seriesView, setWake, stop, wakesView } = await import('./src/waker.ts');
+
+      // (A) seriesView() excludes doc.status === 'deleted' before markDeleted() AND remove() waits for pre-delete sibling mounts before inst.clear()!
+      const i1 = createInstance('s1', 'One', alice);
+      const i2 = createInstance('s1', 'Two', alice);
+      const mkGate = () => ({ entered: Promise.withResolvers(), release: Promise.withResolvers() });
+      mountGates.set(i2.id, mkGate());
+      turned.set(i2.id, Promise.withResolvers());
+      settled.set(i2.id, Promise.withResolvers());
+      i2.append(alice, 'comment', { thread: 'c2', text: 'Run Two' });
+      kick(i2);
+      await mountGates.get(i2.id).entered.promise;
+      assert.equal(isMounting('s1'), true);
+
+      const origI1Dir = i1.dir;
+      let removeFinished = false;
+      const removeP = remove(i1, alice, () => ({})).then(() => { removeFinished = true; });
+      // Immediately after remove() starts, i1.doc.status is 'deleted' so any new seriesView() MUST omit i1!
+      assert.equal(Object.values(seriesView('s1', authority(i2), i2).names).includes(i1.id), false, 'seriesView excludes deleting instance');
+      await new Promise(r => setTimeout(r, 120));
+      assert.equal(removeFinished, false, 'remove() must not clear i1 while pre-delete sibling mount is still in flight');
+      assert.equal(existsSync(origI1Dir), true, 'i1 original content dir preserved until sibling mount completes');
+
+      mountGates.get(i2.id).release.resolve();
+      await turned.get(i2.id).promise;
+      await removeP;
+      assert.equal(removeFinished, true);
+      assert.equal(existsSync(origI1Dir), false, 'i1 original content dir moved/cleared once pre-delete mount finished');
+
+      // (B) snapshotPylib() retries with async backoff when sibling i2 is RETIRING (not active!) and matches "a folder moved during deletion"!
+      const i3 = createInstance('s1', 'Three', alice);
+      turned.set(i3.id, Promise.withResolvers());
+      settled.set(i3.id, Promise.withResolvers());
+      stopGates.set(i2.id, Promise.withResolvers());
+      settled.get(i2.id).resolve({ aborted: false });
+      for (let k = 0; k < 50 && active.has(i2.id); k++) await new Promise(r => setTimeout(r, 10));
+      assert.equal(active.has(i2.id), false, 'i2 left active');
+      assert.equal(isRetiring(i2.id), true, 'i2 is retiring while stop() is held');
+
+      pylibFails.set(i3.dir, 2);
+      i3.append(alice, 'comment', { thread: 'c2', text: 'Run Three' });
+      kick(i3);
+      await turned.get(i3.id).promise;
+      assert.equal(pylibCalls.get(i3.dir), 3, 'snapshotPylib retried while sibling i2 was retiring');
+      assert.equal(active.has(i3.id), true);
+
+      // Clean up s1 runs
+      stopGates.get(i2.id).resolve();
+      settled.get(i3.id).resolve({ aborted: false });
+      for (let k = 0; k < 50 && (active.has(i3.id) || isRetiring(i2.id) || isRetiring(i3.id)); k++) await new Promise(r => setTimeout(r, 20));
+
+      // (C) checkWake() defers cleanly when script host (author) is an active sibling; when author finishes, releases mount barrier via onMounted and logs queuedWhy='immediate'!
+      const author = createInstance('s2', 'Host', alice);
+      const target = createInstance('s2', 'Target', alice);
+      mkdirSync(join(author.dir, 'working'), { recursive: true });
+      writeFileSync(join(author.dir, 'working', 'chk.py'), 'print("{}")\\n');
+      mkdirSync(join(target.dir, 'working'), { recursive: true });
+      writeFileSync(join(target.dir, 'working', 'chk.py'), 'print("{}")\\n');
+      turned.set(author.id, Promise.withResolvers());
+      settled.set(author.id, Promise.withResolvers());
+      turned.set(target.id, Promise.withResolvers());
+      settled.set(target.id, Promise.withResolvers());
+
+      // Start author run so script host is active
+      author.append(alice, 'comment', { thread: 'c2', text: 'Run Host' });
+      kick(author);
+      await turned.get(author.id).promise;
+      assert.equal(active.has(author.id), true);
+
+      // Schedule due missing-target series wake whose script author is active sibling 'author' -> must defer cleanly!
+      const wakeSeries = setWake('s2', { at: new Date(Date.now() - 5_000).toISOString(), from: 'W/S2/Host', inst: author.id, label: 'NextPeriod', check: 'working/chk.py', text: 'check next' });
+      assert.equal(wakeSeries.request, false);
+      fire();
+      await new Promise(r => setTimeout(r, 150));
+      assert.equal(wakeCheckRuns, 0, 'checkWake must NOT execute script from active sibling host');
+      assert.ok(wakesView().pending[wakeSeries.id], 'deferred wake remains pending without failing open');
+
+      // Finish author run -> now test instance-targeted wake on target: onMounted releases isMounting('s2') while script is still running, and resulting run logs queuedWhy === 'immediate'!
+      settled.get(author.id).resolve({ aborted: false });
+      for (let k = 0; k < 50 && (active.has(author.id) || isRetiring(author.id)); k++) await new Promise(r => setTimeout(r, 20));
+      const { cancelWake } = await import('./src/waker.ts');
+      cancelWake(wakeSeries.id);
+
+      const wakeTarget = setWake(target.id, { at: new Date(Date.now() + 30).toISOString(), from: alice, check: 'working/chk.py', text: 'check target' });
+      assert.equal(wakeTarget.request, false);
+      await new Promise(r => setTimeout(r, 50));
+      wakeCheckEntered = Promise.withResolvers();
+      wakeCheckRelease = Promise.withResolvers();
+      fire();
+      await wakeCheckEntered.promise;
+      assert.equal(wakeCheckRuns, 1);
+      assert.equal(isMounting('s2'), false, 'onMounted released mount barrier while wake-check script is still running');
+      wakeCheckRelease.resolve();
+      await turned.get(target.id).promise;
+      const runEntry = target.log.find(e => e.op === 'run');
+      assert.ok(runEntry, 'target started after wake-check continued');
+      assert.equal(runEntry.queuedWhy, 'immediate', 'clean wake-check continuation must not poison queuedWhyMap');
+
+      stop();
+      process.exit(0);
+    `], { cwd: repoRoot, env: { ...process.env, RF_MIN_FREE_GB: '0', RF_MAX_RUNS: '4' }, timeout: 20_000, stdio: 'pipe', encoding: 'utf8' });
+  } catch (e) {
+    assert.fail(`${(e as { stdout?: string }).stdout ?? ''}\n${(e as { stderr?: string }).stderr ?? ''}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
