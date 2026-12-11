@@ -1531,6 +1531,25 @@ const inlineMd = s => esc(s)
   .replace(/`([^`]+)`/g, '<code>$1</code>')
   .replace(/(<code>[^]*?<\/code>|<[^>]*>)|\*\*(.+?)\*\*/g, (m, skip, b) => skip || `<strong>${b}</strong>`);
 const unesc = s => s.replace(/&(amp|quot|#39|lt|gt);/g, (_, k) => ({ amp: '&', quot: '"', '#39': "'", lt: '<', gt: '>' }[k]));
+function decodeUriSeg(seg) {
+  if (!seg.includes('%')) return seg;
+  let dec;
+  try { dec = decodeURIComponent(seg); } catch { return seg; }
+  return /[\\/\0]/.test(dec) ? null : dec;
+}
+function normalizeMdPath(raw) {
+  let s = raw.trim();
+  if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1);
+  if (!s || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(s)) return null;
+  s = s.replace(/^(?:\.\/)+/, '');
+  const out = [];
+  for (const seg of s.split('/')) {
+    const dec = decodeUriSeg(seg);
+    if (dec === null) return null;
+    out.push(dec);
+  }
+  return out.join('/');
+}
 function cleanSubpath(sub) {
   const parts = [];
   for (const seg of sub.split('/')) {
@@ -1541,21 +1560,24 @@ function cleanSubpath(sub) {
   return parts.length >= 2 && (parts[0] === 'upload' || parts[0] === 'working') ? parts.join('/') : null;
 }
 function resolveRelPath(raw, ctx) {
-  if (!raw || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(raw)) return null;
+  const norm = normalizeMdPath(raw);
+  if (!norm) return null;
   let m;
-  if ((m = raw.match(/^\.\.\/\.\.\/([^/]+)\/([^/]+)\/((?:upload|working)\/.+)$/))) {
+  if ((m = norm.match(/^\.\.\/\.\.\/([^/]+)\/([^/]+)\/((?:upload|working)\/.+)$/))) {
+    if (m[1] === '..' || m[2] === '..') return null;
     const targetS = ctx.w?.series.find(x => x.name === m[1]);
     const targetI = targetS?.instances.find(i => i.label === m[2]);
     const path = cleanSubpath(m[3]);
     return targetI && path ? { inst: targetI.id, path, title: `${targetS.name} \u00b7 ${targetI.label} \u00b7 ${path}` } : null;
   }
-  if ((m = raw.match(/^\.\.\/([^/]+)\/((?:upload|working)\/.+)$/))) {
+  if ((m = norm.match(/^\.\.\/([^/]+)\/((?:upload|working)\/.+)$/))) {
+    if (m[1] === '..') return null;
     const targetS = ctx.s?.instances.some(i => i.label === m[1]) ? ctx.s : ctx.noteSeries;
     const targetI = targetS?.instances.find(i => i.label === m[1]);
     const path = cleanSubpath(m[2]);
     return targetI && path ? { inst: targetI.id, path, title: `${targetS.name} \u00b7 ${targetI.label} \u00b7 ${path}` } : null;
   }
-  if ((m = raw.match(/^((?:upload|working)\/.+)$/))) {
+  if ((m = norm.match(/^((?:upload|working)\/.+)$/))) {
     const path = cleanSubpath(m[1]);
     return ctx.inst && path ? { inst: ctx.inst, path, title: path } : null;
   }
@@ -1574,15 +1596,15 @@ const cref = (seq, text, inst = cur?.i?.id) => {
 const crefs = h => h.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|(?<![\w/.#=&;!:?-])c(\d+)\b(?![\w-]|\.\w)/g, (m, skip, n) => skip || logAt(+n)?.op !== 'comment' ? m : cref(+n, m));
 // A file in the agent's markdown, by its path in the instance, ../<label>/… in another of its series, or ../../<series>/<label>/… in
 // another series of its workspace: [name](working/x.csv) links it, opening the preview, and an image, ![name](working/x.png) or
-// relative to a markdown file, shows as a thread's file does (external, absolute, or escaping paths stay literal); a path may hold
-// spaces and one level of parentheses, as in TB (final).csv, and a link's an &, which the text holds escaped and data-file decodes.
+// relative to a markdown file, shows as a thread's file does (external, absolute, or escaping paths stay literal); a path may be
+// percent-encoded (%20), wrapped in <...>, carry a leading ./, or hold spaces, & and one level of parentheses, as in TB (final).csv.
 // [name](#cN) links a comment, and [name](../<label>#cN) one of another instance, last, so what its title quotes of the comment is
 // left as it is.
 function inline(s, base, inst, ctx) {
-  let out = s.replace(/(<[^>]*>|`[^`<>]+`)|!\[([^\]<>]*)\]\(((?:[^()<>]|\([^()<>]*\))+\.(?:png|jpe?g|gif|webp|svg))\)/gi, (m, skip, alt, f) => {
+  let out = s.replace(/(<[^>]*>|`[^`<>]+`)|!\[([^\]<>]*)\]\((?:&lt;((?:(?!&lt;|&gt;)[^<>\n])+\.(?:png|jpe?g|gif|webp|svg))&gt;|((?:[^()<>]|\([^()<>]*\))+\.(?:png|jpe?g|gif|webp|svg)))\)/gi, (m, skip, alt, angled, bare) => {
     if (skip) return skip;
-    const raw = unesc(f);
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(raw)) return m;
+    const raw = normalizeMdPath(unesc(angled ?? bare));
+    if (!raw) return m;
     if (ctx || /^\.\.\/\.\.\/[^/]+\/[^/]+\/(?:upload|working)\//.test(raw)) {
       const hit = resolveRelPath(raw, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
       if (!hit) return m;
@@ -1605,15 +1627,22 @@ function inline(s, base, inst, ctx) {
     const attr = typeof target === 'string' ? `data-file="${esc(target)}"` : `data-pin="${esc(JSON.stringify(target))}"`;
     return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt}" data-act="preview" ${attr}>`;
   });
-  out = out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>|`[^`<>]+`)|\[((?:[^\]<>]|<(?!\/?a\b)[^>]*>)+)\]\(((?:\.\.\/\.\.\/[^/)<>]+\/[^/)<>]+\/|\.\.\/[^/)<>]+\/)?(?:upload|working)\/(?:[^()<>]|\([^()<>]*\))+)\)/g, (m, skip, name, f) => {
+  out = out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>|`[^`<>]+`)|\[((?:[^\]<>]|<(?!\/?a\b)[^>]*>)+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^<>\n])+)&gt;|((?:[^()<>]|\([^()<>]*\))+))\)/g, (m, skip, name, angled, bare) => {
     if (skip) return skip;
-    const raw = unesc(f);
-    if (ctx || raw.startsWith('../../')) {
-      const hit = resolveRelPath(raw, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
+    const norm = normalizeMdPath(unesc(angled ?? bare));
+    if (!norm) return m;
+    if (ctx || norm.startsWith('../../')) {
+      const hit = resolveRelPath(norm, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
       return hit ? relLinkHtml(hit, name) : m;
     }
-    const sub = raw.startsWith('../') ? raw.replace(/^\.\.\/[^/]+\//, '') : raw;
-    return cleanSubpath(sub) ? `<a data-act="preview" data-file="${f}">${name}</a>` : m;
+    const m1 = norm.match(/^\.\.\/([^/]+)\/((?:upload|working)\/.+)$/);
+    if (m1) {
+      if (m1[1] === '..') return m;
+      const clean = cleanSubpath(m1[2]);
+      return clean ? `<a data-act="preview" data-file="${esc(`../${m1[1]}/${clean}`)}">${name}</a>` : m;
+    }
+    const clean = cleanSubpath(norm);
+    return clean ? `<a data-act="preview" data-file="${esc(clean)}">${name}</a>` : m;
   });
   out = out.replace(/(<a\b[^>]*>)([^]*?)(<\/a>)|(<code>[^]*?<\/code>|<[^>]*>)|`([^`<>]+)`/g, (m, aOpen, aBody, aClose, skip, code) => {
     if (aOpen) return aOpen + aBody.replace(/(<[^>]*>)|`([^`<>]+)`/g, (_, s2, c2) => s2 || `<code>${c2}</code>`) + aClose;
@@ -1633,15 +1662,21 @@ function inline(s, base, inst, ctx) {
     });
   }
   out = out.replace(/(<code>[^]*?<\/code>|<[^>]*>)|\*\*((?:(?!\*\*)(?:[^<>]|<code>[^<]*<\/code>|<(?!code>)[^>]*>))+?)\*\*/g, (m, skip, b) => skip || `<strong>${b}</strong>`);
-  return out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|\[((?:[^\]<>]|<(?!\/?a\b)[^>]*>)+)\]\((?:\.\.\/\.\.\/([^/)#<>]+)\/([^/)#<>]+)|\.\.\/([^/)#<>]+))?#c(\d+)\)/g, (m, skip, name, sName, sLabel, label, n) => {
+  return out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|\[((?:[^\]<>]|<(?!\/?a\b)[^>]*>)+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^#<>\n])*)#c(\d+)&gt;|([^()<>#]*)#c(\d+))\)/g, (m, skip, name, aPre, aN, bPre, bN) => {
     if (skip) return skip;
+    const pre = unesc(aPre ?? bPre ?? ''), n = +(aN ?? bN);
     const w = ctx ? ctx.w : cur?.w, targetS = ctx ? ctx.s : cur?.s;
-    const id = sName
-      ? w?.series.find(x => esc(x.name) === sName)?.instances.find(i => esc(i.label) === sLabel)?.id
-      : label
-        ? (targetS?.instances.find(i => esc(i.label) === label) ?? ctx?.noteSeries?.instances.find(i => esc(i.label) === label))?.id
-        : (ctx ? ctx.inst : cur?.i?.id);
-    return id ? cref(+n, name, id) : name;
+    let id;
+    if (!pre) id = ctx ? ctx.inst : cur?.i?.id;
+    else {
+      const norm = normalizeMdPath(pre);
+      const m2 = norm?.match(/^\.\.\/\.\.\/([^/]+)\/([^/]+)$/);
+      const m1 = !m2 && norm?.match(/^\.\.\/([^/]+)$/);
+      if (m2 && m2[1] !== '..' && m2[2] !== '..') id = w?.series.find(x => x.name === m2[1])?.instances.find(i => i.label === m2[2])?.id;
+      else if (m1 && m1[1] !== '..') id = (targetS?.instances.find(i => i.label === m1[1]) ?? ctx?.noteSeries?.instances.find(i => i.label === m1[1]))?.id;
+      else return m;
+    }
+    return id ? cref(n, name, id) : name;
   });
 }
 

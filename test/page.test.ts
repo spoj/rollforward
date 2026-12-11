@@ -934,6 +934,111 @@ test("a file link's path may hold an &, spaces and one level of parentheses, and
   assert.deepEqual(files, [['A', 'upload/P&L.csv', ', '], ['A', 'upload/TB (final).csv', ' (see note), '], ['IMG', 'working/AR chart (1).png', ' and '], ['A', 'upload/plain.csv', null]]);
 });
 
+test('comment markdown links decode %20, <angle-bracket>, and leading ./ paths without double-encoding, and reject encoded traversal', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  const fetchedPaths: string[] = [];
+  try {
+    const instId = 'a5c0ff5e1f00';
+    const fileBody = '# Booked Proposal\n\nAll lines reconciled cleanly.';
+    await tab.route('**/*', async route => {
+      const u = new URL(route.request().url());
+      if (u.origin !== origin) return route.continue();
+      if (u.pathname === `/files/${instId}/working/proposal_20261211%201600_booked.md`) {
+        fetchedPaths.push(u.pathname);
+        return route.fulfill({ contentType: 'text/markdown; charset=utf-8', body: fileBody });
+      }
+      if (u.pathname.startsWith(`/files/${instId}/working/proposal_20261211`)) {
+        fetchedPaths.push(u.pathname);
+        return route.fulfill({ status: 404, body: 'no such file' });
+      }
+      return route.continue();
+    });
+
+    await tab.goto(`${origin}/#/${instId}`);
+    await tab.waitForSelector('#conv');
+
+    // Inject an instance label with a space ("20261211 1600") and a comment linking the %20-encoded file
+    const parsed = await tab.evaluate(() => {
+      cur.i.label = '20261211 1600';
+      const comment = [
+        '[Booked](working/proposal_20261211%201600_booked.md)',
+        '[Angle](<working/proposal (v2) (final).md>)',
+        '[DotSlash](./working/proposal_20261211%201600_booked.md)',
+        '[Cross](../20261211%201600/working/proposal_20261211%201600_booked.md)',
+        '[CrossAngle](<../20261211 1600/working/proposal_20261211 1600_booked.md>)',
+        '[Pct](working/100%_final.md)',
+        '![Chart](./working/AR%20chart%20(1).png)',
+        '![ChartAngle](<working/AR chart (1) (2).png>)',
+        '[Ref1](../20261211%201600#c2)',
+        '[Ref2](<../20261211 1600#c2>)',
+        '[BadDot](working/%2e%2e/secret.md)',
+        '[BadSlash](working/a%2fb.md)',
+        '[BadBackslash](working/a%5cb.md)',
+        '[BadNull](working/a%00b.md)',
+        '[BadAngle](<working/../secret.md>)',
+      ].join('\n');
+      const d = document.createElement('div');
+      d.innerHTML = md(comment);
+      return {
+        links: [...d.querySelectorAll('a[data-act=preview]')].map(a => [a.textContent, (a as HTMLElement).dataset.file]),
+        imgs: [...d.querySelectorAll('img[data-act=preview]')].map(i => [i.getAttribute('alt'), i.getAttribute('data-file'), i.getAttribute('src')]),
+        crefs: [...d.querySelectorAll('a.cref')].map(a => [a.textContent, (a as HTMLElement).dataset.inst, (a as HTMLElement).dataset.seq]),
+        text: d.textContent,
+      };
+    });
+
+    assert.deepEqual(parsed.links, [
+      ['Booked', 'working/proposal_20261211 1600_booked.md'],
+      ['Angle', 'working/proposal (v2) (final).md'],
+      ['DotSlash', 'working/proposal_20261211 1600_booked.md'],
+      ['Cross', '../20261211 1600/working/proposal_20261211 1600_booked.md'],
+      ['CrossAngle', '../20261211 1600/working/proposal_20261211 1600_booked.md'],
+      ['Pct', 'working/100%_final.md'],
+    ]);
+    assert.deepEqual(parsed.imgs, [
+      ['Chart', 'working/AR chart (1).png', `/files/${instId}/working/AR%20chart%20(1).png`],
+      ['ChartAngle', 'working/AR chart (1) (2).png', `/files/${instId}/working/AR%20chart%20(1)%20(2).png`],
+    ]);
+    assert.deepEqual(parsed.crefs, [
+      ['Ref1', instId, '2'],
+      ['Ref2', instId, '2'],
+    ]);
+    for (const bad of ['BadDot', 'BadSlash', 'BadBackslash', 'BadNull', 'BadAngle']) {
+      assert.ok(parsed.text?.includes(`[${bad}]`), `${bad} must stay literal and never link`);
+    }
+
+    // Click rendered comment links (%20 + cross-instance %20) and verify preview header + single-encoded fetch + body!
+    await tab.evaluate(() => {
+      const seq = (data.log.at(-1)?.seq ?? 0) + 1;
+      data.log.push({
+        seq, at: '2026-12-11T08:00:00Z', by: 'agent', op: 'comment', thread: `c${seq}`, item: null, ref: null,
+        text: 'Review [Booked](working/proposal_20261211%201600_booked.md) and [Cross](../20261211%201600/working/proposal_20261211%201600_booked.md).',
+      });
+      threads = threadsOf();
+      ui.open = true;
+      ui.audit = false;
+      renderLog(true);
+    });
+
+    await tab.locator('#conv a[data-act=preview]', { hasText: 'Booked' }).click();
+    await tab.locator('#pv .say', { hasText: 'All lines reconciled cleanly.' }).waitFor({ state: 'visible' });
+    assert.equal(await tab.locator('#pv .pvh b').innerText(), 'proposal_20261211 1600_booked.md');
+    await tab.keyboard.press('Escape');
+
+    await tab.locator('#conv a[data-act=preview]', { hasText: 'Cross' }).click();
+    await tab.locator('#pv .say', { hasText: 'All lines reconciled cleanly.' }).waitFor({ state: 'visible' });
+    assert.equal(await tab.locator('#pv .pvh b').innerText(), 'proposal_20261211 1600_booked.md');
+
+    assert.deepEqual(fetchedPaths, [
+      `/files/${instId}/working/proposal_20261211%201600_booked.md`,
+      `/files/${instId}/working/proposal_20261211%201600_booked.md`,
+    ], 'both links fetch single-encoded %20 path, never double-encoded %2520');
+  } finally {
+    await tab.close();
+  }
+});
+
 test("[text](#cN) to a comment whose first line links a file is a link by that text alone, its title the comment's first words", async () => {
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f0a'; });
   await page.waitForSelector('#bar h1 .t:text-is("February")');
