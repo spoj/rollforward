@@ -469,6 +469,9 @@ dialog::backdrop { background: var(--backdrop); }
 .pvh { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--rule); }
 .pvh b { font-size: 13.5px; min-width: 0; word-break: normal; overflow-wrap: break-word; margin-right: auto; }
 .pvh .btn, .pvh .saved { flex: none; }
+.pv-prov { font-size: 12px; color: var(--ink-3); padding: 6px 14px; border-bottom: 1px solid var(--rule); line-height: 1.4; }
+.pv-prov b { font-weight: 500; color: var(--ink); }
+.pv-prov b.p { color: var(--person); }
 .tabs { display: flex; gap: 6px; padding: 8px 14px; flex-wrap: wrap; border-bottom: 1px solid var(--rule); }
 .tabs .btn { padding: 4px 9px; font-size: 12px; }
 .tabs .btn.dim { color: var(--ink-3); font-style: italic; }

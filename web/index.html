@@ -1050,15 +1050,19 @@ function tile(item) {
   if (item.kind === 'output') {
     if (showHl) {
       subHtml = `<div class="hl" title="${esc(item.headline)}">${esc(item.headline)}</div>`;
-      if (destFull) metaExtra = ` <span class="meta-dst" title="${esc(destFull)}">\u00b7 ${esc(shortLeaf(destFull))}</span>`;
+      if (destFull) metaExtra = `<span class="meta-dst" title="${esc(destFull)}">${esc(shortLeaf(destFull))}</span>`;
     } else if (destFull) {
       subHtml = `<div class="hl muted" title="${esc(destFull)}">\u2192 ${esc(shortLeaf(destFull))}</div>`;
     }
   } else {
-    if (showHl) subHtml = `<div class="hl" title="${esc(item.headline)}">${esc(item.headline)}</div>`;
-    else if (item.source) subHtml = `<div class="src" title="${esc(item.source)}">${esc(shortPath(item.source))}</div>`;
+    if (showHl) {
+      subHtml = `<div class="hl" title="${esc(item.headline)}">${esc(item.headline)}</div>`;
+      if (item.source) metaExtra = `<span class="meta-dst" title="${esc(item.source)}">${esc(shortLeaf(item.source))}</span>`;
+    } else if (item.source) subHtml = `<div class="src" title="${esc(item.source)}">${esc(shortPath(item.source))}</div>`;
   }
-  return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}" title="${esc(fileTip)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' \u00b7 v' + v : ''}</span><span class="ext-r">${count ? `<span class="nc ${open ? 'q' : ''}">${count}</span>` : ''}${statusChip}</span></div><div class="fn">${esc(item.name)}</div>${subHtml}<div class="meta"><b>${person(p.by)}</b>${p.at ? ` \u00b7 ${timeHtml(p.at)}` : ''}${metaExtra}</div></div>`;
+  const metaParts = [p.at ? timeHtml(p.at) : '', metaExtra].filter(Boolean);
+  const metaHtml = metaParts.length ? `<div class="meta">${metaParts.join(' \u00b7 ')}</div>` : '';
+  return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}" title="${esc(fileTip)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' \u00b7 v' + v : ''}</span><span class="ext-r">${count ? `<span class="nc ${open ? 'q' : ''}">${count}</span>` : ''}${statusChip}</span></div><div class="fn">${esc(item.name)}</div>${subHtml}${metaHtml}</div>`;
 }
 
 const isProcessStep = i => i.kind === 'step' && i.file === 'working/process.md';
@@ -1137,16 +1141,17 @@ function renderPanes() {
 // file yet says only that, as its tile does.
 function listHtml(pane, xs) {
   const s = ui.sort[pane], was = data.previous;
-  const cols = [['name', 'Name'], ['where', { in: 'Source', step: 'Made from', out: 'Destination' }[pane]], ['by', 'By'], ...(pane === 'out' ? [['headline', 'Headline']] : []), ['changed', 'Changed'], ['threads', 'Threads']];
+  const cols = [['name', 'Name'], ['where', { in: 'Source', step: 'Made from', out: 'Destination' }[pane]], ['updated', 'Updated'], ...(pane === 'out' ? [['headline', 'Headline']] : []), ['changed', 'Changed'], ['threads', 'Threads']];
   const row = i => {
     const p = i.file && provenance(i.file), on = talkOn(i.id), asks = on.filter(t => t.waits).length;
-    return { i, p, on, asks, name: i.name, where: (p && { in: i.source, step: i.from?.map(f => data.doc.items.find(x => x.id === f)?.name ?? f).join(', '), out: i.destination }[pane]) ?? '', by: p ? nameOf(p.by) : '', headline: (p && i.headline) ?? '', changed: was?.changed[i.id] ?? '', threads: asks * 1e4 + on.length };
+    const ms = p?.at ? Date.parse(p.at) : NaN;
+    return { i, p, on, asks, name: i.name, where: (p && { in: i.source, step: i.from?.map(f => data.doc.items.find(x => x.id === f)?.name ?? f).join(', '), out: i.destination }[pane]) ?? '', updated: Number.isFinite(ms) ? ms : -1, headline: (p && i.headline) ?? '', changed: was?.changed[i.id] ?? '', threads: asks * 1e4 + on.length };
   };
   const rows = xs.map(row);
   if (s) rows.sort((a, b) => s.dir * (typeof a[s.key] === 'number' ? a[s.key] - b[s.key] : String(a[s.key]).localeCompare(String(b[s.key]), undefined, { numeric: true })));
   const tr = r => `<tr class="lrow ${!r.i.file ? 'ghost' : r.p.person ? 'person' : 'agent'} ${openItem === r.i.id ? 'on' : ''} ${seen[r.i.id] !== sig(r.i) ? 'fresh' : ''}" data-item="${esc(r.i.id)}">`
     + `<td><span class="fn">${esc(r.name)}</span>${r.i.file ? `<span class="file">${esc(fname(r.i.file))}</span>` : ''}</td><td>${esc(r.where)}</td>`
-    + `<td>${r.i.file ? `<b>${person(r.p.by)}</b>${r.p.at ? ` ${timeHtml(r.p.at)}` : ''}` : r.i.kind === 'input' ? 'Missing' : 'Not built yet'}</td>${pane === 'out' ? `<td class="headline">${esc(r.headline)}</td>` : ''}<td>${r.changed}</td>`
+    + `<td>${r.i.file ? (r.p.at ? timeHtml(r.p.at) : '') : r.i.kind === 'input' ? 'Missing' : 'Not built yet'}</td>${pane === 'out' ? `<td class="headline">${esc(r.headline)}</td>` : ''}<td>${r.changed}</td>`
     + `<td class="${r.asks ? 'q' : ''}">${r.asks ? `${r.asks} to answer` : r.on.length ? plural(r.on.length, 'comment') : ''}</td></tr>`;
   return `<div class="lst-wrap"><table class="lst"><tr>${cols.map(([k, name]) => `<th data-act="sort" data-pane="${pane}" data-key="${k}" ${s?.key === k ? `aria-sort="${s.dir > 0 ? 'ascending' : 'descending'}"` : ''} ${k === 'changed' && was ? `title="Since ${esc(was.label)}"` : ''}>${name}</th>`).join('')}</tr>${rows.map(tr).join('')}</table></div>`;
 }
@@ -2277,7 +2282,13 @@ function renderPv() {
   if (mine) h += `<div class="pvtabs">${account.map(([k, name]) => `<button class="tab ${pv.settings.kind === k ? 'sel' : ''}" data-act="${k}">${name}</button>`).join('')}</div>`;
   if (pv.att) h += `<div class="sub" style="padding:8px 14px"><a data-act="attachment-back">\u2190 ${esc(pv.title)}</a> \u00b7 ${esc(pv.att.title)}</div>` + previewBody(pv.att);
   else if (pv.browserAudit) h += `<div class="pvb">${browserAuditHtml(pv.browserAudit)}</div>`;
-  else if (pv.path) h += previewBody(pv);
+  else if (pv.path) {
+    if (!pv.pinned && !pv.inst) {
+      const p = provenance(pv.path), sw = shortWhen(p.at);
+      h += `<div class="pv-prov">${p.person ? 'Uploaded by ' : 'Made by '}<b class="${p.person ? 'p' : ''}">${person(p.by)}</b>${sw ? ` \u00b7 ${timeHtml(p.at)}` : ''}</div>`;
+    }
+    h += previewBody(pv);
+  }
   else if (pv.guide) h += '<div class="pvb"><iframe src="/guide" title="User guide" style="width:100%;height:100%;border:0"></iframe></div>';
   else if (pv.saving && !pv.signin) h += '<div class="pvb"><div class="empty" role="status">Saving login…</div></div>';
   else if (pv.signinSaved) h += '<div class="pvb"><div class="empty" role="status">Login saved. Close this and open Logins again.</div></div>';
