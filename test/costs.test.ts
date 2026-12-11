@@ -378,7 +378,9 @@ test('daily totals, live server-call attribution, cached /api/v1/key view, unatt
   assert.equal(await adminPage.locator('#masthead #low-credit').getAttribute('data-act'), null);
   assert.equal(await adminPage.locator('#masthead button#low-credit').count(), 0);
 
-  // Conversation shows exact vs estimated run costs clearly.
+  // Conversation collapses consecutive silent runs and shows exact vs estimated run costs clearly once expanded.
+  const runGroup = adminPage.locator('#log details.run-group > summary');
+  if (await runGroup.count()) await runGroup.first().click();
   const runLines = await adminPage.locator('#log .runl').allInnerTexts();
   assert.ok(runLines.some(t => t.includes('Run 1 · done') && t.includes('$0.45') && !t.includes('est.')));
   assert.ok(runLines.some(t => t.includes('Run 2 · done') && t.includes('~$0.25 (est.)')));
