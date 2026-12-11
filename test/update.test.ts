@@ -105,7 +105,7 @@ async function doneRuns(id: string, n: number) {
 // Publishes a release tag on `remote` without disturbing `work`'s current HEAD, and registers it on the stand-in GitHub API.
 const stage = join(tmp, 'stage');
 function publish(tag: string, o: { body?: string; prerelease?: boolean; extraAgentFile?: string } = {}) {
-  for (const p of ['agent', 'bin', 'prompts', 'src', 'scripts', 'web', 'prompt.md', 'package.json', 'package-lock.json', '.gitignore'])
+  for (const p of ['agent', 'bin', 'src', 'scripts', 'web', 'prompt.md', 'package.json', 'package-lock.json', '.gitignore'])
     cpSync(join(app, p), join(stage, p), { recursive: true });
   rmSync(join(stage, 'agent', 'extra'), { force: true });
   if (o.extraAgentFile) writeFileSync(join(stage, 'agent', 'extra'), o.extraAgentFile);
@@ -183,7 +183,7 @@ esac
   // Build remote with v0.5.0: an older server and updater that know neither /drained nor SIGUSR2.
   git(tmp, 'init', '--bare', '-q', remote);
   git(tmp, 'clone', '-q', remote, stage);
-  for (const p of ['agent', 'bin', 'prompts', 'src', 'scripts', 'web', 'prompt.md', 'package.json', 'package-lock.json', '.gitignore'])
+  for (const p of ['agent', 'bin', 'src', 'scripts', 'web', 'prompt.md', 'package.json', 'package-lock.json', '.gitignore'])
     cpSync(join(app, p), join(stage, p), { recursive: true });
   const srv = readFileSync(join(stage, 'src', 'server.ts'), 'utf8');
   const olderServer = srv
