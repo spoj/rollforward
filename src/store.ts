@@ -1179,6 +1179,8 @@ export class Instance {
     if (doc.rev !== this.doc.rev) throw new HttpError(409, `stale rev ${doc.rev}: each put and upload moves the screen on: run rf show and merge`);
     if (doc.status !== undefined && doc.status !== this.doc.status && !(this.doc.status === 'open' && ['closed', 'abandoned'].includes(doc.status as string))) throw new HttpError(400, 'status is set by the server; leave it out or as it is');
     if (!Array.isArray(doc.items)) throw new HttpError(400, 'items must be an array');
+    const MAX_SCREEN_ITEMS = 2000, MAX_SCREEN_EDGES = 20_000;
+    if (doc.items.length > MAX_SCREEN_ITEMS) throw new HttpError(400, `too many items on screen (${doc.items.length} > ${MAX_SCREEN_ITEMS})`);
     const errors: string[] = [], ids = new Set<string>();
     const old = new Map(this.doc.items.map(i => [i.id, i]));
     for (const i of doc.items) {
@@ -1200,14 +1202,36 @@ export class Instance {
         }
       }
     }
-    const from = new Map(doc.items.filter(i => i && typeof i === 'object' && !Array.isArray(i)).map(i => [i.id, Array.isArray(i.from) ? i.from : []]));
-    for (const [id, fs] of from) for (const f of fs) if (!from.has(f)) errors.push(`${id}: from names no item ${JSON.stringify(f)}`);
-    for (let peeled = true; peeled;) {
-      peeled = false;
-      for (const [id, fs] of from) if (!fs.some(f => from.has(f))) peeled = from.delete(id);
+    const from = new Map<string, string[]>();
+    let totalEdges = 0;
+    for (const i of doc.items) {
+      if (!i || typeof i !== 'object' || Array.isArray(i)) continue;
+      const fs = Array.isArray(i.from) ? i.from : [];
+      totalEdges += fs.length;
+      from.set(i.id, fs);
     }
-    if (from.size) errors.push(`from goes round in a circle among ${[...from.keys()].join(', ')}`);
+    if (totalEdges > MAX_SCREEN_EDGES) errors.push(`too many item dependencies (${totalEdges} > ${MAX_SCREEN_EDGES})`);
+    for (const [id, fs] of from) for (const f of fs) if (!from.has(f)) errors.push(`${id}: from names no item ${JSON.stringify(f)}`);
     if (errors.length) throw new HttpError(400, errors.join('\n'));
+    const indeg = new Map<string, number>(), rev = new Map<string, string[]>();
+    for (const id of from.keys()) { indeg.set(id, 0); rev.set(id, []); }
+    for (const [id, fs] of from) {
+      const uniq = new Set(fs);
+      indeg.set(id, uniq.size);
+      for (const dep of uniq) rev.get(dep)!.push(id);
+    }
+    const queue: string[] = [];
+    for (const [id, d] of indeg) if (d === 0) queue.push(id);
+    for (let qi = 0; qi < queue.length; qi++) {
+      const cur = queue[qi];
+      indeg.delete(cur);
+      for (const dependent of rev.get(cur)!) {
+        const next = indeg.get(dependent)! - 1;
+        indeg.set(dependent, next);
+        if (next === 0) queue.push(dependent);
+      }
+    }
+    if (indeg.size) throw new HttpError(400, `from goes round in a circle among ${[...indeg.keys()].join(', ')}`);
 
     for (const i of doc.items) {
       const o = old.get(i.id);
