@@ -131,7 +131,6 @@ export function buildApiRequestDescriptor(opts: {
     decodeComplete: extracted.decodeComplete,
     completeness: extracted.completeness,
     actions: extracted.actions,
-    bodyShape: extracted.bodyShape,
     dupKeys: extracted.dupKeys,
   }
 

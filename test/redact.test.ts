@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildBodyShape,
   isDataLikeKey,
   isSensitiveContainerKey,
   isSensitiveKey,
@@ -94,10 +93,6 @@ test('redacts JSESSIONID, __REQUESTDIGEST, matrix jsessionid, delimiter-prefixed
 
   const qJson = encodeURIComponent(JSON.stringify({ password: 'QueryJsonPw42', keep: 1 }));
   assert.equal(redactAuditTarget(`/api?context=${qJson}`).includes('QueryJsonPw42'), false);
-  const shape = buildBodyShape({ '/doc?token=KeyTokenSecret42': 1, password: 'ok' });
-  assert.equal(JSON.stringify(shape).includes('KeyTokenSecret42'), false);
-  assert.equal(shape['<key>'], 'number');
-  assert.equal(shape['password'], 'string');
 
   const shareTok = 'u!' + Buffer.from('https://share.test/doc?sig=AbCdEfGhIjKlMnOpQrStUvWxYz').toString('base64url');
   assert.equal(redactAuditTarget(`/api/open?ref=${shareTok}`).includes(shareTok), false);

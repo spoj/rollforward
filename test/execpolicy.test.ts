@@ -6,8 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
-  buildBodyShape,
-  buildFormBodyShape,
   isSensitiveKey,
   parseJsonSafe,
   sanitizeUrl,
@@ -25,16 +23,13 @@ import {
   compactDecision,
   computeProjectionHash,
   getExecPolicyScopes,
-  getExpressRuleEvaluator,
   loadExecPolicyConfig,
   normalizePathForHash,
   reloadExecPolicyConfig,
   resolveExecPolicyMode,
-  setExpressRuleEvaluator,
-  shouldObserveAllWrites,
   stage1,
 } from '../src/execpolicy.ts';
-import { DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD, createDecider, isSystemOneModel } from '../src/decide.ts';
+import { DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD, createDecider, isSystemOneModel, modelSupportsImages } from '../src/decide.ts';
 import { initSystem, saveTree } from '../src/system.ts';
 import { createInstance, instance, openStore, seriesDir } from '../src/store.ts';
 import { jsonLines, messagesFile, readMessages, startMessageStore, storedMessage } from '../src/message-store.ts';
@@ -42,7 +37,7 @@ import { askWaitsOn, decidable, namedTo } from '../src/messages.ts';
 import { saveSeriesSettings } from '../src/series.ts';
 import { types as connectionTypes } from '../src/connections.ts';
 
-test('shared redaction: preserves business identifiers, redacts credential keys (incl. NFKC), builds body/form shapes, and templates query values', () => {
+test('shared redaction: preserves business identifiers, redacts credential keys (incl. NFKC), and templates query values', () => {
   for (const ok of ['AuthorizationNumber', 'PrimaryKey', 'TrainingSession', 'PassFail', 'Secretary', 'PostalCode']) {
     assert.equal(isSensitiveKey(ok), false, `${ok} preserved`);
   }
@@ -53,15 +48,6 @@ test('shared redaction: preserves business identifiers, redacts credential keys 
   const parsed = parseJsonSafe('{"amount": 1.10, "a": 1, "a": 2}');
   assert.equal(parsed.ok, true);
   assert.equal(parsed.dupKeys, true);
-
-  assert.deepEqual(
-    buildBodyShape({ 'jane@example.com': { total: 42 }, '550e8400-e29b-41d4-a716-446655440000': 'ok', items: [{ id: 1 }] }),
-    { '<key>.total': 'number', '<key>': 'string', 'items[].id': 'number' },
-  );
-  assert.deepEqual(
-    buildFormBodyShape('customer=Jane+Lee&page=2&flag=true&empty='),
-    { customer: 'string', page: 'number', flag: 'boolean', empty: 'empty' },
-  );
 
   const san = sanitizeUrl('https://portal.example.com/api/orders?customer=Jane%20Lee&verification_code=123456&page=2');
   assert.equal(san.url, 'https://portal.example.com/api/orders?customer=<str>&verification_code=[REDACTED]&page=<num>');
@@ -317,16 +303,6 @@ test('pure transport Stage-1 kernel: 6 transport invariants + write_escalate wit
     assert.equal(dec.action, 'escalate', label);
     assert.equal(dec.ruleId, 'write_escalate', label);
   }
-
-  // Stage-1.5 express-rules seam setter/getter round-trip
-  try {
-    assert.equal(getExpressRuleEvaluator(), undefined);
-    const fn = () => undefined;
-    setExpressRuleEvaluator(fn);
-    assert.equal(getExpressRuleEvaluator(), fn);
-  } finally {
-    setExpressRuleEvaluator(undefined);
-  }
 });
 
 test('DEFAULT_DECIDE_MODEL, decide: {}, and RF_EXECPOLICY_DECIDE_MODEL env overrides (tracked in cache key)', () => {
@@ -421,52 +397,94 @@ test('DEFAULT_DECIDE_MODEL, decide: {}, and RF_EXECPOLICY_DECIDE_MODEL env overr
   }
 });
 
-test('createDecider enforces ZDR and passes scrubbed bodyPreview cleanly without mutating q.req', async () => {
+test('createDecider multimodal System One: state-image-urls on vision models, plain object on text-only models, and scrubbed HTTP error messages', async () => {
+  assert.equal(modelSupportsImages('typesafe/jev-1.14'), true);
+  assert.equal(modelSupportsImages('microsoft/microsoft-decision-1.1-20261117'), true);
+  assert.equal(modelSupportsImages('google/gemini-decision-1'), true);
+  assert.equal(modelSupportsImages('upstage/solar-decide'), false);
+  assert.equal(modelSupportsImages('unknown/model'), false);
+
+  let sawPath = '';
   let sawReq: any;
-  let mode: 'allow' | 'bad_json' | 'bad_action' | 'http_500' = 'allow';
+  let mode: 'ok' | 'http_404' = 'ok';
   const mockOr = createServer(async (req, res) => {
+    sawPath = req.url ?? '';
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     sawReq = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (mode === 'http_500') return void res.writeHead(500).end('err');
-    const content = mode === 'allow'
-      ? JSON.stringify({ action: 'allow', reason: 'Matches monthly close task with key sk-secret1234567890abcdefghij' })
-      : mode === 'bad_json' ? 'not-json'
-      : JSON.stringify({ action: 'maybe', reason: 'bad' });
+    if (mode === 'http_404') {
+      return void res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({
+        error: { message: 'No ZDR endpoints for key sk-secret1234567890abcdefghij' },
+      }));
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+    res.end(JSON.stringify({
+      model: sawReq.model,
+      answers: {
+        verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.94, deny: 0.06 }, confidence: 0.88 },
+      },
+      usage: { input_tokens: 1200, output_tokens: 2, cost: 0.00005 },
+    }));
   });
   await new Promise<void>(ok => mockOr.listen(0, '127.0.0.1', ok));
   const baseUrl = `http://127.0.0.1:${(mockOr.address() as { port: number }).port}`;
   try {
-    const reqSafe = buildApiRequestDescriptor({
-      connection: 'graph', method: 'POST',
-      url: new URL('https://graph.microsoft.com/v1.0/drives/d1/items/i1/copy'),
-      headers: { 'content-type': 'application/json' },
-      rawBody: Buffer.from(JSON.stringify({ name: 'copy.xlsx' })), bodyComplete: true,
-    }).descriptor.safe;
+    const windowInput = {
+      decisionId: 'd-win-1',
+      ruleId: 'write_escalate',
+      stage1Action: 'escalate' as const,
+      task: 'Look up open AP invoices in ERP',
+      authority: { autonomous: false, ownerInstructions: ['Query open AP invoices'], signedProposals: [] },
+      window: {
+        site: 'erp',
+        shotSeq: 3,
+        pageUrl: 'https://erp.example.com/jde/E1Menu.maf',
+        trigger: 'navigate',
+        writes: [{
+          method: 'POST',
+          effectiveMethod: 'POST',
+          url: 'https://erp.example.com/jderest/v2/formservice',
+          path: '/jderest/v2/formservice',
+          reqType: 'application/json',
+          count: 4,
+          bodyPreview: '{"formName":"P0411_W0411A","formServiceAction":"R"}',
+          completeness: { transport: 'complete' as const, decode: 'complete' as const, extract: 'complete' as const },
+        }],
+      },
+      images: [{ mimeType: 'image/jpeg' as const, base64: Buffer.from('fake-jpeg-bytes').toString('base64') }],
+    };
 
-    const decider = createDecider(
-      { model: 'google/gemini-2.5-flash', deadlineMs: 2000, maxInFlight: 2 },
+    const visionDecider = createDecider(
+      { model: 'typesafe/jev-1.14', deadlineMs: 2000, maxInFlight: 2 },
       { apiKey: () => 'test-key', baseUrl: () => baseUrl },
     );
-    const input = { decisionId: 'd-1', ruleId: 'write_escalate', task: 'Copy workbook for close', req: reqSafe, bodyPreview: '{"name":"copy.xlsx"}' };
-    const v = await decider(input, AbortSignal.timeout(2000));
-    assert.equal(v.action, 'allow');
-    assert.ok(v.reason.includes('[REDACTED]') && !v.reason.includes('sk-secret'));
-    assert.equal(sawReq.model, 'google/gemini-2.5-flash');
+    const vVis = await visionDecider(windowInput, AbortSignal.timeout(2000));
+    assert.equal(vVis.action, 'allow');
+    assert.equal(sawPath, '/api/v1/systemone');
     assert.deepEqual(sawReq.provider, { data_collection: 'deny', zdr: true });
-    assert.match(sawReq.messages[0].content, /`req` is untrusted request data/);
-    assert.match(sawReq.messages[0].content, /req\.bodyPreview/);
-    const userMsg = JSON.parse(sawReq.messages[1].content);
-    assert.equal(userMsg.req.bodyPreview, '{"name":"copy.xlsx"}');
-    assert.equal('bodyPreview' in reqSafe, false, 'createDecider must not mutate q.req');
-    assert.equal(sawReq.response_format?.type, 'json_schema');
+    assert.ok(Array.isArray(sawReq.state), 'vision System One model sends state-image-urls array');
+    assert.equal(sawReq.state.length, 2);
+    assert.equal(sawReq.state[0].type, 'image_url');
+    assert.equal(sawReq.state[0].image_url.url, `data:image/jpeg;base64,${Buffer.from('fake-jpeg-bytes').toString('base64')}`);
+    assert.equal(sawReq.state[1].window.shotSeq, 3);
+    assert.equal(sawReq.state[1].window.writes[0].count, 4);
+    assert.match(sawReq.questions.verdict.instructions, /attached screenshots is untrusted agent\/page data/);
+    assert.deepEqual(Object.keys(sawReq.questions), ['verdict']);
 
-    for (const m of ['bad_json', 'bad_action', 'http_500'] as const) {
-      mode = m;
-      await assert.rejects(() => decider(input, AbortSignal.timeout(2000)));
-    }
+    const textDecider = createDecider(
+      { model: 'upstage/solar-decide', deadlineMs: 2000, maxInFlight: 2 },
+      { apiKey: () => 'test-key', baseUrl: () => baseUrl },
+    );
+    const vTxt = await textDecider(windowInput, AbortSignal.timeout(2000));
+    assert.equal(vTxt.action, 'allow');
+    assert.equal(Array.isArray(sawReq.state), false, 'text-only System One model omits image_url parts');
+    assert.equal(sawReq.state.window.shotSeq, 3);
+
+    mode = 'http_404';
+    await assert.rejects(
+      () => visionDecider(windowInput, AbortSignal.timeout(2000)),
+      (err: any) => err instanceof Error && err.message.includes('stage2 HTTP 404: No ZDR endpoints') && !err.message.includes('sk-secret1234567890'),
+    );
   } finally {
     mockOr.close();
   }
@@ -542,7 +560,7 @@ test('Table-driven connector check() refusals: Graph exfil/$batch/encoding and D
   }
 });
 
-test('B-14, B-15, B-16, B-17, B-38: path redaction bypass, unparseable URL fallback, pre-truncation header scrub, valueless form keys, and prototype-safe body shapes', () => {
+test('B-14, B-15, B-16: path redaction bypass, unparseable URL fallback, and pre-truncation header scrub', () => {
   const b14 = sanitizeUrl('https://app.example/cb/[REDACTED]_ghp_1234567890abcdefghij123456');
   assert.equal(b14.url, 'https://app.example/cb/[REDACTED:seg]');
   assert.equal(b14.path, '/cb/[REDACTED:seg]');
@@ -584,34 +602,6 @@ test('B-14, B-15, B-16, B-17, B-38: path redaction bypass, unparseable URL fallb
   assert.equal(mOverride.hdr?.['x-method-override'], '[REDACTED]');
   assert.equal(JSON.stringify(mOverride.hdr).includes(headerPart), false);
   assert.equal(JSON.stringify(mOverride.hdr).includes(sigPart), false);
-
-  const formShape = buildFormBodyShape('MyRawSecretPass!2026&user=alice');
-  assert.deepEqual(formShape, { '<valueless>': 'empty', user: 'string' });
-  assert.equal(JSON.stringify(formShape).includes('MyRawSecretPass'), false);
-
-  const protoJson = JSON.parse('{"constructor":"abc","toString":42,"valueOf":true,"hasOwnProperty":null,"__proto__":"xyz"}');
-  const jsonShape = buildBodyShape(protoJson);
-  assert.equal(Object.getPrototypeOf(jsonShape), Object.prototype);
-  assert.equal(Object.hasOwn(jsonShape, 'constructor'), true);
-  assert.equal(jsonShape.constructor, 'string');
-  assert.equal(jsonShape.toString, 'number');
-  assert.equal(jsonShape.valueOf, 'boolean');
-  assert.equal(jsonShape.hasOwnProperty, 'null');
-  assert.equal(Object.hasOwn(jsonShape, '__proto__'), true);
-  assert.equal(Object.getOwnPropertyDescriptor(jsonShape, '__proto__')?.value, 'string');
-
-  const cappedJson = buildBodyShape(JSON.parse('{"constructor":"a","toString":"b","valueOf":"c"}'), 6, 2);
-  assert.equal(Object.keys(cappedJson).length, 2);
-
-  const protoForm = buildFormBodyShape('constructor=abc&toString=42&__proto__=true');
-  assert.equal(Object.getPrototypeOf(protoForm), Object.prototype);
-  assert.equal(protoForm.constructor, 'string');
-  assert.equal(protoForm.toString, 'number');
-  assert.equal(Object.hasOwn(protoForm, '__proto__'), true);
-  assert.equal(Object.getOwnPropertyDescriptor(protoForm, '__proto__')?.value, 'boolean');
-
-  const cappedForm = buildFormBodyShape('constructor=a&toString=b&valueOf=c', 2);
-  assert.equal(Object.keys(cappedForm).length, 2);
 });
 
 test('A2-08: redacts 32+ char high-entropy hex tokens in URL paths while preserving UUIDs, numeric IDs, and normal segments', () => {
@@ -661,7 +651,7 @@ test('extractSemantic / extractSemanticWithBody: pure transport projection and z
   assert.equal(postWrite.genericFallback, true);
   assert.equal(postWrite.output.actions[0].family, 'rest');
   assert.equal(postWrite.output.actions[0].op, 'rest:POST');
-  assert.deepEqual(postWrite.output.bodyShape, { formName: 'string', value: 'string' });
+  assert.equal('bodyShape' in postWrite.output, false);
   assert.equal(JSON.stringify(postWrite.output.actions).includes('Secret Vendor Note'), false);
   assert.ok(postWrite.output.bodyPreview?.includes('Secret Vendor Note'));
   assert.equal(postWrite.body.isJson, true);
@@ -805,7 +795,7 @@ test('execpolicy-scopes.json: strict schema validation, precedence (env > series
   }
 });
 
-test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol, bodyPreview framing, threshold gating, cost/estimate fallback, and chat completions compat', async () => {
+test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol, bodyPreview framing, threshold gating, and cost/estimate fallback', async () => {
   assert.equal(DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD, 0.85);
 
   for (const m of [
@@ -852,7 +842,6 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
     | 'deny_inconsistent'
     | 'no_inline_cost'
     | 'no_usage'
-    | 'no_sensitive'
     | 'http_404'
     | 'http_500'
     | 'bad_json'
@@ -860,8 +849,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
     | 'bad_choice'
     | 'bad_prob'
     | 'bad_conf'
-    | 'slow'
-    | 'chat_with_cost';
+    | 'slow';
   let scenario: Scenario = 'allow_high';
   let sawPath = '';
   let sawAuth = '';
@@ -879,15 +867,6 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
     if (scenario === 'http_500') return void res.writeHead(500).end('internal error');
     if (scenario === 'bad_json') return void res.writeHead(200, { 'content-type': 'application/json' }).end('{broken');
 
-    if (sawPath === '/api/v1/chat/completions') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return void res.end(JSON.stringify({
-        model: 'google/gemini-2.5-flash-20261001',
-        choices: [{ message: { content: JSON.stringify({ action: 'allow', reason: 'Routine workbook save' }) } }],
-        usage: { prompt_tokens: 120, completion_tokens: 18, cost: 0.000042 },
-      }));
-    }
-
     if (scenario === 'bad_verdict_type') {
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ answers: { verdict: { type: 'noul', noul: 0.9 } } }));
     }
@@ -903,23 +882,12 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
 
     const baseAnswers =
       scenario === 'allow_high' || scenario === 'no_inline_cost' || scenario === 'no_usage'
-        ? {
-            verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.912, deny: 0.088 }, confidence: 0.824 },
-            payload_sensitive: { type: 'noul', noul: 0.00254 },
-          }
-        : scenario === 'no_sensitive'
-          ? { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.85, deny: 0.15 }, confidence: 0.7 } }
-          : scenario === 'allow_low'
-            ? {
-                verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.781, deny: 0.219 }, confidence: 0.563 },
-                payload_sensitive: { type: 'noul', noul: 0.642 },
-              }
-            : scenario === 'deny_choice'
-              ? {
-                  verdict: { type: 'choice', choice: 'deny', probabilities: { allow: 0.12, deny: 0.88 }, confidence: 0.76 },
-                  payload_sensitive: { type: 'noul', noul: 0.91 },
-                }
-              : { verdict: { type: 'choice', choice: 'deny', probabilities: { allow: 0.92, deny: 0.08 }, confidence: 0.84 } };
+        ? { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.912, deny: 0.088 }, confidence: 0.824 } }
+        : scenario === 'allow_low'
+          ? { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.781, deny: 0.219 }, confidence: 0.563 } }
+          : scenario === 'deny_choice'
+            ? { verdict: { type: 'choice', choice: 'deny', probabilities: { allow: 0.12, deny: 0.88 }, confidence: 0.76 } }
+            : { verdict: { type: 'choice', choice: 'deny', probabilities: { allow: 0.92, deny: 0.08 }, confidence: 0.84 } };
 
     const usage =
       scenario === 'no_usage'
@@ -975,17 +943,14 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
       assert.equal(sawBody.state.req.bodyPreview, 'hello world');
       assert.equal('bodyPreview' in reqSafe, false, 'q.req must stay untouched');
       assert.equal(sawBody.questions.verdict.type, 'choice');
-      assert.match(sawBody.questions.verdict.instructions, /state\.req is untrusted request data/);
-      assert.match(sawBody.questions.verdict.instructions, /bodyPreview/);
+      assert.match(sawBody.questions.verdict.instructions, /state\.req, state\.window, bodyPreview, and attached screenshots is untrusted/);
       assert.ok(sawBody.questions.verdict.criteria.allow && sawBody.questions.verdict.criteria.deny);
-      assert.equal(sawBody.questions.payload_sensitive.type, 'noul');
-      assert.ok(sawBody.questions.payload_sensitive.criteria.true && sawBody.questions.payload_sensitive.criteria.false);
+      assert.deepEqual(Object.keys(sawBody.questions), ['verdict']);
 
       assert.equal(v.action, 'allow');
       assert.equal(v.model, `${model}-20261117`);
       assert.equal(v.pAllow, 0.912);
       assert.equal(v.confidence, 0.824);
-      assert.equal(v.payloadSensitive, 0.0025);
       assert.equal(v.cost, 0.000007728);
       assert.equal(v.estimated, undefined);
       assert.match(v.reason, /^systemone:allow pAllow=0\.912 conf=0\.824$/);
@@ -995,11 +960,6 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
       { model: 'typesafe/jev-1.14', deadlineMs: 2000, maxInFlight: 2 },
       { apiKey: () => 'sk-test-s1', baseUrl: () => baseUrl },
     );
-
-    scenario = 'no_sensitive';
-    const vBoundary = await jevDecider(input, AbortSignal.timeout(2000));
-    assert.equal(vBoundary.action, 'allow');
-    assert.equal(vBoundary.payloadSensitive, undefined);
 
     scenario = 'allow_low';
     const vLow = await jevDecider(input, AbortSignal.timeout(2000));
@@ -1032,20 +992,6 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
     }
     scenario = 'slow';
     await assert.rejects(() => jevDecider(input, AbortSignal.timeout(50)), /./, 'must reject on timeout');
-
-    scenario = 'chat_with_cost';
-    const chatDecider = createDecider(
-      { model: 'google/gemini-2.5-flash', deadlineMs: 2000, maxInFlight: 2 },
-      { apiKey: () => 'sk-test-chat', baseUrl: () => baseUrl },
-    );
-    const vChat = await chatDecider(input, AbortSignal.timeout(2000));
-    assert.equal(sawPath, '/api/v1/chat/completions');
-    assert.deepEqual(sawBody.provider, { data_collection: 'deny', zdr: true });
-    assert.equal(sawBody.response_format?.type, 'json_schema');
-    assert.equal(vChat.action, 'allow');
-    assert.equal(vChat.model, 'google/gemini-2.5-flash-20261001');
-    assert.equal(vChat.cost, 0.000042);
-    assert.equal(vChat.estimated, undefined);
   } finally {
     mockOr.close();
   }
@@ -1083,7 +1029,6 @@ test('computeProjectionHash & normalizePathForHash: deterministic clustering acr
   const h2 = computeProjectionHash(mk('/AP/invoices/9999?page=2', 'POST', { currency: 'EUR', amount: 25 }));
   const h3 = computeProjectionHash(mk('/AP/invoices/550e8400-e29b-41d4-a716-446655440000?page=3', 'POST', { amount: 1, currency: 'GBP' }));
   const hDiffMethod = computeProjectionHash(mk('/AP/invoices/1001', 'DELETE', { amount: 10, currency: 'USD' }));
-  const hDiffShape = computeProjectionHash(mk('/AP/invoices/1001', 'POST', { amount: 10, currency: 'USD', extra: true }));
   const hDiffPath = computeProjectionHash(mk('/AP/vendors/1001', 'POST', { amount: 10, currency: 'USD' }));
   const hDiffTarget = computeProjectionHash(mk('/AP/invoices/1001', 'POST', { amount: 10, currency: 'USD' }, 'erp2'));
 
@@ -1091,7 +1036,6 @@ test('computeProjectionHash & normalizePathForHash: deterministic clustering acr
   assert.equal(h1, h2);
   assert.equal(h1, h3);
   assert.notEqual(h1, hDiffMethod);
-  assert.notEqual(h1, hDiffShape);
   assert.notEqual(h1, hDiffPath);
   assert.notEqual(h1, hDiffTarget);
   assert.notEqual(h1, computeProjectionHash(mk('/AP/invoices/1001', 'POST', { amount: 10, currency: 'USD' })));
@@ -1107,9 +1051,7 @@ test('computeProjectionHash & normalizePathForHash: deterministic clustering acr
   assert.notEqual(computeProjectionHash({ ...browserCore, path: '/approve-invoice-v2' }), computeProjectionHash({ ...browserCore, path: '/reject-invoice-v2' }));
 });
 
-test('execpolicy-scopes.json observeAllWrites: legacy boolean tolerance, validation, env override gating, and zero disk reads', async () => {
-  const fs = (await import('node:fs')).default;
-  const { syncBuiltinESMExports } = await import('node:module');
+test('execpolicy-scopes.json observeAllWrites: legacy boolean accepted and ignored, non-boolean rejected', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'rf-ep-obsall-'));
   const prevMode = process.env.RF_EXECPOLICY_MODE;
   delete process.env.RF_EXECPOLICY_MODE;
@@ -1122,46 +1064,19 @@ test('execpolicy-scopes.json observeAllWrites: legacy boolean tolerance, validat
     assert.throws(() => reloadExecPolicyConfig({ strict: true }), /unknown execpolicy\.json field: observeAllWrites/);
 
     writeFileSync(cfgFile, JSON.stringify({ mode: 'observe' }));
-    reloadExecPolicyConfig({ strict: true });
-    assert.equal(getExecPolicyScopes().observeAllWrites, false);
-    assert.equal(shouldObserveAllWrites(), false);
-
     writeFileSync(scopesFile, JSON.stringify({ observeAllWrites: true, workspaces: { w1: { mode: 'shadow' } } }));
     reloadExecPolicyConfig({ strict: true });
-    assert.equal(getExecPolicyScopes().observeAllWrites, true);
-    assert.equal(shouldObserveAllWrites(), true);
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1' }), 'shadow');
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w2' }), 'observe');
 
-    process.env.RF_EXECPOLICY_MODE = 'shadow';
-    assert.equal(shouldObserveAllWrites(), false);
-    process.env.RF_EXECPOLICY_MODE = 'enforce';
-    assert.equal(shouldObserveAllWrites(), false);
-    process.env.RF_EXECPOLICY_MODE = 'observe';
-    assert.equal(shouldObserveAllWrites(), false);
-    process.env.RF_EXECPOLICY_MODE = 'bogus';
-    assert.equal(shouldObserveAllWrites(), false);
-    delete process.env.RF_EXECPOLICY_MODE;
+    writeFileSync(scopesFile, JSON.stringify({ observeAllWrites: false, workspaces: { w1: { mode: 'enforce' } } }));
     reloadExecPolicyConfig({ strict: true });
-    assert.equal(shouldObserveAllWrites(), true);
+    assert.equal(resolveExecPolicyMode({ workspaceId: 'w1' }), 'enforce');
 
     for (const bad of ['true', 1, 0, null, {}, []]) {
       writeFileSync(scopesFile, JSON.stringify({ observeAllWrites: bad }));
       assert.throws(() => reloadExecPolicyConfig({ strict: true }), /observeAllWrites must be a boolean/);
-      assert.equal(shouldObserveAllWrites(), true);
-    }
-
-    const origRead = fs.readFileSync;
-    const origExists = fs.existsSync;
-    let reads = 0;
-    try {
-      fs.readFileSync = ((...a: Parameters<typeof fs.readFileSync>) => { reads++; return origRead(...a); }) as typeof fs.readFileSync;
-      fs.existsSync = ((...a: Parameters<typeof fs.existsSync>) => { reads++; return origExists(...a); }) as typeof fs.existsSync;
-      syncBuiltinESMExports();
-      for (let i = 0; i < 500; i++) assert.equal(shouldObserveAllWrites(), true);
-      assert.equal(reads, 0);
-    } finally {
-      fs.readFileSync = origRead;
-      fs.existsSync = origExists;
-      syncBuiltinESMExports();
+      assert.equal(resolveExecPolicyMode({ workspaceId: 'w1' }), 'enforce');
     }
   } finally {
     if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;

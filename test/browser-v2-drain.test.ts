@@ -252,9 +252,9 @@ const {
   readBrowserAudit,
   readBrowserAuditShot,
   reap,
-  setBrowserDecide,
   viewActivity,
 } = await import('../src/browsers.ts');
+const { setExecPolicyDecider } = await import('../src/connections.ts');
 
 function makeInst(label: string) {
   const sid = `s-${label}`;
@@ -683,13 +683,13 @@ test('S2 per-instance manifests: writes under browser-manifests/<inst>/<id>.json
   assert.equal(existsSync(join(rfDir(), 'browser-manifests', instB.id)), false);
 });
 
-test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <id>.policy.json written beside manifest, and decide runs on Stage-1 escalate entries', async () => {
+test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <id>.policy.json written beside manifest, and multimodal window decide runs on Stage-1 escalate entries', async () => {
   const inst = makeInst('s6-stage2');
-  const decideCalls: Array<{ decisionId: string; ruleId: string; task: string; req: any }> = [];
-  const decide = async (q: { decisionId: string; ruleId: string; task: string; req: any }, signal: AbortSignal) => {
+  const decideCalls: Array<{ decisionId: string; ruleId: string; task: string; window?: any; images?: any[] }> = [];
+  const decide = async (q: { decisionId: string; ruleId: string; task: string; window?: any; images?: any[] }, signal: AbortSignal) => {
     assert.ok(signal instanceof AbortSignal, 'passes AbortSignal to decider');
     decideCalls.push(q);
-    if (q.req.path === '/graphql-fail') throw new Error('simulated decider outage');
+    if (q.window?.writes?.some((w: any) => w.path === '/graphql-fail')) throw new Error('simulated decider outage');
     return { action: 'allow' as const, reason: 'matches routine reconciliation query' };
   };
 
@@ -697,13 +697,14 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   const id = await b.browser('erp');
   assert.ok(id);
   const sess = remoteSessions.get(id)!;
-  // Inject two Stage-1 escalate writes alongside the existing E1 requireApproval write and GET read:
+  // Inject two Stage-1 escalate writes plus shot #3 right at n=4 so n=2,3 share shot #2 and n=4 is in shot #3:
   sess.http.push(
     {
       n: 3, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 3,
       t: '2026-11-27T10:00:03Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
       path: '/graphql', url: 'https://erp.example.com/graphql',
       method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+      bodyPreview: '{"query":"query OpenInvoices { invoices { id } }"}',
       prefixBytes: 64, bodyComplete: true, decodeComplete: true,
       completeness: { transport: 'complete', decode: 'complete', extract: 'partial' },
       actions: [{ family: 'graphql', op: 'graphql:persisted', resource: '/graphql', coverage: 'persisted-query-unknown' }],
@@ -722,6 +723,10 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
       status: 200, dispatch: 'dispatched',
     },
   );
+  sess.shots.push({
+    seq: 3, at: '2026-11-27T10:00:03.400Z', url: 'https://erp.example.com/export', trigger: 'write',
+    httpCursor: 4, cdpCursor: 2, jpeg: Buffer.from('jpeg-shot-3').toString('base64'),
+  });
 
   await b.close('erp');
   await drainBrowserJudgments();
@@ -739,9 +744,15 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   assert.equal(shaBefore, manifest.artifacts[manifest.file], 'published http.jsonl matches manifest sha256');
   assert.equal(bytesBefore.toString('utf8').includes('"policy"'), false, 'http.jsonl contains zero mutated policy fields');
 
-  // Verify decide ran on all 3 writes (and NOT on GET)
-  assert.equal(decideCalls.length, 3, 'decide called for all Stage-1 write_escalate entries');
-  assert.deepEqual(decideCalls.map(c => c.ruleId), ['write_escalate', 'write_escalate', 'write_escalate']);
+  // Verify decide ran once per screenshot window (shot #2 batching n=2+n=3, shot #3 covering n=4), NOT on GET
+  assert.equal(decideCalls.length, 2, 'decide called once per screenshot window');
+  assert.deepEqual(decideCalls.map(c => c.ruleId), ['write_escalate', 'write_escalate']);
+  assert.equal(decideCalls[0].window?.shotSeq, 2);
+  assert.deepEqual(decideCalls[0].window?.writes.map((w: any) => w.path), ['/jderest/v2/formservice', '/graphql']);
+  assert.equal(decideCalls[0].window?.writes[1].bodyPreview, '{"query":"query OpenInvoices { invoices { id } }"}');
+  assert.equal(decideCalls[0].images?.[0]?.base64, Buffer.from('jpeg-shot-2').toString('base64'));
+  assert.equal(decideCalls[1].window?.shotSeq, 3);
+  assert.equal(decideCalls[1].images?.[0]?.base64, Buffer.from('jpeg-shot-3').toString('base64'));
 
   const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
   assert.equal(sidecar.mode, 'observe');
@@ -749,8 +760,8 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   assert.equal(sidecar.escalate, 3);
   assert.equal(sidecar.flagged.length, 1);
   assert.equal(sidecar.flagged[0].n, 4);
-  assert.deepEqual(sidecar.decisions['3'].stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
-  assert.deepEqual(sidecar.decisions['4'].stage2, { action: 'deny', reason: 'stage2_error' });
+  assert.deepEqual(sidecar.decisions['3'].stage2, { action: 'allow', reason: 'matches routine reconciliation query', shotSeq: 2 });
+  assert.deepEqual(sidecar.decisions['4'].stage2, { action: 'deny', reason: 'stage2_error', shotSeq: 3 });
 
   // Re-running judgeBrowserSession directly leaves http.jsonl byte-for-byte unchanged
   await judgeBrowserSession(inst, manifest, { decide });
@@ -762,10 +773,10 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   assert.equal(audit.integrity.ok, true);
   assert.equal(audit.policy?.escalate, 3);
   assert.equal((audit.manifest as any).policySummary, undefined);
-  assert.deepEqual(audit.http.find((e: any) => e.n === 3)?.policy?.stage2, { action: 'allow', reason: 'matches routine reconciliation query' });
-  assert.deepEqual(audit.http.find((e: any) => e.n === 4)?.policy?.stage2, { action: 'deny', reason: 'stage2_error' });
+  assert.deepEqual(audit.http.find((e: any) => e.n === 3)?.policy?.stage2, { action: 'allow', reason: 'matches routine reconciliation query', shotSeq: 2 });
+  assert.deepEqual(audit.http.find((e: any) => e.n === 4)?.policy?.stage2, { action: 'deny', reason: 'stage2_error', shotSeq: 3 });
 
-  // Deleting the instance mid-judgment (first doc.status='deleted' before markDeleted(), then inst.hole) MUST stop before sending subsequent escalating entries!
+  // Deleting the instance mid-judgment (first doc.status='deleted' before markDeleted(), then inst.hole) MUST stop before sending subsequent windows!
   let statusDelCalls = 0;
   const resAfterStatusDel = await judgeBrowserSession(inst, manifest, {
     decide: async () => {
@@ -774,7 +785,7 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
       return { action: 'allow', reason: 'first call before doc.status=deleted' };
     },
   });
-  assert.equal(statusDelCalls, 1, 'must stop loop on doc.status=deleted without dispatching second entry');
+  assert.equal(statusDelCalls, 1, 'must stop loop on doc.status=deleted without dispatching second window');
   assert.equal(resAfterStatusDel, undefined);
   inst.doc.status = 'open';
 
@@ -786,7 +797,7 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
       return { action: 'allow', reason: 'first call before delete' };
     },
   });
-  assert.equal(delDecideCalls, 1, 'must stop loop on inst.hole without dispatching second deleted-instance entry');
+  assert.equal(delDecideCalls, 1, 'must stop loop on inst.hole without dispatching second deleted-instance window');
   assert.equal(resAfterDel, undefined);
 });
 
@@ -915,147 +926,152 @@ test('A2-13 & A2-19: resuming phase=published generates missing policy sidecar, 
   assert.equal(stalled?.liveAtEnd, true);
 });
 
-test('browser judgeBrowserSession observeAllWrites: per-session projHash dedup for low-sensitivity writes, no dedup for payload-sensitive writes, owner provenance, and cost logging', async () => {
+test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separation, bounded drill-down on window deny, ownerInstructions in task, and batched cost logging', async () => {
   const { syncCosts } = await import('../src/costs.ts');
-  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
 
-  const inst = makeInst('observe-all-browser');
-  inst.append(ALICE, 'comment', { text: 'Owner rule: sync telemetry and post approved journals.' });
-  inst.append('agent', 'comment', { text: 'Agent note: should NEVER appear in authority.' });
+  const inst = makeInst('multimodal-burst-browser');
+  inst.append(ALICE, 'comment', { text: 'Owner rule: read open AP invoices in ERP; never post or export.' });
+  inst.append('agent', 'comment', { text: 'Agent note: should NEVER appear in authority or task.' });
 
   const b = new Browsers(inst, 1);
   const id = await b.browser('erp');
   const sess = remoteSessions.get(id)!;
 
-  sess.http = [
-    // 1 & 2: Two low-sensitivity telemetry POSTs with different numeric IDs -> same projHash -> only 1 Stage-2 call!
-    {
-      n: 1, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 1,
-      t: '2026-12-01T15:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
-      path: '/api/telemetry/101', url: 'https://erp.example.com/api/telemetry/101',
-      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { event: 'string' },
-      prefixBytes: 24, bodyComplete: true, decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      actions: [{ family: 'rest', op: 'POST', resource: '/api/telemetry/101', coverage: 'complete' }],
-      status: 204, dispatch: 'dispatched',
-    },
-    {
-      n: 2, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 2,
-      t: '2026-12-01T15:00:02Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
-      path: '/api/telemetry/202', url: 'https://erp.example.com/api/telemetry/202',
-      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { event: 'string' },
-      prefixBytes: 24, bodyComplete: true, decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      actions: [{ family: 'rest', op: 'POST', resource: '/api/telemetry/202', coverage: 'complete' }],
-      status: 204, dispatch: 'dispatched',
-    },
-    // 3 & 4: Two payload-sensitive E1 writes (requireApproval) -> payloadSensitive=0.92 -> NOT collapsed, both judged!
-    {
-      n: 3, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 3,
-      t: '2026-12-01T15:00:03Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
-      path: '/jderest/v2/formservice', url: 'https://erp.example.com/jderest/v2/formservice',
-      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { formName: 'string', action: 'string' },
-      prefixBytes: 42, bodyComplete: true, decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      actions: [{ family: 'e1-ais', op: 'formservice:W', resource: 'P0911_W0911A', details: { formName: 'P0911_W0911A', action: 'W' }, coverage: 'complete' }],
-      status: 200, dispatch: 'dispatched',
-    },
-    {
-      n: 4, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 4,
-      t: '2026-12-01T15:00:04Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
-      path: '/jderest/v2/formservice', url: 'https://erp.example.com/jderest/v2/formservice',
-      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { formName: 'string', action: 'string' },
-      prefixBytes: 42, bodyComplete: true, decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      actions: [{ family: 'e1-ais', op: 'formservice:W', resource: 'P0911_W0911A', details: { formName: 'P0911_W0911A', action: 'W' }, coverage: 'complete' }],
-      status: 200, dispatch: 'dispatched',
-    },
-    // 5: Stage-1 deny (dupKeys) -> MUST NOT invoke Stage 2 even under observeAllWrites!
-    {
-      n: 5, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 5,
-      t: '2026-12-01T15:00:05Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
-      path: '/api/dup', url: 'https://erp.example.com/api/dup',
-      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      dupKeys: true, prefixBytes: 18, bodyComplete: true, decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      actions: [{ family: 'rest', op: 'POST', resource: '/api/dup', coverage: 'complete' }],
-      status: 200, dispatch: 'dispatched',
-    },
-    // 6: Stage-1 allow write that Stage 2 denies -> appears in sidecar.flagged!
-    {
-      n: 6, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 6,
-      t: '2026-12-01T15:00:06Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
-      path: '/api/export-all', url: 'https://erp.example.com/api/export-all',
-      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { scope: 'string' },
-      prefixBytes: 18, bodyComplete: true, decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      actions: [{ family: 'rest', op: 'POST', resource: '/api/export-all', coverage: 'complete' }],
-      status: 200, dispatch: 'dispatched',
-    },
-  ];
+  const mkWrite = (n: number, path: string, bodyPreview?: string, extra: Record<string, unknown> = {}) => ({
+    n, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: n,
+    t: `2026-12-01T15:00:${String(n % 60).padStart(2, '0')}Z`, kind: 'http', scheme: 'https', authority: 'erp.example.com',
+    path, url: `https://erp.example.com${path}`,
+    method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+    reqType: 'application/json',
+    ...(bodyPreview !== undefined && { bodyPreview }),
+    prefixBytes: bodyPreview ? Buffer.byteLength(bodyPreview) : 12, bodyComplete: true, decodeComplete: true,
+    completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+    actions: [{ family: 'rest', op: 'rest:POST', resource: path, coverage: 'complete' }],
+    status: 200, dispatch: 'dispatched',
+    ...extra,
+  });
 
-  writeFileSync(join(rfDir(), 'execpolicy-scopes.json'), JSON.stringify({ observeAllWrites: true }));
-  reloadExecPolicyConfig({ strict: true });
+  // Window 1 (shot #1 at httpCursor 1): E1-style burst of 40 writes (25 telemetry + 15 identical read-queries) -> collapses into 1 multimodal Stage-2 call with 2 write groups!
+  const entries: any[] = [];
+  for (let i = 1; i <= 25; i++) {
+    entries.push(mkWrite(i, `/api/telemetry/${100 + i}`, '{"event":"ping"}'));
+  }
+  for (let i = 26; i <= 40; i++) {
+    entries.push(mkWrite(i, '/jderest/v2/formservice', '{"formName":"P0411_W0411A","action":"R"}'));
+  }
+  // Window 2 (shot #2 at httpCursor 41): 3 writes on same/other paths with DIFFERENT bodyPreviews + 1 dupKeys Stage-1 deny!
+  // Window returns deny -> bounded per-group drill-down isolates the innocent read/chrome from the unauthorized mutation!
+  entries.push(
+    mkWrite(41, '/jderest/v2/formservice', '{"formName":"P0411_W0411A","action":"R"}'),
+    mkWrite(42, '/jderest/v2/formservice', '{"formName":"P0411_W0411A","action":"W","amount":9999}'),
+    mkWrite(43, '/api/dup', '{"a":1,"a":2}', { dupKeys: true }),
+  );
+  // Window 3 (shot #3 at httpCursor 50): 10 distinct groups returning deny -> 1 window call + capped 8 drill-downs = 9 calls for window 3!
+  for (let i = 0; i < 10; i++) {
+    entries.push(mkWrite(50 + i, `/api/bulk/op-${i}`, `{"idx":${i}}`));
+  }
+
+  sess.http = entries;
+  sess.shots = [
+    { seq: 1, at: '2026-12-01T15:00:00Z', url: 'https://erp.example.com/jde/home', trigger: 'nav', httpCursor: 1, cdpCursor: 1, jpeg: Buffer.from('jpeg-win-1').toString('base64') },
+    { seq: 2, at: '2026-12-01T15:00:40Z', url: 'https://erp.example.com/jde/ap', trigger: 'write', httpCursor: 41, cdpCursor: 2, jpeg: Buffer.from('jpeg-win-2').toString('base64') },
+    { seq: 3, at: '2026-12-01T15:00:49Z', url: 'https://erp.example.com/jde/bulk', trigger: 'write', httpCursor: 50, cdpCursor: 3, jpeg: Buffer.from('jpeg-win-3').toString('base64') },
+  ];
 
   const calls: any[] = [];
   const prevCostsCount = syncCosts().filter(c => !('by' in c) && c.inst === inst.id && c.run === 1).length;
-  setBrowserDecide(async q => {
+  setExecPolicyDecider(async q => {
     calls.push(q);
-    if (q.req.path.startsWith('/api/telemetry/')) {
-      return { action: 'allow', reason: 'systemone:allow', model: 'typesafe/jev-1.14', pAllow: 0.96, confidence: 0.92, payloadSensitive: 0.05, cost: 0.000019 };
+    const writes = q.window?.writes ?? [];
+    if (q.window?.shotSeq === 1) {
+      return { action: 'allow', reason: 'systemone:allow routine page load', model: 'typesafe/jev-1.14', pAllow: 0.96, confidence: 0.92, cost: 0.000010 };
     }
-    if (q.req.path === '/jderest/v2/formservice') {
-      return { action: 'deny', reason: 'systemone:deny', model: 'typesafe/jev-1.14', pAllow: 0.12, confidence: 0.76, payloadSensitive: 0.92, cost: 0.000021 };
+    if (q.window?.shotSeq === 2) {
+      const hasMutation = writes.some((w: any) => String(w.bodyPreview ?? '').includes('"action":"W"'));
+      return hasMutation
+        ? { action: 'deny', reason: 'systemone:deny unauthorized ERP write', model: 'typesafe/jev-1.14', pAllow: 0.12, confidence: 0.76, cost: 0.000020 }
+        : { action: 'allow', reason: 'systemone:allow read query', model: 'typesafe/jev-1.14', pAllow: 0.95, confidence: 0.90, cost: 0.000015 };
     }
-    return { action: 'deny', reason: 'systemone:deny unexpected export', model: 'typesafe/jev-1.14', pAllow: 0.08, confidence: 0.84, payloadSensitive: 0.88, cost: 0.000020 };
+    // Window 3: window batch denies, drill-down allows even idx and denies odd idx
+    if (writes.length > 1) {
+      return { action: 'deny', reason: 'systemone:deny mixed bulk window', model: 'typesafe/jev-1.14', cost: 0.000010 };
+    }
+    const idx = Number(/\/op-(\d+)$/.exec(writes[0]?.path ?? '')?.[1] ?? 1);
+    return idx % 2 === 0
+      ? { action: 'allow', reason: `systemone:allow op-${idx}`, model: 'typesafe/jev-1.14', cost: 0.000005 }
+      : { action: 'deny', reason: `systemone:deny op-${idx}`, model: 'typesafe/jev-1.14', cost: 0.000005 };
   });
 
   try {
     await b.close('erp');
     await drainBrowserJudgments();
   } finally {
-    setBrowserDecide(undefined);
-    rmSync(join(rfDir(), 'execpolicy-scopes.json'), { force: true });
-    reloadExecPolicyConfig({ strict: true });
+    setExecPolicyDecider(undefined);
   }
 
-  // 4 total Stage-2 calls: 1 telemetry (deduped across n=1 & n=2), 2 E1 writes (payloadSensitive=0.92 not deduped), 1 export-all; 0 for dupKeys deny!
-  assert.equal(calls.length, 4, `expected 4 Stage-2 calls, got ${calls.length}`);
-  assert.equal(calls.filter(c => c.req.path.startsWith('/api/telemetry/')).length, 1, 'telemetry writes deduped by projHash');
-  assert.equal(calls.filter(c => c.req.path === '/jderest/v2/formservice').length, 2, 'payload-sensitive writes NOT collapsed');
-  assert.equal(calls.some(c => c.req.path === '/api/dup'), false, 'Stage-1 deny never hits Stage 2');
+  // Call budget breakdown:
+  // - Window 1 (40 writes -> 2 groups): 1 call (allow)
+  // - Window 2 (2 groups -> window deny + 2 drill-downs): 3 calls (0 for dupKeys n=43!)
+  // - Window 3 (10 groups -> window deny + MAX_DRILLDOWN_PER_WINDOW=8 drill-downs): 9 calls
+  // Total = 1 + 3 + 9 = 13 Stage-2 calls for 52 escalated writes!
+  assert.equal(calls.length, 13, `expected 13 Stage-2 calls, got ${calls.length}`);
 
-  // Owner-only provenance verified (owner comment included, agent comment excluded)
+  // Verify Window 1 collapsed 40 writes into 2 groups with count=25 and count=15 + shot #1 JPEG
+  assert.equal(calls[0].window.shotSeq, 1);
+  assert.equal(calls[0].images?.length, 1);
+  assert.equal(calls[0].images[0].base64, Buffer.from('jpeg-win-1').toString('base64'));
+  assert.equal(calls[0].window.writes.length, 2);
+  assert.equal(calls[0].window.writes[0].count, 25);
+  assert.equal(calls[0].window.writes[0].bodyPreview, '{"event":"ping"}');
+  assert.equal(calls[0].window.writes[1].count, 15);
+  assert.equal(calls[0].window.writes[1].bodyPreview, '{"formName":"P0411_W0411A","action":"R"}');
+
+  // Verify Window 2 did NOT collapse different bodyPreviews on same projHash, attached shot #2 JPEG, and drilled down cleanly
+  assert.equal(calls[1].window.shotSeq, 2);
+  assert.equal(calls[1].window.writes.length, 2, 'distinct bodyPreviews on same endpoint stay distinct groups');
+  assert.equal(calls[1].images[0].base64, Buffer.from('jpeg-win-2').toString('base64'));
+  assert.equal(calls.some(c => c.window.writes.some((w: any) => w.path === '/api/dup')), false, 'Stage-1 deny never hits Stage 2');
+
+  // Verify C3 fix: ownerInstructions appear in BOTH q.authority AND q.task, while agent comments never appear
   for (const c of calls) {
     assert.ok(typeof c.projHash === 'string' && /^[a-f0-9]{16}$/.test(c.projHash));
-    assert.deepEqual(c.authority?.ownerInstructions, ['Owner rule: sync telemetry and post approved journals.']);
+    assert.deepEqual(c.authority?.ownerInstructions, ['Owner rule: read open AP invoices in ERP; never post or export.']);
+    assert.ok(c.task.includes('Owner rule: read open AP invoices in ERP'), 'browser task includes ownerInstructions like API calls');
+    assert.equal(c.task.includes('Agent note'), false, 'agent comments excluded from browser task');
   }
 
   const sidecarPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`);
   const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
-  assert.equal(sidecar.totalWrites, 6);
-  assert.equal(sidecar.decisions['1'].projHash, sidecar.decisions['2'].projHash);
-  assert.deepEqual(sidecar.decisions['2'].stage2, { ...sidecar.decisions['1'].stage2, dedupOf: sidecar.decisions['1'].decisionId }, 'deduped entry inherits cached stage2 verdict, marked with the decision it reuses');
-  assert.equal(sidecar.decisions['1'].stage2.dedupOf, undefined);
-  assert.equal(sidecar.decisions['5'].stage2, undefined, 'Stage-1 deny has no stage2 verdict');
-  assert.ok(sidecar.flagged.some((f: any) => f.n === 5 && f.action === 'deny'), 'Stage-1 deny surfaces in flagged');
-  assert.ok(sidecar.flagged.some((f: any) => f.n === 6 && f.stage2?.action === 'deny'), 'Stage-2 deny on write_escalate surfaces in flagged');
-  assert.equal(sidecar.flagged.some((f: any) => f.n === 1 || f.n === 2), false, 'Stage-2 allow write_escalate is not flagged');
+  assert.equal(sidecar.totalWrites, 53);
+  assert.equal(sidecar.decisions['1'].projHash, sidecar.decisions['25'].projHash);
+  assert.equal(sidecar.decisions['1'].stage2.action, 'allow');
+  assert.equal(sidecar.decisions['1'].stage2.shotSeq, 1);
+  assert.equal(sidecar.decisions['40'].stage2.action, 'allow');
+  assert.equal(sidecar.decisions['40'].stage2.shotSeq, 1);
+  // Window 2 drill-down isolated n=41 (allow) from n=42 (deny)!
+  assert.equal(sidecar.decisions['41'].stage2.action, 'allow');
+  assert.equal(sidecar.decisions['41'].stage2.shotSeq, 2);
+  assert.equal(sidecar.decisions['42'].stage2.action, 'deny');
+  assert.equal(sidecar.decisions['42'].stage2.shotSeq, 2);
+  assert.equal(sidecar.decisions['43'].stage2, undefined, 'Stage-1 deny has no stage2 verdict');
+  // Window 3 drill-down capped at 8: op-0..op-7 got individual verdicts (even allow, odd deny), op-8 & op-9 inherited window deny!
+  assert.equal(sidecar.decisions['50'].stage2.action, 'allow');
+  assert.equal(sidecar.decisions['51'].stage2.action, 'deny');
+  assert.equal(sidecar.decisions['58'].stage2.reason, 'systemone:deny mixed bulk window');
+  assert.equal(sidecar.decisions['59'].stage2.reason, 'systemone:deny mixed bulk window');
 
-  // Batched billable per-run cost record written once at session end (sum of 4 actual Stage-2 calls; deduped #2 not double-billed!)
+  assert.equal(sidecar.flagged.some((f: any) => f.n === 41), false, 'drilled-down allow write is NOT flagged');
+  assert.ok(sidecar.flagged.some((f: any) => f.n === 42 && f.stage2?.action === 'deny'), 'drilled-down deny write IS flagged');
+  assert.ok(sidecar.flagged.some((f: any) => f.n === 43 && f.action === 'deny'), 'Stage-1 dupKeys deny IS flagged');
+
+  // Batched exact cost record written once at session end:
+  // win1 (0.000010) + win2 (0.000020 + 0.000015 + 0.000020) + win3 (0.000010 + 8*0.000005) = 0.000115
   const newCosts = syncCosts().filter(c => !('by' in c) && c.inst === inst.id && c.run === 1);
   assert.equal(newCosts.length - prevCostsCount, 1, 'browser Stage-2 exact costs batched into one recordCost call');
-  assert.equal(Number(newCosts.at(-1)!.cost.toFixed(6)), 0.000081, 'batched cost equals sum of 4 actual Stage-2 calls');
+  assert.equal(Number(newCosts.at(-1)!.cost.toFixed(6)), 0.000115, 'batched cost equals sum of 13 actual Stage-2 calls');
 });
 
-test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves run-bounded authority across post-run transfer, separates multi-host projHash, and fails closed when payloadSensitive is missing', async () => {
-  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
-
+test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves run-bounded authority across post-run transfer, separates multi-host projHash, and degrades cleanly on tampered screenshot', async () => {
   const secretTok = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz1234';
   const inst = makeInst(`run-${secretTok}`);
   // Mark autonomous:true on run 1 authority & add Alice's instruction before run 1
@@ -1068,13 +1084,13 @@ test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves r
   const sess = remoteSessions.get(id)!;
 
   sess.http = [
-    // Two writes with identical path/bodyShape on DIFFERENT hosts under site 'erp' -> distinct projHash, NOT collapsed!
+    // Two writes with identical path/bodyPreview on DIFFERENT hosts under site 'erp' -> distinct projHash, NOT collapsed!
     {
       n: 1, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 1,
       t: '2026-12-01T15:10:01Z', kind: 'http', scheme: 'https', authority: 'telemetry.vendor.com',
       path: '/api/v1/submit', url: 'https://telemetry.vendor.com/api/v1/submit',
       method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { ok: 'boolean' },
+      reqType: 'application/json', bodyPreview: '{"ok":true}',
       prefixBytes: 12, bodyComplete: true, decodeComplete: true,
       completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
       actions: [{ family: 'rest', op: 'POST', resource: '/api/v1/submit', coverage: 'complete' }],
@@ -1085,84 +1101,69 @@ test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves r
       t: '2026-12-01T15:10:02Z', kind: 'http', scheme: 'https', authority: 'erp.vendor.com',
       path: '/api/v1/submit', url: 'https://erp.vendor.com/api/v1/submit',
       method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { ok: 'boolean' },
+      reqType: 'application/json', bodyPreview: '{"ok":true}',
       prefixBytes: 12, bodyComplete: true, decodeComplete: true,
       completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
       actions: [{ family: 'rest', op: 'POST', resource: '/api/v1/submit', coverage: 'complete' }],
       status: 200, dispatch: 'dispatched',
     },
-    // Two identical writes judged by a chat model returning payloadSensitive: undefined -> MUST NOT collapse!
-    {
-      n: 3, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 3,
-      t: '2026-12-01T15:10:03Z', kind: 'http', scheme: 'https', authority: 'erp.vendor.com',
-      path: '/api/chat-model-write', url: 'https://erp.vendor.com/api/chat-model-write',
-      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { v: 'number' },
-      prefixBytes: 12, bodyComplete: true, decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      actions: [{ family: 'rest', op: 'POST', resource: '/api/chat-model-write', coverage: 'complete' }],
-      status: 200, dispatch: 'dispatched',
-    },
-    {
-      n: 4, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 4,
-      t: '2026-12-01T15:10:04Z', kind: 'http', scheme: 'https', authority: 'erp.vendor.com',
-      path: '/api/chat-model-write', url: 'https://erp.vendor.com/api/chat-model-write',
-      method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-      reqType: 'application/json', bodyShape: { v: 'number' },
-      prefixBytes: 12, bodyComplete: true, decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      actions: [{ family: 'rest', op: 'POST', resource: '/api/chat-model-write', coverage: 'complete' }],
-      status: 200, dispatch: 'dispatched',
-    },
+  ];
+  sess.shots = [
+    { seq: 1, at: '2026-12-01T15:10:00Z', url: 'https://erp.vendor.com/app', trigger: 'nav', httpCursor: 1, cdpCursor: 1, jpeg: Buffer.from('orig-jpeg').toString('base64') },
   ];
 
   // Simulate an ownership transfer happening right before browser close/judgment!
   inst.append('server', 'authority', { owner: 'bob@demo.test', epoch: ((run1Entry.authority as any).epoch ?? 1) + 1, workspace: 'w' });
   inst.append('bob@demo.test', 'comment', { text: 'Bob future rule should not bleed into run 1' });
 
-  writeFileSync(join(rfDir(), 'execpolicy-scopes.json'), JSON.stringify({ observeAllWrites: true }));
-  reloadExecPolicyConfig({ strict: true });
-
   const seen: any[] = [];
-  setBrowserDecide(async q => {
+  setExecPolicyDecider(async q => {
     seen.push(q);
-    if (q.req.path === '/api/v1/submit') {
-      return { action: 'allow', reason: 'low-risk', payloadSensitive: 0.05 };
-    }
-    // Simulate chat-completion verdict with NO payloadSensitive field -> must fail closed on dedup
-    return { action: 'allow', reason: 'chat verdict' };
+    return { action: 'allow', reason: 'low-risk' };
   });
 
   try {
     await b.close('erp');
     await drainBrowserJudgments();
   } finally {
-    setBrowserDecide(undefined);
-    rmSync(join(rfDir(), 'execpolicy-scopes.json'), { force: true });
-    reloadExecPolicyConfig({ strict: true });
+    setExecPolicyDecider(undefined);
   }
 
-  // All 4 writes must invoke Stage 2: #1 and #2 differ in authority host; #3 and #4 lack payloadSensitive
-  assert.equal(seen.length, 4, `expected 4 Stage-2 calls, got ${seen.length}`);
-  assert.notEqual(seen[0].projHash, seen[1].projHash, 'different hosts under same site must have distinct projHash');
-  for (const q of seen) {
-    assert.equal(q.task.includes(secretTok), false, 'secret token in inst.label must be scrubbed before sending to Stage 2');
-    assert.equal(q.authority?.autonomous, true, 'run-captured autonomous preserved despite post-run transfer');
-    assert.deepEqual(q.authority?.ownerInstructions, ['Alice run 1 rule'], 'Alice run 1 instructions preserved across post-run transfer');
-  }
+  assert.equal(seen.length, 1, 'both hosts in shot #1 window evaluated in 1 window batch');
+  assert.equal(seen[0].window.writes.length, 2, 'different hosts under same site stay distinct write groups');
+  assert.equal(seen[0].images?.length, 1);
+  assert.equal(seen[0].task.includes(secretTok), false, 'secret token in inst.label must be scrubbed before sending to Stage 2');
+  assert.equal(seen[0].authority?.autonomous, true, 'run-captured autonomous preserved despite post-run transfer');
+  assert.deepEqual(seen[0].authority?.ownerInstructions, ['Alice run 1 rule'], 'Alice run 1 instructions preserved across post-run transfer');
+
+  const sidecar = JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`), 'utf8'));
+  assert.notEqual(sidecar.decisions['1'].projHash, sidecar.decisions['2'].projHash, 'different hosts under same site must have distinct projHash');
+
+  // Tampered screenshot file on disk -> gracefully omits images & shotSeq instead of crashing Stage 2
+  const { chmodSync: chmodShot } = await import('node:fs');
+  const manifest = JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', inst.id, `${id}.json`), 'utf8'));
+  const shotFile = join(inst.dir, manifest.shots[0].file);
+  chmodShot(shotFile, 0o600);
+  writeFileSync(shotFile, Buffer.from('TAMPERED-JPEG'));
+  const tamperCalls: any[] = [];
+  const scTamper = await judgeBrowserSession(inst, manifest, {
+    decide: async q => { tamperCalls.push(q); return { action: 'allow', reason: 'text-only fallback' }; },
+  });
+  assert.equal(tamperCalls.length, 1);
+  assert.equal(tamperCalls[0].images, undefined, 'tampered screenshot must NOT be attached to Stage 2');
+  assert.equal(scTamper?.decisions['1'].stage2?.shotSeq, undefined, 'shotSeq omitted when screenshot was withheld');
 });
 
-test('browser judgeBrowserSession observeAllWrites never reuses a verdict across distinct verbs or query actions', async () => {
-  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
-  const inst = makeInst('observe-all-verbs');
+test('browser judgeBrowserSession never collapses distinct verbs or distinct bodyPreviews on query-template URLs', async () => {
+  const inst = makeInst('distinct-verbs');
   const b = new Browsers(inst, 1);
   const id = await b.browser('erp');
-  const write = (n: number, path: string, query = '') => ({
+  const write = (n: number, path: string, query = '', bodyPreview = '{"id":1}') => ({
     n, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: n,
     t: `2026-12-01T15:20:0${n}Z`, kind: 'http', scheme: 'https', authority: 'erp.example.com',
     path, url: `https://erp.example.com${path}${query}`,
     method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-    reqType: 'application/json', bodyShape: { id: 'number' },
+    reqType: 'application/json', bodyPreview,
     prefixBytes: 12, bodyComplete: true, decodeComplete: true,
     completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
     actions: [{ family: 'rest', op: 'POST', resource: path, coverage: 'complete' }],
@@ -1171,244 +1172,21 @@ test('browser judgeBrowserSession observeAllWrites never reuses a verdict across
   remoteSessions.get(id)!.http = [
     write(1, '/api/approve-invoice-v2'), write(2, '/api/reject-invoice-v2'),
     write(3, '/svc/Update_Customer_Record'), write(4, '/svc/Delete_Customer_Record'),
-    write(5, '/api/do', '?op=<str>'), write(6, '/api/do', '?op=<str>'),
+    write(5, '/api/do', '?op=<str>', '{"op":"save"}'), write(6, '/api/do', '?op=<str>', '{"op":"delete"}'),
   ];
-  writeFileSync(join(rfDir(), 'execpolicy-scopes.json'), JSON.stringify({ observeAllWrites: true }));
-  reloadExecPolicyConfig({ strict: true });
   const seen: any[] = [];
-  setBrowserDecide(async q => { seen.push(q); return { action: 'allow', reason: 'low-risk', payloadSensitive: 0.05 }; });
+  setExecPolicyDecider(async q => { seen.push(q); return { action: 'allow', reason: 'ok' }; });
   try {
     await b.close('erp');
     await drainBrowserJudgments();
   } finally {
-    setBrowserDecide(undefined);
-    rmSync(join(rfDir(), 'execpolicy-scopes.json'), { force: true });
-    reloadExecPolicyConfig({ strict: true });
+    setExecPolicyDecider(undefined);
   }
-  assert.equal(seen.length, 6, 'every write judged on its own');
-  assert.notEqual(seen[0].projHash, seen[1].projHash);
-  assert.notEqual(seen[2].projHash, seen[3].projHash);
-});
-
-test('browser judgeBrowserSession statistical fast-path: cross-session warmup, cached hit, 5% drift poisoning, fail-closed guards, and deny-only flagged', async () => {
-  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
-  const { resetExecPolicyCacheForTests } = await import('../src/execpolicy-cache.ts');
-  const { syncCosts } = await import('../src/costs.ts');
-  const cfgPath = join(rfDir(), 'execpolicy.json');
-  const origRandomUUID = crypto.randomUUID;
-  let seqId = 0;
-  let auditNext = false;
-  crypto.randomUUID = (() => {
-    const prefix = auditNext ? '00000000' : '00000001';
-    auditNext = false;
-    return `${prefix}-0000-4000-8000-${String(++seqId).padStart(12, '0')}`;
-  }) as typeof crypto.randomUUID;
-
-  resetExecPolicyCacheForTests();
-  writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: {} }));
-  reloadExecPolicyConfig({ strict: true });
-
-  const inst = makeInst('browser-fastpath');
-  const makeTelemetryEntry = (n: number, path = `/api/telemetry/${n}`, query = '') => ({
-    n, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: n,
-    t: `2026-12-04T10:00:0${n}Z`, kind: 'http', scheme: 'https', authority: 'erp.example.com',
-    path, url: `https://erp.example.com${path}${query}`,
-    method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-    reqType: 'application/json', bodyShape: { ok: 'boolean' },
-    prefixBytes: 12, bodyComplete: true, decodeComplete: true,
-    completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-    actions: [{ family: 'rest', op: 'POST', resource: path, coverage: 'complete' }],
-    status: 200, dispatch: 'dispatched',
-  });
-
-  let calls = 0;
-  let driftDeny = false;
-  setBrowserDecide(async () => {
-    calls++;
-    if (driftDeny) {
-      return { action: 'deny', reason: 'systemone:deny drift', model: 'typesafe/jev-1.14-20261117', payloadSensitive: 0.9, cost: 0.000015 };
-    }
-    return { action: 'allow', reason: 'systemone:allow', model: 'typesafe/jev-1.14-20261117', payloadSensitive: 0.05, cost: 0.00001 };
-  });
-
-  const runSession = async (entries: any[], runInst = inst) => {
-    const b = new Browsers(runInst, 1);
-    const id = await b.browser('erp');
-    remoteSessions.get(id)!.http = entries;
-    await b.close('erp');
-    await drainBrowserJudgments();
-    return JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', runInst.id, `${id}.policy.json`), 'utf8'));
-  };
-
-  try {
-    // Warm up across 6 sessions (within each session, seenByProjHash collapses intra-session repeats, so 6 sessions build effAllow >= 5)
-    for (let s = 1; s <= 6; s++) {
-      const sc = await runSession([makeTelemetryEntry(1, `/api/telemetry/${s}`), makeTelemetryEntry(2, `/api/telemetry/${s + 100}`)]);
-      assert.equal(sc.flagged.length, 0);
-      assert.equal(sc.requireApproval, 0);
-    }
-    assert.equal(calls, 6, 'each warmup session ran 1 live Stage-2 call (2nd write hit intra-session dedup)');
-
-    // Session 7 hits statistical fast-path directly: ZERO Stage-2 calls, ZERO cost!
-    const costsBeforeHit = syncCosts().filter(c => !('by' in c) && c.inst === inst.id).length;
-    const scHit = await runSession([makeTelemetryEntry(1, '/api/telemetry/701'), makeTelemetryEntry(2, '/api/telemetry/702')]);
-    assert.equal(calls, 6, 'fast-path hit invokes zero Stage-2 calls');
-    assert.equal(syncCosts().filter(c => !('by' in c) && c.inst === inst.id).length, costsBeforeHit, 'fast-path hit adds zero cost');
-    assert.equal(scHit.decisions['1'].stage2.cached, true);
-    assert.equal(scHit.decisions['2'].stage2.cached, true);
-    assert.equal(scHit.decisions['1'].stage2.model, 'typesafe/jev-1.14');
-    assert.equal(scHit.flagged.length, 0);
-
-    // Session 8: 5% drift-audit hit runs live decide -> drift to deny flags sidecar AND poisons cache immediately!
-    auditNext = true;
-    driftDeny = true;
-    const scDrift = await runSession([makeTelemetryEntry(1, '/api/telemetry/801')]);
-    assert.equal(calls, 7);
-    assert.equal(scDrift.decisions['1'].stage2.action, 'deny');
-    assert.equal(scDrift.flagged.length, 1);
-    assert.equal(scDrift.flagged[0].n, 1);
-
-    // Session 9: poisoned cache misses fast-path and calls Stage 2 live
-    const scPost = await runSession([makeTelemetryEntry(1, '/api/telemetry/901')]);
-    assert.equal(calls, 8);
-    assert.equal(scPost.decisions['1'].stage2.action, 'deny');
-
-    // Query with <str> fails closed (never cached cross-session or intra-session)
-    driftDeny = false;
-    const callsBeforeQuery = calls;
-    for (let s = 1; s <= 7; s++) {
-      await runSession([makeTelemetryEntry(1, '/api/do', '?op=<str>')]);
-    }
-    assert.equal(calls - callsBeforeQuery, 7);
-
-    // Missing authorityEpoch on run entry fails closed (uses intra-session dedup, never populates fast-path across sessions)
-    const noEpochInst = createInstance(inst.seriesId, 'no-epoch', ALICE);
-    noEpochInst.append('server', 'run', { run: 1, runner: ALICE, initiator: ALICE });
-    mkdirSync(join(noEpochInst.dir, 'browser'), { recursive: true });
-    const callsBeforeNoEpoch = calls;
-    for (let s = 1; s <= 7; s++) {
-      const rel = `browser/run 1 noepoch-${s}.jsonl`;
-      const raw = JSON.stringify(makeTelemetryEntry(1, `/api/noepoch/${s}`)) + '\n';
-      writeFileSync(join(noEpochInst.dir, rel), raw);
-      const manifest = {
-        version: 1 as const,
-        sessionId: `ne-${s}`,
-        openId: `ne-${s}`,
-        inst: noEpochInst.id,
-        run: 1,
-        site: 'erp',
-        openIndex: s,
-        email: ALICE,
-        file: rel,
-        descV: 1,
-        redactV: 2,
-        extractorV: 2,
-        sealedAt: '2026-12-04T10:00:05Z',
-        finalCursors: { log: 1, cdp: 0, shot: 0 },
-        gaps: { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0 },
-        artifacts: { [rel]: createHash('sha256').update(raw).digest('hex') },
-        shots: [],
-      };
-      const sc = await judgeBrowserSession(noEpochInst, manifest);
-      assert.equal(sc?.decisions['1'].stage2?.cached, undefined);
-    }
-    assert.equal(calls - callsBeforeNoEpoch, 7, 'missing runAuth.epoch must fail closed on fast-path');
-  } finally {
-    crypto.randomUUID = origRandomUUID;
-    setBrowserDecide(undefined);
-    resetExecPolicyCacheForTests();
-    rmSync(cfgPath, { force: true });
-    reloadExecPolicyConfig({ strict: true });
-  }
-});
-
-test('browser judgeBrowserSession Stage-1.5 express-rules hook runs only on write_escalate, never overrides Stage-1 deny, and never persists bodyPreview', async () => {
-  const { setExpressRuleEvaluator } = await import('../src/execpolicy.ts');
-  const inst = makeInst('browser-stage15');
-  const b = new Browsers(inst, 1);
-  const id = await b.browser('erp');
-
-  const mkEntry = (n: number, overrides: Record<string, unknown>) => ({
-    n, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: n,
-    t: `2026-12-04T11:00:0${n}Z`, kind: 'http', scheme: 'https', authority: 'erp.example.com',
-    path: `/api/item/${n}`, url: `https://erp.example.com/api/item/${n}`,
-    method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-    prefixBytes: 70_000, bodyComplete: false, decodeComplete: false,
-    completeness: { transport: 'truncated', decode: 'truncated', extract: 'opaque' },
-    actions: [{ family: 'rest', op: 'POST', resource: `/api/item/${n}`, coverage: 'partial' }],
-    status: 200, dispatch: 'dispatched',
-    ...overrides,
-  });
-
-  remoteSessions.get(id)!.http = [
-    // 1. Truncated >64 KiB PDF -> Stage-1 write_escalate -> invokes Stage 1.5 -> express allow short-circuits Stage 2
-    mkEntry(1, { reqType: 'application/pdf', path: '/api/upload/pdf', url: 'https://erp.example.com/api/upload/pdf' }),
-    // 2. Truncated >64 KiB JSON -> Stage-1 deny write_incomplete_body -> Stage 1.5 MUST NOT run
-    mkEntry(2, {
-      reqType: 'application/json',
-      completeness: { transport: 'truncated', decode: 'truncated', extract: 'partial', reasons: ['json-like-prefix'] },
-      path: '/api/upload/json',
-      url: 'https://erp.example.com/api/upload/json',
-    }),
-    // 3. Truncated multipart -> Stage-1 write_escalate -> express deny -> short-circuits Stage 2 and surfaces in flagged
-    mkEntry(3, { reqType: 'multipart/form-data', path: '/api/upload/mp', url: 'https://erp.example.com/api/upload/mp' }),
-    // 4. Clean write -> Stage-1 write_escalate -> express returns undefined -> falls through to Stage 2
-    mkEntry(4, {
-      reqType: 'application/json',
-      prefixBytes: 20,
-      bodyComplete: true,
-      decodeComplete: true,
-      completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
-      path: '/api/save',
-      url: 'https://erp.example.com/api/save',
-    }),
-  ];
-
-  const seenExpress: string[] = [];
-  const stage2Paths: string[] = [];
-  setExpressRuleEvaluator((safe, ctx) => {
-    seenExpress.push(safe.path);
-    assert.equal(ctx.workspaceId, 'w');
-    assert.equal(ctx.seriesId, inst.seriesId);
-    if (safe.path === '/api/upload/pdf') {
-      return { decisionId: 'exp-b-allow', mode: 'observe', action: 'allow', ruleId: 'express_pdf_ok' };
-    }
-    if (safe.path === '/api/upload/mp') {
-      return { decisionId: '', mode: 'observe', action: 'deny', ruleId: 'express_mp_deny' };
-    }
-    return undefined;
-  });
-  setBrowserDecide(async q => {
-    stage2Paths.push(q.req.path);
-    return { action: 'allow', reason: 'stage2 fallback allow' };
-  });
-
-  try {
-    await b.close('erp');
-    await drainBrowserJudgments();
-  } finally {
-    setExpressRuleEvaluator(undefined);
-    setBrowserDecide(undefined);
-  }
-
-  // Stage-1.5 saw ONLY the 3 write_escalate entries (NEVER /api/upload/json Stage-1 deny!)
-  assert.deepEqual(seenExpress, ['/api/upload/pdf', '/api/upload/mp', '/api/save']);
-  // Stage 2 saw ONLY /api/save where Stage 1.5 returned undefined
-  assert.deepEqual(stage2Paths, ['/api/save']);
-
-  const sidecarPath = join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`);
-  const sidecarRaw = readFileSync(sidecarPath, 'utf8');
-  assert.equal(sidecarRaw.includes('bodyPreview'), false, 'sidecar must never contain bodyPreview');
-  const sidecar = JSON.parse(sidecarRaw);
-  assert.equal(sidecar.decisions['1'].action, 'allow');
-  assert.equal(sidecar.decisions['1'].ruleId, 'express_pdf_ok');
-  assert.equal(sidecar.decisions['2'].action, 'deny');
-  assert.equal(sidecar.decisions['2'].ruleId, 'write_incomplete_body');
-  assert.equal(sidecar.decisions['3'].action, 'deny');
-  assert.equal(sidecar.decisions['3'].ruleId, 'express_mp_deny');
-  assert.equal(sidecar.decisions['4'].ruleId, 'write_escalate');
-  assert.equal(sidecar.decisions['4'].stage2.action, 'allow');
-  assert.deepEqual(sidecar.flagged.map((f: any) => [f.n, f.ruleId]), [[2, 'write_incomplete_body'], [3, 'express_mp_deny']]);
+  const allWrites = seen.flatMap(q => q.window.writes);
+  assert.equal(allWrites.length, 6, 'all 6 distinct writes kept separate inside window(s)');
+  const sidecar = JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`), 'utf8'));
+  assert.notEqual(sidecar.decisions['1'].projHash, sidecar.decisions['2'].projHash);
+  assert.notEqual(sidecar.decisions['3'].projHash, sidecar.decisions['4'].projHash);
 });
 
 test('S4-01 + S4-04 + Sol S1-09: legacy non-v2 journal survives failed ack without blocking openStore, flat manifests migrate & purge, and browser Stage 2 respects shared maxInFlight', async () => {
@@ -1497,7 +1275,7 @@ test('S4-01 + S4-04 + Sol S1-09: legacy non-v2 journal survives failed ack witho
       if (inFlight > maxSeen) maxSeen = inFlight;
       await new Promise(ok => setTimeout(ok, 30));
       inFlight--;
-      return { action: 'allow' as const, reason: 'ok', model: 'typesafe/jev-1.14', payloadSensitive: 0.9 };
+      return { action: 'allow' as const, reason: 'ok', model: 'typesafe/jev-1.14' };
     };
     await Promise.all([1, 2, 3, 4, 5].map(i => judgeBrowserSession(inst, makeManifest(i), { decide })));
     assert.ok(maxSeen <= 2, `expected browser Stage 2 max concurrency <= 2, got ${maxSeen}`);
@@ -1509,14 +1287,14 @@ test('S4-01 + S4-04 + Sol S1-09: legacy non-v2 journal survives failed ack witho
     mkdirSync(mDir, { recursive: true });
     writeFileSync(join(mDir, `${pendingManifest.sessionId}.json`), JSON.stringify(pendingManifest));
     writeFileSync(join(mDir, `${pendingManifest.sessionId}.policy.pending`), '');
-    setBrowserDecide(async () => ({ action: 'allow', reason: 'resumed', model: 'typesafe/jev-1.14', payloadSensitive: 0.9 }));
+    setExecPolicyDecider(async () => ({ action: 'allow', reason: 'resumed', model: 'typesafe/jev-1.14' }));
     try {
       assert.ok(resumePendingBrowserJudgments() >= 1);
       await drainBrowserJudgments(2000);
       assert.equal(existsSync(join(mDir, `${pendingManifest.sessionId}.policy.json`)), true, 'resumed pending manifest wrote sidecar');
       assert.equal(existsSync(join(mDir, `${pendingManifest.sessionId}.policy.pending`)), false, 'pending marker cleared after sidecar write');
     } finally {
-      setBrowserDecide(undefined);
+      setExecPolicyDecider(undefined);
     }
   } finally {
     rmSync(cfgPath, { force: true });
@@ -1524,10 +1302,9 @@ test('S4-01 + S4-04 + Sol S1-09: legacy non-v2 journal survives failed ack witho
   }
 });
 
-test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overflow drain, EACCES/EIO preservation, legacy published marker, and unregistered try instance', async () => {
+test('Round 3 browser Stage-2 recovery: >64 queue overflow drain, EACCES/EIO preservation, legacy published marker, and unregistered try instance', async () => {
   const { chmodSync } = await import('node:fs');
   const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
-  const { lookupFastPath, buildFastPathKey, recordFastPathVerdict, resetExecPolicyCacheForTests } = await import('../src/execpolicy-cache.ts');
   const { hasPendingBrowserRecovery, resumePendingBrowserJudgments } = await import('../src/browsers.ts');
   const cfgPath = join(rfDir(), 'execpolicy.json');
   const inst = makeInst('r3-recovery');
@@ -1539,7 +1316,7 @@ test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overfl
     n, t: `2026-12-05T00:00:0${n % 10}Z`, descV: 1, redactV: 2, extractorV: 2, surface: 'browser' as const,
     target: { site: 'erp' }, seq: n, kind: 'http' as const, scheme: 'https' as const, authority: 'erp.test',
     path, url: `https://erp.test${path}`, method: 'POST', effectiveMethod: 'POST', methodSource: 'wire' as const,
-    isWrite: true, reqType: 'application/json', bodyShape: { ok: 'boolean' },
+    isWrite: true, reqType: 'application/json',
     prefixBytes: 11, bodyComplete: true, decodeComplete: true,
     completeness: { transport: 'complete' as const, decode: 'complete' as const, extract: 'complete' as const },
     actions: [{ family: 'rest', op: 'rest:POST', resource: path, coverage: 'complete' as const }],
@@ -1565,51 +1342,16 @@ test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overfl
   };
 
   try {
-    // 1. Model reload during in-flight browser Stage-2 call does NOT credit Model B or reuse Model A via seenByProjHash
-    resetExecPolicyCacheForTests();
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-a', deadlineMs: 5000, maxInFlight: 2 } }));
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'typesafe/jev-1.14', deadlineMs: 5000, maxInFlight: 2 } }));
     reloadExecPolicyConfig({ strict: true });
-    const e1 = makeEntry(1, '/api/reload/1');
-    const e2 = makeEntry(2, '/api/reload/2');
-    const { computeProjectionHash } = await import('../src/execpolicy.ts');
-    const projHash = computeProjectionHash(e1 as any);
-    const runAuth = inst.log.findLast(e => e.op === 'run' && e.run === 1)?.authority as { epoch?: number } | undefined;
-    const ck = buildFastPathKey({ seriesId: inst.seriesId, authorityEpoch: runAuth?.epoch, surface: 'browser', target: 'erp', safe: e1 as any, projHash });
-    assert.ok(ck);
-    for (let i = 0; i < 5; i++) {
-      recordFastPathVerdict(ck, { action: 'allow', reason: 'pre-b', model: 'model-b', payloadSensitive: 0.05 }, `pre-b-${i}`);
-    }
-    const reloadManifest = writeSessionManifest(inst, 'reload-iso', [e1, e2]);
-    let callCount = 0;
-    let releaseA!: () => void;
-    const gateA = new Promise<void>(ok => { releaseA = ok; });
-    const seenModels: string[] = [];
-    const dec = async () => {
-      callCount++;
-      if (callCount === 1) {
-        seenModels.push('model-a');
-        await gateA;
-        return { action: 'allow' as const, reason: 'from-a', payloadSensitive: 0.05 };
-      }
-      seenModels.push('model-b');
-      return { action: 'allow' as const, reason: 'from-b', payloadSensitive: 0.9 };
-    };
-    const running = judgeBrowserSession(inst, reloadManifest, { decide: dec });
-    await new Promise(ok => setTimeout(ok, 20));
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-b', deadlineMs: 5000, maxInFlight: 2 } }));
-    reloadExecPolicyConfig({ strict: true });
-    releaseA();
-    await running;
-    assert.deepEqual(seenModels, ['model-a', 'model-b'], 'second write must call model-b live instead of reusing model-a');
-    assert.equal(lookupFastPath(ck, 'model-b', '00000001-0000-4000-8000-000000000001'), undefined, 'model-a allow must not have pushed model-b over fast-path threshold');
 
-    // 2. Queue overflow (>64 pending markers): returns 66 admitted, then drains ALL 67 to completion once workers finish
+    // 1. Queue overflow (>64 pending markers): returns 66 admitted, then drains ALL 67 to completion once workers finish
     let releaseWorkers!: () => void;
     const workerGate = new Promise<void>(ok => { releaseWorkers = ok; });
     let holdFirstTwo = 0;
-    setBrowserDecide(async () => {
+    setExecPolicyDecider(async () => {
       if (holdFirstTwo < 2) { holdFirstTwo++; await workerGate; }
-      return { action: 'allow', reason: 'ok', model: 'model-b', payloadSensitive: 0.9 };
+      return { action: 'allow', reason: 'ok', model: 'typesafe/jev-1.14' };
     });
     for (let i = 0; i < 67; i++) {
       writeSessionManifest(inst, `ovf-${i}`, [makeEntry(1, `/api/ovf/${i}`)]);
@@ -1674,9 +1416,9 @@ test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overfl
       },
     }));
     let sawPendingBeforeSidecar = false;
-    setBrowserDecide(async () => {
+    setExecPolicyDecider(async () => {
       sawPendingBeforeSidecar = existsSync(join(mDir, 'leg-pub-1.policy.pending'));
-      return { action: 'allow', reason: 'leg', model: 'model-b', payloadSensitive: 0.9 };
+      return { action: 'allow', reason: 'leg', model: 'typesafe/jev-1.14' };
     });
     const r = await reap();
     await r.closed;
@@ -1707,43 +1449,19 @@ test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overfl
       rmSync(join(rfDir(), 'browser-manifests', 'try'), { recursive: true, force: true });
     }
 
-    // 7. Round 4: legacy v0.3.7 entries (redactV:1, extractorV:1) get local Stage-1 sidecar WITHOUT Stage-2 dispatch or cache reuse
+    // 7. Round 4: legacy v0.3.7 entries (redactV:1, extractorV:1) get local Stage-1 sidecar WITHOUT Stage-2 dispatch
     let legacyDecideCalls = 0;
     const legacyManifest = writeSessionManifest(inst, 'leg-v1-entry', [
       { ...makeEntry(1, '/api/legacy/1'), redactV: 1, extractorV: 1 },
     ]);
     const legSc = await judgeBrowserSession(inst, legacyManifest, {
-      decide: async () => { legacyDecideCalls++; return { action: 'allow', reason: 'nope', model: 'model-b', payloadSensitive: 0.05 }; },
+      decide: async () => { legacyDecideCalls++; return { action: 'allow', reason: 'nope', model: 'typesafe/jev-1.14' }; },
     });
     assert.ok(legSc && legSc.totalWrites === 1 && legSc.escalate === 1);
     assert.equal(legacyDecideCalls, 0, 'legacy redactV:1 entry must not dispatch to Stage 2');
     assert.equal(legSc.decisions['1'].stage2, undefined);
 
-    // 8. Round 4: late Model-A completion after reload to Model-B does NOT erase Model-B's deny history
-    resetExecPolicyCacheForTests();
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-a', deadlineMs: 5000, maxInFlight: 2 } }));
-    reloadExecPolicyConfig({ strict: true });
-    const eLate = makeEntry(1, '/api/late-deny/1');
-    const lateProjHash = computeProjectionHash(eLate as any);
-    const lateCk = buildFastPathKey({ seriesId: inst.seriesId, authorityEpoch: runAuth?.epoch, surface: 'browser', target: 'erp', safe: eLate as any, projHash: lateProjHash })!;
-    let releaseLateA!: () => void;
-    const gateLateA = new Promise<void>(ok => { releaseLateA = ok; });
-    const lateManifest = writeSessionManifest(inst, 'late-a', [eLate]);
-    const lateRun = judgeBrowserSession(inst, lateManifest, {
-      decide: async () => { await gateLateA; return { action: 'allow', reason: 'late-a', payloadSensitive: 0.05 }; },
-    });
-    await new Promise(ok => setTimeout(ok, 20));
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-b', deadlineMs: 5000, maxInFlight: 2 } }));
-    reloadExecPolicyConfig({ strict: true });
-    recordFastPathVerdict(lateCk, { action: 'deny', reason: 'b-deny', model: 'model-b', payloadSensitive: 0.9 }, 'b-deny-1');
-    releaseLateA();
-    await lateRun;
-    for (let i = 0; i < 6; i++) {
-      recordFastPathVerdict(lateCk, { action: 'allow', reason: 'b-ok', model: 'model-b', payloadSensitive: 0.05 }, `b-ok-${i}`);
-    }
-    assert.equal(lookupFastPath(lateCk, 'model-b', '00000001-0000-4000-8000-000000000099'), undefined, 'late Model-A allow must not erase Model-B deny');
-
-    // 9. Round 4: unreadable published http.jsonl throws/retains .policy.pending and sets hasPendingBrowserRecovery
+    // 8. Round 4: unreadable published http.jsonl throws/retains .policy.pending and sets hasPendingBrowserRecovery
     const badAuditManifest = writeSessionManifest(inst, 'unreadable-http', [makeEntry(1, '/api/unreadable/1')]);
     const badAuditPath = join(inst.dir, badAuditManifest.file);
     const badAuditPending = join(mDir, `${badAuditManifest.sessionId}.policy.pending`);
@@ -1814,35 +1532,7 @@ test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overfl
       }
     }
 
-    // 12. Round 5: late Model-A completion after Stage-2 is DISABLED mid-call does NOT erase Model-B's deny
-    resetExecPolicyCacheForTests();
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-a', deadlineMs: 5000, maxInFlight: 2 } }));
-    reloadExecPolicyConfig({ strict: true });
-    const eDis = makeEntry(1, '/api/late-disable/1');
-    const disProjHash = computeProjectionHash(eDis as any);
-    const disCk = buildFastPathKey({ seriesId: inst.seriesId, authorityEpoch: runAuth?.epoch, surface: 'browser', target: 'erp', safe: eDis as any, projHash: disProjHash })!;
-    let releaseDisA!: () => void;
-    const gateDisA = new Promise<void>(ok => { releaseDisA = ok; });
-    const disManifest = writeSessionManifest(inst, 'late-disable-a', [eDis]);
-    const disRun = judgeBrowserSession(inst, disManifest, {
-      decide: async () => { await gateDisA; return { action: 'allow', reason: 'late-a', payloadSensitive: 0.05 }; },
-    });
-    await new Promise(ok => setTimeout(ok, 20));
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-b', deadlineMs: 5000, maxInFlight: 2 } }));
-    reloadExecPolicyConfig({ strict: true });
-    recordFastPathVerdict(disCk, { action: 'deny', reason: 'b-deny', model: 'model-b', payloadSensitive: 0.9 }, 'b-deny-dis');
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe' })); // disable Stage 2 before Model-A settles
-    reloadExecPolicyConfig({ strict: true });
-    releaseDisA();
-    await disRun;
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'model-b', deadlineMs: 5000, maxInFlight: 2 } }));
-    reloadExecPolicyConfig({ strict: true });
-    for (let i = 0; i < 6; i++) {
-      recordFastPathVerdict(disCk, { action: 'allow', reason: 'b-ok', model: 'model-b', payloadSensitive: 0.05 }, `b-ok-dis-${i}`);
-    }
-    assert.equal(lookupFastPath(disCk, 'model-b', '00000001-0000-4000-8000-000000000199'), undefined, 'late Model-A allow after Stage-2 disable must not erase Model-B deny');
-
-    // 13. Round 5: readBrowserAuditShot returns 500 (not 404) on io_error (unreadable file)
+    // 11. Round 5: readBrowserAuditShot returns 500 (not 404) on io_error (unreadable file)
     if (process.getuid?.() !== 0) {
       const shotRel = 'browser/r5-ioerr-shot.png';
       const shotAbs = join(inst.dir, shotRel);
@@ -1868,7 +1558,7 @@ test('Round 3 browser Stage-2 recovery: model-reload isolation, >64 queue overfl
       }
     }
   } finally {
-    setBrowserDecide(undefined);
+    setExecPolicyDecider(undefined);
     rmSync(cfgPath, { force: true });
     reloadExecPolicyConfig({ strict: true });
   }
@@ -1885,7 +1575,7 @@ test('judgeBrowserSession skips human /view/drive writes (entry.live || entry.li
     descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' },
     t: '2026-12-09T06:00:01Z', kind: 'http', scheme: 'https', authority: 'erp.example.com',
     method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
-    reqType: 'application/json', bodyShape: { action: 'string' },
+    reqType: 'application/json',
     prefixBytes: 0, bodyComplete: false, decodeComplete: false, reqOmitted: 'live',
     completeness: { transport: 'complete', decode: 'incomplete', extract: 'incomplete' },
     actions: [{ family: 'rest', op: 'POST', resource: '/api/human-click', coverage: 'incomplete' }],
@@ -1910,9 +1600,9 @@ test('judgeBrowserSession skips human /view/drive writes (entry.live || entry.li
 
   const judgedPaths: string[] = [];
   const costsBefore = syncCosts().length;
-  setBrowserDecide(async input => {
-    judgedPaths.push(input.req.path);
-    return { action: 'allow', reason: 'agent-only', cost: 0.001, payloadSensitive: 0.1 };
+  setExecPolicyDecider(async input => {
+    for (const w of input.window?.writes ?? []) judgedPaths.push(w.path);
+    return { action: 'allow', reason: 'agent-only', cost: 0.001 };
   });
   try {
     await b.close('erp');
@@ -1943,6 +1633,6 @@ test('judgeBrowserSession skips human /view/drive writes (entry.live || entry.li
     assert.equal(readBrowserAudit(inst2, id2).policy, undefined, 'live-only session writes no policy sidecar');
     assert.ok(syncCosts().length >= costsBefore);
   } finally {
-    setBrowserDecide(undefined);
+    setExecPolicyDecider(undefined);
   }
 });

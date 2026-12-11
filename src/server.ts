@@ -19,11 +19,10 @@ import { act, bypassing, canManage, canSee, changes, dropTornLine, everyone, ini
 import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
-import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, disallowedView, drainVerdicts, except, getExecPolicyDecider, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
+import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, disallowedView, drainVerdicts, except, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
-import { evictSeriesExecPolicyCache, flushExecPolicyCacheSync, loadExecPolicyCache } from './execpolicy-cache.ts';
 import { syncCosts } from './costs.ts';
-import { addCatalogHost, addCatalogSite, Browsers, cancelUnpermittedKeepAlives, catalogView, declineWebsiteRequest, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, endorseWebsiteRequest, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, proposeWebsiteRequest, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setBrowserDecide, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage, visibleWebsiteRequests, WebsiteRequestConflictError, withdrawWebsiteRequest, type WebsiteOriginCheckOpts } from './browsers.ts';
+import { addCatalogHost, addCatalogSite, Browsers, cancelUnpermittedKeepAlives, catalogView, declineWebsiteRequest, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, endorseWebsiteRequest, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, proposeWebsiteRequest, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage, visibleWebsiteRequests, WebsiteRequestConflictError, withdrawWebsiteRequest, type WebsiteOriginCheckOpts } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, endAllVpnSignIns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
 import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
@@ -55,8 +54,6 @@ checkAuthorityFormat(root, verifyOnly);
 initSystem(root, verifyOnly);
 const initExecCfg = reloadExecPolicyConfig({ strict: true });
 configureExecPolicy(initExecCfg);
-setBrowserDecide(getExecPolicyDecider(), initExecCfg.decide?.deadlineMs);
-loadExecPolicyCache(root, { verifyOnly });
 openStore(root, verifyOnly ? undefined : () => {
   // Back up .rf/ after canonical validation but before repairs, keeping the newest five without disposable caches or master keys.
   const rfDir = join(root, '.rf'), backups = join(root, '.rf-backups');
@@ -81,14 +78,12 @@ changes.on('change', (id: string, actor?: string) => {
   for (const sid of [...authorityBoundaries.keys()]) {
     if (!t.series[sid]) {
       authorityBoundaries.delete(sid);
-      evictSeriesExecPolicyCache(sid);
     }
   }
   for (const [sid, s] of Object.entries(t.series)) {
     const settings = seriesSettings(seriesDir(sid)), next = authorityKey(settings.epoch, s.workspace), previous = authorityBoundaries.get(sid);
     authorityBoundaries.set(sid, next);
     if (previous !== undefined && previous !== next) {
-      evictSeriesExecPolicyCache(sid);
       for (const i of instances(sid)) if (i.doc.status === 'open')
         i.append(actor ?? 'server', 'authority', { owner: settings.owner, epoch: settings.epoch, workspace: s.workspace });
     }
@@ -3692,13 +3687,11 @@ process.on('SIGHUP', () => {
   try {
     const cfg = reloadExecPolicyConfig({ strict: true });
     configureExecPolicy(cfg);
-    setBrowserDecide(getExecPolicyDecider(), cfg.decide?.deadlineMs);
     const scopes = getExecPolicyScopes();
     const scopeInfo = scopes.workspaces.size || scopes.series.size
       ? `, scopes=${scopes.workspaces.size}w/${scopes.series.size}s`
       : '';
-    const obsInfo = scopes.observeAllWrites ? ', observeAllWrites=true' : '';
-    console.log(`reloaded execpolicy config (mode=${cfg.mode}${cfg.decide ? `, model=${cfg.decide.model}` : ''}${scopeInfo}${obsInfo})`);
+    console.log(`reloaded execpolicy config (mode=${cfg.mode}${cfg.decide ? `, model=${cfg.decide.model}` : ''}${scopeInfo})`);
   } catch (e) {
     console.error('execpolicy config reload failed; keeping previous config:', (e as Error).message);
   }
@@ -3735,7 +3728,6 @@ process.on('SIGTERM', async () => {
   if (verifyOnly) process.exit();
   stop();
   await Promise.all([callsAnswered(10_000), drainVerdicts(2_000), drainBrowserJudgments(2_000), drainGit(10_000)]);
-  flushExecPolicyCacheSync();
   process.exit();
 });
 server.listen(port, host, () => {

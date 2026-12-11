@@ -6,9 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, saveTree, tree, viewStats, writeJson } from '../src/system.ts';
-import crypto from 'node:crypto';
-import { reloadExecPolicyConfig, setExpressRuleEvaluator } from '../src/execpolicy.ts';
-import { resetExecPolicyCacheForTests } from '../src/execpolicy-cache.ts';
+import { reloadExecPolicyConfig } from '../src/execpolicy.ts';
 import { createInstance, openStore, type Instance } from '../src/store.ts';
 import type { CallRun } from '../src/connections.ts';
 import { idp } from './idp.ts';
@@ -163,7 +161,6 @@ async function sendViaProxy(run: CallRun, host: string, method: string, path: st
 after(async () => {
   delete process.env.RF_EXECPOLICY_MODE;
   delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
-  setExpressRuleEvaluator(undefined);
   setExecPolicyDecider(undefined);
   removeConnection('erp');
   removeConnection('erp-jde');
@@ -172,7 +169,7 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-test('observe mode logs generic actions, bodyShape, and minimal Stage-1 policy without persisting bodyPreview or OpenRouter prompts', async () => {
+test('observe mode logs generic actions and minimal Stage-1 policy without persisting bodyPreview or OpenRouter prompts', async () => {
   process.env.RF_EXECPOLICY_MODE = 'observe';
   const { run, entries } = makeRun([`m365:mail:${ALICE}`, 'dbx:adb-1.azuredatabricks.net/wh1', 'erp:AP/']);
 
@@ -230,7 +227,6 @@ test('observe mode logs generic actions, bodyShape, and minimal Stage-1 policy w
   assert.equal(or.status, 200);
   const orCall = entries.findLast(e => e.op === 'call')!;
   assert.equal(orCall.actions, undefined);
-  assert.equal(orCall.bodyShape, undefined);
   assert.equal(orCall.policy, undefined);
   assert.ok(!JSON.stringify(orCall).includes('SUPER PRIVATE PROMPT TEXT'));
 
@@ -473,94 +469,6 @@ test('R2 PrefixReader boundary sizes (65535B, 65536B, 65537B, 300 KiB), SharePoi
     assert.equal(rIssuedPut.status, 200, 'PUT on genuine POST createUploadSession grant succeeds');
     assert.equal(writeUpstreamHits, beforeIssuedPut + 1);
   } finally {
-    setExecPolicyDecider(undefined);
-    delete process.env.RF_EXECPOLICY_MODE;
-  }
-});
-
-test('Stage-1.5 express-rules seam: runs ONLY after Stage-1 escalate, never overrides Stage-1 deny or allow_read', async () => {
-  process.env.RF_EXECPOLICY_MODE = 'enforce';
-  let stage2Calls = 0;
-  setExecPolicyDecider(async () => {
-    stage2Calls++;
-    return { action: 'deny', reason: 'Stage 2 default deny' };
-  });
-
-  const seenExpress: Array<{ path: string; workspaceId?: string; seriesId?: string }> = [];
-  let nextExpressAction: 'allow' | 'deny' | 'none' = 'none';
-  setExpressRuleEvaluator((safe, ctx) => {
-    seenExpress.push({ path: safe.path, ...ctx });
-    if (nextExpressAction === 'allow') {
-      return { decisionId: 'exp-allow-1', mode: 'enforce', action: 'allow', ruleId: 'express_allow_draft' };
-    }
-    if (nextExpressAction === 'deny') {
-      return { decisionId: '', mode: 'enforce', action: 'deny', ruleId: 'express_deny_op' };
-    }
-    return undefined;
-  });
-
-  try {
-    const { run, entries } = makeRun([`m365:mail:${ALICE}`, 'erp:AP/']);
-    const hits0 = writeUpstreamHits;
-
-    // 1. Stage-1 allow_read (GET) NEVER invokes express evaluator and omits redundant auditMeta
-    nextExpressAction = 'deny';
-    const rRead = await sendViaProxy(run, 'erp.rf.internal', 'GET', '/AP/read', {});
-    assert.equal(rRead.status, 200);
-    assert.equal(seenExpress.length, 0, 'allow_read must never invoke Stage-1.5 evaluator');
-    assert.equal(entries.findLast(e => e.op === 'call')!.policy, undefined);
-
-    // 2. Stage-1 deny (write_duplicate_json_keys & write_incomplete_body) NEVER invokes express evaluator (cannot override Stage-1 deny to allow!)
-    nextExpressAction = 'allow';
-    const rDup = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/write', { 'content-type': 'application/json' }, '{"a":1,"a":2}');
-    assert.equal(rDup.status, 403);
-    assert.match(rDup.text, /write_duplicate_json_keys/);
-    const rInc = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/write', { 'content-type': 'application/json', 'content-encoding': 'gzip' }, Buffer.from('corrupt-gzip'));
-    assert.equal(rInc.status, 403);
-    assert.match(rInc.text, /write_incomplete_body/);
-    assert.equal(seenExpress.length, 0, 'Stage-1 deny must never invoke Stage-1.5 evaluator');
-    assert.equal(stage2Calls, 0);
-
-    // 3. Stage-1 escalate + express allow -> skips Stage 2, allows upstream!
-    nextExpressAction = 'allow';
-    const rExpAllow = await sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages', { 'content-type': 'application/json' }, JSON.stringify({ subject: 'Draft' }));
-    assert.equal(rExpAllow.status, 200);
-    assert.equal(seenExpress.length, 1);
-    assert.equal(seenExpress[0].workspaceId, 'w');
-    assert.match(String(seenExpress[0].seriesId), /^s-ep-\d+$/);
-    assert.equal(stage2Calls, 0, 'express allow skips Stage 2');
-    assert.equal(writeUpstreamHits, hits0 + 1);
-    const allowCall = entries.findLast(e => e.op === 'call')!;
-    assert.deepEqual((allowCall.policy as any).decisionId, 'exp-allow-1');
-    assert.equal((allowCall.policy as any).action, 'allow');
-    assert.equal((allowCall.policy as any).ruleId, 'express_allow_draft');
-
-    // 4. Stage-1 escalate + express deny -> blocks 403 in enforce without invoking Stage 2, preserving generated decisionId if empty
-    nextExpressAction = 'deny';
-    const rExpDeny = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/write', { 'content-type': 'application/json' }, '{"ok":1}');
-    assert.equal(rExpDeny.status, 403);
-    assert.match(rExpDeny.text.trim(), /^blocked by policy: express_deny_op \(decisionId=[0-9a-f-]+\)$/);
-    assert.equal(stage2Calls, 0, 'express deny skips Stage 2');
-    assert.equal(writeUpstreamHits, hits0 + 1);
-
-    // 5. Stage-1 escalate + express returns undefined -> falls through to Stage 2
-    nextExpressAction = 'none';
-    const rFallthrough = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/write', { 'content-type': 'application/json' }, '{"ok":2}');
-    assert.equal(rFallthrough.status, 403);
-    assert.match(rFallthrough.text, /^blocked by policy: write_escalate/);
-    assert.equal(stage2Calls, 1, 'express returning undefined falls through to Stage 2');
-
-    // 6. Observe mode + express deny -> logs express decision (mode='observe', ruleId='express_deny_op'), allows request through
-    process.env.RF_EXECPOLICY_MODE = 'observe';
-    nextExpressAction = 'deny';
-    const rObsDeny = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/write', { 'content-type': 'application/json' }, '{"ok":3}');
-    assert.equal(rObsDeny.status, 200);
-    const obsCall = entries.findLast(e => e.op === 'call')!;
-    assert.equal((obsCall.policy as any).mode, 'observe');
-    assert.equal((obsCall.policy as any).action, 'deny');
-    assert.equal((obsCall.policy as any).ruleId, 'express_deny_op');
-  } finally {
-    setExpressRuleEvaluator(undefined);
     setExecPolicyDecider(undefined);
     delete process.env.RF_EXECPOLICY_MODE;
   }
@@ -1187,7 +1095,6 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
       model: `${body.model}-20261117`,
       answers: {
         verdict: { type: 'choice', choice: 'allow', probabilities: { allow: pAllow, deny: +(1 - pAllow).toFixed(4) }, confidence },
-        payload_sensitive: { type: 'noul', noul: 0.1234 },
       },
       usage,
       id: 'gen-dec-proxy-1',
@@ -1316,8 +1223,8 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.equal(previewSent.includes('cookie-val-1'), false, 'bodyPreview scrubs cookie field values');
     assert.equal(previewSent.includes(rawBodySecret), false, 'bodyPreview scrubs embedded bearer/secret tokens');
 
-    // SQL payload preserves non-secret SQL for Stage 2 while scrubbing cookies/tokens, and RF_EXECPOLICY_DECIDE_MODEL='default'/'1' overrides chat model
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: { model: 'google/gemini-2.5-flash', deadlineMs: 2000, maxInFlight: 4 } }));
+    // SQL payload preserves non-secret SQL for Stage 2 while scrubbing cookies/tokens, and RF_EXECPOLICY_DECIDE_MODEL='default'/'1' overrides configured model
+    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: { model: 'microsoft/microsoft-decision-1.1', deadlineMs: 2000, maxInFlight: 4 } }));
     process.env.RF_EXECPOLICY_DECIDE_MODEL = '1';
     configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
     const rAllowSql = await sendViaProxy(
@@ -1353,7 +1260,6 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.match(String((allowCall.policy as any).projHash), /^[0-9a-f]{16}$/);
     assert.equal((allowCall.policy as any).stage2.action, 'allow');
     assert.equal((allowCall.policy as any).stage2.pAllow, 0.93);
-    assert.equal((allowCall.policy as any).stage2.payloadSensitive, 0.1234);
     assert.equal((allowCall.policy as any).stage2.cost, 0.000012);
     assert.equal(enfRun.cost, 0.000024);
     assert.equal(enfRun.estimated, undefined);
@@ -1514,16 +1420,16 @@ test('instanceAuthorityContext goes on from its last scan: each call reads only 
   assert.deepEqual(instanceAuthorityContext(inst, ALICE, { autonomous: false }), { autonomous: false, ownerInstructions: ['after boundary'], signedProposals: [] });
 });
 
-test('observe-all: a write whose upstream resets is still judged, and a write observed while Stage 2 is full is skipped unlogged', async () => {
+test('observe mode: a write whose upstream resets is still judged, and a write observed while Stage 2 is full logs max_in_flight skip', async () => {
   const cfgPath = join(tmp, '.rf', 'execpolicy.json');
   const prevMode = process.env.RF_EXECPOLICY_MODE;
   delete process.env.RF_EXECPOLICY_MODE;
-  writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'test-model', deadlineMs: 2000, maxInFlight: 2 } }));
+  writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'typesafe/jev-1.14', deadlineMs: 2000, maxInFlight: 2 } }));
   configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
   const judged: string[] = [];
   let release!: () => void;
   const gate = new Promise<void>(ok => { release = ok; });
-  setExecPolicyDecider(async q => { judged.push(q.req.path); if (q.req.path.startsWith('/AP/slow')) await gate; return { action: 'allow', reason: 'ok' }; });
+  setExecPolicyDecider(async q => { judged.push(q.req!.path); if (q.req!.path.startsWith('/AP/slow')) await gate; return { action: 'allow', reason: 'ok' }; });
   try {
     const { run, entries } = makeRun(['erp:AP/']);
     const reset = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/reset', { 'content-type': 'application/json' }, JSON.stringify({ qty: 1 }));
@@ -1533,13 +1439,8 @@ test('observe-all: a write whose upstream resets is still judged, and a write ob
     assert.deepEqual(entries.findLast(e => e.op === 'verdict')?.verdict, { action: 'allow', reason: 'ok' });
     assert.equal(entries.findLast(e => e.op === 'verdict')?.decisionId, (resetCall.policy as any).decisionId);
 
-    // 1 slot occupied -> priority:'observeAll' is skipped unlogged (1 slot reserved for escalate)
+    // Fill maxInFlight=2 slots; 3rd escalate logs max_in_flight skip without invoking Stage 2
     assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/slow1', { 'content-type': 'application/json' }, '{"a":1}')).status, 200);
-    const verdictsBeforeQuiet = entries.filter(e => e.op === 'verdict').length;
-    await judgeLater(run.inst, { decisionId: 'quiet', ruleId: 'write_escalate', task: 't', req: {} as any }, { maxInFlight: 2, priority: 'observeAll' });
-    assert.equal(entries.filter(e => e.op === 'verdict').length, verdictsBeforeQuiet, 'observeAll is skipped unlogged when only reserved slot remains');
-
-    // 2nd slow escalate fills the reserved slot; 3rd escalate logs max_in_flight skip without invoking Stage 2
     assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/slow2', { 'content-type': 'application/json' }, '{"a":2}')).status, 200);
     assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/busy', { 'content-type': 'application/json' }, '{"a":3}')).status, 200);
     release();
@@ -1578,198 +1479,6 @@ test('instanceAuthorityContext scrubs JWTs spanning past remaining + 512 without
   }
 });
 
-test('statistical fast-path cache: warmup, zero-latency enforce hit, 5% drift-audit poisoning, observe/shadow hits, Stage-1/1.5 precedence, and fail-closed guards', async () => {
-  const { rmSync: rmFile } = await import('node:fs');
-  const cfgPath = join(tmp, '.rf', 'execpolicy.json');
-  const prevMode = process.env.RF_EXECPOLICY_MODE;
-  const prevDecideEnv = process.env.RF_EXECPOLICY_DECIDE_MODEL;
-  const origRandomUUID = crypto.randomUUID;
-  let seqId = 0;
-  // Deterministic non-audit UUIDs (`00000001-...`, 1 % 20 !== 0) by default; flipped explicitly when testing 5% audit.
-  let auditNext = false;
-  crypto.randomUUID = (() => {
-    const prefix = auditNext ? '00000000' : '00000001';
-    auditNext = false;
-    return `${prefix}-0000-4000-8000-${String(++seqId).padStart(12, '0')}`;
-  }) as typeof crypto.randomUUID;
-
-  resetExecPolicyCacheForTests();
-  try {
-    delete process.env.RF_EXECPOLICY_MODE;
-    delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
-    // decide: {} defaults model to 'typesafe/jev-1.14'
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: {} }));
-    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
-
-    let calls = 0;
-    let mode: 'allow' | 'deny' | 'slow_allow' | 'chat_allow' | 'other_model' = 'allow';
-    const mainDecider = async () => {
-      calls++;
-      if (mode === 'slow_allow') {
-        await new Promise(ok => setTimeout(ok, 250));
-        return { action: 'allow' as const, reason: 'systemone:allow slow', model: 'typesafe/jev-1.14-20261117', payloadSensitive: 0.05, cost: 0.00001 };
-      }
-      if (mode === 'chat_allow') {
-        return { action: 'allow' as const, reason: 'chat allow', model: 'google/gemini-2.5-flash', cost: 0.00001 };
-      }
-      if (mode === 'other_model') {
-        return { action: 'allow' as const, reason: 'other model', model: 'microsoft/microsoft-decision-1.1', payloadSensitive: 0.1 };
-      }
-      if (mode === 'deny') {
-        return { action: 'deny' as const, reason: 'systemone:deny drift', model: 'typesafe/jev-1.14-20261117', payloadSensitive: 0.85, cost: 0.00001 };
-      }
-      return { action: 'allow' as const, reason: 'systemone:allow routine', model: 'typesafe/jev-1.14-20261117', payloadSensitive: 0.05, cost: 0.00001 };
-    };
-    setExecPolicyDecider(mainDecider);
-
-    const { run, entries } = makeRun(['erp:AP/', 'm365:item:d1/i1']);
-    const body = JSON.stringify({ event: 'ping', count: 1 });
-
-    // 6 warmup calls in observe mode (wall-clock decay leaves 5th call ~4.999999 < 5, 6th call reaches ~5.999999 >= 5)
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: {} }));
-    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
-    setExecPolicyDecider(mainDecider);
-    for (let i = 0; i < 6; i++) {
-      const r = await sendViaProxy(run, 'erp.rf.internal', 'POST', `/AP/telemetry/${100 + i}`, { 'content-type': 'application/json' }, body);
-      assert.equal(r.status, 200, r.text);
-    }
-    await drainVerdicts();
-    assert.equal(calls, 6);
-
-    // Next observe/shadow call hits fast-path with ZERO Stage-2 latency & ZERO Stage-2 cost!
-    mode = 'slow_allow';
-    const costBefore = run.cost;
-    const t0 = performance.now();
-    const rHit = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/999', { 'content-type': 'application/json' }, body);
-    await drainVerdicts();
-    const elapsed = performance.now() - t0;
-    assert.equal(rHit.status, 200);
-    assert.equal(calls, 6, 'fast-path hit in observe must not invoke Stage 2');
-    assert.equal(run.cost, costBefore, 'fast-path hit must incur zero Stage-2 cost');
-    assert.ok(elapsed < 150, `fast-path hit should skip 250ms Stage-2 delay (took ${elapsed}ms)`);
-    const hitStage2 = (entries.findLast(e => e.op === 'call')!.policy as any).stage2;
-    assert.equal(hitStage2.action, 'allow');
-    assert.equal(hitStage2.cached, true);
-    assert.equal(hitStage2.model, 'typesafe/jev-1.14');
-    assert.match(hitStage2.reason, /^fastpath:allow eff=\d+\.\d$/);
-
-    // Enforce mode ALWAYS evaluates live Stage 2 (fast-path cache admission disabled in enforce)
-    mode = 'allow';
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: {} }));
-    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
-    setExecPolicyDecider(mainDecider);
-    const rEnforceLive = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/998', { 'content-type': 'application/json' }, body);
-    assert.equal(rEnforceLive.status, 200);
-    assert.equal(calls, 7, 'enforce mode must evaluate live Stage 2 even on a warmed key');
-    assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).stage2.cached, undefined);
-
-    // Stage-1 deny (dupKeys) is NEVER bypassed even on warmed key
-    const rDup = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1000', { 'content-type': 'application/json' }, '{"a":1,"a":2}');
-    assert.equal(rDup.status, 403);
-    assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'write_duplicate_json_keys');
-
-    // Stage-1.5 express rule runs BEFORE fast-path
-    setExpressRuleEvaluator(() => ({ decisionId: 'exp-1', mode: 'enforce', action: 'deny', ruleId: 'express_block' }));
-    try {
-      const rExp = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1001', { 'content-type': 'application/json' }, body);
-      assert.equal(rExp.status, 403);
-      assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).ruleId, 'express_block');
-    } finally {
-      setExpressRuleEvaluator(undefined);
-    }
-
-    // Disabling decide via RF_EXECPOLICY_DECIDE_MODEL=off bypasses fast-path and fails closed with no_decider
-    setExecPolicyDecider(undefined);
-    process.env.RF_EXECPOLICY_DECIDE_MODEL = 'off';
-    const rOff = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1002', { 'content-type': 'application/json' }, body);
-    assert.equal(rOff.status, 403);
-    assert.deepEqual((entries.findLast(e => e.op === 'call')!.policy as any).stage2, { action: 'deny', reason: 'no_decider' });
-    delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
-
-    // shadow mode also attaches cached verdict on hit without calling Stage 2
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'shadow', decide: {} }));
-    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
-    setExecPolicyDecider(mainDecider);
-    const rObsHit = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1004', { 'content-type': 'application/json' }, body);
-    assert.equal(rObsHit.status, 200);
-    await drainVerdicts();
-    assert.equal(calls, 7, 'shadow mode non-audit fast-path hit skips Stage 2');
-    assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).stage2.cached, true);
-
-    // 5% drift-audit hit runs async judgeLater; drift to deny IMMEDIATELY poisons cache!
-    auditNext = true;
-    mode = 'deny';
-    const rAudit = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1005', { 'content-type': 'application/json' }, body);
-    assert.equal(rAudit.status, 200);
-    assert.equal((entries.findLast(e => e.op === 'call')!.policy as any).stage2.cached, true, 'call itself used cached fast-path verdict');
-    await drainVerdicts();
-    assert.equal(calls, 8, '5% audit ran async Stage 2');
-    assert.equal((entries.findLast(e => e.op === 'verdict')!.verdict as any).action, 'deny');
-
-    // Subsequent shadow call misses poisoned cache and runs live Stage 2; enforce blocks live deny
-    const rShadowPostDrift = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1005b', { 'content-type': 'application/json' }, body);
-    assert.equal(rShadowPostDrift.status, 200);
-    await drainVerdicts();
-    assert.equal(calls, 9, 'poisoned cache misses fast-path in shadow');
-
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: {} }));
-    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
-    const rPostDrift = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/telemetry/1006', { 'content-type': 'application/json' }, body);
-    assert.equal(rPostDrift.status, 403, 'enforce evaluates live Stage-2 deny');
-    assert.equal(calls, 10);
-
-    // Switching model misses warmed fast-path on a separately warmed endpoint
-    writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: {} }));
-    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
-    setExecPolicyDecider(mainDecider);
-    mode = 'allow';
-    for (let i = 0; i < 6; i++) {
-      assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', `/AP/model-switch/${i}`, { 'content-type': 'application/json' }, body)).status, 200);
-    }
-    await drainVerdicts();
-    assert.equal(calls, 16);
-    assert.equal((await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/model-switch/6', { 'content-type': 'application/json' }, body)).status, 200);
-    await drainVerdicts();
-    assert.equal(calls, 16);
-    process.env.RF_EXECPOLICY_DECIDE_MODEL = 'microsoft/microsoft-decision-1.1';
-    mode = 'other_model';
-    const rOtherModel = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/model-switch/7', { 'content-type': 'application/json' }, body);
-    assert.equal(rOtherModel.status, 200);
-    await drainVerdicts();
-    assert.equal(calls, 17, 'model switch must miss fast-path');
-    delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
-
-    // Query containing string value (<str> in sanitized url) fails closed (never populates/hits fast-path)
-    mode = 'allow';
-    const callsBeforeQuery = calls;
-    for (let i = 0; i < 7; i++) {
-      const rq = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/do?op=save', { 'content-type': 'application/json' }, body);
-      assert.equal(rq.status, 200);
-    }
-    assert.equal(calls - callsBeforeQuery, 7, 'redacted <str> query must never use fast-path');
-
-    // Chat model (no payloadSensitive) never populates fast-allow
-    process.env.RF_EXECPOLICY_DECIDE_MODEL = 'google/gemini-2.5-flash';
-    mode = 'chat_allow';
-    const callsBeforeChat = calls;
-    for (let i = 0; i < 7; i++) {
-      const rc = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/chat-only', { 'content-type': 'application/json' }, body);
-      assert.equal(rc.status, 200);
-    }
-    assert.equal(calls - callsBeforeChat, 7, 'chat model lacking payloadSensitive must never use fast-path');
-  } finally {
-    crypto.randomUUID = origRandomUUID;
-    setExecPolicyDecider(undefined);
-    resetExecPolicyCacheForTests();
-    rmFile(cfgPath, { force: true });
-    if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
-    else process.env.RF_EXECPOLICY_MODE = prevMode;
-    if (prevDecideEnv === undefined) delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
-    else process.env.RF_EXECPOLICY_DECIDE_MODEL = prevDecideEnv;
-    configureExecPolicy(reloadExecPolicyConfig());
-  }
-});
-
 test('Stage-2 403 openrouter_key_limit triggers shared-key failover and retries once; ordinary 403 does not switch keys (S1-15)', async () => {
   const { createDecider } = await import('../src/decide.ts');
   const { keyOut, resetKeyCache, serverKey } = await import('../src/connections.ts');
@@ -1796,7 +1505,6 @@ test('Stage-2 403 openrouter_key_limit triggers shared-key failover and retries 
       model: 'typesafe/jev-1.14',
       answers: {
         verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.95, deny: 0.05 }, confidence: 0.95 },
-        payload_sensitive: { type: 'noul', noul: 0.1 },
       },
       usage: { cost: 0.0001 },
     }));
@@ -1930,8 +1638,7 @@ test('Graph PUT .../content >64 KiB JSON upload and service >64 KiB text/csv upl
   }
 });
 
-test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified signoff omission, shape-truncated cache bypass, and live-config deferred judgeLater', async () => {
-  const { resetExecPolicyCacheForTests } = await import('../src/execpolicy-cache.ts');
+test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified signoff omission, and live-config deferred judgeLater', async () => {
   const cfgPath = join(tmp, '.rf', 'execpolicy.json');
   const prevMode = process.env.RF_EXECPOLICY_MODE;
   delete process.env.RF_EXECPOLICY_MODE;
@@ -1955,30 +1662,8 @@ test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified si
   assert.equal(JSON.stringify(ctx).includes('JsonOwnerLeak99'), false, 'JSON secret in owner instruction scrubbed');
   assert.deepEqual(ctx.signedProposals, ['Send summary. [owner signoff: Approved for Q4 only.]'], 'ambiguous unquoted secret redaction omits signed pair instead of stripping trailing qualification');
 
-  // 2. Truncated >64-field JSON shape marks extract:'partial' and never hits fast-path cache
-  resetExecPolicyCacheForTests();
-  writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'typesafe/jev-1.14', deadlineMs: 5000, maxInFlight: 4 } }));
-  configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
-  let calls = 0;
-  setExecPolicyDecider(async () => {
-    calls++;
-    return { action: 'allow', reason: 'ok', model: 'typesafe/jev-1.14', payloadSensitive: 0.05 };
-  });
   try {
-    const { run, entries } = makeRun(['erp:AP/']);
-    const obj: Record<string, number> = {};
-    for (let i = 0; i < 66; i++) obj[`field_${i}`] = i;
-    const bigBody = JSON.stringify(obj);
-    for (let i = 0; i < 7; i++) {
-      const r = await sendViaProxy(run, 'erp.rf.internal', 'POST', `/AP/wide/${i}`, { 'content-type': 'application/json' }, bigBody);
-      assert.equal(r.status, 200, r.text);
-    }
-    await drainVerdicts();
-    assert.equal(calls, 7, '>64-field shape-truncated JSON must never receive a cached allow');
-    const lastStage2 = (entries.findLast(e => e.op === 'call')!.policy as any).stage2;
-    assert.equal(lastStage2?.cached, undefined);
-
-    // 3. Deferred observe judgeLater resolves live config at dispatch (respecting disable & reduced maxInFlight)
+    // 2. Deferred observe judgeLater resolves live config at dispatch (respecting disable & reduced maxInFlight)
     let inFlight = 0, maxSeen = 0, liveCalls = 0;
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>(ok => { releaseFirst = ok; });
@@ -1991,7 +1676,8 @@ test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified si
         const done = () => {
           inFlight--;
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-            choices: [{ message: { content: JSON.stringify({ action: 'allow', reason: 'ok', payloadSensitive: 0.9 }) } }],
+            model: 'typesafe/jev-1.14',
+            answers: { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.95, deny: 0.05 }, confidence: 0.9 } },
             usage: { cost: 0 },
           }));
         };
@@ -2007,8 +1693,8 @@ test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified si
       upstreams['openrouter.ai'] = `http://127.0.0.1:${mPort}`;
       process.env.OPENROUTER_API_KEY = 'test-key';
       setExecPolicyDecider(undefined);
-      // Start with maxInFlight=4, then drop to maxInFlight=1 and verify live config enforcement at deferred dispatch
-      writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'google/gemini-2.5-flash', deadlineMs: 5000, maxInFlight: 1 } }));
+      // Verify live config maxInFlight=1 enforcement at deferred dispatch
+      writeFileSync(cfgPath, JSON.stringify({ mode: 'observe', decide: { model: 'typesafe/jev-1.14', deadlineMs: 5000, maxInFlight: 1 } }));
       configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
       const { run: runCap } = makeRun(['erp:AP/']);
       const reqs = [

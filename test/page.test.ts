@@ -3772,7 +3772,7 @@ test('deep-linking #/<id> expands collapsed workspace/series and Show closed for
 });
 
 
-test('Approval scope cards render plain-language Graph Excel/mail/SQL summaries with collapsed verbatim Technical details', async () => {
+test('Historical execpolicy proposals render plain-language prose without legacy Approval scope cards', async () => {
   const origin = new URL(page.url()).origin;
   const tab = await browser.newPage({ storageState: await page.context().storageState() });
   try {
@@ -3806,31 +3806,13 @@ test('Approval scope cards render plain-language Graph Excel/mail/SQL summaries 
     };
     await tab.route(u => u.pathname === '/api/instances/a5c0ff5e1f00', route => route.fulfill({ json: detail }));
     await tab.goto(`${origin}/#/a5c0ff5e1f00`);
-    await tab.waitForSelector('#conv .ep-scope');
+    await tab.waitForSelector('#conv .post[data-seq="2"]');
 
-    // Excel scope card: human summary visible at top, verbatim target tucked inside collapsed <details>
-    const excelCard = tab.locator('#conv .post[data-seq="2"] .ep-scope');
-    assert.match(await excelCard.locator('.ep-summary').innerText(), /Update font formatting in Excel sheet "SAH-KOHL" \(I1205:I1208\)\s*\(1 use\)/);
-    const excelTech = excelCard.locator('details.ep-tech');
-    assert.equal(await excelTech.getAttribute('open'), null, 'Technical details starts collapsed');
-    assert.equal(await excelTech.locator('> summary').innerText(), 'Technical details');
-    assert.match(await excelTech.textContent() ?? '', /graph:excel_write/);
-    assert.match(await excelTech.textContent() ?? '', /\/v1\.0\/drives\/b!T-ItM2Swakui1234567890\/items\/01REVWGRVB1234567890\/workbook\/worksheets\/SAH-KOHL\/range\(address='I1205:I1208'\)\/format\/font/);
-
-    // Clicking Technical details reveals verbatim fields
-    await excelTech.locator('> summary').click();
-    assert.notEqual(await excelTech.getAttribute('open'), null);
-    assert.equal(await excelTech.locator('.ep-tech-rows').isVisible(), true);
-
-    // Mail scope card: human summary + domain caveat visible
-    const mailCard = tab.locator('#conv .post[data-seq="3"] .ep-scope');
-    assert.match(await mailCard.locator('.ep-summary').innerText(), /Send email to partner\.test, bank\.example\s*\(up to 2 uses\)/);
-    assert.match(await mailCard.locator('.ep-note').innerText(), /Mail approval binds recipient domains and use count only/);
-
-    // File upload scope escapes XSS cleanly
-    const fileCard = tab.locator('#conv .post[data-seq="4"] .ep-scope');
-    assert.match(await fileCard.locator('.ep-summary').innerText(), /Upload or overwrite "Finance\/.*"\s+in SharePoint \/ OneDrive/);
-    assert.equal(await tab.evaluate(() => (window as any).__epXss), undefined, 'zero XSS in Approval scope');
+    assert.equal(await tab.locator('#conv .ep-scope').count(), 0);
+    assert.match(await tab.locator('#conv .post[data-seq="2"]').innerText(), /Highlight totals in yellow\?/);
+    assert.match(await tab.locator('#conv .post[data-seq="3"]').innerText(), /Email partner pack\?/);
+    assert.match(await tab.locator('#conv .post[data-seq="4"]').innerText(), /Upload Q4 workbook\?/);
+    assert.equal(await tab.evaluate(() => (window as any).__epXss), undefined, 'zero XSS from legacy execpolicy');
   } finally {
     await tab.close();
   }

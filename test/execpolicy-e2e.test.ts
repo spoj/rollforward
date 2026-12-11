@@ -92,7 +92,6 @@ before(async () => {
         model: body.model,
         answers: {
           verdict: { type: 'choice', choice: allow ? 'allow' : 'deny', probabilities: { allow: allow ? 0.95 : 0.05, deny: allow ? 0.05 : 0.95 }, confidence: 0.9 },
-          payload_sensitive: { type: 'noul', noul: 0.85 },
         },
         usage: { input_tokens: 150, output_tokens: 2, cost: 0.00001 },
       }));

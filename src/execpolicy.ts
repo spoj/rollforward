@@ -9,7 +9,7 @@ export const DEFAULT_DECIDE_MODEL = 'typesafe/jev-1.14'
 
 export type Mode = 'observe' | 'shadow' | 'enforce'
 export type ExecPolicyMode = Mode
-export type ExecPolicyAction = 'allow' | 'deny' | 'escalate' | 'requireApproval'
+export type ExecPolicyAction = 'allow' | 'deny' | 'escalate'
 
 export type Verdict = {
   action: 'allow' | 'deny'
@@ -17,17 +17,36 @@ export type Verdict = {
   model?: string
   pAllow?: number
   confidence?: number
-  payloadSensitive?: number
   cost?: number
   estimated?: true
-  // A browser write that reused this session's earlier verdict for the same projHash: that verdict's decisionId.
-  dedupOf?: string
-  cached?: true
+  shotSeq?: number
 }
 export type AuthorityContext = {
   autonomous: boolean
   ownerInstructions: string[]
   signedProposals: string[]
+}
+export type DecideImage = {
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp'
+  base64: string
+}
+export type BrowserWindowWrite = {
+  method: string
+  effectiveMethod: string
+  url: string
+  path: string
+  reqType?: string
+  count: number
+  bodyPreview?: string
+  completeness: SafeRequestProjection['completeness']
+  dupKeys?: true
+}
+export type BrowserWindowContext = {
+  site: string
+  shotSeq?: number
+  pageUrl?: string
+  trigger?: string
+  writes: BrowserWindowWrite[]
 }
 export type DecideInput = {
   decisionId: string
@@ -36,8 +55,10 @@ export type DecideInput = {
   projHash?: string
   task: string
   authority?: AuthorityContext
-  req: SafeRequestProjection
+  req?: SafeRequestProjection
   bodyPreview?: string
+  window?: BrowserWindowContext
+  images?: DecideImage[]
 }
 export type Decide = (q: DecideInput, signal: AbortSignal) => Promise<Verdict>
 
@@ -62,7 +83,6 @@ export type CompactPolicyDecision = {
   mode: Mode
   action: ExecPolicyAction
   ruleId: string
-  approvalRef?: string
   stage2?: Verdict
   projHash?: string
   atSeq?: number
@@ -77,13 +97,7 @@ export type ExecPolicyConfig = {
 export type ExecPolicyScopes = {
   workspaces: ReadonlyMap<string, Mode>
   series: ReadonlyMap<string, Mode>
-  observeAllWrites: boolean
 }
-
-export type ExpressRuleEvaluator = (
-  safe: SafeRequestProjection,
-  ctx: { workspaceId?: string; seriesId?: string },
-) => Decision | undefined
 
 const VALID_MODES = new Set<Mode>(['observe', 'shadow', 'enforce'])
 const DEFAULT_DEADLINE_MS = 8_000
@@ -91,7 +105,6 @@ const DEFAULT_MAX_IN_FLIGHT = 4
 const EMPTY_SCOPES: ExecPolicyScopes = {
   workspaces: new Map(),
   series: new Map(),
-  observeAllWrites: false,
 }
 
 let cachedConfigDir: string | undefined
@@ -99,15 +112,6 @@ let cachedConfigEnv: string | undefined
 let cachedConfigDecideEnv: string | undefined
 let cachedConfig: ExecPolicyConfig | undefined
 let cachedScopes: ExecPolicyScopes = EMPTY_SCOPES
-let expressRuleEvaluator: ExpressRuleEvaluator | undefined
-
-export function setExpressRuleEvaluator(fn: ExpressRuleEvaluator | undefined): void {
-  expressRuleEvaluator = fn
-}
-
-export function getExpressRuleEvaluator(): ExpressRuleEvaluator | undefined {
-  return expressRuleEvaluator
-}
 
 function parseModelSlug(raw: unknown, label: string): string {
   if (typeof raw !== 'string') {
@@ -249,16 +253,13 @@ function parseExecPolicyScopes(baseDir: string): ExecPolicyScopes {
       throw new Error(`unknown execpolicy-scopes.json field: ${k}`)
     }
   }
-  let observeAllWrites = false
-  if (obj.observeAllWrites !== undefined) {
-    if (typeof obj.observeAllWrites !== 'boolean') {
-      throw new Error('execpolicy-scopes.json observeAllWrites must be a boolean')
-    }
-    observeAllWrites = obj.observeAllWrites
+  // Legacy field retained for compatibility with existing .rf/execpolicy-scopes.json files; ignored at runtime.
+  if (obj.observeAllWrites !== undefined && typeof obj.observeAllWrites !== 'boolean') {
+    throw new Error('execpolicy-scopes.json observeAllWrites must be a boolean')
   }
   const workspaces = obj.workspaces !== undefined ? parseScopeMap(obj.workspaces, 'workspaces') : new Map<string, Mode>()
   const series = obj.series !== undefined ? parseScopeMap(obj.series, 'series') : new Map<string, Mode>()
-  return { workspaces, series, observeAllWrites }
+  return { workspaces, series }
 }
 
 const configReloadListeners = new Set<(cfg: ExecPolicyConfig) => void>()
@@ -325,14 +326,6 @@ export function getExecPolicyScopes(): ExecPolicyScopes {
   return cachedScopes
 }
 
-// Retained for compatibility with existing .rf/execpolicy-scopes.json files (zero disk I/O per request).
-export function shouldObserveAllWrites(): boolean {
-  const cfg = loadExecPolicyConfig()
-  if (cfg.configError) return false
-  if (cachedConfigEnv !== undefined && cachedConfigEnv.trim() !== '') return false
-  return cachedScopes.observeAllWrites
-}
-
 // Resolve effective mode: RF_EXECPOLICY_MODE (when non-empty) acts as an emergency global override;
 // otherwise series override > workspace override > global execpolicy.json mode.
 export function resolveExecPolicyMode(scope?: { workspaceId?: string; seriesId?: string }): Mode {
@@ -391,7 +384,7 @@ export function stage1(
   if (safe.completeness.decode === 'error' || isEncodedUninspected || isStructuredTruncated) {
     return make('deny', 'write_incomplete_body')
   }
-  // 7. All remaining writes escalate for Stage-1.5 express rules / Stage-2 semantic judgment
+  // 7. All remaining writes escalate for Stage-2 semantic judgment
   return make('escalate', 'write_escalate')
 }
 
@@ -425,21 +418,6 @@ export const queryOf = (url: string) => {
   return q >= 0 ? url.slice(q) : ''
 }
 
-const REDACTED_QUERY_RE = /<str>|<key>|\[REDACTED/
-
-// Shared fail-closed predicate for statistical fast-path and per-session browser verdict reuse:
-// rejects shortened URLs/paths, templated/redacted query values, prefix-only streams, and incomplete decode/extraction.
-export function isVerdictReuseEligible(safe: SafeRequestProjection): boolean {
-  if (!safe.url || !safe.path) return false
-  if (safe.url.includes('…') || safe.path.includes('…')) return false
-  if (REDACTED_QUERY_RE.test(queryOf(safe.url))) return false
-  if (safe.completeness.reasons?.includes('file-content-stream')) return false
-  if (safe.completeness.transport !== 'complete') return false
-  if (safe.completeness.extract !== 'complete') return false
-  if (safe.completeness.decode === 'complete') return true
-  return safe.completeness.decode === 'none' && safe.prefixBytes === 0 && (safe.declaredBytes === undefined || safe.declaredBytes === 0)
-}
-
 export function computeProjectionHash(safe: SafeRequestProjection): string {
   const target = 'connection' in safe.target
     ? { connection: safe.target.connection }
@@ -451,7 +429,6 @@ export function computeProjectionHash(safe: SafeRequestProjection): string {
     method: safe.effectiveMethod,
     path: normalizePathForHash(safe.path + queryOf(safe.url)),
     reqType: safe.reqType ?? '',
-    bodyKeys: Object.keys(safe.bodyShape ?? {}).sort(),
     actions: safe.actions.map(a => `${a.family}:${a.op}`).sort(),
   }
   return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex').slice(0, 16)

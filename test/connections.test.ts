@@ -1089,11 +1089,11 @@ test('a deployment service gets streamed requests only under the runner\'s ticke
       assert.deepEqual([q.method, q.path, q.body, q.headers['content-type'], q.headers['x-custom'], q.headers.authorization], ['PATCH', '/base/AP/file%20name?overwrite=1&x=%2F', body, 'application/json', 'kept', 'Bearer deployment-secret']);
       assert.deepEqual(['runner', 'instance', 'run', 'series', 'workspace'].map(k => q.headers[`x-rf-${k}`]), [ALICE, 'w1', '1', own.seriesId, 'w']);
       assert.deepEqual([q.headers['x-rf-role'], q.headers['x_rf_runner']], [undefined, undefined]);
-      const { isWrite: svcIsWrite, actions: svcActions, bodyShape: svcShape, completeness: svcComp, dupKeys: svcDupKeys, policy: svcPolicy, ...svcCall } = calls().at(-1)!;
+      const { isWrite: svcIsWrite, actions: svcActions, completeness: svcComp, dupKeys: svcDupKeys, policy: svcPolicy, ...svcCall } = calls().at(-1)!;
       assert.deepEqual(svcCall, { run: 1, name: 'drop', method: 'PATCH', path: '/AP/file%20name?overwrite=1&x=%2F', status: 201, bytes: r.text.length, sent: log.length - 1, sha256: createHash('sha256').update(body).digest('hex'), size: Buffer.byteLength(body) });
       assert.equal(svcIsWrite, true);
       assert.equal(svcActions?.[0]?.op, 'api:PATCH');
-      assert.deepEqual(svcShape, { n: 'number' });
+      assert.equal((calls().at(-1) as Record<string, unknown>).bodyShape, undefined);
       assert.equal(svcComp?.transport, 'complete');
       assert.equal(svcDupKeys, true);
       assert.deepEqual([svcPolicy?.mode, svcPolicy?.action], ['observe', 'deny']);

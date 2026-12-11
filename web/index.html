@@ -1200,13 +1200,11 @@ function stage2BadgeHtml(v) {
   if (!v) return '';
   if (v.verdict) {
     const warn = v.verdict.action !== 'allow' ? ' ba-warn' : '';
-    const cached = v.verdict.cached ? ' <span class="ba-pill">cached</span>' : '';
-    return ` <span class="ba-pill${warn}">stage2: ${esc(v.verdict.action)}</span>${cached}${v.verdict.reason ? `<div class="d">Stage 2 (${esc(v.verdict.action)}): ${esc(v.verdict.reason)}</div>` : ''}`;
+    return ` <span class="ba-pill${warn}">stage2: ${esc(v.verdict.action)}</span>${v.verdict.reason ? `<div class="d">Stage 2 (${esc(v.verdict.action)}): ${esc(v.verdict.reason)}</div>` : ''}`;
   }
   if (v.action) {
     const warn = v.action !== 'allow' ? ' ba-warn' : '';
-    const cached = v.cached ? ' <span class="ba-pill">cached</span>' : '';
-    return ` <span class="ba-pill${warn}">stage2: ${esc(v.action)}</span>${cached}${v.reason ? `<div class="d">Stage 2 (${esc(v.action)}): ${esc(v.reason)}</div>` : ''}`;
+    return ` <span class="ba-pill${warn}">stage2: ${esc(v.action)}</span>${v.reason ? `<div class="d">Stage 2 (${esc(v.action)}): ${esc(v.reason)}</div>` : ''}`;
   }
   if (v.status) {
     return ` <span class="ba-pill ba-warn">stage2: ${esc(v.status)}${v.reason ? ` (${esc(v.reason)})` : ''}</span>`;
@@ -1717,163 +1715,6 @@ function noteChip(state) {
   return state ? `<span class="note-chip"${state.text ? ` title="${esc(state.text)}"` : ''}>${state.request ? 'Request · ' : ''}${{ open: 'Open', taken: 'Taken', aside: 'Set aside' }[state.op]}</span>` : '';
 }
 
-function decodeSafe(str) {
-  try { return decodeURIComponent(str); } catch { return str; }
-}
-
-function describeGraphTarget(action, target) {
-  const raw = String(target || '');
-  const path = raw.replace(/^\/(?:v1\.0|beta)(?=\/)/i, '');
-  const lower = path.toLowerCase();
-
-  const wbIdx = lower.indexOf('/workbook/');
-  if (wbIdx >= 0 || action === 'graph:excel_write') {
-    const wb = wbIdx >= 0 ? path.slice(wbIdx + '/workbook/'.length) : path;
-    const wsMatch = /^worksheets(?:\((?:'|%27)([^']+?)(?:'|%27)\)|\/([^/]+))(?:\/(.*))?$/i.exec(wb);
-    if (wsMatch) {
-      const sheet = decodeSafe(wsMatch[1] ?? wsMatch[2] ?? '').replace(/^'+|'+$/g, '');
-      const rest = wsMatch[3] ?? '';
-      if (sheet.toLowerCase() === 'add' && !rest) return 'Add a worksheet to an Excel workbook';
-      const rangeMatch = /^range\(address=(?:'|%27)?([^')]+?)(?:'|%27)?\)(?:\/(.*))?$/i.exec(rest);
-      if (rangeMatch) {
-        const addr = decodeSafe(rangeMatch[1]).replace(/^'+|'+$/g, '');
-        const op = decodeSafe(rangeMatch[2] ?? '').toLowerCase();
-        const what = op === 'format/font' || op.endsWith('/font') ? 'Update font formatting'
-          : op === 'format/fill' || op.endsWith('/fill') ? 'Update cell fill'
-          : op.startsWith('format/borders') ? 'Update cell borders'
-          : op === 'format' || op.startsWith('format/') ? 'Update cell formatting'
-          : op === 'clear' ? 'Clear cells'
-          : op === 'delete' ? 'Delete cells'
-          : op === 'insert' ? 'Insert cells'
-          : op === 'merge' ? 'Merge cells'
-          : op === 'unmerge' ? 'Unmerge cells'
-          : 'Update cells';
-        return `${what} in Excel sheet "${sheet}" (${addr})`;
-      }
-      const cellMatch = /^cell\(row=(\d+),\s*column=(\d+)\)(?:\/(.*))?$/i.exec(rest);
-      if (cellMatch) {
-        const op = decodeSafe(cellMatch[3] ?? '').toLowerCase();
-        const what = op.includes('format') ? 'Update formatting' : 'Update cell';
-        return `${what} in Excel sheet "${sheet}" (row ${cellMatch[1]}, col ${cellMatch[2]})`;
-      }
-      const tblMatch = /^tables(?:\((?:'|%27)([^']+?)(?:'|%27)\)|\/([^/]+))(?:\/(.*))?$/i.exec(rest);
-      if (tblMatch) {
-        const tbl = decodeSafe(tblMatch[1] ?? tblMatch[2] ?? '').replace(/^'+|'+$/g, '');
-        const op = decodeSafe(tblMatch[3] ?? '').toLowerCase();
-        const what = op.startsWith('rows/add') ? 'Add rows to' : op.includes('delete') ? 'Delete from' : 'Update';
-        return `${what} Excel table "${tbl}" on sheet "${sheet}"`;
-      }
-      return rest ? `Update Excel sheet "${sheet}" (${decodeSafe(rest)})` : `Update Excel sheet "${sheet}"`;
-    }
-    const tblTop = /^tables(?:\((?:'|%27)([^']+?)(?:'|%27)\)|\/([^/]+))(?:\/(.*))?$/i.exec(wb);
-    if (tblTop) {
-      const tbl = decodeSafe(tblTop[1] ?? tblTop[2] ?? '').replace(/^'+|'+$/g, '');
-      const op = decodeSafe(tblTop[3] ?? '').toLowerCase();
-      const what = op.startsWith('rows/add') ? 'Add rows to' : op.includes('delete') ? 'Delete from' : 'Update';
-      return `${what} Excel table "${tbl}"`;
-    }
-    return 'Update Excel workbook';
-  }
-
-  if (/\/sendmail$/i.test(path)) return 'Send email via Microsoft 365';
-  if (/\/messages\/[^/]+\/send$/i.test(path)) return 'Send draft email via Microsoft 365';
-  if (/\/messages\/[^/]+\/replyall$/i.test(path)) return 'Reply all to email via Microsoft 365';
-  if (/\/messages\/[^/]+\/reply$/i.test(path)) return 'Reply to email via Microsoft 365';
-  if (/\/messages\/[^/]+\/forward$/i.test(path)) return 'Forward email via Microsoft 365';
-  if (/\/messages\/[^/]+\/attachments/i.test(path)) return 'Add email attachment via Microsoft 365';
-  if (/\/messages(\/|$)/i.test(path)) return action.includes('delete') ? 'Delete email in Microsoft 365' : 'Create or edit email draft in Microsoft 365';
-
-  if (/\/(events|calendar|calendars)(\/|$)/i.test(path)) return action.includes('delete') ? 'Delete calendar event in Microsoft 365' : 'Create or update calendar event in Microsoft 365';
-  if (/\/(teams|chats)\/.*\/messages/i.test(path)) return 'Post message in Microsoft Teams';
-  if (/\/(teams|chats)(\/|$)/i.test(path)) return 'Update Microsoft Teams';
-
-  const pathMatch = /:\/([^:]+):/.exec(path);
-  const filePath = pathMatch ? decodeSafe(pathMatch[1]) : '';
-  const where = filePath ? `"${filePath}" in SharePoint / OneDrive` : 'a file or folder in SharePoint / OneDrive';
-  if (action === 'graph:file_delete') return `Delete ${where}`;
-  if (/\/createuploadsession$/i.test(path) || action === 'graph:upload_session') return `Upload ${where}`;
-  if (/\/content$/i.test(path)) return `Upload or overwrite ${where}`;
-  if (/\/children$/i.test(path) || action === 'graph:create_folder') return `Create item in ${filePath ? `"${filePath}" (SharePoint / OneDrive)` : 'SharePoint / OneDrive'}`;
-  if (/\/copy$/i.test(path)) return `Copy ${where}`;
-  if (/\/move$/i.test(path)) return `Move ${where}`;
-  if (/\/(drives|drive|shares)\//i.test(path)) return `Update ${where}`;
-
-  return '';
-}
-
-function describeExecPolicyScope(s) {
-  const action = String(s.action || '');
-  if (action === 'graph:sendMail') {
-    const doms = Array.isArray(s.domains) && s.domains.length ? s.domains.join(', ') : '';
-    return doms ? `Send email to ${doms}` : 'Send email via Microsoft 365';
-  }
-  if (action.startsWith('graph:') || /^\/(?:v1\.0|beta)\//i.test(String(s.target ?? ''))) {
-    const g = describeGraphTarget(action, s.target);
-    if (g) return g;
-  }
-  if (action === 'sharepoint_destructive_write') {
-    const target = String(s.target ?? '');
-    const siteMatch = /^(\/(?:sites|teams)\/[^/]+)/i.exec(target);
-    const loc = [s.host, siteMatch?.[1]].filter(Boolean).join('') || s.site || 'SharePoint';
-    const count = Array.isArray(s.ids) && s.ids.length ? s.ids.length : 0;
-    if (/recyclebin\/deletebyids/i.test(target)) return `Permanently delete ${count ? plural(count, 'item') : 'items'} from SharePoint Recycle Bin (${loc})`;
-    if (/recycle/i.test(target)) return `Move ${count ? plural(count, 'item') : 'item'} to SharePoint Recycle Bin (${loc})`;
-    if (/delete/i.test(target)) return `Delete ${count ? plural(count, 'item') : 'item'} in SharePoint (${loc})`;
-    return `Destructive SharePoint write on ${loc}`;
-  }
-  if (action === 'databricks:sql') {
-    const sql = String(s.sql ?? '').trim().replace(/\s+/g, ' ');
-    const m = /^(DELETE\s+FROM|INSERT\s+(?:INTO|OVERWRITE)|UPDATE|MERGE\s+INTO|TRUNCATE\s+TABLE|DROP\s+\w+|ALTER\s+\w+|CREATE\s+(?:OR\s+REPLACE\s+)?\w+)\s+([^\s(;]+)/i.exec(sql);
-    const op = m ? `${m[1].toUpperCase()} ${m[2]}` : (sql.split(/\s+/)[0]?.toUpperCase() || 'SQL query');
-    const ns = [s.catalog, s.schema].filter(Boolean).join('.');
-    const extra = [ns && `in ${ns}`, s.warehouseId && `warehouse ${s.warehouseId}`].filter(Boolean).join(', ');
-    return `Run Databricks SQL: ${op}${extra ? ` (${extra})` : ''}`;
-  }
-  if (action === 'e1_ais_write') {
-    const where = s.site || s.host || 'Oracle JD Edwards (E1)';
-    return `Submit write in ${where}`;
-  }
-  if (action === 'http_delete') {
-    const where = s.site || s.host || s.connection || 'external service';
-    return `Delete resource on ${where}`;
-  }
-  const label = action.replace(/[:_]+/g, ' ').trim();
-  const title = label ? label[0].toUpperCase() + label.slice(1) : 'External action';
-  const where = s.site || s.host || s.connection;
-  return where ? `${title} on ${where}` : title;
-}
-
-// Human-readable summary + collapsed verbatim technical details of a proposal execpolicy approval scope.
-function execPolicyScopeHtml(s) {
-  if (!s?.action) return '';
-  const summary = describeExecPolicyScope(s);
-  const uses = s.maxUses ?? 1;
-  const usesLabel = uses === 1 ? '1 use' : `up to ${uses} uses`;
-  const rows = [
-    ['Action', s.action],
-    ...(Array.isArray(s.domains) && s.domains.length ? [['Domains', s.domains.join(', ')]] : []),
-    ...(s.target ? [['Target', s.target]] : []),
-    ...(Array.isArray(s.ids) && s.ids.length ? [['IDs', JSON.stringify(s.ids)]] : []),
-    ...(s.sql ? [['SQL', s.sql]] : []),
-    ...(s.parameters !== undefined ? [['Parameters', JSON.stringify(s.parameters)]] : []),
-    ...(s.warehouseId ? [['Warehouse', s.warehouseId]] : []),
-    ...(s.catalog ? [['Catalog', s.catalog]] : []),
-    ...(s.schema ? [['Schema', s.schema]] : []),
-    ...(s.connection ? [['Connection', s.connection]] : []),
-    ...(s.host ? [['Host', s.port ? `${s.host}:${s.port}` : s.host]] : []),
-    ...(s.site ? [['Site', s.site]] : []),
-    ['Max uses', String(uses)],
-  ];
-  const note = s.action === 'graph:sendMail'
-    ? '<div class="ep-note">Mail approval binds recipient domains and use count only (not subject, body, or attachments).</div>'
-    : '';
-  return `<div class="ep-scope"><div class="ep-scope-h">Approval scope</div>`
-    + `<div class="ep-summary">${esc(summary)} <span class="ep-uses">(${esc(usesLabel)})</span></div>`
-    + note
-    + `<details class="ep-tech"><summary>Technical details</summary><div class="ep-tech-rows">${rows.map(([k, v]) => `<div><span class="ep-k">${esc(k)}:</span> <code>${esc(String(v))}</code></div>`).join('')}</div></details>`
-    + `</div>`;
-}
-
 // A comment, with its reactions, its cN, which copies a link to it, and Reply, or, for a proposal this person hasn't approved or
 // rejected, Approve and Reject, each opening a box of its own, there all along so that it opens where it is, and how many runs went
 // since, which may have changed what it links; then what hangs under it, three levels deep, past which a link opens the rest as a
@@ -1933,7 +1774,6 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
   const canDismiss = open && p.op === 'comment' && canDismissAsk(p) && !p.withdrawn;
   let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
     + `<div class="pb ${agentMd ? 'say ' : ''}${long ? 'long' : ''}${tablePreview ? ' table-preview' : ''}">${p.see ? esc(p.text) : crefs(agentMd ? md(bodyText) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
-    + (proposal && p.execpolicy ? execPolicyScopeHtml(p.execpolicy) : '')
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
   if (p.op === 'comment' && (canReply || decides || canDismiss)) h += `<div class="pa">${canReply ? `<button class="pa-btn reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
     + `${decides ? `<button class="pa-btn approve" data-act="reply" data-mode="approve" data-seq="${p.seq}">Approve\u2026</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}">Reject\u2026</button>` : ''}`
@@ -2240,11 +2080,18 @@ function browserAuditRowsHtml(ba) {
     if (e.incomplete) warns.push('incomplete');
     const acts = Array.isArray(e.actions) && e.actions.length
       ? `<div class="ba-acts">${e.actions.map(a => `<span class="ba-pill">${esc(a.op)}${a.resource ? ` ${esc(a.resource)}` : ''}${a.coverage && a.coverage !== 'complete' ? ` (${esc(a.coverage)})` : ''}</span>`).join('')}</div>` : '';
-    const shape = e.bodyShape && Object.keys(e.bodyShape).length
+    const preview = typeof e.bodyPreview === 'string' && e.bodyPreview
+      ? (e.bodyPreview.length <= 160 && !e.bodyPreview.includes('\n')
+        ? `<div class="ba-sub">Body: <code>${esc(e.bodyPreview)}</code></div>`
+        : `<details class="ba-body"><summary>Body preview (${e.bodyPreview.length} chars)</summary><pre>${esc(e.bodyPreview)}</pre></details>`)
+      : '';
+    const shape = !preview && e.bodyShape && Object.keys(e.bodyShape).length
       ? `<div class="ba-sub">Shape: <code>${esc(Object.entries(e.bodyShape).map(([k, v]) => `${k}:${v}`).join(', '))}</code></div>` : '';
+    const s2 = e.policy?.stage2;
     const pol = e.policy
-      ? `<span class="ba-pill${e.policy.action !== 'allow' ? ' ba-warn' : ''}">${esc(e.policy.action)} \u00b7 ${esc(e.policy.ruleId)}</span>${e.policy.stage2 ? `<span class="ba-pill${e.policy.stage2.action !== 'allow' ? ' ba-warn' : ''}">stage2: ${esc(e.policy.stage2.action)}</span>${e.policy.stage2.cached ? '<span class="ba-pill">cached</span>' : ''}` : ''}` : '';
-    return `<div class="ba-card ba-http${it.isWrite ? ' ba-write' : ''}${e.live || e.liveAtEnd ? ' ba-live' : ''}" data-kind="http" data-write="${it.isWrite ? '1' : '0'}"><div class="ba-hdr">${ts}<span class="ba-pill${it.isWrite ? ' ba-pill-write' : ''}">${esc(eff)}</span><span class="ba-pill">${esc(String(e.status ?? 0))}</span>${pol}${e.live || e.liveAtEnd ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${warns.map(w => `<span class="ba-pill ba-warn">${esc(w)}</span>`).join('')}<span class="ba-url">${esc(e.url || '')}</span></div>${acts}${shape}</div>`;
+      ? `<span class="ba-pill${e.policy.action !== 'allow' ? ' ba-warn' : ''}">${esc(e.policy.action)} \u00b7 ${esc(e.policy.ruleId)}</span>${s2 ? `<span class="ba-pill${s2.action !== 'allow' ? ' ba-warn' : ''}">stage2: ${esc(s2.action)}</span>${typeof s2.shotSeq === 'number' ? `<span class="ba-pill">shot #${esc(String(s2.shotSeq))}</span>` : ''}` : ''}` : '';
+    const s2Reason = s2?.reason ? `<div class="ba-sub">Stage 2 (${esc(s2.action)}): ${esc(s2.reason)}</div>` : '';
+    return `<div class="ba-card ba-http${it.isWrite ? ' ba-write' : ''}${e.live || e.liveAtEnd ? ' ba-live' : ''}" data-kind="http" data-write="${it.isWrite ? '1' : '0'}"><div class="ba-hdr">${ts}<span class="ba-pill${it.isWrite ? ' ba-pill-write' : ''}">${esc(eff)}</span><span class="ba-pill">${esc(String(e.status ?? 0))}</span>${pol}${e.live || e.liveAtEnd ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${warns.map(w => `<span class="ba-pill ba-warn">${esc(w)}</span>`).join('')}<span class="ba-url">${esc(e.url || '')}</span></div>${acts}${s2Reason}${preview}${shape}</div>`;
   }).join('');
 }
 

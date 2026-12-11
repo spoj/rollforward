@@ -283,7 +283,8 @@ test('Finding 8: judgeBrowserSession skips both start-record live:true and http_
       import { initSystem, rfDir, saveTree, writeJson } from './src/system.ts';
       import { createInstance, openStore } from './src/store.ts';
       import { ownSeries } from './test/owner-fixture.ts';
-      import { judgeBrowserSession, readBrowserAudit, setBrowserDecide } from './src/browsers.ts';
+      import { judgeBrowserSession, readBrowserAudit } from './src/browsers.ts';
+      import { setExecPolicyDecider } from './src/connections.ts';
 
       const root = ${JSON.stringify(root)}, alice = 'alice@demo.test';
       initSystem(root);
@@ -329,16 +330,16 @@ test('Finding 8: judgeBrowserSession skips both start-record live:true and http_
       writeFileSync(join(mDir, 'sess-live.json'), JSON.stringify(manifest));
 
       const judged = [];
-      setBrowserDecide(async input => {
-        judged.push(input.req.path);
-        return { action: 'allow', reason: 'ok', cost: 0.001, payloadSensitive: 0.1 };
+      setExecPolicyDecider(async input => {
+        for (const w of input.window?.writes ?? []) judged.push(w.path);
+        return { action: 'allow', reason: 'ok', cost: 0.001 };
       });
       await judgeBrowserSession(inst, manifest);
       const audit = readBrowserAudit(inst, 'sess-live');
       assert.deepEqual(judged, ['/api/agent-only'], 'only non-live agent write reaches Stage-2');
       assert.equal(audit.policy?.totalWrites, 1);
       assert.deepEqual(Object.keys(audit.policy?.decisions ?? {}), ['4']);
-      setBrowserDecide(undefined);
+      setExecPolicyDecider(undefined);
     `], { cwd: app, encoding: 'utf8', timeout: 20_000 });
     assert.equal(typeof out, 'string');
   } finally {

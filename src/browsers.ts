@@ -10,16 +10,14 @@ import { pipeline } from 'node:stream/promises';
 import { HttpError, instance, newId, openFile, openFileDetailed, replaceReadOnly, type Instance } from './store.ts';
 import { lender, loginGeneration, logins, loginSiteId, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Login } from './logins.ts';
 import { getDomain } from 'tldts';
-import { ceilingRev, checkHost, covers, disallowedView, except, instanceAuthorityContext, isHostDisallowed, letIn, policyRevision, resolvesInternal, setLetIn, withStage2Slot } from './connections.ts';
+import { buildRunAuthorityAndTask, ceilingRev, checkHost, covers, disallowedView, except, isHostDisallowed, letIn, liveStage2DeadlineMs, policyRevision, recordStage2Cost, resolveLiveExecPolicyDecider, resolvesInternal, setLetIn, withStage2Slot } from './connections.ts';
 import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, isSelfRollForwardHost, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
-import { recordCost } from './costs.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
 import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, isVerdictReuseEligible, loadExecPolicyConfig, stage1, type CompactPolicyDecision, type Decide, type DecideInput, type Verdict } from './execpolicy.ts';
-import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
+import { compactDecision, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubFreeTextSecrets, scrubText } from './redact.ts';
 
@@ -2331,15 +2329,6 @@ export type BrowserDecideVerdict = Verdict;
 export type BrowserDecideInput = DecideInput;
 export type BrowserDecide = Decide;
 
-let defaultBrowserDecide: BrowserDecide | undefined;
-let defaultBrowserDecideDeadlineMs = 8_000;
-let defaultBrowserDecideModel: string | undefined;
-export function setBrowserDecide(fn?: BrowserDecide, deadlineMs?: number) {
-  defaultBrowserDecide = fn;
-  defaultBrowserDecideDeadlineMs = deadlineMs && deadlineMs > 0 ? deadlineMs : 8_000;
-  defaultBrowserDecideModel = undefined;
-}
-
 export type BrowserPolicyFlagged = {
   n?: number;
   op: string;
@@ -2355,7 +2344,6 @@ export type BrowserPolicySummary = {
   allow: number;
   deny: number;
   escalate: number;
-  requireApproval: number;
   flagged: BrowserPolicyFlagged[];
 };
 
@@ -2854,8 +2842,10 @@ function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
   }
 }
 
-const BROWSER_DECIDE_DEADLINE_MS = 8_000;
 const MAX_STAGE2_JUDGMENTS_PER_SESSION = 32;
+const MAX_WRITES_PER_WINDOW = 16;
+const MAX_DRILLDOWN_PER_WINDOW = 8;
+const MAX_STAGE2_IMAGE_BYTES = 512 * 1024;
 const MAX_BROWSER_JUDGE_WORKERS = 2;
 const MAX_BROWSER_JUDGE_QUEUE = 64;
 type BrowserJudgeJob = { instId: string; sessionId: string; instRef?: Instance; decide?: BrowserDecide };
@@ -2885,14 +2875,14 @@ export async function drainBrowserJudgments(ms = 5_000): Promise<void> {
 }
 
 // Post-publish observe-only policy evaluation: reads the verified published http.jsonl (never mutating it,
-// never comparing container vs server clocks), runs Stage 1 + Stage 1.5 + optional Stage-2 `decide` on `escalate` entries
-// (deduplicating `write_escalate` writes per session by `projHash` strictly when `verdict.action === 'allow'` and
-// `typeof payloadSensitive === 'number' && payloadSensitive < 0.5`), and writes `<id>.policy.json` sidecar beside
-// `<manifestsDir>/<inst>/<id>.json`.
+// never comparing container vs server clocks), runs Stage 1 on every write, then groups escalated writes by their
+// nearest cursor-aligned screenshot (`manifest.shots` via `httpCursor`), collapsing in-window duplicate writes with
+// `count`, attaching the verified JPEG via `images`, and running bounded per-write drill-down on window `deny`.
+// Writes `<id>.policy.json` sidecar beside `<manifestsDir>/<inst>/<id>.json`.
 export async function judgeBrowserSession(
   inst: Instance,
   manifest: BrowserAuditManifest,
-  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string; model?: string } = {},
+  opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string } = {},
 ): Promise<BrowserPolicySidecar | undefined> {
   if (isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
@@ -2900,16 +2890,8 @@ export async function judgeBrowserSession(
   if (res.status === 'io_error') throw res.error ?? new Error(`failed reading browser audit log ${manifest.file}`);
   if (res.status !== 'ok' || !res.buf) return undefined;
 
-  const explicitDecide = opts.decide;
-  const resolveBrowserDecide = () => explicitDecide ?? defaultBrowserDecide;
-  const deadlineMs = () => opts.deadlineMs ?? defaultBrowserDecideDeadlineMs;
-  const resolveCfgModel = () => loadExecPolicyConfig().decide?.model;
-  const resolvePinnedModel = () => opts.model ?? resolveCfgModel();
-  let activeModel: string | undefined = resolvePinnedModel() ?? (!explicitDecide ? defaultBrowserDecideModel : undefined);
-  const t = treeView();
-  const seriesObj = inst.seriesId ? t.series[inst.seriesId] : undefined;
-  const rawTask = opts.task ?? `${seriesObj?.name ?? inst.seriesId}/${inst.label} run ${manifest.run} (${manifest.site})`;
-  const task = scrubFreeTextSecrets(rawTask).slice(0, 1500);
+  const resolveBrowserDecide = () => opts.decide ?? resolveLiveExecPolicyDecider();
+  const deadlineMs = () => opts.deadlineMs ?? liveStage2DeadlineMs();
 
   // Anchor authority context strictly to the run that opened this browser session, never crossing a later transfer/run.
   const runEntry = inst.log.findLast(e => e.op === 'run' && e.run === manifest.run);
@@ -2924,13 +2906,6 @@ export async function judgeBrowserSession(
       uptoSeq = e.seq;
     }
   }
-  const authority = resolveBrowserDecide()
-    ? instanceAuthorityContext(inst, runAuth?.owner ?? manifest.email ?? '', {
-        uptoSeq,
-        epoch: runAuth?.epoch,
-        autonomous: runAuth?.autonomous,
-      })
-    : undefined;
 
   const sidecar: BrowserPolicySidecar = {
     version: 1,
@@ -2944,46 +2919,125 @@ export async function judgeBrowserSession(
     allow: 0,
     deny: 0,
     escalate: 0,
-    requireApproval: 0,
     flagged: [],
     decisions: {},
   };
+
   let anyEvaluated = false;
-  let escalateCalls = 0;
+  let stage2Calls = 0;
   let exactCostTotal = 0;
   let estCostTotal = 0;
   let hasExactCost = false;
   let hasEstCost = false;
-  const seenByProjHash = new Map<string, BrowserDecideVerdict>();
 
   const flushBrowserStage2Costs = () => {
     if (!manifest.email || !(manifest.run > 0)) return;
-    const at = new Date().toISOString();
-    try {
-      if (hasExactCost && exactCostTotal > 0) {
-        recordCost({
-          at,
-          service: 'openrouter',
-          inst: inst.id,
-          run: manifest.run,
-          person: manifest.email,
-          cost: +exactCostTotal.toFixed(9),
-        });
-      }
-      if (hasEstCost) {
-        recordCost({
-          at,
-          service: 'openrouter',
-          inst: inst.id,
-          run: manifest.run,
-          person: manifest.email,
-          cost: +estCostTotal.toFixed(9),
-          estimated: true,
-        });
-      }
-    } catch (e) {
-      console.error(`browser Stage-2 cost for ${inst.id} run ${manifest.run}:`, e);
+    if (hasExactCost && exactCostTotal > 0) {
+      recordStage2Cost(inst, { cost: +exactCostTotal.toFixed(9) }, { run: manifest.run, person: manifest.email });
     }
+    if (hasEstCost) {
+      recordStage2Cost(inst, { cost: +estCostTotal.toFixed(9), estimated: true }, { run: manifest.run, person: manifest.email });
+    }
+  };
+
+  type EvaluatedWrite = {
+    entry: Entry;
+    safe: SafeRequestProjection;
+    compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict };
+    projHash: string;
+    bodyPreview?: string;
+    hardenedProducer: boolean;
+  };
+  type WriteGroup = {
+    key: string;
+    members: EvaluatedWrite[];
+    write: BrowserWindowWrite;
+  };
+
+  const shots = [...(manifest.shots ?? [])].sort((a, b) => a.seq - b.seq);
+  const nearestShotFor = (entryN: number | undefined): ShotManifestItem | undefined => {
+    if (!shots.length) return undefined;
+    if (typeof entryN !== 'number') return shots[0];
+    let before: ShotManifestItem | undefined;
+    let after: ShotManifestItem | undefined;
+    for (const s of shots) {
+      if (typeof s.httpCursor !== 'number') continue;
+      if (s.httpCursor <= entryN) before = s;
+      else if (!after) after = s;
+    }
+    return before ?? after ?? shots[0];
+  };
+
+  const shotImageCache = new Map<number, DecideImage | null>();
+  const loadShotImage = (shot: ShotManifestItem | undefined): DecideImage | undefined => {
+    if (!shot) return undefined;
+    if (shotImageCache.has(shot.seq)) return shotImageCache.get(shot.seq) ?? undefined;
+    const expected = manifest.artifacts[shot.file] ?? shot.sha256;
+    if (!expected) {
+      shotImageCache.set(shot.seq, null);
+      return undefined;
+    }
+    const imgRes = readVerifiedWorkspaceFile(inst.dir, shot.file, expected, MAX_AUDIT_SHOT_BYTES);
+    if (imgRes.status !== 'ok' || !imgRes.buf || imgRes.buf.length > MAX_STAGE2_IMAGE_BYTES) {
+      shotImageCache.set(shot.seq, null);
+      return undefined;
+    }
+    const img: DecideImage = { mimeType: 'image/jpeg', base64: imgRes.buf.toString('base64') };
+    shotImageCache.set(shot.seq, img);
+    return img;
+  };
+
+  const recordCostOf = (verdict: BrowserDecideVerdict) => {
+    const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
+    if (verdict.estimated === true) {
+      estCostTotal += cost;
+      hasEstCost = true;
+    } else if (cost > 0) {
+      exactCostTotal += cost;
+      hasExactCost = true;
+    }
+  };
+
+  const runWindowDecide = async (
+    rep: EvaluatedWrite,
+    writes: BrowserWindowWrite[],
+    shot: ShotManifestItem | undefined,
+    images: DecideImage[] | undefined,
+    task: string,
+    authority: ReturnType<typeof buildRunAuthorityAndTask>['authority'],
+  ): Promise<{ verdict: BrowserDecideVerdict; failed: boolean } | undefined> => {
+    if (isInstanceDeleted(inst) || stage2Calls >= MAX_STAGE2_JUDGMENTS_PER_SESSION) return undefined;
+    stage2Calls++;
+    let failed = false;
+    const verdict = await withStage2Slot(async () => {
+      if (isInstanceDeleted(inst)) return undefined;
+      const liveDecide = resolveBrowserDecide();
+      if (!liveDecide) return undefined;
+      return liveDecide(
+        {
+          decisionId: rep.compact.decisionId,
+          ruleId: rep.compact.ruleId,
+          stage1Action: rep.compact.action,
+          projHash: rep.projHash,
+          task,
+          authority,
+          window: {
+            site: manifest.site,
+            ...(shot && { shotSeq: shot.seq, pageUrl: shot.url, ...(shot.trigger && { trigger: shot.trigger }) }),
+            writes,
+          },
+          ...(images && { images }),
+        },
+        AbortSignal.timeout(deadlineMs()),
+      );
+    }, 'browser').catch(err => {
+      console.error(`browser stage2 verdict failed (${manifest.sessionId}/${rep.compact.decisionId}):`, err instanceof Error ? err.message : err);
+      failed = true;
+      return { action: 'deny' as const, reason: 'stage2_error' };
+    });
+    if (isInstanceDeleted(inst) || !verdict) return undefined;
+    if (!failed) recordCostOf(verdict);
+    return { verdict: shot && images ? { ...verdict, shotSeq: shot.seq } : verdict, failed };
   };
 
   try {
@@ -2995,6 +3049,8 @@ export async function judgeBrowserSession(
         if (parsed && typeof parsed === 'object') rawEntries.push(parsed);
       } catch {}
     }
+
+    const evaluated: EvaluatedWrite[] = [];
     for (const entry of mergeHttpEntries(rawEntries) as Entry[]) {
       if (isInstanceDeleted(inst)) return undefined;
       if (entry.live || entry.liveAtEnd) continue;
@@ -3004,117 +3060,118 @@ export async function judgeBrowserSession(
 
       const safe = entry as unknown as SafeRequestProjection;
       const projHash = computeProjectionHash(safe);
-      let decision = stage1(safe, { mode: 'observe' });
-      if (decision.action === 'escalate') {
-        const express = getExpressRuleEvaluator()?.(safe, {
-          workspaceId: runAuth?.workspace ?? seriesObj?.workspace,
-          seriesId: inst.seriesId || undefined,
-        });
-        if (express) {
-          decision = { ...express, decisionId: express.decisionId || decision.decisionId, mode: 'observe' };
-        }
-      }
+      const decision = stage1(safe, { mode: 'observe' });
       const compact: CompactPolicyDecision & { stage2?: BrowserDecideVerdict } = compactDecision({ ...decision, projHash });
-
-      const isEscalate = decision.action === 'escalate';
-      // Only dispatch Stage-2 / populate fast-path cache for projections produced by the hardened v2 redactor+extractor;
-      // pre-upgrade v0.3.7 entries (redactV/extractorV < 2) still get local Stage-1 sidecars without external dispatch.
       const hardenedProducer =
         typeof entry.redactV === 'number' && entry.redactV >= REDACT_V &&
         typeof entry.extractorV === 'number' && entry.extractorV >= EXTRACTOR_V;
-      // Shared fail-closed reuse guard: rejects shortened URLs/paths, templated query values, and incomplete decode/extraction.
-      const canDedup = isEscalate && hardenedProducer && isVerdictReuseEligible(safe);
-      if (resolveBrowserDecide() && isEscalate && hardenedProducer) {
-        const pinnedModel = resolvePinnedModel();
-        activeModel = pinnedModel ?? (!explicitDecide ? defaultBrowserDecideModel : activeModel);
-        const dedupKey = `${activeModel ?? ''}\0${projHash}`;
-        const cacheKey = buildFastPathKey({
-          seriesId: inst.seriesId || undefined,
-          authorityEpoch: runAuth?.epoch,
-          surface: 'browser',
-          target: manifest.site,
-          safe,
-          projHash,
-        });
-        const hit = cacheKey && activeModel ? lookupFastPath(cacheKey, activeModel, decision.decisionId) : undefined;
-        if (hit && !hit.audit) {
-          compact.stage2 = hit.verdict;
-        } else if (!hit && canDedup && seenByProjHash.has(dedupKey)) {
-          compact.stage2 = seenByProjHash.get(dedupKey)!;
-        } else {
-          if (hit) compact.stage2 = hit.verdict;
-          if (escalateCalls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
-            if (isInstanceDeleted(inst)) return undefined;
-            escalateCalls++;
-            let failed = false;
-            let callModel: string | undefined;
-            const verdict = await withStage2Slot(async () => {
-              if (isInstanceDeleted(inst)) return undefined;
-              const liveDecide = resolveBrowserDecide();
-              if (!liveDecide) return undefined;
-              callModel = resolvePinnedModel();
-              return liveDecide(
-                {
-                  decisionId: decision.decisionId,
-                  ruleId: decision.ruleId,
-                  stage1Action: decision.action,
-                  projHash,
-                  task,
-                  authority,
-                  req: safe,
-                },
-                AbortSignal.timeout(deadlineMs()),
-              );
-            }, 'browser').catch(() => {
-              failed = true;
-              return { action: 'deny' as const, reason: 'stage2_error' };
-            });
-            if (isInstanceDeleted(inst)) return undefined;
-            if (verdict) {
-              if (!hit || (!failed && verdict.action === 'deny')) {
-                compact.stage2 = verdict;
-              }
-              if (!failed) {
-                const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
-                if (verdict.estimated === true) {
-                  estCostTotal += cost;
-                  hasEstCost = true;
-                } else if (cost > 0) {
-                  exactCostTotal += cost;
-                  hasExactCost = true;
-                }
-                const recordedVerdict = withCacheModel(verdict, callModel);
-                if (!callModel && !resolvePinnedModel() && verdict.model) {
-                  activeModel = verdict.model;
-                  if (!explicitDecide) defaultBrowserDecideModel = verdict.model;
-                }
-                const liveNowModel = resolvePinnedModel();
-                if (!callModel || callModel === liveNowModel) {
-                  recordFastPathVerdict(cacheKey, recordedVerdict, decision.decisionId);
-                }
-                const usedModel = recordedVerdict.model ?? callModel ?? activeModel;
-                const usedDedupKey = `${usedModel ?? ''}\0${projHash}`;
-                if (verdict.action === 'deny' || (typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive >= 0.5)) {
-                  seenByProjHash.delete(usedDedupKey);
-                  seenByProjHash.delete(dedupKey);
-                } else if (canDedup && verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5) {
-                  seenByProjHash.set(usedDedupKey, { ...recordedVerdict, dedupOf: decision.decisionId });
-                }
-              }
-            }
-          }
-        }
-      }
+      const bodyPreview = typeof entry.bodyPreview === 'string' && entry.bodyPreview.length > 0 ? entry.bodyPreview : undefined;
 
       anyEvaluated = true;
       sidecar.totalWrites++;
       if (compact.action === 'allow') sidecar.allow++;
       else if (compact.action === 'deny') sidecar.deny++;
       else if (compact.action === 'escalate') sidecar.escalate++;
-      else if (compact.action === 'requireApproval') sidecar.requireApproval++;
 
       if (typeof entry.n === 'number') sidecar.decisions[String(entry.n)] = compact;
+      evaluated.push({ entry, safe, compact, projHash, bodyPreview, hardenedProducer });
+    }
 
+    const escalated = evaluated.filter(w => w.compact.action === 'escalate' && w.hardenedProducer);
+    if (resolveBrowserDecide() && escalated.length > 0) {
+      const { authority, task } = buildRunAuthorityAndTask(inst, {
+        owner: runAuth?.owner ?? manifest.email ?? '',
+        uptoSeq,
+        epoch: runAuth?.epoch,
+        autonomous: runAuth?.autonomous,
+        run: manifest.run,
+        site: manifest.site,
+        taskOverride: opts.task,
+      });
+
+      // Group escalated writes by nearest screenshot (preserving chronological window order).
+      const windows: Array<{ shot: ShotManifestItem | undefined; items: EvaluatedWrite[] }> = [];
+      const windowByShot = new Map<number, { shot: ShotManifestItem | undefined; items: EvaluatedWrite[] }>();
+      for (const item of escalated) {
+        const shot = nearestShotFor(typeof item.entry.n === 'number' ? item.entry.n : undefined);
+        const key = shot?.seq ?? 0;
+        let win = windowByShot.get(key);
+        if (!win) {
+          win = { shot, items: [] };
+          windowByShot.set(key, win);
+          windows.push(win);
+        }
+        win.items.push(item);
+      }
+
+      for (const win of windows) {
+        if (isInstanceDeleted(inst)) return undefined;
+        if (stage2Calls >= MAX_STAGE2_JUDGMENTS_PER_SESSION) break;
+        const shotImg = loadShotImage(win.shot);
+        const images = shotImg ? [shotImg] : undefined;
+
+        // Deduplicate identical (projHash, bodyPreview) writes within the same screenshot window.
+        const groups: WriteGroup[] = [];
+        const groupByKey = new Map<string, WriteGroup>();
+        for (const item of win.items) {
+          const prevHash = item.bodyPreview ? sha256Hex(Buffer.from(item.bodyPreview, 'utf8')).slice(0, 16) : '';
+          const gKey = `${item.projHash}\0${prevHash}`;
+          let g = groupByKey.get(gKey);
+          if (!g) {
+            g = {
+              key: gKey,
+              members: [],
+              write: {
+                method: item.safe.method,
+                effectiveMethod: item.safe.effectiveMethod,
+                url: item.safe.url,
+                path: item.safe.path,
+                ...(item.safe.reqType && { reqType: item.safe.reqType }),
+                count: 0,
+                ...(item.bodyPreview !== undefined && { bodyPreview: item.bodyPreview }),
+                completeness: item.safe.completeness,
+                ...(item.safe.dupKeys && { dupKeys: true as const }),
+              },
+            };
+            groupByKey.set(gKey, g);
+            groups.push(g);
+          }
+          g.members.push(item);
+          g.write.count = g.members.length;
+        }
+
+        for (let offset = 0; offset < groups.length; offset += MAX_WRITES_PER_WINDOW) {
+          if (isInstanceDeleted(inst)) return undefined;
+          if (stage2Calls >= MAX_STAGE2_JUDGMENTS_PER_SESSION) break;
+          const batch = groups.slice(offset, offset + MAX_WRITES_PER_WINDOW);
+          const batchRes = await runWindowDecide(batch[0].members[0], batch.map(g => g.write), win.shot, images, task, authority);
+          if (isInstanceDeleted(inst)) return undefined;
+          if (!batchRes) break;
+
+          if (batchRes.verdict.action === 'allow' || batchRes.failed || batch.length === 1) {
+            for (const g of batch) {
+              for (const m of g.members) m.compact.stage2 = batchRes.verdict;
+            }
+          } else {
+            // Bounded per-group drill-down on window deny to isolate the offending write(s) from innocent chrome in the same window.
+            let drilled = 0;
+            for (const g of batch) {
+              if (drilled < MAX_DRILLDOWN_PER_WINDOW && stage2Calls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
+                drilled++;
+                const subRes = await runWindowDecide(g.members[0], [g.write], win.shot, images, task, authority);
+                if (isInstanceDeleted(inst)) return undefined;
+                const v = subRes?.verdict ?? batchRes.verdict;
+                for (const m of g.members) m.compact.stage2 = v;
+              } else {
+                for (const m of g.members) m.compact.stage2 = batchRes.verdict;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (const { entry, compact } of evaluated) {
       if ((compact.action === 'deny' || compact.stage2?.action === 'deny') && sidecar.flagged.length < 32) {
         const op = Array.isArray(entry.actions) && (entry.actions as any[])[0]?.op
           ? String((entry.actions as any[])[0].op)

@@ -14,8 +14,7 @@ import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
-import { compactDecision, computeProjectionHash, getExpressRuleEvaluator, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
-import { buildFastPathKey, lookupFastPath, recordFastPathVerdict, withCacheModel } from './execpolicy-cache.ts';
+import { compactDecision, computeProjectionHash, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { createDecider } from './decide.ts';
 import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -329,7 +328,6 @@ function addLink(a: CallRun, url: URL, link: Link) {
 }
 
 let customDecider: Decide | undefined;
-let customDeciderModel: string | undefined;
 let configDeciderModel: string | undefined;
 let configDecider: Decide | undefined;
 let stage2InFlight = 0;
@@ -339,6 +337,10 @@ const runEntries = new WeakMap<CallRun, Entry>();
 
 function currentStage2Cap(): number {
   return Math.max(1, loadExecPolicyConfig().decide?.maxInFlight ?? 4);
+}
+
+export function liveStage2DeadlineMs(): number {
+  return loadExecPolicyConfig().decide?.deadlineMs ?? 8_000;
 }
 
 function browserStage2Cap(cap = currentStage2Cap()): number {
@@ -392,27 +394,6 @@ export async function withStage2Slot<T>(fn: () => Promise<T>, kind: 'api' | 'bro
 
 export function setExecPolicyDecider(fn: Decide | undefined) {
   customDecider = fn;
-  customDeciderModel = undefined;
-}
-
-function activeDeciderModel(cfg: ExecPolicyConfig): string {
-  if (customDecider) return cfg.decide?.model ?? customDeciderModel ?? '';
-  return cfg.decide?.model ?? '';
-}
-
-function recordVerdictForCache(
-  cacheKey: string | undefined,
-  verdict: Verdict,
-  decisionId: string,
-  cfgModel: string | undefined,
-  isCustom: boolean,
-): void {
-  if (isCustom && verdict.model && !cfgModel) customDeciderModel = verdict.model;
-  if (!cacheKey) return;
-  // Never let an obsolete pre-reload model's late completion overwrite the newly configured model's cache/deny history (including if disabled).
-  const liveModel = loadExecPolicyConfig().decide?.model;
-  if (cfgModel && cfgModel !== liveModel) return;
-  recordFastPathVerdict(cacheKey, withCacheModel(verdict, cfgModel), decisionId);
 }
 
 export function getExecPolicyDecider(): Decide | undefined {
@@ -603,9 +584,9 @@ export function instanceAuthorityContext(
   };
 }
 
-function recordStage2Cost(
+export function recordStage2Cost(
   inst: Instance,
-  verdict: Verdict,
+  verdict: Pick<Verdict, 'cost' | 'estimated'>,
   opts?: { run?: number; person?: string; onCost?: (cost: number, estimated?: boolean) => void },
 ) {
   const cost = typeof verdict.cost === 'number' && Number.isFinite(verdict.cost) && verdict.cost >= 0 ? verdict.cost : 0;
@@ -639,17 +620,29 @@ function recordStage2Cost(
   }
 }
 
-function instanceTaskSummary(inst: Instance, authority: AuthorityContext): string {
+function instanceTaskSummary(inst: Instance, authority: AuthorityContext, opts?: { run?: number; site?: string }): string {
   const seriesName = inst.seriesId ? treeView().series[inst.seriesId]?.name : undefined;
-  const header = seriesName ? `${seriesName} / ${inst.label}` : inst.label;
+  const base = seriesName ? `${seriesName} / ${inst.label}` : inst.label;
+  const header = opts?.site ? `${base}${opts.run !== undefined ? ` run ${opts.run}` : ''} (${opts.site})` : base;
   const userNotes = authority.ownerInstructions.slice(-3).join('\n');
   const combined = userNotes ? `${header}\n${userNotes}` : header;
   return scrubFreeTextSecrets(combined).slice(0, 1500);
 }
 
-// Reserve 1 slot for Stage-1 escalations whenever maxInFlight > 1 so observeAllWrites bursts cannot starve them.
-const stage2Full = (maxInFlight: number, priority: 'escalate' | 'observeAll') =>
-  stage2InFlight >= (priority === 'observeAll' && maxInFlight > 1 ? maxInFlight - 1 : maxInFlight);
+export function buildRunAuthorityAndTask(
+  inst: Instance,
+  opts: { owner: string; uptoSeq?: number; epoch?: number; autonomous?: boolean; run?: number; site?: string; taskOverride?: string },
+): { authority: AuthorityContext; task: string } {
+  const authority = instanceAuthorityContext(inst, opts.owner, {
+    uptoSeq: opts.uptoSeq,
+    epoch: opts.epoch,
+    autonomous: opts.autonomous,
+  });
+  const task = opts.taskOverride !== undefined
+    ? scrubFreeTextSecrets(opts.taskOverride).slice(0, 1500)
+    : instanceTaskSummary(inst, authority, { run: opts.run, site: opts.site });
+  return { authority, task };
+}
 
 export function judgeLater(
   inst: Instance,
@@ -658,20 +651,16 @@ export function judgeLater(
     decide?: Decide;
     deadlineMs?: number;
     maxInFlight?: number;
-    priority?: 'escalate' | 'observeAll';
     run?: number;
     person?: string;
     onCost?: (cost: number, estimated?: boolean) => void;
-    onVerdict?: (verdict: Verdict, cfgModel?: string, isCustom?: boolean) => void;
   },
 ): Promise<void> {
   const isDeleted = () => Boolean(inst.hole || inst.doc?.status === 'deleted');
   if (isDeleted()) return Promise.resolve();
   const cfg = loadExecPolicyConfig();
-  const isCustom = Boolean(opts?.decide || customDecider);
   const fn = opts?.decide ?? resolveDecider(cfg);
   if (!fn) return Promise.resolve();
-  const cfgModel = cfg.decide?.model;
   const maxInFlight = opts?.maxInFlight ?? cfg.decide?.maxInFlight ?? 4;
   const deadlineMs = opts?.deadlineMs ?? cfg.decide?.deadlineMs ?? 8000;
   const common = {
@@ -681,9 +670,7 @@ export function judgeLater(
     ...(input.stage1Action && { stage1Action: input.stage1Action }),
     ...(input.projHash && { projHash: input.projHash }),
   };
-  if (stage2Full(maxInFlight, opts?.priority ?? 'escalate')) {
-    // An observed write's skip is not logged: observeAllWrites bursts would fill log.jsonl with them.
-    if (opts?.priority === 'observeAll') return Promise.resolve();
+  if (stage2InFlight >= maxInFlight) {
     try {
       inst.append('server', 'verdict', {
         ...common,
@@ -702,18 +689,14 @@ export function judgeLater(
       verdict => {
         if (isDeleted()) return;
         recordStage2Cost(inst, verdict, { run: opts?.run, person: opts?.person, onCost: opts?.onCost });
-        try {
-          opts?.onVerdict?.(verdict, cfgModel, isCustom);
-        } catch (e) {
-          console.error('stage2 cache:', e);
-        }
         inst.append('server', 'verdict', {
           ...common,
           verdict,
           elapsedMs: Math.round(performance.now() - t0),
         });
       },
-      () => {
+      err => {
+        console.error(`stage2 verdict failed (${input.decisionId}):`, err instanceof Error ? err.message : err);
         if (isDeleted()) return;
         inst.append('server', 'verdict', {
           ...common,
@@ -1156,7 +1139,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     hdr?: Record<string, string>;
     hdrConflict?: true;
     actions?: SemanticAction[];
-    bodyShape?: Record<string, string>;
     completeness?: { transport: string; decode: string; extract: string; reasons?: string[] };
     dupKeys?: true;
     policy?: CompactPolicyDecision;
@@ -1324,7 +1306,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       (body !== undefined ? body.length > 0 : bodyExpected);
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
-    let deferredJudge: { input: DecideInput; cacheKey?: string; decisionId: string } | undefined;
+    let deferredJudge: DecideInput | undefined;
     if (!s && !link) {
       const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
       // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
@@ -1426,15 +1408,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             ...stage1(descriptor.safe, { mode: effectiveMode }),
             projHash,
           };
-      if (!cfg.configError && decision.action === 'escalate') {
-        const express = getExpressRuleEvaluator()?.(descriptor.safe, {
-          workspaceId: instWorkspace,
-          seriesId: a.inst.seriesId || undefined,
-        });
-        if (express) {
-          decision = { ...express, decisionId: express.decisionId || decision.decisionId, mode: effectiveMode, projHash };
-        }
-      }
 
       const setAudit = () => {
         auditMeta = Object.fromEntries(Object.entries({
@@ -1443,7 +1416,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           hdr: methods.hdr,
           hdrConflict: methods.hdrConflict || undefined,
           actions: descriptor.safe.actions.length ? descriptor.safe.actions : undefined,
-          bodyShape: descriptor.safe.bodyShape,
           completeness: descriptor.safe.completeness,
           dupKeys: descriptor.safe.dupKeys,
           policy: { ...compactDecision(decision), atSeq: admissionAtSeq },
@@ -1459,28 +1431,17 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`blocked by policy: ${decision.ruleId} (decisionId=${decision.decisionId})\n`);
       };
 
-      if (cfg.configError || (effectiveMode !== 'observe' && (decision.action === 'deny' || decision.action === 'requireApproval'))) {
+      if (cfg.configError || (effectiveMode !== 'observe' && decision.action === 'deny')) {
         refusePolicy();
         return;
       }
 
       if (decision.action === 'escalate') {
-        const isCustom = Boolean(customDecider);
         const decide = resolveDecider(cfg);
-        const cfgModel = cfg.decide?.model;
-        const activeModel = activeDeciderModel(cfg);
-        const cacheKey = decide
-          ? buildFastPathKey({
-              seriesId: a.inst.seriesId || undefined,
-              authorityEpoch: runAuth?.epoch,
-              safe: descriptor.safe,
-              projHash,
-            })
-          : undefined;
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
-        const maxInFlight = cfg.decide?.maxInFlight ?? 4;
         const buildDecideInput = (): DecideInput => {
-          const authority = instanceAuthorityContext(a.inst, instOwner, {
+          const { authority, task } = buildRunAuthorityAndTask(a.inst, {
+            owner: instOwner,
             uptoSeq: admissionAtSeq,
             epoch: runAuth?.epoch,
             autonomous: runAuth?.autonomous,
@@ -1490,30 +1451,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             ruleId: decision.ruleId,
             stage1Action: decision.action,
             projHash,
-            task: instanceTaskSummary(a.inst, authority),
+            task,
             authority,
             req: descriptor.safe,
             ...(bodyPreview !== undefined && { bodyPreview }),
           };
         };
-        // Enforce mode always evaluates live Stage 2 (fast-path cache is observe/shadow telemetry until instance+payload keyed).
-        const hit = effectiveMode !== 'enforce' && decide && cacheKey && activeModel
-          ? lookupFastPath(cacheKey, activeModel, decision.decisionId)
-          : undefined;
-        if (hit) {
-          decision.stage2 = hit.verdict;
-          if (hit.audit && decide) {
-            deferredJudge = {
-              input: buildDecideInput(),
-              cacheKey,
-              decisionId: decision.decisionId,
-            };
-          }
-        } else if (effectiveMode === 'enforce') {
-          let stage2Failed = false;
+        if (effectiveMode === 'enforce') {
           decision.stage2 = decide
-            ? await decide(buildDecideInput(), AbortSignal.timeout(deadlineMs)).catch(() => {
-                stage2Failed = true;
+            ? await decide(buildDecideInput(), AbortSignal.timeout(deadlineMs)).catch(err => {
+                console.error(`stage2 verdict failed (${decision.decisionId}):`, err instanceof Error ? err.message : err);
                 return { action: 'deny' as const, reason: 'stage2_error' };
               })
             : { action: 'deny', reason: 'no_decider' };
@@ -1525,9 +1472,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
               if (est) a.estimated = true;
             },
           });
-          if (decide && !stage2Failed) {
-            recordVerdictForCache(cacheKey, decision.stage2, decision.decisionId, cfgModel, isCustom);
-          }
           if (decision.stage2.action === 'deny') {
             refusePolicy();
             return;
@@ -1539,11 +1483,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           if (offer) use(a.inst, a.n, offer);
           verifyServiceConnection();
         } else if (decide) {
-          deferredJudge = {
-            input: buildDecideInput(),
-            cacheKey,
-            decisionId: decision.decisionId,
-          };
+          deferredJudge = buildDecideInput();
         }
       }
 
@@ -1636,11 +1576,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       doneWork.resolve();
       // Judged whether or not the upstream answered: a reset write may still have reached it.
       if (deferredJudge) {
-        const dj = deferredJudge;
-        void judgeLater(a.inst, dj.input, {
+        void judgeLater(a.inst, deferredJudge, {
           run: a.n,
           person: a.runner,
-          onVerdict: (v, usedModel, usedCustom) => recordVerdictForCache(dj.cacheKey, v, dj.decisionId, usedModel, Boolean(usedCustom)),
           onCost: (c, est) => {
             a.cost += c;
             if (est) a.estimated = true;

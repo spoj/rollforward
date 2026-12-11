@@ -43,7 +43,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
       file: 'browser/run 1 erp.jsonl',
       cdpFile: 'browser/run 1 erp.cdp.jsonl',
     },
-    policy: { mode: 'observe', totalWrites: 1, allow: 0, deny: 0, escalate: 0, requireApproval: 1, flagged: [{ n: 2, op: 'formservice:W', ruleId: 'e1_ais_write', action: 'requireApproval' }] },
+    policy: { mode: 'observe', totalWrites: 2, allow: 0, deny: 1, escalate: 1, flagged: [{ n: 2, op: 'POST', ruleId: 'write_duplicate_json_keys', action: 'deny' }] },
     integrity: { ok: true, checked: 3, tampered: [], missing: [] },
     http: [
       {
@@ -54,18 +54,19 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
       {
         n: 2, t: '2026-11-27T10:00:03Z', method: 'POST', effectiveMethod: 'DELETE', isWrite: true, status: 200,
         url: 'https://erp.example.com/jderest/v2/formservice',
-        actions: [{ family: 'e1-ais', op: 'formservice:W', resource: 'P0411_W0411A', coverage: 'complete' }],
+        actions: [{ family: 'rest', op: 'rest:POST', resource: '/jderest/v2/formservice', coverage: 'complete' }],
         bodyShape: { formName: 'string', formServiceAction: 'string' },
         dupKeys: true,
-        policy: { decisionId: 'd1', mode: 'observe', action: 'requireApproval', ruleId: 'e1_ais_write', policyVersion: 'v1' },
+        policy: { decisionId: 'd1', mode: 'observe', action: 'deny', ruleId: 'write_duplicate_json_keys' },
       },
       {
         n: 3, t: '2026-11-27T10:00:03.500Z', method: 'POST', effectiveMethod: 'POST', isWrite: true, status: 204,
         url: 'https://erp.example.com/api/telemetry',
-        actions: [{ family: 'rest', op: 'POST', resource: '/api/telemetry', coverage: 'complete' }],
+        actions: [{ family: 'rest', op: 'rest:POST', resource: '/api/telemetry', coverage: 'complete' }],
+        bodyPreview: '{"event":"page_view","form":"P0411_W0411A"}',
         policy: {
           decisionId: 'd2', mode: 'observe', action: 'escalate', ruleId: 'write_escalate',
-          stage2: { action: 'allow', reason: 'fastpath:allow eff=6.0', model: 'typesafe/jev-1.14', cached: true, dedupOf: 'd0' },
+          stage2: { action: 'allow', reason: 'systemone:allow pAllow=0.940 conf=0.880', model: 'typesafe/jev-1.14', shotSeq: 1 },
         },
       },
     ],
@@ -175,8 +176,8 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
               seq: 11, at: '2026-11-27T10:00:13Z', by: 'agent', op: 'call', run: 1, name: 'erp', method: 'POST',
               path: '/AP/telemetry', status: 200, bytes: 12,
               policy: {
-                decisionId: 'dec-cached', mode: 'enforce', action: 'escalate', ruleId: 'write_escalate',
-                stage2: { action: 'allow', reason: 'fastpath:allow eff=7.0', model: 'typesafe/jev-1.14', cached: true, dedupOf: 'dec-prev' },
+                decisionId: 'dec-s2', mode: 'enforce', action: 'escalate', ruleId: 'write_escalate',
+                stage2: { action: 'allow', reason: 'systemone:allow pAllow=0.950 conf=0.900', model: 'typesafe/jev-1.14' },
               },
             },
           ],
@@ -220,8 +221,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   assert.match(auditFeedText, /Overwrite lacks ETag/);
   assert.match(auditFeedText, /stage2: allow/);
   assert.match(auditFeedText, /Copy matches monthly close/);
-  assert.match(auditFeedText, /fastpath:allow eff=7\.0/);
-  assert.ok(await page.locator('#audit .ba-pill', { hasText: 'cached' }).count() >= 1, 'instance call row shows cached pill');
+  assert.match(auditFeedText, /systemone:allow pAllow=0\.950 conf=0\.900/);
   assert.equal(await page.locator('#log img[src*="/files/"]').count(), 0, 'v2 shot event in instance feed must NOT load unverified /files/ image');
   await btn.click();
 
@@ -248,13 +248,15 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   await page.locator('[data-act="ba-shot-unzoom"]').click();
   await page.locator('#ba-list').waitFor({ state: 'visible' });
 
-  // Verify override badge, dupKeys red pill, policy badge, current CdpEntry fields, merged http_end error, and withheld tampered shot
+  // Verify override badge, dupKeys red pill, policy badge, bodyPreview + historical bodyShape, Stage-2 shot pill & reason, current CdpEntry fields, merged http_end error, and withheld tampered shot
   const listText = await page.locator('#ba-list').textContent() ?? '';
   assert.match(listText, /POST → DELETE/);
-  assert.match(listText, /formservice:W/);
   assert.match(listText, /dupKeys/);
-  assert.match(listText, /e1_ais_write/);
-  assert.ok(await page.locator('#ba-list .ba-pill', { hasText: 'cached' }).count() >= 1, 'browser audit row shows cached pill');
+  assert.match(listText, /write_duplicate_json_keys/);
+  assert.match(listText, /Shape:\s*formName:string, formServiceAction:string/, 'historical bodyShape renders when bodyPreview is absent');
+  assert.match(listText, /Body:\s*\{"event":"page_view","form":"P0411_W0411A"\}/, 'bodyPreview renders on browser HTTP row');
+  assert.match(listText, /Stage 2 \(allow\): systemone:allow pAllow=0\.940 conf=0\.880/, 'stage2 reason renders on browser HTTP row');
+  assert.ok(await page.locator('#ba-list .ba-http .ba-pill', { hasText: 'shot #1' }).count() >= 1, 'browser HTTP row shows attached shot #N pill');
   assert.match(listText, /session:a1/);
   assert.match(listText, /bytes=256/);
   assert.match(listText, new RegExp(`sha256=${'d'.repeat(64)}`));
@@ -289,20 +291,14 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   await page.waitForFunction(() => document.querySelectorAll('#ba-list .ba-card').length === 1);
   assert.equal(await page.locator('#ba-list .ba-card').count(), 1);
 
-  // Close modal, switch back to Conversation tab, and verify verbatim HTML-escaped execpolicy scopes render on proposal cards!
+  // Close modal, switch back to Conversation tab, and verify historical execpolicy proposals render prose cleanly without legacy .ep-scope cards
   await page.keyboard.press('Escape');
   await page.locator('#log [data-act="audit"]').click();
-  await page.locator('.ep-scope').first().waitFor({ state: 'visible' });
-  const allScopesText = (await page.locator('.ep-scope').allTextContents()).join('\n');
-  assert.match(allScopesText, /Approval scope/);
-  assert.match(allScopesText, /graph:sendMail/);
-  assert.match(allScopesText, /partner\.test/);
-  assert.match(allScopesText, /Mail approval binds recipient domains and use count only/);
-  assert.match(allScopesText, /\/v1\.0\/drives\/d1\/items\/01BYE5RZ6QN3K4L8M9N2P5Q7/, 'verbatim unredacted target rendered on card');
-  assert.match(allScopesText, /DELETE FROM staging WHERE id = :id/, 'verbatim SQL rendered on card');
-  assert.match(allScopesText, /"value":"42"/, 'verbatim SQL parameters rendered on card');
-  assert.match(allScopesText, /IDs:\s*\["id-1","id-2"\]/, 'unambiguous JSON DeleteByIds IDs rendered on card');
-  assert.match(allScopesText, /Max uses:\s*1/);
+  await page.locator('#conv .post').first().waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#conv .ep-scope').count(), 0, 'legacy Approval scope card UI is removed');
+  const convText = await page.locator('#conv').textContent() ?? '';
+  assert.match(convText, /Approve sending Q4 pack\?/);
+  assert.match(convText, /Approve deleting File A\?/);
 
   await page.close();
 });
