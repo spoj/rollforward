@@ -122,3 +122,29 @@ test('other invocations go to bash unchanged', () => {
   assert.equal(r.status, 0);
   assert.match(r.stdout, /GNU bash/);
 });
+
+test('concurrent fast commands with long RF_BASH_TIMEOUT exit promptly without hanging or leaking watchdogs', async () => {
+  const results = await Promise.all(Array.from({ length: 20 }, () => new Promise<{ code: number | null; signal: NodeJS.Signals | null; ms: number }>((resolve, reject) => {
+    const started = Date.now();
+    const c = spawn('/bin/sh', [wrapper, '-c', 'echo fast; exit 7'], {
+      env: { ...process.env, RF_BASH_TIMEOUT: '7321' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    });
+    const timer = setTimeout(() => {
+      try { process.kill(-c.pid!, 'SIGKILL'); } catch {}
+      reject(new Error('rf-bash hung on fast command'));
+    }, 5000);
+    c.stdout.resume();
+    c.stderr.resume();
+    c.once('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, ms: Date.now() - started });
+    });
+  })));
+  for (const r of results) {
+    assert.equal(r.code, 7);
+    assert.equal(r.signal, null);
+    assert.ok(r.ms < 5000, `fast command took ${r.ms} ms`);
+  }
+});

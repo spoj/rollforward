@@ -31,76 +31,69 @@ if [ -r "/proc/$$/stat" ]; then
 fi
 
 if [ "$pgid" = "$$" ]; then
-  timed_out=0
-  trap 'timed_out=1' ALRM
-  # Watchdog stays in PGID $$ with stdio redirected to /dev/null so it never holds pipes open and dies atomically on kill(-$$, SIGKILL).
-  /bin/sh -c '
-    parent=$1
-    limit=$2
-    got_term=0
-    spid=""
-    trap '\''got_term=1; [ -n "$spid" ] && kill "$spid" 2>/dev/null'\'' TERM
-    signal_group() {
-      _sig=$1
-      _found=0
-      for _f in /proc/[0-9]*/stat; do
-        [ -r "$_f" ] || continue
-        _pid=${_f#/proc/}
-        _pid=${_pid%/stat}
-        [ "$_pid" = "$parent" ] && continue
-        [ "$_pid" = "$$" ] && continue
-        IFS= read -r _s < "$_f" 2>/dev/null || continue
-        case "$_s" in *") "*) ;; *) continue ;; esac
-        _s=${_s##*\) }
-        set -f
-        # shellcheck disable=SC2086
-        set -- $_s
-        set +f
-        if [ "$3" = "$parent" ] && [ "$1" != "Z" ]; then
-          _found=1
-          [ -n "$_sig" ] && kill "-$_sig" "$_pid" 2>/dev/null
-        fi
+  # Replace /bin/sh in-place with /bin/bash (preserving PID == PGID == $$) so the watchdog uses bash's built-in
+  # `read -t "$limit"` on a cancel pipe with zero child `sleep` processes and zero fork/SIGTERM signal races.
+  exec /bin/bash -c '
+    limit=$1
+    cmd=$2
+    stop_msg=$3
+    timed_out=0
+    trap "timed_out=1" ALRM
+    parent=$$
+    exec {wfd}> >(
+      exec >/dev/null 2>&1
+      self=$BASHPID
+      signal_group() {
+        _sig=$1
+        _found=0
+        for _f in /proc/[0-9]*/stat; do
+          [ -r "$_f" ] || continue
+          _pid=${_f#/proc/}
+          _pid=${_pid%/stat}
+          [ "$_pid" = "$parent" ] && continue
+          [ "$_pid" = "$self" ] && continue
+          IFS= read -r _s < "$_f" 2>/dev/null || continue
+          case "$_s" in *") "*) ;; *) continue ;; esac
+          _s=${_s##*\) }
+          set -f
+          # shellcheck disable=SC2086
+          set -- $_s
+          set +f
+          if [ "$3" = "$parent" ] && [ "$1" != "Z" ]; then
+            _found=1
+            [ -n "$_sig" ] && kill "-$_sig" "$_pid" 2>/dev/null
+          fi
+        done
+        return $((1 - _found))
+      }
+      read -r -t "$limit"
+      rc=$?
+      # rc <= 128 means EOF or input on the cancel pipe (command finished normally or parent exited).
+      [ "$rc" -gt 128 ] || exit 0
+      kill -0 "$parent" 2>/dev/null || exit 0
+      kill -ALRM "$parent" 2>/dev/null || exit 0
+      signal_group TERM
+      _end=$((SECONDS + 10))
+      while [ "$SECONDS" -lt "$_end" ]; do
+        signal_group "" || break
+        sleep 0.1
       done
-      return $((1 - _found))
-    }
-    [ "$got_term" -eq 0 ] || exit 0
-    sleep "$limit" &
-    spid=$!
-    if [ "$got_term" -eq 1 ]; then
-      kill "$spid" 2>/dev/null
-      wait "$spid" 2>/dev/null
-      exit 0
-    fi
-    wait "$spid" 2>/dev/null
-    if [ "$got_term" -eq 1 ]; then
-      kill "$spid" 2>/dev/null
-      wait "$spid" 2>/dev/null
-      exit 0
-    fi
-    kill -0 "$parent" 2>/dev/null || exit 0
-    kill -ALRM "$parent" 2>/dev/null || exit 0
-    signal_group TERM
-    _end=$(($(date +%s) + 10))
-    while [ "$(date +%s)" -lt "$_end" ]; do
-      signal_group "" || break
-      sleep 0.1
-    done
-    if signal_group KILL; then
-      sleep 0.05
-      signal_group KILL
-    fi
-  ' rf-bash-watchdog "$$" "$limit" </dev/null >/dev/null 2>&1 &
-  wd=$!
-  /bin/bash -c "$2"
-  code=$?
-  if [ "$timed_out" -eq 1 ]; then
+      if signal_group KILL; then
+        sleep 0.05
+        signal_group KILL
+      fi
+    )
+    wd=$!
+    /bin/bash -c "$cmd" {wfd}>&-
+    code=$?
+    exec {wfd}>&-
     wait "$wd" 2>/dev/null
-    echo "$STOP_MSG" >&2
-    exit 124
-  fi
-  kill "$wd" 2>/dev/null
-  wait "$wd" 2>/dev/null
-  exit "$code"
+    if [ "$timed_out" -eq 1 ]; then
+      echo "$stop_msg" >&2
+      exit 124
+    fi
+    exit "$code"
+  ' rf-bash-runner "$limit" "$2" "$STOP_MSG"
 fi
 
 started=$(date +%s)
