@@ -159,6 +159,19 @@ test('Backend Batch 3: POST /runs/:id/:site/close closes only that browser while
       assert.equal(delta.run.sent, c1.seq);
       assert.deepEqual(delta.run.browsers, []);
 
+      // 5. Mid-run follow-up comment triggers flush(a), advances a.sent, and emits a changes event so SSE clears stale queued pills
+      const { changes } = await import('./src/system.ts');
+      const emitted = [];
+      const onChange = id => emitted.push(id);
+      changes.on('change', onChange);
+      const c2 = inst.append(alice, 'comment', { thread: 'c2', text: 'Follow-up mid-run steer' });
+      const beforeFlush = emitted.length;
+      kick(inst);
+      for (let k = 0; k < 50 && run.sent < c2.seq; k++) await new Promise(r => setTimeout(r, 20));
+      changes.off('change', onChange);
+      assert.equal(run.sent, c2.seq, 'flush(a) advanced a.sent to follow-up comment');
+      assert.ok(emitted.slice(beforeFlush).includes(inst.id), 'flush(a) emitted changes event when a.sent advanced');
+
       settled.resolve({ aborted: false });
       for (let k = 0; k < 50 && active.has(inst.id); k++) await new Promise(r => setTimeout(r, 20));
       browserSrv.close();
@@ -295,7 +308,7 @@ test('Frontend Batch 3 UX: live status, stale spinner clear via run.sent, 2-clic
     summary: treePayload[1].series[0].instances[0],
   };
 
-  await page.route('**/*', async r => {
+  await page.route(u => u.pathname !== '/api/events', async r => {
     const u = new URL(r.request().url());
     if (u.pathname === '/me') return r.fulfill({ json: { email: owner, name: 'Matthew Wong', role: 'admin', can: ['create'], names: { [owner]: 'Matthew Wong' }, brand: {}, browsers: true } });
     if (u.pathname === '/api') return r.fulfill({ json: treePayload });
@@ -396,4 +409,229 @@ test('Frontend Batch 3 UX: live status, stale spinner clear via run.sent, 2-clic
   assert.equal(logWidth, 420);
 
   assert.deepEqual(pageErrors, []);
+});
+
+test('Frontend Batch 3 Audit regressions: #find preserves active highlight, clear-on keeps drafts/thumbs/height, plainQuote keeps underscores, aborted runs stay ungrouped, scoped confirmInterrupt, justQueued bail clear, non-sticky player, pendingDecisions across SSE, and navigateToHash rollback on 500', async t => {
+  const html = readFileSync(join(repoRoot, 'web/index.html'), 'utf8');
+  const css = readFileSync(join(repoRoot, 'web/css/layout.css'), 'utf8');
+  const theme = readFileSync(join(repoRoot, 'web/css/theme-default.css'), 'utf8');
+  let sseRes: import('node:http').ServerResponse | null = null;
+  const srv = createServer((req, res) => {
+    const p = new URL(req.url!, 'http://127.0.0.1').pathname;
+    if (p === '/') return res.writeHead(200, { 'content-type': 'text/html' }).end(html);
+    if (p === '/css/layout.css') return res.writeHead(200, { 'content-type': 'text/css' }).end(css);
+    if (p === '/css/theme.css') return res.writeHead(200, { 'content-type': 'text/css' }).end(theme);
+    if (p === '/api/events') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(':\n\n');
+      sseRes = res;
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok));
+  t.after(() => { sseRes?.end(); srv.close(); });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const pageErrors: string[] = [];
+  page.on('pageerror', e => pageErrors.push(e.message));
+
+  const owner = 'matthew@demo.test';
+  const startedAt = new Date(Date.now() - 2 * 60_000).toISOString();
+  const treePayload = [
+    {
+      id: 'w1', name: 'Workspace A', mine: true, manage: true, archived: false, owners: [owner], members: [], readers: [], grants: [], moved: [],
+      series: [{
+        id: 's1', name: 'Series Alpha', single: false, owner, archived: false, consent: { by: owner, workspace: 'w1', logins: [], autonomous: true }, wakes: [], requests: [], notes: 0, noteNotices: [],
+        instances: [
+          { id: 'i1', label: 'Alpha Active', status: 'open', rev: 1, running: true, queued: false, asks: [], wakes: [], owner, cost: 0.1, created: '2026-12-10T01:00:00Z', active: '2026-12-11T09:00:00Z', unread: false, outcomes: 0, notes: 0 },
+          { id: 'i3', label: 'Alpha Idle', status: 'open', rev: 1, running: false, queued: false, asks: [{ who: owner, kind: 'proposal', seq: 2 }], wakes: [], owner, cost: 0.1, created: '2026-12-10T01:00:00Z', active: '2026-12-11T09:00:00Z', unread: false, outcomes: 0, notes: 0 },
+        ],
+      }],
+    },
+    {
+      id: 'w2', name: 'Workspace Fail', mine: true, manage: true, archived: false, owners: [owner], members: [], readers: [], grants: [], moved: [],
+      series: [{
+        id: 's2', name: 'Series Fail', single: false, owner, archived: false, consent: { by: owner, workspace: 'w2', logins: [], autonomous: true }, wakes: [], requests: [], notes: 0, noteNotices: [],
+        instances: [
+          { id: 'i-closed-err', label: 'Closed Broken', status: 'closed', rev: 1, running: false, queued: false, asks: [], wakes: [], owner, cost: 0, created: '2026-12-10T01:00:00Z', active: '2026-12-11T08:00:00Z', unread: false, outcomes: 0, notes: 0 },
+        ],
+      }],
+    },
+  ];
+  const detailI1: any = {
+    doc: { rev: 1, status: 'open', items: [{ id: 'item-1', kind: 'input', name: 'gross_margin_report.xlsx', file: 'upload/gross_margin_report.xlsx', headline: '' }] },
+    log: [
+      { seq: 1, at: '2026-12-11T08:00:00Z', by: owner, op: 'create' },
+      { seq: 2, at: '2026-12-11T08:01:00Z', by: 'agent', op: 'run', run: 1 },
+      { seq: 3, at: '2026-12-11T08:01:10Z', by: 'agent', op: 'done', run: 1, cost: 0.02, ms: 10000, aborted: true },
+      { seq: 4, at: '2026-12-11T08:02:00Z', by: 'agent', op: 'run', run: 2 },
+      { seq: 5, at: '2026-12-11T08:02:10Z', by: 'agent', op: 'done', run: 2, cost: 0.03, ms: 10000 },
+      { seq: 6, at: '2026-12-11T08:03:00Z', by: 'agent', op: 'comment', thread: 'c6', text: 'Updated **gross_margin_report_2026.xlsx** and [final_v2_file.csv](working/final_v2_file.csv)' },
+      { seq: 7, at: '2026-12-11T08:04:00Z', by: owner, op: 'comment', thread: 'c6', under: 6, text: 'Looks good' },
+      { seq: 8, at: startedAt, by: 'agent', op: 'run', run: 3 },
+    ],
+    standing: {}, starts: true, queued: false,
+    run: { n: 3, cost: 0.05, browsers: ['e1link'], browserIds: { e1link: 'sid-1' }, yours: ['e1link'], sent: 7, startedAt },
+    owner: { by: owner, epoch: 1, since: '2026-12-01T00:00:00Z', consent: { by: owner, workspace: 'w1', logins: [], autonomous: true }, logins: [], ticked: [] },
+    previous: null, sums: {}, waiting: [], decidableProposals: [], answerableAsks: [], dismissibleAsks: [], noteStates: {}, noteNotices: [], held: [], summary: treePayload[0].series[0].instances[0],
+  };
+  const detailI3: any = {
+    doc: { rev: 1, status: 'open', items: [] },
+    log: [
+      { seq: 1, at: '2026-12-11T08:00:00Z', by: owner, op: 'create' },
+      { seq: 2, at: '2026-12-11T08:05:00Z', by: 'agent', op: 'comment', thread: 'c2', ask: 'proposal', text: 'Send report to finance?' },
+    ],
+    standing: {}, starts: true, queued: false, run: null,
+    owner: { by: owner, epoch: 1, since: '2026-12-01T00:00:00Z', consent: { by: owner, workspace: 'w1', logins: [], autonomous: true }, logins: [], ticked: [] },
+    previous: null, sums: {}, waiting: [{ who: owner, seq: 2 }], decidableProposals: [2], answerableAsks: [], dismissibleAsks: [2], noteStates: {}, noteNotices: [], held: [], summary: treePayload[0].series[0].instances[1],
+  };
+  let releaseApprove: (() => void) | null = null;
+  let failApprove = false;
+
+  await page.route(u => u.pathname !== '/api/events', async r => {
+    const u = new URL(r.request().url());
+    if (u.pathname === '/me') return r.fulfill({ json: { email: owner, name: 'Matthew Wong', role: 'admin', can: ['create'], names: { [owner]: 'Matthew Wong' }, brand: {}, browsers: true } });
+    if (u.pathname === '/api') return r.fulfill({ json: treePayload });
+    if (u.pathname === '/logins') return r.fulfill({ json: [] });
+    if (u.pathname === '/api/instances/i1') return r.fulfill({ json: detailI1 });
+    if (u.pathname === '/api/instances/i1/summary') return r.fulfill({ json: treePayload[0].series[0].instances[0] });
+    if (u.pathname === '/api/instances/i1/delta') return r.fulfill({ json: { reset: true } });
+    if (u.pathname === '/api/instances/i3') return r.fulfill({ json: detailI3 });
+    if (u.pathname === '/api/instances/i3/summary') return r.fulfill({ json: treePayload[0].series[0].instances[1] });
+    if (u.pathname === '/api/instances/i3/delta') return r.fulfill({ json: { reset: true } });
+    if (u.pathname === '/api/instances/i-closed-err') return r.fulfill({ status: 500, body: 'boom' });
+    if (u.pathname === '/api/instances/i1/trace' || u.pathname === '/api/instances/i3/trace') return r.fulfill({ json: [] });
+    if (u.pathname === '/api/messages' && r.request().method() === 'POST') {
+      const body = JSON.parse(r.request().postData() || '{}');
+      if (body.how === 'approve') {
+        await new Promise<void>(ok => { releaseApprove = ok; });
+        if (failApprove) return r.fulfill({ status: 500, body: 'approve failed' });
+        detailI3.log.push({ seq: 3, at: new Date().toISOString(), by: owner, op: 'signoff', on: 2, thread: 'c2', text: '' });
+        detailI3.waiting = [];
+        detailI3.decidableProposals = [];
+        return r.fulfill({ json: { ok: true } });
+      }
+      // Comment that lands on server with queued: false (e.g. server bailed / held)
+      detailI3.log.push({ seq: detailI3.log.length + 1, at: new Date().toISOString(), by: owner, op: 'comment', thread: `c${detailI3.log.length + 1}`, text: body.text });
+      detailI3.queued = false;
+      return r.fulfill({ json: { ok: true } });
+    }
+    if (u.pathname.startsWith('/runs/') && u.pathname.endsWith('/view')) return r.fulfill({ contentType: 'text/html', body: 'ok' });
+    if (u.pathname.startsWith('/runs/') && u.pathname.endsWith('/close')) {
+      detailI1.run = { ...detailI1.run, browsers: [], yours: [] };
+      return r.fulfill({ body: 'ok' });
+    }
+    return r.continue();
+  });
+
+  await page.goto(`${baseUrl}/#/i1`);
+  await page.waitForSelector('#tree a.row.inst.on[href="#/i1"]');
+
+  // 1. #find filter preserves .on highlight (never passes InputEvent as target)
+  await page.fill('#find', 'Alpha');
+  await page.waitForTimeout(180);
+  assert.equal(await page.locator('#tree a.row.inst.on[href="#/i1"]').count(), 1, '#find keeps active row highlight');
+  await page.fill('#find', '');
+  await page.waitForTimeout(180);
+
+  // 2. Aborted run 1 does NOT collapse into a silent run-group with run 2
+  assert.equal(await page.locator('#conv details.run-group').count(), 0, 'aborted run never collapses into run-group');
+  assert.match(await page.locator('#conv .runl').first().innerText(), /Run 1 · stopped/);
+
+  // 3. plainQuote() preserves snake_case underscores in Timeline reply quotes
+  await page.click('#lh .view-seg button[data-act="conv-view"]');
+  const tlQuote = await page.locator('#conv .post[data-seq="7"] a.up').innerText();
+  assert.match(tlQuote, /gross_margin_report_2026\.xlsx/);
+  assert.match(tlQuote, /final_v2_file\.csv/);
+  await page.click('#lh .view-seg button[data-act="conv-view"]');
+
+  // 4. clear-on preserves #newcomment draft, auto-grow height, #newfiles .attach-cnt, and Stage checkbox
+  await page.click('#ins .tile[data-item="item-1"]');
+  await page.click('#card [data-act="comment-on"]');
+  await page.waitForSelector('.compose .compose-on');
+  await page.fill('#newcomment', 'Line 1\nLine 2\nLine 3\nLine 4');
+  await page.setInputFiles('#newfiles', { name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('abc') });
+  await page.check('#comment-quiet');
+  const hBefore = await page.locator('#newcomment').evaluate(el => el.getBoundingClientRect().height);
+  await page.click('.compose [data-act="clear-on"]');
+  assert.equal(await page.locator('.compose .compose-on').count(), 0);
+  assert.equal(await page.locator('#newcomment').inputValue(), 'Line 1\nLine 2\nLine 3\nLine 4');
+  assert.equal(await page.locator('.compose .attach-cnt').innerText(), '1 file');
+  assert.equal(await page.locator('#comment-quiet').isChecked(), true);
+  const hAfter = await page.locator('#newcomment').evaluate(el => el.getBoundingClientRect().height);
+  assert.ok(hAfter >= hBefore - 2 && hAfter > 40, 'clear-on restores auto-grow height');
+  // Accessible attach button attributes
+  assert.equal(await page.locator('.compose .attach-btn').getAttribute('role'), 'button');
+  assert.equal(await page.locator('.compose .attach-btn').getAttribute('tabindex'), '0');
+  // Clear draft so SSE redraws aren't held
+  await page.fill('#newcomment', '');
+  await page.setInputFiles('#newfiles', []);
+
+  // 5. Scoped confirmInterrupt: Confirm stop? renders red (.danger-link) and disarms when run advances to n+1
+  await page.click('#bar [data-act="interrupt"]');
+  const confirmBtn = page.locator('#bar [data-act="interrupt"][data-confirm="1"]');
+  assert.equal(await confirmBtn.innerText(), 'Confirm stop?');
+  const confirmColor = await confirmBtn.evaluate(el => getComputedStyle(el).color);
+  assert.notEqual(confirmColor, 'rgb(0, 0, 0)', 'Confirm stop? uses themed danger color');
+  detailI1.run = { ...detailI1.run, n: 4 };
+  sseRes?.write(`data: ${JSON.stringify({ id: 'i1' })}\n\n`);
+  await page.waitForSelector('#bar [data-act="interrupt"]:not([data-confirm])');
+  assert.equal(await page.locator('#bar [data-act="interrupt"][data-confirm="1"]').count(), 0, 'confirmInterrupt disarmed on run n+1');
+
+  // 6. Non-sticky player: open Watch -> Stop browser -> new browser opens folded (not sticky via localStorage)
+  await page.click('#bar [data-act="watch-open"]');
+  await page.locator('#player iframe').waitFor();
+  await page.click('#player [data-act="stop-browser"]');
+  await page.locator('#player').waitFor({ state: 'hidden' });
+  detailI1.run = { ...detailI1.run, browsers: ['e1link'], browserIds: { e1link: 'sid-2' }, yours: ['e1link'] };
+  sseRes?.write(`data: ${JSON.stringify({ id: 'i1' })}\n\n`);
+  await page.locator('#player .plh').waitFor();
+  assert.equal(await page.locator('#player iframe').count(), 0, 'new browser starts folded after Stop browser');
+
+  // 7. navigateToHash() rolls back expanded + autoShowClosed on non-404 (500) fetch error
+  const expandedBefore = await page.evaluate(() => localStorage.expanded ?? '[]');
+  assert.equal(expandedBefore.includes('w2'), false);
+  await page.evaluate(() => { location.hash = '#/i-closed-err'; });
+  await page.waitForTimeout(250);
+  const expandedAfter = await page.evaluate(() => localStorage.expanded ?? '[]');
+  assert.equal(expandedAfter.includes('w2'), false, 'w2 expansion rolled back after 500 fetch failure');
+  assert.equal(expandedAfter.includes('s2'), false, 's2 expansion rolled back after 500 fetch failure');
+  assert.equal(await page.locator('#tree a.row.inst.on[href="#/i1"]').count(), 1, 'active highlight restored to i1');
+
+  // 8. pendingDecisions survives SSE redraw while 1-click Approve is in flight, and restores live state on error
+  await page.evaluate(() => { location.hash = '#/i3'; });
+  await page.waitForSelector('#conv .post[data-seq="2"] > .pa [data-act="approve"]');
+  // Also verify single title attribute on + note button (no duplicate title)
+  const noteBtnTitleCount = await page.locator('#conv .post[data-seq="2"] > .pa [data-mode="approve"]').evaluate(el => el.getAttributeNames().filter(a => a === 'title').length);
+  assert.equal(noteBtnTitleCount, 1);
+  failApprove = true;
+  const clickPromise = page.click('#conv .post[data-seq="2"] > .pa [data-act="approve"]');
+  await page.waitForFunction(() => Boolean(document.querySelector('#conv .post[data-seq="2"] > .pa [data-act="approve"][disabled]')));
+  // Trigger SSE redraw while approve is in flight (server says a run started mid-request)
+  detailI3.run = { n: 1, cost: 0.01, browsers: [], yours: [], sent: 2, startedAt };
+  sseRes?.write(`data: ${JSON.stringify({ id: 'i3' })}\n\n`);
+  await page.waitForSelector('#bar .live-status');
+  // Decision buttons must stay disabled even after SSE redraw
+  assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa [data-act="approve"]').isDisabled(), true);
+  assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa [data-mode="reject"]').isDisabled(), true);
+  releaseApprove?.();
+  await clickPromise;
+  await page.waitForTimeout(150);
+  // After failed approve while run is active: Approve stays disabled (run active), Reject re-enables!
+  assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa [data-act="approve"]').isDisabled(), true, 'Approve stays disabled while run is active');
+  assert.equal(await page.locator('#conv .post[data-seq="2"] > .pa [data-mode="reject"]').isDisabled(), false, 'Reject re-enables after error');
+
+  // 9. ui.justQueued clears immediately if server returns queued: false after comment seq lands
+  detailI3.run = null;
+  sseRes?.write(`data: ${JSON.stringify({ id: 'i3' })}\n\n`);
+  await page.waitForFunction(() => !document.querySelector('#bar .live-status'));
+  await page.fill('#newcomment', 'Server bails on queueing this');
+  await page.click('.compose [data-act="comment"]');
+  await page.waitForSelector('#conv .post:has-text("Server bails on queueing this")');
+  assert.doesNotMatch(await page.locator('#bar .state').innerText(), /Queued/, 'justQueued cleared when server settled without queuing');
+
+  assert.deepEqual(pageErrors, ['boom', 'approve failed']);
 });

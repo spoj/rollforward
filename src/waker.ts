@@ -513,10 +513,12 @@ function flush(a: Active) {
     a.noted = newSeriesAll.at(-1)?.seq ?? a.noted;
     return;
   }
+  const prevSent = a.sent;
   const text = message(a.inst, a.n, entries.filter(e => !local.has(e.seq)), false, fresh, a.authority, a.view.names, steerTail.omitted);
   a.sent = entries.at(-1)?.seq ?? a.sent;
   a.noted = newSeriesAll.at(-1)?.seq ?? a.noted;
   a.texts.set(text, a.sent);
+  if (a.sent !== prevSent) changes.emit('change', a.inst.id);
   a.run!.steer(text).catch(err => !a.stopped && finishRun(a, true, String(err)));
 }
 
