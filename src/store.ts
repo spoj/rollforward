@@ -1017,10 +1017,11 @@ export class Instance {
   }
 
   append(by: string, op: string, fields: Record<string, unknown> = {}, opts?: { sync?: boolean }): Entry {
+    const { seq: _seq, at: _at, by: _by, op: _op, ...safeFields } = fields;
     // Nothing more is said of a deleted instance, such as by a run its deletion cut, as it ends.
-    if (this.hole) return { seq: 0, at: new Date().toISOString(), by, op, ...fields };
+    if (this.hole) return { seq: 0, at: new Date().toISOString(), by, op, ...safeFields };
     const s = ['upload', 'comment', 'signoff', 'reject', 'dismiss'].includes(op) && by.includes('@') ? seriesSettings(this.series()) : undefined;
-    const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...fields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === treeView().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
+    const e = { seq: this.log.length + 1, at: new Date().toISOString(), by, op, ...safeFields, ...(s && { authorityOwner: s.owner ?? null, ...(s.consent && s.consent.by === s.owner && s.consent.workspace === treeView().series[this.seriesId].workspace && { authorityEpoch: s.epoch }) }) };
     if (instanceMessage(e)) {
       const m = appendMessage(this.series(), instanceAnchor(this.id, e, this.log), e).entry;
       this.syncStats();
@@ -1268,4 +1269,12 @@ export class Instance {
   series(): string {
     return seriesDir(this.seriesId);
   }
+}
+
+export function logHeadSeq(log: readonly Entry[]): number {
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i];
+    if ((e.op !== 'corrected' && e.op !== 'said') || e.seq === i + 1) return e.seq;
+  }
+  return log.length;
 }

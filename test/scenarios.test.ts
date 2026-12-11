@@ -1092,7 +1092,7 @@ test("a later run records an outcome on a closed instance, never changing it, li
   const fix = (await (await call('GET', `/api/instances/${first}`)).json()).log.at(-1);
   assert.deepEqual([fix.by, fix.op, fix.text, fix.see], ['agent', 'outcome', 'The rate was a day stale.', { inst: second, label: 'm2', thread: said.thread }]);
   assert.equal('kind' in fix, false);
-  assert.deepEqual(log.filter(e => e.op === 'corrected').map(e => [e.inst, e.seq]), [[first, fix.seq]]);
+  assert.deepEqual(log.filter(e => e.op === 'corrected').map(e => [e.inst, e.outcomeSeq]), [[first, fix.seq]]);
   const next: Script = { bash: [], report: 'Rolled forward.', saw: [] };
   scripts.push(next);
   const { id: third } = await (await call('POST', `/api/series/${series}`, { label: 'm3' })).json();

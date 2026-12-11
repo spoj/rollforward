@@ -501,7 +501,7 @@ export function kick(inst: Instance, quiet = false) {
 function flush(a: Active) {
   if (a.stopped) return;
   const all = seriesConversation(a.inst.seriesId).notes, local = new Set(all.filter(e => e.anchor?.inst === a.inst.id).map(e => e.seq));
-  const entries = a.inst.log.filter(e => e.seq > a.sent && (e.by !== 'agent' || e.note));
+  const entries = a.inst.log.filter((e, idx) => !((e.op === 'corrected' || e.op === 'said') && e.seq !== idx + 1) && e.seq > a.sent && (e.by !== 'agent' || e.note));
   const newSeriesAll = all.filter(e => !e.anchor && e.seq > a.noted);
   // Never steer a run's own series notes back into itself.
   const newSeries = newSeriesAll.filter(e => !(e.by === 'agent' && e.run === a.n && (e.see as { inst?: string } | undefined)?.inst === a.inst.id));
@@ -663,7 +663,7 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
   let a: Active, n: number, text: string, live: { id: string; dir: string }[];
   try {
     n = inst.log.filter(e => e.op === 'run').length + 1;
-    const entries = inst.log.filter(e => e.seq > seen && (e.by !== 'agent' || e.note)), left = seriesConversation(series).notes;
+    const entries = inst.log.filter((e, idx) => !((e.op === 'corrected' || e.op === 'said') && e.seq !== idx + 1) && e.seq > seen && (e.by !== 'agent' || e.note)), left = seriesConversation(series).notes;
     const local = new Set(left.filter(e => e.anchor?.inst === instId).map(e => e.seq));
     const work = view(inst, lease);
     const tail = seriesNotesTail(left);
@@ -1006,7 +1006,7 @@ export function queued(inst: Instance): { why: string; since: string } | undefin
 export function recordOutcome(inst: Instance, by: string, o: { item?: string; ref?: string; text: string; see?: Instance; thread?: string; run?: number }) {
   const run = o.run && { run: o.run };
   const e = inst.append(by, 'outcome', { ...run, ...(o.item && { item: o.item }), ...(o.ref && { ref: o.ref }), text: o.text, ...(o.see && { see: { inst: o.see.id, label: o.see.label, ...(o.thread && { thread: o.thread }) } }) });
-  const f = o.see?.append(by, 'corrected', { ...run, inst: inst.id, label: inst.label, seq: e.seq, ...(o.item && { item: o.item }) });
+  const f = o.see?.append(by, 'corrected', { ...run, inst: inst.id, label: inst.label, outcomeSeq: e.seq, ...(o.item && { item: o.item }) });
   const who = by === 'agent' || by === 'server' ? AGENT : { name: usersView()[by]?.name ?? by, email: by };
   const summaryText = o.text.replace(/\s+/g, ' ').slice(0, 80);
   for (const [i, m, x] of [[inst, `Outcome: ${o.item ?? inst.label}: ${summaryText}${o.see ? `, see ${o.see.label}` : ''}`, e], [o.see, `Outcome on ${inst.label}${o.item ? ` ${o.item}` : ''}: ${summaryText}`, f]] as const)
@@ -1586,7 +1586,11 @@ function clearSkipStreak(inst: Instance) {
 function advanceWake(w: Wakes, id: string, wake: Wake) {
   const { deadlineTarget, deadlineLabel, skipCount: _c, skipSince: _s, lastSkipAt: _a, lastSkipMessage: _m, ...k } = wake;
   // A backstop never edits the recurring schedule's time or label, including if an older server reads it.
-  if (deadlineTarget || deadlineLabel) { w.pending[id] = k; return; }
+  if (deadlineTarget || deadlineLabel) {
+    const { deadline: _d, ...rest } = k;
+    w.pending[id] = rest;
+    return;
+  }
   delete w.pending[id];
   if (!isRecurring(k)) return;
   const was = new Date(k.at), next = nextOccurrence(was, k, false);
@@ -1599,8 +1603,11 @@ function advanceWake(w: Wakes, id: string, wake: Wake) {
         return k.label!.replace(date, date === wasYmd ? nextYmd : wasYmd);
       })()
     : k.label;
+  const { deadline: oldDeadline, ...base } = k;
+  const keepDeadline = oldDeadline && next.getTime() < Date.parse(oldDeadline) ? oldDeadline : undefined;
   w.pending[id] = {
-    ...k,
+    ...base,
+    ...(keepDeadline ? { deadline: keepDeadline } : {}),
     immediate: undefined,
     at: next.toISOString(),
     ...(nextLabel !== undefined ? { label: nextLabel } : {}),
@@ -1768,11 +1775,14 @@ async function checkWake(c: Check, from: string) {
         if (!next) w.pending[id] = { ...liveWake, at: liveWake.deadline, ...skipState };
         else {
           Object.assign(next, skipState);
-          if (next.at > liveWake.deadline) {
-            if (inst) next.deadlineTarget = inst.id;
-            else if (c.rolloverFrom) next.deadlineTarget = c.rolloverFrom.id;
-            else if (c.label) next.deadlineLabel = c.label;
-            else next.deadlineTarget = seriesId;
+          if (next.at >= liveWake.deadline) {
+            next.deadline = liveWake.deadline;
+            if (next.at > liveWake.deadline) {
+              if (inst) next.deadlineTarget = inst.id;
+              else if (c.rolloverFrom) next.deadlineTarget = c.rolloverFrom.id;
+              else if (c.label) next.deadlineLabel = c.label;
+              else next.deadlineTarget = seriesId;
+            }
           }
         }
       } else if (next) {

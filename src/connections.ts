@@ -3,7 +3,7 @@ import { request as httpsRequest } from 'node:https';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { brotliDecompressSync, createBrotliDecompress, createGunzip, createInflate, createZstdDecompress, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
-import { HttpError, seriesDir, type Entry, type Instance } from './store.ts';
+import { HttpError, logHeadSeq, seriesDir, type Entry, type Instance } from './store.ts';
 import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
@@ -529,7 +529,8 @@ export function instanceAuthorityContext(
   let scans = authorityScans.get(log);
   if (!scans) authorityScans.set(log, scans = new Map());
   const key = `${ownerLower}\n${opts?.epoch ?? ''}`, cached = scans.get(key);
-  const resumable = cached && cached.idx <= log.length && (cached.idx === 0 || log[cached.idx - 1].seq <= uptoSeq);
+  const isLegacyNonMonotonic = (e: Entry, idx: number) => (e.op === 'corrected' || e.op === 'said') && e.seq !== idx + 1;
+  const resumable = cached && cached.idx <= log.length && (cached.idx === 0 || (isLegacyNonMonotonic(log[cached.idx - 1], cached.idx - 1) ? cached.idx <= uptoSeq : log[cached.idx - 1].seq <= uptoSeq));
   const st: AuthorityScan = resumable
     ? cached
     : { idx: 0, epoch: opts?.epoch, sawBoundary: false, proposals: new Map(), ownerComments: [], ackComments: [], signed: [] };
@@ -548,8 +549,10 @@ export function instanceAuthorityContext(
     return true;
   };
 
-  for (; st.idx < log.length && log[st.idx].seq <= uptoSeq; st.idx++) {
+  for (; st.idx < log.length; st.idx++) {
     const e = log[st.idx];
+    if (isLegacyNonMonotonic(e, st.idx)) continue;
+    if (e.seq > uptoSeq) break;
     if (e.op === 'duplicate' || e.op === 'authority') {
       st.proposals.clear();
       st.ownerComments = [];
@@ -1410,7 +1413,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const effectiveMode = cfg.configError
         ? 'enforce'
         : resolveExecPolicyMode({ workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined });
-      const admissionAtSeq = a.inst.log.at(-1)?.seq ?? 0;
+      const admissionAtSeq = logHeadSeq(a.inst.log);
       const projHash = computeProjectionHash(descriptor.safe);
 
       let decision: Decision = cfg.configError
@@ -1817,17 +1820,24 @@ function forward(target: string, req: IncomingMessage, res: ServerResponse, o: {
         if (settled) return;
         if (holdEnd && !answer.failed && !res.closed) res.end();
         if (!o.digest || req.readableEnded) return done(answer);
+        if (req.destroyed || req.aborted || req.closed || !req.socket || req.socket.destroyed || req.socket.closed) {
+          up.destroy();
+          return done({ ...answer, incomplete: true });
+        }
+        const sock = req.socket;
         const finish = () => {
           req.off('end', finish);
           req.off('error', finish);
-          req.socket.off('close', finish);
+          req.off('close', finish);
+          sock.off('close', finish);
           const incomplete = !req.readableEnded;
           if (incomplete) up.destroy();
           done({ ...answer, ...(incomplete && { incomplete }) });
         };
         req.once('end', finish);
         req.once('error', finish);
-        req.socket.once('close', finish);
+        req.once('close', finish);
+        sock.once('close', finish);
         req.resume();
       });
       r.on('error', e => {

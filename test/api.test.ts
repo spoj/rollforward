@@ -574,8 +574,8 @@ test('a closed instance takes free-text outcomes, later entries, each its own co
   const { log } = await json(await at(series, '2026-09-06')), e = log.at(-1);
   assert.deepEqual([e.by, e.op, e.text, e.see], [adminEmail, 'outcome', 'The rate was a day stale.', { inst: see, label: '2026-09-13' }]);
   assert.equal('kind' in e, false);
-  const back = (await json(await at(series, '2026-09-13'))).log.at(-1), head = async () => execFileSync('git', ['log', '-1', '--format=%an %s'], { cwd: await dir(series, '2026-09-06'), encoding: 'utf8' });
-  assert.deepEqual([back.op, back.inst, back.seq], ['corrected', await iid(series, '2026-09-06'), e.seq], 'the instance it names points back');
+  const backLog = (await json(await at(series, '2026-09-13'))).log, back = backLog.at(-1), head = async () => execFileSync('git', ['log', '-1', '--format=%an %s'], { cwd: await dir(series, '2026-09-06'), encoding: 'utf8' });
+  assert.deepEqual([back.op, back.inst, back.outcomeSeq, back.seq], ['corrected', await iid(series, '2026-09-06'), e.seq, backLog.length], 'the instance it names points back with monotonic seq');
   for (let i = 0; i < 50 && !(await head()).includes('Outcome'); i++) await new Promise(ok => setTimeout(ok, 100));
   assert.equal(await head(), 'Demo Admin Outcome: 2026-09-06: The rate was a day stale., see 2026-09-13\n');
   const row = (await shown(series)).instances.find((i: { label: string }) => i.label === '2026-09-06');

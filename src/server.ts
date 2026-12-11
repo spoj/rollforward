@@ -8,7 +8,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentsFile, closedBefore, createInstance, ensureSeriesContent, findInstance, keep, renameInstance, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, folderName, seriesDir, seriesIndexStats, verifyIndexes, type Entry, type Instance } from './store.ts';
+import { agentsFile, closedBefore, createInstance, ensureSeriesContent, findInstance, keep, logHeadSeq, renameInstance, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, folderName, seriesDir, seriesIndexStats, verifyIndexes, type Entry, type Instance } from './store.ts';
 import { AGENT, commit, committed, drainGit, refused } from './git.ts';
 import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
@@ -2360,7 +2360,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (!mayCancel && !ownRequest) throw new HttpError(403, 'only the series owner, a workspace manager, or its authorized autonomous run cancels this schedule');
       // A person's cancellation is theirs in the system's log; a run's is recorded there too, with the wake, its instance and run.
       if (run) act('agent', { method: 'DELETE', path: url.pathname, wake: existing, inst: run.inst.id, run: run.n });
-      if (!run && !t.series[to] && by === owner) see(by, to, instance(to).log.at(-1)!.seq);
+      if (!run && !t.series[to] && by === owner) see(by, to, logHeadSeq(instance(to).log));
       return void (cancelWake(id), send(res, 200, 'ok'));
     }
     if (req.method === 'PATCH') {
@@ -2633,7 +2633,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }, run ? undefined : me);
     if (shouldPromote) doPromote(to);
     if (run) act('agent', { method: 'PUT', path: url.pathname, wake: wakes().pending[created.id], inst: run.inst.id, run: run.n });
-    if (!run && !t.series[to] && by === seriesSettings(seriesDir(sid)).owner) see(by, to, instance(to).log.at(-1)!.seq);
+    if (!run && !t.series[to] && by === seriesSettings(seriesDir(sid)).owner) see(by, to, logHeadSeq(instance(to).log));
     return send(res, 200, created);
   }
   // Only the current owner starts a request. Its provenance stays a note beside that owner's explicit act.
@@ -2659,7 +2659,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         const inst = targetInst ? wakeWith(targetInst, [provenance, { from: by, quiet }])
           : startWith(r.series, r.label, by, [provenance, { from: by, quiet }]);
         dropRequest(id, by, 'started');
-        see(by, inst.id, inst.log.at(-1)!.seq);
+        see(by, inst.id, logHeadSeq(inst.log));
         if (r.target) res.setHeader('X-RF-Woke', '1');
         return send(res, 200, { id: inst.id });
       });
@@ -2688,7 +2688,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const liveTree = treeView(), s = liveTree.series[inst.seriesId];
     if (!s) throw new HttpError(404, 'not found');
     if (!run) mustSee(liveMe, liveTree.workspaces[s.workspace]);
-    if (!verifyOnly && url.searchParams.get('peek') !== '1') see(by, inst.id, inst.log.at(-1)!.seq);
+    if (!verifyOnly && url.searchParams.get('peek') !== '1') see(by, inst.id, logHeadSeq(inst.log));
     const mine = active.get(inst.id);
     const openNow = inst.doc.status === 'open';
     const settings = seriesSettings(inst.series()), us = usersView();
@@ -2780,7 +2780,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       }
     }
     const docChanged = docRev !== inst.doc.rev;
-    if (!verifyOnly && url.searchParams.get('peek') !== '1' && inst.log.length) see(by, inst.id, inst.log.at(-1)!.seq);
+    if (!verifyOnly && url.searchParams.get('peek') !== '1' && inst.log.length) see(by, inst.id, logHeadSeq(inst.log));
     const mine = active.get(inst.id);
     const openNow = inst.doc.status === 'open';
     const us = usersView();
@@ -3553,10 +3553,10 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         const w = t.workspaces[ser.workspace];
         if (!w || !canSee(me, w)) continue;
         for (const inst of periods(sid)) {
-          const last = inst.log.at(-1);
-          if (!last || last.seq <= (s.at[inst.id] ?? 0)) continue;
+          const last = inst.log.at(-1), headSeq = logHeadSeq(inst.log);
+          if (!last || headSeq <= (s.at[inst.id] ?? 0)) continue;
           const news = inst.log.findLast(e => e.by !== me.email && e.accepted_by !== me.email && NEWS.includes(e.op));
-          if (news && news.at > s.since && news.seq > (s.at[inst.id] ?? 0)) entries.push([inst.id, last.seq]);
+          if (news && news.at > s.since && news.seq > (s.at[inst.id] ?? 0)) entries.push([inst.id, headSeq]);
         }
       }
       send(res, 200, { marked: seeMany(me.email, entries) });
