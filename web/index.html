@@ -57,6 +57,7 @@ const ICON = {
   person: icon('<circle cx="8" cy="5.4" r="2.6"/><path d="M2.8 13.8a5.2 5.2 0 0 1 10.4 0"/>'),
   up: icon('<path d="M4.5 10 8 6.5l3.5 3.5"/>'),
   down: icon('<path d="M4.5 6.5 8 10l3.5-3.5"/>'),
+  clip: icon('<path d="M10.8 4.2 5.4 9.6a1.7 1.7 0 0 0 2.4 2.4l5.8-5.8a3 3 0 0 0-4.2-4.2L3.6 7.8a4.2 4.2 0 0 0 6 6l4.6-4.6"/>'),
 };
 function took(e) {
   const s = Math.round((Date.parse(e.at) - Date.parse(logIndex().runFirst.get(e.run).at)) / 1000);
@@ -82,6 +83,30 @@ function fullWhen(iso) {
   return Number.isNaN(d.getTime()) ? String(iso) : `${FULL_TIME.format(d)} \u00b7 ${iso}`;
 }
 const timeHtml = iso => iso ? `<time datetime="${esc(iso)}" title="${esc(fullWhen(iso))}">${shortWhen(iso)}</time>` : '';
+const whenHtml = iso => iso ? `<span title="${esc(fullWhen(iso))}">${when(iso)}</span>` : '';
+function elapsed(iso) {
+  const s = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+  return s < 60 ? '<1m' : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+function plainQuote(text) {
+  const decLabel = s => s.includes('%20') ? s.replace(/%20/gi, ' ') : s;
+  const line = firstLine(text)
+    .replace(/^#+\s+/, '')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt) => alt || 'image')
+    .replace(/\[([^\]]+)\]\((?:<[^>]+>|[^)]+)\)/g, (_, label) => decLabel(label))
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, '$1$2')
+    .replace(/\*([^*]+)\*|_([^_]+)_/g, '$1$2')
+    .replace(/https?:\/\/\S+/g, u => { try { return new URL(u).hostname; } catch { return ''; } })
+    .replace(/\s+/g, ' ')
+    .trim();
+  return line.length > 90 ? line.slice(0, 89).trimEnd() + '\u2026' : line;
+}
+function hasExternalDest(d) {
+  const s = String(d ?? '').trim().toLowerCase();
+  if (!s) return false;
+  return !/^(?:stays? here|local(?:\s+only)?|none|n\/a|internal(?:\s+only)?|this instance|in[- ]app|for review(?:\s+only)?|no external (?:send|destination))$/.test(s);
+}
 const fname = f => (typeof f === 'string' ? f : f.path).split('/').pop();
 function fileUrl(path, kind = 'files') {
   if (typeof path !== 'string') return `/${kind}/${enc(path.inst)}/${path.path.split('/').map(enc).join('/')}${path.sha256 ? `?sha256=${enc(path.sha256)}` : ''}`;
@@ -158,7 +183,8 @@ function toast(text, kind = '') {
 // one you took control of, as instance/site; full, the long comments opened in full; alone, the comment the conversation shows
 // alone, with what hangs under it, when a thread runs deeper than the panel shows; and withdrawn, those withdrawn opened to show
 // what they said.
-const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false, fromAll: null };
+const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, playerOpen: null, confirmInterrupt: false, justQueued: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false, fromAll: null };
+let interruptTimer = null;
 const drawn = new WeakMap();
 
 function put(el, html) {
@@ -261,7 +287,7 @@ const relAgo = iso => {
 };
 const wtTime = iso => {
   const rel = relAgo(iso);
-  return rel ? ` <span class="wt-time" title="${esc(when(iso))}">${esc(rel)}</span>` : '';
+  return rel ? ` <span class="wt-time" title="${esc(fullWhen(iso))}">${esc(rel)}</span>` : '';
 };
 
 let loginReads = 0, loginApplied = 0;
@@ -391,7 +417,15 @@ function navigateToHash() {
   const { w, s, i } = resolveTarget(tree, found);
   const path = i ? `/api/instances/${i.id}` : '';
   const n = ++refreshes;
-  syncSidebarHighlight({ w, s, i });
+  if (w && !expanded.has(w.id)) expandRow(w.id, true);
+  if (s && !s.single && !expanded.has(s.id)) expandRow(s.id, true);
+  autoShowClosed = i && i.status !== 'open' ? (s?.single ? w.id : s?.id ?? null) : null;
+  if (w?.id !== cur?.w?.id || (i && !$(`#tree a.row.inst[href="#/${CSS.escape(i.id)}"]`))) {
+    renderSide({ w, s, i });
+  } else {
+    syncSidebarHighlight({ w, s, i });
+  }
+  scrollActiveSidebarRow();
   if (!path) {
     setNavLoading(false);
     if ((!found?.[2] || at) && w) {
@@ -502,7 +536,7 @@ function showComment(seq) {
   closePv();
   Object.assign(ui, { open: true, audit: false, alone: !ui.timeline && info.depth > 4 ? seq : null });
   if (!ui.alone) ensureSeqVisible(seq);
-  renderLog(); renderBar(); renderAudit();
+  renderLog(); renderBar(); renderNeeds(); renderAudit();
   const el = $(`#conv .post[data-seq="${seq}"]`);
   if (!el) return;
   el.scrollIntoView({ block: 'center' });
@@ -750,38 +784,38 @@ function expandRow(id, open = !expanded.has(id)) {
   localStorage.expanded = JSON.stringify([...expanded]);
 }
 
-function renderSide() {
+function renderSide(target = cur) {
   if (!me || editing) return;
   // Mine, as this browser keeps it for you: only the open instances you run, and the one shown, with the rows that hold them, their
   // marks and counts theirs alone, and the series and workspace shown, though they hold none.
-  const only = localStorage[`mine:${me.email}`] === 'on', ours = i => (i.status === 'open' && i.owner === me.email) || i.id === cur?.i?.id;
-  const side = only ? tree.map(w => ({ ...w, series: w.series.map(s => ({ ...s, instances: s.instances.filter(ours) })).filter(s => s.instances.length || s.id === cur?.s?.id) })).filter(w => w.series.length || w.id === cur?.w.id) : tree;
+  const only = localStorage[`mine:${me.email}`] === 'on', ours = i => (i.status === 'open' && i.owner === me.email) || i.id === target?.i?.id;
+  const side = only ? tree.map(w => ({ ...w, series: w.series.map(s => ({ ...s, instances: s.instances.filter(ours) })).filter(s => s.instances.length || s.id === target?.s?.id) })).filter(w => w.series.length || w.id === target?.w?.id) : tree;
   const listed = (x, on) => !x.archived || showArchived || on, mine = localStorage.workspaces !== 'all' && side.some(w => w.mine), byName = localStorage.order === 'name';
   const q = $('#find').value.trim().toLowerCase(), hit = name => name.toLowerCase().includes(q), opened = new Set(), shut = id => !expanded.has(id) && !opened.has(id);
   // A dot on a folded row: red for asks waiting on people, else blue for something new to you.
   const asks = s => !s.archived && s.instances.some(i => i.asks.length), news = s => !s.archived && s.instances.some(i => i.unread);
   const dot = (id, ss) => !shut(id) ? '' : ss.some(asks) ? '<span class="dot"></span>' : ss.some(news) ? '<span class="dot u"></span>' : '';
   // A row's last activity, or a spinner while a run goes.
-  const age = (iso, running) => `<span class="age">${running ? '<span class="spin"></span>' : iso ? ago(iso) : ''}</span>`;
+  const age = (iso, running) => `<span class="age"${!running && iso ? ` title="${esc(fullWhen(iso))}"` : ''}>${running ? '<span class="spin"></span>' : iso ? ago(iso) : ''}</span>`;
   const btn = (act, title, glyph, id = '') => `<button class="add" data-act="${act}" data-id="${id}" title="${title}">${glyph}</button>`;
   const chev = id => `<button class="chev" data-act="expand" data-id="${id}">${shut(id) ? '\u25B8' : '\u25BE'}</button>`;
   const closedToggle = (id, n) => `<button class="quiet closed" data-act="toggle-closed" data-id="${id}">${isClosedOpen(id) ? `${ICON.up}Hide` : `${ICON.down}Show`} closed<span class="tally">${n}</span></button>`;
   const row = i => {
     const ws = i.wakes ?? [], nextW = ws.find(k => !k.paused), allPausedW = !nextW && ws.length > 0;
-    const st = i.queued ? '\u29D7 queued' : i.asks.length ? `<span class="cnt" title="${i.asks.length} to answer">${i.asks.length}</span>` : nextW ? `<span title="${when(nextW.at)}">wakes ${soon(nextW.at)}</span>` : allPausedW ? '<span title="Schedule paused">paused</span>' : i.status === 'open' ? ''
-      : i.deleted ? `<span title="Deleted by ${esc(nameOf(i.deleted.by))} ${when(i.deleted.at)}">deleted</span>`
+    const st = i.queued ? '\u29D7 queued' : i.asks.length ? `<span class="cnt" title="${i.asks.length} to answer">${i.asks.length}</span>` : nextW ? `<span title="${esc(fullWhen(nextW.at))}">wakes ${soon(nextW.at)}</span>` : allPausedW ? '<span title="Schedule paused">paused</span>' : i.status === 'open' ? ''
+      : i.deleted ? `<span title="Deleted by ${esc(nameOf(i.deleted.by))} ${esc(fullWhen(i.deleted.at))}">deleted</span>`
       : i.outcomes > 0 ? `<span class="corr" title="Read with ${plural(i.outcomes, 'outcome')}">outcome</span>` : i.status;
-    return `<a class="row inst ${i.status} ${cur?.i?.id === i.id ? 'on' : ''}" href="#/${i.id}" title="${esc(i.label)}"><span class="nm ${i.unread ? 'b' : ''}"><span class="l">${esc(i.label)}</span>${!i.owner ? '<span class="who" title="No series owner selected">?</span>' : i.owner === me.email || i.deleted ? '' : `<span class="who" title="${esc(nameOf(i.owner))} owns the series">${esc(initials(me.names[i.owner] ?? i.owner))}</span>`}${i.unread && !i.asks.length ? '<span class="dot u"></span>' : ''}</span><span class="n">${st}${i.notes ? ` <span class="note-count">${esc(plural(i.notes, 'note'))}</span>` : ''}</span>${age(i.active, i.running)}</a>`;
+    return `<a class="row inst ${i.status} ${target?.i?.id === i.id ? 'on' : ''}" href="#/${i.id}" title="${esc(i.label)}"><span class="nm ${i.unread ? 'b' : ''}"><span class="l">${esc(i.label)}</span>${!i.owner ? '<span class="who" title="No series owner selected">?</span>' : i.owner === me.email || i.deleted ? '' : `<span class="who" title="${esc(nameOf(i.owner))} owns the series">${esc(initials(me.names[i.owner] ?? i.owner))}</span>`}${i.unread && !i.asks.length ? '<span class="dot u"></span>' : ''}</span><span class="n">${st}${i.notes ? ` <span class="note-count">${esc(plural(i.notes, 'note'))}</span>` : ''}</span>${age(i.active, i.running)}</a>`;
   };
   const { count: waits, actionable, fyi } = waitingCounts();
   let h = waits ? `<div class="row waits"><a class="nm" data-act="waiting">Waiting on you${actionable ? `<span class="q" title="${esc(plural(actionable, 'action'))}"> ${actionable}</span>` : ''}${fyi ? `<span class="fyi" title="${esc(plural(fyi, 'FYI'))}">${actionable ? ' \u00b7 ' : ' '}${fyi}</span>` : ''}</a></div>` : '';
   let shown = 0;
   for (const w of sorted(side, wAct, w => w.name)) {
-    const won = cur?.w.id === w.id, wHit = !q || hit(w.name);
+    const won = target?.w?.id === w.id, wHit = !q || hit(w.name);
     if (!listed(w, won) || (mine && !w.mine && !won)) continue;
     // Each series with the instances that match, where only they do.
-    const series = sorted(w.series.filter(s => !s.single && listed(s, cur?.s?.id === s.id)), sAct, s => s.name).map(s => [s, wHit || hit(s.name) ? null : s.instances.filter(i => hit(i.label))]).filter(([, found]) => !found || found.length);
-    const tasks = sorted(w.series.filter(s => s.single && listed(s, cur?.s?.id === s.id)).flatMap(s => s.instances.map(i => ({ ...i, notes: s.notes, _s: s }))), recent, i => i.label).filter(i => wHit || hit(i.label));
+    const series = sorted(w.series.filter(s => !s.single && listed(s, target?.s?.id === s.id)), sAct, s => s.name).map(s => [s, wHit || hit(s.name) ? null : s.instances.filter(i => hit(i.label))]).filter(([, found]) => !found || found.length);
+    const tasks = sorted(w.series.filter(s => s.single && listed(s, target?.s?.id === s.id)).flatMap(s => s.instances.map(i => ({ ...i, notes: s.notes, _s: s }))), recent, i => i.label).filter(i => wHit || hit(i.label));
     const reqRow = (s, r) => `<div class="row req"><span class="nm" title="${esc(`${r.from} asks to ${r.target ? 'wake' : 'start'} ${r.label}${r.text ? `: ${r.text}` : ''}`)}"><span class="l">${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span></span>`
       + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}" title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
     if (!wHit && !series.length && !tasks.length) continue;
@@ -792,10 +826,10 @@ function renderSide() {
     if (shut(w.id)) continue;
     h += '<div class="tree">';
     for (const [s, found] of series) {
-      const on = cur?.s?.id === s.id, open = s.instances.filter(i => i.status === 'open');
+      const on = target?.s?.id === s.id, open = s.instances.filter(i => i.status === 'open');
       if (found) opened.add(s.id);
       const sWakes = seriesWakesOf(s), sNext = sWakes.find(k => !k.paused), sAllPaused = !sNext && sWakes.length > 0;
-      const note = s.archived ? 'archived' : s.requests.length ? `<span class="q">${s.requests.length} to start</span>` : open.length && shut(s.id) ? `<span class="tally open" title="${open.length} open">${open.length}</span>` : sNext && shut(s.id) ? `<span title="${when(sNext.at)}">wakes ${soon(sNext.at)}</span>` : sAllPaused && shut(s.id) ? '<span title="Schedules paused">paused</span>' : '';
+      const note = s.archived ? 'archived' : s.requests.length ? `<span class="q">${s.requests.length} to start</span>` : open.length && shut(s.id) ? `<span class="tally open" title="${open.length} open">${open.length}</span>` : sNext && shut(s.id) ? `<span title="${esc(fullWhen(sNext.at))}">wakes ${soon(sNext.at)}</span>` : sAllPaused && shut(s.id) ? '<span title="Schedules paused">paused</span>' : '';
       h += `<div class="row ser ${on ? 'on' : ''} ${s.archived ? 'archived' : ''}">${chev(s.id)}<a class="nm" href="#/${s.id}" title="${esc(s.name)}"><span class="l">${esc(s.name)}</span>${dot(s.id, [s])}</a>`
         + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (archived(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
       if (shut(s.id)) continue;
@@ -808,18 +842,18 @@ function renderSide() {
       for (const k of s.wakes) {
         const lbl = k.label ? `Starts ${esc(k.label)}` : 'Starts new instance';
         const tag = k.paused ? 'paused' : k.monthly ? 'monthly' : k.days ? 'weekly' : 'wake';
-        h += `<div class="row wake${k.paused ? ' paused' : ''}"><span class="nm" title="${lbl} ${when(k.at)}${k.text ? `: ${esc(k.text)}` : ''}"><span class="l">${lbl}${k.paused ? '' : ` ${soon(k.at)}`}</span></span><span class="n">${tag}</span></div>`;
+        h += `<div class="row wake${k.paused ? ' paused' : ''}"><span class="nm" title="${lbl} ${esc(fullWhen(k.at))}${k.text ? `: ${esc(k.text)}` : ''}"><span class="l">${lbl}${k.paused ? '' : ` ${soon(k.at)}`}</span></span><span class="n">${tag}</span></div>`;
       }
       for (const r of s.requests) h += reqRow(s, r);
-      h += s.instances.filter(i => i.status === 'open' || isClosedOpen(s.id) || i.id === cur?.i?.id).map(row).join('');
+      h += s.instances.filter(i => i.status === 'open' || isClosedOpen(s.id) || i.id === target?.i?.id).map(row).join('');
       if (closed) h += closedToggle(s.id, closed);
       h += '</div>';
     }
     // A series moved to another workspace, for a week, where people who aren't in that one see it go.
-    if (!q) for (const m of w.moved) h += `<div class="row wake"><span class="nm"><span class="l">${esc(m.name)} moved to ${esc(m.to)}</span></span><span class="n">${ago(m.at)}</span></div>`;
+    if (!q) for (const m of w.moved) h += `<div class="row wake"><span class="nm"><span class="l">${esc(m.name)} moved to ${esc(m.to)}</span></span><span class="n" title="${esc(fullWhen(m.at))}">${ago(m.at)}</span></div>`;
     // Tasks, each a series of its one instance, listed under a heading that is no series.
     const done = !wHit ? 0 : tasks.filter(i => i.status !== 'open').length;
-    if (tasks.length) h += '<div class="row grp"><span class="nm">Ungrouped</span></div>' + tasks.filter(i => !wHit || i.status === 'open' || isClosedOpen(w.id) || i.id === cur?.i?.id).map(i => row(i) + i._s.requests.map(r => reqRow(i._s, r)).join('')).join('')
+    if (tasks.length) h += '<div class="row grp"><span class="nm">Ungrouped</span></div>' + tasks.filter(i => !wHit || i.status === 'open' || isClosedOpen(w.id) || i.id === target?.i?.id).map(i => row(i) + i._s.requests.map(r => reqRow(i._s, r)).join('')).join('')
       + (done ? closedToggle(w.id, done) : '');
     h += '</div>';
   }
@@ -854,8 +888,31 @@ function gone() { return data?.doc.status === 'deleted' ? data.log[0] : null; }
 
 const stepText = s => `${s.do}${s.target ? ` ${s.target}` : ''}${s.value !== undefined ? ` = "${s.value}"` : ''}`;
 
+function liveRunStatus() {
+  if (!data?.run) return null;
+  const startAt = data.run.startedAt ?? logIndex().runFirst.get(data.run.n)?.at;
+  const parts = ['Working'];
+  if (startAt && Number.isFinite(Date.parse(startAt))) parts.push(elapsed(startAt));
+  if (data.run.browsers?.length) parts.push(data.run.browsers.join(', '));
+  const title = startAt ? `Run ${data.run.n} started ${fullWhen(startAt)}` : `Run ${data.run.n}`;
+  return { text: parts.join(' \u00b7 '), title };
+}
+function isPlayerOpen(site) {
+  return Boolean(site && (ui.drive === `${cur?.i?.id}/${site}` || ui.playerOpen === `${cur?.i?.id}/${site}` || localStorage.player === 'open'));
+}
+
+function isJustQueued() {
+  if (!ui.justQueued || ui.justQueued.id !== cur?.i?.id || !data) return false;
+  if (data.run || data.log.some(e => (e.op === 'run' || e.op === 'done') && e.seq > ui.justQueued.seq)) {
+    ui.justQueued = null;
+    return false;
+  }
+  return true;
+}
+
 function renderBar() {
   if (editing) return;
+  if (!data?.run && ui.confirmInterrupt) { ui.confirmInterrupt = false; clearTimeout(interruptTimer); interruptTimer = null; }
   const open = editable();
   const canRen = editable() && steers();
   const titleHtml = data && !gone()
@@ -868,15 +925,21 @@ function renderBar() {
     const noConsent = !data.owner.consent && (mine
       ? '<button class="quiet inline-cta" data-act="ticks">select series credentials</button>, then comment or wake it, to start one'
       : data.owner.by ? `${esc(nameOf(data.owner.by))} needs to select series credentials` : 'series needs an owner and credentials');
-    const state = gone() ? `Deleted by ${esc(nameOf(gone().by))} · ${when(gone().at)}`
+    const live = liveRunStatus();
+    const browsers = data.run?.browsers ?? [], activeSite = browsers.includes(ui.site) ? ui.site : browsers[0];
+    const watchBtn = activeSite && !isPlayerOpen(activeSite) ? `<button class="quiet" data-act="watch-open" data-site="${esc(activeSite)}">Watch</button>` : '';
+    const stopBtn = steers() ? (ui.confirmInterrupt
+      ? '<button class="quiet danger-link" data-act="interrupt" data-confirm="1">Confirm stop?</button>'
+      : '<button class="quiet" data-act="interrupt">Interrupt</button>') : '';
+    const state = gone() ? `Deleted by ${esc(nameOf(gone().by))} · ${whenHtml(gone().at)}`
       : archived() ? 'Archived · read-only' : data.doc.status !== 'open' ? 'Closed · read-only'
-      : data.run ? `<span class="spin"></span>Agent working · run ${data.run.n}${steers() ? '<button class="quiet" data-act="interrupt">Interrupt</button>' : ''}`
-      : data.queued ? '\u29D7 Queued'
-      : noConsent ? `<span>${d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span> · ` : d ? `Last run ${hhmm(d.at)} · ` : 'No run yet: '}${noConsent}</span>`
-      : d?.error ? `<span class="bad" title="${esc(d.error)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
-      : d ? `Agent idle · Last run ${hhmm(d.at)}` : 'No run yet';
+      : live ? `<span class="live-status" title="${esc(live.title)}"><span class="spin"></span>${esc(live.text)}</span>${watchBtn}${stopBtn}`
+      : (data.queued || isJustQueued()) ? '\u29D7 Queued'
+      : noConsent ? `<span>${d?.error ? `<span class="bad" title="${esc(`${d.error} · ${fullWhen(d.at)}`)}">Run ${d.run} failed · ${hhmm(d.at)}</span> · ` : d ? `<span title="${esc(fullWhen(d.at))}">Last run ${hhmm(d.at)}</span> · ` : 'No run yet: '}${noConsent}</span>`
+      : d?.error ? `<span class="bad" title="${esc(`${d.error} · ${fullWhen(d.at)}`)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
+      : d ? `<span title="${esc(fullWhen(d.at))}">Agent idle · Last run ${hhmm(d.at)}</span>` : 'No run yet';
     const allW = open ? seriesWakesOf(cur.s) : [], next = allW.find(k => !k.paused), allPaused = !next && allW.length > 0;
-    const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next wake ${when(next.at)}"` : allPaused ? ' title="All schedules are paused"' : ''}>${ICON.alarm}${next ? `Wakes ${soon(next.at)}` : allPaused ? 'Paused' : 'No wake'}</button>` : '';
+    const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next wake ${esc(fullWhen(next.at))}"` : allPaused ? ' title="All schedules are paused"' : ''}>${ICON.alarm}${next ? `Wakes ${soon(next.at)}` : allPaused ? 'Paused' : 'No wake'}</button>` : '';
     const del = cur.w.manage && !gone() ? '<a class="del" data-act="delete" title="For those who manage the workspace: delete it, and all the server holds of it">Delete\u2026</a>' : '';
     const off = data.run ? 'disabled title="Available when the run ends"' : '';
     let btns = wake + del;
@@ -886,7 +949,7 @@ function renderBar() {
     if (cur.s.single && !gone()) btns += '<button class="btn top" data-act="settings">Series settings</button>';
     // One control opens and closes the side panel, where it stays, with what waits there as its badge.
     btns += `<button class="ptog ${ui.open ? 'on' : ''}" data-act="panel" title="${ui.open ? 'Close' : 'Open'} the conversation"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M10 2.5v11"/>${ui.open ? '<rect x="10" y="2.5" width="4.5" height="11" fill="currentColor" stroke="none" opacity=".35"/>' : ''}</svg>${talk ? `<span class="badge">${talk}</span>` : ''}</button>`;
-    h += `<div class="bar-acts"><div class="state">${state}</div>${data.wakeCheck ? `<div class="sub wake-check">Wake check stopped: ${esc(data.wakeCheck.message)} · ${when(data.wakeCheck.at)}</div>` : ''}<div class="bar-btns">${btns}</div></div>`;
+    h += `<div class="bar-acts"><div class="state">${state}</div>${data.wakeCheck ? `<div class="sub wake-check">Wake check stopped: ${esc(data.wakeCheck.message)} · ${whenHtml(data.wakeCheck.at)}</div>` : ''}<div class="bar-btns">${btns}</div></div>`;
   }
   put($('#bar'), h);
 }
@@ -930,6 +993,7 @@ function logIndex() {
   const ix = {
     log, n: log.length, copied: from, seen: from, bySeq: new Map(), itemHistory: new Map(), outcomes: [], outcomeItems: new Set(), delivered: new Map(), versions: new Map(), uploads: new Map(), points: new Map(), itemAt: new Map(),
     runs: [], runFirst: new Map(), runLast: new Map(), doneFirst: new Map(), makers: [], verdicts: new Map(), reacts: new Map(), rulesByThread: new Map(), expiredLast: new Map(),
+    latestRunNum: 0, latestRunItems: new Set(),
   };
   for (const e of log) {
     const op = e.op;
@@ -990,6 +1054,13 @@ function logIndex() {
     }
     if (op === 'delivered') group(ix.delivered, e.item, e);
   }
+  if (ix.runs.length >= 2) {
+    const lastRun = ix.runs.at(-1);
+    ix.latestRunNum = lastRun.run;
+    for (const e of log) {
+      if (e.seq > lastRun.seq && e.op === 'point' && e.by === 'agent' && e.file && e.item) ix.latestRunItems.add(e.item);
+    }
+  }
   return logIx = ix;
 }
 const logAt = seq => logIndex().bySeq.get(seq);
@@ -1040,11 +1111,12 @@ function tile(item) {
   }
   const p = provenance(item.file), sent = ix.delivered.get(item.id)?.at(-1);
   const v = ix.versions.get(item.id) ?? 0;
-  const fileTip = `${item.name} (${fname(item.file)})`;
+  const isLatestRun = item.kind === 'output' && ix.latestRunItems.has(item.id);
+  const fileTip = `${item.name} (${fname(item.file)})${isLatestRun ? ` \u00b7 Run ${ix.latestRunNum}` : ''}`;
   const destFull = sent ? sent.to : item.destination;
   const statusChip = sent
     ? `<span class="sent tile-st" title="Sent to ${esc(sent.to)}${sent.at ? ` \u00b7 ${esc(fullWhen(sent.at))}` : ''}${sent.receipt ? ` \u00b7 ${esc(sent.receipt)}` : ''}">\u2713 Sent ${shortWhen(sent.at)}</span>`
-    : item.kind === 'output' && item.destination
+    : item.kind === 'output' && hasExternalDest(item.destination)
       ? `<span class="tile-st pending" title="${esc(item.destination)}">Pending</span>`
       : '';
   const showHl = !redundantHeadline(item.name, item.headline);
@@ -1065,7 +1137,7 @@ function tile(item) {
   }
   const metaParts = [p.at ? timeHtml(p.at) : '', metaExtra].filter(Boolean);
   const metaHtml = metaParts.length ? `<div class="meta">${metaParts.join(' \u00b7 ')}</div>` : '';
-  return `<div class="tile ${p.person ? 'person' : 'agent'} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}" title="${esc(fileTip)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' \u00b7 v' + v : ''}</span><span class="ext-r">${count ? `<span class="nc ${open ? 'q' : ''}">${count}</span>` : ''}${statusChip}</span></div><div class="fn">${esc(item.name)}</div>${subHtml}${metaHtml}</div>`;
+  return `<div class="tile ${p.person ? 'person' : 'agent'} ${isLatestRun ? 'latest-run' : ''} ${openItem === item.id ? 'on' : ''} ${mark}" data-item="${esc(item.id)}" title="${esc(fileTip)}">${corner}<div class="ext"><span>${esc(ext(item.file))}${v > 1 ? ' \u00b7 v' + v : ''}</span><span class="ext-r">${count ? `<span class="nc ${open ? 'q' : ''}">${count}</span>` : ''}${statusChip}</span></div><div class="fn">${esc(item.name)}</div>${subHtml}${metaHtml}</div>`;
 }
 
 const isProcessStep = i => i.kind === 'step' && i.file === 'working/process.md';
@@ -1298,10 +1370,22 @@ function renderNeeds() {
   const held = data?.owner.by === me.email ? (data.held ?? []).map(l => lastExpired(l, me.email)).filter(Boolean) : [];
   const act = (e, mode, name) => `<button class="btn ${mode === 'reply' ? 'reply-to' : ''}" data-act="reply" data-mode="${mode}" data-seq="${e.seq}">${name}</button>`;
   const dismissBtn = e => canDismissAsk(e) ? `<button class="quiet" data-act="ask-dismiss" data-instance="${esc(cur.i.id)}" data-seq="${e.seq}" title="Quietly drop this without starting a run">Dismiss</button>` : '';
-  const h = (data ? data.waiting.filter(w => w.who === me.email).map(w => logAt(w.seq)).filter(Boolean) : []).map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(firstLine(e.text))}</span>`
-    + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
-      : e.ask === 'proposal' || e.ask === true ? (canDecideProposal(e) ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`)
-      : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + dismissBtn(e) + '</div>').join('')
+  const waitItems = data ? data.waiting.filter(w => w.who === me.email).map(w => logAt(w.seq)).filter(Boolean) : [];
+  let waitHtml = '';
+  if (waitItems.length && ui.open) {
+    const first = waitItems[0];
+    const hasProp = waitItems.some(e => e.ask === 'proposal' || e.ask === true);
+    const lbl = waitItems.length === 1
+      ? ({ question: 'Question', proposal: 'Proposal', true: 'Ask' }[first.ask] ?? 'Note')
+      : `${waitItems.length} waiting on you`;
+    waitHtml = `<div class="needs-jump"><b class="${hasProp ? 'propose' : ''}">${lbl}</b><span>${esc(plainQuote(first.text))}</span><button class="quiet" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${first.seq}">View in conversation \u2192</button></div>`;
+  } else {
+    waitHtml = waitItems.map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(plainQuote(e.text))}</span>`
+      + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
+        : e.ask === 'proposal' || e.ask === true ? (canDecideProposal(e) ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`)
+        : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + dismissBtn(e) + '</div>').join('');
+  }
+  const h = waitHtml
     + (data?.noteNotices ?? []).map(n => noteNoticeHtml(cur.s, n)).join('')
     + (cur?.s ? ownershipHtml(cur.w, cur.s) : '')
     + held.map(e => `<div><b>Login</b><span>${e.login === 'openrouter' ? 'Your OpenRouter key is out of credits' : `Your ${esc(e.name)} login has expired`}: ${willAutoResume(e) ? 'this instance resumes automatically once you save a new one' : 'sign in again, then comment or wake this instance to resume'}</span>${signInHtml(e.login, e.name, 'needs')}</div>`).join('');
@@ -1311,7 +1395,7 @@ function renderNeeds() {
   const cs = data ? outcomesOf() : [];
   $('#corrs').hidden = !cs.length;
   put($('#corrs'), `<b class="corr">Outcomes (${cs.length})</b>` + cs.map(e => `<div><span><b>${e.item ? esc(data.doc.items.find(i => i.id === e.item)?.name ?? e.item) : 'The instance'}</b>`
-    + `${e.ref ? ` at ${esc(e.ref)}` : ''}: ${esc(outcomeText(e))}${seeHtml(e.see)}</span><span class="by">${who(e.by)} \u00b7 ${when(e.at)}</span></div>`).join(''));
+    + `${e.ref ? ` at ${esc(e.ref)}` : ''}: ${esc(outcomeText(e))}${seeHtml(e.see)}</span><span class="by">${who(e.by)} \u00b7 ${whenHtml(e.at)}</span></div>`).join(''));
 }
 
 // Where an outcome says the follow-up is: another instance, by its label now, and its thread.
@@ -1468,21 +1552,22 @@ async function toggleAuditRun(runNum) {
   }
 }
 
-// A run's browser, live while it's open, for anyone who sees the instance to watch, but on a website that lists its people only for
-// them: one at a time, the others a click away, folded or open as the person last left it, in this browser. Stop browser interrupts
-// the run, which closes its browsers. The person whose login it's in may take control of it, popped over the page with an orange
-// border until they give it back, it closes or they go to another instance.
+// A run's browser, live while it's open, for anyone who sees the instance to watch, starting folded so it never covers Steps or
+// Outputs until opened. Stop browser closes only that browser session while letting the agent run continue. The person whose login
+// it's in may take control of it, popped over the page with an orange border until they give it back, it closes or they go to another instance.
 function renderPlayer() {
-  const sites = data?.run?.browsers ?? [], site = sites.includes(ui.site) ? ui.site : sites[0], folded = localStorage.player === 'folded';
-  if (!data?.run?.yours.includes(site) || ui.drive !== `${cur.i.id}/${site}`) ui.drive = null;
+  const sites = data?.run?.browsers ?? [], site = sites.includes(ui.site) ? ui.site : sites[0];
+  if (!data?.run?.yours.includes(site) || ui.drive !== `${cur?.i?.id}/${site}`) ui.drive = null;
   const drive = !!ui.drive;
+  const folded = !isPlayerOpen(site);
   $('#player').hidden = !site;
   $('#player').classList.toggle('drive', drive);
+  $('#player').classList.toggle('folded', Boolean(site && folded && !drive));
   // Emptied as it hides, so a browser opened again is a new view.
   put($('#player'), !site ? '' : `<div class="plh"><b>Run ${data.run.n}'s browser</b>${sites.length > 1 && !drive ? `<span class="seg">${sites.map(s => `<button class="${s === site ? 'sel' : ''}" data-act="watch" data-site="${esc(s)}">${esc(s)}</button>`).join('')}</span>` : `<span>on ${esc(site)}${drive ? ', in your control' : ''}</span>`}`
     + (drive ? '<button class="quiet" data-act="drive">Give back control</button></div>'
       : `${data.run.yours.includes(site) ? `<button class="quiet" data-act="drive" data-site="${esc(site)}" title="Pops it over the page for you to use, in your login, while the run goes on">Take control</button>` : ''}`
-        + `${steers() ? '<button class="quiet" data-act="interrupt" title="Interrupts the run, which closes its browsers">Stop browser</button>' : ''}<button class="x" data-act="player" title="${folded ? 'Open' : 'Fold'}">${folded ? '\u25B4' : '\u25BE'}</button></div>`)
+        + `${steers() ? `<button class="quiet" data-act="stop-browser" data-site="${esc(site)}" title="Closes this browser session; the agent run continues">Stop browser</button>` : ''}<button class="x" data-act="player" data-site="${esc(site)}" title="${folded ? 'Open' : 'Fold'}">${folded ? '\u25B4' : '\u25BE'}</button></div>`)
     + (folded && !drive ? '' : `<iframe src="/runs/${cur.i.id}/${enc(site)}/view?${drive ? 'drive' : 'watch'}${data.run.browserIds?.[site] ? `&sid=${enc(data.run.browserIds[site])}` : ''}" title="Run ${data.run.n}'s browser on ${esc(site)}"></iframe>`));
 }
 
@@ -1739,10 +1824,10 @@ function threadsOf() {
     // A sign-off with approved false is rf 0.12's reject.
     else t.posts.push({ ...e, under, text: `${e.op === 'reject' || e.approved === false ? 'Rejected' : 'Approved'}${e.text ? `: ${e.text}` : ''}` });
   }
-  const seen = logIndex().seen;
+  const handledUpTo = Math.max(logIndex().seen, data?.run?.sent ?? 0);
   for (const t of out.values()) Object.assign(t, {
     waits: t.posts.find(p => p.waits)?.waits ?? null,
-    pending: open && !['resolve', 'dismiss'].includes(t.last.op) && t.last.seq > seen && ['runner', 'answer'].includes(data.standing[t.last.seq]),
+    pending: open && !['resolve', 'dismiss'].includes(t.last.op) && t.last.seq > handledUpTo && ['runner', 'answer'].includes(data.standing[t.last.seq]),
   });
   return [...out.values()];
 }
@@ -1813,7 +1898,8 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
   const all = n => t.posts.filter(k => k.under === n).reduce((c, k) => c + 1 + all(k.seq), 0);
   const end = q => flat ? q.seq : Math.max(q.seq, ...t.posts.filter(k => k.under === q.seq).map(end)), head = `<b class="${p.by === 'agent' ? '' : 'p'}">${p.see ? agentOf(p) : who(p.by)}</b> <span class="tm">`;
   const parent = flat && p.under ? t.posts.find(x => x.seq === p.under) : null;
-  const quote = parent ? `<a class="up" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${parent.seq}">\u21a9 ${who(parent.by)} c${parent.seq}: ${esc(firstLine(parent.text))}</a>` : '';
+  const quoteText = parent ? plainQuote(parent.text) : '';
+  const quote = parent ? `<a class="up" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${parent.seq}" title="${esc(`${nameOf(parent.by)} c${parent.seq}: ${quoteText}`)}">\u21a9 ${who(parent.by)} c${parent.seq}: ${esc(quoteText)}</a>` : '';
   const gone = p.withdrawn && `withdrawn: ${esc(p.withdrawn.text)}${p.withdrawn.see ? ` \u00b7 see ${cref(p.withdrawn.see, `c${p.withdrawn.see}`)}` : ''}`;
   if (gone && !ui.withdrawn.has(p.seq)) return `<div class="post withdrawn folded" data-seq="${p.seq}" data-act="withdrawn" title="Show what it said"><span class="fold">\u25B8</span>${gone}${kids.length ? ` \u00b7 ${all(p.seq)} more` : ''}</div>`;
   if (folds[p.seq] === end(p)) return `<div class="post folded ${kind} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"><button class="fold" data-act="fold" data-seq="${p.seq}" title="Expand">\u25B8</button>${head}${timeHtml(p.at)}${chip}</span> ${esc(firstLine(p.text))}${kids.length ? `<span class="tm"> \u00b7 ${all(p.seq)} more</span>` : ''}</div>`;
@@ -1824,10 +1910,10 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
     + `<div class="pb ${agentMd ? 'say ' : ''}${long ? 'long' : ''}${tablePreview ? ' table-preview' : ''}">${p.see ? esc(p.text) : crefs(agentMd ? md(bodyText) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
   if (p.op === 'comment' && (canReply || decides || canDismiss)) h += `<div class="pa">${canReply ? `<button class="pa-btn reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
-    + `${decides ? `<button class="pa-btn approve" data-act="reply" data-mode="approve" data-seq="${p.seq}">Approve\u2026</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}">Reject\u2026</button>` : ''}`
+    + `${decides ? `<button class="pa-btn approve" data-act="approve" data-seq="${p.seq}"${off}>Approve</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}">Reject\u2026</button><button class="pa-btn dismiss" data-act="reply" data-mode="approve" data-seq="${p.seq}"${off} title="Approve with a note">+ note</button>` : ''}`
     + `${canDismiss ? `<button class="pa-btn dismiss" data-act="ask-dismiss" data-instance="${esc(cur.i.id)}" data-seq="${p.seq}" title="Quietly drop this without starting a run">Dismiss</button>` : ''}</div>`;
   if (canReply) h += box('reply', '', 'Reply', `<button class="btn" data-act="reply-post" data-seq="${p.seq}">Reply</button>`);
-  if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve" data-seq="${p.seq}"${off}>Approve</button>`)
+  if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve-note" data-seq="${p.seq}"${off}>Approve</button>`)
     + box('reject', '', 'What is missing or should change, if you like', `<button class="btn" data-act="reject" data-seq="${p.seq}">Reject</button>`);
   if (kids.length) h += depth < 3 ? `<div class="kids">${kids.map(k => postHtml(t, k, depth + 1, false, folds)).join('')}</div>` : `<a class="more" data-act="alone" data-seq="${p.seq}">Continue this thread \u2192 ${all(p.seq)} more</a>`;
   return h + '</div>';
@@ -1839,9 +1925,10 @@ const processNote = d => `<div class="pnote"><a data-act="preview" data-file="wo
 // A run, as one line among the threads: how it ended, how long it took and what it cost, opening to why it failed.
 function runHtml(r, latest) {
   const d = logIndex().doneFirst.get(r.run);
+  const tip = `Started ${fullWhen(r.at)}${d ? ` \u00b7 Ended ${fullWhen(d.at)}` : ''}`;
   const line = `Run ${r.run} \u00b7 ${!d ? `<span class="spin"></span> going \u00b7 ${usd(data.run?.cost ?? 0, data.run?.estimated)}` : `${d.error ? '<span class="bad">failed</span>' : d.aborted ? 'stopped' : 'done'} \u00b7 ${took(d)} \u00b7 ${usd(d.cost, d.estimated)}`}`;
   const body = (d?.error ? `<div class="post bad">${esc(d.error)}</div>` : '') + (d?.rules && !d.thread ? processNote(d) : '');
-  return body ? `<details class="runl" data-key="run${r.run}" ${ui.sect[`run${r.run}`] ?? latest ? 'open' : ''}><summary>${line}</summary>${body}</details>` : `<div class="runl">${line}</div>`;
+  return body ? `<details class="runl" data-key="run${r.run}" ${ui.sect[`run${r.run}`] ?? latest ? 'open' : ''}><summary title="${esc(tip)}">${line}</summary>${body}</details>` : `<div class="runl" title="${esc(tip)}">${line}</div>`;
 }
 
 function convDescriptors() {
@@ -1860,30 +1947,59 @@ function convDescriptors() {
         hasSeq: s => t.posts.some(p => p.seq === s),
         render: folds => threadHtml(t, folds),
       }));
-  const runEntries = runs.map(r => ({
-    seq: ended(r),
-    pinned: false,
-    hasSeq: () => false,
-    render: () => runHtml(r, r === runs.at(-1)),
-  }));
-  return [...entries, ...runEntries].sort((a, b) => a.seq - b.seq);
+  const runEntries = runs.map(r => {
+    const d = ix.doneFirst.get(r.run);
+    const silent = Boolean(d && !d.error && !(d.rules && !d.thread));
+    return {
+      seq: ended(r),
+      pinned: false,
+      silentRun: silent,
+      runRec: r,
+      doneRec: d,
+      hasSeq: () => false,
+      render: () => runHtml(r, r === runs.at(-1)),
+    };
+  });
+  const sortedAll = [...entries, ...runEntries].sort((a, b) => a.seq - b.seq);
+  const grouped = [];
+  for (let i = 0; i < sortedAll.length; ) {
+    if (!sortedAll[i].silentRun) { grouped.push(sortedAll[i++]); continue; }
+    let j = i + 1;
+    while (j < sortedAll.length && sortedAll[j].silentRun) j++;
+    const slice = sortedAll.slice(i, j);
+    const distinctRuns = new Set(slice.map(x => x.runRec.run)).size;
+    if (distinctRuns < 2) { grouped.push(...slice); i = j; continue; }
+    const first = slice[0].runRec, last = slice.at(-1).runRec, lastDoneRec = slice.at(-1).doneRec;
+    const sumCost = slice.reduce((acc, x) => acc + (x.doneRec?.cost ?? 0), 0);
+    const anyEst = slice.some(x => x.doneRec?.estimated);
+    const key = `rg${first.run}-${last.run}`;
+    const tip = `Runs ${first.run}\u2013${last.run}: ${fullWhen(first.at)} \u2192 ${fullWhen(lastDoneRec.at)}`;
+    grouped.push({
+      seq: slice.at(-1).seq,
+      pinned: false,
+      hasSeq: () => false,
+      render: () => `<details class="runl run-group" data-key="${key}" ${ui.sect[key] ? 'open' : ''}><summary title="${esc(tip)}">Runs ${first.run}\u2013${last.run} \u00b7 ${slice.length} runs \u00b7 ${usd(sumCost, anyEst)}</summary>${slice.map(x => runHtml(x.runRec, false)).join('')}</details>`,
+    });
+    i = j;
+  }
+  return grouped;
 }
 
-// The conversation, as a chat reads: the threads and the runs among them, oldest first, a thread where its root was said and a run
+// The conversation, as a chat reads: the threads and the runs among them, oldest first, a thread where its latest reply landed and a run
 // where it ended; and at the panel's foot, kept there as it scrolls, the box to comment on the instance.
 function conversationHtml() {
   const open = editable(), name = id => esc(itemInfo(id)?.name ?? id), mine = data.owner.by === me.email;
   const moved = data.log.findLast(e => e.op === 'move'), ix = logIndex(), runs = ix.runs;
   const folds = JSON.parse(localStorage[`folds:${cur.i.id}`] ?? '{}');
   if (convInst !== cur.i.id) { convInst = cur.i.id; convLimit = CONV_WINDOW; }
-  let h = moved ? `<div class="sub">Moved ${when(moved.at)} from ${esc(moved.from)} to ${esc(moved.to)}, ${who(moved.accepted_by ?? moved.by)} accepting.</div>` : '';
+  let h = moved ? `<div class="sub">Moved ${whenHtml(moved.at)} from ${esc(moved.from)} to ${esc(moved.to)}, ${who(moved.accepted_by ?? moved.by)} accepting.</div>` : '';
   const alone = ui.alone && threads.find(t => t.posts.some(p => p.seq === ui.alone));
   if (alone) {
     // The comments it hangs under, a line each, any opening the rest from there, then it and what hangs under it.
     const p = alone.posts.find(p => p.seq === ui.alone), up = [];
     for (let a = alone.posts.find(x => x.seq === p.under); a; a = alone.posts.find(x => x.seq === a.under)) up.unshift(a);
     return `<a class="more" data-act="alone">\u2190 Back to the conversation</a><div class="thread" data-thread="${esc(alone.id)}"><div class="on">${place(alone)}</div>`
-      + up.map(a => `<a class="up" data-act="alone" data-seq="${a.seq}">${who(a.by)}: ${esc(firstLine(a.text))}</a>`).join('') + postHtml(alone, p, 0, false, folds) + '</div>';
+      + up.map(a => `<a class="up" data-act="alone" data-seq="${a.seq}">${who(a.by)}: ${esc(plainQuote(a.text))}</a>`).join('') + postHtml(alone, p, 0, false, folds) + '</div>';
   }
   const all = convDescriptors();
   const cutoff = Math.max(0, all.length - convLimit);
@@ -1892,10 +2008,16 @@ function conversationHtml() {
   if (hiddenCount > 0) h += `<button class="btn load-earlier" data-act="conv-more">Load earlier (${hiddenCount} more)</button>`;
   h += visible.map(x => x.render(folds)).join('');
   const first = mine && !runs.length;
-  if (open && mine) h += `<div class="compose"><h3>${draft.on ? `Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}` : 'Comment on the instance'}</h3>`
+  const live = liveRunStatus();
+  const liveFoot = live
+    ? `<div class="conv-live" title="${esc(live.title)}"><span class="spin"></span>${esc(live.text)}</div>`
+    : (data.queued || isJustQueued())
+      ? '<div class="conv-live">\u29D7 Queued</div>'
+      : '';
+  if (open && mine) h += `<div class="compose">${liveFoot}${draft.on ? `<div class="compose-on"><h3>Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}</h3><button class="quiet" data-act="clear-on" title="Comment on the instance instead">\u00d7</button></div>` : ''}`
     + (!data.starts ? '<div class="sub">Save series credentials to start runs</div>' : '')
-    + `<textarea id="newcomment" rows="3" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'The agent replies in the thread'}"></textarea><input type="file" id="newfiles" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button>${data.starts ? `<label class="stage-quiet"><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Stage without starting a run</label>` : ''}</div></div>`;
-  else if (open) h += `<div class="compose view-only"><div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. View-only here — leave feedback or requests in Series Notes.` : 'No series owner selected. Leave feedback or requests in Series Notes.'}</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Open Series Notes</button></div></div>`;
+    + `<textarea id="newcomment" rows="1" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'Message the agent…'}"></textarea><input type="file" id="newfiles" class="sr-file" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button><label class="attach-btn" for="newfiles" title="Attach files">${ICON.clip}<span class="attach-cnt"></span></label>${data.starts ? `<label class="stage-quiet" title="Stage without starting a run"><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Stage</label>` : ''}</div></div>`;
+  else if (open) h += `<div class="compose view-only">${liveFoot}<div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. View-only here — leave feedback or requests in Series Notes.` : 'No series owner selected. Leave feedback or requests in Series Notes.'}</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Open Series Notes</button></div></div>`;
   if (data.doc.status === 'closed' && !archived() && steers()) h += '<div class="compose"><div><button class="btn" data-act="outcome">Record outcome</button></div></div>';
   return h;
 }
@@ -1922,7 +2044,7 @@ function renderCard() {
   const deliveries = logIndex().delivered.get(item.id) ?? [], latestSent = deliveries.at(-1);
   const statusHtml = latestSent
     ? `<span class="sent card-st" title="${esc(fullWhen(latestSent.at))}">\u2713 Sent ${shortWhen(latestSent.at)}</span>`
-    : item.kind === 'output' && item.file && item.destination
+    : item.kind === 'output' && item.file && hasExternalDest(item.destination)
       ? '<span class="card-st pending">Pending</span>'
       : '';
   let h = `<div class="cf-row"><div class="cf" title="${esc(item.name)}">${esc(item.name)}</div>${statusHtml}</div>`;
@@ -2306,7 +2428,7 @@ function notesHtml({ id, w, s, list }) {
   };
   return `<div class="sub">Notes here are a chronological log for the series as a whole. Notes don't start the agent; each run reads recent notes in its first message.</div>`
     + (list.length ? '' : '<div class="sub">No notes on the series yet.</div>')
-    + list.map(n => `<div class="note"><div class="sub"><b>${by(n)}</b> \u00b7 ${when(n.at)} \u00b7 n${n.seq}${n.request ? ' <span class="note-chip">Request</span>' : ''}</div>${body(n)}</div>`).join('')
+    + list.map(n => `<div class="note"><div class="sub"><b>${by(n)}</b> \u00b7 ${whenHtml(n.at)} \u00b7 n${n.seq}${n.request ? ' <span class="note-chip">Request</span>' : ''}</div>${body(n)}</div>`).join('')
     + (shut ? '' : `<h3>Tell this series</h3><textarea id="notetext" rows="3" placeholder="Such as: from October, the bank file comes from the new portal"></textarea><input type="file" id="notefiles" multiple><div class="row2"><button class="btn primary" data-act="note-post">Tell</button></div>`);
 }
 
@@ -3342,23 +3464,56 @@ async function onAct(act, el) {
     renderLog(true);
     if (quiet && $('#comment-quiet')) $('#comment-quiet').checked = true;
   }
-  if (act === 'watch') { ui.site = el.dataset.site; renderPlayer(); }
-  if (act === 'drive') { ui.drive = ui.drive ? null : `${cur.i.id}/${el.dataset.site}`; renderPlayer(); }
-  if (act === 'player') { localStorage.player = localStorage.player === 'folded' ? 'open' : 'folded'; renderPlayer(); }
+  if (act === 'watch') { ui.site = el.dataset.site; renderPlayer(); renderBar(); }
+  if (act === 'watch-open') {
+    const site = el.dataset.site;
+    ui.site = site;
+    ui.playerOpen = `${cur.i.id}/${site}`;
+    localStorage.player = 'open';
+    renderPlayer(); renderBar();
+  }
+  if (act === 'drive') { ui.drive = ui.drive ? null : `${cur.i.id}/${el.dataset.site}`; renderPlayer(); renderBar(); }
+  if (act === 'player') {
+    const site = el.dataset.site || (data?.run?.browsers ?? [])[0];
+    const openNow = isPlayerOpen(site);
+    localStorage.player = openNow ? 'folded' : 'open';
+    ui.playerOpen = openNow ? null : `${cur.i.id}/${site}`;
+    renderPlayer(); renderBar();
+  }
+  if (act === 'stop-browser') {
+    const site = el.dataset.site, id = cur.i.id, path = instPath();
+    await withBusyLabel(el, 'Closing…', async () => {
+      await api(`/runs/${enc(id)}/${enc(site)}/close`, { method: 'POST' });
+      if (ui.drive === `${id}/${site}`) ui.drive = null;
+      if (ui.playerOpen === `${id}/${site}`) ui.playerOpen = null;
+      await refreshCurrent(path);
+    });
+  }
+  if (act === 'clear-on') { draft.on = draft.ref = null; renderLog(true); }
   // A rule the process gained: the Process fold, open, in view.
   if (act === 'panel') {
     ui.open = !ui.open;
     draft.on = draft.ref = null;
-    renderLog(); renderBar(); placeCard();
+    renderLog(); renderBar(); renderNeeds(); placeCard();
   }
   if (act === 'interrupt') {
+    if (el.dataset.confirm !== '1') {
+      ui.confirmInterrupt = true;
+      clearTimeout(interruptTimer);
+      interruptTimer = setTimeout(() => { ui.confirmInterrupt = false; interruptTimer = null; renderBar(); }, 5000);
+      renderBar();
+      return;
+    }
+    ui.confirmInterrupt = false;
+    clearTimeout(interruptTimer);
+    interruptTimer = null;
     const path = instPath();
     await withBusyLabel(el, 'Stopping…', async () => {
       await api(`${path}/interrupt`, { method: 'POST' });
       await refreshCurrent(path);
     });
   }
-  if (act === 'comment-on') { Object.assign(ui, { open: true, audit: false }); Object.assign(draft, { on: el.dataset.item, ref: null }); renderLog(); renderBar(); renderAudit(); $('#newcomment')?.focus(); }
+  if (act === 'comment-on') { Object.assign(ui, { open: true, audit: false }); Object.assign(draft, { on: el.dataset.item, ref: null }); renderLog(); renderBar(); renderNeeds(); renderAudit(); $('#newcomment')?.focus(); }
   if (act === 'notes') await openNotes(el.dataset.id);
   if (act === 'note-dismiss') {
     const { id, kind, instance } = el.dataset;
@@ -3393,7 +3548,7 @@ async function onAct(act, el) {
     if (!instance || !seq) return;
     const postEl = el.closest('.post');
     const openPost = postEl ?? (cur?.i?.id === instance ? $(`#conv .post[data-seq="${seq}"]`) : null);
-    const siblings = [...new Set([el, ...(openPost ? openPost.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .reply [data-act=reply-post], :scope > .pa [data-act=reply], :scope > .pa [data-act=ask-dismiss]') : [])])];
+    const siblings = [...new Set([el, ...(openPost ? openPost.querySelectorAll(':scope > .reply [data-act=approve-note], :scope > .reply [data-act=reject], :scope > .reply [data-act=reply-post], :scope > .pa [data-act=approve], :scope > .pa [data-act=reply], :scope > .pa [data-act=ask-dismiss]') : [])])];
     const prevDisabled = new Map(siblings.map(b => [b, b.disabled]));
     for (const b of siblings) b.disabled = true;
     try {
@@ -3454,33 +3609,44 @@ async function onAct(act, el) {
     if (!text) return;
     const instance = cur.i.id, path = instPath(), own = draft, files = [], place = at ? { thread: `c${el.dataset.seq}` } : { ...(own.on && { item: own.on }), ...(own.ref && { ref: own.ref }) };
     const qEl = $('#comment-quiet'), quiet = ownsInst() && !!qEl?.checked;
-    await withBusyLabel(el, 'Sending…', async () => {
-      if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
-      await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
-      if (box.value.trim() === text) box.value = '';
-      if (picked) thumbs(picked, new DataTransfer().files);
-      if (at) at.hidden = true;
-      delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
-      if (own.keptFiles) delete own.keptFiles[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newfiles'];
-      own.replying.delete(+el.dataset.seq);
-      own.on = own.ref = null;
-      await refreshCurrent(path);
-    });
+    el.disabled = true;
+    try {
+      await withBusyLabel(el, 'Sending…', async () => {
+        if (picked) for (const f of picked.files) files.push((await api(`${path}/attach?name=${enc(f.name)}`, { method: 'POST', body: f })).file);
+        const seqBefore = data?.log?.at(-1)?.seq ?? 0;
+        await writeMessage({ instance, ...place, text, files, ...(quiet && { quiet: true }) });
+        if (!quiet && cur?.i?.id === instance && data?.starts && !data?.run) ui.justQueued = { id: instance, seq: seqBefore };
+        if (box.value.trim() === text) { box.value = ''; if (box.id === 'newcomment') box.style.height = ''; }
+        if (picked) thumbs(picked, new DataTransfer().files);
+        if (at) at.hidden = true;
+        delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
+        if (own.keptFiles) delete own.keptFiles[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newfiles'];
+        own.replying.delete(+el.dataset.seq);
+        own.on = own.ref = null;
+        await refreshCurrent(path);
+      });
+    } finally {
+      el.disabled = false;
+    }
     if (!quiet && cur?.i?.id === instance && data?.owner?.by === me.email && !data.owner.consent && !data.run)
       toast('Kept as a note — select series credentials, then comment or wake it, to start a run');
   }
-  if (act === 'approve' || act === 'reject') {
+  if (act === 'approve' || act === 'approve-note' || act === 'reject') {
     if (!canDecideProposal(logAt(+el.dataset.seq))) return;
-    const box = el.closest('.reply'), postEl = box.parentElement, own = draft, path = instPath();
-    const siblings = [...postEl.querySelectorAll(':scope > .reply [data-act=approve], :scope > .reply [data-act=reject], :scope > .pa [data-act=reply], :scope > .pa [data-act=ask-dismiss]')];
+    const how = act === 'reject' ? 'reject' : 'approve';
+    const postEl = el.closest('.post'), box = postEl?.querySelector(`:scope > .reply[data-mode="${how}"]`), own = draft, path = instPath();
+    if (!postEl) return;
+    const noteText = (box && !box.hidden ? box.querySelector('textarea')?.value.trim() : '') ?? '';
+    const siblings = [...postEl.querySelectorAll(':scope > .reply [data-act=approve-note], :scope > .reply [data-act=reject], :scope > .pa [data-act=approve], :scope > .pa [data-act=reply], :scope > .pa [data-act=ask-dismiss]')];
     const prevDisabled = new Map(siblings.map(b => [b, b.disabled]));
     for (const b of siblings) b.disabled = true;
     try {
-      await withBusyLabel(el, act === 'approve' ? 'Approving…' : 'Rejecting…', async () => {
-        await writeMessage({ instance: cur.i.id, id: `c${el.dataset.seq}`, how: act, text: box.querySelector('textarea').value.trim() });
+      await withBusyLabel(el, how === 'approve' ? 'Approving…' : 'Rejecting…', async () => {
+        await writeMessage({ instance: cur.i.id, id: `c${el.dataset.seq}`, how, text: noteText });
         for (const t of postEl.querySelectorAll(':scope > .reply textarea')) t.value = '';
         own.replying.delete(+el.dataset.seq);
         await refreshCurrent(path);
+        toast(how === 'approve' ? 'Approved' : 'Rejected', 'ok');
       });
     } finally {
       for (const b of siblings) b.disabled = prevDisabled.get(b) ?? false;
@@ -3496,7 +3662,7 @@ async function onAct(act, el) {
       Object.assign(ui, { open: true, audit: false });
       renderLog();
       if (!$(`#conv .post[data-seq="${seq}"]`)) { ui.alone = seq; renderLog(); }
-      renderBar(); renderAudit();
+      renderBar(); renderNeeds(); renderAudit();
     }
     const box = $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"]`);
     if (!box) return;
@@ -3906,7 +4072,7 @@ async function onAct(act, el) {
     Object.assign(ui, { open: true, audit: false, alone: null });
     draft.on = draft.ref = null;
     ensureSeqVisible(rootSeq);
-    renderLog(); renderBar(); renderAudit();
+    renderLog(); renderBar(); renderNeeds(); renderAudit();
     const t = $(`#conv .thread[data-thread="${CSS.escape(el.dataset.thread)}"]`), box = t?.querySelector(`.post[data-seq="${el.dataset.thread.slice(1)}"] > .reply[data-mode="reply"]`);
     t?.scrollIntoView({ block: 'center' });
     if (!box) return;
@@ -3919,7 +4085,7 @@ async function onAct(act, el) {
     closePv();
     Object.assign(ui, { open: true, audit: false });
     Object.assign(draft, { on: item, ref: el.dataset.ref });
-    renderLog(); renderBar(); renderAudit();
+    renderLog(); renderBar(); renderNeeds(); renderAudit();
     $('#newcomment')?.focus();
   }
   if (act === 'toggle-closed') {
@@ -4573,7 +4739,17 @@ function thumbs(input, files) {
   }
   const images = [...files].filter(f => f.type.startsWith('image/'));
   if (images.length) input.insertAdjacentHTML('afterend', `<div class="thumbs">${images.map(f => `<img src="${URL.createObjectURL(f)}" alt="${esc(f.name)}" title="${esc(f.name)}">`).join('')}</div>`);
+  if (input.id === 'newfiles') {
+    const cnt = input.closest('.compose')?.querySelector('.attach-cnt');
+    if (cnt) cnt.textContent = files.length ? plural(files.length, 'file') : '';
+  }
 }
+$('#log').addEventListener('input', e => {
+  if (e.target.id === 'newcomment') {
+    e.target.style.height = 'auto';
+    e.target.style.height = `${Math.min(140, e.target.scrollHeight)}px`;
+  }
+});
 $('#log').addEventListener('change', e => {
   if (e.target.id === 'comment-quiet') draft.quiet = e.target.checked;
   if (e.target.matches('input[type=file]')) thumbs(e.target, e.target.files);
@@ -4602,6 +4778,7 @@ addEventListener('hashchange', () => {
   $('#ask').close();
   if (editing) { editing = null; drawn.delete($('#bar')); drawn.delete($('#side')); }
   openItem = null; ui.fromAll = null; ui.sect = {}; ui.sort = {}; prevSigs = {}; ui.alone = null;
+  ui.confirmInterrupt = false; clearTimeout(interruptTimer); interruptTimer = null; ui.justQueued = null; ui.playerOpen = null;
   if ($('#pfilter')) $('#pfilter').value = '';
   ui.full.clear();
   ui.withdrawn.clear();
@@ -4625,7 +4802,7 @@ function navigate(e) {
   else if (key === 'c' && data) {
     Object.assign(ui, { open: true, audit: false, focus: cur.i.id });
     draft.on = draft.ref = null;
-    renderLog(); renderBar(); renderAudit(); placeCard();
+    renderLog(); renderBar(); renderNeeds(); renderAudit(); placeCard();
   } else if (key === '?') $('.key').classList.toggle('show');
   else return;
   e.preventDefault();
@@ -4649,7 +4826,7 @@ addEventListener('keydown', e => {
   else if ($('#user')?.open) $('#user').open = false;
   else if ($('#side').classList.contains('open')) $('#side').classList.remove('open');
   else if (openItem) { openItem = null; renderCard(); renderPanes(); }
-  else if (ui.open) { ui.open = false; renderLog(); renderBar(); placeCard(); }
+  else if (ui.open) { ui.open = false; renderLog(); renderBar(); renderNeeds(); placeCard(); }
 });
 // Microsoft sends people back to #logins after they connect Microsoft 365.
 $('#find').addEventListener('input', debounceInput(120, renderSide));
@@ -4722,8 +4899,15 @@ function listen() {
 }
 listen();
 addEventListener('visibilitychange', drain);
-// The rows' ages move on as the minutes pass.
-setInterval(renderSide, 60_000);
+// The rows' ages and live run elapsed minutes move on as the minutes pass.
+setInterval(() => {
+  renderSide();
+  if (data?.run) {
+    renderBar();
+    const live = liveRunStatus(), foot = $('#conv .conv-live');
+    if (live && foot) { foot.title = live.title; foot.innerHTML = `<span class="spin"></span>${esc(live.text)}`; }
+  }
+}, 60_000);
 $('#log').addEventListener('scroll', e => { const el = e.currentTarget; el.dataset.end = el.scrollTop + el.clientHeight >= el.scrollHeight - 8 ? 'yes' : 'no'; });
 // A link to another instance's comment names who wrote it and its first words as it's hovered, once that instance's log is fetched;
 // a deleted instance's has none.

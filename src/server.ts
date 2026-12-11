@@ -274,6 +274,22 @@ async function closeUnlent() {
 const settleClose = (p: Promise<unknown>): Promise<{ ok: true } | { ok: false; err: unknown }> =>
   p.then(() => ({ ok: true as const }), err => ({ ok: false as const, err }));
 
+const runState = (inst: Instance, mine: Active | undefined, by: string) => {
+  if (!mine) return null;
+  const startedAt = inst.log.findLast(e => e.op === 'run' && e.run === mine.n)?.at;
+  const watch = mine.browsers?.watchable();
+  return {
+    n: mine.n,
+    cost: +mine.cost.toFixed(6),
+    ...(mine.estimated && { estimated: true }),
+    ...(startedAt && { startedAt }),
+    sent: mine.sent,
+    browsers: [...(watch?.keys() ?? [])],
+    browserIds: Object.fromEntries(watch ?? []),
+    yours: mine.browsers?.yours(by) ?? [],
+  };
+};
+
 // A run's browser on a website, for whoever sees its instance to watch, if they may use the website: the run's browsers, and its
 // session on the browser service.
 function watched(me: Me, id: string, site: string): { browsers: Browsers; id: string } {
@@ -2483,7 +2499,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id);
     return send(res, 200, { delta: true, doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
-      run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], browserIds: Object.fromEntries(mine.browsers?.watchable() ?? []), yours: mine.browsers?.yours(by) ?? [] } : null,
+      run: runState(inst, mine, by),
       queued: !!queued(inst), owner: who, previous: prev, sums: itemSums,
       waiting: waits(inst, s.workspace, settings).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
       decidableProposals: openNow && who.by
@@ -2582,7 +2598,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       standingDelta,
       wakeCheck: wakeCheckStatus(inst),
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
-      run: mine ? { n: mine.n, cost: +mine.cost.toFixed(6), ...(mine.estimated && { estimated: true }), browsers: [...(mine.browsers?.watchable().keys() ?? [])], browserIds: Object.fromEntries(mine.browsers?.watchable() ?? []), yours: mine.browsers?.yours(by) ?? [] } : null,
+      run: runState(inst, mine, by),
       queued: !!queued(inst),
       owner: who,
       waiting: waits(inst, s.workspace, settings).filter(({ e }) => e.op === 'comment').map(({ who, e }) => ({ who, seq: e.seq })),
@@ -3602,6 +3618,20 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       const query = (httpAfter !== undefined || cdpAfter !== undefined) ? { httpAfter, cdpAfter } : (num('after') ?? 0);
       const data = await viewActivity(watched(me, id, site).id, query);
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(data));
+    }
+    else if (/^\/runs\/\w+\/[a-z0-9-]+\/close$/.test(url.pathname) && req.method === 'POST') {
+      if (verifyOnly) throw new HttpError(403, 'server is read-only');
+      const [, , id, site] = url.pathname.split('/');
+      const t = tree(), inst = instance(id), ws = t.workspaces[t.series[inst.seriesId].workspace];
+      mustSee(me, ws);
+      const owner = ownerOf(inst).by;
+      if (owner !== me.email && !canManage(me, ws))
+        throw new HttpError(403, `only ${owner ? `its series owner, ${owner}, ` : ''}the workspace's owners and admins stop its browser`);
+      recheckRequest(req);
+      const a = active.get(inst.id);
+      if (!a?.browsers?.watchable().has(site)) throw new HttpError(404, `no browser of a run on ${site} to close`);
+      await a.browsers.close(site, { by: me.email });
+      send(res, 200, 'ok');
     }
     // Saved, a login may be kept alive, by those granted keepalive; or thrown away.
     else if (/^\/signins\/\w+$/.test(url.pathname) && req.method === 'POST') {

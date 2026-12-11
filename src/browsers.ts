@@ -3472,7 +3472,7 @@ async function salvageUnsealedDelete(id: string, drainState: DrainState, state: 
   }
 }
 
-function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResult, spool: SpoolInit, source?: () => boolean): BrowserAuditManifest | undefined {
+function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResult, spool: SpoolInit, source?: () => boolean, by = 'server'): BrowserAuditManifest | undefined {
   if (isInstanceDeleted(inst)) return undefined;
   const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl')), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
   const shotState = spool.drainState.shotState, httpEntries = httpSpool.entries as Entry[], cdpRaw = cdpSpool.entries;
@@ -3527,7 +3527,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     const hosts: Record<string, number> = Object.create(null);
     for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) hosts[h] = (hosts[h] ?? 0) + 1;
     if (!inst.log.some(e => e.op === 'browser' && !e.action && e.sessionId === id)) {
-      inst.append('server', 'browser', {
+      inst.append(by, 'browser', {
         run: b.run, site: b.site, sessionId: id, ...(b.email && { login: b.email }),
         requests: httpReqs.length, writes, blocked, ...(allShots.length > 0 && { shots: allShots.length }),
         file: b.file, ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }), ...(Object.keys(hosts).length && { hosts }),
@@ -3549,7 +3549,7 @@ async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed:
   forgetSession(id);
 }
 
-async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide) {
+async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide, by = 'server') {
   if (isInstanceDeleted(inst)) {
     if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
     return ackRemoteAndForget(id, remoteAvailable ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
@@ -3574,7 +3574,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
       return ackRemoteAndForget(id, remote, sealed);
     }
-    publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source);
+    publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source, by);
   } else if (!readPolicySidecar(inst.id, id)) {
     let hasManifest = false;
     try {
@@ -4507,8 +4507,9 @@ export class Browsers {
   // The run's browsers, or the one on `only`, close: each leaves its request log, and one that writes its state back hands its login
   // back refreshed, unless it expired or its person signed in to it anew since the browser opened, which a stale state would
   // overwrite, and lets the next run have its person's browser there.
-  close(only?: string, opts?: { skipConn?: Duplex }) {
-    const closing = Promise.allSettled([...this.bySite].filter(([site]) => !only || site === only).map(async ([site, b]) => {
+  close(only?: string, opts?: { skipConn?: Duplex; by?: string }) {
+    const targets = [...this.bySite].filter(([site]) => !only || site === only);
+    const closing = Promise.allSettled(targets.map(async ([site, b]) => {
       const { id, rec, lease, source, idle, shotPoll } = b;
       this.bySite.delete(site);
       clearTimeout(idle);
@@ -4517,7 +4518,7 @@ export class Browsers {
       for (const [conn, on] of this.conns) if (on === site && conn !== opts?.skipConn) conn.destroy();
       try {
         await b.draining?.catch(() => {});
-        await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide);
+        await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide, opts?.by ?? 'server');
       } finally {
         b.releaseSignInRef?.();
         liveSessions.delete(id);
@@ -4537,6 +4538,7 @@ export class Browsers {
       const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (failed) throw failed.reason;
     }).finally(() => this.closing.delete(closing));
+    if (targets.length) changes.emit('change', this.inst.id);
     this.closing.add(closing);
     return closing;
   }

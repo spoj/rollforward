@@ -104,7 +104,11 @@ test('only the current owner sees controls for a request-linked proposal, includ
     responses['/api/messages'] = 'ok';
     await page.evaluate(() => refresh());
     const controls = '#conv .post[data-seq="2"] > .pa', draft = '#conv .post[data-seq="2"] > .reply[data-mode=reject] textarea';
+    // With Conversation open, #needs deduplicates to a jump bar; closing the drawer shows full #needs controls.
+    assert.equal(await page.locator('#needs .needs-jump').isVisible(), true);
+    await page.click('#bar [data-act=panel]');
     assert.equal(await page.locator('#needs [data-mode=approve]').isVisible(), true);
+    await page.click('#bar [data-act=panel]');
     await page.click(controls + ' [data-mode=reject]');
     await page.fill(draft, 'A rejection draft');
 
@@ -112,7 +116,7 @@ test('only the current owner sees controls for a request-linked proposal, includ
     detail.waiting[0].who = series.owner;
     detail.decidableProposals = [3];
     await page.evaluate(() => refresh());
-    assert.equal(await page.locator('#needs [data-mode=approve]').count(), 0);
+    assert.equal(await page.locator('#needs .needs-jump, #needs [data-mode=approve]').count(), 0);
     assert.equal(await page.inputValue(draft), 'A rejection draft', 'active draft holds conversation still');
     await page.fill(draft, '');
     await page.evaluate(() => refresh());

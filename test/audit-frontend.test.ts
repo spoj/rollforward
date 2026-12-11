@@ -859,10 +859,11 @@ test('[P2] Reject busy guard preserves disabled Approve button during active run
     // Verify CSS disabled styling for .post .pa .pa-btn:disabled
     const disabledStyle = await page.evaluate(() => {
       const btn = document.querySelector('#conv .post[data-seq="2"] > .pa .pa-btn.approve') as HTMLButtonElement;
+      const wasDisabled = btn.disabled;
       btn.disabled = true;
       const cs = getComputedStyle(btn);
       const out = { opacity: cs.opacity, cursor: cs.cursor };
-      btn.disabled = false;
+      btn.disabled = wasDisabled;
       return out;
     });
     assert.equal(disabledStyle.opacity, '0.45');
@@ -1446,10 +1447,14 @@ test('inline quiet Dismiss in #needs/posts and split Waiting on you (Proposals v
     });
 
     await page.evaluate(() => (eval('refresh') as () => Promise<void>)());
+    // When Conversation drawer is open, #needs deduplicates into a compact jump bar; closing the drawer reveals full inline Dismiss rows.
+    await page.waitForSelector('#needs .needs-jump');
+    await page.click('#bar [data-act="panel"]');
     await page.waitForSelector('#needs [data-act="ask-dismiss"]');
 
-    // 1. #needs strip and postHtml() both show inline Dismiss buttons for series owner
+    // 1. #needs strip (when drawer is closed) and postHtml() both show inline Dismiss buttons for series owner
     assert.equal(await page.locator('#needs [data-act="ask-dismiss"]').count(), 4);
+    await page.click('#bar [data-act="panel"]');
     assert.equal(await page.locator('#conv .post[data-seq="4"] .pa [data-act="ask-dismiss"]').count(), 1);
 
     // FE-2 regression: open an inline reply draft on c3 (10d-old question) BEFORE bulk dismissing >7d questions!

@@ -315,7 +315,7 @@ for (const kind of ['series', 'workspace']) test(`an archived ${kind} is read-on
     assert.equal(await tab.inputValue('#newcomment'), 'A draft before archiving');
     assert.equal(await tab.inputValue('#conv .reply:not([hidden]) textarea'), 'Feedback before archiving');
     assert.equal(await tab.locator('#bar .creds, #bar [data-act=close]').count(), 2);
-    assert.equal(await tab.locator('#conv .pa [data-act=reply]:text-is("Approve…")').count(), 1);
+    assert.equal(await tab.locator('#conv .pa [data-act=approve]:text-is("Approve")').count(), 1);
   } finally {
     await tab.request.put(new URL(target, tab.url()).href, { data: { archived: false } });
     await tab.close();
@@ -764,7 +764,11 @@ test("an ask from before questions and proposals shows the files it links and th
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f00'; });
   await page.waitForSelector('#log.open');
   await page.locator('#needs', { hasText: 'The pack is ready to send to the bank.' }).waitFor();
+  assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nView in conversation →');
+  // Closing the conversation drawer reveals the full action strip in #needs; reopening deduplicates it again.
+  await page.click('#bar [data-act=panel]');
   assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nApprove\u2026\nReject\u2026\nDismiss');
+  await page.click('#bar [data-act=panel]');
   const thread = page.locator('#log .thread', { hasText: 'The pack is ready to send to the bank.' });
   await thread.waitFor();
   assert.equal(await page.textContent('#bar .ptog .badge'), String(await page.locator('#log .post.waits').count()), "the panel's toggle counts what waits there");
@@ -781,7 +785,7 @@ test("an ask from before questions and proposals shows the files it links and th
   }
   assert.ok(runs >= 1, 'the fixture has a run since the ask');
   assert.match(since, new RegExp(`waits on you · ${runs} runs? since`), 'what it links may have changed since');
-  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026', 'Dismiss'], 'an old ask takes a decision too');
+  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve', 'Reject\u2026', '+ note', 'Dismiss'], 'an old ask takes a decision too');
   // Uninvited non-owner sees no Approve/Reject buttons, while a named --to addressee does.
   await page.evaluate(() => {
     (window as any).__origOwner = data.owner;
@@ -798,7 +802,7 @@ test("an ask from before questions and proposals shows the files it links and th
     threads = threadsOf();
     render();
   });
-  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026'], 'named --to addressee sees Approve/Reject');
+  assert.deepEqual(await thread.locator('.post > .pa button').allInnerTexts(), ['Approve', 'Reject\u2026', '+ note'], 'named --to addressee sees Approve/Reject');
   await page.evaluate(() => {
     delete data.log[1].to;
     data.decidableProposals = (window as any).__origDecidable;
@@ -808,9 +812,9 @@ test("an ask from before questions and proposals shows the files it links and th
     threads = threadsOf();
     render();
   });
-  await thread.locator('.pa button', { hasText: 'Approve' }).click();
+  await thread.locator('.pa button[data-mode=approve]').click();
   await thread.locator('.reply:not([hidden]) textarea').fill('Looks right.');
-  await thread.locator('[data-act=approve]').click();
+  await thread.locator('[data-act=approve-note]').click();
   const post = page.locator('#log .thread .post .post', { hasText: 'Approved: Looks right.' });
   await post.waitFor();
   assert.match(await post.locator('.tm').innerText(), /commit [0-9a-f]{7}/);
@@ -827,7 +831,10 @@ test("a question asks, with Reply alone; a proposal offers only Approve and Reje
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f07'; });
   await page.waitForSelector('#log.open');
   await page.locator('#needs', { hasText: 'Which account' }).waitFor();
-  assert.equal(await page.locator('#needs').innerText(), 'Question\nWhich account does it go to? See c2.\nReply\nDismiss\nProposal\nI will send [the pack](working/pack.csv) to the bank, as [last month](../December#c2).\nApprove\u2026\nReject\u2026\nDismiss');
+  assert.equal(await page.locator('#needs').innerText(), '2 waiting on you\nWhich account does it go to? See c2.\nView in conversation →');
+  await page.click('#bar [data-act=panel]');
+  assert.equal(await page.locator('#needs').innerText(), 'Question\nWhich account does it go to? See c2.\nReply\nDismiss\nProposal\nI will send the pack to the bank, as last month.\nApprove\u2026\nReject\u2026\nDismiss');
+  await page.click('#bar [data-act=panel]');
   const question = page.locator('#conv .post[data-seq="3"]'), proposal = page.locator('#conv .post[data-seq="4"]'), label = (post: typeof question) => post.evaluate(e => {
     const s = getComputedStyle(e.querySelector(':scope > b')!, '::after');
     return [s.content, s.color, getComputedStyle(e).backgroundColor];
@@ -836,7 +843,7 @@ test("a question asks, with Reply alone; a proposal offers only Approve and Reje
   assert.deepEqual([asks[0], proposes[0]], ['" asks"', '" proposes"']);
   assert.ok(asks[1] !== proposes[1] && asks[2] !== proposes[2], `a proposal looks apart from a question: ${asks} ${proposes}`);
   assert.deepEqual(await question.locator(':scope > .pa button').allInnerTexts(), ['Reply', 'Dismiss'], 'a question is answered, never approved');
-  assert.deepEqual(await proposal.locator(':scope > .pa button').allInnerTexts(), ['Approve\u2026', 'Reject\u2026', 'Dismiss']);
+  assert.deepEqual(await proposal.locator(':scope > .pa button').allInnerTexts(), ['Approve', 'Reject\u2026', '+ note', 'Dismiss']);
   assert.equal(await proposal.locator(':scope > .reply[data-mode=reply]').count(), 0);
   const open = proposal.locator(':scope > .reply:not([hidden])');
   await page.click('.tile[data-item=notes]');
@@ -1561,19 +1568,25 @@ test('grant decisions say who can do what and approved usage, with workspace own
   await page.mouse.click(5, 5);
 });
 
-test("while a run's browser is open it plays in a corner of the instance, to watch: one website at a time, folded as the person last left it, one in their login popped over the page while they take control of it, and Stop browser interrupts the run", async () => {
+test("while a run's browser is open it starts folded so it never covers outputs, opens on Watch or unfold, pops over the page while taking control, and Stop browser closes only that browser without interrupting the run", async () => {
   let browsers = ['portal', 'bank'];
-  const stops: string[] = [], at = '**/api/instances/a5c0ff5e1f00';
+  const closed: string[] = [], interrupts: string[] = [], at = '**/api/instances/a5c0ff5e1f00';
   await page.route(at, async r => {
     const res = await r.fetch();
-    await r.fulfill({ response: res, json: { ...await res.json(), run: browsers.length ? { n: 3, cost: 0.1, browsers, yours: ['bank'] } : null } });
+    await r.fulfill({ response: res, json: { ...await res.json(), run: browsers.length ? { n: 3, cost: 0.1, browsers, yours: ['bank'] } : { n: 3, cost: 0.1, browsers: [], yours: [] } } });
   });
-  await page.route('**/runs/**', r => r.fulfill({ contentType: 'text/html', body: 'watching' }));
-  await page.route(`${at}/interrupt`, r => (stops.push(r.request().method()), r.fulfill({ body: 'ok' })));
-  await page.evaluate(() => { location.hash = '#/a5c0ff5e1f01'; });
+  await page.route('**/runs/*/*/close', r => (closed.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`), r.fulfill({ body: 'ok' })));
+  await page.route('**/runs/*/*/view*', r => r.fulfill({ contentType: 'text/html', body: 'watching' }));
+  await page.route(`${at}/interrupt`, r => (interrupts.push(r.request().method()), r.fulfill({ body: 'ok' })));
+  await page.evaluate(() => { delete localStorage.player; location.hash = '#/a5c0ff5e1f01'; });
   await page.waitForSelector('#player', { state: 'hidden' });
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f00'; });
   const player = page.locator('#player'), src = () => player.locator('iframe').getAttribute('src');
+  // Starts folded by default so Steps/Outputs stay unobstructed; bar shows Watch trigger.
+  await player.locator('.plh').waitFor();
+  assert.equal(await player.locator('iframe').count(), 0, 'starts folded by default');
+  assert.equal(await page.locator('#bar [data-act=watch-open]').isVisible(), true, 'bar offers Watch control while folded');
+  await page.click('#bar [data-act=watch-open]');
   await player.locator('iframe').waitFor();
   assert.deepEqual([await src(), await player.locator('.seg button').allInnerTexts()], ['/runs/a5c0ff5e1f00/portal/view?watch', ['portal', 'bank']]);
   assert.equal(await player.locator('[data-act=drive]').count(), 0, "portal's browser is in another person's login");
@@ -1592,10 +1605,12 @@ test("while a run's browser is open it plays in a corner of the instance, to wat
   await player.locator('[data-act=player]').click();
   await player.locator('iframe').waitFor();
   browsers = [];
-  await player.locator('[data-act=interrupt]').click();
+  await player.locator('[data-act=stop-browser]').click();
   await player.waitFor({ state: 'hidden' });
-  assert.deepEqual(stops, ['POST'], 'Stop browser is the Interrupt');
-  for (const url of [at, '**/runs/**', `${at}/interrupt`]) await page.unroute(url);
+  assert.deepEqual(closed, ['POST /runs/a5c0ff5e1f00/portal/close'], 'Stop browser closes only that browser session');
+  assert.deepEqual(interrupts, [], 'Stop browser never interrupts the agent run');
+  await page.evaluate(() => { delete localStorage.player; });
+  for (const url of [at, '**/runs/*/*/close', '**/runs/*/*/view*', `${at}/interrupt`]) await page.unroute(url);
 });
 
 test('a thread is a tree: a reply hangs under the comment it answers, three levels deep, past which the rest opens on its own, and a long comment folds', async () => {
@@ -3053,7 +3068,8 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
     (window as any).__origCompose = orig;
   });
   assert.ok(await page.$('#comment-quiet'));
-  assert.match((await page.textContent('.compose .stage-quiet'))?.trim() ?? '', /Stage without starting a run/);
+  assert.equal((await page.textContent('.compose .stage-quiet'))?.trim() ?? '', 'Stage');
+  assert.equal(await page.getAttribute('.compose .stage-quiet', 'title'), 'Stage without starting a run');
 
   // Non-owner view of the same instance: sees view-only strip with Open Series Notes button, no composer or upload buttons.
   await page.evaluate(() => {
@@ -3608,11 +3624,14 @@ test('clicking Reply or Approve in Needs you on a collapsed post unfolds it and 
     await tab.click('#conv .post[data-seq="3"] .fold');
     await tab.waitForSelector('#conv .post.folded[data-seq="3"]');
 
+    // Close the drawer so #needs displays full per-item Reply/Approve actions
+    await tab.click('#bar [data-act=panel]');
     await tab.click('#needs [data-act=reply][data-seq="2"]');
     assert.equal(await tab.locator('#conv .post.folded[data-seq="2"]').count(), 0);
     await tab.waitForSelector('#conv .post[data-seq="2"] > .reply[data-mode="reply"]:not([hidden])');
     assert.equal(await tab.evaluate(() => document.activeElement === document.querySelector('#conv .post[data-seq="2"] > .reply[data-mode="reply"] textarea')), true);
 
+    await tab.click('#bar [data-act=panel]');
     await tab.click('#needs [data-act=reply][data-mode="approve"][data-seq="3"]');
     assert.equal(await tab.locator('#conv .post.folded[data-seq="3"]').count(), 0);
     await tab.waitForSelector('#conv .post[data-seq="3"] > .reply[data-mode="approve"]:not([hidden])');
