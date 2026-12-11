@@ -107,10 +107,11 @@ function hasExternalDest(d) {
   if (!s) return false;
   return !/^(?:stays? here|local(?:\s+only)?|none|n\/a|internal(?:\s+only)?|this instance|in[- ]app|for review(?:\s+only)?|no external (?:send|destination))$/.test(s);
 }
+const findByLabel = (list, label) => list?.find(i => !i.deleted && i.label === label) ?? list?.find(i => i.label === label);
 const fname = f => (typeof f === 'string' ? f : f.path).split('/').pop();
 function fileUrl(path, kind = 'files') {
   if (typeof path !== 'string') return `/${kind}/${enc(path.inst)}/${path.path.split('/').map(enc).join('/')}${path.sha256 ? `?sha256=${enc(path.sha256)}` : ''}`;
-  const m = path.match(/^\.\.\/([^/]+)\/(.*)$/), id = m ? cur.s.instances.find(i => i.label === m[1])?.id : cur.i.id;
+  const m = path.match(/^\.\.\/([^/]+)\/(.*)$/), id = m ? findByLabel(cur.s.instances, m[1])?.id : cur.i.id;
   return `/${kind}/${id}/${(m ? m[2] : path).split('/').map(enc).join('/')}`;
 }
 const ext = f => (f && f.includes('.') ? f.split('.').pop() : '').toUpperCase();
@@ -725,18 +726,30 @@ function land(next, path, d, st) {
     ui.playerOpen = null;
     convLimit = CONV_WINDOW;
     convInst = next?.i?.id ?? '';
+    if ($('#ask')?.open) $('#ask').close();
   }
   [cur, data, shown] = [next, d, path];
   publishedV2 = new Set((data?.log ?? []).filter(x => x.op === 'browser' && !x.action && x.sessionId).map(x => x.sessionId));
   checkDelete?.();
-  if (pv?.settings?.kind === 'workspace' && cur?.w?.id === pv.settings.id && (wasWorkspace !== cur.w.archived || wasManage !== cur.w.manage)) {
-    Object.assign(pv.settings, cur.w);
-    renderPv();
+  if (pv?.settings?.kind === 'workspace') {
+    const liveW = tree.find(w => w.id === pv.settings.id);
+    if (!liveW) closePv();
+    else if (cur?.w?.id === liveW.id && (wasWorkspace !== liveW.archived || wasManage !== liveW.manage)) {
+      Object.assign(pv.settings, liveW);
+      renderPv();
+    }
   }
-  if (pv?.settings?.kind === 'series' && cur?.s?.id === pv.settings.id && (wasWorkspace !== cur.w.archived || wasSeries !== cur.s.archived)) {
-    Object.assign(pv.settings, cur.s);
-    renderPv();
+  if (pv?.settings?.kind === 'series') {
+    const liveW = tree.find(w => w.series.some(s => s.id === pv.settings.id));
+    const liveS = liveW?.series.find(s => s.id === pv.settings.id);
+    if (!liveS) closePv();
+    else if (cur?.s?.id === liveS.id && (wasWorkspace !== liveW.archived || wasSeries !== liveS.archived)) {
+      Object.assign(pv.settings, liveS);
+      renderPv();
+    }
   }
+  if (pv?.settings?.kind === 'start' && pv.settings.ws && !tree.some(w => w.id === pv.settings.ws)) closePv();
+  if (pv?.settings?.kind === 'wakes' && !tree.some(w => w.series.some(s => s.id === pv.settings.seriesId))) closePv();
 
   if (cur?.i) cur.i.unread = false;
   threads = threadsOf();
@@ -1686,14 +1699,14 @@ function resolveNormalizedRelPath(norm, ctx) {
   if ((m = norm.match(/^\.\.\/\.\.\/([^/]+)\/([^/]+)\/((?:upload|working)\/.+)$/))) {
     if (m[1] === '..' || m[2] === '..' || m[1] === '.' || m[2] === '.') return null;
     const targetS = ctx.w?.series.find(x => x.name === m[1]);
-    const targetI = targetS?.instances.find(i => i.label === m[2]);
+    const targetI = findByLabel(targetS?.instances, m[2]);
     const path = cleanSubpath(m[3]);
     return targetI && path ? { inst: targetI.id, path, title: `${targetS.name} \u00b7 ${targetI.label} \u00b7 ${path}` } : null;
   }
   if ((m = norm.match(/^\.\.\/([^/]+)\/((?:upload|working)\/.+)$/))) {
     if (m[1] === '..' || m[1] === '.') return null;
     const targetS = ctx.s?.instances.some(i => i.label === m[1]) ? ctx.s : ctx.noteSeries;
-    const targetI = targetS?.instances.find(i => i.label === m[1]);
+    const targetI = findByLabel(targetS?.instances, m[1]);
     const path = cleanSubpath(m[2]);
     return targetI && path ? { inst: targetI.id, path, title: `${targetS.name} \u00b7 ${targetI.label} \u00b7 ${path}` } : null;
   }
@@ -1800,8 +1813,8 @@ function inline(s, base, inst, ctx) {
       const norm = normalizeMdPath(pre);
       const m2 = norm?.match(/^\.\.\/\.\.\/([^/]+)\/([^/]+)$/);
       const m1 = !m2 && norm?.match(/^\.\.\/([^/]+)$/);
-      if (m2 && m2[1] !== '..' && m2[2] !== '..') id = w?.series.find(x => x.name === m2[1])?.instances.find(i => i.label === m2[2])?.id;
-      else if (m1 && m1[1] !== '..') id = (targetS?.instances.find(i => i.label === m1[1]) ?? ctx?.noteSeries?.instances.find(i => i.label === m1[1]))?.id;
+      if (m2 && m2[1] !== '..' && m2[2] !== '..') id = findByLabel(w?.series.find(x => x.name === m2[1])?.instances, m2[2])?.id;
+      else if (m1 && m1[1] !== '..') id = (findByLabel(targetS?.instances, m1[1]) ?? findByLabel(ctx?.noteSeries?.instances, m1[1]))?.id;
       else return m;
     }
     return id ? cref(n, name, id) : name;
@@ -2729,8 +2742,10 @@ function peopleHtml(s) {
 // A datetime-local input's value, in the browser's time zone.
 const localInput = iso => new Date(new Date(iso).getTime() - new Date(iso).getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
 
-function openWorkspaceSettings() {
-  pv = { title: 'Workspace settings', shown: pv?.settings?.kind === 'workspace' && pv.settings.id === cur.w.id ? pv.shown : [], settings: { ...cur.w, kind: 'workspace' } };
+function openWorkspaceSettings(id = cur?.w?.id) {
+  const w = tree.find(x => x.id === id) ?? (id === cur?.w?.id ? cur.w : null);
+  if (!w) return closePv();
+  pv = { title: 'Workspace settings', shown: pv?.settings?.kind === 'workspace' && pv.settings.id === w.id ? pv.shown : [], settings: { ...w, kind: 'workspace' } };
   renderPv();
 }
 
@@ -3804,14 +3819,14 @@ async function onAct(act, el) {
   if (act === 'wadd' || act === 'wremove' || act === 'wrole') {
     // An addition is an email or an Entra group's id, alone or as a suggestion shows it, NAME <ID>, where NAME labels a group.
     const [, label, inside] = act === 'wadd' && /^(.*?)\s*<(.+)>$/.exec($('#wperson').value.trim()) || [];
-    const s = pv.settings, p = act === 'wadd' ? (inside ?? $('#wperson').value).trim().toLowerCase() : el.dataset.p;
-    if (!p) return;
+    const s = pv?.settings?.kind === 'workspace' ? pv.settings : null, p = act === 'wadd' ? (inside ?? $('#wperson').value).trim().toLowerCase() : el.dataset.p;
+    if (!p || !s || !tree.some(w => w.id === s.id)) { if (s && !tree.some(w => w.id === s.id)) closePv(); return; }
     // The one change, which the server makes to the people as they are now, not as this dialog last saw them.
     const change = act === 'wremove' ? { remove: p } : { add: p, as: s.owners.includes(p) === (act === 'wadd') ? 'owner' : 'member' };
-    await api(`/api/workspaces/${cur.w.id}`, { method: 'PUT', body: JSON.stringify({ ...change, ...(label && !p.includes('@') && { groups: { [p]: label } }) }) });
+    await api(`/api/workspaces/${s.id}`, { method: 'PUT', body: JSON.stringify({ ...change, ...(label && !p.includes('@') && { groups: { [p]: label } }) }) });
     me = await api('/me');
     await refresh();
-    openWorkspaceSettings();
+    openWorkspaceSettings(s.id);
     saved();
   }
   if (act === 'archive-series' || act === 'archive-workspace') {
@@ -3979,16 +3994,20 @@ async function onAct(act, el) {
   if (act === 'manage-wakes') openWakesModal(el.dataset.series || cur.s.id, cur?.s?.id === (el.dataset.series || cur.s.id) && cur?.i?.status === 'open' ? cur.i.id : null);
   if (act === 'req-start') go((await api(`/api/requests/${el.dataset.id}`, { method: 'POST', body: '{}' })).id);
   if (act === 'propose') {
+    const wsId = pv?.settings?.kind === 'workspace' ? pv.settings.id : cur?.w?.id;
+    if (!wsId || !tree.some(w => w.id === wsId)) return closePv();
     const series = $('#mvwhat').value;
-    await api(`/api/proposals/${cur.w.id}`, { method: 'PUT', body: JSON.stringify({ kind: series ? 'move' : 'merge', series, to: $('#mvto').value }) });
+    await api(`/api/proposals/${wsId}`, { method: 'PUT', body: JSON.stringify({ kind: series ? 'move' : 'merge', series, to: $('#mvto').value }) });
     await refresh();
-    openWorkspaceSettings();
+    openWorkspaceSettings(wsId);
   }
   if (act === 'reader-add' || act === 'reader-drop') {
-    const [source, reader] = act === 'reader-add' ? [cur.w.id, $('#reader').value] : [el.dataset.source, el.dataset.reader];
+    const wsId = pv?.settings?.kind === 'workspace' ? pv.settings.id : cur?.w?.id;
+    if (act === 'reader-add' && (!wsId || !tree.some(w => w.id === wsId))) return closePv();
+    const [source, reader] = act === 'reader-add' ? [wsId, $('#reader').value] : [el.dataset.source, el.dataset.reader];
     await api(`/api/workspaces/${source}/readers/${reader}`, { method: act === 'reader-add' ? 'PUT' : 'DELETE' });
     await refresh();
-    openWorkspaceSettings();
+    openWorkspaceSettings(wsId);
     saved();
   }
   if (act === 'proposal-drop') {
@@ -4201,14 +4220,15 @@ async function onAct(act, el) {
   }
   // A task closes as a one-off, or as the first instance of a series it becomes.
   if (act === 'close') {
+    const targetInstPath = instPath(), targetSeriesPath = seriesPath(cur), targetWsId = cur.w.id, targetSeriesName = cur.s.name, targetLabel = cur.i.label;
     const asks = data.waiting.map(w => logAt(w.seq)).filter(e => e?.ask), task = cur.s.single;
     const text = [task ? 'It becomes the record, approving nothing.' : "It becomes this period's record and an example for later instances, approving nothing.",
       asks.length && 'Closing accepts what the agent did for each ask still waiting:\n' + asks.map(e => `• ${firstLine(e.text)}`).join('\n')].filter(Boolean).join('\n\n');
     const html = task ? `<div class="opt"><button class="btn commit" value="close">Close task</button><span>closes it as a one-off</span></div>`
-      + `<div class="opts"><label>Series name<input type="text" id="aseries" value="${esc(cur.i.label)}" autocomplete="off"></label>`
+      + `<div class="opts"><label>Series name<input type="text" id="aseries" value="${esc(targetLabel)}" autocomplete="off"></label>`
       + `<div class="opt"><button class="btn commit" value="series">Start series and close</button><span>this task becomes its first instance, an example for later ones</span></div></div>` : '';
     let closed = false;
-    if ((await ask({ title: `Close ${cur.i.label}?`, text, html, ok: !task && el.textContent, kind: 'commit', busyLabel: 'Closing…', act: async (_, how) => {
+    if ((await ask({ title: `Close ${targetLabel}?`, text, html, ok: !task && el.textContent, kind: 'commit', busyLabel: 'Closing…', act: async (_, how) => {
       if (how === 'series') {
         const raw = $('#aseries').value.trim(), clean = raw.replace(/[/\\\x00-\x1f\x7f\x85\u2028\u2029]/g, '_');
         const bytes = new TextEncoder().encode(clean).length;
@@ -4216,27 +4236,32 @@ async function onAct(act, el) {
         if (clean.startsWith('.')) throw new Error(`a name can't start with a dot: ${raw}`);
         if (clean === 'AGENTS.md') throw new Error("AGENTS.md is the name of the agents' instructions: choose another");
         if (bytes > 200) throw new Error(`a name is 200 bytes at most, about 66 Chinese characters, not ${bytes}`);
-        if (clean !== cur.s.name && cur.w.series.some(x => x.name === clean)) throw new Error(`${clean} exists`);
+        const liveW = tree.find(w => w.id === targetWsId);
+        if (clean !== targetSeriesName && liveW?.series.some(x => x.name === clean)) throw new Error(`${clean} exists`);
       }
       if (!closed) {
-        await api(`${instPath()}/close`, { method: 'POST' });
+        await api(`${targetInstPath}/close`, { method: 'POST' });
         closed = true;
       }
-      return how === 'series' ? api(`${seriesPath(cur)}/promote`, { method: 'POST', body: JSON.stringify({ name: $('#aseries').value.trim() }) }) : 'ok';
+      return how === 'series' ? api(`${targetSeriesPath}/promote`, { method: 'POST', body: JSON.stringify({ name: $('#aseries').value.trim() }) }) : 'ok';
     } })) || closed) await refresh();
   }
   if (act === 'new-instance') {
+    const targetSeriesPath = seriesPath(cur);
     let made;
     if (await ask({
       title: 'New instance', text: 'Uses the existing series owner and selected series credentials. Creating it changes neither.', value: '', placeholder: 'Label', ok: 'Make',
-      act: async label => (made = await api(seriesPath(cur), { method: 'POST', body: JSON.stringify({ label, quiet: true }) })),
+      act: async label => (made = await api(targetSeriesPath, { method: 'POST', body: JSON.stringify({ label, quiet: true }) })),
     })) go(made.id);
   }
-  if (act === 'new-task') await openStart('New task: series credentials', 'Make task', async ({ logins, autonomous }) => {
-    const { instance } = await api('/api/series', { method: 'POST', body: JSON.stringify({ workspace: cur.w.id, single: true, logins, autonomous }) });
-    Object.assign(ui, { open: true, focus: instance });
-    return { id: instance };
-  }, undefined, [], cur.w.id);
+  if (act === 'new-task') {
+    const targetWsId = cur.w.id;
+    await openStart('New task: series credentials', 'Make task', async ({ logins, autonomous }) => {
+      const { instance } = await api('/api/series', { method: 'POST', body: JSON.stringify({ workspace: targetWsId, single: true, logins, autonomous }) });
+      Object.assign(ui, { open: true, focus: instance });
+      return { id: instance };
+    }, undefined, [], targetWsId);
+  }
   if (act === 'ticks') await openSeriesSettings();
   // A closed task made a series is its only instance, an example for the instances the series starts later.
   // A closed instance is never changed, but an outcome is read with it: on it or one of its items, at a ref if given, and optionally
@@ -4251,10 +4276,13 @@ async function onAct(act, el) {
       act: () => api(`${path}/outcome`, { method: 'POST', body: JSON.stringify({ text: $('#ctext').value.trim(), ...(item && { item: item.id }), ...($('#cref')?.value.trim() && { ref: $('#cref').value.trim() }), ...($('#csee')?.value && { see: $('#csee').value }) }) }),
     })) await refreshCurrent(path);
   }
-  if (act === 'start-series' && await ask({
-    title: `Start a series from ${cur.i.label}`, text: 'This task becomes its first instance, an example for later ones.', value: cur.i.label, placeholder: 'Series name', ok: 'Start series',
-    act: name => api(`${seriesPath(cur)}/promote`, { method: 'POST', body: JSON.stringify({ name }) }),
-  })) await refresh();
+  if (act === 'start-series') {
+    const targetSeriesPath = seriesPath(cur), targetLabel = cur.i.label;
+    if (await ask({
+      title: `Start a series from ${targetLabel}`, text: 'This task becomes its first instance, an example for later ones.', value: targetLabel, placeholder: 'Series name', ok: 'Start series',
+      act: name => api(`${targetSeriesPath}/promote`, { method: 'POST', body: JSON.stringify({ name }) }),
+    })) await refresh();
+  }
   if (act === 'series-owner') {
     const before = pv, at = globalThis.location?.hash;
     const w = el.dataset.id ? tree.find(w => w.series.some(s => s.id === el.dataset.id)) : cur.w;
@@ -4324,9 +4352,11 @@ async function onAct(act, el) {
     renderPv();
   }
   if (act === 'save-agents') {
+    const wsId = pv?.settings?.kind === 'workspace' ? pv.settings.id : cur?.w?.id;
+    if (!wsId || !tree.some(w => w.id === wsId)) return closePv();
     const text = $('#agents').value;
-    await api(`/api/workspaces/${cur.w.id}`, { method: 'PUT', body: JSON.stringify({ agents: text }) });
-    pv.settings.agents = text;
+    await api(`/api/workspaces/${wsId}`, { method: 'PUT', body: JSON.stringify({ agents: text }) });
+    if (pv?.settings?.kind === 'workspace' && pv.settings.id === wsId) pv.settings.agents = text;
     saved();
     await refresh();
   }

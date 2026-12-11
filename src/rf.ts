@@ -178,14 +178,22 @@ const wake = async () => {
     }
     else rest.push(args[i]);
   }
-  if (o.cancel !== undefined && !rest.length) return send('DELETE', `api/wakes/${o.cancel}`);
+  const validWakeId = (raw: string) => (/^[A-Za-z0-9_-]+$/.test(raw) ? encodeURIComponent(raw) : null);
+  if (o.cancel !== undefined && !rest.length) {
+    const wid = validWakeId(o.cancel);
+    return wid ? send('DELETE', `api/wakes/${wid}`) : { ok: false, text: `invalid wake id: ${o.cancel}` };
+  }
   if (o.pause !== undefined && !rest.length) {
-    const res = await send('PATCH', `api/wakes/${o.pause}`, JSON.stringify({ paused: true }));
+    const wid = validWakeId(o.pause);
+    if (!wid) return { ok: false, text: `invalid wake id: ${o.pause}` };
+    const res = await send('PATCH', `api/wakes/${wid}`, JSON.stringify({ paused: true }));
     if (!res.ok) return res;
     return { ok: true, text: `paused wake ${o.pause}` };
   }
   if (o.resume !== undefined && !rest.length) {
-    const res = await send('PATCH', `api/wakes/${o.resume}`, JSON.stringify({ paused: false }));
+    const wid = validWakeId(o.resume);
+    if (!wid) return { ok: false, text: `invalid wake id: ${o.resume}` };
+    const res = await send('PATCH', `api/wakes/${wid}`, JSON.stringify({ paused: false }));
     if (!res.ok) return res;
     const k = JSON.parse(res.text);
     return { ok: true, text: `resumed wake ${o.resume} (next ${k.at})` };

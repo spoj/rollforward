@@ -418,11 +418,24 @@ Sign in to a VPN on the page. VPN access needs an explicit grant, even for admin
   process.exit();
 }
 
+function findByLabel<T extends { label: string; deleted?: unknown }>(instances: T[] | undefined, label: string): T | undefined {
+  return instances?.find(i => !i.deleted && i.label === label) ?? instances?.find(i => i.label === label);
+}
+function validId(raw: string, label: string): string {
+  if (!/^[A-Za-z0-9_-]+$/.test(raw)) throw new Error(`invalid ${label}: ${raw}`);
+  return encodeURIComponent(raw);
+}
+function validVersion(raw: unknown): string {
+  const s = String(raw);
+  if (!/^[1-9]\d*$/.test(s)) throw new Error(`invalid version: ${s}`);
+  return s;
+}
+
 async function find(path: string) {
   const [w, s, l, more] = path.replace(/\/+$/, '').split('/');
   const ws = s !== undefined && more === undefined ? (await get('/api')).find(x => x.name === w) : undefined;
   const series = ws?.series.find(x => x.name === s);
-  const inst = l === undefined ? undefined : series?.instances.find(i => i.label === l);
+  const inst = l === undefined ? undefined : findByLabel(series?.instances, l);
   if (!series || (l !== undefined && !inst)) throw new Error(`nothing you can see at ${path}`);
   return { ws, series, inst, at: inst ? `/api/instances/${inst.id}` : '' };
 }
@@ -1083,12 +1096,13 @@ else if (cmd === 'comment' && args.length < 2) {
   await post(s === undefined ? `/api/workspaces/${(await workspaceNamed(w)).id}` : `/api/series/${(await seriesAt(args[0])).id}`, { archived: !flags.undo }, 'PUT');
   console.log(flags.undo ? `brought back ${args[0]}` : `archived ${args[0]}, its wakes and requests cancelled for good`);
 } else if (cmd === 'request' && ['start', 'drop'].includes(args[0]) && args.length === 2) {
+  const reqId = validId(args[1], 'request id');
   if (args[0] === 'drop') {
-    await api(`/api/requests/${args[1]}`, { method: 'DELETE' });
+    await api(`/api/requests/${reqId}`, { method: 'DELETE' });
     console.log(`dropped request ${args[1]}`);
   } else {
     if (flags.creds !== undefined || flags.clear) throw new Error('request credentials were removed: use rf series credentials SERIES');
-    const r = await post(`/api/requests/${args[1]}`, { quiet: !flags.wake });
+    const r = await post(`/api/requests/${reqId}`, { quiet: !flags.wake });
     const woke = r.headers.get('X-RF-Woke') === '1', { id } = await r.json();
     console.log(`${woke ? 'woke' : 'made'} ${await pathOf(id)}; series owner and credentials unchanged`);
   }
@@ -1290,13 +1304,14 @@ else if (cmd === 'comment' && args.length < 2) {
   if (flags.json) console.log(JSON.stringify(shown.map(g => ({ ...g, workspace: name(g.workspace) })), null, 1));
   else for (const g of shown) console.log(`${g.id}  ${g.state}  since ${when(g.at)}: ${grantText(g)}${g.by ? `; ${g.state} by ${g.by}${g.text ? `: ${g.text}` : ''}` : ''}${g.use ? ` Used by ${g.use.runs} runs, ${g.use.wrote} wrote; last use ${g.use.last ? when(g.use.last) : 'never'}.` : ''}`);
 } else if (cmd === 'grant' && ['approve', 'deny'].includes(args[0]) && [2, 3].includes(args.length)) {
+  const grantId = validId(args[1], 'grant id');
   const g = (await get('/grants')).find(g => g.id === args[1]);
   if (!g) throw new Error(`no request ${args[1]} waits`);
   console.log(grantText(g));
-  await post(`/grants/${args[1]}`, { approve: args[0] === 'approve', text: args[2] });
+  await post(`/grants/${grantId}`, { approve: args[0] === 'approve', text: args[2] });
   console.log(args[0] === 'approve' ? 'approved' : 'denied');
 } else if (cmd === 'grant' && args[0] === 'revoke' && args.length === 2) {
-  await api(`/grants/${args[1]}`, { method: 'DELETE' });
+  await api(`/grants/${validId(args[1], 'grant id')}`, { method: 'DELETE' });
   console.log('revoked');
 } else if (cmd === 'logins' && args[0] === 'signout' && args.length === 2) {
   await api(`/logins/${encodeURIComponent(args[1])}`, { method: 'DELETE' });
@@ -1304,7 +1319,7 @@ else if (cmd === 'comment' && args.length < 2) {
 } else if (cmd === 'outcome' && args.length >= 2) {
   const text = args.slice(1).join(' ');
   if (!text.trim()) throw new Error('an outcome needs text');
-  const { series, at } = await instanceAt(args[0]), see = flags.see === undefined ? undefined : series.instances.find(i => i.label === flags.see);
+  const { series, at } = await instanceAt(args[0]), see = flags.see === undefined ? undefined : findByLabel(series.instances, flags.see);
   if (flags.see !== undefined && !see) throw new Error(`no instance ${flags.see} in its series`);
   console.log(await (await post(`${at}/outcome`, { text, item: flags.item, ref: flags.ref, see: see?.id })).text());
 } else if (cmd === 'upload' && args.length === 2) {
@@ -1312,13 +1327,13 @@ else if (cmd === 'comment' && args.length < 2) {
   await api(`${(await instanceAt(args[0])).at}/upload?${q}`, { method: 'POST', body: readFileSync(args[1]) });
   console.log('uploaded');
 } else if (cmd === 'wake' && typeof flags.cancel === 'string' && !args.length) {
-  await api(`/api/wakes/${flags.cancel}`, { method: 'DELETE' });
+  await api(`/api/wakes/${validId(flags.cancel, 'wake id')}`, { method: 'DELETE' });
   console.log('cancelled');
 } else if (cmd === 'wake' && typeof flags.pause === 'string' && !args.length) {
-  await post(`/api/wakes/${flags.pause}`, { paused: true }, 'PATCH');
+  await post(`/api/wakes/${validId(flags.pause, 'wake id')}`, { paused: true }, 'PATCH');
   console.log('paused');
 } else if (cmd === 'wake' && typeof flags.resume === 'string' && !args.length) {
-  const w = await (await post(`/api/wakes/${flags.resume}`, { paused: false }, 'PATCH')).json();
+  const w = await (await post(`/api/wakes/${validId(flags.resume, 'wake id')}`, { paused: false }, 'PATCH')).json();
   console.log(`resumed ${w.id} (next ${w.at})`);
 } else if (cmd === 'wake' && [2, 3].includes(args.length)) {
   const { series, inst } = await find(args[0]);
@@ -1363,10 +1378,11 @@ else if (cmd === 'comment' && args.length < 2) {
   const files = Object.fromEntries(walkBundle(args[1]).map(p => [relative(args[1], p).split(sep).join('/'), readFileSync(p).toString('base64')]).filter(([rel]) => rel !== '.pushed.json'));
   console.log(await (await post(`/skills/${encodeURIComponent(basename(resolve(args[1])))}/versions`, { files })).text());
 } else if (cmd === 'skill' && args[0] === 'pull' && args[1] && args.length <= 3) {
-  const id = encodeURIComponent(args[1]), dir = resolve(args[2] ?? args[1]), n = flags.version ?? (await get(`/skills/${id}/versions`)).at(-1)?.version;
-  if (n === undefined) throw new Error(`no skill ${args[1]}`);
+  const id = encodeURIComponent(args[1]), dir = resolve(args[2] ?? args[1]), rawVer = flags.version ?? (await get(`/skills/${id}/versions`)).at(-1)?.version;
+  if (rawVer === undefined) throw new Error(`no skill ${args[1]}`);
+  const n = validVersion(rawVer);
   if (existsSync(dir) && readdirSync(dir).length) throw new Error(`${dir} isn't empty: pull into a new folder, so nothing stale goes along when you push it`);
-  for (const [rel, data] of Object.entries<string>(await get(`/skills/${id}/versions/${n}`))) {
+  for (const [rel, data] of Object.entries<string>(await get(`/skills/${id}/versions/${encodeURIComponent(n)}`))) {
     const path = under(dir, rel);
     if (!path) throw new Error(`${rel} can't be a file's name here`);
     mkdirSync(dirname(path), { recursive: true });
