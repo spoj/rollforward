@@ -54,7 +54,7 @@ for (const mode of ['queued', 'success', 'failure']) test(`a mid-turn steer is r
       inst.append(alice, 'comment', { text: 'First instruction.' });
       kick(inst);
       await first.promise;
-      const a = active.get('s'), steer = inst.append(alice, 'comment', { text: 'Mid-turn instruction.' });
+      const a = active.get(inst.id), steer = inst.append(alice, 'comment', { text: 'Mid-turn instruction.' });
       kick(inst);
       settled.resolve({ aborted: false });
       await new Promise(ok => setImmediate(ok));
@@ -70,7 +70,7 @@ for (const mode of ['queued', 'success', 'failure']) test(`a mid-turn steer is r
       if (mode !== 'success') {
         assert.match(await second.promise, /Mid-turn instruction/);
         assert.equal(starts, 2, "an undelivered or failed steer carries into the next run's fresh session");
-        const next = active.get('s');
+        const next = active.get(inst.id);
         nextSettled.resolve({ aborted: false });
         await new Promise(ok => setImmediate(ok));
         await next.ended;

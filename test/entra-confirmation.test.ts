@@ -256,7 +256,7 @@ test('ordinary Pi start retries superseded confirm(runner) on racing keepSignIn(
         assert.equal(secret(ALICE, 'entra'), 'rotated-fresh');
         assert.deepEqual(users()[ALICE].groups, ['fresh-group']);
       } finally {
-        clearTimeout(active.get('s')?.timer);
+        clearTimeout(active.get(inst.id)?.timer);
         stop();
         idp.close();
         idp.closeAllConnections();

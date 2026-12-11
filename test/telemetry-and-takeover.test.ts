@@ -111,7 +111,7 @@ test('openrouter.telemetry extracts {in, cacheR, cacheW, out, reason} across Cha
   assert.deepEqual(openrouter.telemetry([], false), {});
 });
 
-test('waker persists queuedMs and queuedWhy on op:"run" across debounce, RF_MAX_RUNS contention, and same-series contention', () => {
+test('waker persists queuedMs and queuedWhy on op:"run" across debounce and RF_MAX_RUNS contention (same-series and cross-series)', () => {
   const root = mkdtempSync(join(tmpdir(), 'rf-queued-telemetry-'));
   try {
     execFileSync(
@@ -164,34 +164,33 @@ test('waker persists queuedMs and queuedWhy on op:"run" across debounce, RF_MAX_
 
         i1a.append(alice, 'comment', { text: 'Start 1a' });
         kick(i1a);
-        while (!active.has('s1')) await nap(20);
+        while (!active.has(i1a.id)) await nap(20);
         const run1a = i1a.log.find(e => e.op === 'run');
         assert.ok(typeof run1a.queuedMs === 'number' && run1a.queuedMs >= 0, 'run1a has numeric queuedMs');
         assert.equal(run1a.queuedWhy, 'starting', 'debounced uncontended run logs starting');
 
-        // Queue i2 behind RF_MAX_RUNS=1 and i1b behind active i1a in series s1.
+        // Queue both i2 and same-series sibling i1b behind RF_MAX_RUNS=1 (no per-series serialization!).
         i2.append(alice, 'comment', { text: 'Start 2' });
         kick(i2);
         i1b.append(alice, 'comment', { text: 'Start 1b' });
         kick(i1b);
-        while (!queued(i2)?.why.includes('runs are going')) await nap(20);
-        assert.ok(queued(i1b)?.why.includes('its series is running Jan'));
+        while (!queued(i2)?.why.includes('runs are going') || !queued(i1b)?.why.includes('runs are going')) await nap(20);
         await nap(80);
 
-        // Complete i1a -> same-series next starts i1b first, then completing i1b frees slot for waiting i2.
-        active.get('s1').seen = active.get('s1').sent;
+        // Complete i1a -> FIFO waiting starts i2, then completing i2 starts i1b.
+        active.get(i1a.id).seen = active.get(i1a.id).sent;
         turns[0].resolve({ aborted: false });
-        while (!i1b.log.some(e => e.op === 'run')) await nap(20);
-        const run1b = i1b.log.find(e => e.op === 'run');
-        assert.ok(typeof run1b.queuedMs === 'number' && run1b.queuedMs >= 50, 'same-series queued run1b records queuedMs');
-        assert.ok(String(run1b.queuedWhy).includes('its series is running Jan'), 'run1b records same-series queuedWhy: ' + run1b.queuedWhy);
-
-        active.get('s1').seen = active.get('s1').sent;
-        turns[1].resolve({ aborted: false });
         while (!i2.log.some(e => e.op === 'run')) await nap(20);
         const run2 = i2.log.find(e => e.op === 'run');
         assert.ok(typeof run2.queuedMs === 'number' && run2.queuedMs >= 50, 'contended run2 records queuedMs wait');
         assert.ok(String(run2.queuedWhy).includes('RF_MAX_RUNS'), 'contended run2 records RF_MAX_RUNS queuedWhy: ' + run2.queuedWhy);
+
+        active.get(i2.id).seen = active.get(i2.id).sent;
+        turns[1].resolve({ aborted: false });
+        while (!i1b.log.some(e => e.op === 'run')) await nap(20);
+        const run1b = i1b.log.find(e => e.op === 'run');
+        assert.ok(typeof run1b.queuedMs === 'number' && run1b.queuedMs >= 50, 'same-series sibling run1b records queuedMs');
+        assert.ok(String(run1b.queuedWhy).includes('RF_MAX_RUNS'), 'same-series sibling run1b queued only on RF_MAX_RUNS: ' + run1b.queuedWhy);
         process.exit(0);
       `,
       ],

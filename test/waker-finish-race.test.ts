@@ -42,7 +42,7 @@ test('an interrupt during natural turn cost draining stops the sandbox and marks
       inst.append(alice, 'comment', { text: 'Work.' });
       kick(inst);
       await turned.promise;
-      const a = active.get('s');
+      const a = active.get(inst.id);
       settled.resolve({ aborted: false });
       await draining.promise;
       const interrupted = interruptRun(a);
@@ -97,6 +97,7 @@ for (const phase of ['before-log', 'before-sandbox']) test(`pre-sandbox failures
       const first = createInstance('s', 'First', alice), second = createInstance('s', 'Second', alice);
       for (const inst of [first, second]) inst.append(alice, 'comment', { text: 'Work.' });
       kick(first);
+      kick(second);
       await new Promise(ok => setTimeout(ok, 2000));
       assert.equal(confirms, 2, 'each due sibling is tried once without a phantom memory reservation or an infinite retry');
       assert.equal(attempts, 2);
@@ -145,7 +146,7 @@ test('a run ended while prompt acknowledgement is pending cannot steer or arm a 
       inst.append(alice, 'comment', { text: 'Work.' });
       kick(inst);
       await turning.promise;
-      await interruptRun(active.get('s'));
+      await interruptRun(active.get(inst.id));
       inst.append(alice, 'comment', { text: 'A later instruction.' });
       prompt.resolve();
       await new Promise(ok => setImmediate(ok));

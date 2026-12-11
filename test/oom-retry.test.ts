@@ -244,7 +244,7 @@ test('interrupted, revoked-consent, archived, or non-OOM runs do not auto-retry 
     iInt.append(alice, 'comment', { thread: 'c2', text: 'Go' });
     kick(iInt);
     await entered.get(iInt.id).promise;
-    const interruptDone = interruptRun(active.get('sInt'));
+    const interruptDone = interruptRun(active.get(iInt.id));
     gates.get(iInt.id).resolve({ aborted: true, error: runner.OOM_ERROR, oom: true });
     await interruptDone;
     await new Promise(r => setTimeout(r, 150));
@@ -364,7 +364,7 @@ test('Interrupt arriving during post-OOM drainCalls() suppresses OOM auto-retry'
     kick(inst);
 
     await drainEntered.promise;
-    const running = active.get('s');
+    const running = active.get(inst.id);
     assert.ok(running, 'run still active while draining calls after OOM');
     const interrupted = interruptRun(running);
     drainGate.resolve();

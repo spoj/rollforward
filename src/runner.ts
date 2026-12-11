@@ -222,7 +222,9 @@ export function pylib(dir: string, instance: string): string {
     const top = readdirSync(`/proc/self/fd/${dfd}`, { withFileTypes: true, encoding: 'buffer' }).filter(e => {
       const name = e.name as unknown as Buffer;
       if (!UNASKED.test(name.toString('latin1'))) return true;
-      wipe(Buffer.concat([Buffer.from(`/proc/self/fd/${dfd}/`), name]));
+      try { wipe(Buffer.concat([Buffer.from(`/proc/self/fd/${dfd}/`), name])); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
     });
     const stack = [{ name: Buffer.alloc(0), entries: top, stat: fstatSync(dfd) }];
     while (stack.length) {
@@ -232,15 +234,29 @@ export function pylib(dir: string, instance: string): string {
         const name = e.name as unknown as Buffer, path = Buffer.concat([Buffer.from(`/proc/self/fd/${dfd}/`), name]);
         const at = rel.length ? Buffer.concat([rel, slash, name]) : name;
         if (e.isDirectory()) {
-          const sub = openDir(path);
+          let sub: number;
+          try { sub = openDir(path); } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') continue;
+            throw err;
+          }
           try {
             stack.push({ name, entries: readdirSync(`/proc/self/fd/${sub}`, { withFileTypes: true, encoding: 'buffer' }), stat: fstatSync(sub) });
-          } catch (e) { closeSync(sub); throw e; }
+          } catch (err) {
+            closeSync(sub);
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+            throw err;
+          }
           closeSync(dfd);
           dfd = sub;
           rel = at;
         } else {
-          const st = lstatSync(path);
+          let st;
+          try { st = lstatSync(path); } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+            throw err;
+          }
           lines.push(Buffer.concat([escaped(at), Buffer.from(`\t${st.size}\t${st.ctime.toISOString()}\n`)]));
         }
       } else {

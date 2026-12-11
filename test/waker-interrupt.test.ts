@@ -47,7 +47,7 @@ test('concurrent interrupts revoke and abort before RPC settles, drain charges, 
     browsers: { cut: () => { cdpOpen = false; }, end: () => { closes++; return closed.promise; } },
   } as Active;
   inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst) });
-  active.set('s', a);
+  active.set(inst.id, a);
   byToken.set(a.token, a);
   const req = Object.assign(new EventEmitter(), {
     method: 'POST', url: '/api/v1/messages', headers: { 'content-type': 'application/json' },
@@ -114,7 +114,7 @@ for (const mode of ['interrupt', 'shutdown']) test(`${mode} refuses a proxy requ
     run: { interrupt: async () => {}, stop: async () => {} } as Run,
   } as Active;
   inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst) });
-  active.set('s', a);
+  active.set(inst.id, a);
   byToken.set(a.token, a);
   const req = Object.assign(new EventEmitter(), {
     method: 'POST', url: '/api/v1/chat/completions', headers: { 'content-type': 'application/json' },

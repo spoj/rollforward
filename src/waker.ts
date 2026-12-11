@@ -23,7 +23,7 @@ import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNote
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
 import { redactAuditTarget, scrubText } from './redact.ts';
 
-// What runs when: one run at a time per series, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
+// What runs when: one run at a time per instance, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
 const LIMIT_MS = Number(process.env.RF_LIMIT_MIN ?? 120) * 60_000;
 const MAX_RUNS = Number(process.env.RF_MAX_RUNS ?? 20);
 // Memory binds first: no run starts while less than RF_MIN_FREE_GB is free; waiting ones start as runs end, or at the next tick. Each
@@ -47,6 +47,7 @@ export type Active = { inst: Instance; n: number; runner: string; authority: Aut
   // its token opens nothing (server.ts running()).
   ready?: Promise<Run>; ended?: Promise<unknown>; stopped?: boolean; interrupted?: boolean; cut?: string };
 export const active = new Map<string, Active>();
+export const activeInSeries = (seriesId: string): Active[] => [...active.values()].filter(a => a.inst.seriesId === seriesId);
 export const byToken = new Map<string, Active>();
 const debounce = new Map<string, NodeJS.Timeout>();
 const waiting = new Set<Instance>();
@@ -54,22 +55,23 @@ const queuedWhyMap = new Map<string, string>();
 const retiring = new Set<Active>();
 export const isRetiring = (instId: string): boolean => [...retiring].some(a => a.inst.id === instId);
 
-type Check = { id: string; wake: Wake; seriesId: string; label?: string; inst?: Instance; rolloverFrom?: Instance; authority: Authority; token: string; cancel: AbortController; signal?: AbortSignal; view?: View; indexes?: Snapshot; indexCut?: AbortController; ended?: Promise<void> };
+type Check = { id: string; key: string; wake: Wake; seriesId: string; label?: string; inst?: Instance; rolloverFrom?: Instance; authority: Authority; token: string; cancel: AbortController; signal?: AbortSignal; view?: View; indexes?: Snapshot; indexCut?: AbortController; ended?: Promise<void> };
 const checking = new Map<string, Check>();
-export const busy = (series: string) => active.has(series) || checking.has(series);
-// Brief pre-spawn mount setup guard: covers only the window where a run or wake-check snapshots host folder paths
-// before bwrap finishes binding them (not the full duration of an active Pi run).
-const mounting = new Map<string, Promise<void>>();
-export const isMounting = (seriesId: string): boolean => mounting.has(seriesId);
+const busyInst = (instId: string) => active.has(instId) || checking.has(instId);
+export const busy = (series: string) => activeInSeries(series).length > 0 || [...checking.values()].some(c => c.seriesId === series);
+// Brief pre-spawn mount setup guard: ref-counted per series so concurrent instance startups in the same series
+// hold the barrier until every bwrap bind-mount completes (not the full duration of an active Pi run).
+const mounting = new Map<string, Set<Promise<void>>>();
+export const isMounting = (seriesId: string): boolean => (mounting.get(seriesId)?.size ?? 0) > 0;
 export async function waitForMount(seriesId: string, timeoutMs = 5000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (mounting.has(seriesId)) {
-    const p = mounting.get(seriesId)!;
+  while (isMounting(seriesId)) {
+    const activeSet = [...(mounting.get(seriesId) ?? [])];
     const left = deadline - Date.now();
     if (left <= 0) return false;
     let timer: NodeJS.Timeout | undefined;
     const hit = await Promise.race([
-      p.then(() => false),
+      Promise.all(activeSet).then(() => false),
       new Promise<boolean>(ok => { timer = setTimeout(() => ok(true), left); timer.unref(); }),
     ]);
     clearTimeout(timer);
@@ -79,12 +81,16 @@ export async function waitForMount(seriesId: string, timeoutMs = 5000): Promise<
 }
 function beginMount(seriesId: string): () => void {
   const d = Promise.withResolvers<void>();
-  mounting.set(seriesId, d.promise);
+  let set = mounting.get(seriesId);
+  if (!set) { set = new Set(); mounting.set(seriesId, set); }
+  set.add(d.promise);
   let done = false;
   return () => {
     if (done) return;
     done = true;
-    if (mounting.get(seriesId) === d.promise) mounting.delete(seriesId);
+    const cur = mounting.get(seriesId);
+    cur?.delete(d.promise);
+    if (cur && cur.size === 0) mounting.delete(seriesId);
     d.resolve();
   };
 }
@@ -476,21 +482,17 @@ export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instanc
   };
 }
 
-// A note on a series reaches a run of it going at once.
+// A note on a series reaches every active run of it going at once.
 export function noted(seriesId: string) {
-  const a = active.get(seriesId);
-  if (a?.run) flush(a);
+  for (const a of active.values()) if (a.inst.seriesId === seriesId && a.run) flush(a);
 }
 
 export function kick(inst: Instance, quiet = false) {
-  const a = active.get(inst.seriesId);
-  if (a) {
-    if (a.inst !== inst && !quiet && due(inst)) queuedWhyMap.set(inst.id, `its series is running ${a.inst.label}`);
-    return a.inst === inst && a.run && flush(a);
-  }
+  const a = active.get(inst.id);
+  if (a) return a.run && flush(a);
   if (quiet || !due(inst)) return;
-  const check = checking.get(inst.seriesId);
-  if (check) queuedWhyMap.set(inst.id, `its series is checking a scheduled wake for ${check.inst?.label ?? check.label ?? 'the next period'}`);
+  const check = checking.get(inst.id);
+  if (check) queuedWhyMap.set(inst.id, `checking a scheduled wake for ${check.inst?.label ?? check.label ?? inst.label}`);
   else if (!queuedWhyMap.has(inst.id)) queuedWhyMap.set(inst.id, 'starting');
   clearTimeout(debounce.get(inst.id));
   debounce.set(inst.id, setTimeout(() => { debounce.delete(inst.id); start(inst); }, 1500));
@@ -520,9 +522,9 @@ function flush(a: Active) {
 
 // What a timer starts, as a kick's, logs what fails rather than ending the server.
 const starting = new Set<string>();
-const start = (inst: Instance, tried = new Set<Instance>()) => {
+const start = (inst: Instance) => {
   starting.add(inst.id);
-  return begin(inst, tried)
+  return begin(inst)
     .catch(e => console.error(`a run of ${inst.id} failed to start`, e))
     .finally(() => {
       if (starting.delete(inst.id) && waiting.size) startWaiting();
@@ -530,80 +532,86 @@ const start = (inst: Instance, tried = new Set<Instance>()) => {
 };
 
 const runnable = (i: Instance) => due(i) && sees(i) && !held(i, 'entra', ownerOf(i).by);
-function bail(inst: Instance, tried: Set<Instance>) {
-  if (!busy(inst.seriesId) || !due(inst)) queuedWhyMap.delete(inst.id);
+function bail(inst: Instance) {
+  if (!busyInst(inst.id) || !due(inst)) queuedWhyMap.delete(inst.id);
   changes.emit('change', inst.id);
-  if (stopping || busy(inst.seriesId)) return;
-  const next = instances(inst.seriesId).find(i => !tried.has(i) && runnable(i));
-  if (next) start(next, tried);
 }
 
-async function begin(inst: Instance, tried: Set<Instance>) {
-  tried.add(inst);
-  // No replacement writer starts until every old process and browser of this series has retired.
-  if ([...retiring].some(a => a.inst.seriesId === inst.seriesId) && (!queuedWhyMap.has(inst.id) || queuedWhyMap.get(inst.id) === 'starting')) {
-    queuedWhyMap.set(inst.id, 'its series is retiring a previous run');
+function snapshotPylib(pylibDir: string, instDir: string, seriesId: string, self: Active): string {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return pylib(pylibDir, instDir);
+    } catch (err) {
+      if (attempt < 3 && err instanceof Error && /a folder moved during the Python package listing/.test(err.message)
+        && activeInSeries(seriesId).some(a => a !== self)) continue;
+      throw err;
+    }
   }
-  await Promise.all([...retiring].filter(a => a.inst.seriesId === inst.seriesId).map(a => a.ended));
-  await committed(inst.id);
-  const series = inst.seriesId;
-  if ([...retiring].some(a => a.inst.seriesId === series)) return begin(inst, tried);
+}
+
+async function begin(inst: Instance) {
+  const instId = inst.id, series = inst.seriesId;
+  // No replacement writer starts until every old process, browser, and commit of this instance has retired.
+  if ([...retiring].some(a => a.inst.id === instId) && (!queuedWhyMap.has(instId) || queuedWhyMap.get(instId) === 'starting')) {
+    queuedWhyMap.set(instId, 'retiring a previous run');
+  }
+  await Promise.all([...retiring].filter(a => a.inst.id === instId).map(a => a.ended));
+  await committed(instId);
+  if ([...retiring].some(a => a.inst.id === instId)) return begin(inst);
   const lastRun = inst.log.findLast(e => e.op === 'run');
   const seen = seenBefore(inst);
   // A kick that starts nothing ends the instance's queued state all the same: pages that showed it should hear.
-  if (stopping || busy(series) || !due(inst)) {
+  if (stopping || busyInst(instId) || !due(inst)) {
     if (!stopping && due(inst)) {
-      const aBusy = active.get(series), cBusy = checking.get(series);
-      if (cBusy) queuedWhyMap.set(inst.id, `its series is checking a scheduled wake for ${cBusy.inst?.label ?? cBusy.label ?? 'the next period'}`);
-      else if (aBusy && aBusy.inst !== inst) queuedWhyMap.set(inst.id, `its series is running ${aBusy.inst.label}`);
+      const cBusy = checking.get(instId);
+      if (cBusy) queuedWhyMap.set(instId, `checking a scheduled wake for ${cBusy.inst?.label ?? cBusy.label ?? inst.label}`);
     }
-    return bail(inst, tried);
+    return bail(inst);
   }
-  if (full()) { queuedWhyMap.set(inst.id, fullWhy()); waiting.add(inst); return; }
+  if (full()) { queuedWhyMap.set(instId, fullWhy()); waiting.add(inst); return; }
   // Confirmation may wait across transfers: recheck the captured epoch, not email equality.
-  if (!sees(inst)) return bail(inst, tried);
+  if (!sees(inst)) return bail(inst);
   const cause = pending(inst, Math.max(seen, stopped(inst))).at(-1)!, lease = (cause.authority as Authority | undefined) ?? authority(inst);
-  if (!sameAuthority(inst, lease)) return bail(inst, tried);
+  if (!sameAuthority(inst, lease)) return bail(inst);
   const runner = lease.owner, initiator = cause.op === 'wake' ? cause.initiator : cause.by;
-  if (held(inst, 'entra', runner)) return bail(inst, tried);
+  if (held(inst, 'entra', runner)) return bail(inst);
   try {
     await confirm(runner);
     pruneGrants();
   } catch (e) {
     const left = !!(e as { left?: boolean }).left && ownerOf(inst).by === runner;
-    if (stopping || inst.doc.status !== 'open' || (!left && !due(inst))) return bail(inst, tried);
-    if (!left && !sameAuthority(inst, lease)) return bail(inst, tried);
-    if (!left && ((e as { superseded?: boolean }).superseded || [...retiring].some(a => a.inst.seriesId === series) || inst.log.findLast(e => e.op === 'run') !== lastRun || pending(inst, Math.max(seen, stopped(inst))).at(-1) !== cause)) return begin(inst, tried);
+    if (stopping || inst.doc.status !== 'open' || (!left && !due(inst))) return bail(inst);
+    if (!left && !sameAuthority(inst, lease)) return bail(inst);
+    if (!left && ((e as { superseded?: boolean }).superseded || [...retiring].some(a => a.inst.id === instId) || inst.log.findLast(e => e.op === 'run') !== lastRun || pending(inst, Math.max(seen, stopped(inst))).at(-1) !== cause)) return begin(inst);
     if ((e as HttpError).status !== 401) {
-      console.error(`a run of ${inst.id} waits a minute: Microsoft didn't confirm ${runner}'s sign-in`, e);
-      queuedWhyMap.set(inst.id, 'Microsoft sign-in confirmation retry');
+      console.error(`a run of ${instId} waits a minute: Microsoft didn't confirm ${runner}'s sign-in`, e);
+      queuedWhyMap.set(instId, 'Microsoft sign-in confirmation retry');
       return void setTimeout(() => kick(inst), 60_000).unref();
     }
     inst.append('server', 'expired', { cause: cause.seq, login: 'entra', name: 'rollforward', runner, authority: lease, initiator, error: (e as Error).message, ...((e as { left?: boolean }).left && { left: true }) });
-    return bail(inst, tried);
+    return bail(inst);
   }
-  if (stopping || busy(series) || !due(inst)) {
+  if (stopping || busyInst(instId) || !due(inst)) {
     if (!stopping && due(inst)) {
-      const aBusy = active.get(series), cBusy = checking.get(series);
-      if (cBusy) queuedWhyMap.set(inst.id, `its series is checking a scheduled wake for ${cBusy.inst?.label ?? cBusy.label ?? 'the next period'}`);
-      else if (aBusy && aBusy.inst !== inst) queuedWhyMap.set(inst.id, `its series is running ${aBusy.inst.label}`);
+      const cBusy = checking.get(instId);
+      if (cBusy) queuedWhyMap.set(instId, `checking a scheduled wake for ${cBusy.inst?.label ?? cBusy.label ?? inst.label}`);
     }
-    return bail(inst, tried);
+    return bail(inst);
   }
-  if (!sameAuthority(inst, lease)) return bail(inst, tried);
-  if ([...retiring].some(a => a.inst.seriesId === series) || inst.log.findLast(e => e.op === 'run') !== lastRun || pending(inst, Math.max(seen, stopped(inst))).at(-1) !== cause) return begin(inst, tried);
-  if (full()) { queuedWhyMap.set(inst.id, fullWhy()); waiting.add(inst); return; }
+  if (!sameAuthority(inst, lease)) return bail(inst);
+  if ([...retiring].some(a => a.inst.id === instId) || inst.log.findLast(e => e.op === 'run') !== lastRun || pending(inst, Math.max(seen, stopped(inst))).at(-1) !== cause) return begin(inst);
+  if (full()) { queuedWhyMap.set(instId, fullWhy()); waiting.add(inst); return; }
   // Losing workspace visibility never chooses a replacement owner.
-  if (!sees(inst)) return bail(inst, tried);
+  if (!sees(inst)) return bail(inst);
   const endMount = beginMount(series);
   let a: Active, n: number, text: string, live: { id: string; dir: string }[];
   try {
     n = inst.log.filter(e => e.op === 'run').length + 1;
     const entries = inst.log.filter(e => e.seq > seen && (e.by !== 'agent' || e.note)), left = seriesConversation(series).notes;
-    const local = new Set(left.filter(e => e.anchor?.inst === inst.id).map(e => e.seq));
+    const local = new Set(left.filter(e => e.anchor?.inst === instId).map(e => e.seq));
     const work = view(inst, lease);
     const tail = seriesNotesTail(left);
-    text = message(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, inst.id)], lease, work.names, tail.omitted);
+    text = message(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, instId)], lease, work.names, tail.omitted);
     // Authority and carried code are captured before the process starts.
     // The versions live as its Pi starts, which it uses to its end.
     live = skills().map(s => ({ ...s, dir: realpathSync(s.dir) }));
@@ -612,10 +620,10 @@ async function begin(inst: Instance, tried: Set<Instance>) {
       sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map([[text, entries.at(-1)!.seq]]), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
       process: processOf(inst), thread: pending(inst, seen)[0]?.thread as string | undefined,
     };
-    a.live = () => !a.stopped && active.get(series) === a;
-    active.set(series, a);
+    a.live = () => !a.stopped && active.get(instId) === a;
+    active.set(instId, a);
     byToken.set(a.token, a);
-    starting.delete(inst.id);
+    starting.delete(instId);
   } catch (err) {
     endMount();
     throw err;
@@ -628,9 +636,9 @@ async function begin(inst: Instance, tried: Set<Instance>) {
     const firstPendingAt = pending(inst, Math.max(seen, stopped(inst)))[0]?.at ?? cause.at;
     const sinceMs = Date.parse(firstPendingAt);
     const queuedMs = Number.isFinite(sinceMs) ? Math.max(0, Date.now() - sinceMs) : 0;
-    const queuedWhy = queuedWhyMap.get(inst.id) ?? 'immediate';
-    queuedWhyMap.delete(inst.id);
-    inst.append('server', 'run', { run: n, runner: lease.owner, initiator, authority: lease, provenance: { cause: cause.seq, ...(cause.op === 'wake' && { from: cause.from, schedule: cause.schedule, inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery }) }, agents, pylib: pylib(a.view.pylib, inst.dir), upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
+    const queuedWhy = queuedWhyMap.get(instId) ?? 'immediate';
+    queuedWhyMap.delete(instId);
+    inst.append('server', 'run', { run: n, runner: lease.owner, initiator, authority: lease, provenance: { cause: cause.seq, ...(cause.op === 'wake' && { from: cause.from, schedule: cause.schedule, inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery }) }, agents, pylib: snapshotPylib(a.view.pylib, inst.dir, series, a), upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
     loggedRun = true;
     clearSkipStreak(inst);
     // Copies of the indexes of what its runner ticked, on the indexes' own disk, read-only at $RF_INDEX.
@@ -645,7 +653,7 @@ async function begin(inst: Instance, tried: Set<Instance>) {
     }
     started.push(Date.now());
     started.splice(0, started.length - MAX_RUNS);
-    a.ready = startRun({ token: a.token, id: inst.id, n, view: a.view, skills: live, onEvent: e => byToken.has(a.token) && heard(byToken.get(a.token)!, e) });
+    a.ready = startRun({ token: a.token, id: instId, n, view: a.view, skills: live, onEvent: e => byToken.has(a.token) && heard(byToken.get(a.token)!, e) });
     try {
       a.run = await a.ready;
     } finally {
@@ -658,7 +666,7 @@ async function begin(inst: Instance, tried: Set<Instance>) {
   } catch (err) {
     endMount();
     if (loggedRun) await finishRun(a, true, String(err));
-    else { active.delete(series); byToken.delete(a.token); bail(inst, tried); if (waiting.size) startWaiting(); throw err; }
+    else { active.delete(instId); byToken.delete(a.token); bail(inst); if (waiting.size) startWaiting(); throw err; }
     return;
   } finally {
     endMount();
@@ -741,7 +749,7 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
   a.done = true;
   revokeRun(a);
   const series = a.inst.seriesId;
-  active.delete(series);
+  active.delete(a.inst.id);
   starting.delete(a.inst.id);
   const prevDone = a.inst.log.findLast(e => e.seq > a.inst.copied && e.op === 'done');
   const closing = a.browsers?.end().catch(e => a.inst.append('server', 'browsers', { run: a.n, error: e.message }));
@@ -773,10 +781,8 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
     retiring.delete(a);
     if (draining) changes.emit('change', 'tree'); // the page counts the runs an update waits for
   });
-  // One that never started, as with a missing API key, waits for the next act rather than retrying itself at once; another open
-  // instance of the series that waited for the slot still starts.
-  const next = a.run && due(a.inst) ? a.inst : instances(series).find(i => i !== a.inst && runnable(i));
-  if (next) start(next);
+  // One that never started, as with a missing API key, waits for the next act rather than retrying itself at once.
+  if (a.run && due(a.inst)) start(a.inst);
   startWaiting();
   return done;
 }
@@ -810,8 +816,8 @@ export async function interruptRun(a: Active) {
 }
 
 export async function retireSeries(seriesId: string) {
-  const runs = [...active.values()].filter(a => a.inst.seriesId === seriesId), check = checking.get(seriesId);
-  check?.cancel.abort();
+  const runs = activeInSeries(seriesId), checks = [...checking.values()].filter(c => c.seriesId === seriesId);
+  for (const c of checks) c.cancel.abort();
   for (const inst of instances(seriesId)) {
     clearTimeout(debounce.get(inst.id));
     debounce.delete(inst.id);
@@ -822,7 +828,7 @@ export async function retireSeries(seriesId: string) {
     a.interrupted = true;
     revokeRun(a);
   }
-  await Promise.all([...runs.map(a => finishRun(a, true, CUT.authority)), check?.ended]);
+  await Promise.all([...runs.map(a => finishRun(a, true, CUT.authority)), ...checks.map(c => c.ended)]);
   await Promise.all([...retiring].filter(a => a.inst.seriesId === seriesId).map(a => a.ended));
   await Promise.all(instances(seriesId).filter(i => !i.hole).map(i => committed(i.id)));
 }
@@ -928,9 +934,9 @@ function fullWhy(): string {
 
 // Why an instance waits to run, if it does, and since when: the first of what its run would read.
 export function queued(inst: Instance): { why: string; since: string } | undefined {
-  const a = active.get(inst.seriesId), check = checking.get(inst.seriesId);
-  if (a?.inst === inst || inst.doc.status !== 'open' || !(debounce.has(inst.id) || waiting.has(inst) || ((a || check) && due(inst)))) return;
-  const why = check ? `its series is checking a scheduled wake for ${check.inst?.label ?? check.label ?? 'the next period'}` : debounce.has(inst.id) ? 'starting' : a ? `its series is running ${a.inst.label}` : fullWhy();
+  const a = active.get(inst.id), check = checking.get(inst.id), ret = isRetiring(inst.id);
+  if (a || inst.doc.status !== 'open' || !(debounce.has(inst.id) || waiting.has(inst) || ((check || ret) && due(inst)))) return;
+  const why = check ? `checking a scheduled wake for ${check.inst?.label ?? check.label ?? inst.label}` : ret ? 'retiring a previous run' : debounce.has(inst.id) ? 'starting' : fullWhy();
   return { why, since: pending(inst, seenBefore(inst))[0]?.at ?? new Date().toISOString() };
 }
 
@@ -1355,7 +1361,7 @@ export function setWake(target: string, wake: Omit<Wake, 'target'>, caller?: Me)
     const srcInst = instance(wake.inst);
     if (srcInst.seriesId !== sid) throw new HttpError(403, `${named(t, sid)} is another series: runs can only wake their own series`);
   }
-  const p = s.owner && asPerson(s.owner), source = wake.inst ? active.get(sid) : undefined;
+  const p = s.owner && asPerson(s.owner), source = wake.inst ? active.get(wake.inst) : undefined;
   const effectiveOwner = p && caller && caller.email === s.owner ? { ...p, groups: p.groups.filter(g => caller.groups.includes(g)) } : p;
   const immediate = !wake.inst && wake.from === s.owner && wake.at <= new Date().toISOString();
   const owned = wake.inst
@@ -1586,7 +1592,7 @@ async function checkWake(c: Check, from: string) {
     if (Date.now() >= expires || !currentCheck(c) || (c.indexes && !c.indexes.valid())) throw new HttpError(409, 'the check can no longer run');
   };
   let result: Awaited<ReturnType<typeof runWakeCheck>> | undefined, failure = '', retryAgainstTarget = false;
-  let endMount = () => {};
+  let endMount = () => {}, createdInst: Instance | undefined;
   try {
     // The wake stays pending until decided, including across a restart. A slow confirmation or cache copy cannot hold its budget.
     const aborted = Promise.withResolvers<never>(), listen = addAbortListener(signal, () => aborted.reject(signal.reason));
@@ -1701,7 +1707,7 @@ async function checkWake(c: Check, from: string) {
         wakeWith(inst, [wakeEntry]);
       } else if (instances(seriesId).filter(i => i.doc.status === 'open').length < MAX_OPEN) {
         const spawnLabel = c.label ?? freeLabel(seriesId, 'Untitled');
-        const created = startWith(seriesId, spawnLabel, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
+        const created = createdInst = startWith(seriesId, spawnLabel, liveWake.inst ? 'agent' : liveWake.from, [wakeEntry]);
         if (c.rolloverFrom) {
           w.fired[created.id] = now;
           if (w.pending[id]) {
@@ -1717,13 +1723,18 @@ async function checkWake(c: Check, from: string) {
     saveWakes(w);
   } finally {
     endMount();
-    checking.delete(seriesId);
+    checking.delete(c.key);
     rmSync(runDir, { recursive: true, force: true });
     if (!stopping) {
-      if (inst) bail(inst, new Set());
-      else {
-        const next = instances(seriesId).find(runnable);
-        if (next) start(next);
+      const wakeTarget = inst ?? createdInst;
+      if (wakeTarget) {
+        if (runnable(wakeTarget) && !busyInst(wakeTarget.id)) {
+          clearTimeout(debounce.get(wakeTarget.id));
+          debounce.delete(wakeTarget.id);
+          start(wakeTarget);
+        } else if (inst) {
+          bail(inst);
+        }
       }
       startWaiting();
       if (draining) changes.emit('change', 'tree');
@@ -1756,7 +1767,7 @@ export function fire() {
       if (!wake.immediate && !backstop && !recurringDue && Date.parse(w.fired[target] ?? '1970-01-01') + SPACING_MS > Date.parse(now)) continue;
       // One a person set goes only while they may see its workspace, and a run's only for its own series.
       const targetSeries = t.series[target] ? target : instance(target).seriesId, wsId = t.series[targetSeries].workspace, ws = t.workspaces[wsId];
-      if (checking.get(targetSeries)?.id === id) continue;
+      if ([...checking.values()].some(c => c.id === id)) continue;
       let src: Instance | undefined;
       if (wake.inst) {
         try { src = instance(wake.inst); } catch {}
@@ -1825,15 +1836,16 @@ export function fire() {
       const recurringBackstop = recurring && !deadline && !!wake.skipCount && !!wake.skipSince
         && (Date.parse(now) - Date.parse(wake.skipSince) >= backstopHrs * 3_600_000);
       const canStart = inst ? inst.doc.status === 'open' : instances(targetSeries).filter(i => i.doc.status === 'open').length < MAX_OPEN;
-      if (canStart && wake.check && !deadline && !recurringBackstop && !wake.immediate && can(owner, 'wake-check') && (!inst || active.get(targetSeries)?.inst !== inst && !due(inst))) {
-        if (busy(targetSeries) || full() || [...retiring].some(a => a.inst.seriesId === targetSeries)) continue;
+      const checkKey = inst ? inst.id : targetSeries;
+      if (canStart && wake.check && !deadline && !recurringBackstop && !wake.immediate && can(owner, 'wake-check') && (!inst || (!active.has(inst.id) && !due(inst)))) {
+        if (checking.has(checkKey) || (inst ? (active.has(inst.id) || [...retiring].some(a => a.inst.id === inst.id)) : false) || full()) continue;
         // Do not create a new open instance before the check decides `continue`: a `stop` leaves zero empty instances on disk.
         const c: Check = {
-          id, wake, seriesId: targetSeries, label: inst?.label ?? (isRollover ? undefined : label), inst,
+          id, key: checkKey, wake, seriesId: targetSeries, label: inst?.label ?? (isRollover ? undefined : label), inst,
           ...(isRollover && { rolloverFrom: knownInst }),
           authority: lease, token: randomUUID(), cancel: new AbortController(),
         };
-        checking.set(targetSeries, c);
+        checking.set(checkKey, c);
         c.ended = checkWake(c, from).catch(e => console.error(`a wake check for ${inst?.id ?? targetSeries} failed to settle`, e));
         continue;
       }

@@ -28,7 +28,7 @@ test('a failed scratch cleanup cannot leave a stopped run in retiring and hold d
   chmodSync(locked, 0);
   const a = { inst, n: 1, authority: authority(inst), token, view: view(inst), ready: Promise.resolve({ stop: async () => {} } as Run), process: '', cost: 0, seen: 0, done: false } as Active;
   inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst) });
-  active.set(inst.seriesId, a);
+  active.set(inst.id, a);
   byToken.set(token, a);
   drain();
   try {
@@ -48,7 +48,7 @@ test('failed sandbox startup, stop and browser close leave no retiring entries b
     const ready = fails === 'startup' ? Promise.reject(new Error('startup failed')) : Promise.resolve({ stop: async () => { throw new Error('stop failed'); } } as Run);
     const a = { inst, n: 1, authority: authority(inst), token, view: view(inst), ready, browsers: { cut: () => {}, end: async () => { throw new Error('browser close failed'); } }, process: '', cost: 0, seen: 0, done: false } as Active;
     inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst) });
-    active.set(inst.seriesId, a);
+    active.set(inst.id, a);
     byToken.set(token, a);
     drain();
     await remove(inst, alice, () => ({ cost: 0, runs: [] }));

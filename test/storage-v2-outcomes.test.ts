@@ -435,8 +435,8 @@ test('rename succeeds during active run, returns 409 while closing, and active r
       sent: 1, noted: 0, seen: 1, delivered: 1, texts: new Map(), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(), process: '',
     });
     const r1 = fakeRun(open1, 'tok-s1'), r2 = fakeRun(open2, 'tok-s2');
-    active.set('s1', r1); byToken.set(r1.token, r1);
-    active.set('s2', r2); byToken.set(r2.token, r2);
+    active.set(open1.id, r1); byToken.set(r1.token, r1);
+    active.set(open2.id, r2); byToken.set(r2.token, r2);
 
     // 1) Active run allows mid-run rename (user and own run), while cross-instance agent rename returns 403.
     const renBusy = await fetch(base + '/api/instances/' + open1.id + '/rename?as=2026-02-mid', { method: 'POST', headers: { cookie } });
@@ -474,7 +474,7 @@ test('rename succeeds during active run, returns 409 while closing, and active r
     assert.equal(oldRoute.status, 404);
 
     // 4) inst.closing blocks rename with 409; once idle, rename succeeds.
-    active.delete('s1'); byToken.delete('tok-s1');
+    active.delete(open1.id); byToken.delete('tok-s1');
     open1.closing = true;
     const renClosing = await fetch(base + '/api/instances/' + open1.id + '/rename?as=2026-02-new', { method: 'POST', headers: { cookie } });
     assert.equal(renClosing.status, 409);

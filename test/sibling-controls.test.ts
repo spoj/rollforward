@@ -71,7 +71,7 @@ for (const action of ['interrupt', 'transfer', 'same-instance']) test(action ===
       const proposal = first.append('agent', 'comment', { text: 'Approve the local result?', ask: 'proposal', to: actor, run: 1, authorityOwner: owner, authorityEpoch: 1 });
       writeFileSync(first.dir + '/working/result.txt', 'Local result to approve');
       second.append(owner, 'comment', { text: 'Start Second' }); kick(second); await turned.promise;
-      const old = active.get('s'), oldEpoch = old.authority.epoch;
+      const old = active.get(second.id), oldEpoch = old.authority.epoch;
       assert.equal(old.inst, second);
       const agentComment = () => new Promise((ok, fail) => {
         const req = request({ socketPath: root + '/run.sock', path: '/api/instances/' + second.id + '/comment', method: 'POST', headers: { authorization: 'Bearer ' + old.token } }, res => {
@@ -143,7 +143,7 @@ for (const action of ['interrupt', 'transfer', 'same-instance']) test(action ===
         }
         for (let n = 0; n < 250 && starts === 1; n++) await new Promise(ok => setTimeout(ok, 10));
         assert.equal(starts, 2);
-        assert.equal(active.get('s').runner, action === 'transfer' ? incoming : owner);
+        assert.equal(active.get(second.id).runner, action === 'transfer' ? incoming : owner);
         assert.equal(old.runner, owner);
         assert.equal(old.authority.epoch, oldEpoch, 'old executor and captured epoch remain immutable');
       }

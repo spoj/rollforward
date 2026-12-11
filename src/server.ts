@@ -33,7 +33,7 @@ import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './serie
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, dismissible, isPerson, logIndex, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, noteEntries, notesDir } from './message-store.ts';
-import { active, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stepWeeklyLabel, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
+import { active, activeInSeries, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stepWeeklyLabel, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -277,9 +277,9 @@ const settleClose = (p: Promise<unknown>): Promise<{ ok: true } | { ok: false; e
 // A run's browser on a website, for whoever sees its instance to watch, if they may use the website: the run's browsers, and its
 // session on the browser service.
 function watched(me: Me, id: string, site: string): { browsers: Browsers; id: string } {
-  const t = tree(), inst = instance(id), a = active.get(inst.seriesId);
+  const t = tree(), inst = instance(id), a = active.get(inst.id);
   mustSee(me, t.workspaces[t.series[inst.seriesId].workspace]);
-  const b = a?.inst === inst ? a.browsers?.watchable().get(site) : undefined;
+  const b = a?.browsers?.watchable().get(site);
   if (!b) throw new HttpError(404, `no browser of a run on ${site} for you to watch`);
   return { browsers: a!.browsers!, id: b };
 }
@@ -289,7 +289,7 @@ function watched(me: Me, id: string, site: string): { browsers: Browsers; id: st
 const waited = new Map<string, { key: string; value: { who: string; e: Entry }[] }>();
 function waits(inst: Instance, workspace: string, settings = seriesSettings(inst.series())): { who: string; e: Entry }[] {
   if (inst.doc.status !== 'open') return [];
-  const by = settings.owner ?? '', a = active.get(inst.seriesId), opened = seen(by).at[inst.id] ?? 0, runSeen = a?.inst === inst ? a.seen : 0;
+  const by = settings.owner ?? '', a = active.get(inst.id), opened = seen(by).at[inst.id] ?? 0, runSeen = a ? a.seen : 0;
   const key = `${inst.askRev}:${inst.copied}:${settingsKey(settings)}:${workspace}:${opened}:${runSeen}`;
   return memo('waits', waited, inst.id, key, () => waitsOn(inst, by, opened, runSeen, { epoch: settings.epoch, workspace }));
 }
@@ -368,7 +368,7 @@ const settingsKeys = new WeakMap<object, string>();
 const settingsKey = (s: Readonly<SeriesSettings>) => { let k = settingsKeys.get(s); if (k === undefined) settingsKeys.set(s, k = JSON.stringify(s)); return k; };
 function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), settings = seriesSettings(i.series()), wakesFor = wakesByTarget(w8)) {
   const email = me.email, by = settings.owner ?? '', freshPass = bypassing();
-  const a = active.get(i.seriesId), runSeen = a?.inst === i ? a.seen : 0;
+  const a = active.get(i.id), runSeen = a ? a.seen : 0;
   const key = `${i.doc.status}:${i.askRev}:${i.outcomeRev}:${i.copied}:${settingsKey(settings)}:${workspace}:${seen(by).at[i.id]}:${runSeen}`;
   const s = seen(email), last = i.log.at(-1), seenSeq = s.at[i.id] ?? 0;
   let unread = false;
@@ -406,7 +406,7 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), setti
   const estimated = freshPass ? estimatedOf(i) : i.costEstimated;
   const activeAt = freshPass ? (i.log.findLast(e => e.op !== 'dismiss') ?? last)!.at : i.activeAt;
   return {
-    id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.get(i.seriesId)?.inst === i, queued: !!queued(i),
+    id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.has(i.id), queued: !!queued(i),
     asks: k.asks, wakeCheck: wakeCheckStatus(i), wakes: wakesFor(i.id), fired: w8.fired[i.id] ?? null, owner: k.owner, cost, ...(estimated && { estimated: true }), created: i.log[0].at, active: activeAt,
     unread, outcomes: k.outcomes,
     // A deleted instance's hole: who deleted it, and when.
@@ -617,7 +617,7 @@ function materializeRun(r: InternalRun, activeRun?: Active): CachedRun {
 
 function cachedRunsOf(i: Instance): CachedRun[] {
   if (i.hole) return ((i.log[0].runs ?? []) as CachedRun[]).map(r => ({ ...r, started: null, error: null }));
-  const a = active.get(i.seriesId), activeRun = a?.inst === i ? a : undefined;
+  const activeRun = active.get(i.id);
   let c = runsKept.get(i);
   if (!c || c.log !== i.log || c.len > i.log.length) {
     c = { log: i.log, len: 0, baseSeq: 0, byRun: new Map(), list: [] };
@@ -874,7 +874,7 @@ async function status(me: Me) {
   return {
     ...(k?.low_credit && { low_credit: { remaining: k.remaining!, limit: k.limit, usage: k.usage, reset: k.reset, key: k.key } }),
     ...(creditErr && { credit_error: creditErr }),
-    running: seen.flatMap(([sid]) => active.get(sid) ?? []).map(a => ({ path: path(a.inst), run: a.n, owner: settingsOf(a.inst.seriesId).owner ?? '', at: a.inst.log.findLast(e => e.op === 'run')!.at, cost: +a.cost.toFixed(6), ...(a.estimated && { estimated: true }) })),
+    running: seen.flatMap(([sid]) => activeInSeries(sid)).map(a => ({ path: path(a.inst), run: a.n, owner: settingsOf(a.inst.seriesId).owner ?? '', at: a.inst.log.findLast(e => e.op === 'run')!.at, cost: +a.cost.toFixed(6), ...(a.estimated && { estimated: true }) })),
     queued: open.flatMap(i => { const q = queued(i); return q ? [{ path: path(i), owner: settingsOf(i.seriesId).owner ?? '', ...q }] : []; }),
     ownership: listed.filter(w => w.manage && !w.archived).flatMap(w => w.series.filter(s => !s.archived && s.ownerUnavailable).map(s => ({ id: s.id, path: `${w.name}/${s.name}`, text: s.owner ? `${us[s.owner]?.name ?? s.owner} can no longer run ${s.name}` : `${s.name} has no owner` }))),
     noteNotices,
@@ -895,7 +895,7 @@ async function status(me: Me) {
     })),
     refused: [],
     proposals: proposals(t).filter(p => [p.id, p.into].some(x => canSee(me, t.workspaces[x]))),
-    failed: open.filter(i => active.get(i.seriesId)?.inst !== i).flatMap(i => {
+    failed: open.filter(i => !active.has(i.id)).flatMap(i => {
       const d = i.log.findLast(e => e.op === 'done');
       return d?.error ? [{ path: path(i), run: d.run as number, at: d.at, error: d.error as string }] : [];
     }),
@@ -1092,7 +1092,7 @@ function trace(inst: Instance, onlyRun?: number) {
     totalTraceBytes -= s.bytes;
     entry.files.delete(f);
   }
-  const a = active.get(inst.seriesId), activeRunNum = a?.inst === inst ? a.n : undefined;
+  const activeRunNum = active.get(inst.id)?.n;
   const files = onlyRun === undefined ? allFiles : allFiles.filter(f => sessionRunNumber(f) === onlyRun);
   const out = files.flatMap(f => sessionTrace(inst, entry, f, activeRunNum));
   trimTraceCache(inst.id, new Set(files));
@@ -1552,7 +1552,7 @@ async function monitor(me: Me, req: IncomingMessage, res: ServerResponse, url: U
     const start = given ?? startOf(pid), { box, script } = find(pid, start, sandboxes()), inst = instance(box.instance);
     inst.append(me.email, 'kill', { run: box.run, pid, script });
     const killed = await killTree(pid, start, { box });
-    if (active.get(inst.seriesId)?.inst === inst) kick(inst);
+    if (active.has(inst.id)) kick(inst);
     return send(res, 200, { ...killed, path: box.path, run: box.run, script });
   }
   throw new HttpError(404, 'not found');
@@ -1832,7 +1832,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       (t.groups ??= {})[g] = label.trim();
     }
     // Archived, it does no work: a run going in it ends first, and what waited for one as it was archived runs once it's restored.
-    const its = Object.keys(t.series).filter(sid => t.series[sid].workspace === id), going = change.archived && its.map(sid => active.get(sid)).find(a => a);
+    const its = Object.keys(t.series).filter(sid => t.series[sid].workspace === id), itsSet = new Set(its), going = change.archived && [...active.values()].find(a => itsSet.has(a.inst.seriesId));
     if (going) throw new HttpError(409, `${named(t, going.inst.seriesId)}/${going.inst.label} is running: archive ${w.name} once its run ends, or interrupt it first`);
     const closing = change.archived && its.flatMap(instances).find(i => i.closing);
     if (closing) throw new HttpError(409, `${named(t, closing.seriesId)}/${closing.label} is closing: archive ${w.name} once it finishes`);
@@ -2072,7 +2072,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (Object.values(t.series).some(x => x.workspace === s.workspace && x.name === name)) throw new HttpError(409, `${name} exists`);
       s.name = name;
     }
-    if (change.archived && active.has(id)) throw new HttpError(409, `${named(t, id)}/${active.get(id)!.inst.label} is running: archive ${s.name} once its run ends, or interrupt it first`);
+    const runningHere = change.archived ? activeInSeries(id)[0] : undefined;
+    if (runningHere) throw new HttpError(409, `${named(t, id)}/${runningHere.inst.label} is running: archive ${s.name} once its run ends, or interrupt it first`);
     const closing = change.archived && instances(id).find(i => i.closing);
     if (closing) throw new HttpError(409, `${named(t, id)}/${closing.label} is closing: archive ${s.name} once it finishes`);
     if (change.archived !== undefined) s.archived = !!change.archived;
@@ -2473,7 +2474,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst, i.file!)])));
     const prev = await previous(inst, items, itemSums);
     if (!verifyOnly && url.searchParams.get('peek') !== '1') see(by, inst.id, inst.log.at(-1)!.seq);
-    const liveTree = treeView(), s = liveTree.series[inst.seriesId], liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
+    const liveTree = treeView(), s = liveTree.series[inst.seriesId], mine = active.get(inst.id);
     const openNow = inst.doc.status === 'open';
     const settings = seriesSettings(inst.series()), us = usersView();
     const who = owner(inst, liveTree, settings, us), current = { ...who, workspace: s.workspace };
@@ -2512,7 +2513,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     const prevLabelParam = url.searchParams.get('prevLabel');
     const prevChangedBefore = prevLabelParam !== null && prevLabelParam !== (closedBefore(inst).at(-1)?.label ?? '');
-    const filesMayHaveChanged = docRev !== docRevBefore || prevChangedBefore || active.get(inst.seriesId)?.inst === inst
+    const filesMayHaveChanged = docRev !== docRevBefore || prevChangedBefore || active.has(inst.id)
       || rawPre.some(e => e.op === 'done' || e.op === 'commit' || e.op === 'point' || e.op === 'upload');
     let itemSums: Record<string, string | undefined> | undefined;
     let prev: Awaited<ReturnType<typeof previous>> | undefined;
@@ -2564,7 +2565,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     const docChanged = docRev !== inst.doc.rev;
     if (!verifyOnly && url.searchParams.get('peek') !== '1' && inst.log.length) see(by, inst.id, inst.log.at(-1)!.seq);
-    const liveActive = active.get(inst.seriesId), mine = liveActive?.inst === inst ? liveActive : undefined;
+    const mine = active.get(inst.id);
     const openNow = inst.doc.status === 'open';
     const us = usersView();
     const who = owner(inst, liveTree, settings, us), current = { ...who, workspace: s.workspace };
@@ -2695,7 +2696,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         inst.append('agent', 'rename', { from, run: run.n });
       } else {
         inst.append(by, 'rename', { from });
-        if (active.get(inst.seriesId)?.inst === inst) kick(inst);
+        if (active.has(inst.id)) kick(inst);
       }
     });
     return send(res, 200, { ok: true, label: inst.label });
@@ -2746,7 +2747,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       // No entry of the instance's names it until a comment does: the system's log records it, and it's committed at once in its
       // person's name, unless a run of the instance is going, whose end commits it.
       act(by, { op: 'attach', instance: inst.id, file });
-      if (active.get(inst.seriesId)?.inst !== inst) commit(inst.id, me, `Attach ${file}`).catch(err => inst.append('server', 'commit', { error: err.message }));
+      if (!active.has(inst.id)) commit(inst.id, me, `Attach ${file}`).catch(err => inst.append('server', 'commit', { error: err.message }));
       return send(res, 200, { file });
     } finally {
       rmSync(tmp, { force: true });
@@ -2762,7 +2763,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       mustOwnSeries(me, inst.seriesId, 'upload files to this instance — attach files in Series Notes instead');
       const up = inst.upload(by, url.searchParams.get('name') ?? 'file', tmp, hash.digest('hex'), pane, url.searchParams.get('onto'), quiet);
       // What starts no run, quiet or a note, is committed at once in its person's name; a run going commits it as it ends.
-      if (!standing(inst, up)!.starts && active.get(inst.seriesId)?.inst !== inst) commit(inst.id, me, `Upload ${up.file}`).catch(err => inst.append('server', 'commit', { cause: up.seq, error: err.message }));
+      if (!standing(inst, up)!.starts && !active.has(inst.id)) commit(inst.id, me, `Upload ${up.file}`).catch(err => inst.append('server', 'commit', { cause: up.seq, error: err.message }));
     } finally {
       rmSync(tmp, { force: true });
     }
@@ -2863,7 +2864,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         inst.append('server', 'rename', { from, cause: said.seq });
       });
     }
-    if (!standing(inst, said)!.starts && active.get(inst.seriesId)?.inst !== inst) commit(inst.id, me, `Comment in ${said.thread}`).catch(err => inst.append('server', 'commit', { cause: said.seq, error: err.message }));
+    if (!standing(inst, said)!.starts && !active.has(inst.id)) commit(inst.id, me, `Comment in ${said.thread}`).catch(err => inst.append('server', 'commit', { cause: said.seq, error: err.message }));
   } else if (action === 'commit' && run) {
     // The agent commits the folder at a moment worth keeping, in its own name.
     const message = typeof payload.message === 'string' ? payload.message.trim() : '';
@@ -2879,8 +2880,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         const { ws, who } = mustUnarchived(by, inst.seriesId, me, !!run);
         if (inst.hole) throw new HttpError(409, `${inst.label} was deleted`);
         if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
-        const cur = active.get(inst.seriesId);
-        return { ws, who, mine: cur?.inst === inst ? cur : undefined };
+        return { ws, who, mine: active.get(inst.id) };
       };
       const before = recheck();
       if (action === 'signoff' || action === 'close') {
@@ -3010,8 +3010,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           recheckRequest(req);
           mustUnarchived(by, inst.seriesId, who);
           mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
-          const aNow = active.get(inst.seriesId);
-          if (aNow?.inst === inst) throw new HttpError(409, 'wait for the run to end');
+          if (active.has(inst.id)) throw new HttpError(409, 'wait for the run to end');
           if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
         };
         await inst.close(who, { quiet, allow: allowClose });

@@ -111,7 +111,7 @@ async function openRun(email: string, series: string) {
     opened.set(site, { id, cdp });
   }
   const run: import('../src/waker.ts').Active = { inst, n: 1, runner: email, authority: lease, token: series, workspace: 'w', view: view(inst), browsers: b, sent: 0, noted: 0, seen: 0, delivered: 0, texts: new Map(), done: false, cost: 0, estimated: false, hosts: new Set(), links: new Map(), process: '' };
-  active.set(series, run);
+  active.set(inst.id, run);
   runs.push(run);
   return { inst, opened, run };
 }

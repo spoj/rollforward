@@ -2177,7 +2177,8 @@ function renderPv() {
     if (errEl) { errEl.textContent = pv.signinError ?? ''; }
     return;
   }
-  const keepCapMs = Date.now() + 7 * 864e5 - 120_000, keepMax = localInput(new Date(keepCapMs));
+  const keepHours = [24, 48, 72, 96, 120, 144, 168];
+  const selectedKeepHours = keepHours.includes(Number(pv.keepHours)) ? Number(pv.keepHours) : 168;
   let h = `<div class="pvh"><b>${esc(pv.title)}</b><span class="saved"></span>${pv.sheets && /\.(xlsx|xlsm|xls|csv)$/i.test(pv.was ?? '') ? `<button class="btn ${pv.cmp ? 'sel' : ''}" data-act="compare">${pv.cmp ? `Changes since ${esc(fname(pv.was))}` : 'Compare with previous'}</button>` : ''}${(pv.att ?? pv).doc ? `<button class="btn" data-act="layout"${(pv.att ?? pv).layoutLoading ? ' disabled' : ''}>${(pv.att ?? pv).layoutLoading ? 'Rendering layout…' : 'Exact layout'}</button>` : ''}${pv.download ? `<a class="btn" href="${pv.download}">Download</a>` : ''}${pv.signin ? `<button class="btn primary" data-act="signin-save"${pv.signinExpired || pv.saving ? ' disabled' : ''}>${pv.saving ? 'Saving…' : pv.vpn ? 'Connect' : 'Save login'}</button>` : ''}<button class="btn${pv.signin && !pv.signinExpired ? '' : ' primary'}" data-act="unpv"${pv.saving ? ' disabled' : ''}>${pv.signin && !pv.signinExpired ? 'Cancel' : 'Close'}</button></div>`;
   if (mine) h += `<div class="pvtabs">${account.map(([k, name]) => `<button class="tab ${pv.settings.kind === k ? 'sel' : ''}" data-act="${k}">${name}</button>`).join('')}</div>`;
   if (pv.att) h += `<div class="sub" style="padding:8px 14px"><a data-act="attachment-back">\u2190 ${esc(pv.title)}</a> \u00b7 ${esc(pv.att.title)}</div>` + previewBody(pv.att);
@@ -2193,7 +2194,7 @@ function renderPv() {
   else if (pv.saving && !pv.signin) h += '<div class="pvb"><div class="empty" role="status">Saving login…</div></div>';
   else if (pv.signinSaved) h += '<div class="pvb"><div class="empty" role="status">Login saved. Close this and open Logins again.</div></div>';
   else if (pv.signin) h += pv.signinExpired ? `<div class="pvb"><div class="empty" role="status">${esc(pv.signinError || 'Sign-in expired. Close this and sign in again.')}</div></div>`
-    : `<div class="sub" style="padding:8px 14px">Sign in as you always do, then ${pv.vpn ? 'Connect' : 'Save login'}. Only you see this browser. It closes in <b id="signin-clock"></b>. <span id="signin-status" role="status">${pv.saving ? 'Saving login…' : ''}</span>${!pv.vpn && me.can.includes('keepalive') ? `<label style="display:block;margin-top:6px"><input type="checkbox" id="keep"${pv.keep ? ' checked' : ''}> Keep the login alive until <input type="datetime-local" id="keep-until" value="${esc(pv.keepUntil ?? keepMax)}" max="${keepMax}">, a week at most: the server opens the site every few minutes, so runs while you're away find you signed in.</label>` : ''}</div><div class="pvb"><iframe src="/signins/${pv.signin}/view?drive" title="${esc(pv.title)}" style="width:100%;height:100%;border:0"></iframe></div>`;
+    : `<div class="sub" style="padding:8px 14px">Sign in as you always do, then ${pv.vpn ? 'Connect' : 'Save login'}. Only you see this browser. It closes in <b id="signin-clock"></b>. <span id="signin-status" role="status">${pv.saving ? 'Saving login…' : ''}</span>${!pv.vpn && me.can.includes('keepalive') ? `<label style="display:block;margin-top:6px"><input type="checkbox" id="keep"${pv.keep ? ' checked' : ''}> Keep the login alive for <select id="keep-until">${keepHours.map(hrs => `<option value="${hrs}"${hrs === selectedKeepHours ? ' selected' : ''}>${hrs} hours (${hrs / 24} ${hrs === 24 ? 'day' : 'days'})</option>`).join('')}</select>: the server opens the site every few minutes, so runs while you're away find you signed in.</label>` : ''}</div><div class="pvb"><iframe src="/signins/${pv.signin}/view?drive" title="${esc(pv.title)}" style="width:100%;height:100%;border:0"></iframe></div>`;
   else if (pv.settings?.kind === 'tokens') h += `<div class="pvb vl">${tokensHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'logins') h += `<div class="pvb vl">${loginsHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'wakes') h += `<div class="pvb vl">${wakesHtml(pv.settings)}</div>`;
@@ -4204,8 +4205,10 @@ async function onAct(act, el) {
     else if (pv) renderPv();
   }
   if (act === 'signin-save') {
-    const p = pv, keep = $('#keep')?.checked, keepUntil = $('#keep-until')?.value, body = p.vpn ? undefined : JSON.stringify({ keepalive: keep ? new Date(keepUntil) : undefined });
-    if (!p.vpn) { Object.assign(p, { saving: true, keep, keepUntil, signinError: '' }); renderPv(); }
+    const p = pv, keep = $('#keep')?.checked, rawHours = Number($('#keep-until')?.value), keepHours = [24, 48, 72, 96, 120, 144, 168].includes(rawHours) ? rawHours : 168;
+    const keepMs = Math.min(keepHours * 3600_000, 7 * 864e5 - 120_000);
+    const body = p.vpn ? undefined : JSON.stringify({ keepalive: keep ? new Date(Date.now() + keepMs).toISOString() : undefined });
+    if (!p.vpn) { Object.assign(p, { saving: true, keep, keepHours, signinError: '' }); renderPv(); }
     try {
       await api(`/signins/${p.signin}`, { method: 'POST', body });
       if (!p.vpn) { p.signinSaved = true; delete p.signin; delete p.signinError; toast('Login saved', 'ok'); }

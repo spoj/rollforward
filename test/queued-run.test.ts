@@ -65,7 +65,7 @@ for (const action of ['interrupt', 'owner-transfer']) test(`agent bodies finishi
         } },
       };
       mkdirSync(root + '/.rf/runs/' + a.token, { recursive: true });
-      active.set('s', a);
+      active.set(inst.id, a);
       byToken.set(a.token, a);
       const socketPath = root + '/run.sock';
       sandbox.listenRun(socketPath, a.token);
@@ -181,7 +181,7 @@ for (const mode of ['body', 'queue', 'screen']) test(`an admitted agent request 
       inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst) });
       const ask = inst.append('agent', 'comment', { thread: 'c3', text: 'Which account?', ask: 'question', run: 1 });
       mkdirSync(root + '/.rf/runs/' + a.token, { recursive: true });
-      active.set('s', a);
+      active.set(inst.id, a);
       byToken.set(a.token, a);
       const req = Object.assign(new PassThrough(), { method: mode === 'screen' ? 'PUT' : 'POST', headers: { authorization: 'Bearer ' + a.token, 'content-type': 'application/json' } });
       const res = Object.assign(new EventEmitter(), {

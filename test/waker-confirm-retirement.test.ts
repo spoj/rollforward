@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-for (const [target, timing] of [['same', 'retiring'], ['same', 'retired'], ['sibling', 'retiring'], ['sibling', 'retired'], ['same', 'held']]) test(`pending confirmation recaptures work after physical retirement: ${target}, ${timing}`, () => {
+for (const [target, timing] of [['same', 'retiring'], ['same', 'retired'], ['sibling', 'retiring'], ['same', 'held']]) test(`pending confirmation recaptures work after physical retirement: ${target}, ${timing}`, () => {
   const root = mkdtempSync(join(tmpdir(), 'rf-confirm-retirement-'));
   try {
     execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
@@ -65,7 +65,7 @@ for (const [target, timing] of [['same', 'retiring'], ['same', 'retired'], ['sib
         kick(first); await confirming[0].promise;
         kick(second); await confirming[1].promise;
         confirmations[0].resolve(); await turns[0].promise;
-        const old = active.get('s');
+        const old = active.get(first.id);
         assert.equal(old.seen, original.seq);
         old.browsers = { cut: () => {}, end: async () => { closing.resolve(); await browserStop.promise; } };
         first.append(owner, 'interrupt', {});
@@ -75,43 +75,53 @@ for (const [target, timing] of [['same', 'retiring'], ['same', 'retired'], ['sib
         assert.equal(children[0].exitCode, null);
         assert.equal(children[0].signalCode, null, 'the physical writer is still alive');
         let fresh = timing === 'held' ? undefined : second.append(owner, 'comment', { text: 'Fresh replacement instruction', thread: 'fresh' });
-        if (timing !== 'retired') {
+        if (target === 'sibling') {
+          // A sibling instance in the same series runs independently and does NOT wait on First's physical retirement!
           confirmations[1].resolve();
+          await turns[1].promise;
+          assert.equal(starts, 2, 'sibling instance starts while First is still retiring');
+          assert.equal(active.get(second.id)?.inst, second);
+          processStop.resolve();
+          await once(children[0], 'exit');
+          browserStop.resolve(); await committing.promise;
+          gitStop.resolve(); await ending;
+        } else {
+          if (timing !== 'retired') {
+            confirmations[1].resolve();
+            await pause(100);
+            assert.equal(starts, 1, 'pending confirmation must not bypass a live old process');
+          }
+          processStop.resolve();
+          await once(children[0], 'exit');
           await pause(100);
-          assert.equal(starts, 1, 'pending confirmation must not bypass a live old process');
-        }
-        processStop.resolve();
-        await once(children[0], 'exit');
-        await pause(100);
-        assert.equal(starts, 1, 'process exit alone cannot bypass browser retirement');
-        browserStop.resolve(); await committing.promise;
-        await pause(100);
-        assert.equal(starts, 1, 'process and browser exit cannot bypass the final Git commit');
-        gitStop.resolve(); await ending;
-        if (timing === 'retired') confirmations[1].resolve();
-        if (timing === 'held') {
+          assert.equal(starts, 1, 'process exit alone cannot bypass browser retirement');
+          browserStop.resolve(); await committing.promise;
           await pause(100);
-          assert.equal(starts, 1, 'Interrupt stays held without a fresh owner act');
-          fresh = second.append(owner, 'comment', { text: 'Fresh replacement instruction', thread: 'fresh' });
-          kick(second);
-        }
-        await turns[1].promise;
-        await pause(100);
-        assert.equal(starts, 2, 'fresh work continues exactly once after every retirement barrier');
-        assert.equal(stops, 1);
-        const replacement = active.get('s'), run = second.log.findLast(e => e.op === 'run');
-        assert.equal(replacement.inst, second);
-        assert.equal(run.provenance.cause, fresh.seq, 'the actual new owner act, not the stale captured act, causes the run');
-        assert.equal(run.upto, fresh.seq);
-        assert.equal(replacement.delivered, fresh.seq);
-        if (target === 'same') {
+          assert.equal(starts, 1, 'process and browser exit cannot bypass the final Git commit');
+          gitStop.resolve(); await ending;
+          if (timing === 'retired') confirmations[1].resolve();
+          if (timing === 'held') {
+            await pause(100);
+            assert.equal(starts, 1, 'Interrupt stays held without a fresh owner act');
+            fresh = second.append(owner, 'comment', { text: 'Fresh replacement instruction', thread: 'fresh' });
+            kick(second);
+          }
+          await turns[1].promise;
+          await pause(100);
+          assert.equal(starts, 2, 'fresh work continues exactly once after every retirement barrier');
+          assert.equal(stops, 1);
+          const replacement = active.get(second.id), run = second.log.findLast(e => e.op === 'run');
+          assert.equal(replacement.inst, second);
+          assert.equal(run.provenance.cause, fresh.seq, 'the actual new owner act, not the stale captured act, causes the run');
+          assert.equal(run.upto, fresh.seq);
+          assert.equal(replacement.delivered, fresh.seq);
           assert.equal(replacement.thread, 'fresh');
           assert.equal(second.log.find(e => e.op === 'done').seen, original.seq);
           assert.ok(!prompts[1].includes('Already processed instruction'), 'a completed old read is not presented as new work');
           assert.ok(prompts[1].includes('Fresh replacement instruction'));
         }
       } finally {
-        clearTimeout(active.get('s')?.timer);
+        clearTimeout(active.get(second.id)?.timer);
         stop();
         for (const c of confirmations) c.resolve();
         processStop.resolve(); browserStop.resolve(); gitStop.resolve();

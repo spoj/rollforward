@@ -319,8 +319,14 @@ test('a rejected website Save reports the error and restores Save and Cancel', a
     await page.waitForSelector('#pv iframe');
     await page.evaluate(() => { document.querySelector('#pv iframe')!.dataset.liveToken = 'kept'; });
     await page.check('#keep');
-    const until = new Date(Date.now() + 86_400_000).toISOString().slice(0, 16);
-    await page.fill('#keep-until', until);
+    assert.deepEqual(
+      await page.locator('#keep-until option').evaluateAll(opts => opts.map(o => (o as HTMLOptionElement).value)),
+      ['24', '48', '72', '96', '120', '144', '168'],
+      'keepalive selector offers 24h increments from 24 to 168 hours',
+    );
+    assert.equal(await page.inputValue('#keep-until'), '168', 'defaults to 168 hours (7 days)');
+    await page.selectOption('#keep-until', '48');
+    const beforeSaveMs = Date.now();
     await page.click('[data-act=signin-save]');
     await seen.promise;
     assert.equal(await page.isDisabled('[data-act=unpv]'), true);
@@ -331,10 +337,15 @@ test('a rejected website Save reports the error and restores Save and Cancel', a
     assert.equal(await page.isDisabled('[data-act=unpv]'), false);
     assert.equal(await page.textContent('[data-act=signin-save]'), 'Save login');
     assert.equal(await page.isChecked('#keep'), true);
-    assert.equal(await page.inputValue('#keep-until'), until);
+    assert.equal(await page.inputValue('#keep-until'), '48');
     await page.click('[data-act=signin-save]');
     await page.waitForSelector('#pv .lline');
-    assert.deepEqual(bodies, [{ keepalive: new Date(until).toISOString() }, { keepalive: new Date(until).toISOString() }]);
+    const afterSaveMs = Date.now();
+    assert.equal(bodies.length, 2);
+    for (const b of bodies) {
+      const ts = Date.parse(String((b as { keepalive?: string }).keepalive));
+      assert.ok(ts >= beforeSaveMs + 48 * 3600_000 - 1000 && ts <= afterSaveMs + 48 * 3600_000 + 1000, `expected ~48h ahead, got ${(b as { keepalive?: string }).keepalive}`);
+    }
     await page.keyboard.press('Escape');
     await page.waitForSelector('#pv:not([open])', { state: 'attached' });
   } finally {

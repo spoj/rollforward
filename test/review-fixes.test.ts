@@ -117,13 +117,13 @@ test('/api/resolve returns 404 for a deleted instance', async () => {
       const cur1 = instance(i1.id), cur2 = instance(i2.id);
       const lease = authority(cur1), token = 'tok-resolve-deleted';
       const a = { inst: cur1, n: 1, runner: lease.owner, authority: lease, token, workspace: lease.workspace, view: view(cur1) };
-      active.set(cur1.seriesId, a);
+      active.set(cur1.id, a);
       byToken.set(token, a);
       const before = await fetch(agentBase + '/api/resolve?path=' + encodeURIComponent('../2026-02'), { headers: { authorization: 'Bearer ' + token } });
       assert.equal(before.status, 200);
       assert.equal((await before.json()).id, cur2.id);
       const a2 = { inst: cur2, n: 1, runner: lease.owner, authority: lease, token: 'tok-drain', workspace: lease.workspace, view: view(cur2), process: '', cost: 0, seen: [], stop: () => {}, ended: Promise.resolve() };
-      active.set('drain-cur2', a2);
+      active.set(cur2.id, a2);
       const removing = remove(cur2, admin, () => ({ cost: 0, runs: [] }));
       await drainedReady;
       assert.equal(cur2.doc.status, 'deleted');

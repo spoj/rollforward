@@ -275,10 +275,10 @@ test('closing an open instance marks recurring wakes rollover=true, survives rec
   const agentInst = createInstance('sRollover', 'AgentSrc', alice);
   const lease = authority(agentInst);
   const fakeActive = { inst: agentInst, n: 1, runner: lease.owner, authority: lease, token: 'tok-agent', workspace: lease.workspace, view: view(agentInst) } as any;
-  active.set('sRollover', fakeActive);
+  active.set(agentInst.id, fakeActive);
   byToken.set('tok-agent', fakeActive);
   const agentRec = setWake(agentInst.id, { at: '2026-12-07T02:00:00.000Z', from: 'Acme/Bank Rec/AgentSrc', inst: agentInst.id, days: ['mon', 'tue', 'wed', 'thu', 'fri'], times: ['10:00', '16:00'], tz: 'Asia/Hong_Kong', text: 'Agent loop' });
-  active.delete('sRollover');
+  active.delete(agentInst.id);
   byToken.delete('tok-agent');
   await agentInst.close({ email: alice, name: 'Alice' });
   onInstanceClosed(agentInst.id);

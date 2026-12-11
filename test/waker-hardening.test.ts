@@ -58,7 +58,7 @@ test('a freed slot starts only as many waiting instances as there are free slots
 test("a run whose sandbox fails to stop logs it, never ending the server", () => {
   const out = run('ended', `
     // The run answers all it was sent, so nothing starts after it to wait on its end.
-    const answered = async () => { const a = (await import('./src/waker.ts')).active.get('s1'); a.seen = a.sent; return { settled: Promise.resolve({ aborted: false }) }; };
+    const answered = async () => { const a = [...(await import('./src/waker.ts')).active.values()][0]; a.seen = a.sent; return { settled: Promise.resolve({ aborted: false }) }; };
     mock.module('./src/runner.ts', { namedExports: { ...runner, startRun: async () => ({ turn: answered, steer: async () => {}, interrupt: async () => {}, stop() { throw new Error('stop failed'); } }) } });
     mock.module('./src/entra.ts', { namedExports: { ...entra, confirm: async () => {} } });
     const { kick } = await import('./src/waker.ts');

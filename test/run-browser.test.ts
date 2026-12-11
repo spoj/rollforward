@@ -30,7 +30,7 @@ import { changes, initSystem, rfDir, saveTree, tree, writeJson } from '../src/sy
 // headers it was given and the sessions it closed, lists those in `listed`, and answers a browser's state as `back` says and its
 // tab as `shown` does, and its request log as `requested`.
 const state = (value: string, domain = '.example.com') => ({ cookies: [{ name: 'sid', value, domain, path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [] });
-let page = Buffer.from('page 1'), back: unknown = { cookies: [], origins: [] }, listed: string[] = [], shown = { url: '', password: false };
+let page = Buffer.from('page 1'), back: unknown = { cookies: [], origins: [] }, listed: string[] = [], shown = { url: '', password: false }, pageHandler: (() => { url: string; password: boolean }) | undefined;
 const plain = [{ method: 'GET', url: 'https://crm.example.com/', status: 200 }];
 let requested: object[] = plain, closeGate: Promise<void> | undefined;
 const states: unknown[] = [], headers: unknown[] = [], deleted: string[] = [], starts: string[] = [], publics: boolean[] = [];
@@ -115,7 +115,7 @@ const service = createServer(async (req, res) => {
     return res.writeHead(200).end(JSON.stringify(Object.fromEntries(hosts.map(h => [h, blocked[h] ?? false]))));
   }
   if (path === '/sessions') return res.writeHead(200).end(JSON.stringify(listed.map(id => ({ id }))));
-  if (path === '/sessions/b9/page') return res.writeHead(200).end(JSON.stringify(shown));
+  if (path === '/sessions/b9/page') return res.writeHead(200).end(JSON.stringify(pageHandler ? pageHandler() : shown));
   if (path.startsWith('/sessions/') && path.endsWith('/log')) {
     if (u.searchParams.has('after')) {
       const after = Number(u.searchParams.get('after') ?? '0');
@@ -611,7 +611,7 @@ test("a person granted keepalive who keeps their login to a website alive, as th
   const turns = () => starts.filter(s => s.startsWith('https://pa.example.com/app/ ')).length;
   [starts.length, states.length, back, shown] = [0, 0, state('kept alive'), { url: 'https://pa.example.com/app/Home', password: false }];
   await keepAlive(at(7, 3));
-  assert.deepEqual([starts, states], [['https://pa.example.com/app/ pa.example.com'], [state('signed in')]], "the page's host alone, in alice's browser alone, on a Saturday at 3:00");
+  assert.deepEqual([starts, states], [['https://pa.example.com/app/ pa.example.com,sso.example.com'], [state('signed in')]], "the site's allowed hosts (including SSO), in alice's browser alone, on a Saturday at 3:00");
   assert.deepEqual(JSON.parse(secret(alice, 'web:pa')), state('kept alive'));
   await keepAlive(at(7, 3, 7));
   assert.equal(turns(), 1, 'every 8 minutes, as the website says');
@@ -635,7 +635,90 @@ test("a person granted keepalive who keeps their login to a website alive, as th
   saveLogin(bob, { ...website('crm', 'CRM'), keepalive: new Date(2026, 10, 12).toISOString() }, JSON.stringify(state('crm')));
   [starts.length, shown] = [0, { url: 'https://crm.example.com/#/home', password: false }];
   for (const m of [0, 9, 10]) await keepAlive(at(10, 12, m));
-  assert.deepEqual(starts, ['https://crm.example.com/#/home crm.example.com', 'https://crm.example.com/#/home crm.example.com'], 'its address, every 10 minutes, where the website gives no page or how often');
+  assert.deepEqual(starts, ['https://crm.example.com/#/home crm.example.com,cdn.example.com', 'https://crm.example.com/#/home crm.example.com,cdn.example.com'], 'its address and allowed hosts, every 10 minutes, where the website gives no page or how often');
+});
+
+test('keepAlive preserves site hosts/packs for silent SSO redirects, settles back to target origin, and still expires stuck/password/unallowed redirects', async () => {
+  const prevSettle = process.env.RF_KEEPALIVE_SETTLE_MS, prevPoll = process.env.RF_KEEPALIVE_POLL_MS;
+  process.env.RF_KEEPALIVE_SETTLE_MS = '300';
+  process.env.RF_KEEPALIVE_POLL_MS = '25';
+  const origPage = shown;
+  const origHandler = pageHandler;
+  try {
+    const uOk = 'sso-ok@demo.test', uStuck = 'sso-stuck@demo.test', uPass = 'sso-pass@demo.test', uOther = 'sso-other@demo.test';
+    const until = new Date(2026, 11, 20).toISOString();
+    writeJson('users.json', { [alice]: { role: 'admin' }, [uOk]: { role: 'user' }, [uStuck]: { role: 'user' }, [uPass]: { role: 'user' }, [uOther]: { role: 'user' } });
+    writeJson('capabilities.json', { keepalive: [uOk, uStuck, uPass, uOther] });
+    writeJson('grants.json', {
+      ...everyone,
+      ...Object.fromEntries([uOk, uStuck, uPass, uOther].map(p => [`${p} ssoapp`, { workspace: 'w', person: p, site: 'ssoapp', reason: 'tests', at: '', state: 'approved' }])),
+    });
+    sites({ ssoapp: { url: 'https://app.example.com/home', hosts: ['login.microsoftonline.com'], writeback: true, keepalive: '/home', every: 10 } });
+    for (const u of [uOk, uStuck, uPass, uOther]) {
+      saveLogin(u, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify(state(`init-${u}`)));
+    }
+    const baseT = new Date(2026, 11, 10, 12, 0);
+
+    // 1. Silent SSO bounce: 2 polls on login.microsoftonline.com (password:false), then settles back on app.example.com/home -> healthy & refreshed!
+    let polls = 0;
+    [starts.length, back] = [0, state('sso-refreshed')];
+    shown = { url: 'https://app.example.com/home', password: false };
+    pageHandler = () => {
+      polls++;
+      return polls <= 2
+        ? { url: 'https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize', password: false }
+        : { url: 'https://app.example.com/home', password: false };
+    };
+    saveLogin(uStuck, { ...website('ssoapp', 'SSO App') }, JSON.stringify(state('pause')));
+    saveLogin(uPass, { ...website('ssoapp', 'SSO App') }, JSON.stringify(state('pause')));
+    saveLogin(uOther, { ...website('ssoapp', 'SSO App') }, JSON.stringify(state('pause')));
+    await keepAlive(baseT);
+    assert.equal(polls, 3, 'polled until silent SSO redirect settled back to target origin');
+    assert.deepEqual(starts, ['https://app.example.com/home app.example.com,login.microsoftonline.com']);
+    assert.equal(logins(uOk).find(l => l.id === 'web:ssoapp')!.expired, undefined, 'settled silent SSO keeps login healthy');
+    assert.deepEqual(JSON.parse(secret(uOk, 'web:ssoapp')), state('sso-refreshed'));
+
+    // 2. Stuck on allowed SSO host past settle deadline (e.g., interactive account picker without password box yet) -> expires & keeps old state
+    saveLogin(uStuck, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify(state('prior-stuck')));
+    polls = 0;
+    back = state('signed-out');
+    pageHandler = () => {
+      polls++;
+      return { url: 'https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize?prompt=select_account', password: false };
+    };
+    await keepAlive(new Date(baseT.getTime() + 60_000));
+    assert.ok(polls >= 2, `waited across settle polls (saw ${polls})`);
+    assert.equal(logins(uStuck).find(l => l.id === 'web:ssoapp')!.expired, true, 'stuck SSO page expires login');
+    assert.deepEqual(JSON.parse(secret(uStuck, 'web:ssoapp')), state('prior-stuck'), 'expired login preserves prior state');
+
+    // 3. Password prompt on SSO host -> breaks immediately on first poll and expires login
+    saveLogin(uPass, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify(state('prior-pass')));
+    polls = 0;
+    pageHandler = () => {
+      polls++;
+      return { url: 'https://login.microsoftonline.com/tenant/login', password: true };
+    };
+    await keepAlive(new Date(baseT.getTime() + 120_000));
+    assert.equal(polls, 1, 'password prompt breaks immediately without waiting for settle deadline');
+    assert.equal(logins(uPass).find(l => l.id === 'web:ssoapp')!.expired, true);
+
+    // 4. Redirect to unallowed external host -> breaks immediately on first poll without waiting for settle deadline
+    saveLogin(uOther, { ...website('ssoapp', 'SSO App'), keepalive: until }, JSON.stringify(state('prior-other')));
+    polls = 0;
+    pageHandler = () => {
+      polls++;
+      return { url: 'https://unlisted.example.org/login', password: false };
+    };
+    await keepAlive(new Date(baseT.getTime() + 180_000));
+    assert.equal(polls, 1, 'unallowed host breaks immediately without polling');
+    assert.equal(logins(uOther).find(l => l.id === 'web:ssoapp')!.expired, true);
+  } finally {
+    writeJson('grants.json', everyone);
+    pageHandler = origHandler;
+    shown = origPage;
+    if (prevSettle === undefined) delete process.env.RF_KEEPALIVE_SETTLE_MS; else process.env.RF_KEEPALIVE_SETTLE_MS = prevSettle;
+    if (prevPoll === undefined) delete process.env.RF_KEEPALIVE_POLL_MS; else process.env.RF_KEEPALIVE_POLL_MS = prevPoll;
+  }
 });
 
 test("saving a sign-in keeps its login alive until a time within the next 7 days, if given, and a sign-in without one no longer", async () => {

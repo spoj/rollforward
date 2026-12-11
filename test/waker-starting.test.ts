@@ -38,7 +38,7 @@ for (const action of ['remove', 'lease', 'lease-calls']) for (const result of ['
       inst.append(alice, 'comment', { text: 'Work.' });
       kick(inst);
       await starting.promise;
-      const a = active.get('s'), index = root + '/.rf/runs/' + a.token;
+      const a = active.get(inst.id), index = root + '/.rf/runs/' + a.token;
       assert.equal(a.run, undefined);
       assert.ok(a.ready && existsSync(index));
       drain();
@@ -126,7 +126,7 @@ for (const phase of ['startup', 'prompt']) test(`shutdown sends no new work afte
       inst.append(alice, 'comment', { text: 'Work.' });
       kick(inst);
       await starting.promise;
-      const a = active.get('s'), index = root + '/.rf/runs/' + a.token;
+      const a = active.get(inst.id), index = root + '/.rf/runs/' + a.token;
       if (phase === 'prompt') { startup.resolve(run); await turning.promise; }
       stop();
       inst.append(alice, 'comment', { text: 'A late instruction.' });
@@ -218,12 +218,12 @@ test('a run already in active is not double-counted in starting when startWaitin
       i3.append(alice, 'comment', { text: 'go3' });
       kick(i3);
       await new Promise(r => setTimeout(r, 1700));
-      assert.equal(active.has('s3'), false);
+      assert.equal(active.has(i3.id), false);
 
       // Finish i2: i3 must immediately take the second slot even though i1 is still awaiting startRun!
       gates.get(i2.id).settled.resolve({ aborted: false });
       await gates.get(i3.id).started.promise;
-      assert.equal(active.get('s3')?.inst.id, i3.id, 'queued waiting run immediately takes freed slot');
+      assert.equal(active.get(i3.id)?.inst.id, i3.id, 'queued waiting run immediately takes freed slot');
 
       // Part 2: startRun rejecting after loggedRun=true calls finishRun() inside begin(), freeing the slot for a queued run.
       const s4 = 's4', s5 = 's5';
@@ -251,12 +251,12 @@ test('a run already in active is not double-counted in starting when startWaitin
       i5.append(alice, 'comment', { text: 'go5' });
       kick(i5);
       await new Promise(r => setTimeout(r, 1700));
-      assert.equal(active.has(s5), false);
+      assert.equal(active.has(i5.id), false);
 
       // Rejecting i4's startRun triggers catch (loggedRun=true) -> finishRun() inside begin().
       gates.get(i4.id).startup.reject(new Error('synthetic startRun failure'));
       await gates.get(i5.id).started.promise;
-      assert.equal(active.get(s5)?.inst.id, i5.id, 'startRun failure inside begin() immediately frees slot for waiting run');
+      assert.equal(active.get(i5.id)?.inst.id, i5.id, 'startRun failure inside begin() immediately frees slot for waiting run');
       assert.match(i4.log.findLast(e => e.op === 'done')?.error ?? '', /synthetic startRun failure/);
 
       gates.get(i5.id).settled.resolve({ aborted: false });

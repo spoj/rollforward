@@ -400,7 +400,7 @@ test('mounting guard: isMounting is true only during pre-spawn mount setup, bloc
       assert.equal(res.status, 200);
       assert.deepEqual(res.body, { ok: true, label: 'After-Mount' });
       assert.equal(isMounting('s1'), false, 'isMounting is false once run is active');
-      assert.ok(active.has('s1'), 'run is still active when rename succeeded');
+      assert.ok(active.has(inst.id), 'run is still active when rename succeeded');
       assert.equal(inst.label, 'After-Mount');
 
       releaseTurn.resolve();

@@ -64,7 +64,7 @@ for (const action of ['signoff', 'close']) for (const change of ['token', 'sessi
         const ask = inst.append('agent', 'comment', { text: 'Approve the result?', thread: 'c2', ask: 'proposal', run: 1 });
         target = inst.id;
         const hold = Promise.withResolvers(), prior = git.commit(inst.id, git.AGENT, 'prior', hold.promise);
-        if (change === 'initial-run') active.set('s', { inst, workspace: 'w', view: { series: {} } });
+        if (change === 'initial-run') active.set(inst.id, { inst, workspace: 'w', view: { series: {} } });
         if (change === 'initial-owner') ownSeries('s', admin);
         armed = true;
         const response = fetch(base + '/api/instances/' + inst.id + '/' + action, {
@@ -110,7 +110,7 @@ for (const action of ['signoff', 'close']) for (const change of ['token', 'sessi
           expected = action === 'signoff' ? 409 : 403;
         }
         if (change === 'run') {
-          active.set('s', { inst, workspace: 'w', view: { series: {} } });
+          active.set(inst.id, { inst, workspace: 'w', view: { series: {} } });
           expected = 409;
         }
         if (change === 'unchanged') expected = 200;

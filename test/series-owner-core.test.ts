@@ -224,7 +224,7 @@ test('confirm ABA cannot authorize a delayed start, and retirement blocks replac
     inst.append(alice, 'comment', { text: 'New act' }); kick(inst);
     await new Promise(ok => setTimeout(ok, 1700));
     assert.equal(starts, 1);
-    const old = active.get('s'), record = inst.log.find(e => e.op === 'run');
+    const old = active.get(inst.id), record = inst.log.find(e => e.op === 'run');
     saveSeriesSettings(inst.series(), { version: 1, owner: alice, epoch: 3, since: '', consent: { by: alice, at: '', workspace: 'w', logins: ['m365:x'], autonomous: true } });
     const continuation = setWake(inst.id, { at: '2099-01-01', from: 'W/S/First', inst: inst.id });
     assert.equal(continuation.request, false, 'same-series live run sets an owner-side schedule resolved at fire time');

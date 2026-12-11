@@ -47,11 +47,11 @@ const ops = (i: Instance) => i.log.map(e => e.op);
 const settle = () => new Promise(r => setTimeout(r, 2000));
 function setRunWake(target: string, wake: Parameters<typeof setWake>[1] & { inst: string }) {
   const source = instance(wake.inst), lease = authority(source);
-  assert.equal(active.has(source.seriesId), false);
+  assert.equal(active.has(source.id), false);
   const a = { inst: source, n: 1, runner: lease.owner, authority: lease, token: source.id, workspace: lease.workspace, view: view(source) } as Active;
-  active.set(source.seriesId, a); byToken.set(a.token, a);
+  active.set(source.id, a); byToken.set(a.token, a);
   try { return setWake(target, wake); }
-  finally { active.delete(source.seriesId); byToken.delete(a.token); }
+  finally { active.delete(source.id); byToken.delete(a.token); }
 }
 startWaking();
 
@@ -571,7 +571,7 @@ test('deletion records its tombstone before waiting for a starting sandbox, and 
   let cdpOpen = true;
   const a = { inst: own, n: 1, authority: authority(own), workspace: 'w', token: 'deleting-start', view: view(own), ready: ready.promise, process: '', cost: 0, estimated: false, runner: alice, seen: 0, delivered: 0, done: false, browsers: { cut: () => { cdpOpen = false; }, end: () => browsers.promise } } as Active;
   own.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(own) });
-  active.set(own.seriesId, a);
+  active.set(own.id, a);
   byToken.set(a.token, a);
   let done = false, readDone = false;
   const removing = remove(own, alice, () => ({ cost: 0, runs: [] })).then(() => { done = true; });
@@ -636,7 +636,7 @@ test("a run's first message includes its series' chronological notes tail, each 
 test("a note reaches a run going at once, though it starts none: another person's comment, and a note left on its series (never self-steering own notes)", async () => {
   const { addNote } = await import('../src/messages.ts'), going = make('s8', 'going'), steered: string[] = [];
   const a = { inst: going, n: 1, authority: authority(going), runner: alice, workspace: 'w', view: view(going), sent: going.log.at(-1)!.seq, noted: 0, texts: new Map(), run: { steer: async (t: string) => void steered.push(t) } } as unknown as Active;
-  active.set('s8', a);
+  active.set(going.id, a);
   going.append('bob@demo.test', 'comment', { thread: 'c9', text: 'the rate moved' });
   kick(going);
   addNote(join(tmp, 'series', 's8'), alice, 'note', { text: 'from now on, weekly' });
@@ -649,7 +649,7 @@ test("a note reaches a run going at once, though it starts none: another person'
   assert.equal(a.noted, 2, 'a.noted advances past own-run note');
   for (let i = 0; i < 25; i++) addNote(join(tmp, 'series', 's8'), alice, 'note', { text: `burst ${i + 1}` });
   noted('s8');
-  active.delete('s8');
+  active.delete(going.id);
   assert.equal(steered.length, 3);
   assert.match(steered[0], /"by":"bob@demo\.test","op":"comment".*"note":true/);
   assert.match(steered[1], /New series notes: n\d+, from .+ "from now on, weekly"\. New log entries:\n$/);
@@ -681,7 +681,7 @@ test('folders deeper than PATH_MAX in .pylib and working/ neither wedge active n
     inst.append(alice, 'comment', { thread: 'c2', text: 'Run' });
     kick(inst);
     await settle();
-    assert.equal(active.has('s2'), false);
+    assert.equal(active.has(inst.id), false);
     assert.ok(inst.log.some(e => e.op === 'run'));
     assert.equal(existsSync(join(lib, 'usercustomize')), false);
     await remove(inst, alice, () => ({ cost: 0, runs: [] }));
@@ -708,16 +708,15 @@ test('deleting a starting run or bailing out of begin() on an expired login neve
   const ready = Promise.withResolvers<Run>();
   const a1 = { inst: oct1, n: 1, authority: authority(oct1), workspace: 'w', runner: alice, token: 'tok-s10', view: view(oct1), ready: ready.promise, process: '', cost: 0, estimated: false, seen: 0, delivered: 0, done: false } as Active;
   oct1.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(oct1), upto: 1 });
-  active.set('s10', a1);
+  active.set(oct1.id, a1);
   byToken.set(a1.token, a1);
   nov1.append(alice, 'comment', { thread: 'c2', text: 'Run November now.' });
   kick(nov1);
-  await settle();
   const deleting = remove(oct1, alice, () => ({ cost: 0, runs: [] }));
   ready.resolve({ stop: async () => {} } as Run);
   await deleting;
   await settle();
-  assert.ok(nov1.log.some(e => e.op === 'run'), 'deleting starting October still starts waiting November');
+  assert.ok(nov1.log.some(e => e.op === 'run'), 'deleting starting October still lets November run');
 
   const { interruptRun } = await import('../src/waker.ts');
   const z2 = createInstance('s11', '2026-09', bob), oct2 = createInstance('s11', '2026-10', alice), nov2 = createInstance('s11', '2026-11', bob);
@@ -727,13 +726,8 @@ test('deleting a starting run or bailing out of begin() on an expired login neve
     sent: 1, noted: 0, seen: 1, delivered: 1, texts: new Map(), done: false, cost: 0, estimated: false, hosts: new Set(), links: new Map(), process: '',
   } as Active;
   z2.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(z2), upto: 1 });
-  active.set('s11', a2);
+  active.set(z2.id, a2);
   byToken.set(a2.token, a2);
-  oct2.append(alice, 'comment', { thread: 'c2', text: 'Update October.' });
-  nov2.append(alice, 'comment', { thread: 'c2', text: 'Run November.' });
-  kick(oct2);
-  kick(nov2);
-  await settle();
   const fetch = globalThis.fetch;
   let refused = false;
   const mocked = t.mock.method(globalThis, 'fetch', async (input, init) => {
@@ -744,11 +738,15 @@ test('deleting a starting run or bailing out of begin() on an expired login neve
     return fetch(input, init);
   });
   try {
+    oct2.append(alice, 'comment', { thread: 'c2', text: 'Update October.' });
+    nov2.append(alice, 'comment', { thread: 'c2', text: 'Run November.' });
+    kick(oct2);
+    kick(nov2);
     z2.append(alice, 'interrupt');
     await interruptRun(a2);
     await settle();
     assert.equal(oct2.log.findLast(e => e.op === 'expired')?.runner, alice);
-    assert.ok(nov2.log.some(e => e.op === 'run'), 'October bailing out on expired Entra still starts waiting November');
+    assert.ok(nov2.log.some(e => e.op === 'run'), 'October bailing out on expired Entra still lets November run');
   } finally {
     mocked.mock.restore();
     keepSignIn(alice, entra.refresh(alice));
@@ -777,7 +775,7 @@ test('a cut run aborts and drains in-flight proxy calls before done, and done.es
       sent: 1, noted: 0, seen: 1, delivered: 1, texts: new Map(), done: false, cost: 0, estimated: false, hosts: new Set(), links: new Map(), process: '',
     };
     inst.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(inst) });
-    active.set('s2', a);
+    active.set(inst.id, a);
     byToken.set(a.token, a);
 
     let gotFirst!: () => void;
@@ -984,7 +982,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   const ownerSched = setWake('sstrict', { at: future1, label: '2026-11', from: alice, text: 'owner schedule' });
   const fakeTok = 'tok-sibling-test';
   const fakeRun = { inst: src, n: 1, runner: alice, authority: lease, workspace: 'w', token: fakeTok, cost: 0, sent: 0, noted: 0, seen: 0, process: '', texts: new Map(), view: view(src) } as unknown as Parameters<typeof active.set>[1];
-  active.set('sstrict', fakeRun);
+  active.set(src.id, fakeRun);
   byToken.set(fakeTok, fakeRun);
   let sibSched!: ReturnType<typeof setWake>;
   try {
@@ -992,7 +990,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
     assert.notEqual(sibSched.id, ownerSched.id, 'label-targeted sibling wake does not overwrite owner schedule');
     assert.equal(wakes().pending[ownerSched.id]?.text, 'owner schedule');
   } finally {
-    active.delete('sstrict');
+    active.delete(src.id);
     byToken.delete(fakeTok);
   }
 
@@ -1022,18 +1020,18 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
     sent: sib.log.length, noted: 0, texts: new Map(), view: { names: {} },
     run: { steer: async (t: string) => { steered.push(t); } },
   } as unknown as Parameters<typeof active.set>[1];
-  active.set('sstrict', activeRun);
+  active.set(sib.id, activeRun);
   try {
     sib.append(alice, 'comment', { thread: `c${sib.log.length + 1}`, text: 'Quiet steer while active', quiet: true, authorityOwner: alice, authorityEpoch: lease.epoch });
     kick(sib, true);
     assert.equal(steered.length, 1, 'kick(inst, true) steers an already-running agent with quiet entries');
     assert.match(steered[0], /Quiet steer while active/);
   } finally {
-    active.delete('sstrict');
+    active.delete(sib.id);
   }
   wakeWith(sib, [{ from: alice, text: 'Quiet idle', quiet: true }]);
   kick(sib, true);
-  assert.equal(active.has('sstrict'), false, 'kick(inst, true) never starts a run when idle');
+  assert.equal(active.has(sib.id), false, 'kick(inst, true) never starts a run when idle');
 
   // 5. Future vacant-label schedule from a run never overwrites human owner's pending schedule; weekly schedule with dated label demotes sibling occurrence #1 and executes vacant occurrence #2!
   saveTree({ ...tree(), series: { ...tree().series, sweekly: { name: 'WeeklyStrict', workspace: 'w' } } });
@@ -1045,7 +1043,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
   const ownerFuture = setWake('sweekly', { at: future1, label: '2027-01-15', from: alice, text: 'owner future' });
   const fakeTok2 = 'tok-sibling-test-2';
   const fakeRun2 = { inst: wSrc, n: 2, runner: alice, authority: wLease, workspace: 'w', token: fakeTok2, cost: 0, sent: 0, noted: 0, seen: 0, process: '', texts: new Map(), view: view(wSrc) } as unknown as Parameters<typeof active.set>[1];
-  active.set('sweekly', fakeRun2);
+  active.set(wSrc.id, fakeRun2);
   byToken.set(fakeTok2, fakeRun2);
   try {
     const runFuture = setWake('sweekly', { at: future2, label: '2027-01-15', from: 'Acme/WeeklyStrict/2026-11-27', inst: wSrc.id, text: 'run future' });
@@ -1061,7 +1059,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
     assert.equal(wakes().pending[weeklyRun.id]?.request, false, 'advanced weekly occurrence keeps request:false');
     assert.equal(wakes().pending[weeklyRun.id]?.label, '2026-11-29', 'weekly label advanced to next vacant dated period');
     // Release fake active run so occurrence #2 actually executes its new period run!
-    active.delete('sweekly');
+    active.delete(wSrc.id);
     byToken.delete(fakeTok2);
     const wWk2 = readJson<ReturnType<typeof wakes>>('wakes.json', { pending: {}, fired: {}, requests: {} });
     wWk2.pending[weeklyRun.id].at = past;
@@ -1073,7 +1071,7 @@ test('strict sibling-wake hardening: label-targeted wakes preserve owner schedul
     await settle();
     assert.ok(instance(createdNext!.id).log.some(e => e.op === 'run'), 'occurrence #2 actually starts and executes its new period run');
   } finally {
-    active.delete('sweekly');
+    active.delete(wSrc.id);
     byToken.delete(fakeTok2);
   }
 

@@ -4547,12 +4547,21 @@ export class Browsers {
 // `every` minutes a person's website gives, 10 unless it gives one, such as 8 for a site that ends sessions left idle after 12,
 // the server loads its keepalive page, or else its address, in their login's browser, while they keep a live login there alive and
 // may still use the website, unless an active run of theirs holds that browser (an idle run browser with no open connections hands
-// off immediately); where the website writes its state back, the turn holds it, so a run that connects meanwhile waits. The browser reaches only that page's host, so a sign-in elsewhere, as single sign-on would
-// make one, never stretches a session past what the site allows: a page asking for a password, or one elsewhere, means the login
-// expired, as rf expired says and the server's output does, and else the browser's state is the login. Turns run side by side, at
+// off immediately); where the website writes its state back, the turn holds it, so a run that connects meanwhile waits. The browser
+// keeps the website's allowed hosts and packs (under deployment ceiling/disallow rules) and polls briefly for silent SSO redirects
+// to settle back onto the target origin; a page asking for a password, a sign-out page, or one that remains elsewhere means the
+// login expired, as rf expired says and the server's output does, and else the browser's state is the login. Turns run side by side, at
 // most KEEPALIVE_TURNS at once, whichever sweep started them, so a round of slow pages takes minutes, not a site's idle timeout; a
 // sweep doesn't wait for another's turns. A turn that fails comes again KEEPALIVE_RETRY_MS later, or `every` if sooner, not a round.
 const KEEPALIVE_TURNS = 8, KEEPALIVE_RETRY_MS = 2 * 60_000;
+const keepaliveSettleMs = () => {
+  const n = Number(process.env.RF_KEEPALIVE_SETTLE_MS ?? 15_000);
+  return Number.isFinite(n) && n >= 0 ? n : 15_000;
+};
+const keepalivePollMs = () => {
+  const n = Number(process.env.RF_KEEPALIVE_POLL_MS ?? 500);
+  return Number.isFinite(n) && n >= 1 ? n : 500;
+};
 const nextTurn = new Map<string, number>();
 type ActiveKeepAlive = {
   email: string;
@@ -4560,6 +4569,7 @@ type ActiveKeepAlive = {
   catalogId: string;
   sessionId?: string;
   cancelled: boolean;
+  wake?: () => void;
   closing?: Promise<void>;
   current: () => boolean;
 };
@@ -4579,6 +4589,7 @@ export async function cancelUnpermittedKeepAlives(filter?: { email?: string; sit
     if (!matchesFilter) continue;
     if (!ka.current()) {
       ka.cancelled = true;
+      ka.wake?.();
       if (ka.sessionId && !ka.closing) {
         const sid = ka.sessionId;
         ka.closing = close(sid).then(() => {}, () => {});
@@ -4648,12 +4659,13 @@ export async function keepAlive(now?: Date) {
           console.error(`keeping ${email}'s login to ${site} alive: skipped sign-out URL ${redactAuditTarget(page.href)}`);
           return;
         }
-        const kaSite = { ...w, url: page.href, packs: [], hosts: [], readOnlyHosts: [] };
+        const kaSite = { ...w, url: page.href };
+        const kaAllowed = allowedHosts(kaSite);
         const kaCeilingRev = ceilingRev();
         const kaDisallow = Object.freeze([...disallowedView()]);
         const hardEx = except();
         const rawSealed = JSON.parse(secret(email, login.id));
-        const kaState = trimBrowserState(rawSealed, allowedHosts(w), hardEx, kaDisallow);
+        const kaState = trimBrowserState(rawSealed, kaAllowed, hardEx, kaDisallow);
         const turnNowSec = nowMs() / 1000;
         const fullSiteSealed = trimBrowserState(rawSealed, effectiveSiteHosts(w), [], []);
         const loadedUsable = hasUsableBrowserState(kaState, turnNowSec);
@@ -4665,9 +4677,28 @@ export async function keepAlive(now?: Date) {
         ka.sessionId = id;
         let shown: { url: string; password: boolean } | undefined, state: unknown, closeLog: Entry[] = [];
         try {
-          if (ka.cancelled || !current()) return;
-          shown = await browserJson('GET', `/sessions/${id}/page`);
+          const settleDeadline = Date.now() + keepaliveSettleMs();
+          const pollMs = keepalivePollMs();
+          for (;;) {
+            if (ka.cancelled || !current()) return;
+            shown = await browserJson('GET', `/sessions/${id}/page`);
+            if (ka.cancelled || !shown || !current()) return;
+            const curUrl = URL.parse(shown.url);
+            if (shown.password || !curUrl || curUrl.origin === page.origin) break;
+            const onAllowedHost = matchesAnyHost(kaAllowed, curUrl.hostname)
+              && !isDisallowedHost(kaDisallow, curUrl.hostname)
+              && !isLogoutUrl(shown.url);
+            if (!onAllowedHost) break;
+            const remain = settleDeadline - Date.now();
+            if (remain <= 0) break;
+            await new Promise<void>(ok => {
+              const t = setTimeout(() => { ka!.wake = undefined; ok(); }, Math.min(pollMs, remain));
+              t.unref();
+              ka!.wake = () => { clearTimeout(t); ka!.wake = undefined; ok(); };
+            });
+          }
         } finally {
+          ka.wake = undefined;
           if (ka.closing) {
             await ka.closing;
             state = null;

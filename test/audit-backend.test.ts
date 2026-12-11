@@ -196,7 +196,7 @@ test('Findings 3 & 5: fire() keeps recurring series wake when deadlineTarget clo
     const instB = createInstance('sSib', 'Period-B', alice);
     const leaseA = authority(instA);
     const fakeActiveA = { inst: instA, n: 1, runner: leaseA.owner, authority: leaseA, token: 'tok-sib-a', workspace: leaseA.workspace, view: view(instA) } as any;
-    active.set('sSib', fakeActiveA);
+    active.set(instA.id, fakeActiveA);
     byToken.set('tok-sib-a', fakeActiveA);
     // Agent on instA schedules recurring wake targeting sibling instB
     const sibWake = setWake(instB.id, {
@@ -206,13 +206,13 @@ test('Findings 3 & 5: fire() keeps recurring series wake when deadlineTarget clo
       days: ['mon', 'tue', 'wed', 'thu', 'fri'],
       text: 'Unapproved sibling wake',
     });
-    active.delete('sSib');
+    active.delete(instA.id);
     byToken.delete('tok-sib-a');
 
     // Agent on instB schedules recurring wake targeting its own instB
     const leaseB = authority(instB);
     const fakeActiveB = { inst: instB, n: 1, runner: leaseB.owner, authority: leaseB, token: 'tok-sib-b', workspace: leaseB.workspace, view: view(instB) } as any;
-    active.set('sSib', fakeActiveB);
+    active.set(instB.id, fakeActiveB);
     byToken.set('tok-sib-b', fakeActiveB);
     const ownWake = setWake(instB.id, {
       at: '2030-01-07T03:00:00.000Z',
@@ -221,7 +221,7 @@ test('Findings 3 & 5: fire() keeps recurring series wake when deadlineTarget clo
       days: ['mon', 'tue', 'wed', 'thu', 'fri'],
       text: 'Own-instance agent wake',
     });
-    active.delete('sSib');
+    active.delete(instB.id);
     byToken.delete('tok-sib-b');
 
     // Human owner recurring wake on instB
@@ -854,7 +854,7 @@ test('Findings 2, 6 (disabled-owner null-guard), 7 (remove awaits waitForMount):
         sent: 0, noted: 0, seen: 0, delivered: 0, texts: new Map(), cost: 0, estimated: false,
         hosts: new Map(), links: new Map(), process: '',
       };
-      active.set('sRun', runObj);
+      active.set(instA.id, runObj);
       byToken.set(tok, runObj);
       const sock = join(root, 'run.sock');
       listenRun(sock, tok);
@@ -915,7 +915,7 @@ test('Findings 2, 6 (disabled-owner null-guard), 7 (remove awaits waitForMount):
       runObj.authority = lease;
 
       // ---- Finding 6: Disabled owner null-guard in PATCH wake-check (must return 403, never 500 TypeError) ----
-      active.delete('sRun'); // keep token live in byToken to exercise server PATCH check directly before cut
+      active.delete(instA.id); // keep token live in byToken to exercise server PATCH check directly before cut
       upsertUser(alice, { disabled: true });
       const disRes = await agentCall('PATCH', '/api/wakes/wOwn', { check: 'working/c.py' });
       assert.equal(disRes.status, 403, 'disabled owner must return 403 (not 500 null deref)');

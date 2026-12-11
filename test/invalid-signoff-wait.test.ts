@@ -167,7 +167,7 @@ test('invalid signoff cannot delay Interrupt revocation when confirmation starts
       await Promise.race([invalid, entered.promise]);
       confirmation.resolve();
       await turned.promise;
-      const a = active.get('s');
+      const a = active.get(inst.id);
       assert.ok(byToken.has(a.token));
       const interrupting = fetch(base + path + '/interrupt', { method: 'POST', headers: { cookie: ac }, body: '{}' });
       await Promise.race([interrupted.promise, new Promise((_, fail) => setTimeout(() => fail(new Error('Interrupt did not revoke before unrelated Git finished')), 2000))]);
@@ -245,7 +245,7 @@ test('quiet dismiss never steers an active run and serializes cleanly against co
       inst.append(admin, 'comment', { thread: 'c3', text: 'Start run' });
       kick(inst);
       await turned.promise;
-      assert.ok(active.get('s')?.inst === inst, 'run is active');
+      assert.ok(active.get(inst.id)?.inst === inst, 'run is active');
 
       // Dismiss during active run succeeds 200 immediately and NEVER calls steer() — even if flush(a) fires via noted()!
       const dRes = await fetch(base + '/api/messages', {
@@ -258,8 +258,8 @@ test('quiet dismiss never steers an active run and serializes cleanly against co
 
       // End run, then race signoff vs dismiss on the SAME proposal under inOrder: exactly one wins 200, the other gets 409!
       finishTurn.resolve({ cost: 0, estimated: false });
-      for (let i = 0; i < 40 && active.get('s'); i++) await new Promise(r => setTimeout(r, 50));
-      assert.equal(active.get('s'), undefined);
+      for (let i = 0; i < 40 && active.get(inst.id); i++) await new Promise(r => setTimeout(r, 50));
+      assert.equal(active.get(inst.id), undefined);
       const propSeq = inst.log.length + 1;
       const prop = inst.append('agent', 'comment', { thread: 'c' + propSeq, text: 'Approve concurrent?', ask: 'proposal', run: 1, authorityOwner: admin, authorityEpoch: 1 });
       writeFileSync(inst.dir + '/working/out.txt', 'ok');

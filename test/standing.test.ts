@@ -63,9 +63,9 @@ for (const autonomous of [false, true]) describe(`standing with autonomous conse
   test('owner immediate wakes need no autonomy; own-instance agent wakes do and sibling agent wakes wait on owner', async () => {
     const i = make(autonomous), lease = authority(i);
     const a = { inst: i, n: 1, runner: alice, authority: lease, token: i.id, workspace: 'w', view: view(i) } as import('../src/waker.ts').Active;
-    active.set(i.seriesId, a); byToken.set(a.token, a);
+    active.set(i.id, a); byToken.set(a.token, a);
     setWake(i.id, { at: new Date().toISOString(), from: 'Acme/Series/Period', inst: i.id, text: 'the file is due' });
-    active.delete(i.seriesId); byToken.delete(a.token);
+    active.delete(i.id); byToken.delete(a.token);
     fire();
     if (autonomous) assert.deepEqual(standing(i, i.log.findLast(e => e.op === 'wake')!), { word: 'runner', starts: true });
     else assert.ok(Object.values(wakes().requests).some(r => r.target === i.id));
@@ -73,9 +73,9 @@ for (const autonomous of [false, true]) describe(`standing with autonomous conse
     // Sibling-instance agent wake always becomes a pending owner request even when autonomous is true.
     const j = make(autonomous), sibling = createInstance(j.seriesId, 'sibling', bob), sLease = authority(sibling);
     const sa = { inst: sibling, n: 1, runner: alice, authority: sLease, token: sibling.id, workspace: 'w', view: view(sibling) } as import('../src/waker.ts').Active;
-    active.set(j.seriesId, sa); byToken.set(sa.token, sa);
+    active.set(sibling.id, sa); byToken.set(sa.token, sa);
     setWake(j.id, { at: new Date().toISOString(), from: 'Acme/Series/sibling', inst: sibling.id, text: 'wake sibling' });
-    active.delete(j.seriesId); byToken.delete(sa.token);
+    active.delete(sibling.id); byToken.delete(sa.token);
     fire();
     assert.ok(Object.values(wakes().requests).some(r => r.target === j.id));
     assert.equal(await started(j), false);
