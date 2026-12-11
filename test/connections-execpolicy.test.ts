@@ -318,6 +318,8 @@ test('enforce mode blocks Stage-1 transport invariants with ruleId+decisionId & 
     assert.equal(lastWriteLength, bigPdf.length, 'upstream received exact 300 KiB PDF length');
     assert.equal(lastWriteBody, bigPdf, 'upstream received exact 300 KiB PDF bytes');
     const pdfCall = entries.findLast(e => e.op === 'call' && e.name === 'erp')!;
+    assert.equal(typeof pdfCall.startedAt, 'string', 'op:call records startedAt ISO timestamp');
+    assert.ok(Date.parse(pdfCall.startedAt as string) <= Date.parse(pdfCall.at as string), 'call startedAt precedes or equals completion at');
     assert.equal((pdfCall.policy as any).ruleId, 'write_escalate');
     assert.equal((pdfCall.policy as any).stage2.action, 'allow');
     assert.equal(pdfCall.sha256, expectedPdfSha);

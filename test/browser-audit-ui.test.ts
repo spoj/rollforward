@@ -430,3 +430,100 @@ test('Browser Audit Timeline renders all CdpEntry fields and Key filter keeps no
 
   await page.close();
 });
+
+test('Audit tab orders model calls by startedAt and screenshots by capturedAt, and renders "called <model>" wording', async () => {
+  const page = await browser.newPage();
+  const me = 'alice@demo.test';
+  const instId = 'inst3';
+  const sessionId = 'sess_order_1';
+
+  await page.route('**/*', async r => {
+    const u = new URL(r.request().url());
+    if (u.origin !== origin) return r.abort();
+    const p = u.pathname;
+    if (p === '/api/events') return r.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
+    if (p === '/me') return r.fulfill({ json: { email: me, name: 'Alice', role: 'admin', can: [], browsers: true, brand: {}, names: { [me]: 'Alice' } } });
+    if (p === '/connections' || p === '/grants' || p === '/logins') return r.fulfill({ json: [] });
+    if (p === '/logins/sites') return r.fulfill({ json: {} });
+    if (p === '/api/status') return r.fulfill({ json: { refused: [] } });
+    if (p === '/api') {
+      return r.fulfill({
+        json: [{
+          id: 'w1', name: 'Finance', manage: true, owners: [me], members: [], archived: false, mine: true,
+          grants: [], reads: [], readers: [], moved: [], agents: '',
+          series: [{
+            id: 's1', name: 'E1 Check', single: false, archived: false, owner: me, ownerName: 'Alice',
+            requests: [], wakes: [], notes: 0, noteNotices: [],
+            instances: [{ id: instId, label: '2026-12', status: 'open', active: false, asks: [], owner: me, acted: [], cost: 0, outcomes: 0, recentOutcomes: 0, refused: [] }],
+          }],
+        }],
+      });
+    }
+    if (p === `/api/instances/${instId}`) {
+      return r.fulfill({
+        json: {
+          doc: { rev: 1, status: 'open', items: [] },
+          log: [
+            { seq: 1, at: '2026-12-11T10:00:00.000Z', by: me, op: 'create' },
+            { seq: 2, at: '2026-12-11T10:00:01.000Z', by: 'server', op: 'run', run: 1, runner: me },
+            // Model call finished + logged at :05.500Z AFTER Pi stamped the tool call at :05.000Z, but startedAt was :02.000Z.
+            { seq: 3, at: '2026-12-11T10:00:05.500Z', startedAt: '2026-12-11T10:00:02.000Z', by: 'agent', op: 'call', run: 1, name: 'openrouter', method: 'POST', path: '/api/v1/messages', status: 200, bytes: 500, model: 'anthropic/claude-opus-5.5', cost: 0.0073 },
+            // Shot was captured at :08.000Z during script execution, but drained & appended at :12.000Z AFTER Pi read the screenshot at :10.000Z.
+            { seq: 4, at: '2026-12-11T10:00:12.000Z', capturedAt: '2026-12-11T10:00:08.000Z', by: 'server', op: 'shot', run: 1, site: 'e1', file: 'browser/run 1 e1 s1.jpg', sessionId, shotSeq: 1, trigger: 'nav' },
+            { seq: 5, at: '2026-12-11T10:00:13.000Z', by: 'server', op: 'browser', run: 1, site: 'e1', login: me, sessionId, requests: 1, writes: 0, blocked: 0, shots: 1, file: 'browser/run 1 e1.jsonl' },
+            // Legacy call without startedAt still falls back cleanly to e.at.
+            { seq: 6, at: '2026-12-11T10:00:14.000Z', by: 'agent', op: 'call', run: 1, name: 'openrouter', method: 'POST', path: '/api/v1/messages', status: 200, bytes: 400, model: 'anthropic/claude-opus-5.5', cost: 0.005 },
+          ],
+          standing: {},
+          starts: true,
+          run: null,
+          queued: false,
+          owner: { by: me, name: 'Alice', logins: [], ticked: [], epoch: 1, autonomous: true },
+          previous: null,
+          sums: {},
+          waiting: [],
+          staleProposals: [],
+          noteStates: {},
+          noteNotices: [],
+          held: [],
+        },
+      });
+    }
+    if (p === `/api/instances/${instId}/trace`) {
+      return r.fulfill({
+        json: [
+          { kind: 'bash', at: '2026-12-11T10:00:05.000Z', text: 'python3 e1_check.py', result: 'ok', lines: 1 },
+          { kind: 'read', at: '2026-12-11T10:00:10.000Z', text: 'e1_check.png', result: 'image', lines: 1 },
+          { kind: 'say', at: '2026-12-11T10:00:15.000Z', text: 'E1 looks accessible.' },
+        ],
+      });
+    }
+    return r.continue();
+  });
+
+  await page.goto(`${origin}/#/${instId}`);
+  await page.locator('#log [data-act="audit"]').click();
+  await page.locator('#audit .e').first().waitFor({ state: 'visible' });
+
+  const texts = await page.locator('#audit .e').allTextContents();
+  const idx = (re: RegExp) => texts.findIndex(t => re.test(t));
+
+  assert.ok(texts.some(t => /Your agent called anthropic\/claude-opus-5\.5/.test(t)), 'model calls render "called" wording');
+  assert.equal(texts.some(t => /asked anthropic\/claude-opus-5\.5/.test(t)), false, 'old "asked" wording is removed');
+
+  const iRun = idx(/Run 1 started/);
+  const iCall1 = idx(/called anthropic\/claude-opus-5\.5 · \$0\.0073/);
+  const iBash = idx(/Ran python3 e1_check\.py/);
+  const iShot = idx(/Verified screenshot #1/);
+  const iRead = idx(/Read e1_check\.png/);
+  const iCall2 = idx(/called anthropic\/claude-opus-5\.5 · \$0\.0050/);
+  const iSay = idx(/E1 looks accessible/);
+
+  assert.ok(iRun >= 0 && iCall1 > iRun, 'first model call follows Run 1 started');
+  assert.ok(iCall1 < iBash, `model call (${iCall1}) sorts before its tool call (${iBash}) via startedAt`);
+  assert.ok(iBash < iShot, `screenshot (${iShot}) sorts after script start (${iBash})`);
+  assert.ok(iShot < iRead, `screenshot (${iShot}) sorts before Read (${iRead}) via capturedAt instead of drain at`);
+  assert.ok(iRead < iCall2 && iCall2 < iSay, 'legacy call without startedAt still sorts cleanly by at');
+
+  await page.close();
+});

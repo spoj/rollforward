@@ -2773,7 +2773,7 @@ async function drainV2Streams(
               };
               writeBrowserArtifact(inst.dir, rel, buf);
               if (!loggedShots.has(item.seq)) {
-                inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, ...(trigger && { trigger }) });
+                inst.append('server', 'shot', { run: b.run, site: b.site, file: rel, sessionId: id, shotSeq: item.seq, capturedAt: meta.at, ...(trigger && { trigger }) });
                 loggedShots.add(item.seq);
               }
               nextPublished.push(meta);

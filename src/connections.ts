@@ -1134,6 +1134,7 @@ async function readStreamPrefix(
 }
 
 export async function call(a: CallRun, host: string, req: IncomingMessage, res: ServerResponse) {
+  const startedAt = new Date().toISOString();
   const method = req.method!;
   let name = host, path = redactAuditTarget(req.url ?? '/'), offer = '';
   const checkpoint = () => {
@@ -1162,7 +1163,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   } | undefined;
   const log = (status: number, bytes: number, more?: object) => {
     a.inst.append('agent', 'call', {
-      run: a.n, name, method, path, status, bytes,
+      run: a.n, name, method, path, status, bytes, startedAt,
       ...(sent && { sent }),
       ...(digest && { sha256: digest.hash.copy().digest('hex'), size: digest.size }),
       ...(auditMeta && { ...auditMeta }),

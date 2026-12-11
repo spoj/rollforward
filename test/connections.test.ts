@@ -309,7 +309,12 @@ beforeEach(() => {
 
 const egressChecks: [string, boolean][] = [];
 const share = (link: string) => `/shares/u!${Buffer.from(link).toString('base64url')}`;
-const calls = () => log.filter(e => e.op === 'call').map(e => e.data);
+const calls = () => log.filter(e => e.op === 'call').map(e => {
+  assert.equal(typeof e.data.startedAt, 'string', 'every op:call records startedAt');
+  assert.ok(Number.isFinite(Date.parse(e.data.startedAt)), 'op:call startedAt is a valid timestamp');
+  const { startedAt: _startedAt, ...rest } = e.data;
+  return rest;
+});
 
 test("rollforward's certificates are always DER that parses: a thousand hosts' each load and CA cache stays LRU-bounded", async () => {
   const { caCacheSize, contextFor } = await import('../src/ca.ts');

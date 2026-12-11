@@ -356,6 +356,7 @@ test('v0.3.1 capabilities probe, auditV2 session open, seal -> paginated drain -
   const shotEvents = inst.log.filter(e => e.op === 'shot');
   assert.equal(shotEvents.length, 2);
   assert.deepEqual(shotEvents.map(e => e.shotSeq), [1, 2]);
+  assert.deepEqual(shotEvents.map(e => e.capturedAt), manifests[0].shots.map(s => s.at), 'op:shot persists capturedAt matching manifest shot capture timestamp');
   assert.deepEqual(inst.log.map(e => e.seq), inst.log.map((_, idx) => idx + 1), 'instance event log seq remains strictly monotonic 1..N');
   openStore(tmp);
 
