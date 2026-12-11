@@ -204,6 +204,7 @@ test('a weekly wake checks the new period using the prior closed script without 
   });
   assert.equal(target.label, label);
   assert.equal((await listing()).wakes[0].at, next.toISOString());
+  assert.equal((await listing()).wakes[0].deadline, undefined, 'expired one-time deadline is cleared after backstop fires');
   assert.equal((await listing()).instances.length, 2);
 });
 

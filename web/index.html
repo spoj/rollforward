@@ -105,7 +105,9 @@ function plainQuote(text) {
 function hasExternalDest(d) {
   const s = String(d ?? '').trim().toLowerCase();
   if (!s) return false;
-  return !/^(?:stays? here|local(?:\s+only)?|none|n\/a|internal(?:\s+only)?|this instance|in[- ]app|for review(?:\s+only)?|no external (?:send|destination))$/.test(s);
+  if (/^(?:stays? here|local(?:\s+only)?|none|n\/a|internal(?:\s+only)?|this instance|in[- ]app|for review(?:\s+only)?|no external (?:send|destination))$/.test(s)) return false;
+  if (/\b(?:in[- ]instance|in this instance|stays? here|local only|review in (?:this|the) instance)\b/.test(s)) return false;
+  return true;
 }
 const findByLabel = (list, label) => list?.find(i => !i.deleted && i.label === label) ?? list?.find(i => i.label === label);
 const fname = f => (typeof f === 'string' ? f : f.path).split('/').pop();
