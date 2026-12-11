@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { createZstdCompress, createZstdDecompress, zstdCompress } from 'node:zlib';
-import { emptyTrash, wipe, type Instance } from './store.ts';
+import { emptyTrash, HttpError, wipe, type Instance } from './store.ts';
 import { changes, rfDir } from './system.ts';
 import { asPerson, can, users } from './auth.ts';
 import { token } from './entra.ts';

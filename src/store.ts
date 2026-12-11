@@ -1211,7 +1211,7 @@ export class Instance {
       totalEdges += fs.length;
       from.set(i.id, fs);
     }
-    if (totalEdges > MAX_SCREEN_EDGES) errors.push(`too many item dependencies (${totalEdges} > ${MAX_SCREEN_EDGES})`);
+    if (totalEdges > MAX_SCREEN_EDGES) throw new HttpError(400, `too many item dependencies (${totalEdges} > ${MAX_SCREEN_EDGES})`);
     for (const [id, fs] of from) for (const f of fs) if (!from.has(f)) errors.push(`${id}: from names no item ${JSON.stringify(f)}`);
     if (errors.length) throw new HttpError(400, errors.join('\n'));
     const indeg = new Map<string, number>(), rev = new Map<string, string[]>();

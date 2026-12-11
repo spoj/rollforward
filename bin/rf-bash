@@ -8,8 +8,11 @@
 # the limit is passed on as it is.
 DEFAULT=1200
 case "$RF_BASH_TIMEOUT" in
-  '' | *[!0-9]* | 0) limit=$DEFAULT ;;
-  *) limit=$RF_BASH_TIMEOUT ;;
+  '' | *[!0-9]*) limit=$DEFAULT ;;
+  *) case "$RF_BASH_TIMEOUT" in
+       *[!0]*) limit=$RF_BASH_TIMEOUT ;;
+       *) limit=$DEFAULT ;;
+     esac ;;
 esac
 [ "$#" -eq 2 ] && [ "$1" = -c ] || exec /bin/bash "$@"
 
@@ -87,7 +90,10 @@ if [ "$pgid" = "$$" ]; then
     /bin/bash -c "$cmd" {wfd}>&-
     code=$?
     exec {wfd}>&-
-    wait "$wd" 2>/dev/null
+    while :; do
+      wait "$wd" 2>/dev/null
+      [ "$?" -eq 142 ] || break
+    done
     if [ "$timed_out" -eq 1 ]; then
       echo "$stop_msg" >&2
       exit 124

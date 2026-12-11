@@ -54,8 +54,11 @@ test('Batch 4 (A1-1 & A1-2): disabled user stops M365 token renewal/indexing and
     saveLogin(alice, {
       id: 'm365', kind: 'm365', name: 'Microsoft 365', account: alice,
       since: '2026-12-01T00:00:00Z',
-      offers: [{ id: 'm365:mail:' + alice, name: 'Mailbox ' + alice }],
-    }, 'rt-alice-1');
+      offers: [
+        { id: 'm365:mail:' + alice, name: 'Mailbox ' + alice },
+        { id: 'm365:site:host,s1,w1', name: 'Site S1' },
+      ],
+    }, entra.refresh(alice));
 
     // A1-2: Disable sets revoked_epoch === epoch, so re-enabling does not leave epoch > revoked_epoch
     upsertUser(alice, { disabled: true });
@@ -77,6 +80,28 @@ test('Batch 4 (A1-1 & A1-2): disabled user stops M365 token renewal/indexing and
     const reenabled = users()[alice];
     assert.equal(reenabled.revoked_epoch, reenabled.epoch, 're-enabled user keeps revoked_epoch === epoch');
 
+    // Audit Angle A #1: disabling user mid-Graph-fetch throws HttpError(409), NOT ReferenceError
+    const midHit = Promise.withResolvers();
+    const midRelease = Promise.withResolvers();
+    let midErrors = [];
+    const origErr = console.error;
+    console.error = (...args) => { midErrors.push(args.map(String).join(' ')); };
+    const graphMid = createServer(async (req, res) => {
+      midHit.resolve();
+      await midRelease.promise;
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ value: [] }));
+    });
+    await new Promise(ok => graphMid.listen(0, '127.0.0.1', ok));
+    endpoints.graph = 'http://127.0.0.1:' + graphMid.address().port;
+    track(alice);
+    await Promise.race([midHit.promise, new Promise((_, rej) => setTimeout(() => rej(new Error('expected Graph fetch')), 3000))]);
+    upsertUser(alice, { disabled: true });
+    midRelease.resolve();
+    await new Promise(r => setTimeout(r, 150));
+    console.error = origErr;
+    assert.equal(midErrors.some(m => m.includes('ReferenceError')), false, 'mid-indexing disable must not throw ReferenceError: ' + midErrors.join('; '));
+
+    graphMid.closeAllConnections?.(); graphMid.close();
     graphSrv.close();
     entra.close();
     process.exit(0);
@@ -169,18 +194,38 @@ test('Batch 4 (A1-3, A2-1, A2-2, A2-3, A2-4, A4-1): CSRF Origin/CLI token, fd-an
     assert.ok(filesList.some(f => f.path.endsWith('/working/ok.txt')), 'walk lists normal file');
     assert.equal(filesList.some(f => f.path.includes('secret.txt') || f.path.includes('escape-link')), false, 'walk never traverses symlink');
 
-    // A2-2: HEAD with ?sha256= verifies hash without creating temp file; sparse >256 MiB file returns 413; >100MB preview returns 413 before pin copy
+    // Audit Angle B #5: Unix domain socket in working/ does not 500 walk() (ENXIO skipped)
+    const sockPath = join(i1.dir, 'working', 'a.sock');
+    const unixSrv = createNet();
+    await new Promise(ok => unixSrv.listen(sockPath, ok));
+    const filesWithSock = await fetch(base + '/api/files', { headers: { cookie } });
+    unixSrv.close();
+    assert.equal(filesWithSock.status, 200, 'walk skips Unix domain socket without 500');
+    assert.ok((await filesWithSock.json()).some(f => f.path.endsWith('/working/ok.txt')));
+
+    // A2-2 + Audit Angle B #2: HEAD with ?sha256= verifies hash without creating temp file AND enforces sparse/size limits
     const okHash = createHash('sha256').update('hello').digest('hex');
     const headOk = await fetch(base + '/files/' + i1.id + '/working/ok.txt?sha256=' + okHash, { method: 'HEAD', headers: { cookie } });
     assert.equal(headOk.status, 200);
     assert.equal(readdirSync(join(root, '.tmp')).length, 0, 'HEAD ?sha256= leaves zero temp files');
+    const getOk = await fetch(base + '/files/' + i1.id + '/working/ok.txt?sha256=' + okHash, { headers: { cookie } });
+    assert.equal(getOk.status, 200);
+    assert.equal(await getOk.text(), 'hello');
     const sparsePath = join(i1.dir, 'working', 'sparse.bin');
     writeFileSync(sparsePath, 'x');
     truncateSync(sparsePath, 300 << 20); // 300 MiB sparse hole
     const sparsePin = await fetch(base + '/files/' + i1.id + '/working/sparse.bin?sha256=' + '0'.repeat(64), { headers: { cookie } });
     assert.equal(sparsePin.status, 413, 'sparse working/ file >256MiB holes rejected with 413 on ?sha256=');
+    const sparseHead = await fetch(base + '/files/' + i1.id + '/working/sparse.bin?sha256=' + '0'.repeat(64), { method: 'HEAD', headers: { cookie } });
+    assert.equal(sparseHead.status, 413, 'HEAD sparse working/ file rejected with 413 on ?sha256=');
     const bigPreview = await fetch(base + '/preview/' + i1.id + '/working/sparse.bin?sha256=' + '0'.repeat(64), { headers: { cookie } });
     assert.equal(bigPreview.status, 413, '>100MB preview rejected with 413 before ?sha256= copy');
+
+    // Audit Angle B #1 (P0): repeated failing previews on a broken file never double-close fd (zero 500/EBADF)
+    writeFileSync(join(i1.dir, 'working', 'broken.xlsx'), 'not a real xlsx archive'.repeat(2000));
+    const prevStatuses = await Promise.all(Array.from({ length: 12 }, () =>
+      fetch(base + '/preview/' + i1.id + '/working/broken.xlsx', { headers: { cookie } }).then(r => r.status)));
+    assert.ok(prevStatuses.every(st => st === 422), 'failing previews must return 422 without EBADF 500: ' + JSON.stringify(prevStatuses));
 
     // A2-3: chmod 000 session/ returns [] (not 500), and huge user line gets clipped to <= 64 KiB + ellipsis
     const sdir = join(i1.dir, 'session');
@@ -261,6 +306,13 @@ test('Batch 4 (A2-5): Instance.put() uses O(V+E) Kahn algorithm without freeze a
     // >2,000 items rejected with 400
     const tooMany = Array.from({ length: 2001 }, (_, k) => ({ id: 'x' + k, name: 'X', kind: 'step', file: null }));
     assert.throws(() => inst.put(JSON.stringify({ rev: inst.doc.rev, items: tooMany }), 1), /too many items on screen/);
+
+    // Audit Angle B #7: >20,000 invalid edges throws 400 immediately without building giant error string
+    const badEdges = [{ id: 'e0', name: 'Bad', kind: 'step', file: null, from: Array.from({ length: 25_000 }, () => 'missing') }];
+    let edgeErr;
+    try { inst.put(JSON.stringify({ rev: inst.doc.rev, items: badEdges }), 1); } catch (e) { edgeErr = e; }
+    assert.ok(edgeErr && edgeErr.status === 400 && /too many item dependencies/i.test(edgeErr.message) && edgeErr.message.length < 200,
+      'excess edges rejected promptly with compact 400 message');
   `);
 });
 
@@ -429,9 +481,13 @@ test('Batch 4 (A5-01 & A5-03 Frontend): SSE tree removal auto-closes stale Close
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const pageErrors: string[] = [];
+  page.on('pageerror', e => pageErrors.push(String(e)));
 
   const owner = 'matthew@demo.test';
   let ws1Present = true;
+  let s2Present = true;
+  let w2Present = true;
   const makeTree = () => [
     ...(ws1Present ? [{
       id: 'w1', name: 'WS One', mine: true, manage: true, archived: false, owners: [owner], members: [], readers: [], reads: [], grants: [], moved: [], agents: 'ws1 agents',
@@ -444,14 +500,18 @@ test('Batch 4 (A5-01 & A5-03 Frontend): SSE tree removal auto-closes stale Close
         ],
       }],
     }] : []),
-    {
-      id: 'w2', name: 'WS Two', mine: true, manage: true, archived: false, owners: [owner], members: [], readers: [], reads: [], grants: [], moved: [], agents: 'ws2 agents',
-      series: [{
-        id: 's2', name: 'Series Two', single: false, owner, archived: false, consent: { by: owner, workspace: 'w2', logins: [], autonomous: true }, wakes: [], requests: [], notes: 0, noteNotices: [],
+    ...(w2Present ? [{
+      id: 'w2', name: 'WS Two', mine: true, manage: true, archived: false, owners: [owner], members: [], readers: [], reads: [], grants: [], moved: [], proposal: { id: 'w2', kind: 'merge', from: 'w2', fromName: 'WS Two', to: 'w3', toName: 'WS Three', by: owner, at: '2026-12-11T08:00:00Z' }, agents: 'ws2 agents',
+      series: s2Present ? [{
+        id: 's2', name: 'Series Two', single: false, owner, archived: false, epoch: 1, consent: { by: owner, workspace: 'w2', logins: [], autonomous: true }, wakes: [], requests: [], notes: 0, noteNotices: [],
         instances: [
           { id: 'i2', label: '2026-11', status: 'open', rev: 1, running: false, queued: false, asks: [], wakes: [], owner, cost: 0, created: '2026-12-11T00:00:00Z', active: '2026-12-11T00:00:00Z', unread: false, outcomes: 0, notes: 0 },
         ],
-      }],
+      }] : [],
+    }] : []),
+    {
+      id: 'w3', name: 'WS Three', mine: true, manage: true, archived: false, owners: [owner], members: [], readers: [], reads: [], grants: [], moved: [], agents: 'ws3 agents',
+      series: [],
     },
   ];
   const detail = (id: string, extraLog: unknown[] = []) => ({
@@ -474,6 +534,8 @@ test('Batch 4 (A5-01 & A5-03 Frontend): SSE tree removal auto-closes stale Close
     if (u.pathname === '/api/instances/i2') return r.fulfill({ json: detail('i2') });
     if (u.pathname.endsWith('/delta')) return r.fulfill({ json: { reset: true } });
     if (u.pathname.endsWith('/trace')) return r.fulfill({ json: [] });
+    if (r.request().method() === 'PUT' && u.pathname === '/api/series/s2/credentials') { s2Present = false; return r.fulfill({ json: { ok: true } }); }
+    if (r.request().method() === 'DELETE' && u.pathname === '/api/proposals/w2') { w2Present = false; return r.fulfill({ json: { ok: true } }); }
     if (r.request().method() !== 'GET') return r.fulfill({ json: { ok: true } });
     return r.continue();
   });
@@ -497,8 +559,17 @@ test('Batch 4 (A5-01 & A5-03 Frontend): SSE tree removal auto-closes stale Close
   await page.waitForSelector('#tree a.row.inst.on[href="#/i2"]');
   assert.deepEqual(mutations, [], 'disappearing target closes #ask without closing i2');
 
-  // Re-open Workspace Settings on w2 and verify #pv is bound to w2
+  // Audit Angle C #3: Series settings save when series vanishes mid-refresh auto-closes cleanly without TypeError
+  await page.click('#tree .row.ser.on button[data-act="settings"]');
+  await page.waitForSelector('#pv[open] [data-act="series-credentials"]');
+  await page.click('#pv [data-act="series-credentials"]');
+  await page.waitForFunction(() => !document.querySelector('#pv[open]'));
+
+  // Re-open Workspace Settings on w2 and verify #pv is bound to w2, then Audit Angle C #2: proposal-drop when w2 vanishes mid-refresh does not crash
   await page.click('#tree .row.ws.on button[data-act="workspace-settings"]');
   await page.waitForSelector('#pv[open]');
   assert.equal(await page.locator('#pv #agents').inputValue(), 'ws2 agents');
+  await page.click('#pv [data-act="proposal-drop"]');
+  await page.waitForFunction(() => !document.querySelector('#pv[open]'));
+  assert.deepEqual(pageErrors, [], 'zero frontend TypeErrors after land() auto-close');
 });

@@ -111,10 +111,15 @@ test("a command's own exit 124 before the limit is not reported as the limit", (
   assert.doesNotMatch(r.stderr, /rf: stopped/);
 });
 
-test('an invalid RF_BASH_TIMEOUT falls back to the default instead of no limit', () => {
-  const r = spawnSync('/bin/sh', [wrapper, '-c', 'echo ok'], { env: { ...process.env, RF_BASH_TIMEOUT: 'abc' }, encoding: 'utf8', timeout: 10_000 });
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout, 'ok\n');
+test('an invalid or all-zero RF_BASH_TIMEOUT falls back to the default instead of disabling the limit', () => {
+  for (const bad of ['abc', '0', '00', '000']) {
+    const r = spawnSync('/bin/sh', [wrapper, '-c', 'sleep 0.15; ps -o pid= -g "$(ps -o pgid= -p $$ | tr -d " ")" | wc -l'], {
+      env: { ...process.env, RF_BASH_TIMEOUT: bad }, encoding: 'utf8', timeout: 10_000, detached: true,
+    });
+    assert.equal(r.status, 0, `${bad}: ${r.stderr}`);
+    // Process group has runner + command shell + ps/wc + live watchdog subshell (>= 3 procs while running).
+    assert.ok(Number(r.stdout.trim()) >= 3, `RF_BASH_TIMEOUT=${bad} must keep watchdog alive on default timeout, saw ${r.stdout.trim()} procs`);
+  }
 });
 
 test('other invocations go to bash unchanged', () => {

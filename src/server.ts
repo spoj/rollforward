@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Dirent, type ReadStream } from 'node:fs';
+import { closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, read, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Dirent, type ReadStream } from 'node:fs';
 import { access, opendir, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
@@ -199,12 +199,18 @@ function send(res: ServerResponse, status: number, data: unknown) {
 }
 
 async function sendStream(stream: ReadStream, res: ServerResponse) {
-  if (res.destroyed) return void stream.destroy();
+  if (res.destroyed) {
+    stream.destroy();
+    if (!stream.closed) await new Promise<void>(resolve => stream.once('close', resolve));
+    return;
+  }
   try {
     await pipeline(stream, res);
   } catch (e) {
     stream.destroy();
     if (!['ERR_STREAM_PREMATURE_CLOSE', 'ERR_STREAM_UNABLE_TO_PIPE', 'ECONNRESET', 'EPIPE'].includes((e as NodeJS.ErrnoException).code!)) throw e;
+  } finally {
+    if (!stream.closed) await new Promise<void>(resolve => stream.once('close', resolve));
   }
 }
 
@@ -1082,10 +1088,10 @@ function sessionTrace(inst: Instance, entry: { files: Map<string, Session>; byte
     }
     const beforeBytes = s.bytes;
     const buf = Buffer.allocUnsafe(65536);
-    let carry: Buffer[] = [], carried = 0, drop = false;
+    let carry: Buffer[] = [], carried = 0, drop = false, budgetExhausted = false;
     try {
       for (let pos = s.end; pos < size;) {
-        if (budget && (budget.readLeft <= 0 || s.bytes >= budget.outLeft)) break;
+        if (budget && (budget.readLeft <= 0 || s.bytes >= budget.outLeft)) { budgetExhausted = true; break; }
         const maxChunk = budget ? Math.min(buf.length, size - pos, budget.readLeft) : Math.min(buf.length, size - pos);
         const n = readSync(fd, buf, 0, maxChunk, pos);
         if (!n) break;
@@ -1100,9 +1106,9 @@ function sessionTrace(inst: Instance, entry: { files: Map<string, Session>; byte
           carried = 0;
           drop = false;
           s.end = pos + nl + 1;
-          if (budget && s.bytes >= budget.outLeft) break;
+          if (budget && s.bytes >= budget.outLeft) { budgetExhausted = true; break; }
         }
-        if (budget && s.bytes >= budget.outLeft) break;
+        if (budget && s.bytes >= budget.outLeft) { budgetExhausted = true; break; }
         if (from < n && !drop) {
           if (carried + n - from > maxLine) { carry = []; carried = 0; drop = true; }
           else { carry.push(Buffer.from(buf.subarray(from, n))); carried += n - from; }
@@ -1116,7 +1122,7 @@ function sessionTrace(inst: Instance, entry: { files: Map<string, Session>; byte
     }
     if (budget) budget.outLeft = Math.max(0, budget.outLeft - s.bytes);
     const runNum = sessionRunNumber(f);
-    if (s.calls.size && runNum !== null && runNum !== activeRunNum && logIndex(inst.log).byOp.get('done')?.some(e => e.run === runNum)) s.calls.clear();
+    if (!budgetExhausted && s.calls.size && runNum !== null && runNum !== activeRunNum && logIndex(inst.log).byOp.get('done')?.some(e => e.run === runNum)) s.calls.clear();
     return s.out;
   } finally { closeSync(fd); }
 }
@@ -1157,13 +1163,20 @@ function trace(inst: Instance, onlyRun?: number) {
 // instance's history or a run's .GIT/, which is one on a disk that ignores case, is copied.
 // Asynchronous, as an instance's working/ may hold tens of thousands of files, which no other request should wait for.
 const O_PATH = 0o10000000;
-const SKIP_WALK_ERR = new Set(['EACCES', 'ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG']);
+const SKIP_WALK_ERR = new Set(['EACCES', 'ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG', 'ENXIO']);
 type WalkedFile = { rel: string; size: number; mtime: string };
 
 async function walk(dir: string, skipTop?: Set<string>): Promise<WalkedFile[]> {
-  let dfd: number;
-  try { dfd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY); }
+  let rootFd: number;
+  try { rootFd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY); }
   catch (e) { if (SKIP_WALK_ERR.has((e as NodeJS.ErrnoException).code!)) return []; throw e; }
+  let dfd: number;
+  try { dfd = openSync(`/proc/self/fd/${rootFd}`, constants.O_RDONLY | constants.O_DIRECTORY); }
+  catch (e) {
+    closeSync(rootFd);
+    if (SKIP_WALK_ERR.has((e as NodeJS.ErrnoException).code!)) return [];
+    throw e;
+  }
   const out: WalkedFile[] = [];
   const listDir = async (fd: number): Promise<Dirent[]> => {
     const entries: Dirent[] = [];
@@ -1173,6 +1186,31 @@ async function walk(dir: string, skipTop?: Set<string>): Promise<WalkedFile[]> {
     for await (const e of d) entries.push(e);
     return entries.sort((a, b) => Buffer.compare(Buffer.from(b.name), Buffer.from(a.name)));
   };
+  const reopenRel = (rel: string, expectedDev: number, expectedIno: number): number | undefined => {
+    if (!rel) {
+      try { return openSync(`/proc/self/fd/${rootFd}`, constants.O_RDONLY | constants.O_DIRECTORY); }
+      catch (e) { if (SKIP_WALK_ERR.has((e as NodeJS.ErrnoException).code!)) return undefined; throw e; }
+    }
+    let curFd: number;
+    try { curFd = openSync(`/proc/self/fd/${rootFd}`, O_PATH); }
+    catch (e) { if (SKIP_WALK_ERR.has((e as NodeJS.ErrnoException).code!)) return undefined; throw e; }
+    try {
+      for (const seg of rel.split('/')) {
+        let nextFd: number;
+        try { nextFd = openSync(`/proc/self/fd/${curFd}/${seg}`, O_PATH | constants.O_NOFOLLOW); }
+        catch (e) { if (SKIP_WALK_ERR.has((e as NodeJS.ErrnoException).code!)) return undefined; throw e; }
+        closeSync(curFd);
+        curFd = nextFd;
+        if (!fstatSync(curFd).isDirectory()) return undefined;
+      }
+      const st = fstatSync(curFd);
+      if (st.dev !== expectedDev || st.ino !== expectedIno) return undefined;
+      try { return openSync(`/proc/self/fd/${curFd}`, constants.O_RDONLY | constants.O_DIRECTORY); }
+      catch (e) { if (SKIP_WALK_ERR.has((e as NodeJS.ErrnoException).code!)) return undefined; throw e; }
+    } finally {
+      closeSync(curFd);
+    }
+  };
   try {
     const rootStat = fstatSync(dfd);
     const stack = [{ rel: '', entries: await listDir(dfd), dev: rootStat.dev, ino: rootStat.ino, top: true }];
@@ -1181,16 +1219,24 @@ async function walk(dir: string, skipTop?: Set<string>): Promise<WalkedFile[]> {
       if (!d) {
         if (stack.length === 1) break;
         stack.pop();
-        let parent: number;
-        try { parent = openSync(`/proc/self/fd/${dfd}/..`, constants.O_RDONLY | constants.O_DIRECTORY); }
-        catch (e) { if (SKIP_WALK_ERR.has((e as NodeJS.ErrnoException).code!)) break; throw e; }
-        let pst;
-        try { pst = fstatSync(parent); } catch (e) { closeSync(parent); throw e; }
         const expected = stack.at(-1)!;
-        if (pst.dev !== expected.dev || pst.ino !== expected.ino) {
-          closeSync(parent);
-          break;
+        let parent: number | undefined;
+        try {
+          const candidate = openSync(`/proc/self/fd/${dfd}/..`, constants.O_RDONLY | constants.O_DIRECTORY);
+          try {
+            const pst = fstatSync(candidate);
+            if (pst.dev === expected.dev && pst.ino === expected.ino) parent = candidate;
+            else closeSync(candidate);
+          } catch (e) { closeSync(candidate); throw e; }
+        } catch (e) {
+          if (!SKIP_WALK_ERR.has((e as NodeJS.ErrnoException).code!)) throw e;
         }
+        while (parent === undefined && stack.length) {
+          const target = stack.at(-1)!;
+          parent = reopenRel(target.rel, target.dev, target.ino);
+          if (parent === undefined) stack.pop();
+        }
+        if (parent === undefined) break;
         closeSync(dfd);
         dfd = parent;
         continue;
@@ -1240,6 +1286,7 @@ async function walk(dir: string, skipTop?: Set<string>): Promise<WalkedFile[]> {
     return out;
   } finally {
     closeSync(dfd);
+    closeSync(rootFd);
   }
 }
 
@@ -1326,9 +1373,27 @@ function mailAttachmentChain(params: URLSearchParams): { attachments: number[]; 
   return { attachments, rest: new URLSearchParams(entries.slice(i)) };
 }
 
+// Borrowed-FD ReadStream helper: Node's autoClose: false only skips closing on normal EOF;
+// ReadStream._destroy() unconditionally calls fs.close(fd) on destroy/error/abort.
+const NO_CLOSE_FS = {
+  read,
+  close: (_fd: number, cb: (err: NodeJS.ErrnoException | null) => void) => { process.nextTick(cb, null); },
+};
+
+async function settleBorrowedReadStream(rs: ReadStream) {
+  if (!rs.listenerCount('error')) rs.on('error', () => {});
+  if (!rs.destroyed) rs.destroy();
+  if (!rs.closed) await new Promise<void>(resolve => rs.once('close', resolve));
+}
+
 async function previewCachePath(instId: string, name: string, part: string, fd: number): Promise<string> {
   const sum = createHash('sha256').update(`${name}\n${part}\n`);
-  for await (const c of createReadStream('', { fd, start: 0, autoClose: false })) sum.update(c);
+  const rs = createReadStream('', { fd, start: 0, autoClose: false, fs: NO_CLOSE_FS });
+  try {
+    for await (const c of rs) sum.update(c);
+  } finally {
+    await settleBorrowedReadStream(rs);
+  }
   return join(previews, `${instId}-${sum.digest('hex')}`);
 }
 
@@ -1368,19 +1433,23 @@ async function renderPreview(inst: Instance, fd: number, name: string, part: str
       '--ro-bind', join(app, 'src', 'preview.py'), '/preview.py', '--setenv', 'HOME', '/tmp', '--setenv', 'LANG', 'C.UTF-8', '--', '/opt/venv/bin/python', '/preview.py', name, part,
     ], { timeout: 30_000, maxBuffer: 64e6, env: { PATH: process.env.PATH } });
     const content = createHash('sha256').update(`${name}\n${part}\n`);
-    const rs = createReadStream('', { fd, start: 0, autoClose: false });
+    const rs = createReadStream('', { fd, start: 0, autoClose: false, fs: NO_CLOSE_FS });
     const onAbort = () => {
-      rs.destroy();
+      if (!rs.readableEnded && !rs.destroyed) rs.destroy();
       try { run.child.kill('SIGKILL'); } catch {}
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     // Destroy the ReadStream if bwrap exits early so libuv settles before the caller closes fd.
-    const runSettled = run.catch(err => { rs.destroy(); throw err; });
+    const runSettled = run.catch(err => {
+      if (!rs.readableEnded && !rs.destroyed) rs.destroy();
+      throw err;
+    });
     const pipeSettled = pipeline(rs, async function* (chunks: AsyncIterable<Buffer>) {
       for await (const c of chunks) { content.update(c); yield c; }
     }, run.child.stdin!).catch(err => { try { run.child.kill('SIGKILL'); } catch {} throw err; });
     const [runRes, pipeRes] = await Promise.allSettled([runSettled, pipeSettled]);
     signal?.removeEventListener('abort', onAbort);
+    await settleBorrowedReadStream(rs);
     if (signal?.aborted) throw new HttpError(499, 'preview cancelled');
     // A file preview.py can't read, as a broken or password-protected one, is a plain message.
     if (runRes.status === 'rejected' || pipeRes.status === 'rejected') throw new HttpError(422, `can't preview ${name}: download it`);
@@ -1488,6 +1557,7 @@ async function file(me: Me, req: IncomingMessage, res: ServerResponse, url: URL,
   }
   let fd = openFile(inst.dir, rel);
   if (fd === undefined) throw new HttpError(404, 'no such file');
+  let reservedPinBytes = 0;
   const ac = new AbortController();
   const onClose = () => { if (!res.writableEnded) ac.abort(); };
   res.on('close', onClose);
@@ -1496,36 +1566,56 @@ async function file(me: Me, req: IncomingMessage, res: ServerResponse, url: URL,
     if (preview && st.size > 100_000_000n) throw new HttpError(413, `${basename(rel)} is over 100 MB, too big to preview: download it`);
     if (pin !== null) {
       const want = pin.toLowerCase();
-      if (rel.startsWith('upload/') || verifyOnly || req.method === 'HEAD') {
+      const isWorking = !rel.startsWith('upload/');
+      const maxWorkingPinBytes = preview ? 100_000_000 : MAX_PIN_FILE_BYTES;
+      let reserve = 0;
+      if (isWorking) {
+        const holeBytes = st.size > st.blocks * 512n ? st.size - st.blocks * 512n : 0n;
+        if (holeBytes > MAX_PIN_HOLE_BYTES) throw new HttpError(413, 'sparse file too large to pin');
+        reserve = Number(st.size);
+        if (!Number.isFinite(reserve) || reserve > maxWorkingPinBytes) throw new HttpError(413, 'file too large to pin');
+      }
+      if (!isWorking || verifyOnly || req.method === 'HEAD') {
         const sum = createHash('sha256');
-        const rs = createReadStream('', { fd, start: 0, autoClose: false });
-        const onAbort = () => rs.destroy();
+        const rs = createReadStream('', { fd, start: 0, autoClose: false, fs: NO_CLOSE_FS });
+        const onAbort = () => { if (!rs.destroyed) rs.destroy(); };
         ac.signal.addEventListener('abort', onAbort, { once: true });
+        let readBytes = 0;
         try {
-          for await (const c of rs) sum.update(c);
+          for await (const c of rs) {
+            if (isWorking) {
+              readBytes += c.length;
+              if (readBytes > reserve) throw new HttpError(413, 'file grew past pin size limit');
+            }
+            sum.update(c);
+          }
         } catch (e) {
           if (ac.signal.aborted) return;
           throw e;
         } finally {
           ac.signal.removeEventListener('abort', onAbort);
+          await settleBorrowedReadStream(rs);
         }
         if (ac.signal.aborted) return;
         if (sum.digest('hex') !== want || inst.doc.status === 'deleted') throw new HttpError(404, 'Attachment unavailable');
         recheckFileAccess();
       } else {
         // Serve the verified bytes, not a second read of a working file that can change after the check.
-        const holeBytes = st.size > st.blocks * 512n ? st.size - st.blocks * 512n : 0n;
-        if (holeBytes > MAX_PIN_HOLE_BYTES) throw new HttpError(413, 'sparse file too large to pin');
-        const reserve = Number(st.size);
-        if (!Number.isFinite(reserve) || reserve > MAX_PIN_FILE_BYTES) throw new HttpError(413, 'file too large to pin');
         if (inflightPinBytes + reserve > MAX_PIN_INFLIGHT_BYTES) throw new HttpError(503, 'server busy verifying attachments; try again shortly');
         inflightPinBytes += reserve;
+        reservedPinBytes = reserve;
         const name = randomUUID(), tmp = join(tmpDir, name), sum = createHash('sha256');
         const srcFd = fd;
         fd = -1;
+        let copied = 0;
         try {
           await pipeline(createReadStream('', { fd: srcFd, start: 0 }), async function* (chunks: AsyncIterable<Buffer>) {
-            for await (const c of chunks) { sum.update(c); yield c; }
+            for await (const c of chunks) {
+              copied += c.length;
+              if (copied > reserve) throw new HttpError(413, 'file grew past pin size limit');
+              sum.update(c);
+              yield c;
+            }
           }, createWriteStream(tmp, { flags: 'wx', mode: 0o600 }), { signal: ac.signal });
           if (sum.digest('hex') !== want || inst.doc.status === 'deleted') throw new HttpError(404, 'Attachment unavailable');
           recheckFileAccess();
@@ -1534,7 +1624,6 @@ async function file(me: Me, req: IncomingMessage, res: ServerResponse, url: URL,
           if (ac.signal.aborted) return;
           throw e;
         } finally {
-          inflightPinBytes = Math.max(0, inflightPinBytes - reserve);
           rmSync(tmp, { force: true });
         }
       }
@@ -1578,6 +1667,7 @@ async function file(me: Me, req: IncomingMessage, res: ServerResponse, url: URL,
   } finally {
     res.off('close', onClose);
     if (fd >= 0) closeSync(fd);
+    if (reservedPinBytes) inflightPinBytes = Math.max(0, inflightPinBytes - reservedPinBytes);
   }
 }
 

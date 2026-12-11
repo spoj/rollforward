@@ -694,7 +694,7 @@ function scrollActiveSidebarRow() {
 }
 
 function land(next, path, d, st) {
-  const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !archived(), open = d?.doc.status === 'open' && !archived(next?.w, next?.s), wasWorkspace = cur?.w.archived, wasSeries = cur?.s?.archived, wasManage = cur?.w.manage;
+  const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !archived(), open = d?.doc.status === 'open' && !archived(next?.w, next?.s);
   const navChanged = next?.w?.id !== cur?.w?.id || next?.s?.id !== cur?.s?.id || next?.i?.id !== cur?.i?.id || pendingSideSync;
   pendingSideSync = false;
   if (shown && path !== shown && !hasDraft(draft)) {
@@ -736,7 +736,7 @@ function land(next, path, d, st) {
   if (pv?.settings?.kind === 'workspace') {
     const liveW = tree.find(w => w.id === pv.settings.id);
     if (!liveW) closePv();
-    else if (cur?.w?.id === liveW.id && (wasWorkspace !== liveW.archived || wasManage !== liveW.manage)) {
+    else if (pv.settings.archived !== liveW.archived || pv.settings.manage !== liveW.manage) {
       Object.assign(pv.settings, liveW);
       renderPv();
     }
@@ -745,8 +745,8 @@ function land(next, path, d, st) {
     const liveW = tree.find(w => w.series.some(s => s.id === pv.settings.id));
     const liveS = liveW?.series.find(s => s.id === pv.settings.id);
     if (!liveS) closePv();
-    else if (cur?.s?.id === liveS.id && (wasWorkspace !== liveW.archived || wasSeries !== liveS.archived)) {
-      Object.assign(pv.settings, liveS);
+    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.archived !== liveS.archived) {
+      Object.assign(pv.settings, liveS, { wsArchived: liveW.archived, wsManage: liveW.manage });
       renderPv();
     }
   }
@@ -2381,11 +2381,12 @@ function renderPv() {
       + (s.manage && !s.archived ? moveHtml(s) : '')
       + (s.manage ? `<div class="row2"><button class="btn${s.archived ? '' : ' danger'}" data-act="archive-workspace">${s.archived ? 'Restore workspace' : 'Archive workspace'}</button></div>` : '');
     if (s.kind === 'series') {
-      const canSteerSeries = s.owner === me.email || !!cur.w.manage;
+      const sw = tree.find(x => x.series.some(x => x.id === s.id)) ?? cur?.w;
+      const canSteerSeries = s.owner === me.email || !!sw?.manage;
       h += (s.single || !canSteerSeries ? '' : `<h3>Name</h3><input type="text" id="sname" value="${esc(s.name)}">`)
         + `<h3>Who starts runs</h3>${startsHtml(s)}<h3>Wakes</h3>${seriesWakesSummaryHtml(s)}`
         + `<h3>Cost</h3><div class="sub">This series' runs have cost ${usd(s.cost, s.estimated)} so far, ${usd(s.cost / Math.max(1, s.closed), s.estimated)} per closed instance.</div>`
-        + (cur.w.archived ? (cur.w.manage ? '<div class="row2"><button class="btn" data-act="archive-workspace">Restore workspace</button></div>' : '') : s.single || !canSteerSeries ? '' : `<div class="row2"><button class="btn${s.archived ? '' : ' danger'}" data-act="archive-series">${s.archived ? 'Restore series' : 'Archive series'}</button></div>`);
+        + (sw?.archived ? (sw.manage ? '<div class="row2"><button class="btn" data-act="archive-workspace">Restore workspace</button></div>' : '') : s.single || !canSteerSeries ? '' : `<div class="row2"><button class="btn${s.archived ? '' : ' danger'}" data-act="archive-series">${s.archived ? 'Restore series' : 'Archive series'}</button></div>`);
     }
     h += '</div>';
   }
@@ -2395,7 +2396,7 @@ function renderPv() {
   d.dataset.key = key;
   d.dataset.signin = pv.signin ?? '';
   d.querySelectorAll('.pvb').forEach((b, i) => { if (scrolls[i]) [b.scrollTop, b.scrollLeft] = scrolls[i]; });
-  if (pv.settings?.kind === 'workspace' ? cur.w.archived : ['series', 'wakes'].includes(pv.settings?.kind) && (() => { const w = pv.settings.seriesId ? tree.find(x => x.series.some(s => s.id === pv.settings.seriesId)) : cur.w; const s = pv.settings.seriesId ? w?.series.find(x => x.id === pv.settings.seriesId) : cur.s; return archived(w, s); })()) {
+  if (pv.settings?.kind === 'workspace' ? pv.settings.archived : ['series', 'wakes'].includes(pv.settings?.kind) && (() => { const sid = pv.settings.seriesId ?? pv.settings.id; const w = sid ? tree.find(x => x.series.some(s => s.id === sid)) : cur?.w; const s = sid ? w?.series.find(x => x.id === sid) : cur?.s; return archived(w, s); })()) {
     d.querySelector('.pvb').insertAdjacentHTML('afterbegin', '<div class="sub">Archived · read-only</div>');
     for (const el of d.querySelectorAll('.pvb input, .pvb textarea, .pvb select')) el.disabled = true;
     for (const el of d.querySelectorAll('.pvb button:not([data-act=archive-series]):not([data-act=archive-workspace])')) el.remove();
@@ -2751,10 +2752,20 @@ function openWorkspaceSettings(id = cur?.w?.id) {
   renderPv();
 }
 
-async function openSeriesSettings(reuseLogins = false) {
-  const before = pv, at = location.hash, s = cur.s, logins = reuseLogins ? myLogins : applyLogins(await readLogins());
-  if (pv !== before || location.hash !== at || cur?.s?.id !== s?.id) return;
-  pv = { title: 'Series settings', settings: { ...s, kind: 'series', logins, cost: s.instances.reduce((t, i) => t + i.cost, 0), estimated: s.instances.some(i => i.estimated), closed: s.instances.filter(i => i.status === 'closed').length } };
+async function openSeriesSettings(reuseLogins = false, id = cur?.s?.id) {
+  const before = pv, at = location.hash;
+  const resolveSeries = () => {
+    const w = id ? tree.find(x => x.series.some(s => s.id === id)) : cur?.w;
+    const s = id ? w?.series.find(s => s.id === id) : cur?.s;
+    return s ? { w, s } : null;
+  };
+  if (!resolveSeries()) return closePv();
+  const logins = reuseLogins ? myLogins : applyLogins(await readLogins());
+  if (pv !== before || location.hash !== at) return;
+  const live = resolveSeries();
+  if (!live) return closePv();
+  const { w, s } = live;
+  pv = { title: 'Series settings', settings: { ...s, kind: 'series', wsArchived: w?.archived, wsManage: w?.manage, logins, cost: s.instances.reduce((t, i) => t + i.cost, 0), estimated: s.instances.some(i => i.estimated), closed: s.instances.filter(i => i.status === 'closed').length } };
   renderPv();
 }
 
@@ -3848,12 +3859,14 @@ async function onAct(act, el) {
       await api(`/api/series/${s.id}/credentials`, { method: 'PUT', body: JSON.stringify(body) });
     } catch (e) {
       await refresh();
-      if (pv?.settings?.kind === 'series') await openSeriesSettings(true);
+      if (pv?.settings?.kind === 'series') await openSeriesSettings(true, pv.settings.id);
       throw e;
     }
     await refresh();
-    await openSeriesSettings(true);
-    saved();
+    if (pv?.settings?.kind === 'series') {
+      await openSeriesSettings(true, pv.settings.id);
+      saved();
+    }
     if (!hadConsent && cur?.s?.id === s.id && editable() && !data.run && !data.queued && data.log.some(e => e.op === 'comment' || e.op === 'upload'))
       toast('Series credentials saved — comment or wake the instance to start a run', 'ok');
   }
@@ -4013,9 +4026,11 @@ async function onAct(act, el) {
     saved();
   }
   if (act === 'proposal-drop') {
+    const wsId = pv?.settings?.kind === 'workspace' ? pv.settings.id : null;
     await api(`/api/proposals/${el.dataset.id}`, { method: 'DELETE' });
     await refresh();
-    if (pv.settings.kind === 'waiting') renderPv(); else openWorkspaceSettings();
+    if (pv?.settings?.kind === 'waiting') renderPv();
+    else if (pv?.settings?.kind === 'workspace') openWorkspaceSettings(wsId ?? pv.settings.id);
   }
   // Accepting shows what it does now: the series coming and their names here, and who joins, as members unless made owners; for a
   // series, its owner if not here, whom you may leave out.
@@ -4297,7 +4312,7 @@ async function onAct(act, el) {
       title: `Transfer whole series: ${w.name} · ${s.name}`, text: 'Changes the owner of every instance, not just this one. Stops old runs and clears execution consent (pending schedules pause as requests until the new owner opts in). No credentials transfer: the incoming owner must explicitly consent before any run. This starts no run.',
       html: `<select id="ownerto"><option value="">Select the new series owner</option>${people.map(p => `<option value="${esc(p)}">${esc(me.names[p] ? `${called(p)} <${p}>` : p)}</option>`).join('')}</select>`, ok: 'Transfer whole series',
       act: () => api(`${path}/owner`, { method: 'PUT', body: JSON.stringify({ owner: $('#ownerto').value }) }),
-    })) { await refresh(); if (pv?.settings?.kind === 'series') await openSeriesSettings(true); }
+    })) { await refresh(); if (pv?.settings?.kind === 'series') await openSeriesSettings(true, pv.settings.id); }
   }
   if (act === 'start-go') {
     const s = pv.settings, label = $('#slabel')?.value.trim();
@@ -4435,14 +4450,16 @@ async function onAct(act, el) {
     if (pv) renderPv();
   }
   if (act === 'grant-approve' || act === 'grant-deny') {
+    const wsId = pv?.settings?.kind === 'workspace' ? pv.settings.id : null;
     await withBusyLabel(el, act === 'grant-approve' ? 'Approving…' : 'Denying…', async () => {
       await api(`/grants/${el.dataset.id}`, { method: 'POST', body: JSON.stringify({ approve: act === 'grant-approve' }) });
       await refresh();
     });
-    if (pv?.settings?.kind === 'workspace') openWorkspaceSettings();
+    if (pv?.settings?.kind === 'workspace') openWorkspaceSettings(wsId ?? pv.settings.id);
     else if (pv) renderPv();
   }
   if (act === 'grant-revoke') {
+    const wsId = pv?.settings?.kind === 'workspace' ? pv.settings.id : null;
     const allGrants = pv?.settings?.kind === 'logins' ? pv.settings.grants : tree.flatMap(w => w.grants);
     const g = allGrants.find(x => x.id === el.dataset.id);
     const liveMine = g ? allGrants.filter(x => x.person === me.email && x.site === g.site && (x.state === 'pending' || x.state === 'approved')) : [];
@@ -4462,7 +4479,7 @@ async function onAct(act, el) {
       await doRevoke();
     }
     await refresh();
-    if (pv?.settings?.kind === 'workspace') openWorkspaceSettings();
+    if (pv?.settings?.kind === 'workspace') openWorkspaceSettings(wsId ?? pv.settings.id);
     else if (pv) renderPv();
   }
   if (act === 'signin-save') {

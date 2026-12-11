@@ -1583,7 +1583,7 @@ function clearSkipStreak(inst: Instance) {
   if (changed) saveWakes(w);
 }
 
-function advanceWake(w: Wakes, id: string, wake: Wake) {
+function advanceWake(w: Wakes, id: string, wake: Wake, opts?: { clearDeadline?: boolean; nowMs?: number }) {
   const { deadlineTarget, deadlineLabel, skipCount: _c, skipSince: _s, lastSkipAt: _a, lastSkipMessage: _m, ...k } = wake;
   // A backstop never edits the recurring schedule's time or label, including if an older server reads it.
   if (deadlineTarget || deadlineLabel) {
@@ -1604,7 +1604,9 @@ function advanceWake(w: Wakes, id: string, wake: Wake) {
       })()
     : k.label;
   const { deadline: oldDeadline, ...base } = k;
-  const keepDeadline = oldDeadline && next.getTime() < Date.parse(oldDeadline) ? oldDeadline : undefined;
+  const nowMs = opts?.nowMs ?? Date.now();
+  const deadlineMs = oldDeadline ? Date.parse(oldDeadline) : NaN;
+  const keepDeadline = !opts?.clearDeadline && Number.isFinite(deadlineMs) && deadlineMs > nowMs && next.getTime() < deadlineMs ? oldDeadline : undefined;
   w.pending[id] = {
     ...base,
     ...(keepDeadline ? { deadline: keepDeadline } : {}),
@@ -1751,7 +1753,7 @@ async function checkWake(c: Check, from: string) {
     const forced = at >= deadline || (budget.aborted && expires === deadline);
     if (budget.aborted || at >= expires) { result = undefined; failure = 'timed out'; }
     else if (indexCut.signal.aborted || (c.indexes && !c.indexes.valid())) { result = undefined; failure = 'index snapshot changed'; }
-    advanceWake(w, id, liveWake);
+    advanceWake(w, id, liveWake, { clearDeadline: forced });
     w.fired[liveWake.target] = now;
     if (!forced && result?.decision === 'stop') {
       const skipState = {
@@ -1879,7 +1881,7 @@ export function fire() {
       const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
       const known = t.series[target] ? (label ? instances(target).find(i => !i.hole && i.label === label)?.id : undefined) : target, knownInst = known ? instance(known) : undefined;
       if (knownInst?.hole) {
-        if (recurring && wake.deadlineTarget && wake.target !== wake.deadlineTarget) advanceWake(w, id, wake);
+        if (recurring && wake.deadlineTarget && wake.target !== wake.deadlineTarget) advanceWake(w, id, wake, { clearDeadline: deadline, nowMs: Date.parse(now) });
         else delete w.pending[id];
         changed = true;
         continue;
@@ -1889,7 +1891,7 @@ export function fire() {
       const closedInstanceTarget = Boolean(!t.series[target] && knownInst && knownInst.doc.status !== 'open');
       const isRollover = Boolean(closedInstanceTarget && recurring && wake.rollover === true && !t.series[targetSeries].single && (!wake.inst || wake.inst === known));
       if (closedInstanceTarget && !isRollover) {
-        if (recurring && wake.deadlineTarget && wake.target !== wake.deadlineTarget) advanceWake(w, id, wake);
+        if (recurring && wake.deadlineTarget && wake.target !== wake.deadlineTarget) advanceWake(w, id, wake, { clearDeadline: deadline, nowMs: Date.parse(now) });
         else delete w.pending[id];
         changed = true;
         console.log(`a wake for ${named(t, knownInst!.seriesId)}/${knownInst!.label} found it ${knownInst!.doc.status}, so it woke nothing`);
@@ -1902,7 +1904,7 @@ export function fire() {
         && !!owner && canSee(owner, ws)
         && (s.consent.autonomous || (!!wake.immediate && !wake.inst && wake.from === s.owner));
       if (!authorized) {
-        advanceWake(w, id, wake);
+        advanceWake(w, id, wake, { clearDeadline: deadline, nowMs: Date.parse(now) });
         changed = true;
         if (!isRollover && knownInst && knownInst.doc.status !== 'open') {
           console.log(`a wake for ${named(t, knownInst.seriesId)}/${knownInst.label} found it ${knownInst.doc.status}, so it woke nothing`);
@@ -1940,7 +1942,7 @@ export function fire() {
         c.ended = checkWake(c, from).catch(e => console.error(`a wake check for ${inst?.id ?? targetSeries} failed to settle`, e));
         continue;
       }
-      advanceWake(w, id, wake);
+      advanceWake(w, id, wake, { clearDeadline: deadline, nowMs: Date.parse(now) });
       changed = true;
       w.fired[target] = now;
       if (!canStart) {
