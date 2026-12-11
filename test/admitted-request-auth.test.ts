@@ -173,7 +173,12 @@ for (const mixed of [false, true]) for (const path of ['/tokens', '/cli']) {
       headers.authorization = `Bearer ${token}`;
     }
     const asked = await (await call('POST', '/auth/cli', { name: 'late-cli' })).json();
-    const body = path === '/tokens' ? '{"name":"late","days":1}' : `code=${asked.code}&allow=yes`;
+    let cliCsrf = '';
+    if (path === '/cli') {
+      const formHtml = await (await fetch(`${base}/cli`, { method: 'POST', body: new URLSearchParams({ code: asked.code }), headers })).text();
+      cliCsrf = /name="csrf" value="([^"]+)"/.exec(formHtml)?.[1] ?? '';
+    }
+    const body = path === '/tokens' ? '{"name":"late","days":1}' : `code=${asked.code}&csrf=${encodeURIComponent(cliCsrf)}&allow=yes`;
     const finish = await delayed('POST', path, headers, body);
     await call('PUT', `/users/${ACTOR}`, { signout: true });
     const before = files();

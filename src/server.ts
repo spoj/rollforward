@@ -1320,13 +1320,19 @@ function prunePreviews(dir: string, keepPath?: string) {
   }
 }
 
-async function file(me: Me, res: ServerResponse, url: URL, preview: boolean) {
+async function file(me: Me, req: IncomingMessage, res: ServerResponse, url: URL, preview: boolean) {
   const [id, ...rest] = url.pathname.split('/').slice(2).map(decodeURIComponent);
   const rel = rest.join('/');
   if (posix.normalize(rel) !== rel || rel.split('/').includes('..')) throw new HttpError(400, 'bad path');
   const inst = instance(id);
   const t = treeView();
   mustSee(me, t.workspaces[t.series[inst.seriesId].workspace]);
+  const recheckFileAccess = () => {
+    const fresh = recheckRequest(req, true) ?? me;
+    const liveTree = treeView(), s = liveTree.series[inst.seriesId];
+    if (!s) throw new HttpError(404, 'not found');
+    mustSee(fresh, liveTree.workspaces[s.workspace]);
+  };
   if (inst.doc.status === 'deleted') throw new HttpError(404, 'the instance was deleted');
   if (rel === 'log.jsonl') inst.syncLog();
   const pin = url.searchParams.get('sha256');
@@ -1346,6 +1352,7 @@ async function file(me: Me, res: ServerResponse, url: URL, preview: boolean) {
         for await (const c of chunks) { sum.update(c); yield c; }
       }, createWriteStream(tmp, { flags: 'wx', mode: 0o600 }));
       if (sum.digest('hex') !== pin.toLowerCase() || inst.doc.status === 'deleted') throw new HttpError(404, 'Attachment unavailable');
+      recheckFileAccess();
       fd = openFile(dir, name)!;
     } finally {
       rmSync(tmp, { force: true });
@@ -1365,6 +1372,7 @@ async function file(me: Me, res: ServerResponse, url: URL, preview: boolean) {
         ? await resolveMailPreviewPart(inst, fd, name, url.searchParams)
         : leafPreviewQuery(name, url.searchParams);
       const kept = await previewCachePath(inst.id, name, part, fd);
+      recheckFileAccess();
       if (inst.doc.status === 'deleted') throw new HttpError(404, 'the instance was deleted');
       const hitFd = openCachedPreview(kept);
       if (hitFd !== undefined) {
@@ -1372,6 +1380,8 @@ async function file(me: Me, res: ServerResponse, url: URL, preview: boolean) {
         return sendStream(createReadStream('', { fd: hitFd }), res);
       }
       const stdout = await renderPreview(inst, fd, name, part);
+      recheckFileAccess();
+      if (inst.doc.status === 'deleted') throw new HttpError(404, 'the instance was deleted');
       res.writeHead(200, { 'content-type': 'application/json' });
       return void res.end(stdout);
     } finally {
@@ -2489,8 +2499,17 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const items = inst.doc.items;
     const itemSums = Object.fromEntries(await Promise.all(items.filter(i => i.file).map(async i => [i.id, await sha256(inst, i.file!)])));
     const prev = await previous(inst, items, itemSums);
+    let liveMe = me;
+    if (run) {
+      if (running(run.token) !== run) throw new HttpError(401, 'run ended');
+    } else {
+      liveMe = recheckRequest(req, true)!;
+    }
+    const liveTree = treeView(), s = liveTree.series[inst.seriesId];
+    if (!s) throw new HttpError(404, 'not found');
+    if (!run) mustSee(liveMe, liveTree.workspaces[s.workspace]);
     if (!verifyOnly && url.searchParams.get('peek') !== '1') see(by, inst.id, inst.log.at(-1)!.seq);
-    const liveTree = treeView(), s = liveTree.series[inst.seriesId], mine = active.get(inst.id);
+    const mine = active.get(inst.id);
     const openNow = inst.doc.status === 'open';
     const settings = seriesSettings(inst.series()), us = usersView();
     const who = owner(inst, liveTree, settings, us), current = { ...who, workspace: s.workspace };
@@ -2511,7 +2530,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
       noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(on, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
       held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by, true, liveTree, settings, us)),
-      summary: { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
+      summary: { ...summary(inst, liveMe, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
         noteNotices: archived(liveTree, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } } });
   }
   if (action === 'delta' && req.method === 'GET' && !run) {
@@ -2539,9 +2558,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       prev = await previous(inst, items, itemSums);
     }
     // Re-validate visibility and state synchronously after disk I/O with no further awaits.
+    const liveMe = recheckRequest(req, true)!;
     const liveTree = treeView(), s = liveTree.series[inst.seriesId];
     if (!s) throw new HttpError(404, 'not found');
-    mustSee(me, liveTree.workspaces[s.workspace]);
+    mustSee(liveMe, liveTree.workspaces[s.workspace]);
     if (afterCount > inst.log.length || inst.hole || inst.doc.status === 'deleted' || inst.doc.rev !== docRevBefore) {
       return send(res, 200, { reset: true });
     }
@@ -2611,7 +2631,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       noteStates: Object.fromEntries(on.map(n => [n.id, { op: n.settled?.op ?? 'open', ...(n.settled && { text: n.settled.text }), ...(n.request && { request: true }), ...(n.proposal && { proposal: n.proposal }) }])),
       noteNotices: openNow && !archived(liveTree, inst.seriesId) ? notices(on, discussion.dismissed, by, who.by, s.name).filter(n => n.kind === 'open') : [],
       held: [...new Set(inst.log.filter(e => e.op === 'expired').map(e => e.login as string))].filter(l => held(inst, l, who.by, true, liveTree, settings, us)),
-      summary: { ...summary(inst, me, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
+      summary: { ...summary(inst, liveMe, s.workspace, undefined, settings), seriesNotes: { notes: discussion.notes.filter(n => !n.anchor).length,
         noteNotices: archived(liveTree, inst.seriesId) ? [] : notices(discussion.notes, discussion.dismissed, by, settings.owner, s.name) } },
     });
   }
@@ -3171,8 +3191,11 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
           || /^\/api\/(?:instances\/[\w-]+(?:\/(?:summary|trace|delta))?|series\/[\w-]+\/notes)$/.test(p)))
         throw new HttpError(503, 'verification only: no work starts and no writes are accepted');
     }
-    const site = req.headers['sec-fetch-site'];
-    if (req.method !== 'GET' && site && site !== 'same-origin') throw new HttpError(403, 'cross-site request refused');
+    const site = req.headers['sec-fetch-site'], origin = req.headers.origin;
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      if (site && site !== 'same-origin') throw new HttpError(403, 'cross-site request refused');
+      if (origin && origin !== publicOrigin()) throw new HttpError(403, 'cross-site request refused');
+    }
     // What the sign-in pages show, before anyone signs in: the stylesheets, the theme's logo and the brand's.
     const css = req.method === 'GET' ? stylesheet(url.pathname) : undefined;
     if (css !== undefined) {
@@ -3365,8 +3388,8 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     // Each index the person can see, admins all, others those they are indexing.
     else if (url.pathname === '/api/indexes') send(res, 200, indexes().filter(x => me.role === 'admin' || x.people.some(p => p.who === me.email)));
-    else if (url.pathname.startsWith('/files/')) await file(me, res, url, false);
-    else if (url.pathname.startsWith('/preview/')) await file(me, res, url, true);
+    else if (url.pathname.startsWith('/files/')) await file(me, req, res, url, false);
+    else if (url.pathname.startsWith('/preview/')) await file(me, req, res, url, true);
     else if (url.pathname.startsWith('/api/')) await api(me, req, res, url);
     // The system monitor is admins' alone: to anyone else it isn't there.
     else if (url.pathname === '/monitor' || url.pathname.startsWith('/monitor/')) {
@@ -3411,6 +3434,11 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else if (/^\/logins\/[^/]+\/connect$/.test(url.pathname)) {
       // A link on another site must not start it: Microsoft may sign in again without asking.
       if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') throw new HttpError(403, 'connect from the Logins page');
+      if (!req.headers['sec-fetch-site'] && req.headers.referer) {
+        let refOrigin = '';
+        try { refOrigin = new URL(req.headers.referer).origin; } catch {}
+        if (refOrigin !== publicOrigin()) throw new HttpError(403, 'connect from the Logins page');
+      }
       const c = byLogin(decodeURIComponent(url.pathname.split('/')[2])), login = c && loginOf(c);
       if (!login?.scope) throw new HttpError(404, 'no connection signs in to Microsoft with that login');
       await connect(res, me.email, login);
@@ -3594,7 +3622,9 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     // What a person's login offers that they add themselves: Microsoft 365's sources and Databricks' warehouses.
     else if (/^\/logins\/[^/]+\/offers$/.test(url.pathname) && req.method === 'POST') {
       const id = decodeURIComponent(url.pathname.split('/')[2]), add = String((await json(req)).add ?? '');
-      await (id === 'm365' ? offer(me.email, add) : addWarehouse(me.email, id, add));
+      const check = () => { recheckRequest(req); };
+      await (id === 'm365' ? offer(me.email, add, check) : addWarehouse(me.email, id, add, check));
+      recheckRequest(req);
       send(res, 200, (track(me.email), 'ok'));
     }
     else if (/^\/logins\/[^/]+\/offers\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {

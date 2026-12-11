@@ -191,6 +191,7 @@ export function upsertUser(email: string, change: Partial<User>): User {
   if (change.disabled) {
     all[id].epoch = (all[id].epoch ?? 0) + 1;
     all[id].revoked_before = Date.now();
+    all[id].revoked_epoch = all[id].epoch;
     recordRevocation(id, all[id].oid, all[id].revoked_before);
   }
   if (canonical(all[id]) === before) return all[id];
@@ -395,7 +396,8 @@ export async function cli(req: IncomingMessage, res: ServerResponse, url: URL) {
   if (!own) throw new HttpError(403, 'tokens are made on the page');
   const form = req.method === 'POST' ? new URLSearchParams(await small(req)) : new URLSearchParams();
   recheckRequest(req);
-  if (!session(req)) throw new HttpError(401, 'sign in first');
+  const freshOwn = session(req);
+  if (!freshOwn) throw new HttpError(401, 'sign in first');
   const typed = (form.get('code') ?? '').toUpperCase().replace(/[^A-Z]/g, ''), a = typed && pending((_, a) => a.code.replace('-', '') === typed)?.[1];
   const show = (body: string) => res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
@@ -405,11 +407,16 @@ export async function cli(req: IncomingMessage, res: ServerResponse, url: URL) {
   if (!typed) return show(`<form method="post" action="/cli"><p>Type the code rf shows you.</p><input name="code" required autofocus autocomplete="off" placeholder="ABCD-EFGH" style="width:100%;margin:0 0 14px;padding:10px;font:600 18px monospace;letter-spacing:2px;text-transform:uppercase"><button class="ms">Next</button></form>
 <p class="bad" style="margin:16px 0 0">Type only a code rf showed on your own computer. Anyone who asks you to type theirs is asking for your access.</p>`);
   if (!a) return show('<p class="bad">No sign-in request has that code: it expired, was answered, or was mistyped. Run rf login URL again.</p>');
-  if (form.get('allow') === 'yes') a.token = newToken(own.email, a.name, 30);
+  const csrf = mac(`cli ${freshOwn.email} ${usersView()[freshOwn.email]?.epoch ?? 0} ${a.code}`);
+  if (form.get('allow')) {
+    const sentCsrf = form.get('csrf') ?? '';
+    if (!sentCsrf || !same(sentCsrf, csrf)) throw new HttpError(403, 'invalid confirmation token; reload the page and try again');
+  }
+  if (form.get('allow') === 'yes') a.token = newToken(freshOwn.email, a.name, 30);
   else if (form.get('allow')) a.denied = true;
   if (form.get('allow')) return show(`<p>${a.token ? `${esc(a.name)} is signed in as you. You can close this tab; the token is under Tokens, where you can revoke it.` : 'Denied. rf is not signed in.'}</p>`);
-  show(`<p><b>${esc(a.name)}</b>, asking from ${esc(a.from)} ${Math.round((Date.now() - a.at) / 60_000) || 'under a'} min ago, asks to act as you, ${esc(own.email)}, for 30 days: what you do on this site, from a shell or a desktop agent. Its name is what it says of itself.</p>
-<form method="post" action="/cli"><input type="hidden" name="code" value="${esc(a.code)}"><button class="ms" name="allow" value="yes">Allow</button><p></p><button class="ms" name="allow" value="no">Deny</button></form>`);
+  show(`<p><b>${esc(a.name)}</b>, asking from ${esc(a.from)} ${Math.round((Date.now() - a.at) / 60_000) || 'under a'} min ago, asks to act as you, ${esc(freshOwn.email)}, for 30 days: what you do on this site, from a shell or a desktop agent. Its name is what it says of itself.</p>
+<form method="post" action="/cli"><input type="hidden" name="code" value="${esc(a.code)}"><input type="hidden" name="csrf" value="${esc(csrf)}"><button class="ms" name="allow" value="yes">Allow</button><p></p><button class="ms" name="allow" value="no">Deny</button></form>`);
 }
 
 let discovered: { issuer: string; authorization_endpoint: string; token_endpoint: string; jwks_uri?: string; end_session_endpoint?: string } | undefined;
@@ -537,6 +544,7 @@ export async function verifyEntraJwt(token: string): Promise<{ me: Me; exp: numb
   }
 
   const known = all[email];
+  if (known.disabled) throw new HttpError(403, `${email} is disabled`);
   // Fence fresh JWT admission if an older server incremented `epoch` (e.g. sign-out during rollback) without updating `revoked_epoch`.
   if (known.revoked_epoch === undefined) {
     known.revoked_epoch = known.epoch ?? 0;
@@ -552,7 +560,6 @@ export async function verifyEntraJwt(token: string): Promise<{ me: Me; exp: numb
   if (revokedBefore && claims.iat * 1000 < revokedBefore) {
     throw new HttpError(401, 'this token was revoked; sign in again');
   }
-  if (known.disabled) throw new HttpError(403, `${email} is disabled`);
 
   // Never auto-provision or mutate stored users/groups from replayable bearer JWTs; fail closed when groups claim is absent.
   const jwtGroups = Array.isArray(claims.groups) ? claims.groups.map(String) : [];

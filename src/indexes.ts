@@ -56,8 +56,8 @@ const wakeGrant = (login?: Login) => login && !login.expired ? JSON.stringify([l
 const wakeOptedIn = (email: string) => { const p = asPerson(email); return !!p && can(p, 'wake-check'); };
 const indexed = (o: Offer) => /^m365:(item:|site:|mail:|onedrive$)/.test(o.id) && !o.name.startsWith('File ');
 const hasOffer = (person: string, offer: string) => !!m365(person)?.offers.some(o => o.id === offer);
-// A cache is kept up while its person's login offers its source and hasn't expired.
-const offered = (person: string, offer: string) => hasOffer(person, offer) && !m365(person)!.expired;
+// A cache is kept up while its person is active and their login offers its source and hasn't expired.
+const offered = (person: string, offer: string) => !!asPerson(person) && hasOffer(person, offer) && !m365(person)!.expired;
 const at = (person: string, offer: string) => join(personDir(person), 'index', createHash('sha256').update(offer).digest('hex').slice(0, 16));
 const feed = (c: Cache) => `${at(c.person, c.source)}.${c.gen}.ndjson.zst`;
 const load = (person: string, offer: string): Cache | undefined => (existsSync(`${at(person, offer)}.json`) ? JSON.parse(readFileSync(`${at(person, offer)}.json`, 'utf8')) : undefined);
@@ -153,11 +153,13 @@ function queue<T>(key: string, f: () => Promise<T>): Promise<T> {
 // The server calls Graph itself, as the person, as logins.ts does, not through a run's proxy; a list of requests goes as a $batch.
 const G = () => `${endpoints.graph}/v1.0`;
 async function call(email: string, path: string, requests?: object[]): Promise<any> {
+  const activePerson = () => { if (!asPerson(email)) throw new HttpError(409, `${email} is disabled or removed`); };
   const r = await fetch(`${G()}${path}`, {
     method: requests ? 'POST' : 'GET', body: requests && JSON.stringify({ requests }),
-    headers: { authorization: `Bearer ${await token(email, 'm365', scope())}`, ...(requests && { 'content-type': 'application/json' }) },
+    headers: { authorization: `Bearer ${await token(email, 'm365', scope(), activePerson)}`, ...(requests && { 'content-type': 'application/json' }) },
     signal: AbortSignal.timeout(120_000),
   });
+  activePerson();
   if (r.ok) return r.json();
   throw Object.assign(new Error(`Microsoft Graph answered ${r.status}: ${(await r.text()).slice(0, 300)}`), { status: r.status, after: Number(r.headers.get('retry-after')) || 60 });
 }
@@ -206,7 +208,7 @@ async function slice(person: string, offer: string, until: number): Promise<void
     if (c.wakeGrant && c.wakeGrant !== wakeGrant(login)) delete c.wakeGrant;
     const current = () => {
       const now = m365(person);
-      return !!now && loginGeneration(now) === generation && now.offers.some(o => o.id === offer)
+      return !!asPerson(person) && !!now && loginGeneration(now) === generation && now.offers.some(o => o.id === offer)
         && (!c.wakeGrant || now.expired || c.wakeGrant === wakeGrant(now));
     };
     let answers: { id: string; status: number; headers?: Record<string, string>; body: any }[];
@@ -481,6 +483,7 @@ async function begin(o: Offer, person: string, generation: string, ep: string, f
 // A person's caches start, or a site's libraries are listed again, in the background: when they add an offer or sign in, and at the
 // server's start.
 export function track(email: string) {
+  if (!asPerson(email)) return;
   const l = m365(email);
   if (!l || l.expired) return;
   for (const o of l.offers.filter(indexed)) {
@@ -765,7 +768,7 @@ export function startIndexing() {
     }
     if (resumed) save(c);
   }
-  for (const email of Object.keys(users())) track(email);
+  for (const email of Object.keys(users())) if (asPerson(email)) track(email);
   worker = (async () => {
     while (!stopping) {
       const compact = caches().find(c => c.compact && hasOffer(c.person, c.source) && (wakeRebuildAfter.get(at(c.person, c.source)) ?? 0) <= Date.now());

@@ -259,7 +259,8 @@ async function ownDrive(email: string, checkpoint: () => void): Promise<string> 
 // What a person's Microsoft 365 login offers, which they add one at a time, each checked by reading it as them: a mailbox by its
 // address, their own or one they may read; a SharePoint site, whole, by its link; or a folder, with all that is under it, or a
 // file, in SharePoint or in anyone's OneDrive, by any link to it. A whole OneDrive or library is its top folder's link.
-export async function offer(email: string, add: string): Promise<void> {
+export async function offer(email: string, add: string, checkpoint?: () => void): Promise<void> {
+  checkpoint?.();
   const v = add.trim();
   if (!logins(email).some(l => l.id === 'm365')) throw new HttpError(409, 'connect Microsoft 365 first');
   let o: Offer;
@@ -267,7 +268,7 @@ export async function offer(email: string, add: string): Promise<void> {
     const box = v.toLowerCase();
     if (box === email) needs('Mail.Read', 'read mail');
     else needs('Mail.Read.Shared', 'read shared mailboxes');
-    await graph(email, `/users/${encodeURIComponent(box)}/mailFolders/inbox`);
+    await graph(email, `/users/${encodeURIComponent(box)}/mailFolders/inbox`, checkpoint);
     o = { id: `m365:mail:${box}`, name: `Mailbox ${box}` };
   } else {
     if (!URL.canParse(v)) throw new HttpError(400, 'a mailbox address, or a link to a SharePoint site, or to a folder or file in SharePoint or OneDrive');
@@ -277,16 +278,16 @@ export async function offer(email: string, add: string): Promise<void> {
     const path = new URL(link).pathname.replace(/\/$/, '');
     if (/^\/(sites|teams)\/[^/]+$/.test(path)) {
       needs('Sites.Read.All', 'read SharePoint sites');
-      const site = await graph(email, `/sites/${u.hostname}:${path}`);
+      const site = await graph(email, `/sites/${u.hostname}:${path}`, checkpoint);
       o = { id: `m365:site:${site.id}`, name: `Site ${site.displayName ?? path}` };
     } else {
       needs('Files.Read.All', 'read OneDrive or SharePoint files');
-      const item = await graph(email, `/shares/u!${Buffer.from(link).toString('base64url')}/driveItem?$select=id,name,root,folder,parentReference`);
-      const d = await graph(email, `/drives/${encodeURIComponent(item.parentReference.driveId)}?$select=driveType,owner,sharePointIds`).catch(e => {
+      const item = await graph(email, `/shares/u!${Buffer.from(link).toString('base64url')}/driveItem?$select=id,name,root,folder,parentReference`, checkpoint);
+      const d = await graph(email, `/drives/${encodeURIComponent(item.parentReference.driveId)}?$select=driveType,owner,sharePointIds`, checkpoint).catch(e => {
         if (e instanceof HttpError && (e.status === 403 || e.status === 404)) return undefined;
         throw e;
       }), s = d?.sharePointIds, driveType = d?.driveType ?? item.parentReference.driveType;
-      const siteName = s ? await graph(email, `/sites/${new URL(s.siteUrl).hostname},${s.siteId},${s.webId}?$select=displayName`).then(x => x.displayName as string, e => {
+      const siteName = s ? await graph(email, `/sites/${new URL(s.siteUrl).hostname},${s.siteId},${s.webId}?$select=displayName`, checkpoint).then(x => x.displayName as string, e => {
         if (e instanceof HttpError && (e.status === 403 || e.status === 404)) return undefined;
         throw e;
       }) : undefined;
@@ -295,6 +296,7 @@ export async function offer(email: string, add: string): Promise<void> {
       o = { id: `m365:item:${item.parentReference.driveId}/${item.id}`, name: item.root ? where : `${item.folder ? 'Folder' : 'File'} ${item.name}, ${where}` };
     }
   }
+  checkpoint?.();
   const login = logins(email).find(l => l.id === 'm365');
   if (login) saveLogin(email, { ...login, offers: [...login.offers.filter(x => x.id !== o.id), o] });
 }

@@ -1855,8 +1855,11 @@ test("rf login without a token signs in through the browser: the person allows r
   assert.equal((await fetch(`${base}/cli`)).status, 200, 'not signed in, the page offers to sign in');
   assert.match(await (await call('GET', `/cli?code=${code}`)).text(), /Type the code rf shows you.+Anyone who asks you to type theirs/s, "a code in a link is no code typed");
   const typed = await fetch(`${base}/cli`, { method: 'POST', body: new URLSearchParams({ code: code.toLowerCase().replace('-', ' ') }), headers: { cookie: admin, 'sec-fetch-site': 'same-origin' } });
-  assert.match(await typed.text(), new RegExp(`rf on .+, asking from [0-9a-f.:]+ under a min ago, asks to act as you, ${adminEmail}, for 30 days`, 's'), 'typed, in any case and spacing, it says where the request came from');
-  const allow = await fetch(`${base}/cli`, { method: 'POST', body: new URLSearchParams({ code, allow: 'yes' }), headers: { cookie: admin, 'sec-fetch-site': 'same-origin' } });
+  const typedHtml = await typed.text();
+  assert.match(typedHtml, new RegExp(`rf on .+, asking from [0-9a-f.:]+ under a min ago, asks to act as you, ${adminEmail}, for 30 days`, 's'), 'typed, in any case and spacing, it says where the request came from');
+  const csrf = /name="csrf" value="([^"]+)"/.exec(typedHtml)?.[1] ?? '';
+  assert.ok(csrf.length > 10, 'confirmation form carries a CSRF token');
+  const allow = await fetch(`${base}/cli`, { method: 'POST', body: new URLSearchParams({ code, csrf, allow: 'yes' }), headers: { cookie: admin, 'sec-fetch-site': 'same-origin' } });
   assert.match(await allow.text(), /is signed in as you/);
   await once(p, 'exit');
   assert.match(out, new RegExp(`signed in as ${adminEmail}`));

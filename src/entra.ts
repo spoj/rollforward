@@ -2,7 +2,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError } from './store.ts';
 import { changes } from './system.ts';
-import { renew, upsertUser, users } from './auth.ts';
+import { asPerson, renew, upsertUser, users } from './auth.ts';
 import { loginGeneration, logins, personDir, saveLogin, seal, secret } from './logins.ts';
 
 // A person's Entra logins, each a connection's (connections.ts), such as Microsoft 365's: each access token comes from the login's
@@ -18,6 +18,7 @@ const current = (email: string, id: string) => logins(email).find(l => l.id === 
 // A token for `scope`, kept until it expires, or its login is signed in to again, as to grant more, or signed out of.
 export function token(email: string, id: string, scope: string[], checkpoint?: () => void): Promise<string> {
   checkpoint?.();
+  if (!asPerson(email)) return Promise.reject(new HttpError(409, `${email} is disabled or removed`));
   const key = `${id} ${email}`, t = tokens.get(key), login = current(email, id);
   if (!login || login.expired) return Promise.reject(Object.assign(new HttpError(409, `${email} has no current ${login?.name ?? id} login: they sign in to it on the Logins page`), { login: id, since: loginGeneration(login) ?? '' }));
   const generation = loginGeneration(login)!;
@@ -28,6 +29,7 @@ export function token(email: string, id: string, scope: string[], checkpoint?: (
   waiters.add(waiter);
   if (!pending) {
     const authorized = () => {
+      if (!asPerson(email)) throw new HttpError(409, `${email} is disabled or removed`);
       for (const w of waiters) {
         try { w.checkpoint?.(); return; }
         catch (e) { if (!(e instanceof HttpError)) throw e; }
@@ -40,6 +42,7 @@ export function token(email: string, id: string, scope: string[], checkpoint?: (
         // Until its person consents to what the server asks for anew, a Microsoft 365 login renews with what Microsoft last granted it.
         const sealed = secret(email, id), r = await renew(sealed, scope, authorized).catch(e => e.consent && login.scopes ? renew(sealed, login.scopes.map(s => `https://graph.microsoft.com/${s}`), authorized) : Promise.reject(e));
         const now = current(email, id);
+        if (!asPerson(email)) throw new HttpError(409, `${email} is disabled or removed`);
         if (now && loginGeneration(now) === generation) {
           if (id === 'm365' && r.scopes && JSON.stringify(r.scopes) !== JSON.stringify(now.scopes)) saveLogin(email, { ...now, scopes: r.scopes }, r.refresh);
           else if (r.refresh !== sealed) seal(email, id, r.refresh);
@@ -58,7 +61,11 @@ export function token(email: string, id: string, scope: string[], checkpoint?: (
     })().finally(() => inFlight.delete(inflightKey));
     inFlight.set(inflightKey, pending = { run, waiters });
   }
-  return pending.run.finally(() => { waiters.delete(waiter); checkpoint?.(); });
+  return pending.run.finally(() => {
+    waiters.delete(waiter);
+    checkpoint?.();
+    if (!asPerson(email)) throw new HttpError(409, `${email} is disabled or removed`);
+  });
 }
 
 // A person's sign-in to rollforward, kept as its refresh token, which signing in again replaces, waking what waited for it (waker.ts).
@@ -130,5 +137,5 @@ export async function confirm(email: string, checkpoint?: () => void, signal?: A
 // At the start, each Entra login is renewed once, so one this server's app can no longer renew, as after the app changed, shows as
 // expired, for its person to sign in again, before a run needs it.
 export async function checkLogins(entra: { id: string; scope: string[] }[]) {
-  for (const email of Object.keys(users())) for (const { id, scope } of entra) if (current(email, id) && !current(email, id)!.expired) await token(email, id, scope).catch(() => {});
+  for (const email of Object.keys(users())) if (asPerson(email)) for (const { id, scope } of entra) if (current(email, id) && !current(email, id)!.expired) await token(email, id, scope).catch(() => {});
 }
