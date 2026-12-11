@@ -522,10 +522,9 @@ function flush(a: Active) {
 
 // What a timer starts, as a kick's, logs what fails rather than ending the server.
 const starting = new Map<string, Set<symbol>>();
-const pendingRestart = new Set<string>();
 const startingCount = () => {
   let n = 0;
-  for (const s of starting.values()) n += s.size;
+  for (const id of starting.keys()) if (!busyInst(id)) n++;
   return n;
 };
 const dropStarting = (instId: string, token: symbol): boolean => {
@@ -538,21 +537,14 @@ const start = (inst: Instance) => {
   clearTimeout(debounce.get(inst.id));
   debounce.delete(inst.id);
   if (stopping || busyInst(inst.id)) return Promise.resolve();
-  if (starting.has(inst.id)) {
-    pendingRestart.add(inst.id);
-    return Promise.resolve();
-  }
   const token = Symbol(inst.id);
-  starting.set(inst.id, new Set([token]));
+  let set = starting.get(inst.id);
+  if (!set) { set = new Set(); starting.set(inst.id, set); }
+  set.add(token);
   return begin(inst, token)
     .catch(e => console.error(`a run of ${inst.id} failed to start`, e))
     .finally(() => {
-      const dropped = dropStarting(inst.id, token);
-      if (pendingRestart.delete(inst.id) && !stopping && !busyInst(inst.id) && due(inst)) {
-        void start(inst);
-      } else if (dropped && waiting.size) {
-        startWaiting();
-      }
+      if (dropStarting(inst.id, token) && waiting.size) startWaiting();
     });
 };
 
