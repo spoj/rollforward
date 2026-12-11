@@ -15,7 +15,7 @@ import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
 import { compactDecision, computeProjectionHash, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
-import { createDecider } from './decide.ts';
+import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
 import { token } from './entra.ts';
@@ -425,6 +425,17 @@ export function resolveLiveExecPolicyDecider(): Decide | undefined {
   return resolveDecider(loadExecPolicyConfig());
 }
 
+export function liveStage2SupportsImages(): boolean {
+  if (customDecider) return true;
+  const cfg = loadExecPolicyConfig();
+  return Boolean(cfg.decide && modelSupportsImages(cfg.decide.model));
+}
+
+export function sanitizeStage2Error(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return scrubFreeTextSecrets(redactApiKeys(raw)).replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
 function scrubForCap(item: string, budget: number): string {
   let raw = item;
   if (item.length > 65536) {
@@ -696,7 +707,7 @@ export function judgeLater(
         });
       },
       err => {
-        console.error(`stage2 verdict failed (${input.decisionId}):`, err instanceof Error ? err.message : err);
+        console.error(`stage2 verdict failed (${input.decisionId}):`, sanitizeStage2Error(err));
         if (isDeleted()) return;
         inst.append('server', 'verdict', {
           ...common,
@@ -1460,7 +1471,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         if (effectiveMode === 'enforce') {
           decision.stage2 = decide
             ? await decide(buildDecideInput(), AbortSignal.timeout(deadlineMs)).catch(err => {
-                console.error(`stage2 verdict failed (${decision.decisionId}):`, err instanceof Error ? err.message : err);
+                console.error(`stage2 verdict failed (${decision.decisionId}):`, sanitizeStage2Error(err));
                 return { action: 'deny' as const, reason: 'stage2_error' };
               })
             : { action: 'deny', reason: 'no_decider' };

@@ -968,6 +968,7 @@ test('comment markdown links decode %20, <angle-bracket>, and leading ./ paths w
         '[Cross](../20261211%201600/working/proposal_20261211%201600_booked.md)',
         '[CrossAngle](<../20261211 1600/working/proposal_20261211 1600_booked.md>)',
         '[Pct](working/100%_final.md)',
+        '[Combo](working/100%_final%20v2.md)',
         '![Chart](./working/AR%20chart%20(1).png)',
         '![ChartAngle](<working/AR chart (1) (2).png>)',
         '[Ref1](../20261211%201600#c2)',
@@ -975,26 +976,47 @@ test('comment markdown links decode %20, <angle-bracket>, and leading ./ paths w
         '[BadDot](working/%2e%2e/secret.md)',
         '[BadSlash](working/a%2fb.md)',
         '[BadBackslash](working/a%5cb.md)',
+        '[BadRawBackslash](working/a\\b.md)',
         '[BadNull](working/a%00b.md)',
         '[BadAngle](<working/../secret.md>)',
+        '[BadScheme1](./http://evil.com/a.md)',
+        '[BadScheme2](javascript%3aalert(1).png)',
+        '[BadMissingInst](../NoSuchInst/working/a.md)',
+        '![BadImgDot](working/%2e%2e/secret.png)',
+        '![BadImgAngle](<working/../secret.png>)',
+        '![BadImgCrossDot](../20261211%201600/working/%2e%2e/browser/shot.png)',
+        '![BadImgBrowser](browser/shot.png)',
+        '![BadImgMissingInst](../NoSuchInst/working/a.png)',
       ].join('\n');
       const d = document.createElement('div');
       d.innerHTML = md(comment);
+      // Also test single-pass decode on Series Notes context (ctx) & ../../ cross-series links: %2520 -> %20 (NOT space!) and %252f -> %2f (allowed literal!)
+      const noteDiv = document.createElement('div');
+      const ctx = { w: cur.w, s: cur.s, inst: cur.i.id };
+      noteDiv.innerHTML = inline(esc('[EncPct](working/100%2520tax.csv) [EncSlash](working/a%252fb.csv)'), '', undefined, ctx);
+      // Verify O(N) performance on adversarial unclosed brackets (no catastrophic backtracking):
+      const t0 = performance.now();
+      inline(esc('['.repeat(12000) + '](<' + 'a'.repeat(12000)));
+      const advMs = performance.now() - t0;
       return {
-        links: [...d.querySelectorAll('a[data-act=preview]')].map(a => [a.textContent, (a as HTMLElement).dataset.file]),
+        links: [...d.querySelectorAll('a[data-act=preview]')].map(a => [a.textContent, (a as HTMLElement).dataset.file ?? null, (a as HTMLElement).dataset.pin ? JSON.parse((a as HTMLElement).dataset.pin!) : null]),
         imgs: [...d.querySelectorAll('img[data-act=preview]')].map(i => [i.getAttribute('alt'), i.getAttribute('data-file'), i.getAttribute('src')]),
         crefs: [...d.querySelectorAll('a.cref')].map(a => [a.textContent, (a as HTMLElement).dataset.inst, (a as HTMLElement).dataset.seq]),
+        noteLinks: [...noteDiv.querySelectorAll('a[data-act=preview]')].map(a => [a.textContent, JSON.parse((a as HTMLElement).dataset.pin!)]),
+        advMs,
         text: d.textContent,
+        html: d.innerHTML,
       };
     });
 
     assert.deepEqual(parsed.links, [
-      ['Booked', 'working/proposal_20261211 1600_booked.md'],
-      ['Angle', 'working/proposal (v2) (final).md'],
-      ['DotSlash', 'working/proposal_20261211 1600_booked.md'],
-      ['Cross', '../20261211 1600/working/proposal_20261211 1600_booked.md'],
-      ['CrossAngle', '../20261211 1600/working/proposal_20261211 1600_booked.md'],
-      ['Pct', 'working/100%_final.md'],
+      ['Booked', 'working/proposal_20261211 1600_booked.md', null],
+      ['Angle', 'working/proposal (v2) (final).md', null],
+      ['DotSlash', 'working/proposal_20261211 1600_booked.md', null],
+      ['Cross', null, { inst: instId, path: 'working/proposal_20261211 1600_booked.md' }],
+      ['CrossAngle', null, { inst: instId, path: 'working/proposal_20261211 1600_booked.md' }],
+      ['Pct', 'working/100%_final.md', null],
+      ['Combo', 'working/100%_final v2.md', null],
     ]);
     assert.deepEqual(parsed.imgs, [
       ['Chart', 'working/AR chart (1).png', `/files/${instId}/working/AR%20chart%20(1).png`],
@@ -1004,11 +1026,17 @@ test('comment markdown links decode %20, <angle-bracket>, and leading ./ paths w
       ['Ref1', instId, '2'],
       ['Ref2', instId, '2'],
     ]);
-    for (const bad of ['BadDot', 'BadSlash', 'BadBackslash', 'BadNull', 'BadAngle']) {
+    assert.deepEqual(parsed.noteLinks, [
+      ['EncPct', { inst: instId, path: 'working/100%20tax.csv' }],
+      ['EncSlash', { inst: instId, path: 'working/a%2fb.csv' }],
+    ], 'Series Notes links decode percent-encoding only once');
+    assert.ok(parsed.advMs < 500, `adversarial input must run in linear time (took ${parsed.advMs.toFixed(1)}ms)`);
+    assert.equal(parsed.html.includes('/files/undefined/'), false, 'unmatched ../label must never render /files/undefined/');
+    for (const bad of ['BadDot', 'BadSlash', 'BadBackslash', 'BadRawBackslash', 'BadNull', 'BadAngle', 'BadScheme1', 'BadScheme2', 'BadMissingInst', 'BadImgDot', 'BadImgAngle', 'BadImgCrossDot', 'BadImgBrowser', 'BadImgMissingInst']) {
       assert.ok(parsed.text?.includes(`[${bad}]`), `${bad} must stay literal and never link`);
     }
 
-    // Click rendered comment links (%20 + cross-instance %20) and verify preview header + single-encoded fetch + body!
+    // Click rendered comment links (%20 + cross-instance %20) and verify preview header + single-encoded fetch + body + provenance gating!
     await tab.evaluate(() => {
       const seq = (data.log.at(-1)?.seq ?? 0) + 1;
       data.log.push({
@@ -1024,11 +1052,38 @@ test('comment markdown links decode %20, <angle-bracket>, and leading ./ paths w
     await tab.locator('#conv a[data-act=preview]', { hasText: 'Booked' }).click();
     await tab.locator('#pv .say', { hasText: 'All lines reconciled cleanly.' }).waitFor({ state: 'visible' });
     assert.equal(await tab.locator('#pv .pvh b').innerText(), 'proposal_20261211 1600_booked.md');
+    assert.equal(await tab.locator('#pv .pv-prov').count(), 1, 'local working/ file shows provenance in preview');
     await tab.keyboard.press('Escape');
 
     await tab.locator('#conv a[data-act=preview]', { hasText: 'Cross' }).click();
     await tab.locator('#pv .say', { hasText: 'All lines reconciled cleanly.' }).waitFor({ state: 'visible' });
     assert.equal(await tab.locator('#pv .pvh b').innerText(), 'proposal_20261211 1600_booked.md');
+    assert.equal(await tab.locator('#pv .pv-prov').count(), 0, 'cross-instance pinned preview omits current-instance provenance');
+    await tab.keyboard.press('Escape');
+
+    // Verify browser/ log preview omits fake "Made by Agent" provenance, and comment-attached Input tile resolves uploader (never "someone")!
+    const provChecks = await tab.evaluate(() => {
+      const attFile = 'upload/attachments/c5-spec.pdf';
+      const seq1 = (data.log.at(-1)?.seq ?? 0) + 1;
+      data.log.push(
+        { seq: seq1, at: '2026-12-11T08:05:00Z', by: 'alice@demo.test', op: 'comment', thread: `c${seq1}`, item: null, ref: null, text: 'Attached spec', files: [attFile] },
+        { seq: seq1 + 1, at: '2026-12-11T08:06:00Z', by: 'agent', op: 'point', item: 'spec-att', file: attFile },
+      );
+      const attProv = provenance(attFile);
+      pv = { path: 'browser/run 1 erp.jsonl', title: 'run 1 erp.jsonl', kind: 'text', text: '{}' };
+      renderPv();
+      const browserProvCount = document.querySelectorAll('#pv .pv-prov').length;
+      pv = { path: attFile, title: 'c5-spec.pdf', kind: 'text', text: 'spec' };
+      renderPv();
+      const attProvHtml = document.querySelector('#pv .pv-prov')?.textContent ?? '';
+      return { attProv, browserProvCount, attProvHtml };
+    });
+    assert.equal(provChecks.browserProvCount, 0, 'browser/ file preview must NOT render provenance bar');
+    assert.equal(provChecks.attProv.person, true);
+    assert.equal(provChecks.attProv.by, 'alice@demo.test');
+    assert.equal(provChecks.attProv.at, '2026-12-11T08:05:00Z');
+    assert.match(provChecks.attProvHtml, /Uploaded by /);
+    assert.equal(provChecks.attProvHtml.includes('someone'), false, 'comment-attached Input file must NOT fall back to "someone"');
 
     assert.deepEqual(fetchedPaths, [
       `/files/${instId}/working/proposal_20261211%201600_booked.md`,

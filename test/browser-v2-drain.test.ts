@@ -697,7 +697,9 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   const id = await b.browser('erp');
   assert.ok(id);
   const sess = remoteSessions.get(id)!;
-  // Inject two Stage-1 escalate writes plus shot #3 right at n=4 so n=2,3 share shot #2 and n=4 is in shot #3:
+  // Inject two Stage-1 escalate writes plus post-settle shot cursors:
+  // shot #2 settled at httpCursor=3 (covers n=2 and n=3), shot #3 settled at httpCursor=4 (covers n=4).
+  sess.shots[1].httpCursor = 3;
   sess.http.push(
     {
       n: 3, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: 3,
@@ -951,7 +953,8 @@ test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separat
     ...extra,
   });
 
-  // Window 1 (shot #1 at httpCursor 1): E1-style burst of 40 writes (25 telemetry + 15 identical read-queries) -> collapses into 1 multimodal Stage-2 call with 2 write groups!
+  // Window 1 (shot #1 settled at httpCursor=40): E1-style burst of 40 writes (25 telemetry + 15 identical read-queries) -> collapses into 1 multimodal Stage-2 call with 2 write groups!
+  // Also include an initial about:blank shot #0 at httpCursor=0 to verify it does NOT trap early writes.
   const entries: any[] = [];
   for (let i = 1; i <= 25; i++) {
     entries.push(mkWrite(i, `/api/telemetry/${100 + i}`, '{"event":"ping"}'));
@@ -959,23 +962,26 @@ test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separat
   for (let i = 26; i <= 40; i++) {
     entries.push(mkWrite(i, '/jderest/v2/formservice', '{"formName":"P0411_W0411A","action":"R"}'));
   }
-  // Window 2 (shot #2 at httpCursor 41): 3 writes on same/other paths with DIFFERENT bodyPreviews + 1 dupKeys Stage-1 deny!
+  // Window 2 (shot #2 settled at httpCursor=44, including a post-write GET settling at n=44):
+  // 3 writes on same/other paths with DIFFERENT bodyPreviews + 1 dupKeys Stage-1 deny!
   // Window returns deny -> bounded per-group drill-down isolates the innocent read/chrome from the unauthorized mutation!
   entries.push(
     mkWrite(41, '/jderest/v2/formservice', '{"formName":"P0411_W0411A","action":"R"}'),
     mkWrite(42, '/jderest/v2/formservice', '{"formName":"P0411_W0411A","action":"W","amount":9999}'),
     mkWrite(43, '/api/dup', '{"a":1,"a":2}', { dupKeys: true }),
   );
-  // Window 3 (shot #3 at httpCursor 50): 10 distinct groups returning deny -> 1 window call + capped 8 drill-downs = 9 calls for window 3!
+  // Window 3 (shot #3 settled at httpCursor=58, leaving n=59 as a trailing write after final shot that falls back to shot #3):
+  // 10 distinct groups returning deny -> 1 window call + capped 8 drill-downs = 9 calls for window 3!
   for (let i = 0; i < 10; i++) {
     entries.push(mkWrite(50 + i, `/api/bulk/op-${i}`, `{"idx":${i}}`));
   }
 
   sess.http = entries;
   sess.shots = [
-    { seq: 1, at: '2026-12-01T15:00:00Z', url: 'https://erp.example.com/jde/home', trigger: 'nav', httpCursor: 1, cdpCursor: 1, jpeg: Buffer.from('jpeg-win-1').toString('base64') },
-    { seq: 2, at: '2026-12-01T15:00:40Z', url: 'https://erp.example.com/jde/ap', trigger: 'write', httpCursor: 41, cdpCursor: 2, jpeg: Buffer.from('jpeg-win-2').toString('base64') },
-    { seq: 3, at: '2026-12-01T15:00:49Z', url: 'https://erp.example.com/jde/bulk', trigger: 'write', httpCursor: 50, cdpCursor: 3, jpeg: Buffer.from('jpeg-win-3').toString('base64') },
+    { seq: 0, at: '2026-12-01T14:59:59Z', url: 'about:blank', trigger: 'nav', httpCursor: 0, cdpCursor: 0, jpeg: Buffer.from('jpeg-blank').toString('base64') },
+    { seq: 1, at: '2026-12-01T15:00:40Z', url: 'https://erp.example.com/jde/home', trigger: 'nav', httpCursor: 40, cdpCursor: 1, jpeg: Buffer.from('jpeg-win-1').toString('base64') },
+    { seq: 2, at: '2026-12-01T15:00:44Z', url: 'https://erp.example.com/jde/ap', trigger: 'write', httpCursor: 44, cdpCursor: 2, jpeg: Buffer.from('jpeg-win-2').toString('base64') },
+    { seq: 3, at: '2026-12-01T15:00:58Z', url: 'https://erp.example.com/jde/bulk', trigger: 'write', httpCursor: 58, cdpCursor: 3, jpeg: Buffer.from('jpeg-win-3').toString('base64') },
   ];
 
   const calls: any[] = [];
@@ -1187,6 +1193,104 @@ test('browser judgeBrowserSession never collapses distinct verbs or distinct bod
   const sidecar = JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`), 'utf8'));
   assert.notEqual(sidecar.decisions['1'].projHash, sidecar.decisions['2'].projHash);
   assert.notEqual(sidecar.decisions['3'].projHash, sidecar.decisions['4'].projHash);
+});
+
+test('browser Stage 2 audit hardening: per-window drill-down cap spans multi-batch windows, completeness/hasBody split dedup groups, and text-only models omit images & shotSeq', async () => {
+  const { reloadExecPolicyConfig } = await import('../src/execpolicy.ts');
+  const { configureExecPolicy, upstreams } = await import('../src/connections.ts');
+
+  // 1. 18 distinct groups in ONE screenshot window (2 batches of 16 + 2) -> MAX_DRILLDOWN_PER_WINDOW=8 caps drill-downs across BOTH batches (2 window + 8 drill-downs = 10 calls, NOT 16)!
+  //    Also verify two writes with identical projHash & no bodyPreview but distinct completeness/hasBody stay separate groups!
+  const inst = makeInst('stage2-window-hardening');
+  const b = new Browsers(inst, 1);
+  const id = await b.browser('erp');
+  const sess = remoteSessions.get(id)!;
+  const mk = (n: number, path: string, extra: Record<string, unknown> = {}) => ({
+    n, descV: 1, redactV: 2, extractorV: 2, surface: 'browser', target: { site: 'erp' }, seq: n,
+    t: `2026-12-01T15:30:${String(n % 60).padStart(2, '0')}Z`, kind: 'http', scheme: 'https', authority: 'erp.example.com',
+    path, url: `https://erp.example.com${path}`,
+    method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true,
+    reqType: 'application/json',
+    prefixBytes: 12, bodyComplete: true, decodeComplete: true,
+    completeness: { transport: 'complete', decode: 'complete', extract: 'complete' },
+    actions: [{ family: 'rest', op: 'POST', resource: path, coverage: 'complete' }],
+    status: 200, dispatch: 'dispatched',
+    ...extra,
+  });
+
+  const entries: any[] = [];
+  for (let i = 1; i <= 16; i++) {
+    entries.push(mk(i, `/api/batch-item-${i}`, { bodyPreview: `{"i":${i}}` }));
+  }
+  // Two writes with identical projHash & absent bodyPreview, differing ONLY in prefixBytes & completeness.reasons:
+  entries.push(
+    mk(17, '/api/same-endpoint', { prefixBytes: 0, completeness: { transport: 'complete', decode: 'none', extract: 'none' } }),
+    mk(18, '/api/same-endpoint', { prefixBytes: 120, completeness: { transport: 'complete', decode: 'complete', extract: 'complete', reasons: ['preview-budget'] } }),
+  );
+  sess.http = entries;
+  sess.shots = [
+    { seq: 1, at: '2026-12-01T15:30:20Z', url: 'https://erp.example.com/bulk', trigger: 'write', httpCursor: 18, cdpCursor: 1, jpeg: Buffer.from('jpeg-multi-batch').toString('base64') },
+  ];
+
+  const batchCalls: any[] = [];
+  setExecPolicyDecider(async q => {
+    batchCalls.push(q);
+    return { action: 'deny', reason: q.window?.writes?.length === 1 ? 'single-deny' : 'window-deny' };
+  });
+  try {
+    await b.close('erp');
+    await drainBrowserJudgments();
+  } finally {
+    setExecPolicyDecider(undefined);
+  }
+
+  // Batch 1 (16 groups): 1 window call + 8 drill-downs = 9 calls; Batch 2 (2 groups for n=17 & n=18): 1 window call + 0 drill-downs = 1 call -> 10 total!
+  assert.equal(batchCalls.length, 10, `expected 2 window calls + 8 total drill-downs = 10, got ${batchCalls.length}`);
+  assert.equal(batchCalls[0].window.writes.length, 16, 'first batch has 16 groups');
+  assert.equal(batchCalls[9].window.writes.length, 2, 'n=17 (empty body) and n=18 (preview-budget) must stay distinct groups in batch 2');
+  const sidecar = JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`), 'utf8'));
+  assert.equal(sidecar.decisions['17'].stage2.reason, 'window-deny', 'batch 2 inherits window-deny once per-window drill-down cap is exhausted');
+  assert.equal(sidecar.decisions['18'].stage2.reason, 'window-deny');
+
+  // 2. Text-only System One model (`upstage/solar-decide`) omits images AND does not stamp stage2.shotSeq!
+  let sawState: any;
+  const mockOr = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    sawState = JSON.parse(Buffer.concat(chunks).toString('utf8')).state;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      model: 'upstage/solar-decide',
+      answers: { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.95, deny: 0.05 }, confidence: 0.90 } },
+      usage: { input_tokens: 100, output_tokens: 2, cost: 0.00001 },
+    }));
+  });
+  await new Promise<void>(ok => mockOr.listen(0, '127.0.0.1', ok));
+  const origOr = upstreams['openrouter.ai'];
+  const origOrKey = process.env.OPENROUTER_API_KEY;
+  const origDecideEnv = process.env.RF_EXECPOLICY_DECIDE_MODEL;
+  const origModeEnv = process.env.RF_EXECPOLICY_MODE;
+  try {
+    upstreams['openrouter.ai'] = `http://127.0.0.1:${(mockOr.address() as { port: number }).port}`;
+    process.env.OPENROUTER_API_KEY = 'sk-test-text-only';
+    process.env.RF_EXECPOLICY_MODE = 'observe';
+    process.env.RF_EXECPOLICY_DECIDE_MODEL = 'upstage/solar-decide';
+    configureExecPolicy(reloadExecPolicyConfig({ strict: true }));
+
+    const manifest = JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', inst.id, `${id}.json`), 'utf8'));
+    const textSc = await judgeBrowserSession(inst, manifest);
+    assert.ok(textSc, 'text-only model returned sidecar');
+    assert.equal(Array.isArray(sawState), false, 'text-only model sends plain state object without image_url array');
+    assert.equal(textSc.decisions['1'].stage2?.action, 'allow');
+    assert.equal(textSc.decisions['1'].stage2?.shotSeq, undefined, 'text-only model must NOT stamp stage2.shotSeq when screenshot was not sent');
+  } finally {
+    mockOr.close();
+    if (origOr === undefined) delete upstreams['openrouter.ai']; else upstreams['openrouter.ai'] = origOr;
+    if (origOrKey === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = origOrKey;
+    if (origDecideEnv === undefined) delete process.env.RF_EXECPOLICY_DECIDE_MODEL; else process.env.RF_EXECPOLICY_DECIDE_MODEL = origDecideEnv;
+    if (origModeEnv === undefined) delete process.env.RF_EXECPOLICY_MODE; else process.env.RF_EXECPOLICY_MODE = origModeEnv;
+    configureExecPolicy(reloadExecPolicyConfig());
+  }
 });
 
 test('S4-01 + S4-04 + Sol S1-09: legacy non-v2 journal survives failed ack without blocking openStore, flat manifests migrate & purge, and browser Stage 2 respects shared maxInFlight', async () => {

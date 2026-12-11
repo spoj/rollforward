@@ -382,6 +382,7 @@ test('[P1] inline() markdown renderer prevents HTML attribute breakout, mid-tag 
         imgPathPass6: renderDom('![pic](working/[x](#c2) onerror=alert(1).png)'),
         imgPathPass6File: renderDom('![pic](working/[x](#c2) onerror=alert(1).png)', false, null),
         linkPathPass6: renderDom('[report](working/[x](#c2).csv)'),
+        linkPathPass6File: renderDom('[report](working/[x](#c2).csv)', false, null),
         codeSpans: renderDom('`[link](working/a.csv)` and `![img](working/a.png)` and `[ref](#c2)` and `**bold**`'),
         slicePass2Name: renderDom('[prefix ![a](working/foo](working/bar.csv).png)'),
         slicePass2Path: renderDom('[foo](working/![alt](working/a.png))'),
@@ -413,11 +414,16 @@ test('[P1] inline() markdown renderer prevents HTML attribute breakout, mid-tag 
     assert.equal(result.imgPathPass6File.imgs[0].onerror, null);
     assert.equal(result.imgPathPass6File.imgs[0].file, 'working/[x](#c2) onerror=alert(1).png');
 
-    // Pass 6 must NOT break out of <a data-file="..."> or create nested <a>
+    // Pass 6 must NOT break out of <a data-pin="..."> / <a data-file="..."> or create nested <a>
     assert.equal(result.linkPathPass6.links.length, 1);
     assert.equal(result.linkPathPass6.links[0].act, 'preview');
     assert.equal(result.linkPathPass6.links[0].nestedA, 0);
-    assert.equal(result.linkPathPass6.links[0].file, 'working/[x](#c2).csv');
+    assert.equal(result.linkPathPass6.links[0].pin, JSON.stringify({ inst: 'i1', path: 'working/[x](#c2).csv' }));
+
+    assert.equal(result.linkPathPass6File.links.length, 1);
+    assert.equal(result.linkPathPass6File.links[0].act, 'preview');
+    assert.equal(result.linkPathPass6File.links[0].nestedA, 0);
+    assert.equal(result.linkPathPass6File.links[0].file, 'working/[x](#c2).csv');
 
     // Backtick code blocks must stay untouched by Passes 1, 2, 5, 6
     assert.equal(result.codeSpans.codes.length, 4);

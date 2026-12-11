@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { OPENROUTER_CLASSIFIER_MODELS, OPENROUTER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models'
 import { isStructuredBody, type SafeRequestProjection } from './extract.ts'
 import { rfDir, treeView } from './system.ts'
 
@@ -113,6 +114,15 @@ let cachedConfigDecideEnv: string | undefined
 let cachedConfig: ExecPolicyConfig | undefined
 let cachedScopes: ExecPolicyScopes = EMPTY_SCOPES
 
+const MODEL_DATE_SUFFIX_RE = /-\d{8}$/
+
+function isKnownChatOnlyModel(model: string): boolean {
+  if (Object.hasOwn(OPENROUTER_CLASSIFIER_MODELS, model)) return false
+  const base = model.replace(MODEL_DATE_SUFFIX_RE, '')
+  if (base !== model && Object.hasOwn(OPENROUTER_CLASSIFIER_MODELS, base)) return false
+  return Object.hasOwn(OPENROUTER_MODELS, model) || (base !== model && Object.hasOwn(OPENROUTER_MODELS, base))
+}
+
 function parseModelSlug(raw: unknown, label: string): string {
   if (typeof raw !== 'string') {
     throw new Error(`${label} must be a non-empty string`)
@@ -120,6 +130,9 @@ function parseModelSlug(raw: unknown, label: string): string {
   const trimmed = raw.trim()
   if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
     throw new Error(`${label} must be a non-empty string without whitespace`)
+  }
+  if (isKnownChatOnlyModel(trimmed)) {
+    throw new Error(`${label} must be a System One classifier model (chat model "${trimmed}" is not supported on /api/v1/systemone)`)
   }
   return trimmed
 }

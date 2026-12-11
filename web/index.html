@@ -936,6 +936,9 @@ function logIndex() {
     if (op !== 'corrected' && op !== 'said') ix.bySeq.set(e.seq, e);
     else if (!ix.bySeq.has(e.seq)) ix.bySeq.set(e.seq, e);
     if (op === 'upload' && !ix.uploads.has(e.file)) ix.uploads.set(e.file, e);
+    if (op === 'comment' && e.by && e.by !== 'agent' && e.by !== 'server' && Array.isArray(e.files)) {
+      for (const f of e.files) if (typeof f === 'string' && f.startsWith('upload/') && !ix.uploads.has(f)) ix.uploads.set(f, e);
+    }
     if (op === 'point') {
       if (e.file) {
         ix.points.set(e.file, e);
@@ -1394,6 +1397,8 @@ function renderAudit() {
     html: s.kind === 'say' ? `${actor('agent', s.at)} said ${inlineMd(firstLine(s.text).replace(/^#+\s+/, ''))}`
       : `<b>${VERB[s.kind] ?? esc(s.kind)}</b> <code>${esc(firstLine(s.kind === 'bash' ? s.text : s.text.split(`/${cur.s.name}/`).pop()))}</code> \u23BF ${res(s)}`,
   }));
+  const answeredSends = new Set(data.log.filter(e => e.op === 'call' && typeof e.sent === 'number').map(e => e.sent));
+  const auditEntries = list => list.filter(e => !(e.op === 'send' && answeredSends.has(e.seq)));
   const auditAt = e => {
     const alt = e.op === 'call' ? e.startedAt : e.op === 'shot' ? e.capturedAt : null;
     return typeof alt === 'string' && Number.isFinite(Date.parse(alt)) ? alt : e.at;
@@ -1402,7 +1407,7 @@ function renderAudit() {
   const rowHtml = r => `<div class="e"><span class="tm" title="${esc(fullWhen(r.at))}">${shortWhen(r.at)}</span><div>${r.html}</div></div>`;
   if (runs < AUDIT_LAZY_RUNS) {
     const trace = cur?.i && linesKey.startsWith(`${p}:`) ? lines : [];
-    const rows = [...data.log.map(logRow), ...stepRows(trace)].sort((a, b) => a.ts - b.ts);
+    const rows = [...auditEntries(data.log).map(logRow), ...stepRows(trace)].sort((a, b) => a.ts - b.ts);
     put($('#audit'), `<div class="sub">${plural(runs, 'run')}, ${usd(cost, est)}</div>` + rows.map(rowHtml).join(''));
     if ($('#log').dataset.end !== 'no') $('#log').scrollTop = $('#log').scrollHeight;
     return;
@@ -1417,7 +1422,7 @@ function renderAudit() {
   }
   auditLastRun = Math.max(auditLastRun, latestRun);
   const parts = [`<div class="sub"><span>${plural(runs, 'run')}, ${usd(cost, est)}</span></div>`];
-  for (const e of pre) parts.push(rowHtml(logRow(e)));
+  for (const e of auditEntries(pre)) parts.push(rowHtml(logRow(e)));
   for (const g of groups) {
     const open = auditOpen.has(g.run);
     const activeHere = data.run?.n === g.run;
@@ -1430,7 +1435,7 @@ function renderAudit() {
       if (auditLoadingRuns.has(g.run)) {
         parts.push('<div class="empty" role="status"><span class="spin"></span> Loading run trace…</div>');
       } else {
-        const rows = [...g.entries.map(logRow), ...stepRows(auditRuns.get(g.run))].sort((a, b) => a.ts - b.ts);
+        const rows = [...auditEntries(g.entries).map(logRow), ...stepRows(auditRuns.get(g.run))].sort((a, b) => a.ts - b.ts);
         for (const r of rows) parts.push(rowHtml(r));
       }
     }
@@ -1532,23 +1537,24 @@ const inlineMd = s => esc(s)
   .replace(/(<code>[^]*?<\/code>|<[^>]*>)|\*\*(.+?)\*\*/g, (m, skip, b) => skip || `<strong>${b}</strong>`);
 const unesc = s => s.replace(/&(amp|quot|#39|lt|gt);/g, (_, k) => ({ amp: '&', quot: '"', '#39': "'", lt: '<', gt: '>' }[k]));
 function decodeUriSeg(seg) {
-  if (!seg.includes('%')) return seg;
-  let dec;
-  try { dec = decodeURIComponent(seg); } catch { return seg; }
+  const dec = seg.includes('%')
+    ? seg.replace(/(?:%[0-9a-f]{2})+/gi, m => { try { return decodeURIComponent(m); } catch { return m; } })
+    : seg;
   return /[\\/\0]/.test(dec) ? null : dec;
 }
 function normalizeMdPath(raw) {
   let s = raw.trim();
   if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1);
-  if (!s || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(s)) return null;
-  s = s.replace(/^(?:\.\/)+/, '');
+  if (!s) return null;
   const out = [];
   for (const seg of s.split('/')) {
     const dec = decodeUriSeg(seg);
     if (dec === null) return null;
     out.push(dec);
   }
-  return out.join('/');
+  const res = out.join('/').replace(/^(?:\.\/)+/, '');
+  if (!res || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(res)) return null;
+  return res;
 }
 function cleanSubpath(sub) {
   const parts = [];
@@ -1559,19 +1565,18 @@ function cleanSubpath(sub) {
   }
   return parts.length >= 2 && (parts[0] === 'upload' || parts[0] === 'working') ? parts.join('/') : null;
 }
-function resolveRelPath(raw, ctx) {
-  const norm = normalizeMdPath(raw);
+function resolveNormalizedRelPath(norm, ctx) {
   if (!norm) return null;
   let m;
   if ((m = norm.match(/^\.\.\/\.\.\/([^/]+)\/([^/]+)\/((?:upload|working)\/.+)$/))) {
-    if (m[1] === '..' || m[2] === '..') return null;
+    if (m[1] === '..' || m[2] === '..' || m[1] === '.' || m[2] === '.') return null;
     const targetS = ctx.w?.series.find(x => x.name === m[1]);
     const targetI = targetS?.instances.find(i => i.label === m[2]);
     const path = cleanSubpath(m[3]);
     return targetI && path ? { inst: targetI.id, path, title: `${targetS.name} \u00b7 ${targetI.label} \u00b7 ${path}` } : null;
   }
   if ((m = norm.match(/^\.\.\/([^/]+)\/((?:upload|working)\/.+)$/))) {
-    if (m[1] === '..') return null;
+    if (m[1] === '..' || m[1] === '.') return null;
     const targetS = ctx.s?.instances.some(i => i.label === m[1]) ? ctx.s : ctx.noteSeries;
     const targetI = targetS?.instances.find(i => i.label === m[1]);
     const path = cleanSubpath(m[2]);
@@ -1582,6 +1587,9 @@ function resolveRelPath(raw, ctx) {
     return ctx.inst && path ? { inst: ctx.inst, path, title: path } : null;
   }
   return null;
+}
+function resolveRelPath(raw, ctx) {
+  return resolveNormalizedRelPath(normalizeMdPath(raw), ctx);
 }
 const relLinkHtml = (hit, label = esc(fname(hit.path))) =>
   `<a data-act="preview" data-pin="${esc(JSON.stringify({ inst: hit.inst, path: hit.path }))}" title="${esc(hit.title)}">${label}</a>`;
@@ -1601,49 +1609,53 @@ const crefs = h => h.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|(?<![
 // [name](#cN) links a comment, and [name](../<label>#cN) one of another instance, last, so what its title quotes of the comment is
 // left as it is.
 function inline(s, base, inst, ctx) {
-  let out = s.replace(/(<[^>]*>|`[^`<>]+`)|!\[([^\]<>]*)\]\((?:&lt;((?:(?!&lt;|&gt;)[^<>\n])+\.(?:png|jpe?g|gif|webp|svg))&gt;|((?:[^()<>]|\([^()<>]*\))+\.(?:png|jpe?g|gif|webp|svg)))\)/gi, (m, skip, alt, angled, bare) => {
-    if (skip) return skip;
-    const raw = normalizeMdPath(unesc(angled ?? bare));
-    if (!raw) return m;
-    if (ctx || /^\.\.\/\.\.\/[^/]+\/[^/]+\/(?:upload|working)\//.test(raw)) {
-      const hit = resolveRelPath(raw, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
-      if (!hit) return m;
-      const target = { inst: hit.inst, path: hit.path };
-      return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt || esc(hit.title)}" data-act="preview" data-pin="${esc(JSON.stringify(target))}">`;
-    }
-    const cross = raw.match(/^(\.\.\/(?!\.\.\/)[^/]+\/)(?=(?:upload|working)\/)/)?.[1];
-    const prefix = cross ?? base?.match(/^(\.\.\/[^/]+\/)/)?.[1] ?? '';
-    const rooted = cross || /^(?:upload|working)\//.test(raw);
-    const rel = !rooted && base ? (prefix ? base.slice(prefix.length) : base) : '';
-    const parts = rel ? rel.split('/').slice(0, -1) : [];
-    for (const seg of (cross ? raw.slice(cross.length) : raw).split('/')) {
-      if (!seg || seg === '.') continue;
-      if (seg === '..') { if (!parts.length) return m; parts.pop(); }
-      else parts.push(seg);
-    }
-    if (!parts.length) return m;
-    const r = prefix + parts.join('/');
-    const target = inst && !r.startsWith('../') ? { inst, path: r } : r;
-    const attr = typeof target === 'string' ? `data-file="${esc(target)}"` : `data-pin="${esc(JSON.stringify(target))}"`;
-    return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt}" data-act="preview" ${attr}>`;
-  });
-  out = out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>|`[^`<>]+`)|\[((?:[^\]<>]|<(?!\/?a\b)[^>]*>)+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^<>\n])+)&gt;|((?:[^()<>]|\([^()<>]*\))+))\)/g, (m, skip, name, angled, bare) => {
-    if (skip) return skip;
-    const norm = normalizeMdPath(unesc(angled ?? bare));
-    if (!norm) return m;
-    if (ctx || norm.startsWith('../../')) {
-      const hit = resolveRelPath(norm, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
-      return hit ? relLinkHtml(hit, name) : m;
-    }
-    const m1 = norm.match(/^\.\.\/([^/]+)\/((?:upload|working)\/.+)$/);
-    if (m1) {
-      if (m1[1] === '..') return m;
-      const clean = cleanSubpath(m1[2]);
-      return clean ? `<a data-act="preview" data-file="${esc(`../${m1[1]}/${clean}`)}">${name}</a>` : m;
-    }
-    const clean = cleanSubpath(norm);
-    return clean ? `<a data-act="preview" data-file="${esc(clean)}">${name}</a>` : m;
-  });
+  let out = s.includes('![') && s.includes('](')
+    ? s.replace(/(<[^>]*>|`[^`<>]+`)|!\[([^\[\]<>]*)\]\((?:&lt;((?:(?!&lt;|&gt;)[^<>\n])+\.(?:png|jpe?g|gif|webp|svg))&gt;|((?:[^()<>]|\([^()<>]*\))+\.(?:png|jpe?g|gif|webp|svg)))\)/gi, (m, skip, alt, angled, bare) => {
+        if (skip) return skip;
+        const raw = normalizeMdPath(unesc(angled ?? bare));
+        if (!raw) return m;
+        if (ctx || /^\.\.\/\.\.\/[^/]+\/[^/]+\/(?:upload|working)\//.test(raw) || /^\.\.\/(?!\.\.\/)[^/]+\/(?:upload|working)\//.test(raw)) {
+          const hit = resolveNormalizedRelPath(raw, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
+          if (!hit) return m;
+          const target = { inst: hit.inst, path: hit.path };
+          return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt || esc(hit.title)}" data-act="preview" data-pin="${esc(JSON.stringify(target))}">`;
+        }
+        const rooted = /^(?:upload|working)\//.test(raw);
+        let r;
+        if (rooted || !base) {
+          r = cleanSubpath(raw);
+          if (!r) return m;
+        } else {
+          const prefix = base.match(/^(\.\.\/[^/]+\/)/)?.[1] ?? '';
+          const rel = prefix ? base.slice(prefix.length) : base;
+          const parts = rel.split('/').slice(0, -1);
+          for (const seg of raw.split('/')) {
+            if (!seg || seg === '.') continue;
+            if (seg === '..') { if (!parts.length) return m; parts.pop(); }
+            else parts.push(seg);
+          }
+          if (parts.length < 2 || (parts[0] !== 'upload' && parts[0] !== 'working')) return m;
+          r = prefix + parts.join('/');
+        }
+        const target = inst && !r.startsWith('../') ? { inst, path: r } : r;
+        const attr = typeof target === 'string' ? `data-file="${esc(target)}"` : `data-pin="${esc(JSON.stringify(target))}"`;
+        return `<img class="md" src="${fileUrl(target)}" loading="lazy" alt="${alt}" title="${alt}" data-act="preview" ${attr}>`;
+      })
+    : s;
+  if (out.includes('](')) {
+    out = out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>|`[^`<>]+`)|\[((?:[^\[\]<>]|<(?!\/?a\b)[^>]*>)+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^<>\n])+)&gt;|((?:[^()<>]|\([^()<>]*\))+))\)/g, (m, skip, name, angled, bare) => {
+      if (skip) return skip;
+      const norm = normalizeMdPath(unesc(angled ?? bare));
+      if (!norm) return m;
+      if (ctx || norm.startsWith('../')) {
+        const hit = resolveNormalizedRelPath(norm, ctx ?? { w: cur?.w, s: cur?.s, inst: inst ?? cur?.i?.id });
+        return hit ? relLinkHtml(hit, name) : m;
+      }
+      const clean = cleanSubpath(norm);
+      if (!clean) return m;
+      return inst ? relLinkHtml({ inst, path: clean, title: clean }, name) : `<a data-act="preview" data-file="${esc(clean)}">${name}</a>`;
+    });
+  }
   out = out.replace(/(<a\b[^>]*>)([^]*?)(<\/a>)|(<code>[^]*?<\/code>|<[^>]*>)|`([^`<>]+)`/g, (m, aOpen, aBody, aClose, skip, code) => {
     if (aOpen) return aOpen + aBody.replace(/(<[^>]*>)|`([^`<>]+)`/g, (_, s2, c2) => s2 || `<code>${c2}</code>`) + aClose;
     if (skip) return skip;
@@ -1662,7 +1674,8 @@ function inline(s, base, inst, ctx) {
     });
   }
   out = out.replace(/(<code>[^]*?<\/code>|<[^>]*>)|\*\*((?:(?!\*\*)(?:[^<>]|<code>[^<]*<\/code>|<(?!code>)[^>]*>))+?)\*\*/g, (m, skip, b) => skip || `<strong>${b}</strong>`);
-  return out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|\[((?:[^\]<>]|<(?!\/?a\b)[^>]*>)+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^#<>\n])*)#c(\d+)&gt;|([^()<>#]*)#c(\d+))\)/g, (m, skip, name, aPre, aN, bPre, bN) => {
+  if (!out.includes('](') || !out.includes('#c')) return out;
+  return out.replace(/(<a\b[^]*?<\/a>|<code>[^]*?<\/code>|<[^>]*>)|\[((?:[^\[\]<>]|<(?!\/?a\b)[^>]*>)+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^#<>\n])*)#c(\d+)&gt;|([^()<>#]*)#c(\d+))\)/g, (m, skip, name, aPre, aN, bPre, bN) => {
     if (skip) return skip;
     const pre = unesc(aPre ?? bPre ?? ''), n = +(aN ?? bN);
     const w = ctx ? ctx.w : cur?.w, targetS = ctx ? ctx.s : cur?.s;
@@ -2170,7 +2183,7 @@ function renderPv() {
   if (pv.att) h += `<div class="sub" style="padding:8px 14px"><a data-act="attachment-back">\u2190 ${esc(pv.title)}</a> \u00b7 ${esc(pv.att.title)}</div>` + previewBody(pv.att);
   else if (pv.browserAudit) h += `<div class="pvb">${browserAuditHtml(pv.browserAudit)}</div>`;
   else if (pv.path) {
-    if (!pv.pinned && !pv.inst) {
+    if (!pv.pinned && !pv.inst && /^(?:upload|working)\//.test(pv.path)) {
       const p = provenance(pv.path), sw = shortWhen(p.at);
       h += `<div class="pv-prov">${p.person ? 'Uploaded by ' : 'Made by '}<b class="${p.person ? 'p' : ''}">${person(p.by)}</b>${sw ? ` \u00b7 ${timeHtml(p.at)}` : ''}</div>`;
     }

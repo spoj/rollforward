@@ -469,6 +469,10 @@ test('Audit tab orders model calls by startedAt and screenshots by capturedAt, a
             { seq: 5, at: '2026-12-11T10:00:13.000Z', by: 'server', op: 'browser', run: 1, site: 'e1', login: me, sessionId, requests: 1, writes: 0, blocked: 0, shots: 1, file: 'browser/run 1 e1.jsonl' },
             // Legacy call without startedAt still falls back cleanly to e.at.
             { seq: 6, at: '2026-12-11T10:00:14.000Z', by: 'agent', op: 'call', run: 1, name: 'openrouter', method: 'POST', path: '/api/v1/messages', status: 200, bytes: 400, model: 'anthropic/claude-opus-5.5', cost: 0.005 },
+            // Answered pre-flight send (seq 7 matched by call seq 8 sent:7) is suppressed; genuinely unanswered send (seq 9) stays visible.
+            { seq: 7, at: '2026-12-11T10:00:14.200Z', by: 'agent', op: 'send', run: 1, name: 'erp', method: 'POST', path: '/AP/answered' },
+            { seq: 8, at: '2026-12-11T10:00:14.500Z', startedAt: '2026-12-11T10:00:14.100Z', sent: 7, by: 'agent', op: 'call', run: 1, name: 'erp', method: 'POST', path: '/AP/answered', status: 200, bytes: 12 },
+            { seq: 9, at: '2026-12-11T10:00:14.800Z', by: 'agent', op: 'send', run: 1, name: 'erp', method: 'POST', path: '/AP/unanswered' },
           ],
           standing: {},
           starts: true,
@@ -520,6 +524,9 @@ test('Audit tab orders model calls by startedAt and screenshots by capturedAt, a
   assert.ok(iBash < iShot, `screenshot (${iShot}) sorts after script start (${iBash})`);
   assert.ok(iShot < iRead, `screenshot (${iShot}) sorts before Read (${iRead}) via capturedAt instead of drain at`);
   assert.ok(iRead < iCall2 && iCall2 < iSay, 'legacy call without startedAt still sorts cleanly by at');
+  assert.equal(texts.some(t => /\/AP\/answered.*with no answer logged/.test(t)), false, 'answered send row is suppressed when matched by call.sent');
+  assert.ok(texts.some(t => /called erp: POST \/AP\/answered/.test(t)), 'completed call for answered send still renders');
+  assert.ok(texts.some(t => /\/AP\/unanswered.*with no answer logged/.test(t)), 'genuinely unanswered send still renders "with no answer logged"');
 
   await page.close();
 });

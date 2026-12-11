@@ -39,6 +39,7 @@ const {
   setConnection,
   setExecPolicyDecider,
   removeConnection,
+  sanitizeStage2Error,
   upstreams,
   loginOf,
 } = await import('../src/connections.ts');
@@ -1817,4 +1818,12 @@ test('instanceAuthorityContext retires acted-on signoffs after clean done, prese
   );
   ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
   assert.deepEqual(ctx.signedProposals, []);
+
+  // 6. sanitizeStage2Error strips API keys, query/kv secrets, and newlines, and bounds output length.
+  const cleaned = sanitizeStage2Error(new Error('stage2 fail\nAuthorization: Bearer tok999\napi_key=mysecret123 sk-or-v1-abcdef1234567890 ' + 'x'.repeat(300)));
+  assert.equal(cleaned.includes('\n'), false);
+  assert.equal(cleaned.includes('tok999'), false);
+  assert.equal(cleaned.includes('mysecret123'), false);
+  assert.equal(cleaned.includes('sk-or-v1-abcdef1234567890'), false);
+  assert.ok(cleaned.length <= 240);
 });

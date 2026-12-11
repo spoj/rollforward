@@ -1,7 +1,7 @@
 import { OPENROUTER_CLASSIFIER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models'
 import * as openrouter from './connections/openrouter.ts'
 import type { Decide, DecideConfig, Verdict } from './execpolicy.ts'
-import { scrubText } from './redact.ts'
+import { scrubFreeTextSecrets, scrubText } from './redact.ts'
 
 export const DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD = 0.85
 
@@ -106,8 +106,9 @@ async function postStage2Json(
       const nextKey = opts.apiKey()
       if (nextKey && nextKey !== apiKey) continue
     }
-    const errMsg = typeof (errBody as { error?: { message?: unknown } } | undefined)?.error?.message === 'string'
-      ? `: ${scrubText((errBody as { error: { message: string } }).error.message).text.slice(0, 160)}`
+    const rawErrMsg = (errBody as { error?: { message?: unknown } } | undefined)?.error?.message
+    const errMsg = typeof rawErrMsg === 'string'
+      ? `: ${scrubFreeTextSecrets(rawErrMsg.replaceAll(apiKey, '[redacted]')).replace(/\s+/g, ' ').trim().slice(0, 160)}`
       : ''
     throw new Error(`stage2 HTTP ${res.status}${errMsg}`)
   }

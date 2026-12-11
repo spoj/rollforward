@@ -329,16 +329,16 @@ test('DEFAULT_DECIDE_MODEL, decide: {}, and RF_EXECPOLICY_DECIDE_MODEL env overr
     });
 
     // Explicit model, deadlineMs, maxInFlight
-    writeFileSync(cfgFile, JSON.stringify({ mode: 'shadow', decide: { model: 'google/gemini-2.5-flash', deadlineMs: 4000, maxInFlight: 2 } }));
+    writeFileSync(cfgFile, JSON.stringify({ mode: 'shadow', decide: { model: 'microsoft/microsoft-decision-1.1', deadlineMs: 4000, maxInFlight: 2 } }));
     assert.deepEqual(reloadExecPolicyConfig({ strict: true }), {
       mode: 'shadow',
-      decide: { model: 'google/gemini-2.5-flash', deadlineMs: 4000, maxInFlight: 2 },
+      decide: { model: 'microsoft/microsoft-decision-1.1', deadlineMs: 4000, maxInFlight: 2 },
     });
 
     // RF_EXECPOLICY_DECIDE_MODEL tracked in loadExecPolicyConfig cache key!
     // Unset / empty / whitespace does not alter execpolicy.json
     process.env.RF_EXECPOLICY_DECIDE_MODEL = '   ';
-    assert.equal(loadExecPolicyConfig().decide?.model, 'google/gemini-2.5-flash');
+    assert.equal(loadExecPolicyConfig().decide?.model, 'microsoft/microsoft-decision-1.1');
 
     // 'default' / '1' resolves to DEFAULT_DECIDE_MODEL while keeping file deadlineMs/maxInFlight
     process.env.RF_EXECPOLICY_DECIDE_MODEL = 'default';
@@ -352,9 +352,16 @@ test('DEFAULT_DECIDE_MODEL, decide: {}, and RF_EXECPOLICY_DECIDE_MODEL env overr
     process.env.RF_EXECPOLICY_DECIDE_MODEL = '0';
     assert.equal(loadExecPolicyConfig().decide, undefined);
 
-    // Explicit slug overrides file model
-    process.env.RF_EXECPOLICY_DECIDE_MODEL = 'anthropic/claude-haiku-4.5';
-    assert.equal(loadExecPolicyConfig().decide?.model, 'anthropic/claude-haiku-4.5');
+    // Explicit System One slug overrides file model
+    process.env.RF_EXECPOLICY_DECIDE_MODEL = 'google/gemini-decision-1';
+    assert.equal(loadExecPolicyConfig().decide?.model, 'google/gemini-decision-1');
+
+    // Legacy chat models are rejected in both env and execpolicy.json so /api/v1/systemone misconfigs fail fast!
+    for (const chatModel of ['google/gemini-2.5-flash', 'anthropic/claude-haiku-4.5', 'google/gemini-2.5-flash-20261117']) {
+      process.env.RF_EXECPOLICY_DECIDE_MODEL = chatModel;
+      assert.throws(() => reloadExecPolicyConfig({ strict: true }), /System One classifier model/, `env must reject chat model ${chatModel}`);
+    }
+    delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
 
     // When execpolicy.json omits decide, RF_EXECPOLICY_DECIDE_MODEL='default' enables it with defaults
     writeFileSync(cfgFile, JSON.stringify({ mode: 'enforce' }));
@@ -372,7 +379,7 @@ test('DEFAULT_DECIDE_MODEL, decide: {}, and RF_EXECPOLICY_DECIDE_MODEL env overr
     assert.ok(loadExecPolicyConfig().configError);
 
     delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
-    // Reject explicit empty/whitespace model or invalid fields in execpolicy.json
+    // Reject explicit empty/whitespace model, known chat-only models, or invalid fields in execpolicy.json
     for (const bad of [
       '{not-json',
       JSON.stringify({ mode: 'bogus' }),
@@ -380,6 +387,8 @@ test('DEFAULT_DECIDE_MODEL, decide: {}, and RF_EXECPOLICY_DECIDE_MODEL env overr
       JSON.stringify({ mode: 'shadow', decide: { model: '' } }),
       JSON.stringify({ mode: 'shadow', decide: { model: '   ' } }),
       JSON.stringify({ mode: 'shadow', decide: { model: 'bad model' } }),
+      JSON.stringify({ mode: 'shadow', decide: { model: 'google/gemini-2.5-flash' } }),
+      JSON.stringify({ mode: 'shadow', decide: { model: 'anthropic/claude-haiku-4.5' } }),
       JSON.stringify({ mode: 'shadow', decide: { model: 123 } }),
       JSON.stringify({ mode: 'shadow', decide: { model: 'm', deadlineMs: 10 } }),
       JSON.stringify({ mode: 'shadow', decide: { model: 'm', maxInFlight: 0 } }),
@@ -414,7 +423,7 @@ test('createDecider multimodal System One: state-image-urls on vision models, pl
     sawReq = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (mode === 'http_404') {
       return void res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({
-        error: { message: 'No ZDR endpoints for key sk-secret1234567890abcdefghij' },
+        error: { message: 'No ZDR endpoints\nfor key custom-or-key-998877 api_key=leak999 sk-secret1234567890abcdefghij' },
       }));
     }
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -456,7 +465,7 @@ test('createDecider multimodal System One: state-image-urls on vision models, pl
 
     const visionDecider = createDecider(
       { model: 'typesafe/jev-1.14', deadlineMs: 2000, maxInFlight: 2 },
-      { apiKey: () => 'test-key', baseUrl: () => baseUrl },
+      { apiKey: () => 'custom-or-key-998877', baseUrl: () => baseUrl },
     );
     const vVis = await visionDecider(windowInput, AbortSignal.timeout(2000));
     assert.equal(vVis.action, 'allow');
@@ -483,7 +492,12 @@ test('createDecider multimodal System One: state-image-urls on vision models, pl
     mode = 'http_404';
     await assert.rejects(
       () => visionDecider(windowInput, AbortSignal.timeout(2000)),
-      (err: any) => err instanceof Error && err.message.includes('stage2 HTTP 404: No ZDR endpoints') && !err.message.includes('sk-secret1234567890'),
+      (err: any) => err instanceof Error
+        && err.message.includes('stage2 HTTP 404: No ZDR endpoints for key [redacted]')
+        && !err.message.includes('\n')
+        && !err.message.includes('custom-or-key-998877')
+        && !err.message.includes('leak999')
+        && !err.message.includes('sk-secret1234567890'),
     );
   } finally {
     mockOr.close();

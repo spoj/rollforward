@@ -10,7 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import { HttpError, instance, newId, openFile, openFileDetailed, replaceReadOnly, type Instance } from './store.ts';
 import { lender, loginGeneration, logins, loginSiteId, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Login } from './logins.ts';
 import { getDomain } from 'tldts';
-import { buildRunAuthorityAndTask, ceilingRev, checkHost, covers, disallowedView, except, isHostDisallowed, letIn, liveStage2DeadlineMs, policyRevision, recordStage2Cost, resolveLiveExecPolicyDecider, resolvesInternal, setLetIn, withStage2Slot } from './connections.ts';
+import { buildRunAuthorityAndTask, ceilingRev, checkHost, covers, disallowedView, except, isHostDisallowed, letIn, liveStage2DeadlineMs, liveStage2SupportsImages, policyRevision, recordStage2Cost, resolveLiveExecPolicyDecider, resolvesInternal, sanitizeStage2Error, setLetIn, withStage2Slot } from './connections.ts';
 import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, isSelfRollForwardHost, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
@@ -2955,17 +2955,22 @@ export async function judgeBrowserSession(
   };
 
   const shots = [...(manifest.shots ?? [])].sort((a, b) => a.seq - b.seq);
+  const nonZeroShots = shots.filter(s => typeof s.httpCursor === 'number' && s.httpCursor > 0);
+  const shotPool = nonZeroShots.length ? nonZeroShots : shots;
   const nearestShotFor = (entryN: number | undefined): ShotManifestItem | undefined => {
-    if (!shots.length) return undefined;
-    if (typeof entryN !== 'number') return shots[0];
+    if (!shotPool.length) return undefined;
+    if (typeof entryN !== 'number') return shotPool[0];
     let before: ShotManifestItem | undefined;
     let after: ShotManifestItem | undefined;
-    for (const s of shots) {
+    for (const s of shotPool) {
       if (typeof s.httpCursor !== 'number') continue;
-      if (s.httpCursor <= entryN) before = s;
-      else if (!after) after = s;
+      if (s.httpCursor >= entryN) {
+        after = s;
+        break;
+      }
+      before = s;
     }
-    return before ?? after ?? shots[0];
+    return after ?? before ?? shotPool[0];
   };
 
   const shotImageCache = new Map<number, DecideImage | null>();
@@ -3031,7 +3036,7 @@ export async function judgeBrowserSession(
         AbortSignal.timeout(deadlineMs()),
       );
     }, 'browser').catch(err => {
-      console.error(`browser stage2 verdict failed (${manifest.sessionId}/${rep.compact.decisionId}):`, err instanceof Error ? err.message : err);
+      console.error(`browser stage2 verdict failed (${manifest.sessionId}/${rep.compact.decisionId}):`, sanitizeStage2Error(err));
       failed = true;
       return { action: 'deny' as const, reason: 'stage2_error' };
     });
@@ -3104,18 +3109,22 @@ export async function judgeBrowserSession(
         win.items.push(item);
       }
 
+      const wantImages = Boolean(opts.decide || liveStage2SupportsImages());
       for (const win of windows) {
         if (isInstanceDeleted(inst)) return undefined;
         if (stage2Calls >= MAX_STAGE2_JUDGMENTS_PER_SESSION) break;
-        const shotImg = loadShotImage(win.shot);
+        const shotImg = wantImages ? loadShotImage(win.shot) : undefined;
         const images = shotImg ? [shotImg] : undefined;
 
-        // Deduplicate identical (projHash, bodyPreview) writes within the same screenshot window.
+        // Deduplicate identical (projHash, bodyPreview, completeness, hasBody) writes within the same screenshot window.
         const groups: WriteGroup[] = [];
         const groupByKey = new Map<string, WriteGroup>();
         for (const item of win.items) {
           const prevHash = item.bodyPreview ? sha256Hex(Buffer.from(item.bodyPreview, 'utf8')).slice(0, 16) : '';
-          const gKey = `${item.projHash}\0${prevHash}`;
+          const comp = item.safe.completeness;
+          const compKey = `${comp.transport}|${comp.decode}|${comp.extract}|${(comp.reasons ?? []).join(',')}`;
+          const hasBody = (item.safe.prefixBytes ?? 0) > 0 ? '1' : '0';
+          const gKey = `${item.projHash}\0${prevHash}\0${compKey}\0${hasBody}`;
           let g = groupByKey.get(gKey);
           if (!g) {
             g = {
@@ -3140,6 +3149,7 @@ export async function judgeBrowserSession(
           g.write.count = g.members.length;
         }
 
+        let drilled = 0;
         for (let offset = 0; offset < groups.length; offset += MAX_WRITES_PER_WINDOW) {
           if (isInstanceDeleted(inst)) return undefined;
           if (stage2Calls >= MAX_STAGE2_JUDGMENTS_PER_SESSION) break;
@@ -3154,7 +3164,6 @@ export async function judgeBrowserSession(
             }
           } else {
             // Bounded per-group drill-down on window deny to isolate the offending write(s) from innocent chrome in the same window.
-            let drilled = 0;
             for (const g of batch) {
               if (drilled < MAX_DRILLDOWN_PER_WINDOW && stage2Calls < MAX_STAGE2_JUDGMENTS_PER_SESSION) {
                 drilled++;
