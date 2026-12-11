@@ -262,6 +262,11 @@ export function vpnHosts(url: string): string[] {
   return domain ? [domain, `*.${domain}`] : [host];
 }
 
+export function hasActiveVpnTunnel(email: string, vpnName: string, token?: string): boolean {
+  const t = tunnels.get(`${email} ${vpnName}`);
+  return Boolean(t && (token === undefined || t.token === token));
+}
+
 export async function vpnVia(email: string, website: { url: string; via?: string }, caller?: Me): Promise<Via | undefined> {
   if (!website.via) return;
   const effective = (p: Me | null) => (p && caller ? { ...p, groups: p.groups.filter(g => caller.groups.includes(g)) } : p);

@@ -16,7 +16,7 @@ import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSit
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
 import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
-import { vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
+import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubFreeTextSecrets, scrubText } from './redact.ts';
@@ -1717,6 +1717,14 @@ export async function setHostPack(by: Me, name: string, input: { description?: s
       if ([...prevSet].some(h => !nextSet.has(h))) affectedSites.push(slug);
     }
     if (affectedSites.length > 0) {
+      const sites = readCatalogSites();
+      let bumped = false;
+      for (const slug of affectedSites) {
+        if (!sites[slug]) continue;
+        sites[slug].generation = (sites[slug].generation ?? 0) + 1;
+        bumped = true;
+      }
+      if (bumped) saveCatalogSites(sites);
       onMutated?.();
       await Promise.allSettled(affectedSites.map(slug => endSignInsForCatalogSite(slug)));
     }
@@ -3511,7 +3519,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
 
   // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
   if (sr.state != null && !b.writebackDone) {
-    writebackLoginState(inst, b, sr.state);
+    if (!source || source()) writebackLoginState(inst, b, sr.state);
     b.writebackDone = true;
     updateJournal(id, { writebackDone: true });
   }
@@ -4634,11 +4642,13 @@ export async function keepAlive(now?: Date) {
     if (sweep < (nextTurn.get(key) ?? 0)) continue;
     const releaseRef = retainSignInKey(key);
     const epoch = loginEpoch(email, site, catalogId, login, w);
+    let viaToken: string | undefined;
     const current = () => {
       const p = asPerson(email), after = logins(email).find(l => l.id === login.id), latest = getCatalogSite(catalogId);
       if (!p || !can(p, 'keepalive') || !latest || latest.status !== 'active' || after?.expired
         || loginEpoch(email, site, catalogId, after, latest) !== epoch || (after?.keepalive ?? '') <= nowIso()
         || !approved(site, email, undefined, after)) return false;
+      if (latest.via && (!can(p, 'vpn') || !vpnDefinitions()[latest.via] || (viaToken !== undefined && !hasActiveVpnTunnel(email, latest.via, viaToken)))) return false;
       const host = new URL(latest.url).hostname;
       return !isHostDisallowed(host) && !matchesAnyHost(except(), host);
     };
@@ -4672,6 +4682,7 @@ export async function keepAlive(now?: Date) {
         ka = { email, site, catalogId, cancelled: false, current };
         activeKeepAlives.set(key, ka);
         const via = await vpnVia(email, w);
+        viaToken = via?.token;
         if (ka.cancelled || !current()) return;
         const page = new URL(w.keepalive ?? w.url, w.url);
         if (isLogoutUrl(page.href)) {
