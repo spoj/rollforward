@@ -27,6 +27,10 @@ export type AuthorityContext = {
   ownerInstructions: string[]
   signedProposals: string[]
 }
+// The size of the actual judge input, without copying the instructions or approvals.
+export function evidence(a: AuthorityContext) {
+  return { autonomous: a.autonomous, instructions: a.ownerInstructions.length, approvals: a.signedProposals.length };
+}
 export type DecideImage = {
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp'
   base64: string
@@ -80,6 +84,7 @@ export type Decision = {
 export type ExecPolicyDecision = Decision
 
 export type CompactPolicyDecision = {
+  evidence?: ReturnType<typeof evidence>
   decisionId: string
   mode: Mode
   action: ExecPolicyAction

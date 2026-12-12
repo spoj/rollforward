@@ -9,6 +9,7 @@ import { delimiter, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listenRun, PORT, sandboxArgs, unlistenRun } from './sandbox.ts';
 import { bundle } from './ca.ts';
+import type { Config } from './routing.ts';
 import { model, provider } from './connections/openrouter.ts';
 import { wipe, wipeAsync } from './store.ts';
 
@@ -144,7 +145,7 @@ function writeIfChanged(path: string, data: Buffer | string) {
   writeFileSync(path, buf);
 }
 
-export async function pi(o: { token: string; id: string; n: number; view: View; skills: { id: string; dir: string }[] }): Promise<RpcClient> {
+export async function pi(o: { config?: Config; token: string; id: string; n: number; view: View; skills: { id: string; dir: string }[] }): Promise<RpcClient> {
   const run = join(scratch, 'runs', o.token), home = join(run, 'home'), agentDir = join(home, '.pi', 'agent'), tmp = join(run, 'tmp');
   const { instance, dir, pylib } = o.view, working = join(dir, 'working'), session = join(dir, 'session');
   const socketDir = join(run, 'socket');
@@ -153,7 +154,7 @@ export async function pi(o: { token: string; id: string; n: number; view: View; 
   await once(listenRun(join(socketDir, 'rf.sock'), o.token), 'listening');
   const local = `http://127.0.0.1:${PORT}`, proxy = `http://rf:${o.token}@127.0.0.1:${PORT}`;
   writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(runPiSettings()));
-  writeFileSync(join(agentDir, 'models.json'), JSON.stringify(piModels()));
+  writeFileSync(join(agentDir, 'models.json'), JSON.stringify(piModels(o.config?.provider, o.config?.model)));
   mkdirSync(join(home, '.officecli'));
   writeFileSync(join(home, '.officecli', 'config.json'), JSON.stringify({ autoUpdate: false }));
   // The authorities a run trusts, the system's and ours, whose certificates the proxy shows for connections' hosts.
@@ -185,11 +186,11 @@ export async function pi(o: { token: string; id: string; n: number; view: View; 
   });
   writeFileSync(join(run, 'bwrap.args'), `${args.join('\0')}\0`);
   return new RpcClient({
-    cliPath, cwd: dir, provider, model,
+    cliPath, cwd: dir, provider: o.config?.provider ?? provider, model: o.config?.model ?? model,
     env: { PATH: [join(app, 'bin', 'sandbox'), process.env.PATH].join(delimiter), RF_SANDBOX_ARGS: join(run, 'bwrap.args'), RF_SANDBOX_SCOPE: process.env.RF_SANDBOX_SCOPE ?? SCOPE, RF_RUN_TASKS: TASKS, RF_RUN_FILE_BYTES: String(FILE_GB * 2 ** 30) },
     args: ['--no-extensions', '--extension', CACHE_EXT_PATH, '--no-skills', '--no-mcp', '--no-prompt-templates', ...o.skills.flatMap(s => ['--skill', `/skills/${s.id}`]),
       '--tools', 'read,bash,edit,write', '--system-prompt', '/app/prompt.md',
-      '--thinking', process.env.RF_THINKING ?? 'high',
+      '--thinking', o.config?.thinking ?? process.env.RF_THINKING ?? 'high',
       '--session-dir', `${instance}/session`, '--session-id', `run-${o.n}-${randomBytes(8).toString('hex')}`,
       ...JSON.parse(process.env.RF_PI_ARGS ?? '[]')],
   });

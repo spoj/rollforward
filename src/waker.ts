@@ -18,7 +18,7 @@ import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, s
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
-import { runStarted, assistantTurn, runFinished, observe } from './observations.ts';
+import { runKind, RunUsage, globalConfig, select } from './routing.ts';
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
@@ -43,7 +43,7 @@ export const MAX_OPEN = 3;
 export const UNGROUPED_IDLE_MS = 24 * 60 * 60 * 1000;
 const SPACING_MS = 15 * 60_000, MAX_WAKES = 20;
 
-export type Active = { inst: Instance; n: number; runner: string; authority: Authority; token: string; view: View; workspace: string; run?: Run; sent: number; noted: number; seen: number; delivered: number; texts: Map<string, number>; done: boolean; cost: number; estimated: boolean; failed?: string; hosts: Map<string, boolean>; links: Map<string, { name: string; offer: string }>; browsers?: Browsers; timer?: NodeJS.Timeout; process: string; thread?: string;
+export type Active = { usage?: RunUsage; inst: Instance; n: number; runner: string; authority: Authority; token: string; view: View; workspace: string; run?: Run; sent: number; noted: number; seen: number; delivered: number; texts: Map<string, number>; done: boolean; cost: number; estimated: boolean; failed?: string; hosts: Map<string, boolean>; links: Map<string, { name: string; offer: string }>; browsers?: Browsers; timer?: NodeJS.Timeout; process: string; thread?: string;
   // Its Pi as it starts, and once its Pi, sandbox and browsers have stopped, after it ends; whether its stop was asked for, from when
   // its token opens nothing (server.ts running()).
   ready?: Promise<Run>; ended?: Promise<unknown>; stopped?: boolean; interrupted?: boolean; cut?: string };
@@ -418,7 +418,8 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     + (hereTail.shown.length ? ` Open notes on this instance${hereTail.omitted ? ` (latest ${hereTail.shown.length} of ${hereTail.total}; older in log.jsonl)` : ''}: ${hereTail.shown.join('; ')}.` : '')
     + (skipped.length ? ` Skipped wake checks before this run: ${skipped.map(s => `${s.count} (${s.since} to ${s.until}${s.lastMessage ? `, last: ${JSON.stringify(s.lastMessage)}` : ''})`).join('; ')}.` : '')
     + ' New log entries:\n'
-    + entries.filter(told).map(e => JSON.stringify({ ...e, ...(stOf(e)?.word === 'note' && { note: true }),
+    + entries.filter(told).map(e => JSON.stringify({ ...e, ...(e.op === 'wake' && { gate: undefined }),
+      ...(e.op === 'done' && { actual: undefined }), ...(stOf(e)?.word === 'note' && { note: true }),
       ...(e.files && { files: files(e) }) })).join('\n');
 }
 
@@ -673,7 +674,7 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     // The versions live as its Pi starts, which it uses to its end.
     live = skills().map(s => ({ ...s, dir: realpathSync(s.dir) }));
     a = {
-      inst, n, runner: lease.owner, authority: lease, token: randomUUID(), view: work, workspace: lease.workspace,
+      inst, n, usage: new RunUsage(), runner: lease.owner, authority: lease, token: randomUUID(), view: work, workspace: lease.workspace,
       sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map([[text, entries.at(-1)!.seq]]), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
       process: processOf(inst), thread: pending(inst, seen)[0]?.thread as string | undefined,
     };
@@ -695,9 +696,19 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     const queuedMs = Number.isFinite(sinceMs) ? Math.max(0, Date.now() - sinceMs) : 0;
     const queuedWhy = queuedWhyMap.get(instId) ?? 'immediate';
     queuedWhyMap.delete(instId);
-    const startedRun = inst.append('server', 'run', { run: n, runner: lease.owner, initiator, authority: lease, provenance: { cause: cause.seq, ...(cause.op === 'wake' && { from: cause.from, schedule: cause.schedule, inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery }) }, agents, pylib: pylibHash, upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
+    const kind = runKind(cause);
+    const selection = select({ series: inst.seriesId, instance: instId, run: n, epoch: lease.epoch, kind, at: new Date().toISOString() }, () => {
+      const owner = asPerson(lease.owner);
+      return key === 'shared' && !!owner && can(owner, 'routing') && (process.env.RF_PI_ARGS ?? '[]') === '[]';
+    });
+    const route = { ...selection, kind, seriesId: inst.seriesId, epoch: lease.epoch, instanceId: instId, config: selection.config ?? globalConfig() };
+    const provenance = { cause: cause.seq, ...(cause.op === 'wake' && {
+      from: cause.from, schedule: cause.schedule, gate: cause.gate, previousStops: (cause.skippedChecks as SkippedChecks | undefined)?.count,
+      inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery,
+    }) };
+    inst.append('server', 'run', { run: n, route, runner: lease.owner, initiator, authority: lease, provenance,
+      agents, pylib: pylibHash, upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
     loggedRun = true;
-    runStarted(a, startedRun, cause, lease.epoch);
     clearSkipStreak(inst);
     // Copies of the indexes of what its runner ticked, on the indexes' own disk, read-only at $RF_INDEX.
     const index = join(rfDir(), 'runs', a.token);
@@ -711,7 +722,7 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     }
     started.push(Date.now());
     started.splice(0, started.length - MAX_RUNS);
-    a.ready = startRun({ token: a.token, id: instId, n, view: a.view, skills: live, onEvent: e => byToken.has(a.token) && heard(byToken.get(a.token)!, e) });
+    a.ready = startRun({ config: selection.config, token: a.token, id: instId, n, view: a.view, skills: live, onEvent: e => byToken.has(a.token) && heard(byToken.get(a.token)!, e) });
     try {
       a.run = await a.ready;
     } finally {
@@ -739,7 +750,7 @@ function heard(a: Active, e: JsonAgentSessionEvent) {
   if (e.type === 'message_end' || e.type === 'tool_execution_end') changes.emit('change', a.inst.id); // the audit shows the run as it goes
   if (e.type === 'tool_execution_end' && a.browsers?.bySite.has(PRINT)) a.browsers.shoot({ printOnly: true }).catch(err => console.error(`run ${a.n} of ${a.inst.id}: no screenshot`, err));
   if (e.type === 'message_end' && e.message.role === 'assistant') {
-    assistantTurn(a, e.message);
+    a.usage?.add(e.message);
     a.failed = e.message.stopReason === 'error' ? e.message.errorMessage ?? 'the model failed' : undefined; // a later success clears it
     if (!['error', 'aborted'].includes(e.message.stopReason ?? '')) a.seen = Math.max(a.seen, a.delivered);
   }
@@ -814,10 +825,9 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
   // The rules it added to the process, or reworded, for the thread whose entry started it, where they were likely agreed.
   const added = rules(a.process, processMd(a.inst.dir) ?? a.process);
   const done = a.inst.append('server', 'done', {
-    run: a.n, aborted, seen: a.seen, cost: +a.cost.toFixed(6), estimated: a.estimated,
+    run: a.n, actual: a.usage?.actual(), aborted, seen: a.seen, cost: +a.cost.toFixed(6), estimated: a.estimated,
     ...(error && { error }), ...(oom && { oom: true }), ...(added && { rules: added, thread: a.thread }),
   });
-  runFinished(a, done);
   clearSkipStreak(a.inst);
   // On a confirmed kernel OOM kill, wake at most 1 consecutive fresh run under current autonomous consent.
   if (allowOomRetry && !a.interrupted && !a.cut && a.run && a.inst.doc.status === 'open' && !a.inst.closing && !archived(treeView(), series) && sees(a.inst)
@@ -1654,7 +1664,6 @@ export function wakeCheckView(token: string) {
   if (c?.view && !c.signal?.aborted && currentCheck(c) && (!c.indexes || c.indexes.valid())) return { inst: c.inst, label: c.label, view: c.view };
 }
 
-// Record the scheduler's decision separately from the deduplicated UI message. No script names, prompts or errors.
 function checkReason(failure: string) {
   switch (failure) {
     case 'timed out': return 'timeout';
@@ -1809,7 +1818,7 @@ async function checkWake(c: Check, from: string) {
     } else {
       const text = forced ? liveWake.text : failure ? `wake check failed: ${failure}` : result?.message;
       const skippedChecks = skippedOf(liveWake, now);
-      const wakeEntry = { ...scheduled(liveWake, id, from, lease, text), ...(!forced && { check: liveWake.check, note: true }), ...(skippedChecks && { skippedChecks }) };
+      const wakeEntry = { ...scheduled(liveWake, id, from, lease, text), gate: forced ? 'deadline' : checkReason(failure) ?? 'continue', ...(!forced && { check: liveWake.check, note: true }), ...(skippedChecks && { skippedChecks }) };
       if (inst) {
         const hadQueuedWhy = queuedWhyMap.has(inst.id);
         wakeWith(inst, [wakeEntry]);
@@ -1830,13 +1839,6 @@ async function checkWake(c: Check, from: string) {
       }
     }
     saveWakes(w);
-    observe(() => ({
-      event: 'wake', series: seriesId, instance: inst?.id ?? createdInst?.id, schedule: id, due: liveWake.at,
-      recurring: isRecurring(liveWake), checked: true, durationMs: at - started, hasIndex: !!c.indexes,
-      decision: forced ? 'deadline' : failure ? 'fallback' : result?.decision ?? 'fallback',
-      reason: checkReason(failure), previousStops: liveWake.skipCount ?? 0,
-      disposition: !forced && result?.decision === 'stop' ? 'skip' : inst || createdInst ? 'wake' : 'request',
-    }));
   } finally {
     endMount();
     checking.delete(c.key);
@@ -1968,7 +1970,6 @@ export function fire() {
       advanceWake(w, id, wake, { clearDeadline: deadline, nowMs: Date.parse(now) });
       changed = true;
       w.fired[target] = now;
-      let firedInstance = inst?.id;
       if (!canStart) {
         if (inst) console.log(`a wake found ${named(t, inst.seriesId)}/${inst.label} ${inst.doc.status}, so it woke nothing`);
         else addRequest(w, { series: targetSeries, label: (isRollover ? undefined : label) ?? freeLabel(targetSeries, 'Untitled'), from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) }, recurring);
@@ -1977,12 +1978,12 @@ export function fire() {
         const wakeText = recurringBackstop
           ? `recurring wake-check backstop reached after ${backstopHrs}h / ${wake.skipCount} skipped ${wake.skipCount === 1 ? 'check' : 'checks'}${wake.text ? `: ${wake.text}` : ''}`
           : wake.text;
-        const entry = { ...scheduled(wake, id, from, lease, wakeText), ...(skippedChecks && { skippedChecks }) };
+        const gate = deadline ? 'deadline' : recurringBackstop ? 'backstop' : wake.immediate ? 'immediate' : wake.check ? 'bypass' : 'unconfigured';
+        const entry = { ...scheduled(wake, id, from, lease, wakeText), gate, ...(skippedChecks && { skippedChecks }) };
         if (inst) wakeWith(inst, [entry]);
         else {
           const spawnLabel = (isRollover ? undefined : label) ?? freeLabel(targetSeries, 'Untitled');
           const created = startWith(targetSeries, spawnLabel, wake.inst ? 'agent' : wake.from, [entry]);
-          firedInstance = created.id;
           if (isRollover) {
             w.fired[created.id] = now;
             if (w.pending[id]) {
@@ -1993,12 +1994,6 @@ export function fire() {
           }
         }
       }
-      observe(() => ({
-        event: 'wake', series: targetSeries, instance: firedInstance, schedule: id, recurring, checked: false,
-        due: deadline ? wake.deadline : wake.at, previousStops: wake.skipCount ?? 0,
-        decision: deadline ? 'deadline' : recurringBackstop ? 'backstop' : wake.immediate ? 'immediate' : wake.check ? 'bypass' : 'unconfigured',
-        disposition: canStart ? 'wake' : inst ? 'closed' : 'request',
-      }));
     } catch (e) {
       console.error(`wake ${id} failed to fire`, e);
     }

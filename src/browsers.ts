@@ -1,4 +1,3 @@
-import { evidence, judgement, observe } from './observations.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { connect, isIP } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
@@ -18,7 +17,7 @@ import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
 import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
-import { compactDecision, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
+import { compactDecision, evidence, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubFreeTextSecrets, scrubText } from './redact.ts';
 
@@ -2357,6 +2356,7 @@ export type BrowserPolicySummary = {
 };
 
 export type BrowserPolicySidecar = BrowserPolicySummary & {
+  evidence?: ReturnType<typeof evidence>;
   version: 1;
   sessionId: string;
   inst: string;
@@ -2932,7 +2932,6 @@ export async function judgeBrowserSession(
     decisions: {},
   };
 
-  let judgeAuthority: import('./execpolicy.ts').AuthorityContext | undefined;
   let anyEvaluated = false;
   let stage2Calls = 0;
   let exactCostTotal = 0;
@@ -3104,7 +3103,7 @@ export async function judgeBrowserSession(
         taskOverride: opts.task,
       });
 
-      judgeAuthority = authority;
+      sidecar.evidence = evidence(authority);
       // Group escalated writes by nearest screenshot (preserving chronological window order).
       const windows: Array<{ shot: ShotManifestItem | undefined; items: EvaluatedWrite[] }> = [];
       const windowByShot = new Map<number, { shot: ShotManifestItem | undefined; items: EvaluatedWrite[] }>();
@@ -3214,18 +3213,6 @@ export async function judgeBrowserSession(
   if (anyEvaluated) {
     mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
     replaceFile(policySidecarPathOf(inst.id, manifest.sessionId), JSON.stringify(sidecar, null, 1));
-    observe(() => {
-      const decisions = Object.values(sidecar.decisions), results = { allow: 0, deny: 0, error: 0, unavailable: 0, missing: 0 };
-      for (const d of decisions) {
-        if (d.action === 'escalate') results[judgement(d.stage2)?.status ?? 'missing']++;
-      }
-      return {
-        event: 'browser-policy', instance: inst.id, series: inst.seriesId, run: manifest.run, mode: 'observe',
-        session: createHash('sha256').update(manifest.sessionId).digest('hex'), writes: sidecar.totalWrites,
-        projections: new Set(decisions.map(d => d.projHash)).size, allow: sidecar.allow, deny: sidecar.deny,
-        escalate: sidecar.escalate, stage2Calls, results, evidence: evidence(judgeAuthority),
-      };
-    });
   }
   rmSync(policyPendingPathOf(inst.id, manifest.sessionId), { force: true });
   return anyEvaluated ? sidecar : undefined;

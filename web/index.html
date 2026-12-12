@@ -1341,6 +1341,20 @@ function callVerdictHtml(e) {
   return s1 + s2;
 }
 
+function routeDetail(r) {
+  if (!r?.config || !r.weights) return '';
+  const weights = Object.entries(r.weights).map(([id, p]) => `${id} ${+(100 * p).toFixed(4)}%`).join(', ');
+  const draw = r.draw == null ? '' : ` · draw ${r.draw}`;
+  const policy = r.version ? ` · ${r.version}` : '';
+  return `<div class="d">${esc(`${r.config.model} · ${r.config.thinking} · selected ${r.choice} (${weights})${draw}${policy}`)}</div>`;
+}
+function actualDetail(actual) {
+  return Array.isArray(actual) ? actual.map(a => {
+    const model = a.responseModel || a.model || 'unknown model';
+    const effort = a.providerThinking || (a.thinking ? 'requested ' + a.thinking : 'unknown effort');
+    return `<div class="d">${esc(`Pi reported ${model} · ${effort} · ${plural(a.turns, 'turn')}`)}</div>`;
+  }).join('') : '';
+}
 function logText(e) {
   const w = e.see && e.op === 'comment' ? agentOf(e) : actor(e.by, e.at, e.run);
   const item = id => esc(data.doc.items.find(i => i.id === id)?.name ?? id);
@@ -1351,14 +1365,14 @@ function logText(e) {
     point: () => `${w} ${e.file ? 'showed' : 'cleared'} ${item(e.item)}${e.was ? `<div class="d">Replacing ${esc(fname(e.was))}</div>` : ''}${f}`,
     item: () => `${w} set up ${esc(e.name)}${e.from?.length ? `<div class="d">From ${e.from.map(item).join(', ')}</div>` : ''}${e.headline ? `<div class="d">${esc(e.headline)}</div>` : ''}${e.source ? `<div class="d">Source: ${esc(e.source)}</div>` : ''}${e.destination ? `<div class="d">Destination: ${esc(e.destination)}</div>` : ''}`,
     remove: () => `${w} removed ${e.name ? esc(e.name) : esc(itemInfo(e.item)?.name ?? e.item)} from the screen`,
-    run: () => `Run ${e.run} started${e.runner ? ` for ${person(e.runner)}` : ''}${data.run?.n === e.run ? ` \u00b7 ${usd(data.run.cost, data.run.estimated)} so far` : ''}`,
+    run: () => `Run ${e.run} started${e.runner ? ` for ${person(e.runner)}` : ''}${data.run?.n === e.run ? ` \u00b7 ${usd(data.run.cost, data.run.estimated)} so far` : ''}${routeDetail(e.route)}`,
     start: () => {
       const label = { done: 'finished without Pi', handoff: 'handed off to Pi', failed: `failed${e.exitCode != null ? ` (exit ${e.exitCode})` : e.signal ? ` (${esc(e.signal)})` : ''}, handed off to Pi`, oom: 'out of memory' }[e.outcome] ?? esc(e.outcome ?? '');
       const detail = e.summary || e.error ? `<div class="d">${esc(e.summary ?? e.error)}</div>` : '';
       return `Run ${e.run} pre-run script v${esc(String(e.scripts ?? ''))}: ${label}${typeof e.seconds === 'number' ? ` \u00b7 ${e.seconds}s` : ''}${detail}`;
     },
     authority: () => `Whole-series authority changed<div class="d">Owner: ${e.owner ? person(e.owner) : 'not selected'} · epoch ${e.epoch}. Earlier unread instructions are notes.</div>`,
-    done: () => `Run ${e.run} finished${e.aborted ? ' (stopped)' : ''} · ${took(e)} · ${usd(e.cost, e.estimated)}${e.error ? `<div class="d">${esc(e.error)}</div>` : ''}`,
+    done: () => `Run ${e.run} finished${e.aborted ? ' (stopped)' : ''} · ${took(e)} · ${usd(e.cost, e.estimated)}${e.error ? `<div class="d">${esc(e.error)}</div>` : ''}${actualDetail(e.actual)}`,
     interrupt: () => `${w} interrupted the run${e.why ? `<div class="d">${esc(e.why)}</div>` : ''}`,
     close: () => `${w} closed the instance${e.accepted ? `<div class="d">Accepting what the agent did for ${e.accepted.length} ask${e.accepted.length > 1 ? 's' : ''} still waiting</div>` : ''}${e.commit ? `<div class="d">Commit <code>${e.commit.slice(0, 7)}</code></div>` : ''}`,
     signoff: () => `${w} ${e.approved === false ? 'rejected' : 'approved'}${e.on ? ` c${e.on}` : ''}<div class="d">${e.text ? `${esc(e.text)} · ` : ''}Commit <code>${e.commit.slice(0, 7)}</code></div>`,

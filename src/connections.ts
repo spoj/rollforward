@@ -1,4 +1,3 @@
-import { evidence, judgement, observe } from './observations.ts';
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
@@ -15,7 +14,7 @@ import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
-import { compactDecision, computeProjectionHash, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
+import { compactDecision, evidence, computeProjectionHash, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -685,10 +684,6 @@ export function judgeLater(
     ...(input.stage1Action && { stage1Action: input.stage1Action }),
     ...(input.projHash && { projHash: input.projHash }),
   };
-  const report = (status: 'skipped' | 'error' | 'judged', verdict?: Verdict) => observe(() => ({
-    event: 'verdict', instance: inst.id, series: inst.seriesId, run: opts?.run, decisionId: input.decisionId,
-    status, verdict: judgement(verdict),
-  }));
   if (stage2InFlight >= maxInFlight) {
     try {
       inst.append('server', 'verdict', {
@@ -696,7 +691,6 @@ export function judgeLater(
         status: 'skipped',
         reason: 'max_in_flight',
       });
-      report('skipped');
     } catch (e) {
       console.error('stage2 verdict:', e);
     }
@@ -714,7 +708,6 @@ export function judgeLater(
           verdict,
           elapsedMs: Math.round(performance.now() - t0),
         });
-        report('judged', verdict);
       },
       err => {
         console.error(`stage2 verdict failed (${input.decisionId}):`, sanitizeStage2Error(err));
@@ -725,7 +718,6 @@ export function judgeLater(
           reason: 'stage2_error',
           elapsedMs: Math.round(performance.now() - t0),
         });
-        report('error');
       },
     )
     .catch(e => {
@@ -1155,7 +1147,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   // A request that may write, to anything but the server's own services, is logged as it goes too, so a cut leaves it as sent,
   // and a stop waits for its answer.
   let sent: number | undefined, digest: { hash: Hash; size: number } | undefined;
-  let judgeAuthority: AuthorityContext | undefined;
   let auditMeta: {
     effectiveMethod?: string;
     isWrite?: boolean;
@@ -1175,13 +1166,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       ...more,
     });
     sending.delete(req);
-    const p = auditMeta?.policy;
-    if (p) observe(() => ({
-      event: 'policy', instance: a.inst.id, series: a.inst.seriesId, run: a.n,
-      decisionId: p.decisionId, projHash: p.projHash, atSeq: p.atSeq, mode: p.mode, stage1: p.action, rule: p.ruleId,
-      write: auditMeta?.isWrite, surface: name === 'graph' || name === 'databricks' ? name : 'service',
-      dispatched: sent !== undefined, http: status, evidence: evidence(judgeAuthority), inline: judgement(p.stage2),
-    }));
   };
   let jsonApi = false;
   let apiKey = '';
@@ -1439,6 +1423,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             projHash,
           };
 
+      let context: ReturnType<typeof evidence> | undefined;
       const setAudit = () => {
         auditMeta = Object.fromEntries(Object.entries({
           effectiveMethod: methods.effectiveMethod !== method ? methods.effectiveMethod : undefined,
@@ -1448,7 +1433,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           actions: descriptor.safe.actions.length ? descriptor.safe.actions : undefined,
           completeness: descriptor.safe.completeness,
           dupKeys: descriptor.safe.dupKeys,
-          policy: { ...compactDecision(decision), atSeq: admissionAtSeq },
+          policy: { ...compactDecision(decision), atSeq: admissionAtSeq, ...(context && { evidence: context }) },
         }).filter(([, v]) => v !== undefined)) as typeof auditMeta;
       };
 
@@ -1476,7 +1461,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             epoch: runAuth?.epoch,
             autonomous: runAuth?.autonomous,
           });
-          judgeAuthority = authority;
+          context = evidence(authority);
           return {
             decisionId: decision.decisionId,
             ruleId: decision.ruleId,

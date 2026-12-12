@@ -1,3 +1,4 @@
+import { currentPolicy, defaultRow, globalConfig, publishPolicy } from './routing.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, read, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Dirent, type ReadStream } from 'node:fs';
@@ -62,7 +63,7 @@ openStore(root, verifyOnly ? undefined : () => {
     recursive: true,
     filter: p => {
       const parts = relative(rfDir, p).split(sep);
-      return !['index', 'runs', 'observations', 'session.key', 'seal.key', 'browser-spool', 'browser-manifests', 'execpolicy-cache.json'].includes(parts[0])
+      return !['index', 'runs', 'session.key', 'seal.key', 'browser-spool', 'browser-manifests', 'execpolicy-cache.json'].includes(parts[0])
         && !parts[0].startsWith('execpolicy-cache.json.')
         && !(parts[0] === 'people' && parts[2] === 'index')
         && !(parts[0] === 'ca' && parts[1] === 'ca.key');
@@ -583,9 +584,10 @@ async function cacheCheck(by: Me, body: Record<string, unknown>) {
 }
 // An instance's runs started since `since`, and since its latest duplication: when, how each ended, its cost, whose it was and what started it. A deleted instance's are
 // as its deletion kept them, for the totals: when, how each ended, its cost and whose it was.
-type RunRow = { run: number; at: string; outcome: string; failure: string | null; seconds: number; cost: number; estimated?: true; runner: string; initiator?: string; provenance?: unknown; started: { op: string; by: string } | null; error: string | null };
+type RunRow = { route?: unknown; actual?: unknown; run: number; at: string; outcome: string; failure: string | null; seconds: number; cost: number; estimated?: true; runner: string; initiator?: string; provenance?: unknown; started: { op: string; by: string } | null; error: string | null };
 type CachedRun = RunRow & { key?: 'own' | 'shared'; exaCost?: number; openrouterByDay?: Record<string, { cost: number; estimated?: true }> };
 type InternalRun = {
+  route?: unknown;
   run: number;
   at: string;
   atMs: number;
@@ -627,6 +629,7 @@ function materializeRun(r: InternalRun, activeRun?: Active): CachedRun {
     runner: r.runner,
     ...(r.initiator !== undefined && { initiator: r.initiator }),
     ...(r.provenance && { provenance: r.provenance }),
+    ...(r.route && { route: r.route }), ...(d?.actual && { actual: d.actual }),
     started: r.started,
     error: error ?? null,
     ...(r.key && { key: r.key }),
@@ -667,6 +670,7 @@ function cachedRunsOf(i: Instance): CachedRun[] {
           runner: (e.runner as string | undefined) ?? runnerAt(i.log, e.seq),
           ...(typeof e.initiator === 'string' && { initiator: e.initiator }),
           ...(e.provenance && { provenance: e.provenance }),
+          ...(e.route && { route: e.route }),
           started: cause ? { op: cause.op, by: cause.op === 'wake' ? cause.from as string : cause.by } : null,
           ...(e.key && { key: e.key as 'own' | 'shared' }),
           exaCost: 0,
@@ -3532,22 +3536,31 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         ...(k?.low_credit && { low_credit: { remaining: k.remaining!, limit: k.limit, usage: k.usage, reset: k.reset, key: k.key } }),
         ...(creditErr && { credit_error: creditErr }),
       });
-    } else if (url.pathname === '/observations') {
-      if (me.role !== 'admin') throw new HttpError(403, 'admins read observations');
-      if (req.method !== 'GET') throw new HttpError(405, 'observations are read-only');
-      const day = url.searchParams.get('day') ?? '';
-      if (!/^\d{4}-\d\d-\d\d$/.test(day) || !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day)
-        throw new HttpError(400, 'day must be a UTC date YYYY-MM-DD');
-      const fd = openFile(rfDir(), `observations/${day}.jsonl`);
-      res.setHeader('cache-control', 'no-store');
-      res.setHeader('content-type', 'application/x-ndjson');
-      res.setHeader('x-content-type-options', 'nosniff');
-      if (fd === undefined) return void res.end();
-      let size: number;
-      try { size = fstatSync(fd).size; }
-      catch (e) { closeSync(fd); throw e; }
-      if (!size) { closeSync(fd); return void res.end(); }
-      await sendStream(createReadStream('', { fd, end: size - 1 }), res);
+    } else if (url.pathname === '/routing') {
+      if (me.role !== 'admin') throw new HttpError(403, 'admins manage routing');
+      if (req.method !== 'GET' && req.method !== 'PUT') throw new HttpError(405, 'use GET or PUT');
+      const view = () => {
+        const p = currentPolicy();
+        return { revision: p === false ? 'invalid' : p?.hash ?? 'default', policy: p ? p.policy : null, default: defaultRow, global: globalConfig() };
+      };
+      if (req.method === 'PUT') {
+        const input = await json(req);
+        if (!input || !Object.hasOwn(input, 'policy')) throw new HttpError(400, 'provide a policy or null');
+        const before = view();
+        if (input.revision !== before.revision) throw new HttpError(409, 'read the current routing revision first');
+        if (before.revision !== 'invalid' && JSON.stringify(input.policy) === JSON.stringify(before.policy)) return send(res, 200, before);
+        const t = treeView();
+        try {
+          publishPolicy(input.policy, (sid, epoch) => {
+            if (!Object.hasOwn(t.series, sid) || seriesSettings(seriesDir(sid)).epoch !== epoch)
+              throw new HttpError(409, 'check series IDs and owner epochs');
+          });
+        } catch (e) {
+          if (e instanceof HttpError || !(e instanceof Error) || 'code' in e) throw e;
+          throw new HttpError(400, e.message);
+        }
+      }
+      send(res, 200, view());
     } else if (url.pathname === '/cache' || url.pathname.startsWith('/cache/')) {
       if (me.role !== 'admin') throw new HttpError(403, 'admins inspect the caches');
       if (url.pathname === '/cache' && req.method === 'GET') send(res, 200, cacheReport());

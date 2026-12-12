@@ -16,6 +16,7 @@ const admin = 'admin@demo.test', bob = 'bob@demo.test';
 const mailbox = { id: `m365:mail:${admin}`, name: 'Mailbox' }, revokeIndex = '/screen?revoke-index';
 const cookies: Record<string, string> = {}, prompts: string[] = [];
 let proc: ChildProcess, base: string, workspace: string, entra: Awaited<ReturnType<typeof idp>>;
+let neonEffort: string | undefined;
 let nextConfirmation: (() => Promise<void>) | undefined;
 const model = createServer(async (req, res) => {
   if (req.method !== 'POST') return void res.end(JSON.stringify({ data: {} }));
@@ -23,6 +24,13 @@ const model = createServer(async (req, res) => {
   prompts.push(JSON.stringify(body.messages));
   const send = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
   res.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (body.model === 'google/gemini-4-neon') {
+    neonEffort = body.reasoning?.effort;
+    res.end('data: ' + JSON.stringify({ id: 'msg', object: 'chat.completion.chunk', model: body.model,
+      choices: [{ index: 0, delta: { role: 'assistant', content: 'Handled.' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: .01 } }) + '\n\ndata: [DONE]\n\n');
+    return;
+  }
   send('message_start', { message: { id: 'msg', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } });
   send('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
   send('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Handled.' } });
@@ -98,13 +106,6 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-async function observations(iid: string) {
-  const day = new Date().toISOString().slice(0, 10);
-  const r = await call('GET', '/observations?day=' + day);
-  assert.equal(r.status, 200);
-  return (await r.text()).trim().split('\n').map(line => JSON.parse(line)).filter(e => e.instance === iid);
-}
-
 async function fixture(name: string, script: string, ext = 'py', label = '2026-11') {
   const { id: sid } = await json('/api/series', 'POST', { workspace, name, logins: [], autonomous: true });
   const { id: iid } = await json(`/api/series/${sid}`, 'POST', { label, quiet: true });
@@ -149,21 +150,12 @@ print(json.dumps({'decision': 'stop', 'message': 'No invoices arrived'}))
   await until('the repeat wake to finish', async () => (await json('/api'))[0].series.find(s => s.id === sid).wakes.length === 0);
   assert.deepEqual((await info(iid)).log, prior.log);
   const stopped = (await json('/api/runs')).filter(r => r.path === 'Test/Quiet/2026-11');
-  const checks = (await observations(iid)).filter(e => e.event === 'wake');
-  assert.deepEqual(checks.map(e => e.decision), ['stop', 'stop']);
-  assert.ok(checks.every(e => e.disposition === 'skip' && e.checked));
-  assert.doesNotMatch(JSON.stringify(checks), /No invoices|working|@demo/);
   assert.deepEqual(stopped.map(r => [r.run, r.outcome, r.cost, r.message]), [[null, 'wake-check-stop', 0, 'No invoices arrived']]);
 });
 
 test('one stopped one-off arms its deadline and continues without a second check', async () => {
+  await json('/capabilities', 'PUT', { cap: 'wake-check', add: [admin] });
   const { iid, sid, check } = await fixture('Deadline', `print('{"decision":"stop","message":"Still waiting"}')\n`);
-  const policy = join(root, '.rf', 'routing-shadow.json');
-  writeFileSync(policy, JSON.stringify({
-    version: 'test', effectiveAt: '2000-01-01T00:00:00Z', series: { [sid]: { epoch: 1, stakes: 'standard' } },
-    configs: { n: { provider: 'openrouter', model: 'google/gemini-4-neon', thinking: 'medium' } },
-    rows: [{ seriesId: '*', stakes: 'standard', kind: 'scheduled', weights: { n: 1 } }],
-  }));
   const deadline = iso(6500);
   const { id } = await json(`/api/wakes/${iid}`, 'PUT', { at: iso(1200), check, deadline, text: 'Deadline escalation' });
   await until('stop before the deadline', async () => (await info(iid)).wakeCheck);
@@ -174,27 +166,58 @@ test('one stopped one-off arms its deadline and continues without a second check
   assert.equal(done.wakeCheck, undefined);
   assert.equal(done.log.filter(e => e.op === 'wake-check').length, 1);
   assert.ok(prompts.some(p => p.includes('Deadline escalation')));
-  const day = done.log.find(e => e.op === 'run').at.slice(0, 10);
-  const url = '/observations?day=' + day;
-  assert.equal((await call('GET', url, undefined, bob)).status, 403);
-  assert.equal((await call('POST', url)).status, 405);
-  assert.equal((await call('GET', '/observations?day=2025-02-31')).status, 400);
-  const res = await call('GET', url);
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get('cache-control'), 'no-store');
-  const rows = (await res.text()).trim().split('\n').map(line => JSON.parse(line)).filter(r => r.instance === iid);
-  const d = rows.find(r => r.event === 'decision'), r = rows.find(r => r.event === 'result');
-  assert.deepEqual(rows.filter(e => e.event === 'wake').map(e => e.decision), ['stop', 'deadline']);
-  assert.equal(d.shadow.choice, 'n');
-  assert.equal(d.schedule, id);
-  assert.equal(r.actual[0].model, d.baseline.model);
-  assert.notEqual(r.actual[0].model, d.shadow.proposed.model);
-  assert.equal(r.actual[0].providerThinking, d.baseline.thinking);
-  assert.equal(r.actual[0].turns, 1);
-  assert.equal(r.costUsd, done.log.find(e => e.op === 'done').cost);
-  assert.ok(!JSON.stringify(rows).includes('Deadline escalation'));
-  assert.ok(!JSON.stringify(done.log).includes('routing-shadow'));
-  rmSync(policy);
+  const r = done.log.find(e => e.op === 'run'), d = done.log.find(e => e.op === 'done');
+  const config = await json('/routing');
+  assert.deepEqual(config.default, { global: 1 });
+  assert.deepEqual(r.route, { status: 'default', weights: config.default, choice: 'global', probability: 1, kind: 'scheduled', seriesId: sid, epoch: 1, instanceId: iid, config: config.global });
+  assert.equal(r.provenance.gate, 'deadline');
+  assert.equal(r.provenance.previousStops, 1);
+  assert.equal(d.actual[0].model, config.global.model);
+  assert.equal(d.actual[0].providerThinking, config.global.thinking);
+  assert.equal(d.actual[0].turns, 1);
+  const rows = await (await call('GET', '/api/runs', undefined, bob)).json();
+  const visible = rows.find(r => r.path === 'Test/Deadline/2026-11' && r.run === 1);
+  assert.deepEqual(visible.route, r.route);
+  assert.deepEqual(visible.actual, d.actual);
+});
+
+test('an admin can publish and restore a pilot, Pi runs the selected effort and the owner grant is explicit', async () => {
+  const { sid, iid: first } = await fixture('Pilot', '');
+  const { id: second } = await json('/api/series/' + sid, 'POST', { label: '2026-12', quiet: true });
+  const revision = 'default';
+  const policy = {
+    version: 'test', effectiveAt: iso(-5000), expiresAt: iso(60000), series: { [sid]: { epoch: 1, stakes: 'standard' } },
+    configs: { x: { provider: 'openrouter', model: 'google/gemini-4-neon', thinking: 'xhigh' } },
+    rows: [{ seriesId: '*', stakes: 'standard', kind: 'scheduled', weights: { global: 0, x: 1 } }],
+  };
+  const patch = { policy, revision };
+  assert.equal((await call('PUT', '/routing', patch, bob)).status, 403);
+  assert.equal((await call('GET', '/routing', undefined, bob)).status, 403);
+  assert.equal((await call('PUT', '/routing', { ...patch, policy: {} })).status, 400);
+  const published = await json('/routing', 'PUT', patch);
+  try {
+    assert.equal((await call('PUT', '/routing', patch)).status, 409);
+    for (const iid of [first, second]) {
+      if (iid === second) await json('/capabilities', 'PUT', { cap: 'routing', add: [admin] });
+      await json('/api/wakes/' + iid, 'PUT', { at: iso(1100), text: 'Pilot' });
+      const log = await until('Pi to finish', async () => {
+        const { log } = await info(iid);
+        return log.some(e => e.op === 'done' && e.run === 1) && log;
+      });
+      const route = log.find(e => e.op === 'run' && e.run === 1).route;
+      assert.equal(route.status, iid === first ? 'protected' : 'assigned');
+      assert.equal(route.choice, iid === first ? 'global' : 'x');
+      assert.equal(route.config.thinking, iid === first ? published.global.thinking : 'xhigh');
+      const done = log.find(e => e.op === 'done' && e.run === 1);
+      assert.equal(done.error, undefined);
+      assert.equal(done.actual[0].model, iid === first ? published.global.model : policy.configs.x.model);
+      if (iid === second) assert.equal(neonEffort, 'xhigh');
+      assert.equal(done.actual[0].providerThinking ?? done.actual[0].thinking, route.config.thinking);
+    }
+  } finally {
+    await json('/capabilities', 'PUT', { cap: 'routing', remove: [admin] });
+    assert.equal((await json('/routing', 'PUT', { revision: published.revision, policy: null })).revision, 'default');
+  }
 });
 
 test('a stalled check confirmation cannot postpone the deadline', { timeout: 15_000 }, async () => {
@@ -351,10 +374,9 @@ test('stale M365 index forces Pi wake by default (150m), while --max-stale allow
   });
   const wake = done.log.find((e: any) => e.op === 'wake');
   assert.equal(wake.text, 'wake check failed: index cache is stale');
-  const fallback = (await observations(iid)).find(e => e.decision === 'fallback');
-  assert.equal(fallback.reason, 'stale');
-  assert.equal(fallback.disposition, 'wake');
+  assert.equal(wake.gate, 'stale');
   const recentPrompt = prompts.slice(beforePrompts).join('\n');
+  assert.ok(!recentPrompt.includes('\\"gate\\"'));
   assert.ok(recentPrompt.includes('index cache is stale'), 'prompt carries stale failure reason');
   assert.ok(recentPrompt.includes('Should skip if fresh'), 'wake-check stop entry included in Pi prompt via told');
 });
@@ -409,10 +431,8 @@ test('recurring wake tracks skip streak across restarts, enforces backstopHours 
   const wake = done.log.find((e: any) => e.op === 'wake');
   assert.match(wake.text, /^recurring wake-check backstop reached after 2h \/ 2 skipped checks: Daily check$/);
   assert.equal(wake.skippedChecks?.count, 2);
+  assert.equal(wake.gate, 'backstop');
   assert.equal(wake.skippedChecks?.lastMessage, 'Still quiet');
-  const events = (await observations(iid)).filter(e => e.event === 'wake');
-  assert.deepEqual(events.map(e => e.decision), ['stop', 'stop', 'backstop']);
-  assert.equal(events.at(-1).previousStops, 2);
   assert.ok(!wake.note, 'backstop wake carries owner wake standing');
 
   // Skip streak cleared on pending wake after Pi run.

@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, saveTree, tree, viewStats, writeJson } from '../src/system.ts';
@@ -707,20 +707,8 @@ test('S5 Stage-2 seam: enforce (missing decider / timeout / error / deny / allow
     assert.ok(obsVerdict, 'observe mode appends async verdict entry on escalate');
     assert.equal(obsVerdict.decisionId, (obsCall.policy as any).decisionId);
     assert.deepEqual(obsVerdict.verdict, { action: 'deny', reason: 'Observed risky write' });
-    const journal = readFileSync(join(tmp, '.rf', 'observations', obsCall.at.slice(0, 10) + '.jsonl'), 'utf8');
-    assert.doesNotMatch(journal, /Observed risky write|obs-body|@demo|\/drives\/|\/AP\/|svc-secret|sk-or-secret/);
-    const events = journal.trim().split('\n').map(l => JSON.parse(l));
-    const pair = events.filter(e => e.decisionId === obsVerdict.decisionId);
-    assert.deepEqual(pair.map(e => e.event), ['policy', 'verdict']);
-    assert.equal(pair[0].stage1, 'escalate');
-    assert.equal(pair[0].dispatched, true);
-    assert.equal(pair[0].evidence.instructions, 0);
-    assert.equal(pair[0].evidence.approvals, 0);
-    assert.equal(pair[1].verdict.status, 'deny');
-    const blocked = events.filter(e => e.instance === run.inst.id && e.inline);
-    assert.ok(blocked.some(e => e.inline.status === 'unavailable' && !e.dispatched));
-    assert.ok(blocked.some(e => e.inline.status === 'error' && !e.dispatched));
-    assert.ok(blocked.some(e => e.inline.status === 'allow' && e.dispatched));
+
+    assert.deepEqual((obsCall.policy as any).evidence, { autonomous: false, instructions: 0, approvals: 0 });
 
     // --- 3. Shadow mode matrix ---
     process.env.RF_EXECPOLICY_MODE = 'shadow';
