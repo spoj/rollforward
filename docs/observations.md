@@ -24,3 +24,11 @@ For a comparison, place a complete JSON file at `.rf/routing-shadow.json` by ato
 Only listed series at the matching ownership epoch enter the comparison. Use the series ID and epoch from the listing. The stakes field is an offline pilot annotation, one of low, standard or critical. Immediate wakes and human triggers are interactive, scheduled wakes are scheduled, and explicit OOM retries are repair. Only the same stakes and kind match. A series row wins over the shared * row.
 
 Configurations must be distinct model and thinking pairs supported by the installed Pi OpenRouter catalog. Catalog presence does not establish account access. Weights are nonnegative, sum to one and name declared configurations. The policy hash, instance, run number and start time fix the draw for replays. Missing, invalid, out-of-scope, future and unmatched policies give no alternate choice.
+
+## Admin export
+
+`GET /observations?day=YYYY-MM-DD` streams one UTC day of newline-delimited JSON from `.rf/observations/`. Only an authenticated admin can read it. Missing days return an empty body. Days are excluded from automatic startup backups. For an interval spanning midnight include the adjoining day for late results. Files stay on disk until the operator removes closed days. Set `RF_OBSERVATIONS=off` to stop new recording. Storage or parsing failures drop diagnostics without interrupting work.
+
+- `decision` records the global launch baseline with probability one. A separate shadow choice is hypothetical. Every proposal identifies the policy by version and SHA-256. It does not set the worker, alter cache settings or invoke another model.
+- `result` records observed Pi assistant turns by model, response model and reported thinking levels, including changes and errors. An absent field means unreported. Reasoning tokens are included in output tokens. Auxiliary proxy calls do not identify the worker. Counts cover this run's entries through completion, including attempted sends. They are clues for review, not success or safety labels.
+- Join on instance, run number and decision `at` = result `startedAt`. A crash can leave a decision without a result. Use the ordinary run log for recovery and billing reconciliation. Do not credit the counterfactual choice with the actual worker's result.

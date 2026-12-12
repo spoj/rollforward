@@ -146,7 +146,13 @@ print(json.dumps({'decision': 'stop', 'message': 'No invoices arrived'}))
 });
 
 test('one stopped one-off arms its deadline and continues without a second check', async () => {
-  const { iid, check } = await fixture('Deadline', `print('{"decision":"stop","message":"Still waiting"}')\n`);
+  const { iid, sid, check } = await fixture('Deadline', `print('{"decision":"stop","message":"Still waiting"}')\n`);
+  const policy = join(root, '.rf', 'routing-shadow.json');
+  writeFileSync(policy, JSON.stringify({
+    version: 'test', effectiveAt: '2000-01-01T00:00:00Z', series: { [sid]: { epoch: 1, stakes: 'standard' } },
+    configs: { n: { provider: 'openrouter', model: 'google/gemini-4-neon', thinking: 'medium' } },
+    rows: [{ seriesId: '*', stakes: 'standard', kind: 'scheduled', weights: { n: 1 } }],
+  }));
   const deadline = iso(6500);
   const { id } = await json(`/api/wakes/${iid}`, 'PUT', { at: iso(1200), check, deadline, text: 'Deadline escalation' });
   await until('stop before the deadline', async () => (await info(iid)).wakeCheck);
@@ -157,6 +163,26 @@ test('one stopped one-off arms its deadline and continues without a second check
   assert.equal(done.wakeCheck, undefined);
   assert.equal(done.log.filter(e => e.op === 'wake-check').length, 1);
   assert.ok(prompts.some(p => p.includes('Deadline escalation')));
+  const day = done.log.find(e => e.op === 'run').at.slice(0, 10);
+  const url = '/observations?day=' + day;
+  assert.equal((await call('GET', url, undefined, bob)).status, 403);
+  assert.equal((await call('POST', url)).status, 405);
+  assert.equal((await call('GET', '/observations?day=2025-02-31')).status, 400);
+  const res = await call('GET', url);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const rows = (await res.text()).trim().split('\n').map(line => JSON.parse(line)).filter(r => r.instance === iid);
+  const d = rows.find(r => r.event === 'decision'), r = rows.find(r => r.event === 'result');
+  assert.equal(d.shadow.choice, 'n');
+  assert.equal(d.schedule, id);
+  assert.equal(r.actual[0].model, d.baseline.model);
+  assert.notEqual(r.actual[0].model, d.shadow.proposed.model);
+  assert.equal(r.actual[0].providerThinking, d.baseline.thinking);
+  assert.equal(r.actual[0].turns, 1);
+  assert.equal(r.costUsd, done.log.find(e => e.op === 'done').cost);
+  assert.ok(!JSON.stringify(rows).includes('Deadline escalation'));
+  assert.ok(!JSON.stringify(done.log).includes('routing-shadow'));
+  rmSync(policy);
 });
 
 test('a stalled check confirmation cannot postpone the deadline', { timeout: 15_000 }, async () => {

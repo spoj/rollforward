@@ -18,6 +18,7 @@ import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, s
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
+import { runStarted, assistantTurn, runFinished } from './observations.ts';
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
@@ -694,8 +695,9 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     const queuedMs = Number.isFinite(sinceMs) ? Math.max(0, Date.now() - sinceMs) : 0;
     const queuedWhy = queuedWhyMap.get(instId) ?? 'immediate';
     queuedWhyMap.delete(instId);
-    inst.append('server', 'run', { run: n, runner: lease.owner, initiator, authority: lease, provenance: { cause: cause.seq, ...(cause.op === 'wake' && { from: cause.from, schedule: cause.schedule, inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery }) }, agents, pylib: pylibHash, upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
+    const startedRun = inst.append('server', 'run', { run: n, runner: lease.owner, initiator, authority: lease, provenance: { cause: cause.seq, ...(cause.op === 'wake' && { from: cause.from, schedule: cause.schedule, inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery }) }, agents, pylib: pylibHash, upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
     loggedRun = true;
+    runStarted(a, startedRun, cause, lease.epoch);
     clearSkipStreak(inst);
     // Copies of the indexes of what its runner ticked, on the indexes' own disk, read-only at $RF_INDEX.
     const index = join(rfDir(), 'runs', a.token);
@@ -737,6 +739,7 @@ function heard(a: Active, e: JsonAgentSessionEvent) {
   if (e.type === 'message_end' || e.type === 'tool_execution_end') changes.emit('change', a.inst.id); // the audit shows the run as it goes
   if (e.type === 'tool_execution_end' && a.browsers?.bySite.has(PRINT)) a.browsers.shoot({ printOnly: true }).catch(err => console.error(`run ${a.n} of ${a.inst.id}: no screenshot`, err));
   if (e.type === 'message_end' && e.message.role === 'assistant') {
+    assistantTurn(a, e.message);
     a.failed = e.message.stopReason === 'error' ? e.message.errorMessage ?? 'the model failed' : undefined; // a later success clears it
     if (!['error', 'aborted'].includes(e.message.stopReason ?? '')) a.seen = Math.max(a.seen, a.delivered);
   }
@@ -814,6 +817,7 @@ function finish(a: Active, aborted: boolean, error?: string, oom = false, allowO
     run: a.n, aborted, seen: a.seen, cost: +a.cost.toFixed(6), estimated: a.estimated,
     ...(error && { error }), ...(oom && { oom: true }), ...(added && { rules: added, thread: a.thread }),
   });
+  runFinished(a, done);
   clearSkipStreak(a.inst);
   // On a confirmed kernel OOM kill, wake at most 1 consecutive fresh run under current autonomous consent.
   if (allowOomRetry && !a.interrupted && !a.cut && a.run && a.inst.doc.status === 'open' && !a.inst.closing && !archived(treeView(), series) && sees(a.inst)

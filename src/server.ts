@@ -62,7 +62,7 @@ openStore(root, verifyOnly ? undefined : () => {
     recursive: true,
     filter: p => {
       const parts = relative(rfDir, p).split(sep);
-      return !['index', 'runs', 'session.key', 'seal.key', 'browser-spool', 'browser-manifests', 'execpolicy-cache.json'].includes(parts[0])
+      return !['index', 'runs', 'observations', 'session.key', 'seal.key', 'browser-spool', 'browser-manifests', 'execpolicy-cache.json'].includes(parts[0])
         && !parts[0].startsWith('execpolicy-cache.json.')
         && !(parts[0] === 'people' && parts[2] === 'index')
         && !(parts[0] === 'ca' && parts[1] === 'ca.key');
@@ -3532,6 +3532,22 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         ...(k?.low_credit && { low_credit: { remaining: k.remaining!, limit: k.limit, usage: k.usage, reset: k.reset, key: k.key } }),
         ...(creditErr && { credit_error: creditErr }),
       });
+    } else if (url.pathname === '/observations') {
+      if (me.role !== 'admin') throw new HttpError(403, 'admins read observations');
+      if (req.method !== 'GET') throw new HttpError(405, 'observations are read-only');
+      const day = url.searchParams.get('day') ?? '';
+      if (!/^\d{4}-\d\d-\d\d$/.test(day) || !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day)
+        throw new HttpError(400, 'day must be a UTC date YYYY-MM-DD');
+      const fd = openFile(rfDir(), `observations/${day}.jsonl`);
+      res.setHeader('cache-control', 'no-store');
+      res.setHeader('content-type', 'application/x-ndjson');
+      res.setHeader('x-content-type-options', 'nosniff');
+      if (fd === undefined) return void res.end();
+      let size: number;
+      try { size = fstatSync(fd).size; }
+      catch (e) { closeSync(fd); throw e; }
+      if (!size) { closeSync(fd); return void res.end(); }
+      await sendStream(createReadStream('', { fd, end: size - 1 }), res);
     } else if (url.pathname === '/cache' || url.pathname.startsWith('/cache/')) {
       if (me.role !== 'admin') throw new HttpError(403, 'admins inspect the caches');
       if (url.pathname === '/cache' && req.method === 'GET') send(res, 200, cacheReport());
