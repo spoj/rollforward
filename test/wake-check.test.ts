@@ -162,6 +162,7 @@ test('one stopped one-off arms its deadline and continues without a second check
   const summary = await json(`/api/instances/${iid}/summary`);
   assert.deepEqual(summary.wakes.map(w => [w.id, w.at]), [[id, deadline]]);
   assert.equal(summary.wakeCheck.message, 'Still waiting');
+  assert.equal(summary.wakeCheck.schedule, id);
   const done = await until('model run at deadline', async () => { const d = await info(iid); return d.log.some(e => e.op === 'done') && d; });
   assert.equal(done.wakeCheck, undefined);
   assert.equal(done.log.filter(e => e.op === 'wake-check').length, 1);

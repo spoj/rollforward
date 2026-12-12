@@ -1632,10 +1632,11 @@ function scheduled(wake: Wake, id: string, from: string, lease: Authority, text 
   return { from, immediate: wake.immediate, text, inst: wake.inst, sourceRun: wake.sourceRun, authority: lease, initiator: lease.owner, schedule: id };
 }
 
-export function wakeCheckStatus(inst: Instance): { at: string; message: string } | undefined {
+export function wakeCheckStatus(inst: Instance): { at: string; message: string; schedule?: string } | undefined {
   if (inst.doc.status !== 'open') return;
   const e = inst.log.findLast(e => ['wake-check', 'run', 'authority', 'duplicate'].includes(e.op));
-  if (e?.op === 'wake-check') return { at: e.at, message: e.message as string };
+  if (e?.op === 'wake-check') return { at: e.at, message: e.message as string,
+    ...(typeof e.schedule === 'string' && { schedule: e.schedule }) };
 }
 
 function currentCheck(c: Check, w = wakesView(), t = treeView()) {

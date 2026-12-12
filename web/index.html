@@ -953,6 +953,20 @@ function isJustQueued() {
   return true;
 }
 
+function skippedWakeHtml(stop, wakes) {
+  if (!stop) return '';
+  // The earliest wake in the series can belong to another schedule or another instance.
+  const same = stop.schedule && wakes.find(k => k.id === stop.schedule && (!k._inst || k._inst.id === cur.i.id));
+  let next = '';
+  if (same?.paused) next = ' · Schedule paused';
+  else if (same?.check && (same.days?.length || same.monthly)) {
+    const deadline = same.deadline && same.deadline <= same.at;
+    const at = deadline ? same.deadline : same.at;
+    if (Date.parse(at) > Date.now()) next = ` · ${deadline ? 'Deadline' : 'Next scheduled wake'} ${whenHtml(at)}`;
+  }
+  return `<div class="sub wake-check">Skipped this run · ${esc(stop.message)} · ${whenHtml(stop.at)}${next}</div>`;
+}
+
 function renderBar() {
   if (editing) return;
   if (ui.confirmInterrupt && !isConfirmInterruptArmed()) clearConfirmInterrupt();
@@ -992,7 +1006,7 @@ function renderBar() {
     if (cur.s.single && !gone()) btns += '<button class="btn top" data-act="settings">Series settings</button>';
     // One control opens and closes the side panel, where it stays, with what waits there as its badge.
     btns += `<button class="ptog ${ui.open ? 'on' : ''}" data-act="panel" title="${ui.open ? 'Close' : 'Open'} the conversation"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M10 2.5v11"/>${ui.open ? '<rect x="10" y="2.5" width="4.5" height="11" fill="currentColor" stroke="none" opacity=".35"/>' : ''}</svg>${talk ? `<span class="badge">${talk}</span>` : ''}</button>`;
-    h += `<div class="bar-acts"><div class="state">${state}</div>${data.wakeCheck ? `<div class="sub wake-check">Wake check stopped: ${esc(data.wakeCheck.message)} · ${whenHtml(data.wakeCheck.at)}</div>` : ''}<div class="bar-btns">${btns}</div></div>`;
+    h += `<div class="bar-acts"><div class="state">${state}</div>${skippedWakeHtml(data.wakeCheck, allW)}<div class="bar-btns">${btns}</div></div>`;
   }
   put($('#bar'), h);
 }

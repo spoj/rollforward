@@ -1694,3 +1694,28 @@ test('series owners can save a tier, collaborators can only read it', async () =
     } finally { await page.close(); }
   }
 });
+
+test('a skipped wake shows its own next time, respects pauses and never borrows another schedule', async () => {
+  const { page, pageErrors } = await openApp();
+  try {
+    const stop = { at: '2026-12-09T10:00:00Z', message: 'No <invoices> yet', schedule: 'daily' };
+    const earlier = '2099-01-09T10:00:00Z', later = '2099-01-10T10:00:00Z';
+    const wake = { id: 'daily', days: ['sat'], at: later, check: 'working/check.py', target: 's1' };
+    const show = async (changes: Record<string, unknown>) => page.evaluate(({ stop, earlier, wake, changes }) => {
+      const s = (eval('cur') as any).s;
+      s.wakes = [{ ...wake, id: 'other', at: earlier }, { ...wake, ...changes }];
+      (eval('data') as any).wakeCheck = stop;
+      eval('renderBar()');
+      const el = document.querySelector('#bar .wake-check')!;
+      return { text: el.textContent, time: el.querySelector('span:last-child')?.getAttribute('title') };
+    }, { stop, earlier, wake, changes });
+    const recurring = await show({});
+    assert.match(recurring.text!, /Skipped this run · No <invoices> yet.*Next scheduled wake/);
+    assert.ok(recurring.time?.endsWith(later));
+    assert.match((await show({ paused: true })).text!, /Schedule paused$/);
+    assert.match((await show({ deadline: earlier })).text!, /Deadline/);
+    for (const change of [{ id: 'replacement' }, { days: [] }, { check: undefined }])
+      assert.doesNotMatch((await show(change)).text!, /Next scheduled wake|Deadline/);
+    assert.deepEqual(pageErrors, []);
+  } finally { await page.close(); }
+});
