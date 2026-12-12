@@ -59,7 +59,9 @@ async function cli(...args: string[]) {
 
 function settings(email: string, manage: boolean, consent: any = null, wakes: any[] = []) {
   const source = code.slice(code.indexOf('function startsHtml('), code.indexOf('// A series\' notes'));
-  return runInNewContext(`${source}\nstartsHtml(s)`, {
+  const counts = code.slice(code.indexOf('function scheduleCounts('), code.indexOf('function seriesWakesSummaryHtml('));
+  const plural = code.split('\n').find(line => line.startsWith('const plural ='));
+  return runInNewContext(`${plural}\n${counts}\n${source}\nstartsHtml(s)`, {
     s: { ...series, consent, wakes, logins: [] }, me: { email, can: [] }, cur: { w: { manage } }, pv: {},
     ownershipHtml: () => '', person: (x: string) => x, when: (x: string) => x, esc: (x: string) => String(x),
     ticksHtml: (_: any, selected: string[]) => `SELECTED:${JSON.stringify(selected)}`,
@@ -85,6 +87,10 @@ test('series selection is owner-only, explicit empty, series-wide and autonomous
   assert.doesNotMatch(optedOut, /id="autonomous" checked/);
   const inheritedScheds = settings(owner, false, null, [{ id: 'wk1', at: '2026-12-10T09:00:00Z', request: false }]);
   assert.doesNotMatch(inheritedScheds, /id="autonomous" checked/);
+  assert.match(inheritedScheds, /1 active schedule/);
+  const paused = settings(owner, false, null, [{ id: 'wk1', at: '2026-12-10T09:00:00Z', request: false, paused: true }]);
+  assert.match(paused, /0 active schedules · 1 paused/);
+  assert.doesNotMatch(paused, /id="autonomous" checked/);
   const selected = settings(owner, false, { logins: ['web:erp'], autonomous: true });
   assert.match(selected, /SELECTED:\["web:erp"\]/);
   assert.match(selected, /id="autonomous" checked/);
