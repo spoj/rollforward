@@ -15,7 +15,7 @@ import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
-import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
+import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, capabilityListing, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
 import { act, bypassing, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
@@ -3603,7 +3603,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
           await closeUnlent();
         }
       }
-      send(res, 200, Object.fromEntries(CAPS.filter(c => c !== 'vpn' || can(me, c)).map(c => [c, capabilities()[c] ?? []])));
+      send(res, 200, capabilityListing(me));
     } else if (url.pathname === '/disallow') {
       // Deployment-level disallow ceiling (.rf/disallow.json): admins set or patch rules, closing active sign-ins and affected run browsers.
       if (req.method === 'PUT' || req.method === 'PATCH') {

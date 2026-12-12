@@ -107,3 +107,25 @@ test("a pass over a log's standings reads tree.json once, however long the log",
     assert.ok(r.forView <= 2, `a standings pass read tree.json ${r.forView} times over a 40-comment log`);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+test('a capability listing parses the grants once per write and immediately shows a change', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rf-caps-cost-'));
+  try {
+    const { initSystem, writeJson, parseCount } = await import('../src/system.ts');
+    const { capabilityListing } = await import('../src/auth.ts');
+    initSystem(root);
+    const admin = { email: 'alice@demo.test', name: 'Alice', role: 'admin' as const, groups: [] };
+    writeJson('capabilities.json', { publish: [admin.email], vpn: ['someone@demo.test'] });
+    const before = parseCount();
+    for (let i = 0; i < 100; i++) {
+      const caps = capabilityListing(admin);
+      assert.deepEqual(caps.publish, [admin.email]);
+      assert.ok(!Object.hasOwn(caps, 'vpn'));
+    }
+    assert.equal(parseCount() - before, 1);
+    writeJson('capabilities.json', { create: [admin.email] });
+    const next = capabilityListing(admin);
+    assert.deepEqual(next.publish, []);
+    assert.deepEqual(next.create, [admin.email]);
+    assert.equal(parseCount() - before, 2);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

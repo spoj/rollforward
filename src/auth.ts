@@ -23,8 +23,13 @@ export type Me = { email: string; name: string; role: Role; groups: string[] };
 export const CAPS = ['publish', 'create', 'keepalive', 'vpn', 'wake-check'], capabilities = () => readJson<Record<string, string[]>>('capabilities.json', {});
 // For what only reads them, such as can() on every request: frozen, parsed once per write (system.ts readView).
 export const capabilitiesView = (): Readonly<Record<string, readonly string[]>> => readView('capabilities.json', {});
-export const can = (me: Me, cap: string) => (cap !== 'vpn' || !!process.env.RF_TUNNEL_URL)
-  && ((cap !== 'vpn' && cap !== 'wake-check' && me.role === 'admin') || isIn(me, capabilitiesView()[cap] ?? []));
+export const can = (me: Me, cap: string, grants?: ReturnType<typeof capabilitiesView>) => (cap !== 'vpn' || !!process.env.RF_TUNNEL_URL)
+  && ((cap !== 'vpn' && cap !== 'wake-check' && me.role === 'admin') || isIn(me, (grants ?? capabilitiesView())[cap] ?? []));
+
+export function capabilityListing(me: Me) {
+  const grants = capabilitiesView();
+  return Object.fromEntries(CAPS.filter(c => c !== 'vpn' || can(me, c, grants)).map(c => [c, grants[c] ?? []]));
+}
 
 const env = process.env;
 const oidc = {
