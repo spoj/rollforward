@@ -1341,11 +1341,13 @@ function callVerdictHtml(e) {
   return s1 + s2;
 }
 
+const accuracyPriorities = { low: 'Flexible', standard: 'Standard', critical: 'High' };
 function routeDetail(r) {
   if (!r?.config || !r.weights) return '';
   const weights = Object.entries(r.weights).map(([id, p]) => `${id} ${+(100 * p).toFixed(4)}%`).join(', ');
   const draw = r.draw == null ? '' : ` · draw ${r.draw}`;
-  const policy = [r.stakes, r.status === 'protected' || r.status === 'invalid' ? r.status : '', r.version ?? r.hash?.slice(0, 10)].filter(Boolean).map(k => ` · ${k}`).join('');
+  const priority = Object.hasOwn(accuracyPriorities, r.stakes) ? `Accuracy priority · ${accuracyPriorities[r.stakes]}` : r.stakes;
+  const policy = [priority, r.status === 'protected' || r.status === 'invalid' ? r.status : '', r.version ?? r.hash?.slice(0, 10)].filter(Boolean).map(k => ` · ${k}`).join('');
   return `<div class="d">${esc(`${r.config.model} · ${r.config.thinking} · selected ${r.choice} (${weights})${draw}${policy}`)}</div>`;
 }
 function actualDetail(actual) {
@@ -2347,10 +2349,10 @@ function browserAuditHtml(ba) {
 
 function tierHtml(s) {
   const canSet = s.owner === me.email || me.role === 'admin', tier = s.stakes ?? 'standard';
-  const opts = ['Low', 'Standard', 'Critical'].map(name => `<option value="${name.toLowerCase()}"${tier === name.toLowerCase() ? ' selected' : ''}>${name}</option>`);
-  return '<h3>Business risk</h3><div class="sub">Choose by the impact of a mistake. Critical always uses the main model.</div>'
-    + `<div class="row2"><select id="series-tier" aria-label="Business risk"${canSet ? '' : ' disabled'}>${opts.join('')}</select>`
-    + (canSet ? '<button class="btn" data-act="save-tier" disabled>Save tier</button>' : '') + '</div><div id="tier-error" role="alert"></div>';
+  const opts = Object.entries(accuracyPriorities).map(([value, name]) => `<option value="${value}"${tier === value ? ' selected' : ''}>${name}</option>`);
+  return '<h3>Accuracy priority</h3><div class="sub" id="priority-hint">Helps RF choose a model for this series. Standard suits most work.</div>'
+    + `<div class="row2"><select id="series-tier" aria-label="Accuracy priority" aria-describedby="priority-hint"${canSet ? '' : ' disabled'}>${opts.join('')}</select>`
+    + (canSet ? '<button class="btn" data-act="save-tier" disabled>Save priority</button>' : '') + '</div><div id="tier-error" role="alert"></div>';
 }
 
 function renderPv() {

@@ -1634,7 +1634,7 @@ test('PROD-BROWSE-POLISH: Audit wraps long tokens, done.seen clears stale spinne
 test('Audit shows the selected configuration, probabilities and observed effort to workspace members', async () => {
   const log = [
     { seq: 1, at: '2026-12-09T10:00:00.000Z', by: 'server', op: 'run', run: 1, runner: ownerEmail,
-      route: { config: { model: 'example/a', thinking: 'high' }, weights: { global: .95, x: .05 }, choice: 'x', draw: .98 } },
+      route: { stakes: 'low', config: { model: 'example/a', thinking: 'high' }, weights: { global: .95, x: .05 }, choice: 'x', draw: .98 } },
     { seq: 2, at: '2026-12-09T10:01:00.000Z', by: 'server', op: 'done', run: 1, cost: .2,
       actual: [{ model: 'example/a', responseModel: 'example/<b>v2</b>', providerThinking: 'medium', turns: 2 }] },
   ];
@@ -1643,7 +1643,7 @@ test('Audit shows the selected configuration, probabilities and observed effort 
     await page.click('#lh [data-act="audit"]');
     await page.waitForSelector('#audit :text("Pi reported")', { timeout: 5000 });
     const text = await page.innerText('#audit');
-    assert.match(text, /example\/a · high · selected x \(global 95%, x 5%\) · draw 0.98/);
+    assert.match(text, /example\/a · high · selected x \(global 95%, x 5%\) · draw 0.98 · Accuracy priority · Flexible/);
     assert.match(text, /Pi reported example\/<b>v2<\/b> · medium · 2 turns/);
     assert.deepEqual(pageErrors, []);
   } finally {
@@ -1675,9 +1675,12 @@ test('series owners can save a tier, collaborators can only read it', async () =
       });
       await page.hover('#tree .row.ser:has(> a[href="#/s1"])');
       await page.click('#tree [data-act="settings"][data-id="s1"]');
-      assert.equal(await page.inputValue('#series-tier'), 'standard');
+      const priority = page.getByRole('combobox', { name: 'Accuracy priority' });
+      assert.equal(await priority.inputValue(), 'standard');
+      assert.deepEqual(await priority.locator('option').evaluateAll(options =>
+        options.map(o => [o.textContent, o.getAttribute('value')])), [['Flexible', 'low'], ['Standard', 'standard'], ['High', 'critical']]);
       if (email === ownerEmail) {
-        await page.selectOption('#series-tier', 'critical');
+        await priority.selectOption({ label: 'High' });
         assert.equal(requests.filter(r => r.method === 'PUT').length, 0);
         await page.click('[data-act=save-tier]');
         await page.waitForFunction(() => document.querySelector('#pv .saved')?.textContent === 'Saved');
