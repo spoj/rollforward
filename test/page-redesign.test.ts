@@ -1227,10 +1227,17 @@ test('non-owner sees view-only strip and text-only Reply solely on qualified ans
     const ownerPost = requests.find(r => r.path === '/api/messages' && r.method === 'POST');
     assert.deepEqual(ownerPost?.body, { instance: 'i1', text: 'Staged owner note', files: [], quiet: true });
     await page.click('#conv .post[data-seq="2"] > .pa [data-act=reply]');
+    const hint = page.locator('#conv .post[data-seq="2"] > .reply .quiet-reply');
+    assert.equal(await hint.innerText(), 'No new run');
+    assert.ok(await hint.isVisible());
+    await page.uncheck('#comment-quiet');
+    assert.ok(await hint.isHidden());
+    await page.check('#comment-quiet');
+    assert.ok(await hint.isVisible());
     await page.fill('#conv .post[data-seq="2"] > .reply textarea', 'Staged owner reply');
     await page.click('#conv .post[data-seq="2"] [data-act=reply-post]');
     await page.waitForFunction(() => !document.querySelector('#conv .post[data-seq="2"] [data-act=reply-post][aria-busy]'));
-    assert.ok(requests.some(r => r.path === '/api/messages' && r.method === 'POST' && JSON.stringify(r.body) === JSON.stringify({ instance: 'i1', thread: 'c2', text: 'Staged owner reply', files: [], quiet: true })), 'owner inline reply respects checked Stage without starting a run');
+    assert.ok(requests.some(r => r.path === '/api/messages' && r.method === 'POST' && JSON.stringify(r.body) === JSON.stringify({ instance: 'i1', thread: 'c2', text: 'Staged owner reply', files: [], quiet: true })), 'owner inline reply respects Don’t start a run');
 
     // Switch to non-owner: view-only compose, read-only reactions, no Add files, and text-only Reply solely on seq 2.
     detail.owner.by = series.owner = 'alice@demo.test';

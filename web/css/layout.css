@@ -661,6 +661,8 @@ input[type=checkbox] { accent-color: var(--ink); }
 .attach-btn:hover { background: var(--hover); color: var(--ink); }
 .attach-btn .attach-cnt:empty { display: none; }
 .compose .row2, .stage-quiet { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.quiet-reply { display: none; }
+#conv:has(> .compose #comment-quiet:checked) .reply .quiet-reply { display: inline; color: var(--ink-2); font-size: 12px; }
 .stage-quiet { font-size: 12px; color: var(--ink-3); margin-left: auto; }
 .note-chip { display: inline-block; margin-inline-start: 6px; padding: 0 5px; border: 1px solid var(--rule); border-radius: 8px; color: var(--ink-3); font-size: 11px; }
 .thumbs { display: flex; flex-wrap: wrap; gap: 6px; }

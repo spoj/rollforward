@@ -3060,7 +3060,7 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
   assert.equal(await page.textContent('.compose [data-act=comment]'), 'Comment');
   assert.equal(await page.locator('#comment-quiet').count(), 0, 'owner without consent does not see quiet-staging toggle');
 
-  // Owner WITH consent sees quiet staging toggle ("Stage without starting a run").
+  // Owner WITH consent sees quiet staging toggle ("Don’t start a run").
   await page.evaluate(() => {
     const orig = { owner: data.owner, starts: data.starts, answerableAsks: data.answerableAsks };
     data.starts = true;
@@ -3068,8 +3068,8 @@ test('composer shows distinct hints, placeholders, and buttons for non-owner and
     (window as any).__origCompose = orig;
   });
   assert.ok(await page.$('#comment-quiet'));
-  assert.equal((await page.textContent('.compose .stage-quiet'))?.trim() ?? '', 'Stage');
-  assert.equal(await page.getAttribute('.compose .stage-quiet', 'title'), 'Stage without starting a run');
+  assert.equal((await page.textContent('.compose .stage-quiet'))?.trim() ?? '', 'Don’t start a run');
+  assert.equal(await page.getAttribute('.compose .stage-quiet', 'title'), 'Applies to comments and replies. A run already in progress still receives them.');
 
   // Non-owner view of the same instance: sees view-only strip with Open Series Notes button, no composer or upload buttons.
   await page.evaluate(() => {
@@ -3477,7 +3477,7 @@ test('strict executive instances: owner quiet staging works for comments and upl
     assert.equal(await owner.locator(`[data-act=new-instance][data-id="${sid}"]`).count(), 1, 'owner has + New instance button');
 
     // Pane uploads via #ins Add files ignore the composer's #comment-quiet checkbox (which stays checked for comments).
-    assert.equal(await owner.locator('#comment-quiet').isChecked(), true, 'Stage without starting a run stays checked after staged comment');
+    assert.equal(await owner.locator('#comment-quiet').isChecked(), true, 'Don’t start a run stays checked after staged comment');
     const [fc] = await Promise.all([
       owner.waitForEvent('filechooser'),
       owner.click('#ins [data-act=add]'),
