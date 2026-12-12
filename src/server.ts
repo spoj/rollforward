@@ -3568,7 +3568,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         recheckRequest(req);
         if (!input?.policy || Object.keys(input).length !== 2) throw new HttpError(400, 'provide a policy and revision');
         const before = view();
-        if (input.revision !== before.revision) throw new HttpError(409, 'Models changed, reopen the panel before saving');
+        if (input.revision !== before.revision) throw new HttpError(409, 'routing policy changed, read GET /routing before resubmitting');
         if (before.revision !== 'invalid' && JSON.stringify(input.policy) === JSON.stringify(before.policy)) return send(res, 200, before);
         try {
           publishPolicy(input.policy);

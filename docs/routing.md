@@ -8,13 +8,13 @@ All three tiers initially give **Main** 100%. A shared-key scheduled or interact
 
 Open **Series settings → Business risk**, choose a tier and click **Save tier**. The series owner and admins can do this. Anyone who can see the series can see its tier.
 
-Admins open **Models** at the bottom of the sidebar. The first row sets Main. **Add alternative** creates a model and effort pair at zero percent. Enter its share of Low or Standard runs as percentages. The remaining share goes to Main. **100% Main** zeroes all alternative shares. Review the result and click **Save for all series** to apply it. Closing discards edits. Audit shows the tier, effective weights, chosen model and effort for each new run.
+Audit shows the tier, effective weights, chosen model and effort for each new run. The web app has no global routing controls.
 
 ## API
 
 - Read `stakes` and `epoch` from `GET /api`. A series owner or admin with access can send `{"stakes":"low","expectedStakes":"standard","expectedEpoch":1}` to `PUT /api/series/ID/stakes`. Archived series are read-only. A stale tier or epoch returns 409. Changing a tier starts no run and leaves consent and epoch alone.
 - Admins read `GET /routing` for the current `revision`, `policy` and the installed OpenRouter model catalog with supported thinking levels. The catalog reflects Pi support. It cannot establish availability on a particular key.
-- Send a complete replacement to `PUT /routing` with that revision. Re-read after a 409. Save the previous policy to restore it later using the then-current revision. Null and the old pilot format are rejected.
+- Send a complete replacement to `PUT /routing` with that revision. Re-read after a 409. Keep the previous policy to restore it later using the then-current revision. To return to 100% Main, keep the configurations and replace each tier’s weights with `{"main":1}`. Null and the old pilot format are rejected.
 
 For example, the following would give **all Low runs on the shared key** a 20% chance of extra-high effort except during recovery. Substitute the current revision before use.
 

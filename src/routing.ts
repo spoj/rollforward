@@ -116,7 +116,7 @@ export function workerArgs(): string[] {
 export function initializePolicy() {
   workerArgs();
   const current = currentPolicy();
-  if (current === false) console.error('Invalid model-policy.json, using stock settings until an admin saves Models');
+  if (current === false) console.error('Invalid model-policy.json, using stock settings until an admin replaces the policy via PUT /routing');
   if (current !== null) return;
   const [provider, model] = (process.env.RF_MODEL ?? 'openrouter/' + stock.model).split(/\/(.*)/);
   if (provider !== 'openrouter') throw new Error('RF_MODEL must be an OpenRouter worker for the initial import');
