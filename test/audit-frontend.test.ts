@@ -1650,3 +1650,94 @@ test('Audit shows the selected configuration, probabilities and observed effort 
     await page.close();
   }
 });
+
+test('Models stages an effort split, validates percentages, restores Main and handles a stale save', async () => {
+  const { page, customHandlers, requests, pageErrors } = await openApp({ role: 'admin' });
+  const main = { provider: 'openrouter', model: 'anthropic/claude-opus-5.5', thinking: 'high' };
+  const neon = 'google/gemini-4-neon';
+  let current = {
+    revision: 'a', policy: { configs: { main }, tiers: { low: { main: 1 }, standard: { main: 1 }, critical: { main: 1 } } },
+    models: [{ model: main.model, levels: ['high', 'xhigh', 'max'] }, { model: neon, levels: ['medium', 'high'] }],
+  };
+  try {
+    customHandlers.push(async (url, method, r) => {
+      if (url.pathname !== '/routing') return false;
+      if (method === 'PUT') {
+        const { revision, policy } = r.request().postDataJSON();
+        if (revision !== current.revision) {
+          await r.fulfill({ status: 409, body: 'Models changed' });
+          return true;
+        }
+        current = { ...current, revision: 'b', policy };
+      }
+      await r.fulfill({ json: current });
+      return true;
+    });
+    await page.click('[data-act=models]');
+    const save = page.locator('[data-act=save-models]'), low = page.locator('[data-share=low]').first();
+    assert.equal(await page.textContent('[data-main=standard]'), '100');
+    assert.ok(await save.isDisabled());
+    await page.click('[data-act=add-worker]');
+    const second = page.locator('.worker').nth(1);
+    assert.equal(await second.locator('[data-worker=thinking]').inputValue(), 'xhigh');
+    await low.fill('20');
+    assert.equal(await page.textContent('[data-main=low]'), '80');
+    await page.fill('[data-share=standard]', '5');
+    await page.click('[data-act=add-worker]');
+    await page.locator('[data-share=low]').last().fill('81');
+    assert.ok(await save.isDisabled());
+    await page.locator('[data-act=remove-worker]').last().click();
+    assert.ok(!await save.isDisabled());
+    await page.setViewportSize({ width: 390, height: 800 });
+    assert.ok(await page.locator('#pv .pvb').evaluate(b => b.scrollWidth <= b.clientWidth));
+    assert.equal(requests.filter(r => r.method === 'PUT').length, 0);
+    await save.click();
+    await page.waitForFunction(() => document.querySelector('#pv .saved')?.textContent === 'Saved');
+    assert.deepEqual(current.policy.tiers, { low: { main: .8, 'Alternative-1': .2 }, standard: { main: .95, 'Alternative-1': .05 }, critical: { main: 1 } });
+    assert.deepEqual(current.policy.configs, { main, 'Alternative-1': { ...main, thinking: 'xhigh' } });
+    await page.click('[data-act=main-only]');
+    assert.equal(await low.inputValue(), '0');
+    await save.click();
+    await page.waitForFunction(() => (document.querySelector('[data-act=save-models]') as HTMLButtonElement)?.disabled && !(document.querySelector('[data-act=main-only]') as HTMLButtonElement)?.disabled);
+    assert.deepEqual(current.policy.tiers.low, { main: 1 });
+    await second.locator('[data-worker=model]').selectOption(neon);
+    assert.equal(await second.locator('[data-worker=thinking]').inputValue(), 'high');
+    current.revision = 'c';
+    await save.click();
+    await page.getByText('Models changed', { exact: true }).waitFor();
+    assert.equal(await second.locator('[data-worker=model]').inputValue(), neon);
+    await page.click('[data-act=unpv]');
+    assert.equal(requests.filter(r => r.method === 'PUT').length, 3);
+    assert.deepEqual(pageErrors, []);
+  } finally { await page.close(); }
+});
+
+test('series owners can save a tier without access to Models, collaborators can only read it', async () => {
+  for (const email of [ownerEmail, collabEmail]) {
+    const { page, workspaces, customHandlers, requests, pageErrors } = await openApp({ email });
+    try {
+      customHandlers.push(async (url, method, r) => {
+        if (url.pathname !== '/api/series/s1/stakes' || method !== 'PUT') return false;
+        (workspaces[0].series as any)[0].stakes = 'critical';
+        await r.fulfill({ json: { stakes: 'critical' } });
+        return true;
+      });
+      assert.equal(await page.locator('[data-act=models]').count(), 0);
+      await page.hover('#tree .row.ser:has(> a[href="#/s1"])');
+      await page.click('#tree [data-act="settings"][data-id="s1"]');
+      assert.equal(await page.inputValue('#series-tier'), 'standard');
+      if (email === ownerEmail) {
+        await page.selectOption('#series-tier', 'critical');
+        assert.equal(requests.filter(r => r.method === 'PUT').length, 0);
+        await page.click('[data-act=save-tier]');
+        await page.waitForFunction(() => document.querySelector('#pv .saved')?.textContent === 'Saved');
+        assert.deepEqual(requests.find(r => r.path.endsWith('/stakes'))?.body,
+          { stakes: 'critical', expectedStakes: 'standard', expectedEpoch: 1 });
+      } else {
+        assert.ok(await page.isDisabled('#series-tier'));
+        assert.equal(await page.locator('[data-act=save-tier]').count(), 0);
+      }
+      assert.deepEqual(pageErrors, []);
+    } finally { await page.close(); }
+  }
+});

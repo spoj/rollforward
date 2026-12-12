@@ -745,7 +745,7 @@ function land(next, path, d, st) {
     const liveW = tree.find(w => w.series.some(s => s.id === pv.settings.id));
     const liveS = liveW?.series.find(s => s.id === pv.settings.id);
     if (!liveS) closePv();
-    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.archived !== liveS.archived) {
+    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.archived !== liveS.archived || pv.settings.epoch !== liveS.epoch || pv.settings.owner !== liveS.owner || pv.settings.stakes !== liveS.stakes) {
       Object.assign(pv.settings, liveS, { wsArchived: liveW.archived, wsManage: liveW.manage });
       renderPv();
     }
@@ -917,6 +917,7 @@ function renderSide(target = cur) {
   // sidebar to a rail, as this browser keeps it.
   const folded = $('.app').classList.contains('folded'), release = `rollforward${me.version ? ` ${esc(me.version)}` : ''}`;
   put($('#sidefoot'), `<button class="setting" data-act="logins" title="Logins and tokens"><span class="cog">\u2699</span>Logins &amp; tokens<span class="go-on">\u203A</span></button>`
+    + (me.role === 'admin' ? '<button class="setting" data-act="models"><span class="cog" aria-hidden="true">≡</span>Models<span class="go-on">›</span></button>' : '')
     + (me.guide ? `<button class="release" data-act="guide" title="Open the user guide">${release}</button>` : me.version ? `<div class="release">${release}</div>` : '')
     + `<button class="sidefold" data-act="fold-side" title="${folded ? 'Open' : 'Fold'} the sidebar">${folded ? '\u00BB' : '\u00AB'}${folded && waits ? `<span class="dot${actionable ? '' : ' fyi'}"></span>` : ''}</button>`);
 }
@@ -1345,7 +1346,7 @@ function routeDetail(r) {
   if (!r?.config || !r.weights) return '';
   const weights = Object.entries(r.weights).map(([id, p]) => `${id} ${+(100 * p).toFixed(4)}%`).join(', ');
   const draw = r.draw == null ? '' : ` · draw ${r.draw}`;
-  const policy = r.version ? ` · ${r.version}` : '';
+  const policy = [r.stakes, r.status === 'protected' || r.status === 'invalid' ? r.status : '', r.version ?? r.hash?.slice(0, 10)].filter(Boolean).map(k => ` · ${k}`).join('');
   return `<div class="d">${esc(`${r.config.model} · ${r.config.thinking} · selected ${r.choice} (${weights})${draw}${policy}`)}</div>`;
 }
 function actualDetail(actual) {
@@ -2345,12 +2346,112 @@ function browserAuditHtml(ba) {
     + `</div>`;
 }
 
+function tierHtml(s) {
+  const canSet = s.owner === me.email || me.role === 'admin', tier = s.stakes ?? 'standard';
+  const opts = ['Low', 'Standard', 'Critical'].map(name => `<option value="${name.toLowerCase()}"${tier === name.toLowerCase() ? ' selected' : ''}>${name}</option>`);
+  return '<h3>Business risk</h3><div class="sub">Choose by the impact of a mistake. Critical always uses the main model.</div>'
+    + `<div class="row2"><select id="series-tier" aria-label="Business risk"${canSet ? '' : ' disabled'}>${opts.join('')}</select>`
+    + (canSet ? '<button class="btn" data-act="save-tier" disabled>Save tier</button>' : '') + '</div><div id="tier-error" role="alert"></div>';
+}
+
+// Keep edits local until an admin explicitly saves the entire table. Main gets the remainder.
+const splitTiers = ['low', 'standard'];
+function modelSettings({ policy, revision, models }) {
+  const ids = ['main', ...Object.keys(policy.configs).filter(k => k !== 'main')];
+  const rows = ids.map(id => {
+    const pct = tier => Object.hasOwn(policy.tiers[tier], id) ? +(100 * policy.tiers[tier][id]).toPrecision(15) : 0;
+    return { id, ...policy.configs[id], low: pct('low'), standard: pct('standard') };
+  });
+  return { kind: 'models', revision, models, rows, initial: JSON.stringify(rows) };
+}
+
+function modelsHtml(s) {
+  const options = (values, selected) => values.map(v => `<option${selected === v ? ' selected' : ''}>${esc(v)}</option>`).join('');
+  return (s.revision === 'invalid' ? '<div role="alert">The saved policy is unavailable. RF is using the default shown below. Review it before saving.</div>' : '')
+    + '<div>Each run uses one model and effort. Main gets the remaining share in each tier.</div>'
+    + '<div class="sub">Critical, recovery and personal-key runs always use Main. Changing Main affects those runs too.</div>'
+    + s.rows.map(({ id, model, thinking, low, standard }, i) => {
+      const levels = s.models.find(m => m.model === model).levels;
+      const share = (tier, value) => i ? `<input data-share="${tier}" type="number" min="0" max="100" step="any" value="${value ?? ''}" required>`
+        : `<output data-main="${tier}"></output>`;
+      return `<section class="worker" data-row="${i}">
+        <div class="row2"><strong>${i ? esc(id) : 'Main'}</strong>${i ? '<button class="quiet" data-act="remove-worker">Remove</button>' : ''}</div>
+        <div class="worker-fields">
+          <label>Model<select data-worker="model">${options(s.models.map(m => m.model), model)}</select></label>
+          <label>Effort<select data-worker="thinking">${options(levels, thinking)}</select></label>
+          <label>Low %${share('low', low)}</label><label>Standard %${share('standard', standard)}</label>
+          <label>Critical %<output>${i ? 0 : 100}</output></label>
+        </div></section>`;
+    }).join('')
+    + `<div class="row2"><button class="btn" data-act="add-worker"${s.rows.length >= 32 ? ' disabled' : ''}>Add alternative</button>
+       <button class="btn" data-act="main-only">100% Main</button></div>
+       <hr><div class="row2"><button class="btn primary" data-act="save-models">Save for all series</button>
+       <span class="sub">Applies from the next run. Closing discards unsaved edits.</span></div>
+       <div id="model-error" role="alert"></div>`;
+}
+
+function modelPolicy(s) {
+  const { rows } = s, configs = Object.fromEntries(rows.map(({ id, provider, model, thinking }) => [id, { provider, model, thinking }]));
+  let error = new Set(rows.map(r => r.model + ':' + r.thinking)).size < rows.length ? 'Choose a different model or effort for each row.' : '';
+  const tiers = { critical: { main: 1 } };
+  for (const tier of splitTiers) {
+    const others = rows.slice(1), remainder = +(100 - others.reduce((sum, r) => sum + r[tier], 0)).toFixed(12);
+    const invalid = others.some(r => !Number.isFinite(r[tier]) || r[tier] < 0 || r[tier] > 100);
+    if (invalid || remainder < 0) error = `Enter percentages from 0 to 100 with a total of at most 100% for ${tier}.`;
+    $(`#pv [data-main="${tier}"]`).textContent = invalid || remainder < 0 ? '—' : remainder;
+    tiers[tier] = { main: remainder / 100, ...Object.fromEntries(others.filter(r => r[tier] > 0).map(r => [r.id, r[tier] / 100])) };
+  }
+  $('#model-error').textContent = error;
+  $('#pv [data-act=save-models]').disabled = !!error || (s.revision !== 'invalid' && s.initial === JSON.stringify(rows));
+  return error ? null : { configs, tiers };
+}
+
+async function editModels(act, el) {
+  const own = pv;
+  if (act === 'models') {
+    const result = await api('/routing');
+    if (pv !== own) return;
+    pv = { title: 'Models', settings: modelSettings(result) };
+  } else {
+    const s = own.settings, rows = s.rows;
+    if (act === 'add-worker') {
+      let n = 1;
+      while (rows.some(r => r.id === 'Alternative-' + n)) n++;
+      const { provider, model, thinking } = rows[0], levels = s.models.find(m => m.model === model).levels;
+      const next = levels.find(l => l === 'xhigh' && !rows.some(r => r.model === model && r.thinking === l))
+        ?? levels.find(l => !rows.some(r => r.model === model && r.thinking === l)) ?? thinking;
+      rows.push({ id: 'Alternative-' + n, provider, model, thinking: next, low: 0, standard: 0 });
+    }
+    if (act === 'remove-worker') rows.splice(+el.closest('.worker').dataset.row, 1);
+    if (act === 'main-only') for (const row of rows.slice(1)) row.low = row.standard = 0;
+    if (act === 'save-models') {
+      const policy = modelPolicy(s);
+      if (!policy || el.disabled) return;
+      own.saving = true;
+      for (const control of document.querySelectorAll('#pv button, #pv input, #pv select')) control.disabled = true;
+      try {
+        const result = await api('/routing', { method: 'PUT', body: JSON.stringify({ revision: s.revision, policy }) });
+        own.settings = modelSettings(result);
+      } catch (err) {
+        own.saving = false;
+        renderPv();
+        $('#model-error').textContent = err.message;
+        return;
+      }
+      own.saving = false;
+    }
+  }
+  renderPv();
+  if (act === 'save-models') saved();
+  if (act === 'add-worker') $('#pv .worker:last-of-type select').focus();
+}
+
 function renderPv() {
   const d = $('#pv');
   if (!pv) return void (d.open && d.close());
   // Your account's dialog: Logins and Tokens, as tabs.
   const account = [['logins', 'Logins'], ['tokens', 'Tokens']], mine = account.some(([k]) => k === pv.settings?.kind);
-  d.className = 'pv' + (pv.settings ? ' small' : '') + (mine || ['workspace', 'waiting', 'notes', 'wakes'].includes(pv.settings?.kind) ? ' wide' : '');
+  d.className = 'pv' + (pv.settings ? ' small' : '') + (mine || ['workspace', 'waiting', 'notes', 'wakes', 'models'].includes(pv.settings?.kind) ? ' wide' : '');
   // Keep a live sign-in iframe intact while saving or displaying an inline error; replace only once the sign-in expires or succeeds.
   if (pv.signin && !pv.signinSaved && !pv.signinExpired && d.open && d.dataset.signin === pv.signin && d.querySelector('.pvb iframe')) {
     const saveBtn = d.querySelector('[data-act=signin-save]'), cancelBtn = d.querySelector('[data-act=unpv]'), statusEl = d.querySelector('#signin-status'), errEl = d.querySelector('#pvn');
@@ -2378,6 +2479,7 @@ function renderPv() {
   else if (pv.signinSaved) h += '<div class="pvb"><div class="empty" role="status">Login saved. Close this and open Logins again.</div></div>';
   else if (pv.signin) h += pv.signinExpired ? `<div class="pvb"><div class="empty" role="status">${esc(pv.signinError || 'Sign-in expired. Close this and sign in again.')}</div></div>`
     : `<div class="sub" style="padding:8px 14px">Sign in as you always do, then ${pv.vpn ? 'Connect' : 'Save login'}. Only you see this browser. It closes in <b id="signin-clock"></b>. <span id="signin-status" role="status">${pv.saving ? 'Saving login…' : ''}</span>${!pv.vpn && me.can.includes('keepalive') ? `<label style="display:block;margin-top:6px"><input type="checkbox" id="keep"${pv.keep ? ' checked' : ''}> Keep the login alive for <select id="keep-until">${keepHours.map(hrs => `<option value="${hrs}"${hrs === selectedKeepHours ? ' selected' : ''}>${hrs} hours (${hrs / 24} ${hrs === 24 ? 'day' : 'days'})</option>`).join('')}</select>: the server opens the site every few minutes, so runs while you're away find you signed in.</label>` : ''}</div><div class="pvb"><iframe src="/signins/${pv.signin}/view?drive" title="${esc(pv.title)}" style="width:100%;height:100%;border:0"></iframe></div>`;
+  else if (pv.settings?.kind === 'models') h += `<div class="pvb vl">${modelsHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'tokens') h += `<div class="pvb vl">${tokensHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'logins') h += `<div class="pvb vl">${loginsHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'wakes') h += `<div class="pvb vl">${wakesHtml(pv.settings)}</div>`;
@@ -2399,6 +2501,7 @@ function renderPv() {
       const canSteerSeries = s.owner === me.email || !!sw?.manage;
       h += (s.single || !canSteerSeries ? '' : `<h3>Name</h3><input type="text" id="sname" value="${esc(s.name)}">`)
         + `<h3>Who starts runs</h3>${startsHtml(s)}<h3>Wakes</h3>${seriesWakesSummaryHtml(s)}`
+        + tierHtml(s)
         + `<h3>Cost</h3><div class="sub">This series' runs have cost ${usd(s.cost, s.estimated)} so far, ${usd(s.cost / Math.max(1, s.closed), s.estimated)} per closed instance.</div>`
         + (sw?.archived ? (sw.manage ? '<div class="row2"><button class="btn" data-act="archive-workspace">Restore workspace</button></div>' : '') : s.single || !canSteerSeries ? '' : `<div class="row2"><button class="btn${s.archived ? '' : ' danger'}" data-act="archive-series">${s.archived ? 'Restore series' : 'Archive series'}</button></div>`);
     }
@@ -2415,6 +2518,7 @@ function renderPv() {
     for (const el of d.querySelectorAll('.pvb input, .pvb textarea, .pvb select')) el.disabled = true;
     for (const el of d.querySelectorAll('.pvb button:not([data-act=archive-series]):not([data-act=archive-workspace])')) el.remove();
   }
+  if (pv.settings?.kind === 'models') modelPolicy(pv.settings);
   mvSay();
   if (!d.open) d.showModal();
   if ((pv.att ?? pv).pdf) watchPages(d, pv.att ?? pv);
@@ -3841,6 +3945,22 @@ async function onAct(act, el) {
   if (act === 'preview') await preview(el.dataset.pin ? JSON.parse(el.dataset.pin) : el.dataset.file, data?.doc.items.find(i => i.id === el.dataset.item));
   if (act === 'unpv') closePv(true);
   if (act === 'settings') await openSeriesSettings();
+  if (['models', 'add-worker', 'remove-worker', 'main-only', 'save-models'].includes(act)) return editModels(act, el);
+  if (act === 'save-tier') {
+    const own = pv, s = own.settings, select = $('#series-tier');
+    const body = { stakes: select.value, expectedStakes: s.stakes ?? 'standard', expectedEpoch: s.epoch };
+    select.disabled = el.disabled = true;
+    try {
+      await api(`/api/series/${s.id}/stakes`, { method: 'PUT', body: JSON.stringify(body) });
+      s.stakes = body.stakes;
+      if (own === pv) { $('#tier-error').textContent = ''; saved(); }
+      await refresh();
+    } catch (err) {
+      if (own === pv) $('#tier-error').textContent = err.message;
+      el.disabled = false;
+    } finally { select.disabled = false; }
+    return;
+  }
   if (act === 'workspace-settings') openWorkspaceSettings();
   if (act === 'signout') { const { next } = await api('/auth/logout', { method: 'POST' }); drafts.clear(); sessionStorage.clear(); location.href = next; }
   if (act === 'wadd' || act === 'wremove' || act === 'wrole') {
@@ -4765,6 +4885,19 @@ $('#picker').addEventListener('change', e => upload([...e.target.files], e.targe
 // Settings save as they change: a name once it's left or Enter is pressed, a tick at once.
 document.addEventListener('change', async ev => {
   const el = ev.target, group = el.closest('details.tgroup'), own = pv;
+  if (el.id === 'series-tier') {
+    $('#pv [data-act=save-tier]').disabled = el.value === (own.settings.stakes ?? 'standard');
+    return;
+  }
+  if (el.dataset.worker && own?.settings?.kind === 'models') {
+    const s = own.settings, row = s.rows[+el.closest('.worker').dataset.row];
+    row[el.dataset.worker] = el.value;
+    const levels = s.models.find(m => m.model === row.model).levels;
+    if (!levels.includes(row.thinking)) row.thinking = levels.includes('high') ? 'high' : levels[0];
+    if (el.dataset.worker === 'model') renderPv();
+    else modelPolicy(s);
+    return;
+  }
   // A group's tick ticks all under it, as one change of theirs; its own follows theirs.
   if (el.matches('input.tickall')) {
     const kids = [...group.querySelectorAll('input.tick')];
@@ -4820,6 +4953,11 @@ const runWebFilter = debounceInput(80, () => {
   }
 });
 $('#pv').addEventListener('input', e => {
+  if (e.target.dataset.share && pv?.settings?.kind === 'models') {
+    const el = e.target, row = pv.settings.rows[+el.closest('.worker').dataset.row];
+    row[el.dataset.share] = el.value === '' ? null : el.valueAsNumber;
+    modelPolicy(pv.settings);
+  }
   if (e.target.id === 'ba-q' && pv?.browserAudit) {
     pv.browserAudit.q = e.target.value;
     runBaFilter(e);

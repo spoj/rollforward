@@ -169,6 +169,19 @@ button.twisty:hover { background: var(--rule); color: var(--ink); }
 .vl textarea { font: 12.5px/1.5 var(--mono); padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); resize: vertical; min-height: 4.5em; }
 .vl :is(input[type=email], input[type=password], input[type=datetime-local], select) { font: inherit; padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); background: var(--sheet); min-width: 0; max-width: 100%; }
 .vl .row2 { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.worker { display: grid; gap: 8px; border-top: 1px solid var(--rule); padding: 12px 0 4px; }
+.worker > .row2 { justify-content: space-between; }
+.worker-fields { display: grid; grid-template-columns: minmax(0, 1fr) 100px repeat(3, 82px); gap: 8px; }
+.worker-fields label { display: grid; min-width: 0; color: var(--ink-3); font-size: 12.5px; }
+.worker-fields :is(select, input, output) { min-width: 0; width: 100%; font-variant-numeric: tabular-nums; color: var(--ink); }
+.worker-fields input { font: inherit; padding: 7px; border: 1px solid var(--rule-2); border-radius: var(--r1); background: var(--sheet); }
+.worker-fields output { padding: 8px; font-weight: 600; }
+#model-error, #tier-error { color: var(--red); }
+#model-error:empty, #tier-error:empty { display: none; }
+@media (max-width: 720px) {
+  .worker-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .worker-fields label:first-child { grid-column: span 2; }
+}
 .ut { border-collapse: collapse; font-size: 12.5px; width: 100%; }
 .ut td, .ut th { border-top: 1px solid var(--rule); padding: 6px 6px 6px 0; text-align: left; vertical-align: top; }
 .ut th { font-weight: 500; color: var(--ink-3); }

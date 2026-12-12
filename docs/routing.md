@@ -4,7 +4,13 @@ Every series and one-off task starts at **Standard**. Use **Low** for work where
 
 All three tiers initially give **Main** 100%. A shared-key scheduled or interactive run draws once from its tier when admitted. Critical, recovery and personal-key runs always use Main with probability one. The selected configuration lasts for the whole worker session, including steering. Changes apply to later runs. The policy judge, browser, wake scripts, credentials and auxiliary model requests keep their own settings.
 
-## Change a tier or table
+## In the web app
+
+Open **Series settings → Business risk**, choose a tier and click **Save tier**. The series owner and admins can do this. Anyone who can see the series can see its tier.
+
+Admins open **Models** at the bottom of the sidebar. The first row sets Main. **Add alternative** creates a model and effort pair at zero percent. Enter its share of Low or Standard runs as percentages. The remaining share goes to Main. **100% Main** zeroes all alternative shares. Review the result and click **Save for all series** to apply it. Closing discards edits. Audit shows the tier, effective weights, chosen model and effort for each new run.
+
+## API
 
 - Read `stakes` and `epoch` from `GET /api`. A series owner or admin with access can send `{"stakes":"low","expectedStakes":"standard","expectedEpoch":1}` to `PUT /api/series/ID/stakes`. Archived series are read-only. A stale tier or epoch returns 409. Changing a tier starts no run and leaves consent and epoch alone.
 - Admins read `GET /routing` for the current `revision`, `policy` and the installed OpenRouter model catalog with supported thinking levels. The catalog reflects Pi support. It cannot establish availability on a particular key.
