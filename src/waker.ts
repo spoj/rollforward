@@ -18,7 +18,7 @@ import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, s
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
-import { runKind, RunUsage, globalConfig, select } from './routing.ts';
+import { runKind, RunUsage, select } from './routing.ts';
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
@@ -697,11 +697,9 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     const queuedWhy = queuedWhyMap.get(instId) ?? 'immediate';
     queuedWhyMap.delete(instId);
     const kind = runKind(cause);
-    const selection = select({ series: inst.seriesId, instance: instId, run: n, epoch: lease.epoch, kind, at: new Date().toISOString() }, () => {
-      const owner = asPerson(lease.owner);
-      return key === 'shared' && !!owner && can(owner, 'routing') && (process.env.RF_PI_ARGS ?? '[]') === '[]';
-    });
-    const route = { ...selection, kind, seriesId: inst.seriesId, epoch: lease.epoch, instanceId: instId, config: selection.config ?? globalConfig() };
+    const selection = select({ stakes: treeView().series[inst.seriesId].stakes ?? 'standard', instance: instId,
+      run: n, kind, at: new Date().toISOString(), shared: key === 'shared' });
+    const route = { ...selection, kind, seriesId: inst.seriesId, epoch: lease.epoch, instanceId: instId };
     const provenance = { cause: cause.seq, ...(cause.op === 'wake' && {
       from: cause.from, schedule: cause.schedule, gate: cause.gate, previousStops: (cause.skippedChecks as SkippedChecks | undefined)?.count,
       inst: cause.inst, run: cause.sourceRun, recovery: cause.recovery,

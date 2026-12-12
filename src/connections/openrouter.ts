@@ -4,13 +4,14 @@ import { OPENROUTER_CLASSIFIER_MODELS, OPENROUTER_IMAGE_MODELS, OPENROUTER_MODEL
 import { HttpError } from '../store.ts';
 import { sanitizePath } from '../shared/redact.ts';
 import type { Request } from '../connections.ts';
+import { stock } from '../routing.ts';
 
 // OpenRouter, any model and any request, with the server's key or its runner's own, one of the server's own connections
 // (connections.ts): Pi's own calls to its model go through it too. Whatever body a request carries, by any method to any path, is
 // a JSON object, which goes on asking only for providers that don't collect its data.
 export const name = 'openrouter', host = 'openrouter.ai', key = 'OPENROUTER_API_KEY';
-// The model runs use, RF_MODEL.
-export const [provider, model] = (process.env.RF_MODEL ?? 'openrouter/anthropic/claude-opus-5.5').split(/\/(.*)/);
+// Cost estimate for requests with no identifiable model.
+const model = stock.model;
 
 // Cap per-request output reservation so concurrent runs don't hit 402 credit-reservation collisions (e.g. Pi's 128k default).
 export const DEFAULT_MAX_TOKENS_CAP = 65_536;

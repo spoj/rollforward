@@ -1,71 +1,86 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, replaceFile, rfDir, viewStats } from '../src/system.ts';
-import { compilePolicy, assign, runKind, select, RunUsage, type Context, type Policy } from '../src/routing.ts';
+import { compilePolicy, assign, initializePolicy, mainOnly, publishPolicy, stock, runKind, select, RunUsage, type Context, type Policy } from '../src/routing.ts';
 
-const c: Context = { instance: 'i', series: 's', run: 1, epoch: 2, at: '2026-12-10T00:00:00Z', kind: 'scheduled' };
+const c: Context = { instance: 'i', stakes: 'standard', run: 1, shared: true, at: '2026-12-10T00:00:00Z', kind: 'scheduled' };
 const p: Policy = {
-  version: 'w1', expiresAt: '2027-01-01T00:00:00Z', effectiveAt: '2026-12-09T00:00:00Z', series: { s: { stakes: 'standard', epoch: 2 } },
-  configs: {
-    h: { provider: 'openrouter', model: 'anthropic/claude-opus-5.5', thinking: 'high' },
-    x: { provider: 'openrouter', model: 'anthropic/claude-opus-5.5', thinking: 'xhigh' },
-    n: { provider: 'openrouter', model: 'google/gemini-4-neon', thinking: 'medium' },
-  },
-  rows: [
-    { seriesId: 's', stakes: 'standard', kind: 'scheduled', weights: { n: 0, x: 1 } },
-    { seriesId: '*', stakes: 'standard', kind: 'scheduled', weights: { h: .5, n: .5 } },
-  ],
+  configs: { main: stock, x: { ...stock, thinking: 'xhigh' }, n: { ...stock, model: 'google/gemini-4-neon', thinking: 'medium' } },
+  tiers: { standard: { main: .95, x: .05 }, low: { main: .5, n: .5 }, critical: { main: 1 } },
 };
-test('one repeatable choice, same kind and stakes only, scoped to an owner epoch', () => {
+test('all instances draw once from the same tier table, with effective probabilities on protected runs', () => {
   const policy = compilePolicy(p);
-  const propose = (policy: ReturnType<typeof compilePolicy>, ctx: Context) => assign(policy, ctx, true);
-  assert.deepEqual(propose(policy, c), propose(policy, c));
-  assert.equal(propose(policy, c).config?.thinking, 'xhigh');
-  assert.equal(propose(policy, { ...c, epoch: 3 }).status, 'outside-pilot');
-  assert.equal(propose(policy, { ...c, series: 'other' }).status, 'outside-pilot');
-  assert.equal(propose(policy, { ...c, at: '2025-01-01T00:00:00Z' }).status, 'future');
-  assert.equal(propose(policy, { ...c, kind: 'interactive' }).status, 'no-row');
-  const shared = compilePolicy({ ...p, rows: p.rows.slice(1) });
-  const draws = Array.from({ length: 1000 }, (_, run) => propose(shared, { ...c, run }).choice);
-  const count = draws.filter(k => k === 'h').length;
-  assert.ok(count > 400 && count < 600);
-  assert.equal(propose(compilePolicy({ ...p, rows: [], series: { s: { epoch: 2, stakes: 'critical' } } }), c).status, 'protected');
-  assert.equal(propose(policy, { ...c, kind: 'repair' }).status, 'protected');
-  assert.equal(propose(policy, { ...c, at: p.expiresAt }).status, 'expired');
-  assert.equal(assign(policy, c, false).probability, 1);
-  assert.equal(assign(policy, c, false).choice, 'global');
-  const study = compilePolicy({ ...p, rows: [{ ...p.rows[0], weights: { global: .95, x: .05 } }] });
-  for (let run = 1; run <= 100; run++) {
-    const d = propose(study, { ...c, run });
-    assert.equal(d.choice, d.draw! < .95 ? 'global' : 'x');
-    assert.equal(d.probability, d.weights[d.choice]);
+  assert.deepEqual(assign(policy, c), assign(policy, c));
+  for (const ctx of [{ ...c, shared: false }, { ...c, kind: 'repair' as const }, { ...c, stakes: 'critical' as const }]) {
+    assert.deepEqual(assign(policy, ctx), { hash: policy.hash, stakes: ctx.stakes, status: 'protected',
+      choice: 'main', weights: { main: 1 }, probability: 1, config: stock });
   }
+  let count = 0;
+  for (let i = 1; i <= 1000; i++) {
+    const ctx = { ...c, instance: 'i' + i };
+    const d = assign(policy, ctx);
+    assert.equal(d.choice, d.draw! < .95 ? 'main' : 'x');
+    assert.equal(d.probability, d.weights[d.choice]);
+    assert.equal(d.config.thinking, d.choice === 'main' ? 'high' : 'xhigh');
+    const low = assign(policy, { ...ctx, stakes: 'low', kind: 'interactive' });
+    if (low.choice === 'n') count++;
+    else assert.equal(low.choice, 'main');
+  }
+  assert.ok(count > 400 && count < 600);
 });
-test('reject unsupported efforts, unknown models, ambiguous rows and bad weights', () => {
-  for (const weights of [{ h: 1, x: 1 }, {}, { n: NaN }, { h: -.1, x: 1.1 }, { other: 1 }, { constructor: 1 }])
-    assert.throws(() => compilePolicy({ ...p, rows: [{ ...p.rows[0], weights }] }));
+test('reject unsupported efforts, unknown models, legacy or incomplete tables and bad weights', () => {
+  for (const standard of [{ main: 1, x: 1 }, {}, { n: NaN }, { n: -.1, x: 1.1 }, { other: 1 }, { constructor: 1 }])
+    assert.throws(() => compilePolicy({ ...p, tiers: { ...p.tiers, standard } }));
   for (const change of [{ thinking: 'max' }, { model: 'x/not-a-real-model' }, { model: 'google/gemini-4-neon:batch' }])
     assert.throws(() => compilePolicy({ ...p, configs: { ...p.configs, n: { ...p.configs.n, ...change } } }));
-  assert.throws(() => compilePolicy({ ...p, rows: [...p.rows, p.rows[0]] }));
-  assert.throws(() => compilePolicy({ ...p, mode: 'live' } as Policy));
+  for (const bad of [null, { ...p, tiers: { low: {} } }, { ...p, configs: { ...p.configs, x: stock } },
+    { ...p, series: {} }, { ...p, tiers: { ...p.tiers, critical: { x: 1 } } }, { ...p, configs: {} }])
+    assert.throws(() => compilePolicy(bad as Policy));
 });
-test('missing or corrupt files cannot stop a run, replacements refresh a cached policy', t => {
+test('import deployment settings once, skip writes on restart, cache reads and leave the pilot file alone', t => {
   const root = mkdtempSync(join(tmpdir(), 'rf-routing-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const before = { ...process.env };
+  t.after(() => {
+    for (const key of ['RF_MODEL', 'RF_THINKING', 'RF_PI_ARGS']) {
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
   initSystem(root);
-  const path = join(rfDir(), 'routing.json');
-  const pick = () => select(c, () => true);
-  assert.deepEqual(pick(), { status: 'default', choice: 'global', probability: 1, weights: { global: 1 } });
-  writeFileSync(path, '{');
-  assert.equal(pick().status, 'invalid');
-  replaceFile(path, JSON.stringify(p));
-  for (let i = 0; i < 100; i++) assert.equal(pick().status, 'assigned');
-  assert.equal(viewStats().find(v => v.name === 'routing.json')!.hits, 99);
-  replaceFile(path, JSON.stringify({ ...p, version: 'w2', series: {}, rows: [] }));
-  assert.equal(pick().status, 'outside-pilot');
+  const path = join(rfDir(), 'model-policy.json'), old = join(rfDir(), 'routing.json');
+  writeFileSync(old, 'null');
+  const prior = statSync(old).ino;
+  process.env.RF_MODEL = 'openrouter/google/gemini-4-neon';
+  process.env.RF_THINKING = 'medium';
+  process.env.RF_PI_ARGS = '["--thinking","max"]';
+  assert.throws(initializePolicy, /RF_PI_ARGS/);
+  process.env.RF_PI_ARGS = '[]';
+  initializePolicy();
+  const inode = statSync(path).ino;
+  for (const stakes of ['standard', 'critical', 'low'] as const) {
+    const pick = select({ ...c, stakes });
+    assert.deepEqual(pick.config, p.configs.n);
+    assert.equal(pick.probability, 1);
+  }
+  process.env.RF_THINKING = 'high';
+  initializePolicy();
+  assert.equal(statSync(path).ino, inode);
+  assert.deepEqual(select(c).config, p.configs.n);
+  publishPolicy(p);
+  const hits = () => viewStats().find(v => v.name === 'model-policy.json')!.hits;
+  const start = hits();
+  for (let i = 0; i < 100; i++) assert.equal(select(c).status, 'assigned');
+  assert.equal(hits() - start, 99);
+  assert.deepEqual(select({ ...c, shared: false }).config, stock);
+  replaceFile(path, '{');
+  assert.equal(select(c).status, 'invalid');
+  publishPolicy(mainOnly());
+  assert.deepEqual(select(c).config, stock);
+  assert.equal(statSync(old).ino, prior);
 });
 test('only explicit recovery counts as repair', () => {
   assert.equal(runKind({ op: 'wake', recovery: { reason: 'oom' } }), 'repair');

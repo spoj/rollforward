@@ -168,12 +168,14 @@ test('one stopped one-off arms its deadline and continues without a second check
   assert.ok(prompts.some(p => p.includes('Deadline escalation')));
   const r = done.log.find(e => e.op === 'run'), d = done.log.find(e => e.op === 'done');
   const config = await json('/routing');
-  assert.deepEqual(config.default, { global: 1 });
-  assert.deepEqual(r.route, { status: 'default', weights: config.default, choice: 'global', probability: 1, kind: 'scheduled', seriesId: sid, epoch: 1, instanceId: iid, config: config.global });
+  assert.deepEqual(config.policy.tiers, { low: { main: 1 }, standard: { main: 1 }, critical: { main: 1 } });
+  assert.ok(r.route.draw >= 0 && r.route.draw < 1);
+  assert.deepEqual(r.route, { status: 'assigned', stakes: 'standard', hash: config.revision, draw: r.route.draw,
+    weights: { main: 1 }, choice: 'main', probability: 1, kind: 'scheduled', seriesId: sid, epoch: 1, instanceId: iid, config: config.policy.configs.main });
   assert.equal(r.provenance.gate, 'deadline');
   assert.equal(r.provenance.previousStops, 1);
-  assert.equal(d.actual[0].model, config.global.model);
-  assert.equal(d.actual[0].providerThinking, config.global.thinking);
+  assert.equal(d.actual[0].model, config.policy.configs.main.model);
+  assert.equal(d.actual[0].providerThinking, config.policy.configs.main.thinking);
   assert.equal(d.actual[0].turns, 1);
   const rows = await (await call('GET', '/api/runs', undefined, bob)).json();
   const visible = rows.find(r => r.path === 'Test/Deadline/2026-11' && r.run === 1);
@@ -181,42 +183,57 @@ test('one stopped one-off arms its deadline and continues without a second check
   assert.deepEqual(visible.actual, d.actual);
 });
 
-test('an admin can publish and restore a pilot, Pi runs the selected effort and the owner grant is explicit', async () => {
-  const { sid, iid: first } = await fixture('Pilot', '');
+test('admin table and series tier affect the next Pi run without enrollment, and are reversible', async () => {
+  const { sid, iid: first } = await fixture('Tiered', '');
   const { id: second } = await json('/api/series/' + sid, 'POST', { label: '2026-12', quiet: true });
-  const revision = 'default';
+  const { revision, policy: initial, models } = await json('/routing');
+  assert.ok(models.some(m => m.model === 'google/gemini-4-neon' && m.levels.includes('xhigh')));
+  const tier = '/api/series/' + sid + '/stakes';
+  const change = { stakes: 'low', expectedStakes: 'standard', expectedEpoch: 1 };
+  const series = async () => (await json('/api')).flatMap(w => w.series).find(s => s.id === sid);
+  assert.equal((await series()).stakes, 'standard');
+  assert.equal((await call('PUT', tier, change, bob)).status, 403);
+  assert.equal((await call('PUT', tier, { ...change, expectedEpoch: 2 })).status, 409);
+  assert.equal((await call('PUT', tier, { ...change, stakes: 'experimental' })).status, 400);
+  assert.equal((await call('PUT', tier, { ...change, owner: bob })).status, 400);
   const policy = {
-    version: 'test', effectiveAt: iso(-5000), expiresAt: iso(60000), series: { [sid]: { epoch: 1, stakes: 'standard' } },
-    configs: { x: { provider: 'openrouter', model: 'google/gemini-4-neon', thinking: 'xhigh' } },
-    rows: [{ seriesId: '*', stakes: 'standard', kind: 'scheduled', weights: { global: 0, x: 1 } }],
+    configs: { ...initial.configs, x: { provider: 'openrouter', model: 'google/gemini-4-neon', thinking: 'xhigh' } },
+    tiers: { ...initial.tiers, low: { main: 0, x: 1 } },
   };
   const patch = { policy, revision };
   assert.equal((await call('PUT', '/routing', patch, bob)).status, 403);
   assert.equal((await call('GET', '/routing', undefined, bob)).status, 403);
   assert.equal((await call('PUT', '/routing', { ...patch, policy: {} })).status, 400);
+  assert.equal((await call('PUT', '/routing', { ...patch, policy: null })).status, 400);
   const published = await json('/routing', 'PUT', patch);
   try {
     assert.equal((await call('PUT', '/routing', patch)).status, 409);
     for (const iid of [first, second]) {
-      if (iid === second) await json('/capabilities', 'PUT', { cap: 'routing', add: [admin] });
-      await json('/api/wakes/' + iid, 'PUT', { at: iso(1100), text: 'Pilot' });
+      if (iid === second) {
+        await json(tier, 'PUT', change);
+        assert.equal((await call('PUT', tier, change)).status, 409);
+        const after = await series();
+        assert.equal(after.stakes, 'low');
+        assert.equal(after.epoch, 1);
+      }
+      await json('/api/wakes/' + iid, 'PUT', { at: iso(1100), text: 'Tiered' });
       const log = await until('Pi to finish', async () => {
         const { log } = await info(iid);
         return log.some(e => e.op === 'done' && e.run === 1) && log;
       });
       const route = log.find(e => e.op === 'run' && e.run === 1).route;
-      assert.equal(route.status, iid === first ? 'protected' : 'assigned');
-      assert.equal(route.choice, iid === first ? 'global' : 'x');
-      assert.equal(route.config.thinking, iid === first ? published.global.thinking : 'xhigh');
+      assert.equal(route.status, 'assigned');
+      assert.equal(route.stakes, iid === first ? 'standard' : 'low');
+      assert.equal(route.choice, iid === first ? 'main' : 'x');
+      assert.equal(route.config.thinking, iid === first ? initial.configs.main.thinking : 'xhigh');
       const done = log.find(e => e.op === 'done' && e.run === 1);
       assert.equal(done.error, undefined);
-      assert.equal(done.actual[0].model, iid === first ? published.global.model : policy.configs.x.model);
+      assert.equal(done.actual[0].model, iid === first ? initial.configs.main.model : policy.configs.x.model);
       if (iid === second) assert.equal(neonEffort, 'xhigh');
       assert.equal(done.actual[0].providerThinking ?? done.actual[0].thinking, route.config.thinking);
     }
   } finally {
-    await json('/capabilities', 'PUT', { cap: 'routing', remove: [admin] });
-    assert.equal((await json('/routing', 'PUT', { revision: published.revision, policy: null })).revision, 'default');
+    assert.equal((await json('/routing', 'PUT', { revision: published.revision, policy: initial })).revision, revision);
   }
 });
 

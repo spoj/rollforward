@@ -9,8 +9,7 @@ import { delimiter, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listenRun, PORT, sandboxArgs, unlistenRun } from './sandbox.ts';
 import { bundle } from './ca.ts';
-import type { Config } from './routing.ts';
-import { model, provider } from './connections/openrouter.ts';
+import { stock, workerArgs, type Config } from './routing.ts';
 import { wipe, wipeAsync } from './store.ts';
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -115,7 +114,7 @@ export const piSettings = { steeringMode: 'all', shellPath: SHELL_PATH, cacheWar
 export function runPiSettings(raw = process.env.RF_CACHE_WARMING) {
   return { ...piSettings, cacheWarming: resolveCacheWarming(raw) };
 }
-export function piModels(activeProvider = provider, activeModel = model) {
+export function piModels(activeProvider: string = stock.provider, activeModel = stock.model) {
   const modelOverrides: Record<string, { promptCache: { short: number } }> = {};
   for (const [id, spec] of Object.entries(OPENROUTER_MODELS)) {
     if ((spec as { api?: string }).api === 'anthropic-messages') modelOverrides[id] = { promptCache: { short: 300 } };
@@ -186,13 +185,13 @@ export async function pi(o: { config?: Config; token: string; id: string; n: num
   });
   writeFileSync(join(run, 'bwrap.args'), `${args.join('\0')}\0`);
   return new RpcClient({
-    cliPath, cwd: dir, provider: o.config?.provider ?? provider, model: o.config?.model ?? model,
+    cliPath, cwd: dir, provider: o.config?.provider ?? stock.provider, model: o.config?.model ?? stock.model,
     env: { PATH: [join(app, 'bin', 'sandbox'), process.env.PATH].join(delimiter), RF_SANDBOX_ARGS: join(run, 'bwrap.args'), RF_SANDBOX_SCOPE: process.env.RF_SANDBOX_SCOPE ?? SCOPE, RF_RUN_TASKS: TASKS, RF_RUN_FILE_BYTES: String(FILE_GB * 2 ** 30) },
     args: ['--no-extensions', '--extension', CACHE_EXT_PATH, '--no-skills', '--no-mcp', '--no-prompt-templates', ...o.skills.flatMap(s => ['--skill', `/skills/${s.id}`]),
       '--tools', 'read,bash,edit,write', '--system-prompt', '/app/prompt.md',
-      '--thinking', o.config?.thinking ?? process.env.RF_THINKING ?? 'high',
+      '--thinking', o.config?.thinking ?? stock.thinking,
       '--session-dir', `${instance}/session`, '--session-id', `run-${o.n}-${randomBytes(8).toString('hex')}`,
-      ...JSON.parse(process.env.RF_PI_ARGS ?? '[]')],
+      ...workerArgs()],
   });
 }
 

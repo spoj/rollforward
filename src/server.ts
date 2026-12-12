@@ -1,4 +1,4 @@
-import { currentPolicy, defaultRow, globalConfig, publishPolicy } from './routing.ts';
+import { currentPolicy, initializePolicy, mainOnly, models, publishPolicy, stakes } from './routing.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, read, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Dirent, type ReadStream } from 'node:fs';
@@ -147,6 +147,7 @@ function freeName(t: Tree, ws: string, name: string): string {
 
 checkConfig(port);
 if (!verifyOnly) {
+  initializePolicy();
   const retirementOps = new Set(['call', 'done', 'commit', 'browser', 'browsers', 'shot', 'egress', 'expired']);
   for (const [sid, s] of Object.entries(tree().series)) {
     const settings = seriesSettings(seriesDir(sid));
@@ -260,7 +261,7 @@ function mustUnarchived(by: string, sid: string, effective: Me, isRun = false) {
   if (!who) throw new HttpError(401, 'sign in');
   if (!isRun) mustSee(who, ws);
   if (shut) throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
-  return { ws, who };
+  return { ws, who, now };
 }
 
 // What going runs are no longer lent goes: their browsers, and their copies of indexes.
@@ -511,7 +512,7 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
       const periods = instancesOf(sid), discussion = seriesConversation(sid, periods, epoch);
       const { scheduleRevision } = seriesOwnerSchedules(sid, s.name, w8, periods);
       return {
-        id: sid, name: s.name, archived: !!s.archived, single: !!s.single, owner: owner ?? null, ownerUnavailable: !person || !canSee(person, w), epoch, since, consent: consent ?? null,
+        id: sid, name: s.name, stakes: s.stakes ?? 'standard', archived: !!s.archived, single: !!s.single, owner: owner ?? null, ownerUnavailable: !person || !canSee(person, w), epoch, since, consent: consent ?? null,
         scheduleRevision,
         wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: discussion.notes.filter(n => !n.anchor).length,
         noteNotices: s.archived || w.archived ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
@@ -2262,6 +2263,25 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const { schedules, scheduleRevision } = seriesOwnerSchedules(id, s.name);
       return send(res, 200, { owner: settings.owner, epoch: settings.epoch, consent: settings.consent, schedules, scheduleRevision });
     }
+    if (action === 'stakes') {
+      if (req.method !== 'PUT' || other || rest.length) throw new HttpError(405, 'PUT stakes');
+      return inOrder(id, async () => {
+        recheckRequest(req);
+        const { who, now } = mustUnarchived(by, id, me), settings = seriesSettings(seriesDir(id));
+        if (by !== settings.owner && who.role !== 'admin') throw new HttpError(403, 'only the series owner or an admin sets the tier');
+        if (!payload || !stakes.includes(payload.stakes) || !stakes.includes(payload.expectedStakes)
+          || !Number.isSafeInteger(payload.expectedEpoch) || Object.keys(payload).length !== 3)
+          throw new HttpError(400, 'provide stakes, expectedStakes and expectedEpoch');
+        const series = now.series[id], before = series.stakes ?? 'standard';
+        if (before !== payload.expectedStakes || settings.epoch !== payload.expectedEpoch)
+          throw new HttpError(409, 'the tier or owner changed, reopen series settings');
+        if (before !== payload.stakes) {
+          series.stakes = payload.stakes;
+          saveTree(now, by);
+        }
+        return send(res, 200, { stakes: payload.stakes });
+      });
+    }
     if (['owner', 'credentials'].includes(action) && req.method === 'PUT') return inOrder(id, async () => {
       recheckRequest(req);
       const { ws, who } = mustUnarchived(by, id, me), settings = seriesSettings(seriesDir(id)), at = new Date().toISOString();
@@ -3541,20 +3561,17 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       if (req.method !== 'GET' && req.method !== 'PUT') throw new HttpError(405, 'use GET or PUT');
       const view = () => {
         const p = currentPolicy();
-        return { revision: p === false ? 'invalid' : p?.hash ?? 'default', policy: p ? p.policy : null, default: defaultRow, global: globalConfig() };
+        return { revision: p ? p.hash : 'invalid', policy: p ? p.policy : mainOnly(), models };
       };
       if (req.method === 'PUT') {
         const input = await json(req);
-        if (!input || !Object.hasOwn(input, 'policy')) throw new HttpError(400, 'provide a policy or null');
+        recheckRequest(req);
+        if (!input?.policy || Object.keys(input).length !== 2) throw new HttpError(400, 'provide a policy and revision');
         const before = view();
-        if (input.revision !== before.revision) throw new HttpError(409, 'read the current routing revision first');
+        if (input.revision !== before.revision) throw new HttpError(409, 'Models changed, reopen the panel before saving');
         if (before.revision !== 'invalid' && JSON.stringify(input.policy) === JSON.stringify(before.policy)) return send(res, 200, before);
-        const t = treeView();
         try {
-          publishPolicy(input.policy, (sid, epoch) => {
-            if (!Object.hasOwn(t.series, sid) || seriesSettings(seriesDir(sid)).epoch !== epoch)
-              throw new HttpError(409, 'check series IDs and owner epochs');
-          });
+          publishPolicy(input.policy);
         } catch (e) {
           if (e instanceof HttpError || !(e instanceof Error) || 'code' in e) throw e;
           throw new HttpError(400, e.message);

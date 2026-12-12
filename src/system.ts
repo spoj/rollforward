@@ -17,7 +17,7 @@ import { AUTHORITY_FORMAT, authorityTree } from './authority-format.ts';
 export type Proposal = { kind: 'merge' | 'move'; to: string; series?: string; had?: string[]; by: string; at: string };
 export type Workspace = { name: string; owners: string[]; members: string[]; archived?: boolean; proposal?: Proposal; moved?: { name: string; to: string; at: string }[]; readers?: string[] };
 // A task is a series marked single, holding one instance, named by its label until it is made a series.
-export type Series = { name: string; workspace: string; archived?: boolean; single?: boolean };
+export type Series = { name: string; workspace: string; archived?: boolean; single?: boolean; stakes?: import('./routing.ts').Stakes };
 // groups labels Entra groups by id, as people see them.
 export type Tree = { workspaces: Record<string, Workspace>; series: Record<string, Series>; groups?: Record<string, string> };
 
