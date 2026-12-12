@@ -98,6 +98,13 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
+async function observations(iid: string) {
+  const day = new Date().toISOString().slice(0, 10);
+  const r = await call('GET', '/observations?day=' + day);
+  assert.equal(r.status, 200);
+  return (await r.text()).trim().split('\n').map(line => JSON.parse(line)).filter(e => e.instance === iid);
+}
+
 async function fixture(name: string, script: string, ext = 'py', label = '2026-11') {
   const { id: sid } = await json('/api/series', 'POST', { workspace, name, logins: [], autonomous: true });
   const { id: iid } = await json(`/api/series/${sid}`, 'POST', { label, quiet: true });
@@ -142,6 +149,10 @@ print(json.dumps({'decision': 'stop', 'message': 'No invoices arrived'}))
   await until('the repeat wake to finish', async () => (await json('/api'))[0].series.find(s => s.id === sid).wakes.length === 0);
   assert.deepEqual((await info(iid)).log, prior.log);
   const stopped = (await json('/api/runs')).filter(r => r.path === 'Test/Quiet/2026-11');
+  const checks = (await observations(iid)).filter(e => e.event === 'wake');
+  assert.deepEqual(checks.map(e => e.decision), ['stop', 'stop']);
+  assert.ok(checks.every(e => e.disposition === 'skip' && e.checked));
+  assert.doesNotMatch(JSON.stringify(checks), /No invoices|working|@demo/);
   assert.deepEqual(stopped.map(r => [r.run, r.outcome, r.cost, r.message]), [[null, 'wake-check-stop', 0, 'No invoices arrived']]);
 });
 
@@ -173,6 +184,7 @@ test('one stopped one-off arms its deadline and continues without a second check
   assert.equal(res.headers.get('cache-control'), 'no-store');
   const rows = (await res.text()).trim().split('\n').map(line => JSON.parse(line)).filter(r => r.instance === iid);
   const d = rows.find(r => r.event === 'decision'), r = rows.find(r => r.event === 'result');
+  assert.deepEqual(rows.filter(e => e.event === 'wake').map(e => e.decision), ['stop', 'deadline']);
   assert.equal(d.shadow.choice, 'n');
   assert.equal(d.schedule, id);
   assert.equal(r.actual[0].model, d.baseline.model);
@@ -339,6 +351,9 @@ test('stale M365 index forces Pi wake by default (150m), while --max-stale allow
   });
   const wake = done.log.find((e: any) => e.op === 'wake');
   assert.equal(wake.text, 'wake check failed: index cache is stale');
+  const fallback = (await observations(iid)).find(e => e.decision === 'fallback');
+  assert.equal(fallback.reason, 'stale');
+  assert.equal(fallback.disposition, 'wake');
   const recentPrompt = prompts.slice(beforePrompts).join('\n');
   assert.ok(recentPrompt.includes('index cache is stale'), 'prompt carries stale failure reason');
   assert.ok(recentPrompt.includes('Should skip if fresh'), 'wake-check stop entry included in Pi prompt via told');
@@ -395,6 +410,9 @@ test('recurring wake tracks skip streak across restarts, enforces backstopHours 
   assert.match(wake.text, /^recurring wake-check backstop reached after 2h \/ 2 skipped checks: Daily check$/);
   assert.equal(wake.skippedChecks?.count, 2);
   assert.equal(wake.skippedChecks?.lastMessage, 'Still quiet');
+  const events = (await observations(iid)).filter(e => e.event === 'wake');
+  assert.deepEqual(events.map(e => e.decision), ['stop', 'stop', 'backstop']);
+  assert.equal(events.at(-1).previousStops, 2);
   assert.ok(!wake.note, 'backstop wake carries owner wake standing');
 
   // Skip streak cleared on pending wake after Pi run.

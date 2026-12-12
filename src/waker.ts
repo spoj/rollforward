@@ -18,7 +18,7 @@ import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, s
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
-import { runStarted, assistantTurn, runFinished } from './observations.ts';
+import { runStarted, assistantTurn, runFinished, observe } from './observations.ts';
 import { runWakeCheck } from './wake-check.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
@@ -1654,6 +1654,18 @@ export function wakeCheckView(token: string) {
   if (c?.view && !c.signal?.aborted && currentCheck(c) && (!c.indexes || c.indexes.valid())) return { inst: c.inst, label: c.label, view: c.view };
 }
 
+// Record the scheduler's decision separately from the deduplicated UI message. No script names, prompts or errors.
+function checkReason(failure: string) {
+  switch (failure) {
+    case 'timed out': return 'timeout';
+    case 'script not found in working/': return 'missing';
+    case 'index cache is stale': return 'stale';
+    case 'index snapshot changed': return 'invalidated';
+    case 'could not prepare the read-only check': return 'preparation';
+    default: return failure ? 'check-error' : undefined;
+  }
+}
+
 async function checkWake(c: Check, from: string) {
   const { seriesId, inst, wake, id, token, authority: lease } = c, started = Date.now(), runDir = join(rfDir(), 'runs', token);
   const index = join(runDir, 'index');
@@ -1818,6 +1830,13 @@ async function checkWake(c: Check, from: string) {
       }
     }
     saveWakes(w);
+    observe(() => ({
+      event: 'wake', series: seriesId, instance: inst?.id ?? createdInst?.id, schedule: id, due: liveWake.at,
+      recurring: isRecurring(liveWake), checked: true, durationMs: at - started, hasIndex: !!c.indexes,
+      decision: forced ? 'deadline' : failure ? 'fallback' : result?.decision ?? 'fallback',
+      reason: checkReason(failure), previousStops: liveWake.skipCount ?? 0,
+      disposition: !forced && result?.decision === 'stop' ? 'skip' : inst || createdInst ? 'wake' : 'request',
+    }));
   } finally {
     endMount();
     checking.delete(c.key);
@@ -1949,6 +1968,7 @@ export function fire() {
       advanceWake(w, id, wake, { clearDeadline: deadline, nowMs: Date.parse(now) });
       changed = true;
       w.fired[target] = now;
+      let firedInstance = inst?.id;
       if (!canStart) {
         if (inst) console.log(`a wake found ${named(t, inst.seriesId)}/${inst.label} ${inst.doc.status}, so it woke nothing`);
         else addRequest(w, { series: targetSeries, label: (isRollover ? undefined : label) ?? freeLabel(targetSeries, 'Untitled'), from, at: now, ...(wake.inst && { inst: wake.inst }), ...(wake.text && { text: wake.text }) }, recurring);
@@ -1962,6 +1982,7 @@ export function fire() {
         else {
           const spawnLabel = (isRollover ? undefined : label) ?? freeLabel(targetSeries, 'Untitled');
           const created = startWith(targetSeries, spawnLabel, wake.inst ? 'agent' : wake.from, [entry]);
+          firedInstance = created.id;
           if (isRollover) {
             w.fired[created.id] = now;
             if (w.pending[id]) {
@@ -1972,6 +1993,12 @@ export function fire() {
           }
         }
       }
+      observe(() => ({
+        event: 'wake', series: targetSeries, instance: firedInstance, schedule: id, recurring, checked: false,
+        due: deadline ? wake.deadline : wake.at, previousStops: wake.skipCount ?? 0,
+        decision: deadline ? 'deadline' : recurringBackstop ? 'backstop' : wake.immediate ? 'immediate' : wake.check ? 'bypass' : 'unconfigured',
+        disposition: canStart ? 'wake' : inst ? 'closed' : 'request',
+      }));
     } catch (e) {
       console.error(`wake ${id} failed to fire`, e);
     }
