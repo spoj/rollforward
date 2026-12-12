@@ -4561,6 +4561,10 @@ test('unified series Wakes modal shows series and instance schedules, supports w
     await tab.waitForSelector('#pv [data-act=manage-wakes]');
     assert.equal(await tab.locator('#pv .wake-form').count(), 0, 'Series settings has no duplicate wakes form');
     assert.match(await tab.locator('#pv .wakes-summary').innerText(), /1 active schedule · 1 paused/);
+    const consent = tab.locator('#pv .consent-schedules');
+    assert.match(await consent.innerText(), /^1 active schedule · 1 paused/);
+    assert.equal(await consent.locator('li').count(), 2);
+    assert.equal(await consent.locator('li').filter({ hasText: /· paused/ }).count(), 1);
     await tab.click('#pv [data-act=manage-wakes]');
     await tab.waitForSelector('#pv .wake-card');
 
