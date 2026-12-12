@@ -1,3 +1,4 @@
+import { evidence, judgement, observe } from './observations.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { connect, isIP } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
@@ -2931,6 +2932,7 @@ export async function judgeBrowserSession(
     decisions: {},
   };
 
+  let judgeAuthority: import('./execpolicy.ts').AuthorityContext | undefined;
   let anyEvaluated = false;
   let stage2Calls = 0;
   let exactCostTotal = 0;
@@ -3102,6 +3104,7 @@ export async function judgeBrowserSession(
         taskOverride: opts.task,
       });
 
+      judgeAuthority = authority;
       // Group escalated writes by nearest screenshot (preserving chronological window order).
       const windows: Array<{ shot: ShotManifestItem | undefined; items: EvaluatedWrite[] }> = [];
       const windowByShot = new Map<number, { shot: ShotManifestItem | undefined; items: EvaluatedWrite[] }>();
@@ -3211,6 +3214,18 @@ export async function judgeBrowserSession(
   if (anyEvaluated) {
     mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
     replaceFile(policySidecarPathOf(inst.id, manifest.sessionId), JSON.stringify(sidecar, null, 1));
+    observe(() => {
+      const decisions = Object.values(sidecar.decisions), results = { allow: 0, deny: 0, error: 0, unavailable: 0, missing: 0 };
+      for (const d of decisions) {
+        if (d.action === 'escalate') results[judgement(d.stage2)?.status ?? 'missing']++;
+      }
+      return {
+        event: 'browser-policy', instance: inst.id, series: inst.seriesId, run: manifest.run, mode: 'observe',
+        session: createHash('sha256').update(manifest.sessionId).digest('hex'), writes: sidecar.totalWrites,
+        projections: new Set(decisions.map(d => d.projHash)).size, allow: sidecar.allow, deny: sidecar.deny,
+        escalate: sidecar.escalate, stage2Calls, results, evidence: evidence(judgeAuthority),
+      };
+    });
   }
   rmSync(policyPendingPathOf(inst.id, manifest.sessionId), { force: true });
   return anyEvaluated ? sidecar : undefined;

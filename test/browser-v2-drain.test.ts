@@ -759,6 +759,12 @@ test('S6 observe-only Stage-2 sidecar: http.jsonl is byte-for-byte unchanged, <i
   const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
   assert.equal(sidecar.mode, 'observe');
   assert.equal(sidecar.totalWrites, 3);
+  const rows = readFileSync(join(rfDir(), 'observations', sidecar.evaluatedAt.slice(0, 10) + '.jsonl'), 'utf8').trim().split('\n');
+  const obs = rows.map(l => JSON.parse(l)).findLast(e => e.event === 'browser-policy' && e.instance === inst.id);
+  assert.equal(obs.writes, 3);
+  assert.equal(obs.stage2Calls, 2);
+  assert.deepEqual(obs.results, { allow: 2, deny: 0, error: 1, unavailable: 0, missing: 0 });
+  assert.doesNotMatch(JSON.stringify(obs), /openinvoices|jpeg-shot|graphql|formservice|jderest|matches routine/i);
   assert.equal(sidecar.escalate, 3);
   assert.equal(sidecar.flagged.length, 1);
   assert.equal(sidecar.flagged[0].n, 4);

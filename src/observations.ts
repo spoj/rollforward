@@ -107,3 +107,14 @@ export function runFinished(a: Worker, done: Entry) {
     };
   });
 }
+
+// Count only the evidence actually passed to the decider. Absence of context differs from an empty context.
+export function evidence(a?: import('./execpolicy.ts').AuthorityContext) {
+  return a && { autonomous: a.autonomous, instructions: a.ownerInstructions.length, approvals: a.signedProposals.length };
+}
+
+export function judgement(v?: import('./execpolicy.ts').Verdict) {
+  if (!v) return undefined;
+  const status = v.reason === 'stage2_error' ? 'error' : v.reason === 'no_decider' ? 'unavailable' : v.action;
+  return { status, model: slug(v.model), pAllow: v.pAllow, confidence: v.confidence, costUsd: v.cost };
+}

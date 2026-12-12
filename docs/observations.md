@@ -36,3 +36,9 @@ Configurations must be distinct model and thinking pairs supported by the instal
 ## Wakes
 
 `wake` records each completed check, including consecutive stops that share one user-visible message, and direct dispatches after authorization. A check can stop, continue, hit a deadline or fall back. The compact reason distinguishes missing scripts, stale or invalidated indexes, preparation failure, timeout and script failure. Direct dispatches distinguish a deadline, recurring backstop, immediate wake, bypass and absent check. The disposition records a skip, request, closed target or wake. A wake can join pending work. Match by schedule and time rather than assuming one run per wake. Canceled or deferred checks have no completed decision.
+
+## Execution policy
+
+- API `policy` includes the mode, rule, decision ID, redacted projection hash, HTTP status and whether a send attempt was logged. An in-line result appears under `inline`. Join asynchronous `verdict` events by decision ID, even across UTC days. Error, unavailable, skipped and missing decisions are separate from explicit denials. A repeated projection in one run is a clue to retries, not proof of identical intent or payload.
+- `browser-policy` summarizes a completed sidecar in observe mode. Count the latest record per instance, run and hashed session. Writes, distinct projections, judge calls and outcomes by write can differ because the judge groups writes. No screenshot, site, text, request body or flag details are exported.
+- `evidence` counts owner instructions and signed proposals in the supplied authority context. Absent means the context was not built. Zero means no such evidence reached that decision. Neither is permission to act. Cross-period rules require separate verification.
