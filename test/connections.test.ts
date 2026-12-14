@@ -1165,6 +1165,8 @@ test('a deployment service gets streamed requests only under the runner\'s ticke
     });
     await t.test('offers follow admin settings, a run keeps its starting lease, and signing out stops its use', async () => {
       await setConnection('drop', { type: 'service', url, paths: 'AP/,AR/' }, 'admin');
+      // A path the admin adds is lent once its person connects it.
+      logins.connectService(ALICE, 'drop', 'drop:AR/');
       assert.deepEqual(logins.logins(ALICE).find(l => l.id === 'drop')!.offers.map(o => o.id), ['drop:AP/', 'drop:AR/']);
       saveSeriesSettings(own.series(), { ...seriesSettings(own.series()), consent: { by: ALICE, at: '', workspace: 'w', logins: ['drop:AP/', 'drop:AR/'], autonomous: false } });
       assert.match((await via('GET', `${S}/AR/`, { token: 'service' })).text, /ticked prefixes: AP\//, 'a new tick waits for the next run');

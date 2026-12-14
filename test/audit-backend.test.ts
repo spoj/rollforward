@@ -90,7 +90,7 @@ test('Findings 9, 11, 12, 13: DST post-gap slots, parseDays extra hyphens, self-
     await setConnection('erp', { type: 'service', url: 'http://127.0.0.1:9001', paths: 'AP/,GL/', label: 'ERP Finance v2' }, email);
     const renamed = logins(email).find(l => l.id === 'erp')!;
     assert.equal(renamed.name, 'ERP Finance v2', 'service login name updates live when label changes');
-    assert.equal(renamed.offers.length, 2);
+    assert.equal(renamed.offers.length, 1, 'a path the admin adds waits for its person to connect it');
 
     await setConnection('erp', { type: 'service', url: 'http://127.0.0.1:9001', paths: 'AP/', label: '' }, email);
     assert.equal(logins(email).find(l => l.id === 'erp')?.name, 'Service erp', 'clearing label restores default Service <name>');
