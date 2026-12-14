@@ -278,7 +278,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   const t = treeView(), us = usersView(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
   const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)];
   const myLogins = logins(by), loginById = new Map(myLogins.map(l => [l.id, l]));
-  const offers = new Map(myLogins.flatMap(l => l.offers.map(o => [o.id, o.name])));
+  const offers = new Map(myLogins.flatMap(l => l.offers.map(o => [o.id, o.label ? `${o.label}, ${o.name}` : o.name])));
   const delegated = (l: string) => {
     if (l.startsWith('web:')) {
       const site = getCatalogSite(loginById.get(l)?.site ?? l.slice(4));

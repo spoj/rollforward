@@ -17,15 +17,15 @@ import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, capabilityListing, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
 import { act, bypassing, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
-import { checkTicks, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
+import { checkTicks, connectService, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
-import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, disallowedView, drainVerdicts, except, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
+import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, types as connectionTypes, disallowedView, drainVerdicts, except, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
 import { syncCosts } from './costs.ts';
 import { addCatalogHost, addCatalogSite, Browsers, cancelUnpermittedKeepAlives, catalogView, declineWebsiteRequest, drainBrowserJudgments, endAllSignIns, endSignIn, endSignIns, endUnpermittedSignIns, endorseWebsiteRequest, finishProbe, hasPendingBrowserAudit, hasPendingBrowserRecovery, hostPacksView, isProbe, isSignIn, keepAlive, listBrowserAudits, migrateBrowserManifests, passUpgrade, proposeWebsiteRequest, readBrowserAudit, readBrowserAuditShot, registerLocalRecoveryRetry, removeCatalogHost, removeHostPack, resumePendingBrowserJudgments, revokeInternalHosts, setCatalogSite, setHostPack, sitesForPerson, startBrowserReap, startProbe, startSignIn, viewActivity, viewPage, visibleWebsiteRequests, WebsiteRequestConflictError, withdrawWebsiteRequest, type WebsiteOriginCheckOpts } from './browsers.ts';
 import { addVpn, cancelVpnSignIn, disconnectVpn, dropUnpermittedVpns, endAllVpnSignIns, isVpnSignIn, reapVpns, removeVpn, saveVpnSignIn, startVpnSignIn, vpns } from './vpns.ts';
-import { ask, decide, forgetGrants, forgetWorkspace, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
+import { ask, decide, forgetGrants, forgetWorkspace, grandfatherService, grantsView, lapse, pruneGrants, revoke, visible } from './grants.ts';
 import { offer } from './connections/graph.ts';
 import { addWarehouse } from './connections/databricks.ts';
 import { forget, indexes, prune, startIndexing, track } from './indexes.ts';
@@ -3433,6 +3433,16 @@ async function connectionsRoute(me: Me, req: IncomingMessage, res: ServerRespons
   const body = req.method === 'PUT' ? await json(req) : {};
   if (req.method === 'PUT') {
     const beforeEx = new Set(except().map(h => h.toLowerCase()));
+    // Approval turned on for a service keeps what its paths already do: grants first, so the consent check that follows the
+    // connection's change finds them (grants.ts).
+    const was = connections().find(c => c.name === name);
+    if (body.type === 'service' && !was?.approval) {
+      const next = connectionTypes.service.settings(body);
+      if (next.approval) {
+        const added = grandfatherService(name, next.paths as string[]);
+        act(me.email, { op: 'connection', name, approval: true, grandfathered: added });
+      }
+    }
     const saved = await setConnection(name, body, me.email);
     const afterEx = except().map(h => h.toLowerCase());
     if (afterEx.some(h => !beforeEx.has(h))) {
@@ -3740,11 +3750,13 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         return { ...l, missing: ungranted(l), ...(keepaliveState && { keepaliveState }) };
       }));
     }
+    // A service connected path by path, {offer: NAME:PREFIX}, or all its paths at once with no body.
     else if (/^\/logins\/[^/]+\/connect$/.test(url.pathname) && req.method === 'POST') {
       const c = byLogin(decodeURIComponent(url.pathname.split('/')[2]));
       if (c?.type !== 'service') throw new HttpError(404, 'no service connection with that login');
-      const login = loginOf(c);
-      saveLogin(me.email, { ...login, offers: login.offers!, since: new Date().toISOString() });
+      const { offer } = await json(req);
+      if (offer !== undefined && typeof offer !== 'string') throw new HttpError(400, 'offer: one of the service\'s paths, NAME:PREFIX');
+      connectService(me.email, loginOf(c).id, offer);
       send(res, 200, 'ok');
     }
     else if (/^\/logins\/[^/]+\/connect$/.test(url.pathname)) {
@@ -3945,7 +3957,9 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     }
     else if (/^\/logins\/[^/]+\/offers\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
       const [, , id, , o] = url.pathname.split('/').map(decodeURIComponent);
-      send(res, 200, (unoffer(me.email, id, o), forget(me.email, o), await closeUnlent(), 'ok'));
+      // A service's path disconnected has no index to forget.
+      const indexed = logins(me.email).find(l => l.id === id)?.kind !== 'service';
+      send(res, 200, (unoffer(me.email, id, o), indexed && forget(me.email, o), await closeUnlent(), 'ok'));
     }
     else if (/^\/signins\/\w+\/view$/.test(url.pathname) && req.method === 'GET') {
       const id = url.pathname.split('/')[2];

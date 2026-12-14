@@ -16,8 +16,9 @@ import { isDisallowedHost } from './shared/hosts.ts';
 // lists them, each with what it offers a run, such as a mailbox, a site or a SQL warehouse; each login's secret (Microsoft's refresh
 // token, a website's saved browser state) is sealed in <login id>.sealed with AES-256-GCM, its person and id as authenticated data,
 // so a record copied into another person's folder won't open. Runs use their captured owner's explicitly selected series credentials.
-export type Offer = { id: string; name: string };
-export type Login = { id: string; kind: string; name: string; site?: string; legacyHeader?: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string };
+export type Offer = { id: string; name: string; label?: string };
+// A service's login says, as it's read, whether its connection asks workspace approval for each path (`approval`).
+export type Login = { id: string; kind: string; name: string; site?: string; legacyHeader?: string; account?: string; since: string; generation?: string; offers: Offer[]; expired?: boolean; scopes?: string[]; enabled?: boolean; keepalive?: string; approval?: boolean };
 
 export const loginSiteId = (l: Pick<Login, 'id' | 'site'>) => l.site ?? (l.id.startsWith('web:') ? l.id.slice(4) : l.id);
 export function grantMatchesLogin(g: { site: string; catalogSite?: string }, login?: Pick<Login, 'id' | 'site'>): boolean {
@@ -40,8 +41,33 @@ export function logins(email: string): Login[] {
     conns ??= readView<Record<string, any>>('connections.json', {});
     const c = conns[l.id];
     const fresh = c?.type === 'service' ? service.login({ name: l.id, ...c }) : undefined;
-    return { ...l, ...(fresh && { name: fresh.name }), offers: fresh ? fresh.offers : [] };
+    // A person connects a service's paths one by one: their login offers those of the admin's current paths they connected.
+    const mine = new Set(l.offers.map(o => o.id));
+    const { approval: _was, ...rest } = l;
+    return { ...rest, ...(fresh && { name: fresh.name }), ...(c?.approval && { approval: true }), offers: fresh ? fresh.offers.filter(o => mine.has(o.id)) : [] };
   });
+}
+
+// A service connection's offer, NAME:PREFIX, and the connection, if it's a service's current path.
+export function serviceOf(offer: string, conns = readView<Record<string, any>>('connections.json', {})): { name: string; c: Record<string, any> } | undefined {
+  const at = offer.indexOf(':'), name = offer.slice(0, at), c = at > 0 ? conns[name] : undefined;
+  return c?.type === 'service' && c.paths?.includes(offer.slice(at + 1)) ? { name, c } : undefined;
+}
+// Whether a person's use of an offer in a workspace waits on its owners' approval: a path of a service set --approval true.
+export const needsGrant = (offer: string, conns?: Record<string, any>) => !!serviceOf(offer, conns)?.c.approval;
+type GrantLike = { state: string; site: string; person: string; workspace: string; kind?: string };
+export const serviceGranted = (grants: readonly GrantLike[], person: string, offer: string, workspace: string) =>
+  grants.some(g => g.kind === 'service' && g.state === 'approved' && g.site === offer && g.person === person && g.workspace === workspace);
+
+// Connecting a service, or one of its paths: no sign-in or secret, the person's opt-in to the admin's paths, kept as they choose.
+export function connectService(email: string, id: string, offer?: string) {
+  const conns = readView<Record<string, any>>('connections.json', {}), c = conns[id];
+  if (c?.type !== 'service') throw new HttpError(404, 'no service connection with that login');
+  const fresh = service.login({ name: id, ...c });
+  if (offer !== undefined && !fresh.offers.some(o => o.id === offer)) throw new HttpError(404, `${id} has no path ${offer}`);
+  const had = logins(email).find(l => l.id === id);
+  const keep = new Set([...(had?.offers ?? []).map(o => o.id), ...(offer === undefined ? fresh.offers.map(o => o.id) : [offer])]);
+  saveLogin(email, { ...fresh, offers: fresh.offers.filter(o => keep.has(o.id)), since: had?.since ?? new Date().toISOString() });
 }
 
 // A login that becomes usable, new or signed in again after it expired, wakes the runs that waited for it (waker.ts).
@@ -93,7 +119,11 @@ export function forgetLogins(email: string) {
 export function unoffer(email: string, id: string, offer: string) {
   const login = logins(email).find(l => l.id === id);
   if (!login) throw new HttpError(404, `you have no login ${id}`);
-  if (login.kind === 'service') throw new HttpError(400, 'admins keep a service connection\'s prefixes; untick one for the instance instead');
+  if (login.kind === 'service') {
+    if (!login.offers.some(o => o.id === offer)) throw new HttpError(404, `you haven't connected ${offer}`);
+    // A service's last path disconnected is the service disconnected.
+    if (login.offers.length === 1) return signOut(email, id);
+  }
   saveLogin(email, { ...login, offers: login.offers.filter(o => o.id !== offer) });
 }
 
@@ -103,11 +133,17 @@ export function checkTicks(email: string, ticks: unknown, workspace?: string, ex
   const mine = new Set(myLogins.flatMap(l => l.offers.map(o => o.id)));
   if (!Array.isArray(ticks) || !ticks.every(t => typeof t === 'string' && mine.has(t))) throw new HttpError(400, `logins must be offers of your own logins: ${JSON.stringify(ticks)}`);
   if (workspace) {
-    const grants = Object.values(readJson<Record<string, { state: string; site: string; catalogSite?: string; person: string; workspace: string }>>('grants.json', {}));
+    const grants = Object.values(readJson<Record<string, { state: string; site: string; catalogSite?: string; person: string; workspace: string; kind?: string }>>('grants.json', {}));
     const byId = new Map(myLogins.map(l => [l.id, l]));
     const disallow = readView<string[]>('disallow.json', []);
     const retained = new Set(existingTicks ?? []);
+    const conns = readView<Record<string, any>>('connections.json', {});
     for (const o of ticks) {
+      if (needsGrant(o, conns)) {
+        if (!serviceGranted(grants, email, o, workspace))
+          throw new HttpError(400, `${o} needs your approved workspace grant; ask to use it under Logins, in its service's paths, before selecting it`);
+        continue;
+      }
       if (!o.startsWith('web:')) continue;
       const handle = o.slice(4);
       const login = byId.get(o);
@@ -195,7 +231,8 @@ changes.on('change', (id: string) => {
   if (id !== 'tree' || checkingConsent) return;
   checkingConsent = true;
   try {
-    const t = treeView(), us = usersView(), grants = Object.values(readView<Readonly<Record<string, { state: string; site: string; catalogSite?: string; person: string; workspace: string }>>>('grants.json', {}));
+    const t = treeView(), us = usersView(), grants = Object.values(readView<Readonly<Record<string, { state: string; site: string; catalogSite?: string; person: string; workspace: string; kind?: string }>>>('grants.json', {}));
+    const conns = readView<Record<string, any>>('connections.json', {});
     const offered = new Map<string, Map<string, Login>>();
     for (const [sid, meta] of Object.entries(t.series)) {
       const s = seriesSettings(seriesDir(sid));
@@ -210,6 +247,7 @@ changes.on('change', (id: string) => {
       const ticks = s.consent.logins.filter(o => {
         const login = byOffer!.get(o);
         if (!login) return false;
+        if (needsGrant(o, conns)) return serviceGranted(grants, s.owner!, o, meta.workspace);
         if (!o.startsWith('web:')) return true;
         return grants.some(g => g.state === 'approved' && g.site === o.slice(4) && g.person === s.owner && g.workspace === meta.workspace && grantMatchesLogin(g, login));
       });
@@ -242,5 +280,11 @@ export function use(inst: Instance, run: number, offer: string): { email: string
   if (!ticked.includes(offer)) throw new HttpError(403, `${offer} is outside this run's selected series credentials; only its owner, ${by}, changes series credentials for future runs`);
   const login = logins(by).find(l => l.offers.some(o => o.id === offer));
   if (!login) throw Object.assign(new HttpError(409, `${by} no longer has a login offering ${offer}: they sign in again on the Logins page${resumeCopy(inst, run)}`), { login: offer.startsWith('web:') ? offer : offer.split(':')[0] });
+  // A service path that needs approval needs it still, request by request, though the consent check drops a tick once it's revoked.
+  if (inst.id !== 'try' && needsGrant(offer)) {
+    const workspace = treeView().series[inst.seriesId]?.workspace ?? '';
+    if (!serviceGranted(Object.values(readView<Record<string, GrantLike>>('grants.json', {})), by, offer, workspace))
+      throw new HttpError(403, `${by} has no approved grant to use ${offer} in this workspace: they ask to use it on the Logins page, under its service's paths, and its owners approve it`);
+  }
   return { email: by, login };
 }

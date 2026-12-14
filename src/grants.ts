@@ -1,7 +1,9 @@
 import { HttpError, instancesBySeries, newId, type Entry, type Instance } from './store.ts';
 import { act, canManage, canSee, isIn, readJson, readView, tree, treeView, writeJson } from './system.ts';
 import { asPerson, users, usersView, type Me } from './auth.ts';
-import { grantMatchesLogin, logins, loginSiteId, signOut, type Login } from './logins.ts';
+import { grantMatchesLogin, logins, loginSiteId, needsGrant, serviceOf, signOut, type Login } from './logins.ts';
+import { seriesSettings } from './series.ts';
+import { seriesDir } from './store.ts';
 import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { disallowedView, isHostDisallowed } from './connections.ts';
 import { isDisallowedHost } from './shared/hosts.ts';
@@ -14,7 +16,8 @@ import { redactAuditTarget } from './redact.ts';
 // instance's workspace is approved (browsers.ts). A request lapses a week after it was asked; a login to a website no approved grant
 // uses is signed out a week after its sign-in; and once a person has nothing pending or approved for a website, as after a denial
 // or a revocation, they're signed out of it.
-export type Grant = { workspace: string; person: string; site: string; catalogSite?: string; reason: string; at: string; state: 'pending' | 'approved' | 'denied' | 'revoked' | 'lapsed'; by?: string; decided?: string; text?: string };
+// A path of a service set --approval true is granted alike: kind 'service', its site the offer, NAME:PREFIX, such as dms:sco/.
+export type Grant = { workspace: string; person: string; site: string; kind?: 'service'; catalogSite?: string; reason: string; at: string; state: 'pending' | 'approved' | 'denied' | 'revoked' | 'lapsed'; by?: string; decided?: string; text?: string };
 export { grantMatchesLogin };
 export const grants = () => readJson<Record<string, Grant>>('grants.json', {});
 // For what only reads them, as each sidebar does (system.ts readView); grants() stays for what changes them.
@@ -25,7 +28,7 @@ const live = (g: Readonly<Grant>) => g.state === 'pending' || g.state === 'appro
 
 // Whether a website's use is approved: for a person in a workspace, for a person anywhere, or for anyone.
 export const approved = (site: string, person?: string, workspace?: string, login?: Pick<Login, 'id' | 'site'>) => Object.values(grantsView())
-  .some(g => g.state === 'approved' && g.site === site && (!person || g.person === person) && (!workspace || g.workspace === workspace) && (!login || grantMatchesLogin(g, login)));
+  .some(g => g.kind !== 'service' && g.state === 'approved' && g.site === site && (!person || g.person === person) && (!workspace || g.workspace === workspace) && (!login || grantMatchesLogin(g, login)));
 
 // Each instance's browser closes since its latest duplication, read again only once its log grows.
 const closes = new WeakMap<Instance, { n: number; rows: Entry[] }>();
@@ -55,8 +58,18 @@ export function visible(me: Me) {
     if (!ls) loginsByPerson.set(email, ls = logins(email));
     return ls;
   };
-  const catalog = catalogSitesView(), disallow = disallowedView();
+  const catalog = catalogSitesView(), disallow = disallowedView(), conns = readView<Record<string, any>>('connections.json', {});
   return shown.map(([id, g]) => {
+    if (g.kind === 'service') {
+      const s = serviceOf(g.site, conns), prefix = g.site.slice(g.site.indexOf(':') + 1), name = g.site.slice(0, g.site.indexOf(':'));
+      const label = s?.c.labels?.[prefix], what = `${label ? `${label} (${g.site})` : g.site}, ${prefix} of https://${name}.rf.internal/`;
+      const personName = people[g.person]?.name ?? g.person, workspaceName = t.workspaces[g.workspace].name;
+      return {
+        id, ...g, url: `https://${name}.rf.internal/${prefix}`, ...(label && { label }), ...(s?.c.description && { siteDescription: s.c.description }), personName, workspaceName,
+        description: `${personName} asks that runs in ${workspaceName} use ${what} as them. Runs there can read and write whatever that path holds. Their reason: ${g.reason}. The reason is not an enforced limit.`,
+        flags: [] as string[], adminOnly: false, adminWhy: '', ...(!s && { archived: true }), use: null,
+      };
+    }
     const login = getLogins(g.person).find(l => l.id === `web:${g.site}`);
     const catalogSite = g.catalogSite ?? (login && grantMatchesLogin(g, login) ? loginSiteId(login) : g.site);
     const website = Object.hasOwn(catalog, catalogSite) ? catalog[catalogSite] : undefined;
@@ -97,6 +110,7 @@ export function unapproved(email: string, site: string, workspace?: string, logi
 
 // Asked by someone who may approve it, a request is approved at once, by them, as their approval of it would be.
 export async function ask(me: Me, site: string, workspace: string, reason: string, recheck?: () => void): Promise<{ id: string; state: Grant['state']; said: string }> {
+  if (serviceOf(site)) return askService(me, site, workspace, reason);
   const w = tree().workspaces[workspace], login = logins(me.email).find(l => l.id === `web:${site}`);
   if (!w || !canSee(me, w)) throw new HttpError(404, `no workspace ${workspace} of yours`);
   if (!login) throw new HttpError(409, `sign in to ${site} first, on the Logins page: you ask to use your login to it`);
@@ -117,6 +131,47 @@ export async function ask(me: Me, site: string, workspace: string, reason: strin
   const a = approver(me, workspace);
   if (a.self) decide(me, id, true, '');
   return { id, state: a.self ? 'approved' : 'pending', said: a.self ? `Approved at once, as you're ${a.who}.` : `Asked: it waits on ${a.who}.` };
+}
+
+// A person's ask to use a path of a service set --approval true in a workspace, once they've connected it: no website, catalog or
+// host to check, the path itself being what the workspace's owners approve.
+function askService(me: Me, offer: string, workspace: string, reason: string): { id: string; state: Grant['state']; said: string } {
+  const w = tree().workspaces[workspace];
+  if (!w || !canSee(me, w)) throw new HttpError(404, `no workspace ${workspace} of yours`);
+  if (!needsGrant(offer)) throw new HttpError(409, `${offer} needs no approval: select it in a series' credentials`);
+  if (!logins(me.email).some(l => l.offers.some(o => o.id === offer))) throw new HttpError(409, `connect ${offer} first, on the Logins page: you ask to use what you connected`);
+  if (!reason.trim()) throw new HttpError(400, "a reason: what you'll use it for, for the workspace's owners");
+  const had = Object.values(grants()).find(g => live(g) && g.kind === 'service' && g.workspace === workspace && g.person === me.email && g.site === offer);
+  if (had) throw new HttpError(409, `you've ${had.state === 'approved' ? 'been granted' : 'asked for'} ${offer} in ${w.name} already`);
+  const all = grants(), id = newId();
+  all[id] = { workspace, person: me.email, site: offer, kind: 'service', reason: reason.trim().slice(0, 500), at: new Date().toISOString(), state: 'pending' };
+  save(all);
+  const a = approver(me, workspace);
+  if (a.self) decide(me, id, true, '');
+  return { id, state: a.self ? 'approved' : 'pending', said: a.self ? `Approved at once, as you're ${a.who}.` : `Asked: it waits on ${a.who}.` };
+}
+
+// Turning a service's approval on keeps what its paths already do: each series whose owner has one ticked has that owner's use of
+// it in the series' workspace approved, by the server, so nobody asks again for what they used before. A path connected but
+// ticked nowhere gets nothing, and is asked for when it's wanted. Once, as an admin sets it, so a scan of the series is fair.
+export function grandfatherService(name: string, paths: readonly string[]): number {
+  const t = treeView(), all = grants(), now = new Date().toISOString(), offers = new Set(paths.map(p => `${name}:${p}`));
+  const mineByPerson = new Map<string, Set<string>>();
+  let added = 0;
+  for (const [sid, meta] of Object.entries(t.series)) {
+    const s = seriesSettings(seriesDir(sid)), owner = s.owner;
+    if (!owner || !s.consent || s.consent.workspace !== meta.workspace) continue;
+    let mine = mineByPerson.get(owner);
+    if (!mine) mineByPerson.set(owner, mine = new Set(logins(owner).flatMap(l => l.offers.map(o => o.id))));
+    for (const o of s.consent.logins) {
+      if (!offers.has(o) || !mine.has(o)) continue;
+      if (Object.values(all).some(g => live(g) && g.kind === 'service' && g.site === o && g.person === owner && g.workspace === meta.workspace)) continue;
+      all[newId()] = { workspace: meta.workspace, person: owner, site: o, kind: 'service', reason: 'In use before approval was required', at: now, state: 'approved', by: 'server', decided: now };
+      added++;
+    }
+  }
+  if (added) save(all);
+  return added;
 }
 
 export function decide(me: Me, id: string, approve: boolean, text: string) {

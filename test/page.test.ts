@@ -2224,24 +2224,39 @@ test('mindful Delete clears on context changes and cannot follow navigation, eve
   } finally { await tab.close(); }
 });
 
-test('a service connects with one click and no sign-in, then offers the admin\'s prefixes for explicit series selection', async () => {
-  assert.equal(await page.evaluate(() => api('/connections/drop', { method: 'PUT', body: JSON.stringify({ type: 'service', url: 'http://127.0.0.1:9000', paths: 'AP/,GL/2026/', key: 'deployment-secret' }) }).then(() => 200)), 200);
+test('a service connects path by path under Show, with no sign-in, and offers only the connected paths for explicit series selection', async () => {
+  assert.equal(await page.evaluate(() => api('/connections/drop', { method: 'PUT', body: JSON.stringify({ type: 'service', url: 'http://127.0.0.1:9000', paths: 'AP/=Payables,GL/2026/', key: 'deployment-secret' }) }).then(() => 200)), 200);
   await page.evaluate(() => openLogins());
-  await page.waitForSelector('#pv [data-act=service-connect][data-id=drop]');
+  await page.waitForSelector('#pv [data-act=logins-show][data-id=drop]');
   const svcLine = page.locator('#pv .lline', { hasText: 'Service drop' });
+  assert.equal(await svcLine.locator('[data-act=service-connect]').count(), 0, 'no Connect on the service row itself');
   assert.doesNotMatch(await svcLine.innerText(), /\.rf\.internal/, 'collapsed service row softens internal mesh hostname');
   assert.match(await svcLine.innerText(), /Deployment service · 2 paths/);
   assert.match((await svcLine.locator('.sub').getAttribute('title')) ?? '', /https:\/\/drop\.rf\.internal\//);
-  await page.click('#pv [data-act=service-connect][data-id=drop]');
-  await page.waitForSelector('#pv [data-act=logins-show][data-id=drop]');
   await page.click('#pv [data-act=logins-show][data-id=drop]');
-  assert.deepEqual(await page.locator('#pv .lsub:not(.site-hosts .lsub):not(.svc-meta)').allTextContents(), ['AP/', 'GL/2026/']);
+  await page.waitForSelector('#pv [data-act=service-connect][data-offer="drop:AP/"]');
+  assert.deepEqual((await page.locator('#pv .lsub[data-offer]').allTextContents()).map(t => t.replace(/\s+/g, ' ').trim()), ['Payables AP/Connect', 'GL/2026/Connect']);
   assert.match(await page.locator('#pv .lsub.svc-meta').innerText(), /Internal endpoint:\s*https:\/\/drop\.rf\.internal\//);
-  assert.equal(await page.locator('#pv [data-act=unoffer][data-login=drop]').count(), 0);
+  await page.click('#pv [data-act=service-connect][data-offer="drop:AP/"]');
+  await page.waitForSelector('#pv [data-act=unoffer][data-login=drop][data-id="drop:AP/"]');
+  assert.equal(await page.locator('#pv [data-act=service-connect][data-offer="drop:GL/2026/"]').count(), 1, 'the other path waits for its own Connect');
   await page.mouse.click(5, 5);
   await page.evaluate(() => openStart('New task: series credentials', 'Start', () => {}, '', ['drop:AP/']));
   await page.waitForSelector('#pv input.tick[value="drop:AP/"]');
-  assert.deepEqual(await page.locator('#pv .tkind', { hasText: 'Services' }).locator('input.tick').evaluateAll(ts => ts.map(t => [(t as HTMLInputElement).value, (t as HTMLInputElement).checked])), [['drop:AP/', true], ['drop:GL/2026/', false]]);
+  assert.deepEqual(await page.locator('#pv .tkind', { hasText: 'Services' }).locator('input.tick').evaluateAll(ts => ts.map(t => [(t as HTMLInputElement).value, (t as HTMLInputElement).checked])), [['drop:AP/', true]]);
+  assert.match(await page.locator('#pv .tkind', { hasText: 'Services' }).innerText(), /drop · Payables/);
+  await page.mouse.click(5, 5);
+  // A path that needs approval is selected only once a grant in the workspace is approved.
+  assert.equal(await page.evaluate(() => api('/connections/drop', { method: 'PUT', body: JSON.stringify({ type: 'service', url: 'http://127.0.0.1:9000', paths: 'AP/=Payables,GL/2026/', approval: true }) }).then(() => 200)), 200);
+  await page.evaluate(() => openStart('New task: series credentials', 'Start', () => {}, '', []));
+  await page.waitForSelector('#pv input.tick[value="drop:AP/"]');
+  assert.equal(await page.locator('#pv input.tick[value="drop:AP/"]').isDisabled(), true);
+  assert.match(await page.locator('#pv .tickrow', { hasText: 'Payables' }).innerText(), /grant required/);
+  await page.mouse.click(5, 5);
+  await page.evaluate(() => openLogins());
+  await page.click('#pv [data-act=logins-show][data-id=drop]');
+  await page.waitForSelector('#pv [data-act=grant-ask][data-id="drop:AP/"]');
+  assert.equal(await page.locator('#pv [data-act=grant-ask][data-id="drop:GL/2026/"]').count(), 0, 'only a connected path is asked for');
   await page.mouse.click(5, 5);
   // Friendly label & description show cleanly when configured on a deployment service.
   assert.equal(await page.evaluate(() => api('/connections/drop', { method: 'PUT', body: JSON.stringify({ type: 'service', url: 'http://127.0.0.1:9000', paths: 'AP/,GL/2026/', label: 'Document Store', description: 'Shared AP and GL drop folders' }) }).then(() => 200)), 200);
@@ -2252,7 +2267,7 @@ test('a service connects with one click and no sign-in, then offers the admin\'s
   assert.doesNotMatch(await labeledLine.innerText(), /\.rf\.internal/);
   await page.click('#pv [data-act=logins-show][data-id=drop]');
   await page.click('#pv [data-act=signout-login][data-id=drop]');
-  await page.waitForSelector('#pv [data-act=service-connect][data-id=drop]');
+  await page.waitForSelector('#pv [data-act=service-connect][data-offer="drop:AP/"]');
   await page.mouse.click(5, 5);
   await page.evaluate(() => api('/connections/drop', { method: 'DELETE' }));
 });

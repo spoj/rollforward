@@ -2455,12 +2455,15 @@ function grantRowHtml(g) {
 function grantHtml(g, cls = 'website') {
   const w = tree.find(w => w.id === g.workspace), ws = g.workspaceName ?? w?.name ?? g.workspace, pending = g.state === 'pending', mine = g.person === me.email, manage = me.role === 'admin' || w?.manage;
   const host = g.url ? (URL.parse(g.url)?.hostname ?? g.site) : g.site;
-  const key = `grant:${g.id}`, compact = cls === 'website';
-  return (compact ? `<details class="website" data-grant="${esc(g.id)}" data-shown="${esc(key)}" ${pv.shown?.includes(key) ? 'open' : ''}><summary><b>${esc(g.site)}</b> <span class="sub">${esc(host)} · ${esc(g.state)} · ${person(g.person)}${g.disallowed ? ' · disallowed' : ''}</span></summary><div class="grant">` : `<div class="${cls} grant" data-grant="${esc(g.id)}">`) + `<div>${person(g.person)} ${pending ? 'asks for' : 'lets'} runs in <a href="#/${esc(g.workspace)}">${esc(ws)}</a> ${pending ? 'to ' : ''}use their <b>${esc(g.site)}</b> login to ${esc(host)}.${pending ? wtTime(g.at) : ''}</div>`
+  const key = `grant:${g.id}`, compact = cls === 'website', svc = g.kind === 'service', title = svc && g.label ? g.label : g.site;
+  return (compact ? `<details class="website" data-grant="${esc(g.id)}" data-shown="${esc(key)}" ${pv.shown?.includes(key) ? 'open' : ''}><summary><b>${esc(title)}</b> <span class="sub">${esc(svc ? g.site : host)} · ${esc(g.state)} · ${person(g.person)}${g.disallowed ? ' · disallowed' : ''}</span></summary><div class="grant">` : `<div class="${cls} grant" data-grant="${esc(g.id)}">`)
+    + (svc ? `<div>${person(g.person)} ${pending ? 'asks for' : 'lets'} runs in <a href="#/${esc(g.workspace)}">${esc(ws)}</a> ${pending ? 'to ' : ''}use the service path <b>${esc(title)}</b>${g.label ? ` (${esc(g.site)})` : ''}.${pending ? wtTime(g.at) : ''}</div>`
+      : `<div>${person(g.person)} ${pending ? 'asks for' : 'lets'} runs in <a href="#/${esc(g.workspace)}">${esc(ws)}</a> ${pending ? 'to ' : ''}use their <b>${esc(g.site)}</b> login to ${esc(host)}.${pending ? wtTime(g.at) : ''}</div>`)
     + (g.url ? `<div class="sub">${esc(g.url)}</div>` : '')
     + (g.via ? `<div class="sub">Through ${esc(g.via)} VPN into the client's network.</div>` : '')
     + (g.disallowed ? `<div class="sub">Blocked by deployment disallow policy.</div>` : '')
-    + `<div>Runs may do whatever ${esc(nameOf(g.person))} can there, including submitting and approving.</div>`
+    + (svc ? `<div>Runs may read and write whatever that path holds, as ${esc(nameOf(g.person))}'s use of it.</div>`
+      : `<div>Runs may do whatever ${esc(nameOf(g.person))} can there, including submitting and approving.</div>`)
     + `<div>Reason: ${esc(g.reason)}</div>`
     + (!pending && g.by ? `<div class="sub">Approved by ${person(g.by)}${g.decided ? ` ${esc(when(g.decided))}` : ''}.${g.text ? ` ${esc(g.text)}` : ''}</div>` : '')
     + (g.use ? `<div class="sub">Opened in ${plural(g.use.runs, 'run')} · ${plural(g.use.wrote, 'run')} wrote · last used ${g.use.last ? esc(when(g.use.last)) : 'never'}.</div>` : '')
@@ -3004,10 +3007,21 @@ function loginsHtml(s) {
     const sub = c.description
       ? `${esc(c.description)}${pathCount ? ` · ${plural(pathCount, 'path')}` : ''}`
       : `Deployment service${pathCount ? ` · ${plural(pathCount, 'path')}` : ''}${l ? ' · connected' : ''}`;
-    h += line(c.label || c.login.name, sub, l ? show(l.id) : `<button class="btn primary" data-act="service-connect" data-id="${esc(c.login.id)}">Connect</button>`, '', `title="Internal service endpoint: ${esc(endpoint)}"`);
-    if (l && shown(l.id)) h += l.offers.map(o => `<div class="lsub" title="${esc(o.name)}"><span>${esc(svcOfferLabel(c, o))}</span></div>`).join('')
-      + `<div class="lsub svc-meta"><span class="sub">Internal endpoint: <code>${esc(endpoint)}</code></span></div>`
-      + `<div class="row2">${signOut(l.id)}</div>`;
+    // Each path is connected on its own, under Show; one that needs approval is then asked for, workspace by workspace.
+    h += line(c.label || c.login.name, sub, show(c.login.id), '', `title="Internal service endpoint: ${esc(endpoint)}"`);
+    if (shown(c.login.id)) h += c.login.offers.map(o => {
+      const on = l?.offers?.some(x => x.id === o.id), path = svcOfferLabel(c, o);
+      const gs = c.approval && on ? s.grants.filter(g => g.kind === 'service' && g.person === me.email && g.site === o.id && ['pending', 'approved'].includes(g.state)) : [];
+      const free = c.approval && on ? tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id)) : [];
+      return `<div class="lsub" data-offer="${esc(o.id)}" title="${esc(o.name)}"><span>${o.label ? `<b>${esc(o.label)}</b> <span class="sub">${esc(path)}</span>` : esc(path)}</span>`
+        + (on ? `<button class="quiet" data-act="unoffer" data-login="${esc(c.login.id)}" data-id="${esc(o.id)}">Disconnect</button>` : `<button class="btn primary" data-act="service-connect" data-id="${esc(c.login.id)}" data-offer="${esc(o.id)}">Connect</button>`) + '</div>'
+        + gs.map(g => grantRowHtml(g)).join('')
+        + (c.approval && on && !gs.length ? `<div class="lsub"><span class="sub">Ask to use it in a workspace; its owners approve it before a series there can select it.</span></div>` : '')
+        + (free.length ? `<div class="row2"><select>${free.map(x => `<option value="${esc(x.id)}" ${pv.workspace === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
+          + `<input type="text" placeholder="What runs there use it for" style="flex:1"><button class="btn" data-act="grant-ask" data-service="1" data-id="${esc(o.id)}">Ask to use</button></div>` : '');
+    }).join('')
+      + `<div class="lsub svc-meta"><span class="sub">Internal endpoint: <code>${esc(endpoint)}</code>${c.approval ? ' · each path needs workspace approval' : ''}</span></div>`
+      + (l ? `<div class="row2">${signOut(l.id)}</div>` : '');
   }
   const ids = new Set([...s.connections.map(c => c.login.id), ...sites.map(([n, w]) => `web:${w.handle ?? n}`), 'openrouter']);
   const signed = sites.filter(([n, w]) => { const l = loginForSite(n, w); return l && !l.expired; }).length;
@@ -3054,9 +3068,17 @@ function ticksHtml(logins, on = [], w, scope = 'pv', preserveExpired = false) {
   const kept = (l, o) => on.includes(o.id) && (!l.expired || preserveExpired);
   const n = l => l.offers.filter(o => kept(l, o)).length, tick = (l, o) => {
     if (l.kind !== 'website') {
-      const stripped = l.kind === 'service' ? o.name.replace(/\s+at\s+https:\/\/[a-z0-9-]+\.rf\.internal\/?$/i, '') : o.name;
+      const stripped = l.kind === 'service' ? (o.label || o.name.replace(/\s+at\s+https:\/\/[a-z0-9-]+\.rf\.internal\/?$/i, '')) : o.name;
       const offerText = stripped !== o.name ? `${l.name.replace(/^Service\s+/i, '')} · ${stripped}` : o.name;
       const offerTitle = stripped !== o.name ? ` title="${esc(o.name)}"` : '';
+      // A service path that needs approval is selected, as a website is, only once its grant in this workspace is approved.
+      if (l.kind === 'service' && l.approval) {
+        const gs = w.grants.filter(g => g.kind === 'service' && g.person === me.email && g.site === o.id), g = gs.find(g => g.state === 'approved') ?? gs.find(g => g.state === 'pending');
+        const blocked = g?.state !== 'approved', approvers = !w.owners.length ? 'an admin' : `${w.name}'s owners, ${new Intl.ListFormat('en').format(w.owners.map(nameOf))}`;
+        const info = `tick-info-${scope}-${o.id}`;
+        return `<div class="tickrow"><label${offerTitle}><input type="checkbox" class="tick" value="${esc(o.id)}" ${blocked ? `disabled aria-describedby="${esc(info)}"` : kept(l, o) ? 'checked' : ''}> ${esc(offerText)}</label>`
+          + (blocked ? `<span class="sub">grant ${esc(g?.state ?? 'required')}</span> <a data-act="logins">Set up →</a> <span class="info"><button type="button" class="quiet" data-act="info" aria-label="About ${esc(offerText)} access in ${esc(w.name)}" aria-describedby="${esc(info)}" popovertarget="${esc(info)}">ⓘ</button><span class="about" role="note" tabindex="0" id="${esc(info)}" popover>${esc(`Runs in ${w.name} need an approved grant to use ${offerText}.${g?.state === 'pending' ? ` You asked ${when(g.at)}; it waits on ${approvers}.` : ` Ask under Logins, in the service's paths. Approval: ${approvers}.`}`)}</span></span>` : '') + '</div>';
+      }
       return `<label${offerTitle}><input type="checkbox" class="tick" value="${esc(o.id)}" ${kept(l, o) ? 'checked' : ''}> ${esc(offerText)}${l.expired ? ' <span class="q">expired</span>' : ''}</label>`;
     }
     const siteCatalog = l.site ?? l.id.slice(4);
@@ -4504,6 +4526,8 @@ async function onAct(act, el) {
     const why = el.closest('.row2').querySelector('input');
     toast((await api('/grants', { method: 'POST', body: JSON.stringify({ site: el.dataset.id, workspace: el.closest('.row2').querySelector('select').value, reason: why.value }) })).said, 'ok');
     why.value = '';
+    // A service path's grants show under it on the Logins page, read again with the page.
+    if (el.dataset.service && pv?.settings?.kind === 'logins') return openLogins();
     await refresh();
     if (pv) renderPv();
   }
@@ -4616,7 +4640,7 @@ async function onAct(act, el) {
   }
   if (act === 'service-connect') {
     const p = pv, n = accountOpens;
-    await api(`/logins/${enc(el.dataset.id)}/connect`, { method: 'POST' });
+    await api(`/logins/${enc(el.dataset.id)}/connect`, { method: 'POST', body: JSON.stringify(el.dataset.offer ? { offer: el.dataset.offer } : {}) });
     if (pv === p && n === accountOpens) return openLogins();
   }
   if (act === 'signout-login') {

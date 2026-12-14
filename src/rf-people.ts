@@ -79,6 +79,10 @@ rf logins [--json]                your logins, each with its state, keepalive an
 rf logins offer|unoffer LOGIN SOURCE|OFFER   what a login offers runs: Microsoft 365's (m365) mailboxes, sites, folders and
                                   files, by address or link, a Databricks login's SQL warehouses, by link; unoffer takes the
                                   OFFER rf logins lists
+rf logins connect SERVICE [NAME:PREFIX]   connects a deployment service's path, or with none every path, as Connect does on
+                                  the page; rf logins disconnect NAME:PREFIX takes one off
+rf logins ask NAME:PREFIX WORKSPACE REASON   to use a service path that needs approval in WORKSPACE's runs, for REASON,
+                                  which one of its owners approves, as rf site ask does for a website
 rf logins signout LOGIN${vpn ? '\nrf vpns [--json]                  client VPNs and whether you are connected to each; sign in on the page' : ''}
 rf sites [--all] [--json]         deployment websites, each with its address, packs, and allowed hosts (--all includes archived for admins)
 rf site ask NAME WORKSPACE REASON to use your login to NAME in WORKSPACE's runs, for REASON, which one of its owners approves
@@ -168,7 +172,9 @@ rf internal [add|remove HOST] [--json]   exact hosts at internal addresses admin
 rf connection set NAME TYPE       an outside system runs reach as their series owner, by a login each person makes: graph,
                                   Microsoft 365, or databricks, Azure Databricks, as each person adds what their login
                                   offers; service --url http://HOST:PORT --paths 'AP/,GL/2026/' [--key KEY] delegates paths
-                                  through a deployment's service at https://NAME.rf.internal/; websites are rf site's
+                                  through a deployment's service at https://NAME.rf.internal/, a path named for people with
+                                  PREFIX=LABEL, such as 'ftp/=FNA DMS'; --approval true has each person's use of a path in a
+                                  workspace approved by its owners, as a website's; websites are rf site's
 rf connection remove NAME
 rf brand [--text TEXT] [--logo FILE] [--clear]   the deployment's text and logo, a .png, .jpg, .gif, .webp or .svg, which top
                                   the sidebar and are the page's title and icon; --clear goes back to the plain look, and with
@@ -1048,14 +1054,14 @@ else if (cmd === 'comment' && args.length < 2) {
     if (flags.autonomous !== undefined) throw new Error('select credentials with --set OFFER,... or --clear');
     const mine = await get('/logins');
     const detail = await api(`/api/series/${s.id}/credentials`, {}, [404, 405]).then(async r => r.ok ? r.json() : null).catch(() => null);
-    const out = { owner: s.owner, consent: s.consent, schedules: detail?.schedules ?? [], yours: mine.flatMap((l: any) => l.offers.map((o: any) => ({ ...o, ...(l.expired && { expired: true }) }))) };
+    const out = { owner: s.owner, consent: s.consent, schedules: detail?.schedules ?? [], yours: mine.flatMap((l: any) => l.offers.map((o: any) => ({ ...o, ...(l.expired && { expired: true }), ...(l.approval && { approval: true }) }))) };
     if (flags.json) console.log(JSON.stringify(out, null, 1));
     else console.log([
       `Series owner: ${out.owner ?? 'not selected'}`,
       out.consent ? `Series credentials: ${out.consent.logins.join(', ') || 'no credentials'}; autonomous ${out.consent.autonomous}` : 'No execution consent',
       ...(out.schedules.length ? [`pending schedules (${out.schedules.length}):`, ...out.schedules.map(fmtSched)] : []),
       'your offers:',
-      ...out.yours.map((o: any) => `  ${o.id}  ${o.name}${o.expired ? '  expired' : ''}`),
+      ...out.yours.map((o: any) => `  ${o.id}  ${o.label ? `${o.label}, ` : ''}${o.name}${o.expired ? '  expired' : ''}${o.approval ? '  needs your approved grant in the series\' workspace (rf logins ask)' : ''}`),
     ].join('\n'));
   }
 } else if (cmd === 'rename' && args.length === 2) {
@@ -1138,6 +1144,18 @@ else if (cmd === 'comment' && args.length < 2) {
   if (what === 'offer') await post(`${at}/offers`, { add: x });
   else if (what === 'unoffer') await api(`${at}/offers/${encodeURIComponent(x)}`, { method: 'DELETE' });
   console.log(`${login} ${{ offer: 'offers', unoffer: 'no longer offers' }[what]} ${x}`);
+} else if (cmd === 'logins' && args[0] === 'connect' && [2, 3].includes(args.length)) {
+  // A service, path by path (NAME:PREFIX), or all its paths.
+  await post(`/logins/${encodeURIComponent(args[1])}/connect`, args[2] ? { offer: args[2] } : {});
+  console.log(`connected ${args[2] ?? `every path of ${args[1]}`}`);
+} else if (cmd === 'logins' && args[0] === 'disconnect' && args.length === 2) {
+  const login = args[1].slice(0, args[1].indexOf(':'));
+  if (!login) throw new Error('rf logins disconnect NAME:PREFIX, a path rf logins lists');
+  await api(`/logins/${encodeURIComponent(login)}/offers/${encodeURIComponent(args[1])}`, { method: 'DELETE' });
+  console.log(`disconnected ${args[1]}`);
+} else if (cmd === 'logins' && args[0] === 'ask' && args.length === 4) {
+  const { id, said } = await (await post('/grants', { site: args[1], workspace: (await workspaceNamed(args[2])).id, reason: args[3] })).json();
+  console.log(`${said} Grant ${id}: ${grantText((await get('/grants')).find(g => g.id === id))}`);
 } else if (cmd === 'vpns' && !args.length) {
   const all = await get('/vpns');
   if (flags.json) console.log(JSON.stringify(all, null, 1));

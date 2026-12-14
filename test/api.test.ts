@@ -2131,7 +2131,7 @@ test('a workspace owner deletes open and closed instances in archives, while all
   }
 });
 
-test('admins define service connections without exposing their keys, and people connect once to lend their current prefixes', async () => {
+test('admins define service connections without exposing their keys, and people connect them, path by path or whole, to lend those paths', async () => {
   const b = sessionOf(await login(bob))!;
   assert.equal(await rf('connection', 'set', 'drop', 'service', '--url', 'http://127.0.0.1:9000', '--paths', 'AP/,GL/2026/', '--key', 'deployment-secret'), 'saved\n');
   assert.equal((await call('PUT', '/connections/drop', JSON.stringify({ type: 'service', url: 'http://elsewhere:9000', paths: 'AP/' }), b)).status, 403);
@@ -2147,8 +2147,13 @@ test('admins define service connections without exposing their keys, and people 
   assert.match(await rf('logins'), /offers drop:AP\/  AP\/ at https:\/\/drop\.rf\.internal\//);
   assert.deepEqual(JSON.parse(await rf('logins', '--json')).find((l: { id: string }) => l.id === 'drop').offers.map((o: { id: string }) => o.id), ['drop:AP/', 'drop:GL/2026/']);
   assert.equal(await rf('connection', 'set', 'drop', 'service', '--url', 'http://127.0.0.1:9000', '--paths', 'AP/,AR/'), 'saved\n');
+  assert.deepEqual((await json('/logins', b)).find((l: { id: string }) => l.id === 'drop').offers.map((o: { id: string }) => o.id), ['drop:AP/'], 'a path the admin adds waits for each person to connect it');
+  assert.equal((await call('POST', '/logins/drop/connect', JSON.stringify({ offer: 'drop:AR/' }), b)).status, 200);
   assert.deepEqual((await json('/logins', b)).find((l: { id: string }) => l.id === 'drop').offers.map((o: { id: string }) => o.id), ['drop:AP/', 'drop:AR/']);
-  assert.equal((await call('DELETE', '/logins/drop/offers/drop%3AAP%2F')).status, 400, 'prefixes are the admin\'s, not personal offers to edit');
+  assert.equal((await call('POST', '/logins/drop/connect', JSON.stringify({ offer: 'drop:GL/2026/' }), b)).status, 404, 'no path the admin took away');
+  assert.equal((await call('DELETE', '/logins/drop/offers/drop%3AAR%2F', undefined, b)).status, 200);
+  assert.deepEqual((await json('/logins', b)).find((l: { id: string }) => l.id === 'drop').offers.map((o: { id: string }) => o.id), ['drop:AP/']);
+  assert.equal((await call('DELETE', '/logins/drop/offers/drop%3AAR%2F')).status, 404, 'a path not connected');
   assert.equal(await rf('logins', 'signout', 'drop'), 'signed out of drop\n');
   assert.equal(await rf('connection', 'remove', 'drop'), 'removed\n');
   assert.deepEqual((await json('/logins', b)).find((l: { id: string }) => l.id === 'drop').offers, [], 'a removed connection offers nothing');
