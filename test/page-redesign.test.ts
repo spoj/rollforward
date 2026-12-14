@@ -940,7 +940,7 @@ for (const action of ['new-token', 'revoke-token', 'orkey-save', 'service-connec
   const tokens = action.endsWith('token');
   try {
     responses['/tokens'] = [{ id: 'old', name: 'Laptop', created: new Date().toISOString(), expires: '2099-01-01' }];
-    responses['/connections'] = [{ name: 'incoming', type: 'service', login: { id: 'incoming', name: 'Incoming' } },
+    responses['/connections'] = [{ name: 'incoming', type: 'service', login: { id: 'incoming', name: 'Incoming', offers: [{ id: 'incoming:in/', name: 'in/ at https://incoming.rf.internal/' }] } },
       { name: 'graph', type: 'graph', login: { id: 'm365', name: 'Microsoft 365', scope: ['Mail.Read'] } }];
     await page.evaluate(() => onAct('new-task', document.createElement('button')));
     await page.check('#autonomous');
@@ -956,6 +956,8 @@ for (const action of ['new-token', 'revoke-token', 'orkey-save', 'service-connec
       await page.fill('#orkey', 'fake-key');
     }
     if (action === 'offer-add' || action === 'unoffer') await page.click('#pv [data-act=logins-show][data-id=m365]');
+    // A service's paths, each with its Connect, are under its Show.
+    if (action === 'service-connect') await page.click('#pv [data-act=logins-show][data-id=incoming]');
     if (action === 'offer-add') await page.fill('#offer-add-m365', 'https://files.test/ledger');
     const path = {
       'new-token': '/tokens', 'revoke-token': '/tokens/old', 'orkey-save': '/logins/openrouter', 'service-connect': '/logins/incoming/connect',

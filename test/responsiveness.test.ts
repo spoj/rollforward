@@ -98,7 +98,8 @@ test('logins() fileView cache hits on repeated reads and invalidates immediately
     assert.deepEqual(logins(email).map(l => l.id), ['web:portal'], 'saveLogin invalidates logins() cache immediately');
 
     writeJson('connections.json', { svc: { type: 'service', url: 'https://svc.example.com', paths: ['/read/'] } });
-    saveLogin(email, { id: 'svc', kind: 'service', name: 'Service svc', since: now, offers: [] });
+    // Connected to both paths, of which the connection offers only those it has now.
+    saveLogin(email, { id: 'svc', kind: 'service', name: 'Service svc', since: now, offers: [{ id: 'svc:/read/', name: '/read/' }, { id: 'svc:/write/', name: '/write/' }] });
     const withSvc = logins(email).find(l => l.id === 'svc');
     assert.ok(withSvc && withSvc.offers.length === 1, 'service login derives offers from cached connections() view');
 

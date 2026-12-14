@@ -84,7 +84,7 @@ beforeEach(() => {
   seedCatalogSites({ portal: { url: 'https://portal.example.com/', hosts: [], writeback: true, added: 'original' }, extra: { url: 'https://extra.example.com/', hosts: [], writeback: true, added: 'original' } });
   for (const email of [ALICE, BOB]) {
     saveLogin(email, { id: 'web:portal', name: 'Portal', kind: 'website', since: 'original', offers: [{ id: 'web:portal', name: 'Portal' }] }, JSON.stringify(state(email)));
-    saveLogin(email, { id: 'svc', name: 'Service', kind: 'service', since: 'original', offers: [] });
+    saveLogin(email, { id: 'svc', name: 'Service', kind: 'service', since: 'original', offers: [{ id: 'svc:a/', name: 'a/' }, { id: 'svc:b/', name: 'b/' }] });
     saveLogin(email, { id: 'db', name: 'DB', kind: 'databricks', since: '', offers: [{ id: 'db:adb-a.azuredatabricks.net/old', name: 'Old' }] });
     saveLogin(email, { id: 'later', name: 'Later', kind: 'databricks', since: '', offers: [{ id: 'later:adb-b.azuredatabricks.net/new', name: 'New' }] });
     saveLogin(email, { id: 'custom', kind: 'synthetic', name: 'Custom', since: '', offers: [{ id: 'custom:offer', name: 'Offer' }] });

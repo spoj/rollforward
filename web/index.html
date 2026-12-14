@@ -3009,7 +3009,7 @@ function loginsHtml(s) {
       : `Deployment service${pathCount ? ` · ${plural(pathCount, 'path')}` : ''}${l ? ' · connected' : ''}`;
     // Each path is connected on its own, under Show; one that needs approval is then asked for, workspace by workspace.
     h += line(c.label || c.login.name, sub, show(c.login.id), '', `title="Internal service endpoint: ${esc(endpoint)}"`);
-    if (shown(c.login.id)) h += c.login.offers.map(o => {
+    if (shown(c.login.id)) h += (c.login.offers ?? []).map(o => {
       const on = l?.offers?.some(x => x.id === o.id), path = svcOfferLabel(c, o);
       const gs = c.approval && on ? s.grants.filter(g => g.kind === 'service' && g.person === me.email && g.site === o.id && ['pending', 'approved'].includes(g.state)) : [];
       const free = c.approval && on ? tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id)) : [];
