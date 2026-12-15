@@ -817,6 +817,52 @@ test('keepAlive preserves site hosts/packs for silent SSO redirects, settles bac
   }
 });
 
+test("a keepalive page on a host the website reaches, such as its identity provider's sign-in address with a hint that skips its choice of sign-in, starts a turn whose browser reaches the website too, and the turn ends well only back on the website's own address", async () => {
+  const prevSettle = process.env.RF_KEEPALIVE_SETTLE_MS, prevPoll = process.env.RF_KEEPALIVE_POLL_MS;
+  process.env.RF_KEEPALIVE_SETTLE_MS = '300';
+  process.env.RF_KEEPALIVE_POLL_MS = '25';
+  const origPage = shown, origHandler = pageHandler;
+  const u = 'idp-hint@demo.test', until = new Date(2026, 11, 20).toISOString(), t = new Date(2026, 11, 12, 9, 0);
+  const signIn = 'https://auth.example.com/realms/r/protocol/openid-connect/auth?client_id=app&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&response_type=code&scope=openid&code_challenge_method=S256&code_challenge=rfkeepaliverfkeepaliverfkeepaliverfkeepalive&kc_idp_hint=saml';
+  let polls = 0;
+  const turn = async (pages: { url: string; password: boolean }[], minute: number, prior: string) => {
+    saveLogin(u, { ...website('idpapp', 'IdP App'), keepalive: until }, JSON.stringify(state(prior)));
+    [polls, starts.length] = [0, 0];
+    pageHandler = () => pages[Math.min(polls++, pages.length - 1)];
+    await keepAlive(new Date(t.getTime() + minute * 60_000));
+    return logins(u).find(l => l.id === 'web:idpapp')!;
+  };
+  try {
+    writeJson('users.json', { [alice]: { role: 'admin' }, [u]: { role: 'user' } });
+    writeJson('capabilities.json', { keepalive: [u] });
+    writeJson('grants.json', { ...everyone, [`${u} idpapp`]: { workspace: 'w', person: u, site: 'idpapp', reason: 'tests', at: '', state: 'approved' } });
+    sites({ idpapp: { url: 'https://app.example.com/home', hosts: ['auth.example.com', 'login.microsoftonline.com'], writeback: true, keepalive: signIn, every: 10 } });
+    back = state('signed in again');
+    let login = await turn([
+      { url: 'https://auth.example.com/realms/r/broker/saml/login', password: false },
+      { url: 'https://login.microsoftonline.com/tenant/saml2', password: false },
+      { url: 'https://app.example.com/callback?code=x', password: false },
+    ], 0, 'before');
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].split(' ')[0], signIn, 'the turn starts at the sign-in address');
+    assert.deepEqual(starts[0].split(' ')[1].split(',').sort(), ['app.example.com', 'auth.example.com', 'login.microsoftonline.com'], 'and its browser reaches the website too');
+    assert.equal(polls, 3, "it waits past the identity provider's pages until it is back on the website");
+    assert.equal(login.expired, undefined);
+    assert.deepEqual(JSON.parse(secret(u, 'web:idpapp')), state('signed in again'));
+    login = await turn([{ url: 'https://auth.example.com/realms/r/login-actions/authenticate', password: false }], 20, 'stuck');
+    assert.equal(login.expired, true, "a page left on the identity provider's host, asking no password, is not the website: the login expired");
+    assert.deepEqual(JSON.parse(secret(u, 'web:idpapp')), state('stuck'), 'and its state stays');
+    login = await turn([{ url: 'https://login.microsoftonline.com/tenant/saml2', password: true }], 40, 'asked');
+    assert.deepEqual([polls, login.expired], [1, true], 'a password asked for at the identity provider: the login expired at once');
+  } finally {
+    writeJson('grants.json', everyone);
+    pageHandler = origHandler;
+    shown = origPage;
+    if (prevSettle === undefined) delete process.env.RF_KEEPALIVE_SETTLE_MS; else process.env.RF_KEEPALIVE_SETTLE_MS = prevSettle;
+    if (prevPoll === undefined) delete process.env.RF_KEEPALIVE_POLL_MS; else process.env.RF_KEEPALIVE_POLL_MS = prevPoll;
+  }
+});
+
 test("saving a sign-in keeps its login alive until a time within the next 7 days, if given, and a sign-in without one no longer", async () => {
   sites({ crm: { url: 'https://crm.example.com', hosts: [], writeback: true } });
   const id = await startSignIn(alice, 'crm', ''), week = Date.now() + 7 * 86_400_000;

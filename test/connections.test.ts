@@ -708,6 +708,19 @@ test("websites are deployment-wide and admin-owned, with explicit hosts, packs, 
   await assert.rejects(setCatalogSite(admin, 'missing', { status: 'archived' }), /no website missing/);
 });
 
+test("a website's keepalive page is one of its own, or one over https on a host it reaches, such as its identity provider's sign-in address, and not elsewhere", async () => {
+  const { addCatalogSite, catalogSitesView, setCatalogSite } = await import('../src/browsers.ts');
+  const admin = { email: 'admin@demo.test', name: 'Admin', role: 'admin', groups: [] } as never;
+  const signIn = 'https://id.eu.sso.test/realms/r/protocol/openid-connect/auth?client_id=app&response_type=code&scope=openid&kc_idp_hint=saml';
+  await assert.rejects(addCatalogSite(admin, 'ka-idp', { url: 'https://erp.test/', keepalive: signIn }), /keepalive: a page of the website/, 'not a host it reaches');
+  await addCatalogSite(admin, 'ka-idp', { url: 'https://erp.test/', hosts: ['*.eu.sso.test'], keepalive: signIn });
+  assert.equal(catalogSitesView()['ka-idp'].keepalive, signIn);
+  for (const keepalive of ['https://other.test/app/', 'http://id.eu.sso.test/realms/r/', 'https://id.eu.sso.test:8443/realms/r/'])
+    await assert.rejects(setCatalogSite(admin, 'ka-idp', { keepalive }), /keepalive: a page of the website/, keepalive);
+  await setCatalogSite(admin, 'ka-idp', { keepalive: '/app/' });
+  assert.equal(catalogSitesView()['ka-idp'].keepalive, '/app/');
+});
+
 test('a website cannot reach a wildcard that covers Graph or Databricks', async () => {
   const { checkHost } = await import('../src/connections.ts');
   for (const host of ['*.microsoft.com', '*.azuredatabricks.net', '*.eu.azuredatabricks.net'])
