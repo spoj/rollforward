@@ -7,7 +7,7 @@ import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpErro
 import { pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, prune, type Snapshot } from './indexes.ts';
-import { act, canSee, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
+import { act, canSee, canWork, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
 import { asPerson, can, usersView, type Me, type User } from './auth.ts';
 import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, type Browsers } from './browsers.ts';
 import { catalogSitesView, getCatalogSite } from './websites.ts';
@@ -98,7 +98,7 @@ function beginMount(seriesId: string): () => void {
 
 function sees(i: Instance, t = treeView()) {
   const r = ownerOf(i), owner = asPerson(r.by);
-  return !!owner && !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace && canSee(owner, t.workspaces[t.series[i.seriesId].workspace]);
+  return !!owner && !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace && canWork(owner, t.workspaces[t.series[i.seriesId].workspace]);
 }
 // A run's Pi stopped, and its copies of indexes gone.
 function end(token: string, run: Run | Promise<Run>) {
@@ -1896,10 +1896,10 @@ export function fire() {
         }
       }
       const setter = asPerson(wake.from);
-      if (wake.request && !wake.inst && wake.from.includes('@') && !(setter && canSee(setter, ws))) {
+      if (wake.request && !wake.inst && wake.from.includes('@') && !(setter && canWork(setter, ws))) {
         delete w.pending[id];
         changed = true;
-        console.log(`a wake ${wake.from} set went unfired, as they can no longer see ${ws.name}`);
+        console.log(`a wake ${wake.from} set went unfired, as they can ${setter && canSee(setter, ws) ? 'now only view' : 'no longer see'} ${ws.name}`);
         continue;
       }
       const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
@@ -1925,7 +1925,7 @@ export function fire() {
       const from = src ? `${named(t, src.seriesId)}/${src.label}` : wake.from;
       const siblingWake = Boolean(wake.inst && known && known !== wake.inst && !isRollover);
       const authorized = !siblingWake && wake.request === false && !!s.consent && s.consent.by === s.owner && s.consent.workspace === wsId
-        && !!owner && canSee(owner, ws)
+        && !!owner && canWork(owner, ws)
         && (s.consent.autonomous || (!!wake.immediate && !wake.inst && wake.from === s.owner));
       if (!authorized) {
         advanceWake(w, id, wake, { clearDeadline: deadline, nowMs: Date.parse(now) });

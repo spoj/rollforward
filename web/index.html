@@ -240,12 +240,15 @@ const seriesPath = c => `/api/series/${c.s.id}`;
 const instPath = () => `/api/instances/${cur.i.id}`;
 const go = id => { location.hash = '#/' + id; };
 const archived = (w = cur?.w, s = cur?.s) => !!(w?.archived || s?.archived);
-const editable = () => data?.doc.status === 'open' && !archived();
+// Whether you work in a workspace, as its owners and members do, rather than only view it.
+const works = (w = cur?.w) => w?.work !== false;
+const readOnly = (w = cur?.w, s = cur?.s) => archived(w, s) || !works(w);
+const editable = () => data?.doc.status === 'open' && !readOnly();
 const ownsInst = () => !!data && data.owner.by === me.email;
 const canExec = () => editable() && ownsInst();
 const canAnswerAsk = e => ownsInst() || !!data?.answerableAsks?.includes(e.seq);
 // Whoever sees an instance watches its run; its series owner, the workspace's owners and admins steer it (stop, rename, archive, promote).
-const steers = () => data?.owner.by === me.email || !!cur?.w.manage;
+const steers = () => works() && (data?.owner.by === me.email || !!cur?.w.manage);
 
 // Newest activity first, as in a chat: an instance's latest log entry, now while it runs; a series' newest instance's, and a
 // workspace's newest series'. A series' instances keep their labels' order.
@@ -694,7 +697,7 @@ function scrollActiveSidebarRow() {
 }
 
 function land(next, path, d, st) {
-  const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !archived(), open = d?.doc.status === 'open' && !archived(next?.w, next?.s);
+  const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !readOnly(), open = d?.doc.status === 'open' && !readOnly(next?.w, next?.s);
   const navChanged = next?.w?.id !== cur?.w?.id || next?.s?.id !== cur?.s?.id || next?.i?.id !== cur?.i?.id || pendingSideSync;
   pendingSideSync = false;
   if (shown && path !== shown && !hasDraft(draft)) {
@@ -736,7 +739,7 @@ function land(next, path, d, st) {
   if (pv?.settings?.kind === 'workspace') {
     const liveW = tree.find(w => w.id === pv.settings.id);
     if (!liveW) closePv();
-    else if (pv.settings.archived !== liveW.archived || pv.settings.manage !== liveW.manage) {
+    else if (pv.settings.archived !== liveW.archived || pv.settings.manage !== liveW.manage || pv.settings.work !== liveW.work) {
       Object.assign(pv.settings, liveW);
       renderPv();
     }
@@ -745,8 +748,8 @@ function land(next, path, d, st) {
     const liveW = tree.find(w => w.series.some(s => s.id === pv.settings.id));
     const liveS = liveW?.series.find(s => s.id === pv.settings.id);
     if (!liveS) closePv();
-    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.archived !== liveS.archived || pv.settings.epoch !== liveS.epoch || pv.settings.owner !== liveS.owner || pv.settings.stakes !== liveS.stakes) {
-      Object.assign(pv.settings, liveS, { wsArchived: liveW.archived, wsManage: liveW.manage });
+    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.wsWork !== liveW.work || pv.settings.archived !== liveS.archived || pv.settings.epoch !== liveS.epoch || pv.settings.owner !== liveS.owner || pv.settings.stakes !== liveS.stakes) {
+      Object.assign(pv.settings, liveS, { wsArchived: liveW.archived, wsManage: liveW.manage, wsWork: liveW.work });
       renderPv();
     }
   }
@@ -769,7 +772,7 @@ function land(next, path, d, st) {
 }
 
 function renderTitle() {
-  const qs = tree.filter(w => !w.archived).flatMap(w => w.series.filter(s => !s.archived).flatMap(s => s.instances)).reduce((t, i) => t + i.asks.filter(a => a.who === me.email).length, 0);
+  const qs = tree.filter(w => !readOnly(w, null)).flatMap(w => w.series.filter(s => !s.archived).flatMap(s => s.instances)).reduce((t, i) => t + i.asks.filter(a => a.who === me.email).length, 0);
   document.title = `${qs ? `(${qs}) ` : ''}${cur?.i ? cur.i.label + ' \u00b7 ' : ''}${me.brand.text ?? 'rollforward'}`;
 }
 
@@ -856,12 +859,12 @@ function renderSide(target = cur) {
     const series = sorted(w.series.filter(s => !s.single && listed(s, target?.s?.id === s.id)), sAct, s => s.name).map(s => [s, wHit || hit(s.name) ? null : s.instances.filter(i => hit(i.label))]).filter(([, found]) => !found || found.length);
     const tasks = sorted(w.series.filter(s => s.single && listed(s, target?.s?.id === s.id)).flatMap(s => s.instances.map(i => ({ ...i, notes: s.notes, _s: s }))), recent, i => i.label).filter(i => wHit || hit(i.label));
     const reqRow = (s, r) => `<div class="row req"><span class="nm" title="${esc(`${r.from} asks to ${r.target ? 'wake' : 'start'} ${r.label}${r.text ? `: ${r.text}` : ''}`)}"><span class="l">${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span></span>`
-      + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}" title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
+      + (readOnly(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}" title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
     if (!wHit && !series.length && !tasks.length) continue;
     shown++;
     if (!wHit) opened.add(w.id);
     h += `<div class="row ws ${won ? 'on' : ''} ${w.archived ? 'archived' : ''}">${chev(w.id)}<a class="nm" href="#/${w.id}" title="${esc(w.name)}"><span class="l">${esc(w.name)}</span>${dot(w.id, w.series)}</a>`
-      + `<span class="n">${w.archived ? 'archived' : ''}</span>${age(wAct(w), w.series.some(s => s.instances.some(i => i.running)))}` + btn('workspace-settings', 'Settings', '\u2699', w.id) + (w.archived ? '' : btn('new-task', 'New task', '+', w.id)) + '</div>';
+      + `<span class="n">${w.archived ? 'archived' : ''}</span>${age(wAct(w), w.series.some(s => s.instances.some(i => i.running)))}` + btn('workspace-settings', 'Settings', '\u2699', w.id) + (readOnly(w, null) ? '' : btn('new-task', 'New task', '+', w.id)) + '</div>';
     if (shut(w.id)) continue;
     h += '<div class="tree">';
     for (const [s, found] of series) {
@@ -870,7 +873,7 @@ function renderSide(target = cur) {
       const sWakes = seriesWakesOf(s), sNext = sWakes.find(k => !k.paused), sAllPaused = !sNext && sWakes.length > 0;
       const note = s.archived ? 'archived' : s.requests.length ? `<span class="q">${s.requests.length} to start</span>` : open.length && shut(s.id) ? `<span class="tally open" title="${open.length} open">${open.length}</span>` : sNext && shut(s.id) ? `<span title="${esc(fullWhen(sNext.at))}">wakes ${soon(sNext.at)}</span>` : sAllPaused && shut(s.id) ? '<span title="Schedules paused">paused</span>' : '';
       h += `<div class="row ser ${on ? 'on' : ''} ${s.archived ? 'archived' : ''}">${chev(s.id)}<a class="nm" href="#/${s.id}" title="${esc(s.name)}"><span class="l">${esc(s.name)}</span>${dot(s.id, [s])}</a>`
-        + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (archived(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
+        + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (readOnly(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
       if (shut(s.id)) continue;
       if (found) {
         h += `<div class="tree">${found.map(row).join('')}</div>`;
@@ -979,7 +982,7 @@ function renderBar() {
     + `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'note')) : 'Notes'}</button>` : ''}</div><h1>${titleHtml}</h1></div></div>`;
   if (data) {
     const d = lastDone(), talk = data.waiting.length, mine = data.owner.by === me.email;
-    const noConsent = !data.owner.consent && (mine
+    const noConsent = !data.owner.consent && (mine && works()
       ? '<button class="quiet inline-cta" data-act="ticks">select series credentials</button>, then comment or wake it, to start one'
       : data.owner.by ? `${esc(nameOf(data.owner.by))} needs to select series credentials` : 'series needs an owner and credentials');
     const live = liveRunStatus();
@@ -995,6 +998,7 @@ function renderBar() {
       : noConsent ? `<span>${d?.error ? `<span class="bad" title="${esc(`${d.error} · ${fullWhen(d.at)}`)}">Run ${d.run} failed · ${hhmm(d.at)}</span> · ` : d ? `<span title="${esc(fullWhen(d.at))}">Last run ${hhmm(d.at)}</span> · ` : 'No run yet: '}${noConsent}</span>`
       : d?.error ? `<span class="bad" title="${esc(`${d.error} · ${fullWhen(d.at)}`)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
       : d ? `<span title="${esc(fullWhen(d.at))}">Agent idle · Last run ${hhmm(d.at)}</span>` : 'No run yet';
+    const viewing = !works() && !archived() && data.doc.status === 'open' ? '<span class="viewing" title="You view this workspace: its owners and members work in it">Viewer · read-only</span> · ' : '';
     const allW = open ? seriesWakesOf(cur.s) : [], next = allW.find(k => !k.paused), allPaused = !next && allW.length > 0;
     const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next wake ${esc(fullWhen(next.at))}"` : allPaused ? ' title="All schedules are paused"' : ''}>${ICON.alarm}${next ? `Wakes ${soon(next.at)}` : allPaused ? 'Paused' : 'No wake'}</button>` : '';
     const del = cur.w.manage && !gone() ? '<a class="del" data-act="delete" title="For those who manage the workspace: delete it, and all the server holds of it">Delete\u2026</a>' : '';
@@ -1006,7 +1010,7 @@ function renderBar() {
     if (cur.s.single && !gone()) btns += '<button class="btn top" data-act="settings">Series settings</button>';
     // One control opens and closes the side panel, where it stays, with what waits there as its badge.
     btns += `<button class="ptog ${ui.open ? 'on' : ''}" data-act="panel" title="${ui.open ? 'Close' : 'Open'} the conversation"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M10 2.5v11"/>${ui.open ? '<rect x="10" y="2.5" width="4.5" height="11" fill="currentColor" stroke="none" opacity=".35"/>' : ''}</svg>${talk ? `<span class="badge">${talk}</span>` : ''}</button>`;
-    h += `<div class="bar-acts"><div class="state">${state}</div>${skippedWakeHtml(data.wakeCheck, allW)}<div class="bar-btns">${btns}</div></div>`;
+    h += `<div class="bar-acts"><div class="state">${viewing}${state}</div>${skippedWakeHtml(data.wakeCheck, allW)}<div class="bar-btns">${btns}</div></div>`;
   }
   put($('#bar'), h);
 }
@@ -1014,7 +1018,7 @@ function renderBar() {
 function owner() {
   const r = data.owner, mine = r.by === me.email;
   return `<span class="owner" tabindex="0">${mine ? 'Your series' : r.by ? person(r.by) : 'No series owner'}<span class="about">Series owner for every instance. The owner closes instances. Their acts and answers to the agent's named asks start runs. Credentials are selected for the whole series, not this instance.${r.since ? `<br>Since ${when(r.since)}.` : ''}<br>${!r.consent ? 'No execution consent.' : r.ticked.length ? `Series credentials: ${esc(r.ticked.join(', '))}` : 'Explicit credentialless consent.'}</span></span>`
-    + (mine && !archived() ? `<button class="creds" data-act="ticks">Series credentials: ${r.consent ? credentials(r) : 'consent needed'}</button>` : '');
+    + (mine && !readOnly() ? `<button class="creds" data-act="ticks">Series credentials: ${r.consent ? credentials(r) : 'consent needed'}</button>` : '');
 }
 
 // The selected series credentials at a glance, by kind, such as "Mail · 2 folders".
@@ -1226,7 +1230,7 @@ function renderPanes() {
   const show = !!(data && !gone());
   $('#pbar').hidden = $('#pane-tools').hidden = !show;
   $('#outs').hidden = $('#steps').hidden = $('#view').hidden = !data;
-  if (!data) return put($('#ins'), `<div class="empty">${archived() ? 'Archived · read-only' : cur?.s ? (cur.s.owner === me.email ? 'No instance yet. Make one with + by the series.' : 'No instance yet.') : cur ? 'No series yet. Make one with + by the workspace.' : me.can.includes('create') ? 'No workspace yet. Make one with + by the filter.' : 'No workspace yet: an admin makes one or adds you to one.'}</div>`);
+  if (!data) return put($('#ins'), `<div class="empty">${archived() ? 'Archived · read-only' : cur?.s ? (cur.s.owner === me.email && works() ? 'No instance yet. Make one with + by the series.' : 'No instance yet.') : cur ? works() ? 'No series yet. Make one with + by the workspace.' : 'No series yet.' : me.can.includes('create') ? 'No workspace yet. Make one with + by the filter.' : 'No workspace yet: an admin makes one or adds you to one.'}</div>`);
   if (gone()) {
     $('#outs').hidden = $('#steps').hidden = $('#view').hidden = $('#pane-tools').hidden = true;
     return put($('#ins'), `<div class="empty">${esc(nameOf(gone().by))} deleted ${esc(cur.i.label)} ${when(gone().at)}. Nothing is left of it here but its place in ${esc(cur.s.single ? 'the workspace' : cur.s.name)}.</div>`);
@@ -1459,7 +1463,7 @@ function renderNeeds() {
         : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + dismissBtn(e) + '</div>').join('');
   }
   const h = waitHtml
-    + (data?.noteNotices ?? []).map(n => noteNoticeHtml(cur.s, n)).join('')
+    + (works() ? data?.noteNotices ?? [] : []).map(n => noteNoticeHtml(cur.s, n)).join('')
     + (cur?.s ? ownershipHtml(cur.w, cur.s) : '')
     + held.map(e => `<div><b>Login</b><span>${e.login === 'openrouter' ? 'Your OpenRouter key is out of credits' : `Your ${esc(e.name)} login has expired`}: ${willAutoResume(e) ? 'this instance resumes automatically once you save a new one' : 'sign in again, then comment or wake this instance to resume'}</span>${signInHtml(e.login, e.name, 'needs')}</div>`).join('');
   $('#needs').hidden = !h;
@@ -1631,7 +1635,7 @@ async function toggleAuditRun(runNum) {
 // it's in may take control of it, popped over the page with an orange border until they give it back, it closes or they go to another instance.
 function renderPlayer() {
   const sites = data?.run?.browsers ?? [], site = sites.includes(ui.site) ? ui.site : sites[0];
-  if (!data?.run?.yours.includes(site) || ui.drive !== `${cur?.i?.id}/${site}`) ui.drive = null;
+  if (!works() || !data?.run?.yours.includes(site) || ui.drive !== `${cur?.i?.id}/${site}`) ui.drive = null;
   if (ui.playerOpen && cur?.i?.id && (!site || !sites.some(s => ui.playerOpen === `${cur.i.id}/${s}`))) ui.playerOpen = null;
   const drive = !!ui.drive;
   const folded = !isPlayerOpen(site);
@@ -1641,7 +1645,7 @@ function renderPlayer() {
   // Emptied as it hides, so a browser opened again is a new view.
   put($('#player'), !site ? '' : `<div class="plh"><b>Run ${data.run.n}'s browser</b>${sites.length > 1 && !drive ? `<span class="seg">${sites.map(s => `<button class="${s === site ? 'sel' : ''}" data-act="watch" data-site="${esc(s)}">${esc(s)}</button>`).join('')}</span>` : `<span>on ${esc(site)}${drive ? ', in your control' : ''}</span>`}`
     + (drive ? '<button class="quiet" data-act="drive">Give back control</button></div>'
-      : `${data.run.yours.includes(site) ? `<button class="quiet" data-act="drive" data-site="${esc(site)}" title="Pops it over the page for you to use, in your login, while the run goes on">Take control</button>` : ''}`
+      : `${works() && data.run.yours.includes(site) ? `<button class="quiet" data-act="drive" data-site="${esc(site)}" title="Pops it over the page for you to use, in your login, while the run goes on">Take control</button>` : ''}`
         + `${steers() ? `<button class="quiet" data-act="stop-browser" data-site="${esc(site)}" title="Closes this browser session; the agent run continues">Stop browser</button>` : ''}<button class="x" data-act="player" data-site="${esc(site)}" title="${folded ? 'Open' : 'Fold'}">${folded ? '\u25B4' : '\u25BE'}</button></div>`)
     + (folded && !drive ? '' : `<iframe src="/runs/${cur.i.id}/${enc(site)}/view?${drive ? 'drive' : 'watch'}${data.run.browserIds?.[site] ? `&sid=${enc(data.run.browserIds[site])}` : ''}" title="Run ${data.run.n}'s browser on ${esc(site)}"></iframe>`));
 }
@@ -2094,8 +2098,9 @@ function conversationHtml() {
   if (open && mine) h += `<div class="compose">${liveFoot}${draft.on ? `<div class="compose-on"><h3>Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}</h3><button class="quiet" data-act="clear-on" title="Comment on the instance instead">\u00d7</button></div>` : ''}`
     + (!data.starts ? '<div class="sub">Save series credentials to start runs</div>' : '')
     + `<textarea id="newcomment" rows="1" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'Message the agent…'}"></textarea><input type="file" id="newfiles" class="sr-file" aria-label="Attach files" tabindex="-1" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button><label class="attach-btn" for="newfiles" tabindex="0" role="button" aria-label="Attach files" title="Attach files">${ICON.clip}<span class="attach-cnt"></span></label>${data.starts ? `<label class="stage-quiet" title="Applies to comments and replies. A run already in progress still receives them."><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Don’t start a run</label>` : ''}</div></div>`;
+  else if (data.doc.status === 'open' && !works() && !archived()) h += `<div class="compose view-only">${liveFoot}<div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. ` : ''}You view this workspace: only its owners and members leave feedback.</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Read Series Notes</button></div></div>`;
   else if (open) h += `<div class="compose view-only">${liveFoot}<div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. View-only here — leave feedback or requests in Series Notes.` : 'No series owner selected. Leave feedback or requests in Series Notes.'}</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Open Series Notes</button></div></div>`;
-  if (data.doc.status === 'closed' && !archived() && steers()) h += '<div class="compose"><div><button class="btn" data-act="outcome">Record outcome</button></div></div>';
+  if (data.doc.status === 'closed' && !readOnly() && steers()) h += '<div class="compose"><div><button class="btn" data-act="outcome">Record outcome</button></div></div>';
   return h;
 }
 
@@ -2155,7 +2160,7 @@ function renderCard() {
   if (item.file) h += `${canPreview(item.file) ? `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button>` : ''}<a class="btn" href="${fileUrl(item.file)}">Download</a>`;
   if (canExec() && !wide) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">Upload…</button>`;
   if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
-  if (data.doc.status === 'closed' && !archived() && steers()) h += `<button class="btn" data-act="outcome" data-item="${esc(item.id)}">Outcome\u2026</button>`;
+  if (data.doc.status === 'closed' && !readOnly() && steers()) h += `<button class="btn" data-act="outcome" data-item="${esc(item.id)}">Outcome\u2026</button>`;
   h += `<button class="btn primary" data-act="uncard" style="margin-left:auto">Close</button></div>`;
   const cardChanged = drawn.get(card) !== h;
   put(card, h);
@@ -2440,6 +2445,13 @@ function renderPv() {
     for (const el of d.querySelectorAll('.pvb input, .pvb textarea, .pvb select')) el.disabled = true;
     for (const el of d.querySelectorAll('.pvb button:not([data-act=archive-series]):not([data-act=archive-workspace])')) el.remove();
   }
+  // A viewer reads a series' settings and its wakes, and changes neither.
+  const viewed = ['series', 'wakes'].includes(pv.settings?.kind) && tree.find(w => w.series.some(s => s.id === (pv.settings.seriesId ?? pv.settings.id)));
+  if (viewed && !works(viewed)) {
+    d.querySelector('.pvb').insertAdjacentHTML('afterbegin', '<div class="sub">Viewer · read-only</div>');
+    for (const el of d.querySelectorAll('.pvb input, .pvb textarea, .pvb select')) el.disabled = true;
+    for (const el of d.querySelectorAll('.pvb button:not([data-act=manage-wakes])')) el.remove();
+  }
   mvSay();
   if (!d.open) d.showModal();
   if ((pv.att ?? pv).pdf) watchPages(d, pv.att ?? pv);
@@ -2509,7 +2521,7 @@ async function openNotes(id) {
 }
 
 function notesHtml({ id, w, s, list }) {
-  const shut = archived(w, s);
+  const shut = readOnly(w, s);
   const by = e => e.by === 'agent' ? e.see ? agentOf(e) : 'Agent' : person(e.by);
   const body = n => {
     const authorS = n.see?.inst && w.series.find(x => x.instances.some(i => i.id === n.see.inst));
@@ -2636,7 +2648,7 @@ function wakesHtml(cfg) {
   const openInsts = s.instances.filter(i => i.status === 'open');
   if (!pv.wakeDraft) pv.wakeDraft = defaultWakeDraft(s, cfg.instId);
   const d = pv.wakeDraft;
-  const banner = owns
+  const banner = !works(w) ? '' : owns
     ? (s.consent?.autonomous
       ? '<span>Runs automatically when due under your current series credentials.</span>'
       : `<span>${s.consent ? 'Autonomous runs are off — schedules wait as requests until enabled in Series settings.' : 'Waiting for owner consent in Series settings — select credentials and enable autonomous runs.'}</span><button class="quiet" data-act="settings">Series settings</button>`)
@@ -2731,13 +2743,13 @@ function wakesHtml(cfg) {
       + `<div class="wake-field"><span class="sub">Message</span><input type="text" class="wtext" maxlength="500" placeholder="Message for the run (optional)" value="${esc(d.text)}"></div>`
       + `<div class="row2"><button class="btn primary" data-act="wake-save">${d.id ? 'Save changes' : 'Add schedule'}</button>${d.id ? '<button class="btn" data-act="wake-edit-cancel">Cancel</button>' : ''}</div>`
       + `</div>`;
-  return `<div class="wake-banner">${banner}</div>${cards}${form}`;
+  return `${banner && `<div class="wake-banner">${banner}</div>`}${cards}${works(w) ? form : ''}`;
 }
 
 // What this workspace's agents read, and which other workspaces' agents read it, as each one's owners let them, choosing among the
 // workspaces they see; the owners of either side take a link off.
 function readingHtml(s) {
-  const others = tree.filter(w => w.id !== s.id && !w.archived && !s.readers.some(r => r.id === w.id));
+  const others = tree.filter(w => w.id !== s.id && !readOnly(w, null) && !s.readers.some(r => r.id === w.id));
   const link = (name, source, reader) => `<div class="lsub"><span>${esc(name)}</span>${s.manage ? `<button class="quiet" data-act="reader-drop" data-source="${source}" data-reader="${reader}">Take off</button>` : ''}</div>`;
   return `<h3>Reading</h3><div class="sub">Agents here read every series of this workspace${s.reads.length ? ', and those of the workspaces below, whose owners let them' : ''}. They write only here, and everyone here sees what they read.</div>`
     + s.reads.map(r => link(r.name, r.id, s.id)).join('')
@@ -2752,7 +2764,7 @@ const proposalText = p => p.kind === 'merge' ? `to merge ${esc(p.from)} into ${e
 // Merging this workspace into another you see, or moving one of its series there, once a manager of that one accepts within a week;
 // or the proposal open, which its proposer's side withdraws.
 function moveHtml(s) {
-  const p = s.proposal, others = tree.filter(w => w.id !== s.id && !w.archived);
+  const p = s.proposal, others = tree.filter(w => w.id !== s.id && !readOnly(w, null));
   if (p) return `<h3>Merge or move</h3><div class="sub">${person(p.by)} proposed ${when(p.at)} ${proposalText(p)}, for its owners to accept within a week.</div>`
     + (p.id === s.id ? `<div class="row2"><button class="btn" data-act="proposal-drop" data-id="${p.id}">Withdraw</button></div>` : '');
   return !others.length ? '' : '<h3>Merge or move</h3><div class="sub">All of it, or one series, into another workspace you see, once one of its owners accepts.</div>'
@@ -2775,17 +2787,32 @@ const agentsHtml = (s, sub, edit) => `<h3>AGENTS.md</h3><div class="sub">${sub}<
   + (edit ? `<textarea id="agents" rows="8" placeholder="Such as: Fiscal months end on the last Saturday.">${esc(s.agents)}</textarea><div><button class="btn" data-act="save-agents">Save AGENTS.md</button></div>`
     : `<div class="sub">${s.agents ? esc(s.agents) : 'None yet.'}</div>`);
 
-// A workspace's people, each an email or an Entra group's id: owners manage who is in it, and owners and members see and work in all
-// of it. Owners come first, then members, the first five shown until Show all; each row's two buttons are of one width, on one line.
+// A workspace's people, each an email or an Entra group's id: owners manage who is in it, owners and members see and work in all of
+// it, and viewers see all of it. Owners come first, then members, then viewers, the first five shown until Show all. Each has one role.
 const PEOPLE_SHOWN = 5;
+const ROLES = { owner: 'Owner', member: 'Member', viewer: 'Viewer' }, NEW_ROLE = 'viewer';
+const roleOptions = as => Object.entries(ROLES).map(([k, name]) => `<option value="${k}"${k === as ? ' selected' : ''}>${name}</option>`).join('');
+const peopleOf = w => [...w.owners.map(p => [p, 'owner']), ...w.members.map(p => [p, 'member']), ...(w.viewers ?? []).map(p => [p, 'viewer'])];
+// One change to a workspace's people, which the server makes to them as they are now, not as the dialog last saw them.
+async function changePeople(id, change) {
+  const all = pv?.peopleAll || 'add' in change;
+  await api(`/api/workspaces/${id}`, { method: 'PUT', body: JSON.stringify(change) });
+  me = await api('/me');
+  await refresh();
+  openWorkspaceSettings(id);
+  if (!pv) return;
+  // Whom you added or changed shows, though past the first five.
+  if (all) { pv.peopleAll = true; renderPv(); }
+  saved();
+}
 function peopleHtml(s) {
-  const row = ([p, owner], k) => `<tr${k >= PEOPLE_SHOWN ? ' class="more"' : ''}><td>${person(p)}${p.includes('@') ? '' : ' · group'}</td><td>${owner ? 'Owner' : 'Member'}</td>`
-    + (s.manage ? `<td><div class="pacts"><button class="btn" data-act="wrole" data-p="${esc(p)}">${owner ? 'Make member' : 'Make owner'}</button><button class="btn danger" data-act="wremove" data-p="${esc(p)}">Remove</button></div></td>` : '') + '</tr>';
-  const people = [...s.owners.map(p => [p, true]), ...s.members.map(p => [p, false])], all = pv.peopleAll || s.archived;
-  return `<h3>People</h3><div class="sub">Owners and members see and work in everything here, and its agents read across it. Owners manage who is in it.${people.length ? '' : ' No one is in it yet, so only admins see it.'}</div>`
+  const row = ([p, as], k) => `<tr${k >= PEOPLE_SHOWN ? ' class="more"' : ''}><td>${person(p)}${p.includes('@') ? '' : ' · group'}</td>`
+    + (s.manage ? `<td><div class="pacts"><select data-role="${as}" data-p="${esc(p)}" aria-label="Role of ${esc(nameOf(p))}">${roleOptions(as)}</select><button class="btn danger" data-act="wremove" data-p="${esc(p)}">Remove</button></div></td>` : `<td>${ROLES[as]}</td>`) + '</tr>';
+  const people = peopleOf(s), all = pv.peopleAll || s.archived;
+  return `<h3>People</h3><div class="sub">Owners and members see and work in everything here, and its agents read across it. Viewers see it all and change nothing. Owners manage who is in it.${people.length ? '' : ' No one is in it yet, so only admins see it.'}</div>`
     + `<table class="ut people${s.manage ? ' manage' : ''}${all ? '' : ' folded'}">${people.map(row).join('')}</table>`
     + (people.length > PEOPLE_SHOWN ? `<button class="quiet closed" data-act="people-all">${all ? `${ICON.up}Show fewer` : `${ICON.down}Show all`}<span class="tally">${people.length}</span></button>` : '')
-    + (s.manage ? `<div class="row2"><input type="text" id="wperson" list="known" autocomplete="off" placeholder="A name or email, or an Entra group's id, as Finance HK <id>" style="flex:1"><datalist id="known">${Object.entries(me.names).map(([id, n]) => `<option value="${esc(`${n} <${id}>`)}">`).join('')}</datalist><button class="btn primary" data-act="wadd">Add</button></div>` : '');
+    + (s.manage ? `<div class="row2"><input type="text" id="wperson" list="known" autocomplete="off" placeholder="A name or email, or an Entra group's id, as Finance HK <id>" style="flex:1"><datalist id="known">${Object.entries(me.names).map(([id, n]) => `<option value="${esc(`${n} <${id}>`)}">`).join('')}</datalist><select id="wrole" aria-label="Role to add them with">${roleOptions(NEW_ROLE)}</select><button class="btn primary" data-act="wadd">Add</button></div>` : '');
 }
 
 // A datetime-local input's value, in the browser's time zone.
@@ -2811,7 +2838,7 @@ async function openSeriesSettings(reuseLogins = false, id = cur?.s?.id) {
   const live = resolveSeries();
   if (!live) return closePv();
   const { w, s } = live;
-  pv = { title: 'Series settings', settings: { ...s, kind: 'series', wsArchived: w?.archived, wsManage: w?.manage, logins, cost: s.instances.reduce((t, i) => t + i.cost, 0), estimated: s.instances.some(i => i.estimated), closed: s.instances.filter(i => i.status === 'closed').length } };
+  pv = { title: 'Series settings', settings: { ...s, kind: 'series', wsArchived: w?.archived, wsManage: w?.manage, wsWork: w?.work, logins, cost: s.instances.reduce((t, i) => t + i.cost, 0), estimated: s.instances.some(i => i.estimated), closed: s.instances.filter(i => i.status === 'closed').length } };
   renderPv();
 }
 
@@ -2876,7 +2903,7 @@ function websiteHelpers(s) {
     const handle = w.handle ?? n, l = loginForSite(n, w), siteCatalog = w.catalogSite ?? l?.site ?? handle;
     const handleOccupied = !l && Boolean(mine(`web:${handle}`));
     const gs = grantsForSite(handle, l, siteCatalog);
-    const free = tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id));
+    const free = tree.filter(x => !readOnly(x, null) && !gs.some(g => g.workspace === x.id));
     const key = `web:${n}`;
     const archived = w.status === 'archived';
     const host = w.url ? (() => { try { return new URL(w.url).hostname; } catch { return w.url; } })() : 'archived';
@@ -3012,7 +3039,7 @@ function loginsHtml(s) {
     if (shown(c.login.id)) h += (c.login.offers ?? []).map(o => {
       const on = l?.offers?.some(x => x.id === o.id), path = svcOfferLabel(c, o);
       const gs = c.approval && on ? s.grants.filter(g => g.kind === 'service' && g.person === me.email && g.site === o.id && ['pending', 'approved'].includes(g.state)) : [];
-      const free = c.approval && on ? tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id)) : [];
+      const free = c.approval && on ? tree.filter(x => !readOnly(x, null) && !gs.some(g => g.workspace === x.id)) : [];
       return `<div class="lsub" data-offer="${esc(o.id)}" title="${esc(o.name)}"><span>${o.label ? `<b>${esc(o.label)}</b> <span class="sub">${esc(path)}</span>` : esc(path)}</span>`
         + (on ? `<button class="quiet" data-act="unoffer" data-login="${esc(c.login.id)}" data-id="${esc(o.id)}">Disconnect</button>` : `<button class="btn primary" data-act="service-connect" data-id="${esc(c.login.id)}" data-offer="${esc(o.id)}">Connect</button>`) + '</div>'
         + gs.map(g => grantRowHtml(g)).join('')
@@ -3147,7 +3174,7 @@ const OLD_QUESTION_MS = 7 * 86400e3;
 function waitingCounts() {
   let work = expired.length, admin = 0, fyi = 0;
   for (const w of tree) {
-    if (w.archived) continue;
+    if (readOnly(w, null)) continue;
     if (w.manage && w.proposal?.into === w.id) admin++;
     if (w.manage) for (const g of w.grants) if (g.state === 'pending') admin++;
     for (const s of w.series) {
@@ -3180,7 +3207,7 @@ function waiting() {
       + `<span class="wt-acts"><button class="btn" data-act="accept" data-id="${p.id}">Accept…</button> <button class="btn" data-act="proposal-drop" data-id="${p.id}">Decline</button></span></div>`);
   }
   const openNotices = [], settledNotices = [];
-  for (const w of tree.filter(w => !w.archived)) for (const s of w.series.filter(s => !s.archived)) {
+  for (const w of tree.filter(w => !readOnly(w, null))) for (const s of w.series.filter(s => !s.archived)) {
     for (const n of s.noteNotices ?? []) (n.kind === 'settled' ? settledNotices : openNotices).push(noteNoticeHtml(s, n));
     if (w.manage && s.ownerUnavailable) admin.push(ownershipHtml(w, s, sAct(s) || s.since));
     for (const i of s.instances) {
@@ -3711,7 +3738,7 @@ async function onAct(act, el) {
   }
   if (act === 'ask-dismiss-old') {
     const nowMs = Date.now(), pairs = [];
-    for (const w of tree) if (!w.archived) for (const s of w.series) if (!s.archived && s.owner === me.email) {
+    for (const w of tree) if (!readOnly(w, null)) for (const s of w.series) if (!s.archived && s.owner === me.email) {
       for (const i of s.instances) if (i.status === 'open') {
         for (const a of i.asks) {
           if (a.who === me.email && a.kind === 'question' && Number.isInteger(a.seq) && a.seq > 0 && a.at && (nowMs - Date.parse(a.at)) >= OLD_QUESTION_MS) {
@@ -3909,18 +3936,18 @@ async function onAct(act, el) {
   }
   if (act === 'workspace-settings') openWorkspaceSettings();
   if (act === 'signout') { const { next } = await api('/auth/logout', { method: 'POST' }); drafts.clear(); sessionStorage.clear(); location.href = next; }
-  if (act === 'wadd' || act === 'wremove' || act === 'wrole') {
+  if (act === 'wadd' || act === 'wremove') {
     // An addition is an email or an Entra group's id, alone or as a suggestion shows it, NAME <ID>, where NAME labels a group.
     const [, label, inside] = act === 'wadd' && /^(.*?)\s*<(.+)>$/.exec($('#wperson').value.trim()) || [];
     const s = pv?.settings?.kind === 'workspace' ? pv.settings : null, p = act === 'wadd' ? (inside ?? $('#wperson').value).trim().toLowerCase() : el.dataset.p;
     if (!p || !s || !tree.some(w => w.id === s.id)) { if (s && !tree.some(w => w.id === s.id)) closePv(); return; }
-    // The one change, which the server makes to the people as they are now, not as this dialog last saw them.
-    const change = act === 'wremove' ? { remove: p } : { add: p, as: s.owners.includes(p) === (act === 'wadd') ? 'owner' : 'member' };
-    await api(`/api/workspaces/${s.id}`, { method: 'PUT', body: JSON.stringify({ ...change, ...(label && !p.includes('@') && { groups: { [p]: label } }) }) });
-    me = await api('/me');
-    await refresh();
-    openWorkspaceSettings(s.id);
-    saved();
+    if (act === 'wremove') await changePeople(s.id, { remove: p });
+    else {
+      // Someone here already keeps their role, as the server says (new), since the role offered first would quietly lower an owner; a
+      // group here already takes the label given.
+      const groups = label && !p.includes('@') && { groups: { [p]: label } }, here = peopleOf(tree.find(w => w.id === s.id)).some(([who]) => who === p);
+      await changePeople(s.id, here && groups ? groups : { add: p, as: $('#wrole').value, new: true, ...groups });
+    }
   }
   if (act === 'archive-series' || act === 'archive-workspace') {
     const isSeries = act === 'archive-series', x = isSeries ? (pv?.settings?.kind === 'series' ? pv.settings : cur.s) : (pv?.settings?.kind === 'workspace' ? pv.settings : cur.w);
@@ -4119,9 +4146,13 @@ async function onAct(act, el) {
     if (pv !== before || location.hash !== at) return;
     const html = `<ul>${p.series.map(x => `<li>${esc(x.from)} \u2192 ${esc(x.to)}${x.since ? ', made since it was proposed' : ''}</li>`).join('')}</ul>`
       + (p.agents ? `<h3>Its AGENTS.md, added to ${esc(p.to)}'s</h3><pre class="agents">${esc(p.agents)}</pre>` : '')
-      + p.people.map(x => `<div class="row2"><select data-p="${esc(x)}"><option value="members">Member</option><option value="owners">Owner</option>${merge ? '' : '<option value="">Not added</option>'}</select> ${person(x)}</div>`).join('');
-    const text = merge ? "Its series come here, its people join as members, and its AGENTS.md is added to this one's. Series execution consent is cleared; each owner must explicitly select credentials again here."
-      : `It comes here with execution consent cleared. Its owner must explicitly select credentials here before any run.${p.people.length ? ` Its owner must also be able to see ${p.to}.` : ''}`;
+      + p.people.map(x => {
+        const views = tree.find(w => w.id === p.into)?.viewers?.includes(x);
+        return `<div class="row2"><select data-p="${esc(x)}"><option value="members">Member</option><option value="owners">Owner</option>${merge ? '' : `<option value=""${views ? ' selected' : ''}>${views ? 'Stays a viewer' : 'Not added'}</option>`}</select> ${person(x)}${views ? ' <span class="sub">a viewer here now</span>' : ''}</div>`;
+      }).join('')
+      + (p.viewers?.length ? `<div class="sub">Joining as viewers: ${p.viewers.map(person).join(', ')}</div>` : '');
+    const text = merge ? "Its series come here, its people join as members, its viewers as viewers, and its AGENTS.md is added to this one's. Series execution consent is cleared; each owner must explicitly select credentials again here."
+      : `It comes here with execution consent cleared. Its owner must explicitly select credentials here before any run.${p.people.length ? ` Its owner must also be able to work in ${p.to}.` : ''}`;
     if (await ask({
       title: merge ? `Merge ${p.from} into ${p.to}` : `Move ${p.series[0].from} to ${p.to}`, text, html, ok: 'Accept',
       act: () => {
@@ -4845,6 +4876,18 @@ document.addEventListener('change', async ev => {
   }
   if (group) group.querySelector('.tickall').checked = [...group.querySelectorAll('input.tick')].every(k => k.checked);
   if (el.matches('#mvwhat, #mvto')) return mvSay();
+  if (el.matches('#pv select[data-role]')) {
+    el.disabled = true;
+    try {
+      await changePeople(own.settings.id, { add: el.dataset.p, as: el.value });
+    } catch (e) {
+      // Refused, as for a series' owner, who hands it on first: the list says what they still are.
+      el.value = el.dataset.role;
+      el.disabled = false;
+      toast(e.message);
+    }
+    return;
+  }
   if (el.matches('.wtarget, .wmonthly-kind') && pv?.settings?.kind === 'wakes') { syncWakeDraftFromDom(); return renderPv(); }
   if (!['sname', 'wname', 'oruse'].includes(el.id)) return;
   if (el.disabled || el.hasAttribute('aria-busy')) return;

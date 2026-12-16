@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError, type Entry, type Instance } from './store.ts';
-import { canSee, changes, fileView, key, readJson, readView, replaceFile, rfDir, touchView, tree, treeView, type Tree } from './system.ts';
+import { canWork, changes, fileView, key, readJson, readView, replaceFile, rfDir, touchView, tree, treeView, type Tree } from './system.ts';
 import { asPerson, usersView, type User } from './auth.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent, type SeriesSettings } from './series.ts';
 import { seriesDir } from './store.ts';
@@ -183,8 +183,8 @@ export function ownerOf(inst: Instance | string, t?: Tree, settings?: SeriesSett
 
 export function authority(inst: Instance | string): Authority {
   const t = treeView(), r = ownerOf(inst, t), p = asPerson(r.by);
-  if (!p || !canSee(p, t.workspaces[r.workspace]))
-    throw new HttpError(403, 'the series owner must be enabled and able to see its workspace');
+  if (!p || !canWork(p, t.workspaces[r.workspace]))
+    throw new HttpError(403, 'the series owner must be enabled and an owner or member of its workspace');
   if (!r.consent || r.consent.by !== r.by || r.consent.workspace !== r.workspace)
     throw new HttpError(403, 'the series owner must explicitly select credentials for ALL instances, including an empty selection');
   return { version: 1, owner: r.by, epoch: r.epoch, workspace: r.workspace, logins: [...r.logins], autonomous: r.consent.autonomous };
@@ -192,7 +192,7 @@ export function authority(inst: Instance | string): Authority {
 
 export function sameAuthority(inst: Instance | string, lease: Authority, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): boolean {
   const tr = t ?? treeView(), r = ownerOf(inst, tr, settings), p = us ? (us[r.by] ? asPerson(r.by, us[r.by]) : null) : asPerson(r.by);
-  return !!p && canSee(p, tr.workspaces[r.workspace])
+  return !!p && canWork(p, tr.workspaces[r.workspace])
     && lease.version === 1 && lease.owner === r.by && lease.epoch === r.epoch && lease.workspace === r.workspace
     && !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace
     && lease.logins.every(l => r.logins.includes(l));
@@ -251,10 +251,10 @@ changes.on('change', (id: string) => {
         if (!o.startsWith('web:')) return true;
         return grants.some(g => g.state === 'approved' && g.site === o.slice(4) && g.person === s.owner && g.workspace === meta.workspace && grantMatchesLogin(g, login));
       });
-      const visible = !!p && canSee(p, t.workspaces[meta.workspace]) && s.consent.workspace === meta.workspace;
-      if (visible && ticks.length === s.consent.logins.length) continue;
+      const works = !!p && canWork(p, t.workspaces[meta.workspace]) && s.consent.workspace === meta.workspace;
+      if (works && ticks.length === s.consent.logins.length) continue;
       const { consent, ...rest } = s;
-      saveSeriesSettings(seriesDir(sid), { ...rest, ...(visible && { consent: { ...consent, logins: ticks } }), epoch: s.epoch + 1, since: new Date().toISOString() });
+      saveSeriesSettings(seriesDir(sid), { ...rest, ...(works && { consent: { ...consent, logins: ticks } }), epoch: s.epoch + 1, since: new Date().toISOString() });
     }
   } finally { checkingConsent = false; }
 });

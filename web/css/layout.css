@@ -175,11 +175,11 @@ button.twisty:hover { background: var(--rule); color: var(--ink); }
 .ut td, .ut th { border-top: 1px solid var(--rule); padding: 6px 6px 6px 0; text-align: left; vertical-align: top; }
 .ut th { font-weight: 500; color: var(--ink-3); }
 .ut select { max-width: 100px; }
-/* A workspace's people: the name takes what the role and the two buttons, of one width, leave; past five, Show all. */
+/* A workspace's people: the name takes what the role and Remove, of one width, leave; past five, Show all. */
 .ut.people td:not(:first-child) { width: 1%; white-space: nowrap; }
 .ut.people.folded tr.more { display: none; }
 .pacts { display: inline-grid; grid-template-columns: 1fr 1fr; gap: 6px; width: max-content; }
-.pacts .btn { width: 100%; min-width: 9.2em; text-align: center; }
+.pacts :is(.btn, select) { width: 100%; min-width: 7em; max-width: none; text-align: center; }
 /* Merge or move: what, an arrow, and where, side by side, the arrow level with the fields however tall a theme makes them, and on
    a phone one over the other, the arrow turned down. */
 .mv { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 4px 10px; }

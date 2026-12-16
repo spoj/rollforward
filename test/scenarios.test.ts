@@ -1285,7 +1285,17 @@ test("someone watching a run's browser live is cut off once they may no longer s
     await until('the live view', () => got.startsWith('HTTP/1.1 101'));
     await new Promise(r => setTimeout(r, 500));
     assert.equal(closed, false, 'it lasts while bob may watch');
-    assert.equal((await call('PUT', `/api/workspaces/${ws}`, { members: [] })).status, 200);
+    assert.equal((await call('PUT', `/api/workspaces/${ws}`, { members: [], viewers: [BOB] })).status, 200);
+    await new Promise(r => setTimeout(r, 500));
+    assert.equal(closed, false, 'a viewer watches too');
+    const drive = await new Promise<string>(done => {
+      let said = '';
+      connect(Number(new URL(base).port), '127.0.0.1').on('data', d => { said += d; }).on('close', () => done(said))
+        .write(`GET /runs/${id}/watched/view/drive HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: websocket\r\ncookie: ${bob}\r\norigin: ${base}\r\n\r\n`);
+    });
+    assert.match(drive, /^HTTP\/1.1 404/, 'but takes no control');
+    assert.equal((await call('POST', `/runs/${id}/watched/close`, {}, bob)).status, 403, 'nor stops it');
+    assert.equal((await call('PUT', `/api/workspaces/${ws}`, { viewers: [] })).status, 200);
     await until('the live view cut', () => closed);
   } finally {
     await call('POST', `/api/instances/${id}/interrupt`);
