@@ -3159,7 +3159,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     const who = typeof to === 'string' ? to.toLowerCase() : undefined, p = who && asPerson(who);
     if (who && !(p && canWork(p, t.workspaces[t.series[inst.seriesId].workspace])))
-      throw new HttpError(400, `${to} can't see this instance, or only views it; ask its series owner, ${ownerOf(inst).by}, or someone in its workspace`);
+      throw new HttpError(400, `${to} ${p && canSee(p, t.workspaces[t.series[inst.seriesId].workspace]) ? 'only views' : "can't see"} this instance; ask its series owner, ${ownerOf(inst).by}, or someone in its workspace`);
     if (execpolicy !== undefined) {
       throw new HttpError(400, 'structured execpolicy scopes are no longer used; propose actions in plain language');
     }

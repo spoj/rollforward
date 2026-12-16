@@ -7,7 +7,7 @@ import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpErro
 import { pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, prune, type Snapshot } from './indexes.ts';
-import { act, canWork, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
+import { act, canSee, canWork, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
 import { asPerson, can, usersView, type Me, type User } from './auth.ts';
 import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, type Browsers } from './browsers.ts';
 import { catalogSitesView, getCatalogSite } from './websites.ts';
@@ -1899,7 +1899,7 @@ export function fire() {
       if (wake.request && !wake.inst && wake.from.includes('@') && !(setter && canWork(setter, ws))) {
         delete w.pending[id];
         changed = true;
-        console.log(`a wake ${wake.from} set went unfired, as they can no longer work in ${ws.name}`);
+        console.log(`a wake ${wake.from} set went unfired, as they can ${setter && canSee(setter, ws) ? 'now only view' : 'no longer see'} ${ws.name}`);
         continue;
       }
       const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
