@@ -16,7 +16,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, capabilityListing, checkConfig, cli, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, bypassing, canManage, canSee, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, bypassing, canManage, canSee, canWork, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, connectService, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { checkLogins } from './entra.ts';
@@ -250,6 +250,12 @@ function mustSee(me: Me, w: Workspace | undefined): Workspace {
   return w;
 }
 
+function mustWork(me: Me, w: Workspace | undefined): Workspace {
+  const seen = mustSee(me, w);
+  if (!canWork(me, seen)) throw new HttpError(403, `you view ${seen.name}: only its owners and members change anything in it`);
+  return seen;
+}
+
 function mustKeepNotes(sid: string, s = tree().series[sid]) {
   if (s.single && instances(sid).some(i => i.doc.status === 'deleted')) throw new HttpError(409, `${s.name} was deleted`);
 }
@@ -259,7 +265,7 @@ function mustUnarchived(by: string, sid: string, effective: Me, isRun = false) {
   const fresh = isRun && effective ? effective : asPerson(by);
   const who = fresh ? (effective && !isRun ? { ...fresh, groups: fresh.groups.filter(g => effective.groups.includes(g)) } : fresh) : null;
   if (!who) throw new HttpError(401, 'sign in');
-  if (!isRun) mustSee(who, ws);
+  if (!isRun) mustWork(who, ws);
   if (shut) throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
   return { ws, who, now };
 }
@@ -270,7 +276,7 @@ async function closeUnlent() {
   for (const [sid, s] of Object.entries(t.series)) {
     const settings = seriesSettings(seriesDir(sid)), p = settings.owner && asPerson(settings.owner);
     if (!settings.consent) retiring.push(retireSeries(sid));
-    else if (!p || !canSee(p, t.workspaces[s.workspace])) {
+    else if (!p || !canWork(p, t.workspaces[s.workspace])) {
       const { consent, ...rest } = settings;
       retiring.push(changeAuthority(sid, { ...rest, epoch: settings.epoch + 1, since: new Date().toISOString() }));
     }
@@ -298,11 +304,11 @@ const runState = (inst: Instance, mine: Active | undefined, by: string) => {
   };
 };
 
-// A run's browser on a website, for whoever sees its instance to watch, if they may use the website: the run's browsers, and its
-// session on the browser service.
-function watched(me: Me, id: string, site: string): { browsers: Browsers; id: string } {
+// A run's browser on a website, for whoever sees its instance to watch, its viewers too, or for who works there to take control of,
+// as only its login's person may (browsers.ts): the run's browsers, and its session on the browser service.
+function watched(me: Me, id: string, site: string, how = 'watch'): { browsers: Browsers; id: string } {
   const t = tree(), inst = instance(id), a = active.get(inst.id);
-  mustSee(me, t.workspaces[t.series[inst.seriesId].workspace]);
+  (how === 'watch' ? mustSee : mustWork)(me, t.workspaces[t.series[inst.seriesId].workspace]);
   const b = a?.browsers?.watchable().get(site);
   if (!b) throw new HttpError(404, `no browser of a run on ${site} for you to watch`);
   return { browsers: a!.browsers!, id: b };
@@ -327,14 +333,14 @@ const requestLabel = (r: Request) => r.target ? labels(r.series).find(l => l.id 
 function hidden(t: Tree, us: Record<string, User>): string[] {
   return Object.entries(t.series).flatMap(([sid, s]) => {
     const by = seriesSettings(seriesDir(sid)).owner, p = by && asPerson(by, us[by]);
-    return by && (!p || !canSee(p, t.workspaces[s.workspace])) ? [`${named(t, sid)}, owned by ${us[by]?.name ? `${us[by].name} <${by}>` : by}`] : [];
+    return by && (!p || !canWork(p, t.workspaces[s.workspace])) ? [`${named(t, sid)}, owned by ${us[by]?.name ? `${us[by].name} <${by}>` : by}`] : [];
   });
 }
 
 
 function guard(before: string[], after: string[], force: unknown) {
   const lost = after.filter(x => !before.includes(x));
-  if (lost.length && !force) throw new HttpError(409, `this would hide series from their owners, so their runs couldn't use their logins: ${lost.join('; ')}. Transfer their ownership to someone who stays first`);
+  if (lost.length && !force) throw new HttpError(409, `this would hide series from their owners or leave them only viewing, so their runs couldn't use their logins: ${lost.join('; ')}. Transfer their ownership to someone who stays first`);
 }
 
 // The cached sidebar projection also depends on series authority, including consent additions that keep the same epoch.
@@ -512,10 +518,10 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
       const periods = instancesOf(sid), discussion = seriesConversation(sid, periods, epoch);
       const { scheduleRevision } = seriesOwnerSchedules(sid, s.name, w8, periods);
       return {
-        id: sid, name: s.name, stakes: s.stakes ?? 'standard', archived: !!s.archived, single: !!s.single, owner: owner ?? null, ownerUnavailable: !person || !canSee(person, w), epoch, since, consent: consent ?? null,
+        id: sid, name: s.name, stakes: s.stakes ?? 'standard', archived: !!s.archived, single: !!s.single, owner: owner ?? null, ownerUnavailable: !person || !canWork(person, w), epoch, since, consent: consent ?? null,
         scheduleRevision,
         wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: discussion.notes.filter(n => !n.anchor).length,
-        noteNotices: s.archived || w.archived ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
+        noteNotices: s.archived || w.archived || !canWork(me, w) ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
         requests: (grouped(w8).requestsBySeries.get(sid) ?? []).map(([id, r]) => ({
           id, ...r, label: requestLabel(r), who: asked(r),
         })),
@@ -525,7 +531,7 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
 
     const mine = w.owners.includes(me.email) || series.some(s => s.owner === me.email || instancesOf(s.id).some(i => bypassing() ? i.log.some(e => isPerson(e) && e.by === me.email) : i.actedPeople.has(me.email)));
     return {
-      id, name: w.name, archived: !!w.archived, owners: w.owners, members: w.members, manage: canManage(me, w), agents: fileView(agentsFile(id), () => text(agentsFile(id)), 'agents/*.md'), mine,
+      id, name: w.name, archived: !!w.archived, owners: w.owners, members: w.members, viewers: w.viewers ?? [], manage: canManage(me, w), work: canWork(me, w), agents: fileView(agentsFile(id), () => text(agentsFile(id)), 'agents/*.md'), mine,
       proposal: open.find(p => p.id === id || p.into === id) ?? null, moved: (w.moved ?? []).filter(m => fresh(m.at)),
       // The workspaces its agents read, and those whose agents read it, as each one's managers let them.
       reads: reads(t, id).map(o => ({ id: o, name: t.workspaces[o].name })), readers: (w.readers ?? []).map(o => ({ id: o, name: t.workspaces[o].name })),
@@ -1770,13 +1776,17 @@ const json = async (req: IncomingMessage) => {
   bodies.set(req, parsed);
   return parsed;
 };
-const people = (w: { owners?: unknown; members?: unknown }) => {
-  const [owners, members] = [w.owners, w.members].map(list => {
-    if (Array.isArray(list) && list.length > 500) throw new HttpError(400, 'a workspace has at most 500 owners and 500 members');
-    if (!isPeople(list)) throw new HttpError(400, `owners and members are lists of emails and Entra group ids: ${JSON.stringify(list)}`);
+// Each of a workspace's people is in one of its lists, the strongest they were given.
+const ROLE_LISTS = { owner: 'owners', member: 'members', viewer: 'viewers' } as const;
+const isRole = (as: unknown): as is keyof typeof ROLE_LISTS => typeof as === 'string' && Object.hasOwn(ROLE_LISTS, as);
+const MAX_PEOPLE = 500, TOO_MANY = `a workspace has at most ${MAX_PEOPLE} owners, ${MAX_PEOPLE} members and ${MAX_PEOPLE} viewers`;
+const people = (w: { owners?: unknown; members?: unknown; viewers?: unknown }) => {
+  const [owners, members, viewers] = [w.owners, w.members, w.viewers ?? []].map(list => {
+    if (Array.isArray(list) && list.length > MAX_PEOPLE) throw new HttpError(400, TOO_MANY);
+    if (!isPeople(list)) throw new HttpError(400, `owners, members and viewers are lists of emails and Entra group ids: ${JSON.stringify(list)}`);
     return [...new Set(list.map(p => p.toLowerCase()))];
   });
-  return [owners, members.filter(p => !owners.includes(p))];
+  return { owners, members: members.filter(p => !owners.includes(p)), viewers: viewers.filter(p => !owners.includes(p) && !members.includes(p)) };
 };
 
 // Workspaces, series and instances, by id. Renaming a workspace or a series edits .rf/tree.json, so it may happen mid-run; a run sees
@@ -1910,7 +1920,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       let dismissed = 0;
       for (const [sid, s] of Object.entries(t.series)) {
         const w = t.workspaces[s.workspace];
-        if (!w || w.archived || s.archived || !canSee(me, w)) continue;
+        if (!w || w.archived || s.archived || !canWork(me, w)) continue;
         const periods = instancesOf(sid);
         if (s.single && periods.some(i => i.doc.status === 'deleted')) continue;
         const dir = seriesDir(sid), settings = seriesSettings(dir), thread = seriesConversation(sid, periods, settings.epoch);
@@ -1951,14 +1961,14 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         const instObj = findInstance(pair.instance);
         const preS = instObj ? preTree.series[instObj.seriesId] : undefined;
         const preW = preS ? preTree.workspaces[preS.workspace] : undefined;
-        if (!instObj || !preS || !preW || !canSee(me, preW)) {
+        if (!instObj || !preS || !preW || !canWork(me, preW)) {
           skipped.push({ instance: pair.instance, id: pair.id, reason: 'not dismissible' });
           continue;
         }
         const did = await inOrder(instObj.id, async () => {
           const freshMe = recheckRequest(req, true)!;
           const liveTree = treeView(), liveS = liveTree.series[instObj.seriesId], liveW = liveS && liveTree.workspaces[liveS.workspace];
-          if (!liveS || !liveW || !canSee(freshMe, liveW) || liveW.archived || liveS.archived
+          if (!liveS || !liveW || !canWork(freshMe, liveW) || liveW.archived || liveS.archived
             || instObj.hole || instObj.doc.status !== 'open' || instObj.closing) return null;
           const settings = seriesSettings(instObj.series());
           if (!settings.owner || settings.owner !== by) return null;
@@ -2028,9 +2038,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   // A run acts on an instance or a series in its own workspace alone, and learns nothing of one elsewhere by trying.
   if (run && (kind === 'instances' || kind === 'series') && about?.workspace !== t.series[run.inst.seriesId].workspace)
     throw new HttpError(403, `that ${kind === 'series' ? 'series' : 'instance'} is in another workspace: you can read it if it lets you, not act there`);
+  const within = t.workspaces[kind === 'workspaces' ? id : about ? about.workspace : kind === 'series' ? payload.workspace : ''];
+  // A viewer changes nothing in a workspace. What names it by a wake's, a request's or a proposal's id is checked there, and the
+  // workspace's own settings, its owners' alone, as they're changed.
+  if (!run && within && req.method !== 'GET' && kind !== 'workspaces') mustWork(me, within);
   // Archived, a workspace or a series takes nothing but being restored, a PUT of {"archived": false} alone, and an instance's deletion,
   // as what shouldn't be kept may be in one: nothing else in it changes, and none of its instances runs.
-  const within = t.workspaces[kind === 'workspaces' ? id : about ? about.workspace : kind === 'series' ? payload.workspace : ''];
   const shut = [within, about].find(x => x?.archived);
   const restore = req.method === 'PUT' && !action && kind !== 'instances' && Object.keys(payload).join() === 'archived' && payload.archived === false
     && (kind === 'workspaces' ? shut === within : shut === about && !within?.archived);
@@ -2087,7 +2100,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const w = mustSee(me, t.workspaces[id]);
     if (!canManage(me, w)) throw new HttpError(403, "only the workspace's owners and admins see its people");
     const us = users(), open = Object.keys(t.series).filter(sid => t.series[sid].workspace === id).flatMap(sid => instances(sid).filter(i => i.doc.status === 'open'));
-    return send(res, 200, [...w.owners.map(who => ({ who, as: 'owner' })), ...w.members.map(who => ({ who, as: 'member' }))].map(p => ({
+    return send(res, 200, [...w.owners.map(who => ({ who, as: 'owner' })), ...w.members.map(who => ({ who, as: 'member' })), ...(w.viewers ?? []).map(who => ({ who, as: 'viewer' }))].map(p => ({
       ...p, last_login: us[p.who]?.last_login ?? null, series: Object.entries(t.series).filter(([sid, s]) => s.workspace === id && seriesSettings(seriesDir(sid)).owner === p.who).map(([, s]) => s.name), runs: open.filter(i => ownerOf(i).by === p.who).map(i => `${t.series[i.seriesId].name}/${i.label}`),
     })));
   }
@@ -2098,7 +2111,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const w = t.workspaces[id], o = t.workspaces[other];
     if (req.method === 'PUT') {
       if (!canManage(me, mustSee(me, w))) throw new HttpError(403, "only the workspace's owners and admins let another workspace's agents read it");
-      mustSee(me, o);
+      mustWork(me, o);
       if (other === id) throw new HttpError(400, "a workspace's agents read it already");
       w.readers = [...new Set([...(w.readers ?? []), other])];
     } else if (req.method === 'DELETE') {
@@ -2117,13 +2130,18 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (name !== w.name && Object.values(t.workspaces).some(x => x.name === name)) throw new HttpError(409, `the name ${name} is taken; choose another`);
       w.name = name;
     }
-    // One person or Entra group added, as an owner or a member, or removed, changes the people as they are now, so it undoes no one
-    // else's change; owners and members replace either list whole, as rf people --set does.
+    // One person or Entra group added, as an owner, a member or a viewer, or removed, changes the people as they are now, so it undoes no one
+    // else's change; owners, members and viewers each replace a list whole, as rf people --set does.
     const one = change.add ?? change.remove;
-    if (one !== undefined || change.owners !== undefined || change.members !== undefined) {
-      const before = hidden(t, users()), p = String(one).toLowerCase(), now = { owners: w.owners.filter(x => x !== p), members: w.members.filter(x => x !== p) };
-      if (change.add !== undefined) now[change.as === 'owner' ? 'owners' : 'members'].push(p);
-      [w.owners, w.members] = people({ ...(one === undefined ? w : now), ...change });
+    if (one !== undefined || change.owners !== undefined || change.members !== undefined || change.viewers !== undefined) {
+      const as = change.as ?? 'member';
+      if (!isRole(as)) throw new HttpError(400, 'as is owner, member or viewer');
+      // An addition of someone new, as the page's Add box makes, never changes the role of someone here already.
+      const who = String(change.add).toLowerCase(), had = change.new && (Object.keys(ROLE_LISTS) as (keyof typeof ROLE_LISTS)[]).find(r => w[ROLE_LISTS[r]]?.includes(who));
+      if (had) throw new HttpError(409, `${users()[who]?.name ?? t.groups?.[who] ?? who} is already ${had === 'owner' ? 'an' : 'a'} ${had} here: change their role in the list`);
+      const before = hidden(t, users()), p = String(one).toLowerCase(), but = (list: string[] = []) => list.filter(x => x !== p), now = { owners: but(w.owners), members: but(w.members), viewers: but(w.viewers) };
+      if (change.add !== undefined) now[ROLE_LISTS[as]].push(p);
+      Object.assign(w, people({ ...(one === undefined ? w : now), ...change }));
       guard(before, hidden(t, users()), change.force);
     }
     // Whoever manages a workspace labels its Entra groups, for everyone who sees one of them.
@@ -2156,7 +2174,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (kind === 'proposals') {
     const a = t.workspaces[id], p = proposals(t).find(p => p.id === id);
     if (req.method === 'PUT') {
-      const b = mustSee(me, t.workspaces[payload.to]);
+      const b = mustWork(me, t.workspaces[payload.to]);
       if (!canManage(me, mustSee(me, a))) throw new HttpError(403, "only the workspace's owners and admins propose to merge it or move its series");
       if (!(payload.kind === 'merge' || (payload.kind === 'move' && t.series[payload.series]?.workspace === id)) || b === a) throw new HttpError(400, 'PUT {"kind": "merge", "to"} or {"kind": "move", "series", "to"}: one of its series, into another workspace');
       const shut = [a, b, payload.kind === 'move' ? t.series[payload.series] : undefined].find(x => x?.archived);
@@ -2178,31 +2196,36 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       return { id: sid, from, to: named(t, sid) };
     });
     // A move previews the owner even when the series has no open instance.
-    const joining = p.kind === 'merge' ? everyone(a).filter(x => !everyone(b).includes(x))
+    const workers = (w: Workspace) => [...w.owners, ...w.members];
+    const joining = p.kind === 'merge' ? workers(a).filter(x => !workers(b).includes(x))
       : moving.flatMap(sid => {
         const owner = seriesSettings(seriesDir(sid)).owner, q = owner && asPerson(owner);
-        return owner && (!q || !canSee(q, b)) ? [owner] : [];
+        return owner && (!q || !canWork(q, b)) ? [owner] : [];
       });
+    // A merged workspace's viewers stay viewers.
+    const viewing = p.kind === 'merge' ? (a.viewers ?? []).filter(x => !everyone(b).includes(x)) : [];
     // What the one accepting sees first: for a merge, the series made since it was proposed marked so, and the AGENTS.md it adds.
     if (req.method === 'GET') return send(res, 200, {
-      ...p, series: move(structuredClone(t)).map(s => ({ ...s, ...(a.proposal!.had && !a.proposal!.had.includes(s.id) && { since: true }) })), people: joining,
+      ...p, series: move(structuredClone(t)).map(s => ({ ...s, ...(a.proposal!.had && !a.proposal!.had.includes(s.id) && { since: true }) })), people: joining, viewers: viewing,
       ...(p.kind === 'merge' && { agents: text(agentsFile(id)) }),
     });
     if (req.method !== 'POST') throw new HttpError(405, 'GET it, POST {"owners", "members"} to accept it, or DELETE to withdraw or decline it');
     const shut = [a, b, p.kind === 'move' ? t.series[a.proposal!.series!] : undefined].find(x => x?.archived);
     if (shut) throw new HttpError(409, `${shut.name} is archived`);
     // Moving withdraws workspace-bound consent before waiting for retirement; the owner must consent again there.
-    const [owners, members] = people(payload);
-    const toOwners = [...new Set([...b.owners, ...owners])];
-    const toMembers = [...new Set([...b.members, ...members, ...(p.kind === 'merge' ? everyone(a) : [])])].filter(x => !toOwners.includes(x));
-    if (toOwners.length > 500 || toMembers.length > 500) throw new HttpError(400, 'a workspace has at most 500 owners and 500 members');
+    const asked = people(payload);
+    const toOwners = [...new Set([...b.owners, ...asked.owners])];
+    const to = people({
+      owners: toOwners,
+      members: [...new Set([...b.members, ...asked.members, ...(p.kind === 'merge' ? workers(a) : [])])].filter(x => !toOwners.includes(x)),
+      viewers: [...new Set([...(b.viewers ?? []), ...asked.viewers, ...viewing])],
+    });
     const retirements = moving.map(sid => {
       const { consent, ...settings } = seriesSettings(seriesDir(sid));
       return changeAuthority(sid, { ...settings, epoch: settings.epoch + 1, since: new Date().toISOString() }, by);
     });
     const moved = move(t);
-    b.owners = toOwners;
-    b.members = toMembers;
+    Object.assign(b, to);
     if (p.kind === 'merge') {
       const add = text(agentsFile(id)), keep = text(agentsFile(p.into)).trimEnd();
       if (add) replaceFile(agentsFile(p.into), `${keep && `${keep}\n\n`}## ${a.name}\n\n${add}`);
@@ -2256,7 +2279,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (!run) mustSee(me, s && t.workspaces[s.workspace]);
     if (action === 'owners' && req.method === 'GET') return send(res, 200, Object.keys(users()).filter(email => {
       const p = asPerson(email);
-      return p && canSee(p, t.workspaces[s.workspace]);
+      return p && canWork(p, t.workspaces[s.workspace]);
     }));
     if (action === 'credentials' && req.method === 'GET') {
       const settings = seriesSettings(seriesDir(id));
@@ -2289,7 +2312,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         if (settings.owner !== by && !canManage(who, ws)) throw new HttpError(403, 'only the current series owner or a workspace manager transfers ownership');
         if ('logins' in payload || 'autonomous' in payload || 'consent' in payload) throw new HttpError(400, 'a transfer never grants credential consent; the new owner selects credentials separately');
         const to = typeof payload.owner === 'string' ? payload.owner.toLowerCase() : '', p = asPerson(to);
-        if (!p || !canSee(p, ws)) throw new HttpError(400, 'the owner must be enabled and see the workspace');
+        if (!p || !canWork(p, ws)) throw new HttpError(400, 'the owner must be enabled and an owner or member of the workspace');
         if (to === settings.owner) throw new HttpError(409, `${to} already owns this series`);
         await changeAuthority(id, { version: 1, owner: to, epoch: settings.epoch + 1, since: at }, by);
         return send(res, 200, 'ok');
@@ -2415,7 +2438,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const existing = ['DELETE', 'PATCH'].includes(req.method!) ? wakes().pending[id] : undefined;
     if (['DELETE', 'PATCH'].includes(req.method!) && !existing) throw new HttpError(404, 'no such wake pending');
     const to = existing?.target ?? id, sid = t.series[to] ? to : instance(to).seriesId;
-    if (!run) mustSee(me, t.workspaces[t.series[sid].workspace]);
+    if (!run) mustWork(me, t.workspaces[t.series[sid].workspace]);
     else if (t.series[sid].workspace !== t.series[run.inst.seriesId].workspace) {
       const canRead = reads(t, t.series[run.inst.seriesId].workspace).includes(t.series[sid].workspace);
       if (['DELETE', 'PATCH'].includes(req.method!) && !canRead) throw new HttpError(404, 'no such wake pending');
@@ -2754,7 +2777,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (kind === 'requests') {
     const r = wakes().requests[id];
     if (!r) throw new HttpError(404, `no request ${id}`);
-    mustSee(me, t.workspaces[t.series[r.series].workspace]);
+    mustWork(me, t.workspaces[t.series[r.series].workspace]);
     if (req.method === 'POST') {
       return inOrder(r.series, async () => {
         recheckRequest(req);
@@ -3135,8 +3158,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       closeSync(fd);
     }
     const who = typeof to === 'string' ? to.toLowerCase() : undefined, p = who && asPerson(who);
-    if (who && !(p && canSee(p, t.workspaces[t.series[inst.seriesId].workspace])))
-      throw new HttpError(400, `${to} can't see this instance; ask its series owner, ${ownerOf(inst).by}, or someone in its workspace`);
+    if (who && !(p && canWork(p, t.workspaces[t.series[inst.seriesId].workspace])))
+      throw new HttpError(400, `${to} can't see this instance, or only views it; ask its series owner, ${ownerOf(inst).by}, or someone in its workspace`);
     if (execpolicy !== undefined) {
       throw new HttpError(400, 'structured execpolicy scopes are no longer used; propose actions in plain language');
     }
@@ -3380,7 +3403,7 @@ async function admin(me: Me, req: IncomingMessage, res: ServerResponse, url: URL
     const owned = Object.entries(t.series).map(([sid, s]) => ({ owner: seriesSettings(seriesDir(sid)).owner, w: t.workspaces[s.workspace], path: named(t, sid) }));
     return send(res, 200, Object.entries(us).map(([email, { sub, epoch, groups, ...u }]) => ({
       email, ...u, workspaces: Object.values(t.workspaces).filter(w => everyone(w).includes(email)).map(w => w.name),
-      outside: owned.filter(o => o.owner === email && !canSee({ email, role: 'user', groups: groups ?? [] }, o.w)).map(o => o.path),
+      outside: owned.filter(o => o.owner === email && !canWork({ email, role: 'user', groups: groups ?? [] }, o.w)).map(o => o.path),
     })));
   }
   if (!users()[email]) throw new HttpError(404, `no user ${email}`);
@@ -3983,7 +4006,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       if (verifyOnly) throw new HttpError(403, 'server is read-only');
       const [, , id, site] = url.pathname.split('/');
       const t = tree(), inst = instance(id), ws = t.workspaces[t.series[inst.seriesId].workspace];
-      mustSee(me, ws);
+      mustWork(me, ws);
       const owner = ownerOf(inst).by;
       if (owner !== me.email && !canManage(me, ws))
         throw new HttpError(403, `only ${owner ? `its series owner, ${owner}, ` : ''}the workspace's owners and admins stop its browser`);
@@ -4058,10 +4081,10 @@ server.on('upgrade', (req, socket, head) => {
     socket.on('close', () => changes.off('change', cut));
   }
   if (me && run) try {
-    const w = watched(me, run[1], run[2]);
+    const w = watched(me, run[1], run[2], run[3]);
     to = `/sessions/${run[3] === 'drive' ? w.browsers.drive(run[2], me.email, socket) : w.id}/view/${run[3]}`;
     // It lasts while they may watch: a change to the workspaces or people, such as their removal or disabling, cuts it once they may not.
-    const may = () => { const now = session(req); try { return !!now && !!watched(now, run[1], run[2]); } catch { return false; } };
+    const may = () => { const now = session(req); try { return !!now && !!watched(now, run[1], run[2], run[3]); } catch { return false; } };
     const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
     changes.on('change', cut);
     socket.on('close', () => changes.off('change', cut));

@@ -1154,12 +1154,15 @@ test("people show by name, with their email on hover, and Entra groups by label;
   await page.hover('.row.ws');
   await page.click('.row.ws [data-act=workspace-settings]');
   assert.deepEqual(await page.locator('#known option').evaluateAll(os => os.map(o => (o as HTMLOptionElement).value)), ['Demo Admin <admin@demo.test>', 'Bob <bob@demo.test>']);
+  // Bob is a member already: adding him again says so and leaves his role, whatever the role offered.
   await page.fill('#wperson', 'Bob <bob@demo.test>');
   await page.click('[data-act=wadd]');
-  await page.waitForSelector('#pv .saved:text-is("Saved")');
+  await page.waitForSelector('#toasts .toast:has-text("Bob is already a member here")');
+  assert.equal(await page.inputValue(`#pv select[data-p="${bob}"]`), 'member');
   await page.waitForSelector(`#pv .ut span[title="${bob}"]:text-is("Bob")`);
   await page.fill('#wperson', `Finance HK <${group}>`);
   await page.click('[data-act=wadd]');
+  await page.waitForSelector('#pv .saved:text-is("Saved")');
   await page.waitForSelector(`#pv .ut span[title="${group}"]:text-is("Finance HK")`);
   await page.mouse.click(5, 5);
   assert.equal((await fetch(url('/api/instances/a5c0ff5e1f00/comment'), { method: 'POST', body: JSON.stringify({ text: 'The bank wants it by Friday.' }), headers: { cookie: bobs } })).status, 403);
@@ -1324,8 +1327,8 @@ test("a workspace's settings: five people shown until Show all, each row's two b
   const sideways = () => page.evaluate(() => [...document.querySelectorAll('#pv[open], #pv[open] .pvb')].filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.className));
   const rows = () => page.locator('#pv .ut.people tr').evaluateAll(trs => trs.filter(tr => (tr as HTMLElement).offsetParent).map(tr => tr.querySelector('td')!.textContent));
   assert.deepEqual([(await rows()).length, await page.textContent('#pv [data-act=people-all]')], [5, 'Show all7']);
-  const widths = await page.locator('#pv .pacts').first().evaluate(p => [...p.querySelectorAll('.btn')].map(b => [(b as HTMLElement).offsetWidth, (b as HTMLElement).offsetTop, getComputedStyle(b).textAlign]));
-  assert.deepEqual([widths[0][0] === widths[1][0], widths[0][1] === widths[1][1], widths[1][2]], [true, true, 'center'], `Make member and Remove: ${JSON.stringify(widths)}`);
+  const widths = await page.locator('#pv .pacts').first().evaluate(p => [...p.querySelectorAll('.btn, select')].map(b => [(b as HTMLElement).offsetWidth, (b as HTMLElement).offsetTop, getComputedStyle(b).textAlign]));
+  assert.deepEqual([widths[0][0] === widths[1][0], widths[0][1] === widths[1][1], widths[1][2]], [true, true, 'center'], `the role and Remove: ${JSON.stringify(widths)}`);
   assert.equal(await page.getAttribute('#pv [data-act=wremove]', 'class'), 'btn danger');
   await page.click('#pv [data-act=people-all]');
   assert.deepEqual([(await rows()).length, await page.textContent('#pv [data-act=people-all]')], [7, 'Show fewer7']);
@@ -1360,8 +1363,8 @@ test("adding or removing someone in a workspace's settings changes that one alon
   await page.waitForSelector('#pv [data-act=wremove][data-p="dave@demo.test"]');
   assert.ok((await people()).includes('member carol@demo.test'));
   assert.equal(await put({ owners: before.owners, members: [...before.members, 'dave@demo.test'] }), 200, 'and another takes Carol off');
-  await page.click('#pv [data-act=wrole][data-p="dave@demo.test"]');
-  await page.waitForSelector('#pv [data-act=wrole][data-p="dave@demo.test"]:text-is("Make member")');
+  await page.selectOption('#pv select[data-p="dave@demo.test"]', 'owner');
+  await page.waitForSelector('#pv select[data-role=owner][data-p="dave@demo.test"]');
   assert.deepEqual((await people()).filter((p: string) => /carol|dave/.test(p)), ['owner dave@demo.test']);
   await page.click('#pv [data-act=wremove][data-p="dave@demo.test"]');
   await page.waitForSelector('#pv [data-act=wremove][data-p="dave@demo.test"]', { state: 'detached' });

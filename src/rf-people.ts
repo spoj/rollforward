@@ -132,7 +132,7 @@ rf activity [PATH] [--since DATE] [--json]   per instance, what people and the a
                                   recorded outcomes on and deleted, and each run that failed
 rf wakes [PATH] [--json]          each series' pending wakes and requests to start an instance, and when a wake of it last
                                   fired, and each instance's pending wakes
-rf people WORKSPACE [--set FILE|-] [-n] [--force]   its owners and admins: its people as lines of owner|member EMAIL-OR-GROUP,
+rf people WORKSPACE [--set FILE|-] [-n] [--force]   its owners and admins: its people as lines of owner|member|viewer EMAIL-OR-GROUP,
                                   each with a comment; --set replaces them, -n shows the changes, --force hides open instances
                                   from their series owners
 
@@ -275,10 +275,10 @@ Watching over it, for admins and power users; each sees what the caller sees
   workspace|series|person|day|outcome] [--daily] totals them (by the runner for person, plus server calls and OpenRouter key usage
   for admins). A DATE such as 2026-11-01 starts at its midnight on this machine's clock, the days --by day groups by.
 - People: rf people (admins) prints everyone as ROLE EMAIL lines, and rf people WORKSPACE (its owners and admins) its owners and
-  members as owner|member lines; a comment after each says when they last signed in and which series they own, and for
+  members as owner|member lines, and those who only view it as viewer lines; a comment after each says when they last signed in and which series they own, and for
   everyone those they own in workspaces they aren't in. Edit the lines, see the changes with --set FILE -n (FILE may be - for
   stdin), then --set FILE. For everyone it sets the roles of the people listed and adds new ones, removing no one (rf user remove
-  does); for a workspace it replaces its people. A change that would hide an owned series from its owner is refused,
+  does); for a workspace it replaces its people. A change that would hide an owned series from its owner, or leave them viewing it, is refused,
   naming them, unless --force: explicitly transfer whole series to someone who stays first.`;
 
 const config = join(homedir(), '.config', 'rollforward.json');
@@ -782,10 +782,11 @@ if (cmd === 'login') {
   console.log(flags.json ? JSON.stringify(res, null, 1) : `dismissed ${res.dismissed} settled note notice${res.dismissed === 1 ? '' : 's'}`);
 } else if (cmd === 'waiting' && !args.length) {
   const [me, s, all] = await Promise.all([get('/me'), get('/api/status'), get('/api')]), mine = (who: string | null) => (who ?? me.email) === me.email;
-  const series = all.flatMap(w => w.series.map(x => ({ ...x, path: `${w.name}/${x.name}` })));
+  // What waits in a workspace you only view waits on nothing you can do.
+  const viewed = new Set(all.filter(w => w.work === false).map(w => w.name)), series = all.filter(w => !viewed.has(w.name)).flatMap(w => w.series.map(x => ({ ...x, path: `${w.name}/${x.name}` })));
   const rows = [
     ...s.ownership.map(s => ({ kind: 'owner', path: s.path, text: s.text })),
-    ...s.asks.filter(a => a.who === me.email && !a.legacyNotice).map(a => ({ kind: a.note ? 'note' : 'ask', path: a.path, since: a.since, text: a.text })),
+    ...s.asks.filter(a => a.who === me.email && !a.legacyNotice && !viewed.has(a.path.split('/')[0])).map(a => ({ kind: a.note ? 'note' : 'ask', path: a.path, since: a.since, text: a.text })),
     ...(s.noteNotices ?? []),
     ...series.flatMap(x => x.requests.filter(r => mine(r.who)).map(r => ({ kind: 'request', path: x.path, since: r.at, id: r.id, text: `${r.from} asks to ${r.target ? 'wake' : 'start'} ${r.label}${r.text ? `: ${r.text}` : ''}` }))),
     ...all.filter(w => w.manage && w.proposal?.into === w.id).map(({ proposal: p }) => ({ kind: 'proposal', path: p.to, since: p.at, text: `${p.by} proposes to ${p.kind === 'merge' ? `merge ${p.from} into it` : `move ${p.from}/${p.series} to it`}` })),
@@ -1622,12 +1623,12 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
     if (!Object.keys(hosts).length) console.log('none: an admin adds an exact internal host with rf internal add HOST');
   }
 } else if (cmd === 'people' && args.length <= 1) {
-  // People as lines to edit and set: ROLE EMAIL for everyone, owner|member EMAIL-OR-GROUP for a workspace, each with a comment.
+  // People as lines to edit and set: ROLE EMAIL for everyone, owner|member|viewer EMAIL-OR-GROUP for a workspace, each with a comment.
   const ws = args[0] === undefined ? undefined : await workspaceNamed(args[0]);
-  const kinds = ws ? ['owner', 'member'] : ['admin', 'user'];
+  const kinds = ws ? ['owner', 'member', 'viewer'] : ['admin', 'user'];
   const canon = (rows: [string, string][]) => {
     const m = new Map<string, string>();
-    for (const [who, kind] of rows) if (!m.has(who) || kind === kinds[0]) m.set(who, kind);
+    for (const [who, kind] of rows) if (!m.has(who) || kinds.indexOf(kind) < kinds.indexOf(m.get(who)!)) m.set(who, kind);
     return m;
   };
   const last = (iso: string | null) => iso ? `last in ${when(iso)}` : 'never in', listed = await get(ws ? `/api/workspaces/${ws.id}/people` : '/users');
@@ -1650,7 +1651,7 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
     console.log(changes.join('\n') || 'no changes');
     if (changes.length && !flags['dry-run']) {
       const ofKind = (kind: string) => [...wanted].filter(([, k]) => k === kind).map(([who]) => who);
-      await (ws ? post(`/api/workspaces/${ws.id}`, { owners: ofKind('owner'), members: ofKind('member'), force: !!flags.force }, 'PUT')
+      await (ws ? post(`/api/workspaces/${ws.id}`, { owners: ofKind('owner'), members: ofKind('member'), viewers: ofKind('viewer'), force: !!flags.force }, 'PUT')
         : post('/users', { roles: Object.fromEntries(set), force: !!flags.force }, 'PUT'));
       console.log('saved');
     }

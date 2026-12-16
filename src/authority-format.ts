@@ -19,7 +19,8 @@ export function authorityTree(data: any): Tree {
     throw new Error('legacy data: convert it with scripts/migrate-storage-v2.ts (docs/deploy.md)');
   for (const [id, w] of Object.entries(data.tree.workspaces) as [string, any][]) {
     if (!/^[\w-]+$/.test(id) || !w || typeof w.name !== 'string' || !Array.isArray(w.owners) || !w.owners.every((p: unknown) => typeof p === 'string')
-      || !Array.isArray(w.members) || !w.members.every((p: unknown) => typeof p === 'string'))
+      || !Array.isArray(w.members) || !w.members.every((p: unknown) => typeof p === 'string')
+      || (w.viewers !== undefined && (!Array.isArray(w.viewers) || !w.viewers.every((p: unknown) => typeof p === 'string'))))
       throw new Error(`unsupported or incomplete workspace format for ${id}`);
   }
   for (const [id, s] of Object.entries(data.tree.series) as [string, any][]) {
