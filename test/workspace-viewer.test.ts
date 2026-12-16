@@ -1,12 +1,13 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { chromium, type Browser, type Page } from 'playwright';
 import { idp } from './idp.ts';
 import { readFixtureTree, writeFixtureTree } from './owner-fixture.ts';
@@ -212,14 +213,15 @@ test('rf people lists viewers and sets them', async () => {
   const token = (await ok('POST', '/tokens', { name: 'cli', days: 1 })).token;
   mkdirSync(join(tmp, '.config'), { recursive: true });
   writeFileSync(join(tmp, '.config', 'rollforward.json'), JSON.stringify({ url: base, token }));
-  const rf = (...args: string[]) => execFileSync(process.execPath, ['--no-warnings', 'src/rf-people.ts', ...args], { env: { ...process.env, HOME: tmp }, encoding: 'utf8' });
-  assert.match(rf('people', 'Finance'), new RegExp(`viewer ${vic}`));
+  // Never synchronously: the server rf asks may itself ask the stand-in Microsoft, which answers from this process.
+  const rf = async (...args: string[]) => (await promisify(execFile)(process.execPath, ['--no-warnings', 'src/rf-people.ts', ...args], { env: { ...process.env, HOME: tmp }, timeout: 60_000 })).stdout;
+  assert.match(await rf('people', 'Finance'), new RegExp(`viewer ${vic}`));
   const file = join(tmp, 'people.txt');
   writeFileSync(file, `owner ${olga}\nviewer ${alice}\nmember ${vic}\n`);
-  assert.match(rf('people', 'Finance', '--set', file, '--force'), new RegExp(`${vic}: viewer -> member`));
+  assert.match(await rf('people', 'Finance', '--set', file, '--force'), new RegExp(`${vic}: viewer -> member`));
   assert.deepEqual(people(await workspace('ws')), { owners: [olga], members: [vic], viewers: [alice] });
   writeFileSync(file, `owner ${olga}\nmember ${alice}\nviewer ${vic}\n`);
-  rf('people', 'Finance', '--set', file);
+  await rf('people', 'Finance', '--set', file);
   assert.deepEqual(people(await workspace('ws')), { owners: [olga], members: [alice], viewers: [vic] });
 });
 

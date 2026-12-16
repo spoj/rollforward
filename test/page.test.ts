@@ -1318,7 +1318,7 @@ test("a workspace's settings: five people shown until Show all, each row's two b
   const ws = '1b3031035ff6', put = (body: object) => page.evaluate(([id, b]) => fetch(`/api/workspaces/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) }).then(r => r.status), [ws, body] as const);
   const before = await page.evaluate(id => tree.find(w => w.id === id), ws);
   const people = ['christopher.wellington-smythe@finance-operations.example.com', 'bob@demo.test', 'sharon.huang@accounts-payable.example.com', 'echo.wong@example.com', 'a.very.long.name.indeed@shared-services.example.org', '0b8e5c8a-6d3e-4c21-9f2a-1d2e3f4a5b6c'];
-  assert.equal(await put({ owners: ['admin@demo.test', people[0]], members: people.slice(1) }), 200);
+  assert.equal(await put({ owners: ['admin@demo.test', people[0]], members: people.slice(1), viewers: [] }), 200);
   await page.evaluate(id => { location.hash = `#/${id}`; }, ws);
   await page.waitForSelector(`#tree .row.ws.on`);
   await page.evaluate(async () => { await refresh(); openWorkspaceSettings(); });
@@ -1345,7 +1345,7 @@ test("a workspace's settings: five people shown until Show all, each row's two b
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.keyboard.press('Escape');
   await page.waitForSelector('#pv:not([open])', { state: 'attached' });
-  assert.equal(await put({ owners: before.owners, members: before.members }), 200);
+  assert.equal(await put({ owners: before.owners, members: before.members, viewers: before.viewers }), 200);
   await page.evaluate(() => refresh());
 });
 

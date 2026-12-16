@@ -2795,10 +2795,14 @@ const roleOptions = as => Object.entries(ROLES).map(([k, name]) => `<option valu
 const peopleOf = w => [...w.owners.map(p => [p, 'owner']), ...w.members.map(p => [p, 'member']), ...(w.viewers ?? []).map(p => [p, 'viewer'])];
 // One change to a workspace's people, which the server makes to them as they are now, not as the dialog last saw them.
 async function changePeople(id, change) {
+  const all = pv?.peopleAll || 'add' in change;
   await api(`/api/workspaces/${id}`, { method: 'PUT', body: JSON.stringify(change) });
   me = await api('/me');
   await refresh();
   openWorkspaceSettings(id);
+  if (!pv) return;
+  // Whom you added or changed shows, though past the first five.
+  if (all) { pv.peopleAll = true; renderPv(); }
   saved();
 }
 function peopleHtml(s) {
