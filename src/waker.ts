@@ -392,7 +392,14 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     postfix: `${hereFiles(e)}${e.request ? ' [request]' : ''}${e.proposal ? ' [proposal pending]' : ''}`,
     suffix: 'truncated; full note in log.jsonl',
   }), PROMPT_HERE_MAX_COUNT, PROMPT_HERE_MAX_CHARS);
-  const owner = first ? asPerson(by) : null;
+  const owner = first ? asPerson(by, us[by]) : null;
+  let fixNotes = '';
+  if (owner && can(owner, 'fix-notes') && !t.series[inst.seriesId].single) {
+    const others = instances(inst.seriesId).filter(i => i.id !== inst.id && !i.hole && !i.closing && i.doc.status === 'open').length;
+    fixNotes = ` Verified fixes (${others} other period${others === 1 ? '' : 's'} open at start): before reusing affected work, check this copy against relevant series notes and earlier outcomes. They inform, never approve. Verify the fix here or flag the gap to your owner.`
+      + ' If another open period could repeat a mistake you fixed and verified, leave one short series note (rf comment .. TEXT): when it happens, what to do instead, how you checked, and the source. Do not edit or wake other periods.'
+      + ' Record a correction (rf outcome ../LABEL TEXT) only on a closed period you verified was wrong. Just before posting, recheck existing notes and outcomes; do not repeat them or copy sensitive details.';
+  }
   const catalog = first && by && lease.workspace ? catalogSitesView() : undefined;
   const untickedApproved = catalog
     ? [...new Set(
@@ -412,6 +419,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     .map(e => e.skippedChecks as SkippedChecks);
   return `Instance ${inst.label}, run ${n}.`
     + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
+    + fixNotes
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : k.label ? `starting ${k.label}` : 'starting a new instance'} at ${k.at}${describeCadence(k)}${k.paused ? ' [paused]' : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
     + (outcomesTail.shown.length ? ` Outcomes on earlier instances${outcomesTail.omitted ? ` (latest ${outcomesTail.shown.length} of ${outcomesTail.total}; older in earlier instances' log.jsonl)` : ''}: ${outcomesTail.shown.join('; ')}.` : '')
     + (asksTail.shown.length ? ` Pending ${asksTail.total === 1 ? 'reply' : 'replies'}${asksTail.omitted ? ` (latest ${asksTail.shown.length} of ${asksTail.total}; older in log.jsonl)` : ''}: ${asksTail.shown.join('; ')}.` : '')

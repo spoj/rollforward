@@ -96,6 +96,29 @@ test("a run's first message announces wake-check capability only when autonomous
   }
 });
 
+test("the fix-notes pilot follows the captured series owner, only on the first message of recurring work", async () => {
+  const lease = authority(oct), single = make('s4', 'one-off fix');
+  const first = () => message(oct, 1, [], true, [], lease);
+  const { can } = await import('../src/auth.ts');
+  assert.equal(can({ email: alice, name: 'Alice', role: 'admin', groups: [] }, 'fix-notes'), false);
+  assert.doesNotMatch(first(), /Verified fixes/);
+  writeJson('capabilities.json', { 'fix-notes': [alice] });
+  try {
+    const text = first();
+    assert.match(text, /Verified fixes.*1 other period open.*rf comment \.\. TEXT.*rf outcome/);
+    assert.doesNotMatch(message(oct, 1, [], false, [], lease), /Verified fixes/);
+    assert.doesNotMatch(message(oct, 1, [], true, [], { ...lease, owner: 'bob@demo.test' }), /Verified fixes/);
+    assert.doesNotMatch(message(single, 1, [], true), /Verified fixes/);
+    sep.closing = true;
+    assert.match(first(), /Verified fixes.*0 other periods open/);
+  } finally {
+    sep.closing = false;
+    writeJson('capabilities.json', {});
+    await single.close({ email: alice, name: 'Alice' });
+  }
+  assert.doesNotMatch(first(), /Verified fixes/);
+});
+
 test("a service prefix is lent at its private address in the run's first message, with no SDK environment", async () => {
   const { setConnection, removeConnection, loginOf } = await import('../src/connections.ts');
   const { signOut } = await import('../src/logins.ts');
@@ -648,6 +671,36 @@ test("a run's first message includes its series' chronological notes tail, each 
   assert.match(earlier, /n98, from .+, "c{2000}… \(truncated; full note in \.\.\/\.notes\/log\.jsonl\)"; n99/, 'an earlier note shows as much as the tail counts it for');
   const read = view(oct).ro.filter(([, at]) => /Bank rec\/\.notes|Close$/.test(at));
   assert.deepEqual(read, [[join(book, 'content', '.notes'), '/work/Acme/Bank rec/.notes'], [join(tmp, 'series', 's5', 'content'), '/work/Main/Close']], "mounts expose own series' .notes/ and each other reachable series' content/");
+});
+
+test('a fix note reaches the other active period once, with no wake or change to idle work', async () => {
+  const { addNote, notes } = await import('../src/messages.ts'), { noted } = await import('../src/waker.ts');
+  const t = tree(), book = join(tmp, 'series', 'handoff');
+  saveTree({ ...t, series: { ...t.series, handoff: { name: 'Handoff', workspace: 'w' } } });
+  mkdirSync(book);
+  ownSeries('handoff', alice);
+  const source = make('handoff', 'A'), receiver = make('handoff', 'B'), idle = make('handoff', 'C');
+  const start = (inst: Instance) => {
+    const heard: string[] = [];
+    active.set(inst.id, { inst, n: 1, authority: authority(inst), runner: alice, workspace: 'w', view: view(inst),
+      sent: inst.log.at(-1)!.seq, noted: 0, texts: new Map(), run: { steer: async (s: string) => void heard.push(s) } } as unknown as Active);
+    return heard;
+  };
+  const own = start(source), other = start(receiver), before = idle.log.length;
+  try {
+    addNote(book, 'agent', 'note', { text: 'Count pending fees too', run: 1, runner: alice, see: { inst: source.id, label: source.label } });
+    noted('handoff');
+    noted('handoff');
+    assert.deepEqual(own, []);
+    assert.equal(other.length, 1);
+    assert.match(other[0], /New series notes: n1, from the agent of Acme\/Handoff\/A, run 1, .*"Count pending fees too"/);
+    assert.equal(active.has(idle.id), false);
+    assert.equal(idle.log.length, before);
+    assert.match(message(idle, 1, [], true, notes(book)), /Series notes: n1, .*"Count pending fees too"/);
+  } finally {
+    active.delete(source.id);
+    active.delete(receiver.id);
+  }
 });
 
 test("a note reaches a run going at once, though it starts none: another person's comment, and a note left on its series (never self-steering own notes)", async () => {
