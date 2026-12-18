@@ -217,7 +217,7 @@ test("closing commits the folder in the runner's name, files and folders a run m
   chmodSync(locked, 0);
   chmodSync(shut, 0o200);
   writeFileSync(join(inst.dir, '.git'), 'not a repository\n');
-  await assert.rejects(inst.close(alex, { deferCompaction: true }), /invalid gitfile format|git fast-import failed/);
+  await assert.rejects(inst.close(alex, { deferCompaction: true }), /self-contained instance Git object store/);
   assert.deepEqual([inst.doc.status, JSON.parse(readFileSync(join(inst.dir, 'screen.json'), 'utf8')).status, inst.log.at(-1)!.op], ['open', 'open', 'create']);
   rmSync(join(inst.dir, '.git'));
   await inst.close(alex);

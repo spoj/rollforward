@@ -53,7 +53,7 @@ if (process.argv[4] !== undefined && (!verifyOnly || process.argv.length !== 5))
 const host = verifyOnly ? '127.0.0.1' : process.env.RF_HOST ?? '127.0.0.1';
 const tmpDir = join(root, '.tmp'), previews = join(root, '.previews');
 if (!existsSync(join(agentRoot, 'usr'))) throw new Error(`no agent image at ${agentRoot}: node scripts/agent.ts unpacks agent-${agentId}, which this checkout runs`);
-if (!verifyOnly) mkdirSync(root, { recursive: true });
+if (!verifyOnly) mkdirSync(root, { recursive: true, mode: 0o700 });
 lockDataRoot(root);
 checkAuthorityFormat(root, verifyOnly);
 initSystem(root, verifyOnly);

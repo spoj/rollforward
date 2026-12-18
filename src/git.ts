@@ -2,7 +2,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, closeSync, constants, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { open as openAsync } from 'node:fs/promises';
+import { lstat, open as openAsync, opendir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -84,7 +84,7 @@ async function maybeRepack(id: string, dir: string) {
 }
 
 export function cleanupStaleGitFiles(dir: string) {
-  for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock', 'refs/rf/staged']) {
+  for (const f of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'packed-refs.new', 'gc.pid', 'refs/heads/main.lock', 'refs/rf/staged.lock', 'refs/rf/staged']) {
     rmSync(join(dir, '.git', f), { force: true });
   }
   const packDir = join(dir, '.git', 'objects', 'pack');
@@ -287,11 +287,47 @@ async function resolveMain(dir: string): Promise<string> {
   return (await git(dir, 'for-each-ref', '--format=%(objectname)', 'refs/heads/main')).trim();
 }
 
+async function syncGitPath(path: string) {
+  try {
+    const fd = await openAsync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { await fd.sync(); } finally { await fd.close(); }
+  } catch (e) {
+    throw new Error(`could not sync ${path}: ${(e as Error).message}`, { cause: e });
+  }
+}
+
+// Fast-import may reuse old loose or packed objects, even on the first Close after enabling the pilot.
+// Flush them in place, including older commit history. Stream each directory with at most one sync
+// pending per Close; no content is read or rewritten, and the instance's queue holds off Git writers.
+async function syncObjectStore(dir: string) {
+  const entries = await opendir(dir);
+  for await (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) await syncObjectStore(path);
+    else if (entry.isFile()) await syncGitPath(path);
+    else throw new Error(`unexpected entry in instance Git object store: ${path}`);
+  }
+  await syncGitPath(dir);
+}
+
+async function optionalStat(path: string) {
+  try { return await lstat(path); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+}
+
 async function snapshot(dir: string, who: Who, message: string, guard?: CommitGuard): Promise<string> {
-  // A pilot Close must lose neither the new snapshot's pack nor the ref its durable event names.
-  // Keep the closing pack even if small, so no new loose-object directories need syncing.
+  const repo = join(dir, '.git');
+  if (guard?.deferCompaction) {
+    // Don't promise durability for dependencies outside the instance's object store.
+    const meta = await optionalStat(repo);
+    if (['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'].some(name => env[name])
+      || (meta && (!meta.isDirectory() || !(await optionalStat(join(repo, 'objects')))?.isDirectory()
+        || await optionalStat(join(repo, 'commondir')) || await optionalStat(join(repo, 'objects/info/alternates')))))
+      throw new Error('deferred Close requires a self-contained instance Git object store');
+  }
+  // Keep the closing pack even if small. Git itself checks the writes that create it.
   const sync = guard?.deferCompaction ? ['-c', 'core.fsync=committed,pack-metadata,reference', '-c', 'core.fsyncMethod=fsync', '-c', 'fastimport.unpackLimit=0'] : [];
-  if (!existsSync(join(dir, '.git'))) {
+  if (!existsSync(repo)) {
     await gitWrite(dir, ...sync, 'init', '-q', '-b', 'main');
     await gitWrite(dir, ...sync, 'config', 'core.bigFileThreshold', '64m');
     await gitWrite(dir, ...sync, 'config', 'gc.auto', '0');
@@ -319,6 +355,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   const hash = await git(dir, 'rev-parse', targetRef);
   if (guard) {
     try {
+      if (guard.deferCompaction) await syncObjectStore(join(repo, 'objects'));
       guard.allow();
       const args = parent ? ['update-ref', 'refs/heads/main', hash, parent] : ['update-ref', 'refs/heads/main', hash];
       execFileSync('git', args, { cwd: dir, env, stdio: ['ignore', 'ignore', 'pipe', ...dataRootLockStdio()] });
@@ -337,13 +374,9 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   // An index of the commit, so a run's git diff and git status show what changed since.
   try { await gitWrite(dir, 'read-tree', hash); } catch (e) { console.error(`git read-tree failed in ${dir}`, e); }
   if (guard?.deferCompaction) {
-    // Git syncs the pack. Flush the published ref and directory entries off the event loop
-    // before Close rechecks access and appends its durable event.
-    const paths = ['.git/HEAD', '.git/config', '.git/objects/pack', '.git/objects', '.git/refs/heads/main', '.git/refs/heads', '.git/refs', '.git', '.'];
-    await Promise.all(paths.map(async rel => {
-      const fd = await openAsync(join(dir, rel), 'r');
-      try { await fd.sync(); } finally { await fd.close(); }
-    }));
+    // Persist the published ref and its directory entries before the durable Close event.
+    for (const rel of ['.git/HEAD', '.git/config', '.git/refs/heads/main', '.git/refs/heads', '.git/refs', '.git', '.'])
+      await syncGitPath(join(dir, rel));
   }
   return hash;
 }
