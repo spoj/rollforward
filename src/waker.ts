@@ -23,7 +23,8 @@ import { runWakeCheck } from './wake-check.ts';
 import { workerRepeats } from './repeat.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
-import { redactAuditTarget, scrubText } from './redact.ts';
+import { scrubText } from './redact.ts';
+import { redactEvidenceTarget } from './evidence-redaction.ts';
 
 // What runs when: one run at a time per instance, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
 const LIMIT_MS = Number(process.env.RF_LIMIT_MIN ?? 120) * 60_000;
@@ -284,7 +285,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   const delegated = (l: string) => {
     if (l.startsWith('web:')) {
       const site = getCatalogSite(loginById.get(l)?.site ?? l.slice(4));
-      if (site) return `${l} at ${redactAuditTarget(site.url)}`;
+      if (site) return `${l} at ${redactEvidenceTarget(site.url)}`;
     }
     return offers.has(l) ? `${l} (${offers.get(l)})` : l;
   };

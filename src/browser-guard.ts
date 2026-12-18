@@ -6,6 +6,7 @@ import { DESC_V, EXTRACTOR_V, REDACT_V, SAFE_METHODS, type SafeRequestProjection
 import { guardMode, knownRead, type GuardMode, type GuardProjection } from './guard-policy.ts';
 import { logIndex } from './messages.ts';
 import { parseJsonSafe, sanitizeUrl, scrubFreeTextSecretsDetailed } from './redact.ts';
+import { hasCredentialLink } from './evidence-redaction.ts';
 import type { Authority } from './series.ts';
 import { logHeadSeq, type Entry, type Instance } from './store.ts';
 import { key } from './system.ts';
@@ -67,13 +68,13 @@ function project(site: string, r: GuardProjection): { req: SafeRequestProjection
   // have an effect. Do not let a classifier fill in a missing amount, target or verb.
   if (typeof r.authority !== 'string' || !r.authority || typeof r.path !== 'string' || !r.path.startsWith('/') ||
       r.url !== `${r.scheme}://${r.authority}${r.path}` || /[?#…]|\[redacted/i.test(r.url) ||
-      sanitizeUrl(r.url).url !== r.url || (r.reqType !== undefined && (typeof r.reqType !== 'string' ||
+      hasCredentialLink(r.url) || sanitizeUrl(r.url).url !== r.url || (r.reqType !== undefined && (typeof r.reqType !== 'string' ||
         !/^(?:application\/(?:json|x-www-form-urlencoded)|text\/plain)(?:;\s*charset=utf-8)?$/i.test(r.reqType)))) return;
   const preview = r.bodyPreview;
   if (r.prefixBytes) {
     if (typeof preview !== 'string' || !preview || Buffer.byteLength(preview) > 2048 || /…|\[redacted/i.test(preview)) return;
     const scrubbed = scrubFreeTextSecretsDetailed(preview);
-    if (scrubbed.redactedUnquotedSpan || scrubbed.text !== preview) return;
+    if (scrubbed.redactedUnquotedSpan || scrubbed.text !== preview || hasCredentialLink(preview)) return;
   } else if (preview !== undefined) return;
   const { descV, redactV, extractorV, seq, scheme, authority, path, url, method, effectiveMethod, methodSource, isWrite,
     reqType, declaredBytes, prefixBytes, bodyComplete, decodeComplete } = r;

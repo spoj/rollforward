@@ -1079,6 +1079,22 @@ test('a task is a series of one instance, Untitled until its first prompt or a r
   assert.equal((await call('POST', `/api/series/${one.id}/promote`, JSON.stringify({ name: 'Again' }))).status, 400);
 });
 
+test('a standalone task does not copy a credential link from its first comment into its name', async () => {
+  const { id: workspace } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'Safe labels' }))).json();
+  const { instance } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace, single: true }))).json();
+  const text = 'Check https://portal.example.test/otp/832417 after signing in';
+  const path = `/api/instances/${instance}`;
+  const reply = await call('POST', path + '/comment', JSON.stringify({ text }));
+  assert.equal(reply.status, 200);
+  assert.ok(!(await reply.text()).includes('832417'));
+  const task = (await named('Safe labels')).series[0];
+  assert.equal(task.name, 'Untitled');
+  assert.equal(task.instances[0].label, 'Untitled');
+  const log = (await json(path)).log;
+  assert.equal(log.find(e => e.op === 'comment')?.text, text, 'the original workspace comment stays intact');
+  assert.ok(!log.some(e => e.op === 'rename'));
+});
+
 test('an admin can disable someone, which ends their sessions and stops their sign-in, and sign them out everywhere', async () => {
   const b = sessionOf(await login(bob))!;
   assert.deepEqual((await json('/users')).find((u: { email: string }) => u.email === bob).workspaces, ['BobCo']);

@@ -233,18 +233,17 @@ async function server(t: TestContext, outlook = false) {
   return { base, root, inst, token, admin, opts, api };
 }
 
-test('credentials are refused for new repeat terms and a risky old head holds only its destination', async t => {
+for (const [kind, personal] of Object.entries({ token: 'rft_' + 'a_-0'.repeat(8), link: 'https://portal.test/otp/832417' })) test(`credentials are refused for new repeat terms and a risky old head holds only its destination (${kind})`, async t => {
   const { inst, add, settings } = fixture(t), lease = authority(inst);
   const { message } = await import('../src/waker.ts');
   const { agentCall } = await import('../src/agent-api.ts');
   const { buildRunAuthorityAndTask, judgeLater } = await import('../src/connections.ts');
   inst.append('server', 'run', { run: 1, runner: owner, authority: lease });
-  const personal = 'rft_' + 'a_-0'.repeat(8);
   for (const field of ['instruction', 'action', 'target', 'conditions']) {
-    assert.throws(() => add({ [field]: `Only with ${personal} after review` }), { status: 400 });
+    assert.throws(() => add({ [field]: `Only with ${personal} after review` }), (err: Error & { status?: number }) => err.status === 400 && !err.message.includes(personal));
   }
   add({ conditions: 'This row will be replaced with an old rule.' });
-  const safe = add({ target: 'Safe site row' }).rules[1].rule;
+  const safe = add({ target: 'Safe site row: https://portal.test/drafts/832418' }).rules[1].rule;
   const connectionRule = add({ kind: 'connection', name: 'reports' }).rules[2].rule;
 
   // Simulate a head written before the recognizer rejected these personal tokens.

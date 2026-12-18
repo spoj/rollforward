@@ -1552,6 +1552,16 @@ test('enforce holds missing or unsafe authority without dialling either service;
       assert.equal(judgments, 0);
       assert.equal(writeUpstreamHits, hits);
     }
+    const routed = makeRun(['erp:AP/']);
+    const secretRoute = await sendViaProxy(routed.run, 'erp.rf.internal', 'POST', '/AP/otp/832417', { 'content-type': 'application/json' }, '{"qty":1}');
+    assert.equal(secretRoute.status, 403);
+    assert.ok(!secretRoute.text.includes('832417'));
+    assert.equal(judgments, 0);
+    assert.equal(writeUpstreamHits, hits);
+    const refused = routed.inst.log.findLast(e => e.op === 'call')!;
+    assert.deepEqual((refused.policy as any).stage2, { action: 'deny', reason: 'evidence_uninspectable' });
+    assert.doesNotMatch(JSON.stringify(refused), /832417/);
+
     process.env.RF_EXECPOLICY_MODE = 'observe';
     const { run, inst } = makeRun(['erp:AP/']);
     inst.append(ALICE, 'comment', { text: 'password=ambiguous-token Do not publish this draft.' });

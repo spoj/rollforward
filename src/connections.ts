@@ -12,12 +12,13 @@ import { claimApiRepeat, eligibleRepeats, graphRepeatTrial, needsRepeatReview, t
 import { currentMessage, isPerson, logIndex, namedAskTarget, type LogIndex } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
-import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
+import { REDACTED, redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
 import { compactDecision, evidence, includesApproval, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerReply, type Verdict } from './execpolicy.ts';
 import { createDecider, modelSupportsImages } from './decide.ts';
-import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
+import { scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
+import { hasCredentialLink, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
 import type { EntraLogin } from './auth.ts';
 import { token, tokenScopes } from './entra.ts';
 import { lender, loginGeneration, logins, resumeCopy, saveLogin, secret, use, type Login, type Offer } from './logins.ts';
@@ -471,7 +472,8 @@ function authorityText(e: Entry): string | null {
       && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(e.text)) {
     const scrubbed = scrubFreeTextSecretsDetailed(e.text);
     // A masked value can change the meaning of a mandatory instruction or qualification.
-    if (!scrubbed.redactedUnquotedSpan && scrubbed.text === e.text && e.text.length <= MAX_AUTHORITY_RECORD_CHARS) result = e.text.trim();
+    if (!scrubbed.redactedUnquotedSpan && scrubbed.text === e.text && e.text.length <= MAX_AUTHORITY_RECORD_CHARS &&
+        !hasCredentialLink(e.text)) result = e.text.trim();
   }
   scrubbedAuthorityText.set(e, { raw: e.text, parent: e.parent, on: e.on, thread: e.thread, ask: e.ask, text: result });
   return result;
@@ -797,7 +799,7 @@ function instanceTaskSummary(inst: Instance, opts?: { run?: number; site?: strin
   const seriesName = inst.seriesId ? treeView().series[inst.seriesId]?.name : undefined;
   const base = seriesName ? `${seriesName} / ${inst.label}` : inst.label;
   const header = opts?.site ? `${base}${opts.run !== undefined ? ` run ${opts.run}` : ''} (${opts.site})` : base;
-  return scrubFreeTextSecrets(header).slice(0, 1500);
+  return redactEvidenceLabel(header).slice(0, 1500);
 }
 
 export function buildRunAuthorityAndTask(
@@ -813,7 +815,7 @@ export function buildRunAuthorityAndTask(
     autonomous: opts.autonomous,
   });
   const task = opts.taskOverride !== undefined
-    ? scrubFreeTextSecrets(opts.taskOverride).slice(0, 1500)
+    ? redactEvidenceLabel(opts.taskOverride).slice(0, 1500)
     : instanceTaskSummary(inst, { run: opts.run, site: opts.site });
   if (opts.live && opts.run !== undefined) {
     const lease = logIndex(inst.log).runs.get(opts.run)?.[0]?.authority as Authority | undefined;
@@ -1349,7 +1351,7 @@ async function reviewWrite(decide: Decide, input: DecideInput, deadline: number,
 export async function call(a: CallRun, host: string, req: IncomingMessage, res: ServerResponse) {
   const started = performance.now(), startedAt = new Date().toISOString();
   const method = req.method!;
-  let name = host, path = redactAuditTarget(req.url ?? '/'), offer = '', privateDraft = false;
+  let name = host, path = redactEvidenceTarget(req.url ?? '/'), offer = '', privateDraft = false;
   const checkpoint = () => {
     if (a.stopped) throw new HttpError(409, 'run stopped');
     if (offer) return use(a.inst, a.n, offer);
@@ -1387,12 +1389,14 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   let apiKey = '';
   try {
     const url = URL.parse(req.url!, `https://${host}`);
-    if (!url) throw new HttpError(403, `invalid request target: ${redactAuditTarget(req.url ?? '')}`);
+    if (!url) throw new HttpError(403, `invalid request target: ${path}`);
+    const credentialTarget = path === REDACTED || redactEvidenceTarget(url.href) === REDACTED;
+    if (credentialTarget) path = REDACTED;
     // A stale run can fail the first lender() check. Don't wait for a valid lease to mask the target.
     const draftTarget = host === 'graph.microsoft.com' && a.inst.id !== 'try' && !SAFE_METHODS.has(method) && isGraphDraftSend(url.pathname);
     if (draftTarget) { privateDraft = true; path = '/graph/draft/send'; }
     const link = a.links.get(url.href), s = link ? undefined : own(host);
-    if (link) { name = link.name; if (!privateDraft) path = url.origin + sanitizePath(url.pathname); }
+    if (link) { name = link.name; if (!privateDraft && !credentialTarget) path = url.origin + sanitizePath(url.pathname); }
     // Of the connections that take the host, the one a tick names it under, as a Databricks workspace's warehouse does, or the first.
     const serving = link || s ? [] : connections().filter(c => types[c.type].hosts?.(c).some(h => covers(h, host)));
     jsonApi = !!s || serving.some(c => c.type === 'graph' || c.type === 'databricks');
@@ -1438,14 +1442,15 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     jsonApi = !!s || c?.type === 'graph' || c?.type === 'databricks';
     name = link?.name ?? c?.name ?? s?.name ?? host;
     privateDraft = draftArmed || (draftSelected && !c && !link);
-    path = privateDraft ? '/graph/draft/send' : link ? url.origin + sanitizePath(url.pathname) : redactAuditTarget(url.pathname + url.search);
+    path = privateDraft ? '/graph/draft/send' : credentialTarget ? REDACTED
+      : link ? url.origin + sanitizePath(url.pathname) : redactAuditTarget(url.pathname + url.search);
     // A target such as //elsewhere/… or https://elsewhere/… would take the request, and the credential put in, to another host, and
     // one such as http://HOST/… to it in the clear.
     if (url.origin !== `https://${host}`) throw new HttpError(403, `${host} takes requests for https://${host}, not ${url.origin}`);
     if (method === 'TRACE') throw new HttpError(403, 'a TRACE would echo the credential put in');
     if (link) use(a.inst, a.n, link.offer);
     if (mine?.expired) throw Object.assign(new HttpError(409, `${runner}'s own OpenRouter key is out of credits: they save another, or stop using it, on the Logins page${resumeCopy(a.inst, a.n)}`), { login: 'openrouter', since: loginGeneration(mine) ?? '' });
-    if (!link && !c && !s) throw new HttpError(403, `${url.origin + sanitizePath(url.pathname)} is no link a connection's answer gave this run`);
+    if (!link && !c && !s) throw new HttpError(403, `${redactEvidenceTarget(url.origin + url.pathname)} is no link a connection's answer gave this run`);
     // A draft send never has a body. Don't wait for one, or for credentials, just to refuse an unsupported send.
     if (draftArmed && bodyExpected) throw new HttpError(403, 'protected Graph draft send must not have a request body');
     // Gate granted links before policy: allow GET/HEAD on any link, and PUT/DELETE only on upload_session links.
@@ -1695,7 +1700,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           isWrite: descriptor.safe.isWrite,
           hdr: methods.hdr,
           hdrConflict: methods.hdrConflict || undefined,
-          actions: descriptor.safe.actions.length ? descriptor.safe.actions : undefined,
+          actions: !credentialTarget && descriptor.safe.actions.length ? descriptor.safe.actions : undefined,
           completeness: descriptor.safe.completeness,
           dupKeys: descriptor.safe.dupKeys,
           policy: { ...compactDecision(decision), atSeq: admissionAtSeq, ...(context && { evidence: context }) },
@@ -1716,7 +1721,10 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         return;
       }
 
-      if (decision.action === 'escalate') {
+      if (decision.action === 'escalate' && credentialTarget) {
+        decision.stage2 = { action: 'deny', reason: 'evidence_uninspectable' };
+        if (effectiveMode === 'enforce') return refusePolicy();
+      } else if (decision.action === 'escalate') {
         const decide = resolveDecider(cfg);
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
         // Raw bytes and headers are for the local operation check only. Do not
@@ -1953,7 +1961,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     const err = e as Error & { status?: number; login?: string; since?: string }, status = e instanceof HttpError ? err.status! : 502;
     const msg = privateDraft
       ? sent === undefined ? 'protected Graph draft send refused before dispatch' : 'protected Graph draft send result unavailable'
-      : scrubText(redactApiKeys(err.message, apiKey)).text;
+      : hasCredentialLink(err.message) ? 'request failed on a protected URL' : scrubText(redactApiKeys(err.message, apiKey)).text;
     if (err.login && current()) logExpired(a, err.login, err.since ?? '', byLogin(err.login) ? loginOf(byLogin(err.login)!).name : err.login, a.runner);
     log(status, 0, e instanceof HttpError ? { refused: msg } : { failed: msg });
     if (res.headersSent) return void res.destroy();

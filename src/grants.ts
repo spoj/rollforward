@@ -7,7 +7,7 @@ import { seriesDir } from './store.ts';
 import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { disallowedView, isHostDisallowed } from './connections.ts';
 import { isDisallowedHost } from './shared/hosts.ts';
-import { redactAuditTarget } from './redact.ts';
+import { redactEvidenceTarget } from './evidence-redaction.ts';
 
 // Grants, in .rf/grants.json: a person's use of their login to a website in one workspace, (workspace, person, site). The person
 // asks, with a reason, once they've signed in to it; one of the workspace's owners (or an admin where the workspace has none)
@@ -75,7 +75,7 @@ export function visible(me: Me) {
     const website = Object.hasOwn(catalog, catalogSite) ? catalog[catalogSite] : undefined;
     const personName = people[g.person]?.name ?? g.person, workspaceName = t.workspaces[g.workspace].name;
     const u = used.get(`${g.workspace} ${g.person} ${g.site}`), use = g.state === 'approved' ? { runs: u?.runs.size ?? 0, wrote: u?.wrote.size ?? 0, last: u?.last ?? null } : null;
-    const safeUrl = website ? redactAuditTarget(website.url) : '';
+    const safeUrl = website ? redactEvidenceTarget(website.url) : '';
     const host = website ? (URL.parse(website.url)?.hostname ?? safeUrl) : g.site;
     const disallowed = website ? (disallow.length > 0 && isDisallowedHost(disallow, host)) : false;
     const archived = !website || website.status !== 'active';

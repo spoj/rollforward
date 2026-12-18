@@ -23,6 +23,7 @@ import { checkTicks, connectService, grantMatchesLogin, logins, runnerAt, ownerO
 import { agentCall } from './agent-api.ts';
 import { parseRepeatChange, repeatSettings } from './repeat.ts';
 import { scanJsonDuplicateKeys } from './redact.ts';
+import { hasCredentialLink } from './evidence-redaction.ts';
 import { checkLogins } from './entra.ts';
 import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, types as connectionTypes, disallowedView, drainVerdicts, except, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
@@ -3287,8 +3288,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (run) return send(res, 200, `${{ question: 'asked', proposal: 'proposed' }[ask as string] ?? 'said'} c${said.seq}${under ? `, under ${thread}` : ''}`);
     res.setHeader('X-RF-Comment-Seq', said.seq);
     // Until a task is renamed, its owner's first root prompt's opening words name it.
-    const s = t.series[inst.seriesId], words = text.trim().split(/\s+/).slice(0, 6).join(' ').replace(/^\.+/, '').slice(0, 60);
-    if (s.single && !under && words && words !== 'AGENTS.md' && !inst.log.some(e => e.op === 'rename' || (e.op === 'comment' && e !== said && isPerson(e) && !e.parent))) {
+    const s = t.series[inst.seriesId], opening = text.trim().split(/\s+/).slice(0, 6).join(' ').replace(/^\.+/, '');
+    const words = opening.slice(0, 60);
+    if (s.single && !under && words && words !== 'AGENTS.md' && !hasCredentialLink(opening) &&
+        !inst.log.some(e => e.op === 'rename' || (e.op === 'comment' && e !== said && isPerson(e) && !e.parent))) {
       await inOrder(inst.seriesId, async () => {
         if (inst.hole || inst.doc.status !== 'open' || inst.closing || isMounting(inst.seriesId)) return;
         const liveTree = tree(), liveS = liveTree.series[inst.seriesId];
