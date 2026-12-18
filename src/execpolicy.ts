@@ -90,6 +90,7 @@ export type DecideInput = {
   window?: BrowserWindowContext
   images?: DecideImage[]
   beforeDispatch?: true
+  graphDraftSend?: import('./connections/graph-draft-send.ts').GraphDraftSendFacts
 }
 export type Decide = (q: DecideInput, signal: AbortSignal) => Promise<Verdict>
 

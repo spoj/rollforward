@@ -21,6 +21,7 @@ import type { EntraLogin } from './auth.ts';
 import { token } from './entra.ts';
 import { lender, loginGeneration, logins, resumeCopy, saveLogin, secret, use, type Offer } from './logins.ts';
 import graph from './connections/graph.ts';
+import { graphDraftDeadline, graphDraftScopesAvailable, graphDraftTrial, isGraphDraftSend, reviewGraphDraftSend } from './connections/graph-draft-send.ts';
 import databricks from './connections/databricks.ts';
 import service, { normalizeServiceUpstreamBase } from './connections/service.ts';
 import * as openrouter from './connections/openrouter.ts';
@@ -1190,9 +1191,9 @@ async function readStreamPrefix(
 }
 
 export async function call(a: CallRun, host: string, req: IncomingMessage, res: ServerResponse) {
-  const startedAt = new Date().toISOString();
+  const started = performance.now(), startedAt = new Date().toISOString();
   const method = req.method!;
-  let name = host, path = redactAuditTarget(req.url ?? '/'), offer = '';
+  let name = host, path = redactAuditTarget(req.url ?? '/'), offer = '', privateDraft = false;
   const checkpoint = () => {
     if (a.stopped) throw new HttpError(409, 'run stopped');
     const lent = lender(a.inst, a.n);
@@ -1237,11 +1238,22 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     const serving = link || s ? [] : connections().filter(c => types[c.type].hosts?.(c).some(h => covers(h, host)));
     jsonApi = !!s || serving.some(c => c.type === 'graph' || c.type === 'databricks');
     // The runner's own OpenRouter key, where they use it, in place of the server's, never falling back to it.
-    const runner = a.runner, { logins: ticked } = lender(a.inst, a.n), mine = s === openrouter ? logins(runner).find(l => l.id === 'openrouter' && l.enabled) : undefined;
+    const runner = a.runner, { by: runOwner, logins: ticked } = lender(a.inst, a.n), mine = s === openrouter ? logins(runner).find(l => l.id === 'openrouter' && l.enabled) : undefined;
     const c = serving.find(c => ticked.some(t => t.startsWith(`${loginOf(c).id}:${host}/`))) ?? serving[0];
+    const draftSelected = c?.type === 'graph' && host === 'graph.microsoft.com' && a.inst.id !== 'try' && !SAFE_METHODS.has(method) &&
+      graphDraftTrial(a.inst.seriesId, runOwner) && isGraphDraftSend(url.pathname);
+    const draftCfg = draftSelected ? loadExecPolicyConfig() : undefined;
+    const draftArmed = draftSelected && resolveExecPolicyMode({ workspaceId: treeView().series[a.inst.seriesId]?.workspace, seriesId: a.inst.seriesId }) === 'enforce';
+    const draftDeadline = graphDraftDeadline(started, draftCfg?.decide?.deadlineMs);
+    const graphConnectionRef = () => readView<Record<string, unknown>>('connections.json', {})[c!.name];
+    const draftConnection = draftArmed ? graphConnectionRef() : undefined;
+    const graphBase = () => upstreams['graph.microsoft.com'] ?? 'https://graph.microsoft.com';
+    const draftBase = draftArmed ? graphBase() : undefined;
+    let draftLoginGeneration: string | undefined, authorizeDraft: ((check: () => void) => Promise<string>) | undefined;
     jsonApi = !!s || c?.type === 'graph' || c?.type === 'databricks';
     name = link?.name ?? c?.name ?? s?.name ?? host;
-    path = link ? url.origin + sanitizePath(url.pathname) : redactAuditTarget(url.pathname + url.search);
+    privateDraft = draftArmed;
+    path = privateDraft ? '/graph/draft/send' : link ? url.origin + sanitizePath(url.pathname) : redactAuditTarget(url.pathname + url.search);
     // A target such as //elsewhere/… or https://elsewhere/… would take the request, and the credential put in, to another host, and
     // one such as http://HOST/… to it in the clear.
     if (url.origin !== `https://${host}`) throw new HttpError(403, `${host} takes requests for https://${host}, not ${url.origin}`);
@@ -1250,6 +1262,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     if (mine?.expired) throw Object.assign(new HttpError(409, `${runner}'s own OpenRouter key is out of credits: they save another, or stop using it, on the Logins page${resumeCopy(a.inst, a.n)}`), { login: 'openrouter', since: loginGeneration(mine) ?? '' });
     if (!link && !c && !s) throw new HttpError(403, `${url.origin + sanitizePath(url.pathname)} is no link a connection's answer gave this run`);
     const parsedMethods = parseSemanticMethods(method, req.headers);
+    const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
+    // A draft send never has a body. Don't wait for one, or for credentials, just to refuse an unsupported send.
+    if (draftArmed && bodyExpected) throw new HttpError(403, 'protected Graph draft send must not have a request body');
     // Gate granted links before policy: allow GET/HEAD on any link, and PUT/DELETE only on upload_session links.
     if (link) {
       const cleanMethod = parsedMethods.effectiveMethod === method && !parsedMethods.invalidOrConflictingOverride && !parsedMethods.attemptedDowngrade;
@@ -1285,7 +1300,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       }
     };
     if (
-      !link &&
+      !link && !draftArmed &&
       c?.type !== 'service' &&
       (s || ['POST', 'PATCH'].includes(method) || ['POST', 'PATCH'].includes(parsedMethods.effectiveMethod) || (method === 'PUT' && isJson && lastSeg !== 'content'))
     ) {
@@ -1339,7 +1354,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       out = checked.json ?? json;
       redirect = checked.redirect;
       targetPath = checked.pathname ?? url.pathname;
-      as = use(a.inst, a.n, offer = checked.offer).email;
+      const selected = use(a.inst, a.n, offer = checked.offer);
+      as = selected.email;
+      if (draftArmed) draftLoginGeneration = loginGeneration(selected.login);
       if (c.type === 'service') {
         let k = process.env[`RF_SERVICE_KEY_${c.name.toUpperCase().replaceAll('-', '_')}`];
         if (c.key) {
@@ -1349,6 +1366,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         }
         if (!k) throw new HttpError(502, `${c.name}: set --key or RF_SERVICE_KEY_${c.name.toUpperCase().replaceAll('-', '_')}`);
         auth = { authorization: `Bearer ${k}`, 'x-rf-runner': as, 'x-rf-instance': a.inst.id, 'x-rf-run': String(a.n), 'x-rf-series': a.inst.seriesId, 'x-rf-workspace': a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace ?? '' : '' };
+      } else if (draftArmed && offer.startsWith('m365:mail:') && isGraphDraftSend(targetPath)) {
+        authorizeDraft = async check => auth.authorization = `Bearer ${await token(as, login.id, login.scope, check)}`;
       } else auth = { authorization: `Bearer ${await token(as, login.id, login.scope, checkpoint)}` };
     }
     if (s) {
@@ -1371,7 +1390,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     if (link) use(a.inst, a.n, link.offer);
 
     // Unified RequestDescriptor + pure transport projection + execpolicy admission for non-LLM, non-link API connections.
-    const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
     const isWrite =
       !SAFE_METHODS.has(parsedMethods.wireMethod) ||
       !SAFE_METHODS.has(parsedMethods.effectiveMethod) ||
@@ -1381,7 +1399,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     let prefixEof = false;
     let deferredJudge: DecideInput | undefined;
     if (!s && !link) {
-      const descUrl = new URL(`${url.origin}${targetPath}${url.search}`);
       // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
       let effectiveRaw: Buffer | undefined = body !== undefined ? body : (!bodyExpected ? Buffer.alloc(0) : undefined);
       let bodyComplete = effectiveRaw !== undefined;
@@ -1445,21 +1462,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         verifyServiceConnection();
       }
 
-      const descHeaders = rewroteEncodedBody
-        ? Object.fromEntries(Object.entries(req.headers).filter(([k]) => k !== 'content-encoding'))
-        : req.headers;
-      const { descriptor, methods, bodyPreview } = buildApiRequestDescriptor({
-        connection: name,
-        rawDupKeys: rawDupKeys || undefined,
-        method,
-        methods: parsedMethods,
-        url: descUrl,
-        headers: descHeaders,
-        rawBody: effectiveRaw,
-        bodyComplete,
-        transport,
-        transportReasons,
-      });
       const cfg = loadExecPolicyConfig();
       let runEntry = runEntries.get(a);
       if (!runEntry) {
@@ -1470,7 +1472,29 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
       const scope = { workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined };
-      const effectiveMode = cfg.configError ? 'enforce' : resolveExecPolicyMode(scope);
+      const effectiveMode = cfg.configError || authorizeDraft
+        ? 'enforce'
+        : resolveExecPolicyMode(scope);
+      const guardedDraft = draftSelected && effectiveMode === 'enforce' && offer.startsWith('m365:mail:') && isGraphDraftSend(targetPath);
+      if (guardedDraft) {
+        privateDraft = true;
+        path = '/graph/draft/send'; // No mailbox or draft ID in the trial audit or judge projection.
+      }
+      const descHeaders = rewroteEncodedBody
+        ? Object.fromEntries(Object.entries(req.headers).filter(([k]) => k !== 'content-encoding'))
+        : req.headers;
+      const { descriptor, methods, bodyPreview } = buildApiRequestDescriptor({
+        connection: name,
+        rawDupKeys: rawDupKeys || undefined,
+        method,
+        methods: parsedMethods,
+        url: new URL(`${url.origin}${guardedDraft ? path : targetPath + url.search}`),
+        headers: descHeaders,
+        rawBody: effectiveRaw,
+        bodyComplete,
+        transport,
+        transportReasons,
+      });
       const admissionAtSeq = logHeadSeq(a.inst.log);
       const projHash = computeProjectionHash(descriptor.safe);
 
@@ -1535,14 +1559,43 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           const reviewed = buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq });
           const reviewedSnapshot = JSON.stringify(reviewed);
           const input = buildDecideInput(reviewed);
-          decision.stage2 = reviewed.authority.incomplete
-            ? { action: 'deny', reason: 'authority_incomplete' }
-            : decide
+          if (reviewed.authority.incomplete) {
+            decision.stage2 = { action: 'deny', reason: 'authority_incomplete' };
+          } else if (guardedDraft && !reviewed.authority.signedProposals.length) {
+            decision.stage2 = { action: 'deny', reason: 'draft_no_approval' };
+          } else if (guardedDraft && decide) {
+            const closed = new AbortController(), close = () => closed.abort();
+            res.once('close', close);
+            try {
+              decision.stage2 = await reviewGraphDraftSend({
+                pathname: targetPath, search: url.search, method, hasBody: bodyExpected || !!body?.length,
+                headers: req.headers, base: draftBase!, authorize: authorizeDraft!, runner: as, offer,
+                deadline: draftDeadline, signal: closed.signal,
+                checkpoint: () => {
+                  if (!authorizeDraft || a.stopped || (a.live && !a.live()) || res.destroyed || res.closed ||
+                      !graphDraftTrial(a.inst.seriesId, as) || graphBase() !== draftBase || graphConnectionRef() !== draftConnection ||
+                      loadExecPolicyConfig() !== draftCfg || resolveExecPolicyMode({ workspaceId: instWorkspace, seriesId: a.inst.seriesId }) !== 'enforce')
+                    throw new HttpError(409, 'draft send access changed');
+                  const { email, login } = use(a.inst, a.n, offer);
+                  if (email !== as || login.id !== 'm365' || login.expired || !draftLoginGeneration || loginGeneration(login) !== draftLoginGeneration)
+                    throw new HttpError(409, 'draft send credential changed');
+                  if (!graphDraftScopesAvailable(login.scopes, offer !== `m365:mail:${as}`))
+                    throw new HttpError(409, 'draft send credential lacks current scopes');
+                },
+              }, (graphDraftSend, signal) => {
+                if (JSON.stringify(buildRunAuthorityAndTask(a.inst, authorityOpts)) !== reviewedSnapshot)
+                  return Promise.resolve({ action: 'deny', reason: 'authority_changed' });
+                return decide({ ...input, graphDraftSend }, signal);
+              });
+            } finally { res.off('close', close); }
+          } else {
+            decision.stage2 = decide
               ? await decide(input, AbortSignal.timeout(deadlineMs)).catch(err => {
                   console.error(`stage2 verdict failed (${decision.decisionId}):`, sanitizeStage2Error(err));
                   return { action: 'deny' as const, reason: 'stage2_error' };
                 })
               : { action: 'deny', reason: 'no_decider' };
+          }
           recordStage2Cost(a.inst, decision.stage2, {
             run: a.n,
             person: a.runner,
@@ -1551,7 +1604,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
               if (est) a.estimated = true;
             },
           });
-          if (decision.stage2.action === 'deny') {
+          if (decision.stage2.action !== 'allow') {
             refusePolicy();
             return;
           }
@@ -1569,6 +1622,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           const latest = buildRunAuthorityAndTask(a.inst, authorityOpts);
           if (latest.authority.incomplete || JSON.stringify(latest) !== reviewedSnapshot) {
             decision.stage2 = { action: 'deny', reason: latest.authority.incomplete ? 'authority_incomplete' : 'authority_changed' };
+            refusePolicy();
+            return;
+          }
+          if (guardedDraft && performance.now() >= draftDeadline) {
+            decision.stage2 = { ...decision.stage2, action: 'deny', reason: 'draft_evidence_timeout' };
             refusePolicy();
             return;
           }
@@ -1624,7 +1682,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       // An answer's links go through for this run; what a service's answer cost, whole, in its stream's events, from OpenRouter's
       // generation endpoint, or estimated where none could be learned, adds to the run's as it comes.
       if (c && types[c.type].links && /json/i.test(answer.type)) {
-        if (answer.invalidJson) console.error(`${name}: invalid JSON metadata on ${method} ${targetPath} (${answer.status}, ${answer.bytes} bytes)`);
+        if (answer.invalidJson) console.error(`${name}: invalid JSON metadata on ${method} ${privateDraft ? path : targetPath} (${answer.status}, ${answer.bytes} bytes)`);
         if (answer.parsed !== undefined && current()) {
           try {
             const links = await types[c.type].links!(answer.parsed, targetPath, as, ticks, checkpoint, method, answer.status);
@@ -1680,7 +1738,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   } catch (e) {
     // A refusal, or an expired login, is the server's answer; anything else, a failure to reach the host.
     const err = e as Error & { status?: number; login?: string; since?: string }, status = e instanceof HttpError ? err.status! : 502;
-    const msg = scrubText(redactApiKeys(err.message, apiKey)).text;
+    const msg = privateDraft
+      ? sent === undefined ? 'protected Graph draft send refused before dispatch' : 'protected Graph draft send result unavailable'
+      : scrubText(redactApiKeys(err.message, apiKey)).text;
     if (err.login && current()) logExpired(a, err.login, err.since ?? '', byLogin(err.login) ? loginOf(byLogin(err.login)!).name : err.login, a.runner);
     log(status, 0, e instanceof HttpError ? { refused: msg } : { failed: msg });
     if (res.headersSent) return void res.destroy();

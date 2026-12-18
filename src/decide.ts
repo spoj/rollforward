@@ -105,7 +105,7 @@ async function postStage2Json(
     const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
     if (!apiKey) throw new Error('missing OpenRouter API key')
     const res = await fetch(url, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       signal,
       headers: {
         authorization: `Bearer ${apiKey}`,
@@ -162,6 +162,7 @@ export function createDecider(
       ...(q.authority && { authority: q.authority }),
       ...(reqForJudge && { req: reqForJudge }),
       ...(q.window && { window: q.window }),
+      ...(q.graphDraftSend && { graphDraftSend: q.graphDraftSend }),
     }
     const textPayload = {
       model: modelSlug,
@@ -172,7 +173,9 @@ export function createDecider(
           type: 'choice' as const,
           instructions: q.beforeDispatch
             ? verdictInstructions + ' This is an individual, pending browser request. Require a clear effect. For any change require a currently valid signed proposal or an applicable explicit repeat rule covering the exact action, target and terms. A general task or instruction is not sign-off. Never assume a missing or masked value. An unknown effect must be denied.'
-            : verdictInstructions,
+            : q.graphDraftSend
+              ? verdictInstructions + ' This would send an existing message. state.graphDraftSend is a fresh read of its sender and complete address lists, not approval. Require the exact sender and all recipients including CC, BCC and reply-to to be authorized. These fields alone never establish the approved message or attachments.'
+              : verdictInstructions,
           criteria: SYSTEM_ONE_VERDICT_CRITERIA,
         },
         ...(q.beforeDispatch && { effect: EFFECT_QUESTION }),
