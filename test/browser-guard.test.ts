@@ -1,0 +1,184 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { initSystem, saveTree, writeJson } from '../src/system.ts';
+import { createInstance, openStore, type Instance } from '../src/store.ts';
+import { ownSeries } from './owner-fixture.ts';
+import { authority } from '../src/logins.ts';
+import { createDecider } from '../src/decide.ts';
+import { DEFAULT_DECIDE_MODEL, type Decide, type DecideInput } from '../src/execpolicy.ts';
+import { DESC_V, REDACT_V, EXTRACTOR_V } from '../src/extract.ts';
+import { startGuard } from '../src/browser-guard.ts';
+import type { GuardProjection, GuardMode } from '../src/guard-policy.ts';
+
+const tmp = mkdtempSync(join(tmpdir(), 'rf-live-guard-'));
+const owner = 'owner@example.test', catalogId = 'ledger', site = 'ledger-main';
+initSystem(tmp);
+openStore(tmp);
+saveTree({ workspaces: { w: { name: 'Trial', owners: [owner], members: [] } }, series: { s: { name: 'Finance', workspace: 'w' } } });
+writeJson('users.json', { [owner]: { role: 'user' } });
+writeJson('capabilities.json', { 'browser-guard': [owner] });
+mkdirSync(join(tmp, 'series', 's'), { recursive: true });
+ownSeries('s', owner, ['web:' + site]);
+let counter = 0;
+function period(approved = true) {
+  const inst = createInstance('s', `Period ${++counter}`, owner);
+  inst.append('server', 'run', { run: 1, runner: owner, authority: authority(inst) });
+  if (approved) {
+    const proposal = inst.append('agent', 'comment', { run: 1, ask: 'proposal', authorityOwner: owner, authorityEpoch: authority(inst).epoch,
+      text: 'Save the two draft rows on the ledger; do not post.' });
+    inst.append(owner, 'signoff', { on: proposal.seq, approved: true, text: 'No other changes.' });
+  }
+  return inst;
+}
+
+function projection(body = 'action=save&row=1', path = '/form'): GuardProjection {
+  const isWrite = !!body, method = isWrite ? 'POST' : 'GET';
+  return { descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V, surface: 'browser', target: { site: catalogId },
+    seq: ++counter, t: new Date().toISOString(), kind: 'http', scheme: 'https', authority: 'bank.test', path,
+    url: 'https://bank.test' + path, method, effectiveMethod: method, methodSource: 'wire', isWrite,
+    ...(body && { bodyPreview: body, reqType: 'application/x-www-form-urlencoded' }),
+    actions: isWrite ? [{ family: 'rest', op: 'rest:POST', coverage: 'complete' }] : [],
+    prefixBytes: Buffer.byteLength(body), bodyComplete: true, decodeComplete: true,
+    completeness: { transport: 'complete', decode: isWrite ? 'complete' : 'none', extract: isWrite ? 'complete' : 'none' } };
+}
+
+const polls = new Map<string, ServerResponse>();
+const answers = new Map<string, string>();
+const seenModel: any[] = [];
+let classification: unknown;
+const service = createServer(async (req, res) => {
+  if (req.url === '/api/v1/systemone') {
+    seenModel.push(JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString()));
+    return void res.end(JSON.stringify({ usage: { cost: 0 }, answers: { effect: classification,
+      verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.96, deny: 0.04 }, confidence: 0.91 } } }));
+  }
+  const match = /^\/sessions\/([a-f0-9]+)\/guard$/.exec(req.url!);
+  if (!match || req.headers.authorization !== 'Bearer test-client') return void res.writeHead(403).end();
+  if (req.method === 'GET') {
+    polls.set(match[1], res);
+    res.once('close', () => { if (polls.get(match[1]) === res) polls.delete(match[1]); });
+    return;
+  }
+  const payload = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+  assert.deepEqual(Object.keys(payload).sort(), ['action', 'id']);
+  assert.ok(!answers.has(payload.id), 'never return a second verdict for a ticket');
+  answers.set(payload.id, payload.action);
+  res.end('{"accepted":true}');
+});
+service.listen(0, '127.0.0.1');
+await once(service, 'listening');
+const base = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
+process.env.RF_BROWSER_URL = base;
+process.env.RF_BROWSER_KEY = 'test-client';
+after(() => { service.close(); service.closeAllConnections(); rmSync(tmp, { recursive: true, force: true }); });
+
+async function until(f: () => boolean) {
+  const end = performance.now() + 4000;
+  while (!f()) {
+    if (performance.now() >= end) throw Error('timed out waiting for fake service');
+    await sleep(3);
+  }
+}
+function session(inst: Instance, decide: Decide, mode: GuardMode = 'enforce') {
+  process.env.RF_BROWSER_GUARD = JSON.stringify({ [catalogId]: { mode, reads: ['https://bank.test/base.css'] } });
+  const sessionId = randomBytes(8).toString('hex');
+  let live = true;
+  const stop = startGuard({ sessionId, inst, run: 1, site, catalogId, owner, mode, decide, current: () => live });
+  const send = async (requests: GuardProjection[], remainingMs = 2000) => {
+    await until(() => polls.has(sessionId));
+    const batch = requests.map(request => ({ id: randomBytes(16).toString('hex'), remainingMs, request }));
+    const res = polls.get(sessionId)!;
+    polls.delete(sessionId);
+    res.end(JSON.stringify({ requests: batch }));
+    return batch.map(b => b.id);
+  };
+  return { stop, send, revoke() { live = false; }, async check(...requests: GuardProjection[]) {
+    const ids = await send(requests);
+    await until(() => ids.every(id => answers.has(id)));
+    return ids.map(id => answers.get(id));
+  } };
+}
+const change: Decide = async () => ({ action: 'allow', effect: 'change', reason: 'allow' });
+
+test('a clear read can pass; a change needs an actual approval, and unknown or missing facts never pass', async t => {
+  const inst = period(false), seen: DecideInput[] = [];
+  const s = session(inst, async q => {
+    seen.push(q);
+    if (q.req?.method === 'GET') return { action: 'allow', reason: 'allow', effect: 'read' };
+    return { action: 'allow', reason: 'allow', effect: q.req?.dupKeys ? undefined : 'change' };
+  });
+  t.after(s.stop);
+  assert.deepEqual(await s.check(projection('', '/base.css'), projection('', '/open'), projection(),
+    { ...projection(), reqTrunc: true }, { ...projection(), live: true }, { ...projection(), bodyPreview: undefined },
+    { ...projection(), kind: 'upgrade' }, { ...projection(), target: { site: 'other' } }),
+    ['allow', 'allow', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny']);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].beforeDispatch, true);
+  assert.ok(inst.log.some(e => e.reason === 'no_approval'));
+  assert.ok(!JSON.stringify(inst.log).includes('action=save'));
+});
+
+test('only one concurrent claim; no retry even across browser sessions; another row is a separate effect', async t => {
+  const inst = period();
+  const s = session(inst, change);
+  t.after(s.stop);
+  assert.deepEqual((await s.check(projection(), projection())).sort(), ['allow', 'deny']);
+  s.stop();
+  const other = session(inst, change);
+  t.after(other.stop);
+  assert.deepEqual(await other.check(projection(), projection('action=save&row=2')), ['deny', 'allow']);
+  assert.equal(inst.log.filter(e => e.claim).length, 2);
+  assert.ok(!JSON.stringify(inst.log).includes('action=save'));
+});
+
+test('a newer owner instruction invalidates an outstanding allow, regardless of the model', async t => {
+  const inst = period();
+  const s = session(inst, async () => {
+    inst.append(owner, 'comment', { text: 'Hold all changes until tomorrow.' });
+    return { action: 'allow', effect: 'change', reason: 'allow' };
+  });
+  t.after(s.stop);
+  assert.deepEqual(await s.check(projection()), ['deny']);
+  assert.ok(inst.log.some(e => e.reason === 'stale'));
+});
+
+test('no late release, including a decider which ignores cancellation or loses access in flight', async t => {
+  for (const revoke of [true, false]) {
+    const inst = period();
+    const started = Promise.withResolvers<void>(), wait = Promise.withResolvers<void>();
+    const s = session(inst, async () => { started.resolve(); await wait.promise; return { action: 'allow', effect: 'change', reason: 'late' }; });
+    t.after(s.stop);
+    const [id] = await s.send([projection()], 125);
+    await started.promise;
+    if (revoke) s.revoke(); else await sleep(145);
+    wait.resolve();
+    await sleep(40);
+    assert.notEqual(answers.get(id), 'allow');
+    assert.ok(!inst.log.some(e => e.claim));
+    s.stop();
+  }
+});
+
+test('one ZDR call classifies the effect and checks permission; missing and uncertain effects deny', async t => {
+  const decide = createDecider({ model: DEFAULT_DECIDE_MODEL, deadlineMs: 2000, maxInFlight: 2 }, { baseUrl: () => base, apiKey: () => 'test-key' });
+  const inst = period(), s = session(inst, decide, 'observe');
+  t.after(s.stop);
+  for (const [effect, action] of [[undefined, 'deny'], [{ type: 'choice', choice: 'read', probabilities: { read: 0.6 } }, 'deny'],
+    [{ type: 'choice', choice: 'change', probabilities: { change: 0.97 } }, 'allow']] as const) {
+    classification = effect;
+    assert.deepEqual(await s.check(Object.assign(projection(), { unusedHeader: 'should-not-be-forwarded' })), [action]);
+  }
+  assert.equal(seenModel.length, 3);
+  assert.deepEqual(Object.keys(seenModel[0].questions), ['verdict', 'effect']);
+  assert.deepEqual(seenModel[0].provider, { data_collection: 'deny', zdr: true });
+  assert.equal(seenModel[0].state.req.bodyPreview, 'action=save&row=1');
+  assert.ok(!JSON.stringify(seenModel).includes('should-not-be-forwarded'));
+  assert.ok(!inst.log.some(e => e.claim), 'an observation cannot spend approval');
+});

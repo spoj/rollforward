@@ -1,0 +1,232 @@
+import { createHmac } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { buildRunAuthorityAndTask, recordStage2Cost, resolveLiveExecPolicyDecider } from './connections.ts';
+import { evidence, loadExecPolicyConfig, stage1, type AuthorityContext, type Decide } from './execpolicy.ts';
+import { DESC_V, EXTRACTOR_V, REDACT_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
+import { guardMode, knownRead, type GuardMode, type GuardProjection } from './guard-policy.ts';
+import { logIndex } from './messages.ts';
+import { parseJsonSafe, scrubFreeTextSecrets } from './redact.ts';
+import type { Authority } from './series.ts';
+import { logHeadSeq, type Entry, type Instance } from './store.ts';
+import { key } from './system.ts';
+
+export { guardMode, type GuardMode };
+
+type Session = {
+  sessionId: string; inst: Instance; run: number; site: string; catalogId: string; owner: string;
+  mode: GuardMode; decide?: Decide; current: () => boolean;
+};
+type Ticket = { id: string; remainingMs: number; request: GuardProjection };
+type Action = 'allow' | 'deny';
+const MAX_HOLD_MS = 2_000;
+const MAX_CALLS = 512;
+
+// This channel can return only one bit of permission to the browser, for one pending id.
+// No callbacks to a supplied URL, no retries of decisions and no service error bodies in logs.
+async function exchange(endpoint: string, signal: AbortSignal, decision?: { id: string; action: Action }) {
+  const response = await fetch(endpoint, {
+    method: decision ? 'POST' : 'GET', redirect: 'error', signal,
+    headers: { authorization: `Bearer ${process.env.RF_BROWSER_KEY}`, ...(decision && { 'content-type': 'application/json' }) },
+    ...(decision && { body: JSON.stringify(decision) }),
+  });
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
+    throw new Error('guard unavailable');
+  }
+  const parts: Uint8Array[] = [];
+  let bytes = 0;
+  for await (const part of response.body) {
+    if ((bytes += part.length) > (decision ? 1024 : 128 * 1024)) throw new Error('guard reply too large');
+    parts.push(part);
+  }
+  const parsed = parseJsonSafe(Buffer.concat(parts).toString());
+  if (!parsed.ok || parsed.dupKeys) throw new Error('bad guard reply');
+  return parsed.value;
+}
+
+// The browser is a trusted, authenticated producer. Still reject incomplete or legacy
+// projections, and only forward the data needed by the classifier, not arbitrary headers,
+// extra fields, a screenshot, request outcomes or later contents of the page.
+function project(site: string, r: GuardProjection): { req: SafeRequestProjection; bodyPreview?: string } | undefined {
+  if (r?.descV !== DESC_V || r.redactV !== REDACT_V || r.extractorV !== EXTRACTOR_V || r.surface !== 'browser' ||
+      r.kind !== 'http' || r.live || !r.target || !('site' in r.target) || r.target.site !== site ||
+      (r.scheme !== 'https' && r.scheme !== 'http') || !Number.isSafeInteger(r.seq) || r.seq < 1 ||
+      !r.bodyComplete || !r.decodeComplete || r.reqOmitted || r.reqTrunc || r.dupKeys ||
+      r.hdrConflict || r.overrideInvalid || r.overrideDowngrade || !/^[A-Z]{3,16}$/.test(r.method) || !/^[A-Z]{3,16}$/.test(r.effectiveMethod) ||
+      typeof r.isWrite !== 'boolean' || !Number.isSafeInteger(r.prefixBytes) || r.prefixBytes < 0 ||
+      (r.declaredBytes !== undefined && r.declaredBytes !== r.prefixBytes) ||
+      (!r.isWrite && (!SAFE_METHODS.has(r.method) || r.method !== r.effectiveMethod || r.methodSource !== 'wire' || r.hdr || r.prefixBytes)) ||
+      r.completeness?.transport !== 'complete' || !['complete', 'none'].includes(r.completeness.decode) ||
+      (r.isWrite && r.completeness.extract !== 'complete') || !Array.isArray(r.actions) ||
+      r.actions.some(a => a?.coverage !== 'complete' || a.family !== 'rest' || a.op !== `rest:${r.effectiveMethod}`)) return;
+  if (typeof r.authority !== 'string' || !r.authority || typeof r.path !== 'string' || !r.path.startsWith('/') ||
+      typeof r.url !== 'string' || r.url.split('?')[0] !== `${r.scheme}://${r.authority}${r.path}` ||
+      r.url.includes('…') || (r.reqType !== undefined && typeof r.reqType !== 'string')) return;
+  const preview = r.bodyPreview;
+  if (r.prefixBytes && (typeof preview !== 'string' || !preview || Buffer.byteLength(preview) > 2048 || preview.includes('…'))) return;
+  const { descV, redactV, extractorV, seq, scheme, authority, path, url, method, effectiveMethod, methodSource, isWrite,
+    reqType, declaredBytes, prefixBytes, bodyComplete, decodeComplete } = r;
+  const { transport, decode, extract } = r.completeness;
+  return {
+    req: {
+      descV, redactV, extractorV, surface: 'browser', target: { site }, seq, t: new Date().toISOString(), kind: 'http',
+      scheme, authority, path, url, method, effectiveMethod, methodSource, isWrite, reqType, declaredBytes, prefixBytes,
+      bodyComplete, decodeComplete, completeness: { transport, decode, extract },
+      actions: r.actions.map(({ family, op, coverage }) => ({ family, op, coverage, resource: path })),
+    },
+    ...(prefixBytes && { bodyPreview: scrubFreeTextSecrets(preview!) }),
+  };
+}
+
+// The model may help identify a change. It cannot manufacture a human decision. A
+// repeated *visible* change under the same authority needs reconciliation, not an
+// implicit retry. These keys can refuse a replay; they must never grant permission.
+function claimOf(s: Session, lease: Authority, a: AuthorityContext, req: SafeRequestProjection, preview?: string) {
+  return createHmac('sha256', key('seal.key')).update('browser-change-v1\0').update(JSON.stringify([
+    s.inst.id, lease.epoch, s.catalogId, s.site, a.signedProposals,
+    req.effectiveMethod, req.url, req.reqType, preview,
+  ])).digest('hex');
+}
+const claimIndexes = new WeakMap<readonly Entry[], { count: number; keys: Set<string> }>();
+function claimed(log: readonly Entry[], claim: string) {
+  const entries = logIndex(log).byOp.get('browser-guard') ?? [];
+  let index = claimIndexes.get(log);
+  if (!index || index.count > entries.length) claimIndexes.set(log, index = { count: 0, keys: new Set() });
+  for (; index.count < entries.length; index.count++) {
+    const entry = entries[index.count];
+    if (entry.by === 'server' && typeof entry.claim === 'string') index.keys.add(entry.claim);
+  }
+  return index.keys.has(claim);
+}
+
+// A separate, bounded live pool: queued retrospective audits cannot consume its slots.
+// Abort the wait as well as the model call. The authoritative deadline, including
+// upload capture and both directions over the network, is enforced by the browser.
+let busy = 0;
+const waiters = new Set<() => void>();
+async function acquire(signal: AbortSignal) {
+  while (!signal.aborted) {
+    if (busy < (loadExecPolicyConfig().decide?.maxInFlight ?? 4)) {
+      busy++;
+      return true;
+    }
+    if (waiters.size >= 64) return false;
+    await new Promise<void>(resolve => {
+      const wake = () => {
+        signal.removeEventListener('abort', wake);
+        waiters.delete(wake);
+        resolve();
+      };
+      waiters.add(wake);
+      signal.addEventListener('abort', wake, { once: true });
+    });
+  }
+  return false;
+}
+function release() {
+  busy--;
+  waiters.values().next().value?.();
+}
+
+export function startGuard(s: Session): () => void {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(s.sessionId)) throw new Error('invalid guard session');
+  const endpoint = `${process.env.RF_BROWSER_URL ?? 'http://127.0.0.1:8797'}/sessions/${s.sessionId}/guard`;
+  const controller = new AbortController();
+  const life = controller.signal;
+  const { inst, run, owner, site, catalogId, mode } = s;
+  const lease = logIndex(inst.log).runs.get(run)?.[0]?.authority as Authority | undefined;
+  let calls = 0;
+  if (!lease || lease.owner !== owner || !lease.epoch) throw new Error('missing browser authority');
+  const current = () => !life.aborted && !inst.hole && s.current() && guardMode(owner, catalogId) === mode;
+  const snapshot = () => buildRunAuthorityAndTask(inst, { owner, run, site, epoch: lease.epoch, autonomous: lease.autonomous });
+
+  async function review({ id, request, remainingMs }: Ticket, start: number) {
+    if (!/^[0-9a-f]{32}$/.test(id) || !Number.isInteger(remainingMs) || remainingMs <= 0 || remainingMs > MAX_HOLD_MS) return;
+    const due = start + remainingMs;
+    const signal = AbortSignal.any([life, AbortSignal.timeout(remainingMs)]);
+    const late = () => signal.aborted || performance.now() >= due;
+    const ms = () => Math.round(performance.now() - start);
+    const seq = logHeadSeq(inst.log);
+    let atModel: number | undefined, facts: ReturnType<typeof evidence> | undefined;
+    const answer = (action: Action, reason: string, claim?: string) => {
+      if (life.aborted || inst.hole) return;
+      // The browser's HTTP record, not this attempt, is the source of dispatch status.
+      // Claim before answering: a lost reply or crash must not cause a second submission.
+      if (reason !== 'known_read') {
+        const record = inst.append('server', 'browser-guard', {
+          run, site, sessionId: s.sessionId, decisionId: id, atSeq: seq, mode, action, reason,
+          elapsedMs: ms(), ...(atModel !== undefined && { queuedMs: atModel }), ...(facts && { evidence: facts }),
+          ...(claim && { claim }),
+        }, { sync: Boolean(claim) });
+        if (!record.seq) return;
+      }
+      if (late() || !current()) return;
+      return exchange(endpoint, signal, { id, action });
+    };
+    if (!current()) return;
+    const visible = project(catalogId, request);
+    if (!visible) return answer('deny', 'uninspectable');
+    const { req, bodyPreview } = visible;
+    const first = stage1(req, { mode, decisionId: id });
+    if (first.action === 'deny') return answer('deny', first.ruleId);
+    if (first.action === 'allow' && knownRead(catalogId, request)) return answer('allow', 'known_read');
+    if (calls >= MAX_CALLS) return answer('deny', 'session_limit');
+    const cfg = loadExecPolicyConfig();
+    const decide = s.decide ?? resolveLiveExecPolicyDecider();
+    if (cfg.configError || !decide) return answer('deny', 'no_decider');
+    const before = snapshot();
+    const { authority } = before;
+    facts = evidence(authority);
+    if (authority.incomplete) return answer('deny', 'incomplete_authority');
+    const original = JSON.stringify(before);
+    const valid = () => !late() && current() && loadExecPolicyConfig() === cfg && original === JSON.stringify(snapshot());
+    if (!await acquire(signal)) return answer('deny', late() ? 'timeout' : 'busy');
+    let result;
+    try {
+      if (!valid()) return answer('deny', 'stale');
+      if (calls >= MAX_CALLS) return answer('deny', 'session_limit');
+      calls++;
+      atModel = ms();
+      result = await decide({ ...before, ...visible, beforeDispatch: true, decisionId: id,
+        ruleId: 'browser_pending', stage1Action: 'escalate' }, signal);
+    } catch {
+      return answer('deny', late() ? 'timeout' : 'unavailable');
+    } finally {
+      release();
+    }
+    if (!inst.hole) recordStage2Cost(inst, result, { run, person: owner });
+    if (late()) return answer('deny', 'timeout');
+    if (result.action !== 'allow') return answer('deny', 'not_allowed');
+    if (!valid()) return answer('deny', 'stale');
+    if (result.effect === 'read') return answer('allow', 'read');
+    if (result.effect !== 'change') return answer('deny', 'unknown_effect');
+    if (!authority.signedProposals.length) return answer('deny', 'no_approval');
+    const claim = claimOf(s, lease, authority, req, bodyPreview);
+    if (claimed(inst.log, claim)) return answer('deny', 'check_previous_attempt');
+    return answer('allow', 'change', mode === 'enforce' ? claim : undefined);
+  }
+
+  async function runPoll() {
+    const pending = new Set<Promise<unknown>>();
+    while (!life.aborted) {
+      try {
+        while (pending.size > 56 && !life.aborted) await Promise.race(pending);
+        if (!current()) return;
+        const packet = await exchange(endpoint, AbortSignal.any([life, AbortSignal.timeout(12_000)]));
+        const start = performance.now();
+        const requests = (packet as { requests?: Ticket[] })?.requests;
+        if (!Array.isArray(requests) || requests.length > 8) throw new Error('invalid guard batch');
+        for (const ticket of requests) {
+          // A lost reply is not a reason to resubmit a release. The session expires its own holds.
+          const task = review(ticket, start).catch(() => {}).finally(() => pending.delete(task));
+          pending.add(task);
+        }
+        if (!requests.length) await sleep(25, undefined, { signal: life });
+      } catch {
+        if (!life.aborted) await sleep(150, undefined, { signal: life }).catch(() => {});
+      }
+    }
+  }
+  void runPoll();
+  return () => controller.abort();
+}

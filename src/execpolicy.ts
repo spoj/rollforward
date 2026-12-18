@@ -21,6 +21,7 @@ export type Verdict = {
   cost?: number
   estimated?: true
   shotSeq?: number
+  effect?: 'read' | 'change' | 'unclear'
 }
 export type AuthorityContext = {
   autonomous: boolean
@@ -64,6 +65,7 @@ export type DecideInput = {
   bodyPreview?: string
   window?: BrowserWindowContext
   images?: DecideImage[]
+  beforeDispatch?: true
 }
 export type Decide = (q: DecideInput, signal: AbortSignal) => Promise<Verdict>
 
