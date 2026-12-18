@@ -143,6 +143,20 @@ test('once per local weekday across interrupted attempts, siblings, restart, edi
   at('2027-03-16T04:00:00Z'); assert.deepEqual(worker(), []); assert.equal(claim(added.id, last.revision), false);
 });
 
+test('the last check uses the indexed run, and neither an absent reference nor a one-off consumes a repeat', t => {
+  const { inst, add, review, claim } = fixture(t);
+  const saved = add(), { revision } = review();
+  const entries = [...inst.log, ...Array.from({ length: 10000 }, (_, i) => ({ ...inst.log[0], seq: i + 3, op: 'comment' }))];
+  let reads = 0;
+  Object.defineProperty(inst, 'log', { value: new Proxy(entries, { get(a, k) { reads++; return Reflect.get(a, k); } }) });
+  for (const ref of [undefined, 1]) assert.equal(claimApiRepeat(inst, 1, 'graph', operation(), ref, revision), false);
+  assert.equal(claimApiRepeat(inst, 2, 'graph', operation(), saved.id, revision), false);
+  const built = reads;
+  for (let n = 0; n < 30; n++) assert.equal(claim(saved.id, 'superseded'), false);
+  assert.ok(reads - built < 300, 'no fresh log scan per dispatch check');
+  assert.equal(claim(saved.id, revision), true);
+});
+
 test('shared mailbox has its own scope and claim; Stop or edit during judgment wins', t => {
   const { add, me, settings, review, worker, claim } = fixture(t);
   const other = add({ offer: shared }), self = add();
