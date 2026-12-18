@@ -10,8 +10,8 @@ import { after, afterEach, beforeEach, mock, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { authority, saveLogin, secret } from '../src/logins.ts';
 import { startMessageStore } from '../src/message-store.ts';
-import { createInstance, openStore, type Entry } from '../src/store.ts';
-import { initSystem, readJson, readView, rfDir, saveTree, writeJson } from '../src/system.ts';
+import { createInstance, instance, openStore, type Entry } from '../src/store.ts';
+import { initSystem, parseCount, readJson, readView, rfDir, saveTree, writeJson } from '../src/system.ts';
 import { seedCatalogSites } from './catalog-fixture.ts';
 import { ownSeries } from './owner-fixture.ts';
 
@@ -38,6 +38,9 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
   const remotes = new Set<string>(), stopped: string[] = [], opened: { id: string; path: string; body: any }[] = [], deleted: string[] = [];
   const polls = new Map<string, Parameters<Guard['startGuard']>[0]>();
   let rejectV5 = false, echo: 'missing' | 'wrong' | undefined, startFails = false, sealFails = false;
+  let drainFails = false, malformedPage = false;
+  let ack: 'refuse' | 'lost' | 'malformed' | undefined;
+  const drains: number[] = [], deletes: string[] = [];
   let startGate: PromiseWithResolvers<void> | undefined, sealGate: PromiseWithResolvers<void> | undefined;
   let startSeen: PromiseWithResolvers<string>, sealSeen: PromiseWithResolvers<string>;
   let root: string, serial = 0;
@@ -66,12 +69,24 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
       await sealGate?.promise;
       return sealFails ? send(502, { error: remoteSecret }) : send(200, { sealed: true, state: cookie(remoteSecret), logCursor: log.length, cdpCursor: 0, shotCursor: 0 });
     }
-    if (what === 'log') return send(200, { entries: log, nextCursor: log.length });
+    const params = new URL(req.url!, 'http://private.test').searchParams;
+    if (what === 'shots') return send(200, { items: [], nextSeq: 0 });
+    if (what === 'log') {
+      const after = Number(params.get('after'));
+      drains.push(after);
+      if (malformedPage) return send(200, { entries: [{ method: 'POST' }], nextCursor: log.length });
+      return drainFails ? send(502, { error: remoteSecret }) : send(200, { entries: log.slice(after), nextCursor: log.length });
+    }
     if (req.method === 'DELETE' && pathname === `/sessions/${id}`) {
-      if (sealFails) return send(502, { error: remoteSecret });
+      deletes.push(req.url!);
+      if (ack === 'refuse') return send(502, { error: remoteSecret });
+      if (ack === 'malformed') return send(200, {});
       remotes.delete(id);
       deleted.push(id);
-      return send(200, { deleted: true, state: cookie(remoteSecret), log: [] });
+      if (ack === 'lost') return res.destroy();
+      // Plain DELETE on a guarded browser returns the whole reduced log, without numbers or attribution.
+      return send(200, params.get('sealed') === '1' ? { deleted: true }
+        : { state: cookie(remoteSecret), log: [{ method: log[0].method, url: log[0].url, status: 200 }] });
     }
     return send(404, {});
   });
@@ -112,17 +127,18 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     polls.clear();
     remotes.clear();
     opened.length = deleted.length = stopped.length = 0;
-    rejectV5 = startFails = sealFails = false;
+    rejectV5 = startFails = sealFails = drainFails = malformedPage = false;
+    drains.length = deletes.length = 0;
     echo = undefined;
     startSeen = Promise.withResolvers();
     sealSeen = Promise.withResolvers();
     startGate = sealGate = undefined;
   });
-  function running(decide?: ConstructorParameters<typeof Browsers>[2]) {
+  function running(decide?: ConstructorParameters<typeof Browsers>[2], autonomous = false) {
     const dir = join(root, 'series', 's');
     mkdirSync(dir, { recursive: true });
     startMessageStore(dir);
-    ownSeries('s', owner, [login]);
+    ownSeries('s', owner, [login], autonomous);
     const inst = createInstance('s', 'Week', owner);
     inst.append('server', 'run', { run: 1, runner: owner, authority: authority(inst) });
     const b = new Browsers(inst, 1, decide);
@@ -132,7 +148,8 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
   afterEach(async () => {
     startGate?.resolve();
     sealGate?.resolve();
-    sealFails = false;
+    sealFails = drainFails = malformedPage = false;
+    ack = undefined;
     await Promise.allSettled(all.splice(0).map(b => b.end()));
     if (remotes.size) await (await reap()).closed;
     rmSync(root, { recursive: true, force: true });
@@ -247,7 +264,7 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     await assert.rejects(b.browser(site), /still closing/);
     assert.equal(opened.length, 1);
     sealGate.resolve();
-    await wait(() => b.inst.log.some(e => e.action === 'manual-ended'));
+    await wait(() => b.inst.log.some(e => e.action === 'manual-ended') && !readJson<any>('browsers.json', {})[id]);
     assert.match(String(b.inst.log.find(e => e.action === 'manual-ended')?.text), /Check current website state/);
     assert.deepEqual(stopped, [id]);
     assert.deepEqual(deleted, [id]);
@@ -273,7 +290,7 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     writeJson('test-guard.json', {});
     assert.equal(handoff.signal.aborted, true, 'monitor cuts manual upgrades without another request');
     assert.equal(driver.destroyed, true);
-    await wait(() => b.inst.log.some(e => e.action === 'manual-ended'));
+    await wait(() => b.inst.log.some(e => e.action === 'manual-ended') && !readJson<any>('browsers.json', {})[id]);
     await assert.rejects(b.browser(site), /protection.*no longer available/);
     assert.equal(opened.length, 1);
     assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed');
@@ -293,8 +310,212 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     await (await reap({ skipLive: true })).closed;
     assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed', 'even a returned snapshot cannot replace the owner login after manual control');
     assert.deepEqual(deleted, [id]);
+    assert.equal(b.inst.log.filter(e => e.action === 'manual-ended').length, 1, 'no lookup in the original Browsers is needed');
     assert.notEqual(await b.browser(site), id);
     assert.equal(b.inst.log.filter(e => e.action === 'manual-ended').length, 1);
+  });
+
+  function reload(b: InstanceType<typeof Browsers>) {
+    b.cut();
+    all.splice(all.indexOf(b), 1);
+    initSystem(root);
+    openStore(root);
+    return instance(b.inst.id);
+  }
+  function replacement(inst: ReturnType<typeof instance>) {
+    inst.append('server', 'run', { run: 2, runner: owner, authority: authority(inst) });
+    const b = new Browsers(inst, 2);
+    all.push(b);
+    return b;
+  }
+
+  for (const connected of [false, true]) test(`manual restart after ${connected ? '101' : 'reservation'} leaves one durable, honest warning`, OPTIONS, async () => {
+    const b = running(), id = (await b.browser(site))!;
+    const handoff = b.beginManual(site, owner, id, new PassThrough(), () => true, () => {});
+    if (connected) handoff.onStatus(101);
+    const inst = reload(b);
+    assert.equal(readJson<any>('browsers.json', {})[id]?.manual, true);
+    await (await reap()).closed;
+    await (await reap()).closed;
+    openStore(root);
+    const after = instance(inst.id);
+    const notices = after.log.filter(e => e.sessionId === id && e.action && e.action !== 'manual-drive');
+    assert.deepEqual(notices.map(e => e.action), [connected ? 'manual-ended' : 'manual-uncertain']);
+    if (!connected) assert.match(String(notices[0].text), /could not confirm/i);
+    assert.match(String(notices[0].text), /Check current website state.*autosaves/);
+    assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed');
+    assert.deepEqual(deletes, [`/sessions/${id}?sealed=1`]);
+    assert.doesNotMatch(JSON.stringify(after.log), new RegExp(remoteSecret));
+  });
+
+  for (const failure of ['refuse', 'lost', 'malformed', 'notice'] as const) test(`manual recovery from publication after ${failure} failure never duplicates notices or evidence`, OPTIONS, async () => {
+    seedCatalogSites({ [catalog]: { ...baseSite, writeback: false } });
+    const b = running(), id = (await b.browser(site))!;
+    b.beginManual(site, owner, id, new PassThrough(), () => true, () => {}).onStatus(101);
+    if (failure === 'notice') {
+      const append = b.inst.append.bind(b.inst);
+      b.inst.append = (by, op, fields, opts) => {
+        if (fields?.action === 'manual-ended') throw Error('notice append failed');
+        return append(by, op, fields, opts);
+      };
+    } else ack = failure;
+    await assert.rejects(b.close(site));
+    const inst = reload(b);
+    assert.equal(readJson<any>('browsers.json', {})[id]?.phase, 'published');
+    assert.equal(inst.log.filter(e => e.action === 'manual-ended').length, failure === 'notice' ? 0 : 1);
+    const next = replacement(inst);
+    await assert.rejects(next.browser(site), /still closing/);
+    assert.equal(opened.length, 1);
+    ack = undefined;
+    await (await reap()).closed;
+    assert.equal(inst.log.filter(e => e.action === 'manual-ended').length, 1);
+    assert.equal(inst.log.filter(e => e.sessionId === id && !e.action).length, 1);
+    assert.deepEqual(drains, [0]);
+    assert.deepEqual(deleted, [id]);
+    assert.equal(readJson<any>('browsers.json', {})[id], undefined);
+    assert.notEqual(await next.browser(site), id);
+  });
+
+  test('an unsealed manual session without writeback fences a replacement run, including after restart', OPTIONS, async () => {
+    seedCatalogSites({ [catalog]: { ...baseSite, writeback: false } });
+    const b = running(), id = (await b.browser(site))!;
+    b.beginManual(site, owner, id, new PassThrough(), () => true, () => {}).onStatus(101);
+    sealFails = true;
+    await assert.rejects(b.close(site));
+    const inst = reload(b), next = replacement(inst);
+    assert.equal(readJson<any>('browsers.json', {})[id]?.phase, 'open');
+    await assert.rejects(next.browser(site), /still closing/);
+    const before = parseCount();
+    for (let i = 0; i < 25; i++) await assert.rejects(next.browser(site), /still closing/);
+    assert.equal(parseCount(), before, 'repeated admission checks do not reparse the journal');
+    assert.equal(opened.length, 1);
+    sealFails = false;
+    await (await reap()).closed;
+    assert.equal(inst.log.filter(e => e.action === 'manual-ended').length, 1);
+    assert.notEqual(await next.browser(site), id);
+  });
+
+  test('background retries finish a sealed manual audit before releasing its run-independent slot', OPTIONS, async () => {
+    const { startBrowserReap, waitForPendingBrowserAudits, hasPendingBrowserAudit } = await import('../src/browsers.ts');
+    seedCatalogSites({ [catalog]: { ...baseSite, writeback: false } });
+    const previous = process.env.RF_REAP_RETRY_MS;
+    process.env.RF_REAP_RETRY_MS = '25';
+    const reaper = await startBrowserReap();
+    try {
+      await reaper.closed;
+      const b = running(), id = (await b.browser(site))!;
+      b.beginManual(site, owner, id, new PassThrough(), () => true, () => {}).onStatus(101);
+      drainFails = true;
+      await assert.rejects(b.close(site));
+      const next = replacement(b.inst);
+      await assert.rejects(next.browser(site), /still closing/);
+      assert.equal(readJson<any>('browsers.json', {})[id]?.phase, 'sealed');
+      const complete = waitForPendingBrowserAudits(b.inst.id);
+      ack = 'refuse';
+      drainFails = false;
+      await wait(() => deletes.length > 0 && readJson<any>('browsers.json', {})[id]?.phase === 'published');
+      assert.equal(hasPendingBrowserAudit(b.inst.id), true);
+      await assert.rejects(next.browser(site), /still closing/);
+      ack = undefined;
+      assert.equal(await complete, true);
+      assert.equal(hasPendingBrowserAudit(b.inst.id), false);
+      assert.equal(b.inst.log.filter(e => e.action === 'manual-ended').length, 1);
+      assert.deepEqual(deleted, [id]);
+      assert.notEqual(await next.browser(site), id);
+    } finally {
+      reaper.stop();
+      if (previous === undefined) delete process.env.RF_REAP_RETRY_MS;
+      else process.env.RF_REAP_RETRY_MS = previous;
+    }
+  });
+
+  test('an autonomous restart sees a pending handoff, then the current worker gets its terminal warning without reconnecting', OPTIONS, async t => {
+    const { active, message, recover } = await import('../src/waker.ts');
+    const { committed } = await import('../src/git.ts');
+    const b = running(undefined, true), id = (await b.browser(site))!;
+    b.beginManual(site, owner, id, new PassThrough(), () => true, () => {});
+    sealFails = true;
+    await assert.rejects(b.close(site));
+    const inst = reload(b);
+    t.mock.timers.enable({ apis: ['setTimeout'] }); // never launch a worker
+    recover();
+    await committed(inst.id);
+    assert.equal(inst.log.at(-1)?.op, 'wake');
+    const first = message(inst, 2, inst.log, true, [], authority(inst));
+    assert.match(first, /manual handoff.*pending.*[Cc]heck current website state/i);
+    const next = replacement(inst), steered: string[] = [];
+    active.set(inst.id, { inst, n: 2, authority: authority(inst), browsers: next, view: { names: {} }, sent: inst.log.length, noted: 0, texts: new Map(),
+      run: { steer: async (s: string) => { steered.push(s); } } } as never);
+    try {
+      sealFails = false;
+      remotes.delete(id); // lost even the seal; do not claim that no manual action happened
+      await (await reap()).closed;
+      assert.equal(steered.length, 1);
+      assert.match(steered[0], /manual-uncertain.*incomplete.*Check current website state.*autosaves/);
+      assert.equal(inst.log.filter(e => e.sessionId === id && e.action).length, 1);
+      assert.doesNotMatch(message(inst, 2, [], true), /manual handoff.*pending/i);
+    } finally { active.delete(inst.id); }
+  });
+
+  for (const failure of ['seal', 'drain', 'malformed numbered page']) test(`guarded ${failure} outage retains the numbered spool and retries without plain DELETE`, OPTIONS, async () => {
+    const b = running(), id = (await b.browser(site))!;
+    const dir = join(rfDir(), 'browser-spool', id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'http.jsonl'), JSON.stringify(log[0]) + '\n');
+    sealFails = failure === 'seal';
+    drainFails = failure === 'drain';
+    malformedPage = failure === 'malformed numbered page';
+    const closed = await Promise.allSettled([b.close(site)]);
+    const summary = b.inst.log.find(e => e.op === 'browser' && !e.action && e.sessionId === id);
+    assert.deepEqual({ deletes, requests: summary?.requests, writes: summary?.writes, closed: closed[0].status },
+      { deletes: [], requests: undefined, writes: undefined, closed: 'rejected' });
+    assert.equal(remotes.has(id), true);
+    assert.equal(readJson<any>('browsers.json', {})[id]?.phase, sealFails ? 'open' : 'sealed');
+    assert.equal(listBrowserAudits(b.inst.id).length, 0);
+    sealFails = drainFails = malformedPage = false;
+    await (await reap({ skipLive: true })).closed;
+    assert.equal(drains.at(-1), 1);
+    assert.deepEqual(deletes, [`/sessions/${id}?sealed=1`]);
+    assert.deepEqual(b.inst.log.filter(e => e.sessionId === id && !e.action).map(e => [e.requests, e.writes]), [[1, 1]]);
+    const audit = readBrowserAudit(b.inst, id);
+    assert.equal(audit.http[0].guard.result, 'manual');
+    assert.equal(audit.manifest.finalCursors.log, log.length);
+    assert.equal(audit.manifest.gaps.ackGap, undefined);
+    assert.equal(audit.integrity.ok, true);
+  });
+
+  test('remote loss before seal retains local evidence with an explicit audit gap and check-before-retry warning', OPTIONS, async () => {
+    const b = running(), id = (await b.browser(site))!;
+    const dir = join(rfDir(), 'browser-spool', id);
+    mkdirSync(dir, { recursive: true });
+    // Even a spool recovered from the former plain-DELETE fallback must not double-count an unnumbered copy.
+    writeFileSync(join(dir, 'http.jsonl'), JSON.stringify(log[0]) + '\n{"method":"POST"}\n');
+    remotes.delete(id);
+    await b.close(site);
+    const audit = readBrowserAudit(b.inst, id);
+    assert.equal(audit.integrity.ok, true);
+    assert.equal(audit.http.length, 1);
+    assert.equal(audit.manifest.gaps.remoteGone, true);
+    assert.equal(audit.manifest.gaps.spoolAnomalies, 1);
+    assert.equal(audit.manifest.gaps.ackGap, 'remote_gone_before_seal');
+    const { message } = await import('../src/waker.ts');
+    assert.match(message(b.inst, 1, b.inst.log), /audit-gap.*incomplete.*Check current website state/);
+  });
+
+  test('repeat guarded drains look up shots and close state without rescanning a long run', OPTIONS, async () => {
+    const b = running();
+    await b.browser(site);
+    b.bySite.get(site)!.hasShots = true;
+    let reads = 0;
+    const entries = [...b.inst.log, ...Array.from({ length: 8_000 }, (_, i) => ({ seq: i + 3, by: 'agent', op: 'call', at: '' }))];
+    const log = new Proxy(entries, { get(target, key, rec) { if (typeof key === 'string' && /^\d+$/.test(key)) reads++; return Reflect.get(target, key, rec); } });
+    Object.defineProperty(b.inst, 'log', { configurable: true, get: () => log });
+    try {
+      await b.shoot();
+      reads = 0;
+      for (let i = 0; i < 10; i++) await b.shoot();
+      assert.ok(reads < 500, `10 drains read ${reads} log entries`);
+    } finally { delete (b.inst as any).log; }
   });
 
   test('an observe session closes on superseded login even without an open socket or guard verdict', OPTIONS, async () => {

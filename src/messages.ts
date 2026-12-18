@@ -8,6 +8,7 @@ export const isPerson = (e: Entry) => e.by !== 'server' && e.by !== 'agent';
 export type LogIndex = {
   byOp: Map<string, Entry[]>;
   runs: Map<unknown, Entry[]>;
+  browserSessions: Map<string, Entry[]>;
   threads: Map<unknown, Entry[]>;
   postsByThread: Map<unknown, Entry[]>;
   accepted: Map<string, number[]>;
@@ -22,11 +23,12 @@ export function logIndex(log: readonly Entry[]): LogIndex {
   const incremental = Boolean(was && was.n < log.length && was.first === log[0] && (was.n === 0 || was.last === log[was.n - 1]));
   const index: LogIndex = incremental
     ? was!.index
-    : { byOp: new Map(), runs: new Map(), threads: new Map(), postsByThread: new Map(), accepted: new Map(), bySeq: new Map(), memo: new Map() };
+    : { byOp: new Map(), runs: new Map(), browserSessions: new Map(), threads: new Map(), postsByThread: new Map(), accepted: new Map(), bySeq: new Map(), memo: new Map() };
   let clearMemo = false;
   for (let i = incremental ? was!.n : 0; i < log.length; i++) {
     const e = log[i];
     add(index.byOp, e.op, e);
+    if ((e.op === 'browser' || e.op === 'shot') && typeof e.sessionId === 'string') add(index.browserSessions, e.sessionId, e);
     if (e.op === 'run') { add(index.runs, e.run, e); clearMemo = true; }
     else if (e.op === 'done' || e.op === 'authority' || e.op === 'duplicate') clearMemo = true;
     add(index.threads, e.thread, e);

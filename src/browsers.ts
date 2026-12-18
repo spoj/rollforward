@@ -15,11 +15,12 @@ import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern }
 import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, isSelfRollForwardHost, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
-import { act, changes, readJson, readView, replaceFile, rfDir, tree, treeView } from './system.ts';
+import { act, changes, readJson, readView, replaceFile, rfDir, touchView, tree, treeView } from './system.ts';
 import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, evidence, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { guardMode, startGuard, type GuardMode } from './browser-guard.ts';
+import { logIndex } from './messages.ts';
 import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubText } from './redact.ts';
 import { hasCredentialLink, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
 
@@ -2418,7 +2419,11 @@ export type BrowserAuditManifest = {
 };
 
 const journal = () => readJson<Record<string, Opened>>('browsers.json', {});
-const setJournal = (all: Record<string, Opened>) => replaceReadOnly(join(rfDir(), 'browsers.json'), JSON.stringify(all));
+function setJournal(all: Record<string, Opened>) {
+  const path = join(rfDir(), 'browsers.json');
+  replaceReadOnly(path, JSON.stringify(all));
+  touchView(path);
+}
 const updateJournal = (id: string, patch: Partial<Opened>) => {
   const all = journal();
   if (!all[id]) return false;
@@ -2535,15 +2540,42 @@ export function purgeBrowserManifests(instId: string) {
   releasePendingBrowserAuditWaiters(instId);
 }
 
-export function pendingBrowserAuditInsts(): Set<string> {
-  const out = new Set<string>();
-  for (const b of Object.values(journal())) {
-    if (b?.auditV2 && b.phase !== 'published' && typeof b.inst === 'string') out.add(b.inst);
+// A new run has no memory of the previous Browsers. Keep the guarded slot until its journal row is
+// forgotten, even with no credential lease or after publication while the notice or DELETE is pending.
+const auditPending = (b?: Opened) => b?.auditV2 && (b.phase !== 'published' || !!b.guard);
+let auditIndex: { rows: Record<string, Opened>; pending: Map<string, Set<string>>; guarded: Map<string, Set<string>> } | undefined;
+function journalIndex() {
+  const rows = readView<Record<string, Opened>>('browsers.json', {});
+  if (auditIndex?.rows === rows) return auditIndex;
+  const pending = new Map<string, Set<string>>(), guarded = new Map<string, Set<string>>();
+  const add = (index: Map<string, Set<string>>, key: string, id: string) => {
+    let ids = index.get(key);
+    if (!ids) index.set(key, ids = new Set());
+    ids.add(id);
+  };
+  for (const [id, b] of Object.entries(rows)) {
+    if (!auditPending(b)) continue;
+    add(pending, b.inst, id);
+    if (b.guard) add(guarded, `${b.inst} ${b.site}`, id);
   }
-  return out;
+  return auditIndex = { rows, pending, guarded };
 }
 
-export const hasPendingBrowserAudit = (instId: string): boolean => pendingBrowserAuditInsts().has(instId);
+export const pendingBrowserAuditInsts = (): Set<string> => new Set(journalIndex().pending.keys());
+export const hasPendingBrowserAudit = (instId: string): boolean => journalIndex().pending.has(instId);
+
+export function pendingGuardWarning(instId: string): string {
+  const { rows, pending } = journalIndex();
+  const sites = new Set<string>();
+  let manual = false;
+  for (const id of pending.get(instId) ?? []) {
+    const b = rows[id];
+    if (!b.guard) continue;
+    sites.add(b.site);
+    if (b.manual) manual = true;
+  }
+  return sites.size ? ` Guarded browser recovery${manual ? ' after a manual handoff' : ''} is pending on ${[...sites].join(', ')}. Wait for recovery and check current website state before retrying; edits or autosaves may already have taken effect.` : '';
+}
 
 type AuditWaiter = { sessionIds: Set<string>; resolve: (published: boolean) => void };
 const pendingAuditWaiters = new Map<string, Set<AuditWaiter>>();
@@ -2551,13 +2583,10 @@ let reapLoopActive = false;
 
 function notifyAuditWaiters(forceAll = false) {
   if (!pendingAuditWaiters.size) return;
-  const j = forceAll ? undefined : journal();
+  const j = forceAll ? undefined : journalIndex().rows;
   for (const [instId, set] of [...pendingAuditWaiters]) {
     for (const w of [...set]) {
-      const stillPending = !forceAll && [...w.sessionIds].some(id => {
-        const b = j![id];
-        return Boolean(b?.auditV2 && b.phase !== 'published');
-      });
+      const stillPending = !forceAll && [...w.sessionIds].some(id => auditPending(j![id]));
       if (!stillPending) {
         set.delete(w);
         w.resolve(!forceAll);
@@ -2576,11 +2605,8 @@ export function releasePendingBrowserAuditWaiters(instId: string) {
 
 export function waitForPendingBrowserAudits(instId: string): Promise<boolean> | undefined {
   if (!process.env.RF_BROWSER_URL || !reapLoopActive) return undefined;
-  const sessionIds = new Set<string>();
-  for (const [id, b] of Object.entries(journal())) {
-    if (b?.auditV2 && b.phase !== 'published' && b.inst === instId) sessionIds.add(id);
-  }
-  if (!sessionIds.size) return undefined;
+  const sessionIds = journalIndex().pending.get(instId);
+  if (!sessionIds) return undefined;
   return new Promise<boolean>(resolve => {
     let set = pendingAuditWaiters.get(instId);
     if (!set) pendingAuditWaiters.set(instId, set = new Set());
@@ -2664,7 +2690,7 @@ function writeBrowserArtifact(instDir: string, rel: string, data: Buffer | strin
 }
 
 // Truncate any torn last NDJSON line (missing trailing '\n'); count anomalies into gaps instead of wedging finalize.
-function repairJsonlStream(filePath: string): { entries: any[]; maxCursor: number; anomalies: number } {
+function repairJsonlStream(filePath: string, numberedOnly = false): { entries: any[]; maxCursor: number; anomalies: number } {
   if (!existsSync(filePath)) return { entries: [], maxCursor: 0, anomalies: 0 };
   const raw = readFileSync(filePath);
   const lastNl = raw.lastIndexOf(10);
@@ -2685,8 +2711,9 @@ function repairJsonlStream(filePath: string): { entries: any[]; maxCursor: numbe
     const n = obj.n;
     if (typeof n === 'number' && Number.isInteger(n) && n >= 1) {
       if (n <= maxCursor) continue;
+      if (numberedOnly && n !== maxCursor + 1) anomalies++;
       maxCursor = n;
-    }
+    } else if (numberedOnly) { anomalies++; continue; }
     entries.push(obj);
   }
   return { entries, maxCursor, anomalies };
@@ -2721,8 +2748,8 @@ const isInstanceDeleted = (inst: Instance): boolean => Boolean(inst.hole || inst
 
 function isInstanceClosed(inst: Instance): boolean {
   if (isInstanceDeleted(inst)) return true;
-  const copied = inst.copied ?? 0;
-  return inst.doc?.status === 'closed' || inst.log.some(e => e.seq > copied && (e.op === 'close' || e.op === 'abandon'));
+  const { byOp } = logIndex(inst.log);
+  return inst.doc?.status === 'closed' || Math.max(byOp.get('close')?.at(-1)?.seq ?? 0, byOp.get('abandon')?.at(-1)?.seq ?? 0) > (inst.copied ?? 0);
 }
 
 async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCursor'>(
@@ -2746,16 +2773,21 @@ async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCurso
   }
 }
 
-const consumeJsonlPage = (filePath: string) => (page: any, cursor: number) => {
+const consumeJsonlPage = (filePath: string, guarded: boolean) => (page: any, cursor: number) => {
   const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
   const next = typeof page?.nextCursor === 'number' ? page.nextCursor : 0;
+  // A v5 HTTP/CDP cursor counts retained records. Never advance past evidence we didn't actually spool.
+  if (guarded && (!Array.isArray(page?.entries) || entries.some((e, i) => e?.n !== cursor + i + 1)
+    || (page.nextCursor !== undefined && page.nextCursor !== cursor + entries.length))) {
+    throw new HttpError(502, 'malformed numbered browser audit page');
+  }
   cursor = entries.length ? Math.max(cursor, appendSpoolEntries(filePath, entries, cursor), next) : Math.max(cursor, next);
   return { cursor, count: entries.length };
 };
 
 async function drainV2Streams(
   id: string,
-  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile'> & { hasShots?: boolean },
+  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile' | 'guard'> & { hasShots?: boolean },
   inst: Instance,
   state: DrainState,
   opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean; signal?: AbortSignal } = {},
@@ -2764,15 +2796,15 @@ async function drainV2Streams(
   if (shouldStop()) return;
   const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const loggedShots = new Set<number>(inst.log.filter(e => e.op === 'shot' && e.sessionId === id && typeof e.shotSeq === 'number').map(e => e.shotSeq as number));
+  const loggedShots = new Set<number>((logIndex(inst.log).browserSessions.get(id) ?? []).filter(e => e.op === 'shot' && typeof e.shotSeq === 'number').map(e => e.shotSeq as number));
   const seenShotSeqs = new Set<number>(state.shotState.published.map(s => s.seq));
 
   // 1. Drain HTTP log pages (per-page 5s timeout only; no overall deadline)
-  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'http.jsonl')) });
+  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'http.jsonl'), !!b.guard) });
 
   // 2. Drain CDP log pages
   if (b.cdpFile) {
-    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'cdp.jsonl')) });
+    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'cdp.jsonl'), !!b.guard) });
   }
 
   // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
@@ -3489,17 +3521,26 @@ async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: D
       sealCursors = { log: snap.logCursor, cdp: snap.cdpCursor, shot: snap.shotCursor };
       const g = snap.gaps ?? {};
       baseGaps = { droppedGets: Number(g.droppedGets) || 0, droppedCdp: Number(g.droppedCdp) || 0, droppedShots: Number(g.droppedShots) || 0, refusedFull: Number(g.refusedFull) || 0 };
-      sealedAt = new Date().toISOString();
-      Object.assign(b, { phase: 'sealed' as const, sealCursors, sealGaps: baseGaps, sealedAt });
-      // Never write `state` to spool or journal!
-      updateJournal(id, { phase: 'sealed', sealCursors, sealGaps: baseGaps, sealedAt });
+      if (b.guard && b.phase === 'sealed' && b.sealCursors) {
+        const prev = b.sealCursors;
+        if (prev.log !== sealCursors.log || prev.cdp !== sealCursors.cdp || prev.shot !== sealCursors.shot) {
+          throw new HttpError(502, 'guarded browser seal changed during recovery');
+        }
+      } else {
+        sealedAt = new Date().toISOString();
+        Object.assign(b, { phase: 'sealed' as const, sealCursors, sealGaps: baseGaps, sealedAt });
+        // Never write `state` to spool or journal!
+        updateJournal(id, { phase: 'sealed', sealCursors, sealGaps: baseGaps, sealedAt });
+      }
       await drainV2Streams(id, b, inst, drainState, { targetCursors: sealCursors });
       return { state, sealCursors, baseGaps, sealedAt, remote: 'live' };
     } catch (e) {
       if (!(e instanceof HttpError) || e.status === 500) throw e;
       if (sessionGone(e)) return { state, sealCursors, baseGaps, sealedAt, remote: 'gone' };
       if (attempt + 1 === attempts) {
-        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps`, b.guard ? '' : e);
+        // Plain DELETE returns an unnumbered, reduced copy of the whole v5 log and destroys the original.
+        if (b.guard) throw new HttpError(502, 'guarded browser audit still pending');
+        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps`, e);
         return { state, sealCursors, baseGaps, sealedAt, remote: 'live', failureReason: sealCursors ? 'drain_failed' : 'seal_failed' };
       }
     }
@@ -3523,7 +3564,7 @@ async function salvageUnsealedDelete(id: string, drainState: DrainState, state: 
 
 function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResult, spool: SpoolInit, source?: () => boolean, by = 'server'): BrowserAuditManifest | undefined {
   if (isInstanceDeleted(inst)) return undefined;
-  const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl')), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
+  const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl'), !!b.guard), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'), !!b.guard);
   const shotState = spool.drainState.shotState, httpEntries = httpSpool.entries as Entry[], cdpRaw = cdpSpool.entries;
 
   // Never mutate http.jsonl; serialize verbatim from the drained v2 log and hash BEFORE exporting to inst.dir/browser/.
@@ -3535,6 +3576,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
 
   const finalCursors = { log: httpSpool.maxCursor, cdp: cdpSpool.maxCursor, shot: Math.max(shotState.cursor ?? 0, ...allShots.map(s => s.seq)) };
   const incompleteDrain = Boolean(sr.sealCursors && (finalCursors.log < sr.sealCursors.log || (b.cdpFile && finalCursors.cdp < sr.sealCursors.cdp) || finalCursors.shot < sr.sealCursors.shot));
+  if (b.guard && sr.remote === 'live' && incompleteDrain) throw new HttpError(502, 'guarded browser audit still pending');
   const droppedShots = Math.max(0, Math.max(sr.sealCursors?.shot ?? 0, finalCursors.shot) - allShots.length);
   const manifest: BrowserAuditManifest = {
     version: 1, sessionId: id, openId: id, inst: inst.id, run: b.run, site: b.site, openIndex: b.openIndex ?? 1, email: b.email, file: b.file,
@@ -3542,7 +3584,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V, sealedAt: sr.sealedAt, finalCursors,
     ...(b.guard && { guard: b.guard }),
     gaps: gapsOf({
-      base: sr.baseGaps,
+      base: b.guard && !sr.sealCursors && sr.remote === 'gone' ? { ...sr.baseGaps, ackGap: 'remote_gone_before_seal' } : sr.baseGaps,
       remoteGone: sr.remote === 'gone',
       failureReason: sr.failureReason,
       spoolAnomalies: Math.max(spool.httpAnomalies, httpSpool.anomalies) + Math.max(spool.cdpAnomalies, cdpSpool.anomalies) + spool.shotAnomalies,
@@ -3576,7 +3618,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     const blocked = httpReqs.filter(e => e.blocked).length;
     const hosts: Record<string, number> = Object.create(null);
     for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) hosts[h] = (hosts[h] ?? 0) + 1;
-    if (!inst.log.some(e => e.op === 'browser' && !e.action && e.sessionId === id)) {
+    if (!logIndex(inst.log).browserSessions.get(id)?.some(e => e.op === 'browser' && !e.action)) {
       inst.append(by, 'browser', {
         run: b.run, site: b.site, sessionId: id, ...(b.email && { login: b.email }),
         requests: httpReqs.length, writes, blocked, ...(allShots.length > 0 && { shots: allShots.length }),
@@ -3591,10 +3633,36 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
   return publishedManifest;
 }
 
-async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed: boolean) {
+export const isBrowserNotice = (e: Instance['log'][number]) => e.op === 'browser' &&
+  (e.action === 'manual-ended' || e.action === 'manual-uncertain' || e.action === 'manual-cancelled' || e.action === 'audit-gap');
+
+function guardedCloseNotice(inst: Instance, id: string, b: Opened, manifest?: BrowserAuditManifest) {
+  if (isInstanceClosed(inst)) return;
+  const events = logIndex(inst.log).browserSessions.get(id) ?? [];
+  // Publication and remote acknowledgement can each outlive this process. The synced notice itself is
+  // the receipt. A reservation without a recorded 101 is not evidence that the driver never connected.
+  if (events.some(isBrowserNotice)) return;
+  if (!manifest) {
+    try { manifest = loadAuditManifest(inst, id); }
+    catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
+  }
+  const g = manifest?.gaps;
+  const gap = !g || g.ackGap || g.spoolAnomalies || g.droppedGets || g.droppedCdp || g.droppedShots || g.refusedFull;
+  if (!b.manual && !gap) return;
+  const confirmed = events.some(e => e.action === 'manual-drive');
+  const handoff = !b.manual ? '' : confirmed ? ' Manual control ended.' : ' RF could not confirm whether manual control connected.';
+  inst.append('server', 'browser', { run: b.run, site: b.site, sessionId: id, ...(b.manual && { driver: b.email }),
+    action: !b.manual ? 'audit-gap' : confirmed ? 'manual-ended' : 'manual-uncertain',
+    text: `The browser on ${b.site} closed.${handoff}${gap ? ' Its audit is incomplete.' : ''} Check current website state in a fresh guarded browser before retrying; edits or autosaves may already have taken effect.` }, { sync: true });
+  changes.emit('browser-notice', inst);
+}
+
+async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed: boolean, guarded = false) {
   if (remote === 'live') {
-    try { await browserJson('DELETE', `/sessions/${id}${sealed ? '?sealed=1' : ''}`, undefined, CLOSE_MS); }
-    catch (e) { if (!sessionGone(e)) throw e; }
+    try {
+      const ack = await browserJson('DELETE', `/sessions/${id}${sealed || guarded ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
+      if (guarded && ack?.deleted !== true) throw new HttpError(502, 'guarded browser deletion not confirmed');
+    } catch (e) { if (!sessionGone(e)) throw e; }
   }
   forgetSession(id);
 }
@@ -3617,8 +3685,10 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
       return ackRemoteAndForget(id, sr.remote, sealed);
     }
-    // Unsealed DELETE fallback when /seal failed all attempts; rethrows on transient error keeping phase 'open'.
-    if (!sealed && sr.remote === 'live') ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
+    if (!sealed && sr.remote === 'live') {
+      if (b.guard) throw new HttpError(502, 'guarded browser seal still pending');
+      ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
+    }
     remote = sr.remote;
     if (isInstanceDeleted(inst)) {
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
@@ -3639,7 +3709,8 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
     }
   }
 
-  await ackRemoteAndForget(id, remote, sealed);
+  if (b.guard) guardedCloseNotice(inst, id, b, publishedManifest);
+  await ackRemoteAndForget(id, remote, sealed, !!b.guard);
   if (!b.guard) ensurePolicySidecar(inst, id, publishedManifest, decide);
 }
 
@@ -4150,13 +4221,11 @@ changes.on('change', (id: string) => {
 });
 
 type ManualDrive = {
-  actor: string;
   conn: Duplex;
   active: boolean;
   current: () => boolean;
   life: AbortController;
   timer: NodeJS.Timeout;
-  notify: () => void;
 };
 
 type Guarded = {
@@ -4214,7 +4283,6 @@ export class Browsers {
   private guardedCatalogs = new Set<string>();
   private enrollmentChecks = new Map<string, Set<() => boolean>>();
   private modeRetirements = new Map<string, Set<ModeRetirement>>();
-  private retiringGuarded = new Map<string, { id: string; pending: boolean; reconciled?: () => void }>();
   private opens = new Map<string, number>();
   private refused = new Set<string>();
   private expired = new Set<string>();
@@ -4316,13 +4384,13 @@ export class Browsers {
   }
 
   private checkRetirement(site: string) {
-    const closing = this.retiringGuarded.get(site);
-    if (!closing) return;
-    if (closing.pending || readView<Record<string, Opened>>('browsers.json', {})[closing.id]) {
-      throw new HttpError(409, `the previous guarded browser on ${site} is still closing; wait for its audit to be saved`);
+    if (site === PRINT) return;
+    const ids = journalIndex().guarded.get(`${this.inst.id} ${site}`);
+    if (!ids) return;
+    const current = this.bySite.get(site)?.id;
+    if (!current || ids.size !== 1 || !ids.has(current)) {
+      throw new HttpError(409, `the previous guarded browser on ${site} is still closing; wait for recovery and check current website state before retrying`);
     }
-    this.retiringGuarded.delete(site);
-    closing.reconciled?.();
   }
 
   private makeGuard(site: string, catalogId: string, b: Open, mode: GuardMode, opened: CatalogWebsite, writeEpoch?: string, loginGen?: string): Guarded {
@@ -4755,10 +4823,10 @@ export class Browsers {
       catch { return false; }
     };
     const retire = () => {
-      if (this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
+      if (!this.ended && this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
     };
     const timer = setInterval(() => { if (!guard.current() || !current()) retire(); }, 1_000).unref();
-    const manual: ManualDrive = { conn, actor: email, active: false, current, life: new AbortController(), timer, notify };
+    const manual: ManualDrive = { conn, active: false, current, life: new AbortController(), timer };
     guard.manual = manual;
     conn.once('close', retire);
     clearTimeout(b.idle);
@@ -4772,7 +4840,7 @@ export class Browsers {
         if (!guard.current() || !current()) return retire();
         manual.active = true;
         this.inst.append(email, 'browser', { run: this.run, site, sessionId: sid, action: 'manual-drive',
-          text: `The owner took manual control of the browser on ${site}. Agent browser input is paused until it closes.` });
+          text: `The owner took manual control of the browser on ${site}. Agent browser input is paused until it closes.` }, { sync: true });
         notify();
       },
     };
@@ -4914,15 +4982,6 @@ export class Browsers {
     const targets = [...this.bySite].filter(([site]) => !only || site === only);
     const closing = Promise.allSettled(targets.map(async ([site, b]) => {
       const { id, rec, lease, source, idle, shotPoll } = b;
-      const manual = b.guard?.manual;
-      const reconciled = manual && (() => {
-        if (isInstanceDeleted(this.inst)) return;
-        this.inst.append('server', 'browser', { run: this.run, site, sessionId: id, driver: manual.actor, action: manual.active ? 'manual-ended' : 'manual-cancelled',
-          text: `The browser on ${site} closed after a manual handoff. Check current website state in a fresh guarded browser before retrying; edits or autosaves may already have taken effect.` });
-        manual.notify();
-      });
-      const retirement = b.guard && { id, pending: true, reconciled };
-      if (retirement) this.retiringGuarded.set(site, retirement);
       this.bySite.delete(site);
       this.stopGuard(b);
       clearTimeout(idle);
@@ -4938,9 +4997,7 @@ export class Browsers {
       } finally {
         b.releaseSignInRef?.();
         liveSessions.delete(id);
-        if (retirement) retirement.pending = false;
-        const cur = journal()[id];
-        if (retirement && !cur) this.retiringGuarded.delete(site);
+        const cur = journalIndex().rows[id];
         if (lease) {
           if (needsWritebackHold(cur)) {
             lease.owner = 'restart';
@@ -4952,7 +5009,6 @@ export class Browsers {
         }
         if (cur) scheduleReapRetry?.();
       }
-      reconciled?.();
     })).then(results => {
       const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (failed) throw failed.reason;
