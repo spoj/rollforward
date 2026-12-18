@@ -195,6 +195,9 @@ test('old verbs only point to their replacement and help advertises the new comm
   assert.match(stdout, /^rf comment --mine \[--json\]$/m);
   assert.match(stdout, /^rf settle cN withdrawn\|taken\|aside /m);
   assert.doesNotMatch(stdout, /^rf (note|say|ask|propose|withdraw)\b/m);
+  const comment = await run(['help', 'comment']);
+  assert.match(comment.stdout, /one business outcome per decision, with its mechanical steps together/);
+  assert.match(comment.stdout, /prepare privately and ask once on the finished item, before it leaves the series or changes anything outside it/);
   assert.deepEqual(calls, []);
 });
 
