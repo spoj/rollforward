@@ -122,10 +122,11 @@ function applicable(inst: Instance, owner: string, epoch: number | undefined, no
 
 // Compare revision again with a fresh time after any wait. A match is evidence, not a verdict:
 // the judge still checks the particular effect against every term; the caller checks lease and grants.
-export function eligibleRepeats(inst: Instance, opts: { owner: string; epoch?: number; site?: string; connection?: string }, now = Date.now()): Eligible {
+export function eligibleRepeats(inst: Instance, opts: { owner: string; epoch?: number; site?: string; connection?: string; lease?: Authority }, now = Date.now()): Eligible {
   if ((opts.site === undefined) === (opts.connection === undefined)) return empty;
   const d: Destination = opts.site !== undefined ? { kind: 'site', name: opts.site } : { kind: 'connection', name: opts.connection! };
-  return destination(d) ? applicable(inst, opts.owner, opts.epoch, now, d) : empty;
+  if (opts.lease && (opts.lease.owner !== opts.owner || opts.lease.epoch !== opts.epoch)) return empty;
+  return destination(d) ? applicable(inst, opts.owner, opts.epoch, now, d, opts.lease) : empty;
 }
 export const workerRepeats = (inst: Instance, lease: Authority) => applicable(inst, lease.owner, lease.epoch, Date.now(), undefined, lease).rules;
 

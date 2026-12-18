@@ -69,6 +69,10 @@ For per-workspace or per-series rollouts without altering `.rf/execpolicy.json` 
 
 The server validates `.rf/execpolicy.json` and `.rf/execpolicy-scopes.json` once at startup and refuses to start if either file exists and is invalid (malformed JSON, unknown fields, invalid IDs, mode, boolean flag, or bounds). Both files are cached in memory for O(1) per-request lookup with zero disk reads per call. Send `SIGHUP` to atomically reload both files and rewire the decider live; invalid reloads are logged and keep the previous valid config and scopes.
 
+### Live repeat evidence
+
+During the `repeat-approval` pilot, eligible current owner terms are mandatory input for the exact selected login or connection in this series and run. RF passes complete entries in `authority.repeatApprovals`; over-budget evidence is incomplete, not a sample. A repeat approval never changes an access check. The decision must fit one approval with all limits and no conflicting restriction. Unverifiable conditions, including a frequency or prior-use limit without the required facts, mean stop. A change of effective revision, including expiry or Stop during a decision, invalidates the result. The revision stays local. Do not apply current approvals to historical sessions.
+
 ## Graph existing-draft send evidence trial
 
 Off by default. Set `RF_EXECPOLICY_GRAPH_DRAFT_SEND_TRIAL=<seriesId>:<owner-email>` to opt one named owner and series in, and set that series to `enforce` with a Stage-2 judge. Matching is exact; admins, other owners or series, `try`, `observe` and `shadow` get no new reads. Unset the variable to remove the trial. It does not grant Graph access; the run must already have the mailbox selected, including both read and send scopes (and the shared scopes for a shared mailbox).

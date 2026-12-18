@@ -42,6 +42,7 @@ export type AuthorityContext = {
   autonomous: boolean
   ownerInstructions: string[]
   signedProposals: SignedProposal[]
+  repeatApprovals?: readonly import('./repeat.ts').RepeatRule[]
   decisionRestrictions?: DecisionRestriction[]
   incomplete?: true
 }
@@ -52,6 +53,7 @@ export function evidence(a: AuthorityContext) {
     autonomous: a.autonomous,
     instructions: a.ownerInstructions.length,
     approvals: a.signedProposals.length,
+    ...(a.repeatApprovals?.length && { repeats: a.repeatApprovals.length }),
     ...(a.decisionRestrictions?.length && { restrictions: a.decisionRestrictions.length }),
     ...(a.incomplete && { incomplete: true as const }),
   };

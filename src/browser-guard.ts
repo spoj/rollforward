@@ -82,8 +82,8 @@ function project(site: string, r: GuardProjection): { req: SafeRequestProjection
 // repeated *visible* change under the same authority needs reconciliation, not an
 // implicit retry. These keys can refuse a replay; they must never grant permission.
 function claimOf(s: Session, lease: Authority, a: AuthorityContext, req: SafeRequestProjection, preview?: string) {
-  return createHmac('sha256', key('seal.key')).update('browser-change-v1\0').update(JSON.stringify([
-    s.inst.id, lease.epoch, s.catalogId, s.site, a.signedProposals,
+  return createHmac('sha256', key('session.key')).update('browser-change-v1\0').update(JSON.stringify([
+    s.inst.id, lease.epoch, s.catalogId, s.site, a.signedProposals.map(p => p.seq), a.repeatApprovals?.map(r => [r.id, r.at]),
     req.effectiveMethod, req.url, req.reqType, preview,
   ])).digest('hex');
 }
@@ -138,7 +138,9 @@ export function startGuard(s: Session): () => void {
   let calls = 0;
   if (!lease || lease.owner !== owner || !lease.epoch) throw new Error('missing browser authority');
   const current = () => !life.aborted && !inst.hole && s.current() && guardMode(owner, catalogId) === mode;
-  const snapshot = () => buildRunAuthorityAndTask(inst, { owner, run, site, epoch: lease.epoch, autonomous: lease.autonomous });
+  const snapshot = () => buildRunAuthorityAndTask(inst, {
+    owner, run, site, epoch: lease.epoch, workspace: lease.workspace, autonomous: lease.autonomous, live: { site },
+  });
 
   async function review({ id, request, remainingMs }: Ticket, start: number) {
     if (!/^[0-9a-f]{32}$/.test(id) || !Number.isInteger(remainingMs) || remainingMs <= 0 || remainingMs > MAX_HOLD_MS) return;
@@ -179,7 +181,8 @@ export function startGuard(s: Session): () => void {
     facts = evidence(authority);
     if (authority.incomplete) return answer('deny', 'incomplete_authority');
     const original = JSON.stringify(before);
-    const valid = () => !late() && current() && loadExecPolicyConfig() === cfg && original === JSON.stringify(snapshot());
+    const valid = () => !late() && current() && loadExecPolicyConfig() === cfg &&
+      (s.decide ?? resolveLiveExecPolicyDecider()) === decide && original === JSON.stringify(snapshot());
     if (!await acquire(signal)) return answer('deny', late() ? 'timeout' : 'busy');
     let result;
     try {
@@ -187,7 +190,7 @@ export function startGuard(s: Session): () => void {
       if (calls >= MAX_CALLS) return answer('deny', 'session_limit');
       calls++;
       atModel = ms();
-      result = await decide({ ...before, ...visible, beforeDispatch: true, decisionId: id,
+      result = await decide({ authority, task: before.task, ...visible, beforeDispatch: true, decisionId: id,
         ruleId: 'browser_pending', stage1Action: 'escalate' }, signal);
     } catch {
       return answer('deny', late() ? 'timeout' : 'unavailable');
@@ -200,7 +203,7 @@ export function startGuard(s: Session): () => void {
     if (!valid()) return answer('deny', 'stale');
     if (result.effect === 'read') return answer('allow', 'read');
     if (result.effect !== 'change') return answer('deny', 'unknown_effect');
-    if (!authority.signedProposals.length) return answer('deny', 'no_approval');
+    if (!authority.signedProposals.length && !authority.repeatApprovals?.length) return answer('deny', 'no_approval');
     const claim = claimOf(s, lease, authority, req, bodyPreview);
     if (claimed(inst.log, claim)) return answer('deny', 'check_previous_attempt');
     return answer('allow', 'change', mode === 'enforce' ? claim : undefined);

@@ -121,6 +121,36 @@ test('the read cannot take the place of approval; a later restriction on the sec
   assert.equal(stage2(run)?.reason, 'authority_changed');
 });
 
+test('a current API repeat rule can supply approval, but editing it during the second read cancels dispatch', async t => {
+  const { asPerson } = await import('../src/auth.ts');
+  const { repeatSettings } = await import('../src/repeat.ts');
+  writeJson('capabilities.json', { 'repeat-approval': [owner] });
+  t.after(() => writeJson('capabilities.json', {}));
+  const run = runFor(undefined, false), me = asPerson(owner)!;
+  const rule = { kind: 'connection' as const, name: 'graph', instruction: 'Send the monthly summary to the accounts list.',
+    action: 'Send summary', target: 'Accounts list', conditions: 'Only after review', expires: '2099-01-01T00:00:00.000Z' };
+  const { rules, revision } = repeatSettings('trial', me, { op: 'add', revision: repeatSettings('trial', me).revision, rule });
+  let reviewed = 0;
+  setExecPolicyDecider(async q => {
+    assert.deepEqual(q.authority?.repeatApprovals, [rules[0].rule]);
+    assert.deepEqual(q.graphDraftSend, expected());
+    reviewed++;
+    return { action: 'allow', reason: 'within terms' };
+  });
+  assert.equal((await send(run)).status, 202);
+  calls.length = 0;
+  onRead = (_, res) => {
+    if (calls.length === 2) repeatSettings('trial', me, { op: 'edit', id: rules[0].rule.id, revision,
+      rule: { ...rule, conditions: 'Wait for Friday' } });
+    json(res, draft());
+  };
+  assert.equal((await send(run)).status, 403);
+  assert.deepEqual(methods(), ['GET', 'GET']);
+  assert.equal(stage2(run)?.reason, 'authority_changed');
+  assert.equal(reviewed, 2);
+  assert.ok(!JSON.stringify(run.inst.log).includes(rule.instruction));
+});
+
 test('the configured ZDR adapter actually gets draft recipients, never credential or revision', async t => {
   const { createDecider } = await import('../src/decide.ts');
   const { DEFAULT_DECIDE_MODEL } = await import('../src/execpolicy.ts');

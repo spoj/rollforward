@@ -10,7 +10,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { initSystem, saveTree, writeJson } from '../src/system.ts';
 import { createInstance, openStore, type Instance } from '../src/store.ts';
 import { ownSeries } from './owner-fixture.ts';
-import { authority } from '../src/logins.ts';
+import { authority, saveLogin } from '../src/logins.ts';
+import { asPerson } from '../src/auth.ts';
+import { buildRunAuthorityAndTask } from '../src/connections.ts';
+import { repeatSettings } from '../src/repeat.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
 import { createDecider } from '../src/decide.ts';
 import { DEFAULT_DECIDE_MODEL, type Decide, type DecideInput } from '../src/execpolicy.ts';
 import { DESC_V, REDACT_V, EXTRACTOR_V } from '../src/extract.ts';
@@ -25,6 +29,10 @@ saveTree({ workspaces: { w: { name: 'Trial', owners: [owner], members: [] } }, s
 writeJson('users.json', { [owner]: { role: 'user' } });
 writeJson('capabilities.json', { 'browser-guard': [owner] });
 mkdirSync(join(tmp, 'series', 's'), { recursive: true });
+seedCatalogSites({ [catalogId]: { url: 'https://bank.test' } });
+saveLogin(owner, { id: 'web:' + site, kind: 'website', name: 'Ledger', site: catalogId, since: '2026',
+  offers: [{ id: 'web:' + site, name: 'Ledger' }] });
+writeJson('grants.json', { one: { state: 'approved', site, catalogSite: catalogId, person: owner, workspace: 'w' } });
 ownSeries('s', owner, ['web:' + site]);
 let counter = 0;
 function period(approved = true) {
@@ -164,6 +172,38 @@ test('no late release, including a decider which ignores cancellation or loses a
     assert.ok(!inst.log.some(e => e.claim));
     s.stop();
   }
+});
+
+test('only a live guard receives the exact repeat terms; Stop and an oversized case block release', async t => {
+  writeJson('capabilities.json', { 'browser-guard': [owner], 'repeat-approval': [owner] });
+  t.after(() => writeJson('capabilities.json', { 'browser-guard': [owner] }));
+  const inst = period(false), me = asPerson(owner)!;
+  const rule = { kind: 'site' as const, name: site, instruction: 'Save only the reviewed row.  ', action: 'Save draft',
+    target: 'North', conditions: 'No posting', expires: '2099-01-01T00:00:00.000Z' };
+  const add = (instruction: string) => repeatSettings('s', me, {
+    op: 'add', revision: repeatSettings('s', me).revision, rule: { ...rule, instruction },
+  });
+  const active = add(rule.instruction);
+  let consulted = 0;
+  const s = session(inst, async q => {
+    consulted++;
+    assert.deepEqual(q.authority?.repeatApprovals, [active.rules[0].rule]);
+    assert.equal(Object.hasOwn(q, 'repeatRevision'), false);
+    if (consulted === 2) repeatSettings('s', me, { op: 'stop', revision: active.revision, id: active.rules[0].rule.id });
+    return { action: 'allow', effect: 'change', reason: 'fits' };
+  });
+  t.after(s.stop);
+  assert.deepEqual(await s.check(projection()), ['allow']);
+  const { epoch, workspace } = authority(inst);
+  const historical = buildRunAuthorityAndTask(inst, { owner, run: 1, epoch, workspace, site, uptoSeq: 2 });
+  assert.equal(historical.authority.repeatApprovals, undefined);
+  assert.deepEqual(await s.check(projection('action=save&row=2')), ['deny']);
+  assert.ok(inst.log.some(e => e.reason === 'stale'));
+  add('限'.repeat(1500)); add('制'.repeat(1500));
+  assert.deepEqual(await s.check(projection('action=save&row=3')), ['deny']);
+  assert.equal(consulted, 2);
+  assert.ok(inst.log.some(e => e.reason === 'incomplete_authority'));
+  assert.ok(!JSON.stringify(inst.log).includes(rule.instruction));
 });
 
 test('one ZDR call classifies the effect and checks permission; missing and uncertain effects deny', async t => {

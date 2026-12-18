@@ -7,7 +7,8 @@ import { HttpError, logHeadSeq, seriesDir, type Entry, type Instance } from './s
 import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
-import { seriesSettings } from './series.ts';
+import { seriesSettings, type Authority } from './series.ts';
+import { eligibleRepeats } from './repeat.ts';
 import { currentMessage, isPerson, logIndex, namedAskTarget } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
@@ -716,8 +717,10 @@ function instanceTaskSummary(inst: Instance, opts?: { run?: number; site?: strin
 
 export function buildRunAuthorityAndTask(
   inst: Instance,
-  opts: { owner: string; uptoSeq?: number; epoch?: number; workspace?: string; autonomous?: boolean; run?: number; site?: string; taskOverride?: string },
-): { authority: AuthorityContext; task: string } {
+  opts: { owner: string; uptoSeq?: number; epoch?: number; workspace?: string; autonomous?: boolean; run?: number; site?: string; taskOverride?: string;
+    // Opt in explicitly at dispatch. Retrospective windows must never borrow a later approval.
+    live?: { site: string; connection?: never } | { connection: string; site?: never } },
+): { authority: AuthorityContext; task: string; repeatRevision?: string } {
   const authority = instanceAuthorityContext(inst, opts.owner, {
     uptoSeq: opts.uptoSeq,
     epoch: opts.epoch,
@@ -727,6 +730,18 @@ export function buildRunAuthorityAndTask(
   const task = opts.taskOverride !== undefined
     ? scrubFreeTextSecrets(opts.taskOverride).slice(0, 1500)
     : instanceTaskSummary(inst, { run: opts.run, site: opts.site });
+  if (opts.live && opts.run !== undefined) {
+    const lease = logIndex(inst.log).runs.get(opts.run)?.[0]?.authority as Authority | undefined;
+    if (lease?.version === 1 && lease.workspace === opts.workspace) {
+      const { revision, rules } = eligibleRepeats(inst, { ...opts.live, owner: opts.owner, epoch: opts.epoch, lease });
+      if (rules.length) {
+        authority.repeatApprovals = rules;
+        if (Buffer.byteLength(JSON.stringify(authority)) > MAX_AUTHORITY_JSON_BYTES) authority.incomplete = true;
+      }
+      // Include the effective revision in the local snapshot, never in the model prompt.
+      if (revision) return { authority, task, repeatRevision: revision };
+    }
+  }
   return { authority, task };
 }
 
@@ -1554,6 +1569,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           epoch: runAuth?.epoch,
           workspace: runAuth?.workspace,
           autonomous: runAuth?.autonomous,
+          run: a.n,
+          ...(c && { live: { connection: c.name } }),
         };
         const buildDecideInput = ({ authority, task }: ReturnType<typeof buildRunAuthorityAndTask>): DecideInput => {
           context = evidence(authority);
@@ -1574,7 +1591,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           const input = buildDecideInput(reviewed);
           if (reviewed.authority.incomplete) {
             decision.stage2 = { action: 'deny', reason: 'authority_incomplete' };
-          } else if (guardedDraft && !reviewed.authority.signedProposals.length) {
+          } else if (guardedDraft && !reviewed.authority.signedProposals.length && !reviewed.authority.repeatApprovals?.length) {
             decision.stage2 = { action: 'deny', reason: 'draft_no_approval' };
           } else if (guardedDraft && decide) {
             const closed = new AbortController(), close = () => closed.abort();
