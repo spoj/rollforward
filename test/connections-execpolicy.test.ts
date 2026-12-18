@@ -1518,14 +1518,18 @@ test('enforce holds missing or unsafe authority without dialling either service;
   setExecPolicyDecider(async () => { judgments++; return { action: 'allow', reason: 'fixture would approve' }; });
   try {
     process.env.RF_EXECPOLICY_MODE = 'enforce';
-    for (const cause of ['unresolved pair', 'ambiguous owner veto', 'byte budget', 'record budget'] as const) {
+    for (const cause of ['unresolved pair', 'unresolved named pair', 'unresolved rejection', 'ambiguous owner veto', 'byte budget', 'record budget'] as const) {
       const { run, inst } = makeRun(['erp:AP/']);
       const prop = inst.append('agent', 'comment', { run: run.n, ask: 'proposal', text: 'Save only the draft under review.' });
       inst.append(ALICE, 'signoff', { on: prop.seq });
-      if (cause === 'unresolved pair') {
+      if (cause.startsWith('unresolved ')) {
         // Deliberately missing log record immediately before a current-stamped decision.
         const last = inst.log.at(-1)!;
-        inst.log.push({ ...last, seq: last.seq + 2, on: last.seq + 1 });
+        inst.log.push({
+          ...last, seq: last.seq + 2, on: last.seq + 1,
+          ...(cause === 'unresolved named pair' && { by: 'advisor@demo.test' }),
+          ...(cause === 'unresolved rejection' && { op: 'reject', text: 'Do not save it' }),
+        });
       } else if (cause === 'ambiguous owner veto') {
         inst.append(ALICE, 'comment', { text: 'password=ambiguous-token Never publish this draft.' });
       } else if (cause === 'byte budget') {
@@ -1743,6 +1747,8 @@ test('authority keeps an intact 2299-character pair, holds omitted qualification
   assert.deepEqual(ctx.signedProposals[1], { on: 5, seq: 6, by: 'owner', proposal: long, note: 'Only in the approved sandbox.' });
   const intact = instanceAuthorityContext(inst, ALICE, { autonomous: false, uptoSeq: 6 });
   assert.equal(intact.incomplete, undefined);
+  assert.deepEqual(intact.decisionRestrictions, [{ on: 1, seq: 2, by: 'owner', decision: 'retired', note: 'ok once' }]);
+  assert.equal(JSON.stringify(ctx).includes('legacy scoped send'), false, 'old scope does not reach the judge');
   assert.equal(JSON.stringify(ctx).includes('sample-placeholder'), false, 'owner comment password scrubbed');
   assert.equal(JSON.stringify(ctx).includes('DemoOnly42'), false, 'owner comment cookie scrubbed');
 
