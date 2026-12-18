@@ -929,7 +929,7 @@ test('A2-13 & A2-19: resuming phase=published generates missing policy sidecar, 
   assert.equal(stalled?.liveAtEnd, true);
 });
 
-test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separation, bounded drill-down on window deny, ownerInstructions in task, and batched cost logging', async () => {
+test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separation, bounded drill-down on window deny, mandatory authority separate from task, and batched cost logging', async () => {
   const { syncCosts } = await import('../src/costs.ts');
 
   const inst = makeInst('multimodal-burst-browser');
@@ -1039,11 +1039,11 @@ test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separat
   assert.equal(calls[1].images[0].base64, Buffer.from('jpeg-win-2').toString('base64'));
   assert.equal(calls.some(c => c.window.writes.some((w: any) => w.path === '/api/dup')), false, 'Stage-1 deny never hits Stage 2');
 
-  // Verify C3 fix: ownerInstructions appear in BOTH q.authority AND q.task, while agent comments never appear
+  // Authority is separate from labels. It is neither duplicated in task nor sourced from agent chatter.
   for (const c of calls) {
     assert.ok(typeof c.projHash === 'string' && /^[a-f0-9]{16}$/.test(c.projHash));
     assert.deepEqual(c.authority?.ownerInstructions, ['Owner rule: read open AP invoices in ERP; never post or export.']);
-    assert.ok(c.task.includes('Owner rule: read open AP invoices in ERP'), 'browser task includes ownerInstructions like API calls');
+    assert.equal(c.task.includes('Owner rule: read open AP invoices in ERP'), false, 'browser task does not duplicate mandatory authority');
     assert.equal(c.task.includes('Agent note'), false, 'agent comments excluded from browser task');
   }
 

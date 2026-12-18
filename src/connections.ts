@@ -8,13 +8,13 @@ import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
 import { seriesSettings } from './series.ts';
-import { isPerson } from './messages.ts';
+import { currentMessage, isPerson, logIndex, namedAskTarget } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
-import { compactDecision, evidence, computeProjectionHash, loadExecPolicyConfig, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
+import { compactDecision, evidence, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
 import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -432,170 +432,229 @@ export function liveStage2SupportsImages(): boolean {
 }
 
 export function sanitizeStage2Error(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return scrubFreeTextSecrets(redactApiKeys(raw)).replace(/\s+/g, ' ').trim().slice(0, 240);
+  // Provider and decider errors can echo case evidence, not just keys. Only fixed diagnostics can leave this path.
+  const raw = err instanceof Error ? err.message : '';
+  return /^stage2 HTTP [1-5][0-9]{2}$/.test(raw) ? raw : 'stage2_error';
 }
 
-function scrubForCap(item: string, budget: number): string {
-  let raw = item;
-  if (item.length > 65536) {
-    const ws = item.slice(budget + 512).search(/\s/);
-    raw = ws >= 0 ? item.slice(0, budget + 512 + ws) : item;
-  }
-  return scrubFreeTextSecrets(raw).trim();
-}
-
-function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): string[] {
-  const recent = items.slice(-maxItems);
-  const keptRev: string[] = [];
-  let remaining = maxTotalChars;
-  for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
-    const cleaned = scrubForCap(recent[i], remaining);
-    if (!cleaned) continue;
-    const clipped = cleaned.length > remaining ? cleaned.slice(0, remaining) : cleaned;
-    keptRev.push(clipped);
-    remaining -= clipped.length;
-  }
-  return keptRev.reverse();
-}
-
-type SignedProposalItem = { proposal: string; note?: string };
-const MAX_SIGNED_PROPOSAL_RAW_CHARS = 16_384;
-
-// Include a signed proposal pair as positive authority only when both the complete scrubbed proposal and complete owner signoff note fit
-// without clipping and without ambiguous unquoted-span redaction that could strip a trailing qualification.
-function capSignedProposals(items: SignedProposalItem[], maxItems = 5, maxTotalChars = 1500): string[] {
-  const recent = items.slice(-maxItems);
-  const keptRev: string[] = [];
-  let remaining = maxTotalChars;
-  for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
-    const { proposal, note } = recent[i];
-    if (proposal.length > MAX_SIGNED_PROPOSAL_RAW_CHARS || (note && note.length > MAX_SIGNED_PROPOSAL_RAW_CHARS)) continue;
-    const propRes = scrubFreeTextSecretsDetailed(proposal);
-    if (propRes.redactedUnquotedSpan) continue;
-    const cleanProp = propRes.text.trim();
-    if (!cleanProp) continue;
-    let suffix = '';
-    if (note) {
-      const noteRes = scrubFreeTextSecretsDetailed(note);
-      if (noteRes.redactedUnquotedSpan) continue;
-      const cleanNote = noteRes.text.trim();
-      if (cleanNote) suffix = ` [owner signoff: ${cleanNote}]`;
-    }
-    const combined = `${cleanProp}${suffix}`;
-    if (combined.length > remaining) continue;
-    keptRev.push(combined);
-    remaining -= combined.length;
-  }
-  return keptRev.reverse();
-}
-
-// Strict owner-only provenance for Stage-2 judgment: reads seriesSettings() view (or run-captured autonomous)
-// and scans inst.log (bounded by uptoSeq), resetting at duplicate/authority boundaries. Never includes agent
-// comments, non-owner comments, owner notes (`note`/`informs`), pre-consent comments (missing `authorityEpoch`
-// when server-stamped with `authorityOwner`), mismatched-epoch entries, unapproved proposals, legacy scoped
-// proposals (`execpolicy` field), or working/process.md.
-// On long-lived instances, signed proposals retire once a clean `done` run has seen them so months-old approvals
-// cannot replay, resolved proposals are pruned from the map, and short acknowledgment-only replies do not evict
-// substantive standing owner instructions.
-// The scan is kept per log, owner and epoch, and goes on from where it stopped, so each write reads only the entries since.
+// Mandatory authority is all-or-incomplete, never a sample of the most recent prose. These limits
+// bound redaction work and the exported JSON without clipping any record or hiding a veto.
+const MAX_AUTHORITY_SOURCE_CHARS = 16_384;
+const MAX_AUTHORITY_RECORD_CHARS = 4_096;
+const MAX_OWNER_INPUTS = 32;
+const MAX_LIVE_APPROVALS = 8;
 const TRIVIAL_ACK_RE = /^(ok(ay)?|thanks?( you)?|thx|ty|got it|looks? good|lgtm|great|nice|cool|sure|noted|good|yes|yep|yeah|好|好的|收到|谢谢|謝謝|可以|没问题|沒問題|👍+|👌+)[.!?。！,\s]*$/i;
-const isTrivialAck = (text: string) => text.length <= 24 && TRIVIAL_ACK_RE.test(text);
-type SignedProposalRecord = SignedProposalItem & { seq: number };
+const isTrivialAck = (s: unknown) => typeof s === 'string' && s.length <= 24 && TRIVIAL_ACK_RE.test(s.trim());
+
+type SignedProposal = AuthorityContext['signedProposals'][number];
+type DecisionRestriction = NonNullable<AuthorityContext['decisionRestrictions']>[number];
+type DecisionSource = { entry: Entry; by: SignedProposal['by']; ask?: Entry };
+type OwnerInput = { entry: Entry } | DecisionSource & { decision: DecisionRestriction['decision'] };
+
+const scrubbedAuthorityText = new WeakMap<Entry, string | null>();
+function authorityText(e: Entry): string | null {
+  const cached = scrubbedAuthorityText.get(e);
+  if (cached !== undefined) return cached;
+  let result: string | null = null;
+  if (e.text === undefined) {
+    result = ''; // Decision notes are optional; callers require text for proposals and owner comments.
+  } else if (typeof e.text === 'string' && e.text.length <= MAX_AUTHORITY_SOURCE_CHARS
+      && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(e.text)) {
+    const scrubbed = scrubFreeTextSecretsDetailed(e.text);
+    if (!scrubbed.redactedUnquotedSpan && scrubbed.text.length <= MAX_AUTHORITY_RECORD_CHARS) result = scrubbed.text.trim();
+  }
+  scrubbedAuthorityText.set(e, result);
+  return result;
+}
+
+// Only eligible entries supply authority. The scan remembers open proposals, resolutions and active
+// sign-offs, with a separate cursor for historical observations, so those don't reset a live scan.
 type AuthorityScan = {
   idx: number;
+  seq: number;
+  boundary: number;
   epoch?: number;
-  sawBoundary: boolean;
-  proposals: Map<number, string>;
-  ownerComments: string[];
-  ackComments: string[];
-  signed: SignedProposalRecord[];
+  authorityBoundary: 'none' | 'matched' | 'other';
+  proposals: Map<number, Entry>;
+  legacyResolutions: Map<unknown, number>;
+  inputs: OwnerInput[];
+  overflow: boolean;
+  signed: Map<number, DecisionSource>;
 };
 const authorityScans = new WeakMap<readonly Entry[], Map<string, AuthorityScan>>();
+
+function collectAuthority(st: AuthorityScan, autonomous: boolean): AuthorityContext {
+  const authority: AuthorityContext = { autonomous, ownerInstructions: [], signedProposals: [] };
+  const restrictions: DecisionRestriction[] = [];
+  let incomplete = st.overflow || st.signed.size > MAX_LIVE_APPROVALS;
+  // Include the maximum fixed envelope and a separator for every record.
+  let remaining = MAX_AUTHORITY_JSON_BYTES - Buffer.byteLength(JSON.stringify({ ...authority, decisionRestrictions: [], incomplete: true }));
+  const keep = <T>(list: T[], value: T) => {
+    const bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
+    if (bytes > remaining) incomplete = true;
+    else {
+      remaining -= bytes;
+      list.push(value);
+    }
+  };
+  for (const input of st.inputs) {
+    const note = authorityText(input.entry);
+    if (note === null) { incomplete = true; continue; }
+    if (!('decision' in input)) {
+      if (note) keep(authority.ownerInstructions, note);
+      else incomplete = true;
+      continue;
+    }
+    const { entry, ask, decision, by } = input;
+    const proposal = ask ? authorityText(ask) : '';
+    if (proposal === null || (ask && !proposal) || (proposal.length + note.length > MAX_AUTHORITY_RECORD_CHARS)) {
+      incomplete = true;
+      continue;
+    }
+    keep(restrictions, {
+      on: typeof entry.on === 'number' ? entry.on : entry.seq,
+      seq: entry.seq, by, decision, ...(proposal && { proposal }), ...(note && { note }),
+    });
+  }
+  if (st.signed.size <= MAX_LIVE_APPROVALS) {
+    for (const { entry, by, ask } of st.signed.values()) {
+      const proposal = ask && authorityText(ask);
+      const note = authorityText(entry);
+      if (!proposal || note === null || proposal.length + note.length > MAX_AUTHORITY_RECORD_CHARS) {
+        incomplete = true;
+        continue;
+      }
+      keep(authority.signedProposals, { on: ask!.seq, seq: entry.seq, by, proposal, ...(note && { note }) });
+    }
+  }
+  if (restrictions.length) authority.decisionRestrictions = restrictions.sort((a, b) => a.seq - b.seq);
+  if (incomplete) authority.incomplete = true;
+  return authority;
+}
+
 export function instanceAuthorityContext(
   inst: Instance,
   owner: string,
-  opts?: { uptoSeq?: number; epoch?: number; autonomous?: boolean },
+  opts?: { uptoSeq?: number; epoch?: number; workspace?: string; autonomous?: boolean },
 ): AuthorityContext {
   const autonomous = opts?.autonomous !== undefined
     ? Boolean(opts.autonomous)
     : (inst.seriesId ? Boolean(seriesSettings(seriesDir(inst.seriesId)).consent?.autonomous) : false);
   const ownerLower = owner.trim().toLowerCase();
-  if (!ownerLower) {
-    return { autonomous, ownerInstructions: [], signedProposals: [] };
-  }
+  if (!ownerLower) return { autonomous, ownerInstructions: [], signedProposals: [], incomplete: true };
 
   const log = inst.log, uptoSeq = opts?.uptoSeq ?? Infinity;
   let scans = authorityScans.get(log);
   if (!scans) authorityScans.set(log, scans = new Map());
-  const key = `${ownerLower}\n${opts?.epoch ?? ''}`, cached = scans.get(key);
-  const isLegacyNonMonotonic = (e: Entry, idx: number) => (e.op === 'corrected' || e.op === 'said') && e.seq !== idx + 1;
-  const resumable = cached && cached.idx <= log.length && (cached.idx === 0 || (isLegacyNonMonotonic(log[cached.idx - 1], cached.idx - 1) ? cached.idx <= uptoSeq : log[cached.idx - 1].seq <= uptoSeq));
-  const st: AuthorityScan = resumable
-    ? cached
-    : { idx: 0, epoch: opts?.epoch, sawBoundary: false, proposals: new Map(), ownerComments: [], ackComments: [], signed: [] };
-  if (!resumable) scans.set(key, st);
+  const key = JSON.stringify([owner, opts?.epoch, opts?.workspace, uptoSeq < logHeadSeq(log)]);
+  let st = scans.get(key);
+  if (!st || st.idx > log.length || st.seq > uptoSeq) {
+    st = {
+      idx: 0, seq: 0, boundary: 0, epoch: opts?.epoch, authorityBoundary: 'none',
+      proposals: new Map(), legacyResolutions: new Map(), inputs: [], overflow: false, signed: new Map(),
+    };
+  }
+  // Old authority epochs should not leave an unbounded number of scan cursors on an open instance.
+  scans.delete(key);
+  scans.set(key, st);
+  if (scans.size > 4) scans.delete(scans.keys().next().value!);
+  const ix = logIndex(log);
 
-  const matchesActiveEpoch = (e: { authorityOwner?: unknown; authorityEpoch?: unknown }) => {
+  const matchesActiveEpoch = (e: Entry) => {
     if (e.authorityOwner !== undefined) {
       if (typeof e.authorityOwner !== 'string' || e.authorityOwner.toLowerCase() !== ownerLower) return false;
       if (typeof e.authorityEpoch !== 'number') return false;
       if (st.epoch !== undefined && e.authorityEpoch !== st.epoch) return false;
     } else if (typeof e.authorityEpoch === 'number') {
       if (st.epoch !== undefined && e.authorityEpoch !== st.epoch) return false;
-    } else if (opts?.epoch !== undefined && opts.epoch > 1 && !st.sawBoundary) {
+    } else if (st.authorityBoundary === 'other' || ((opts?.epoch ?? 0) > 1 && st.authorityBoundary === 'none')) {
       return false;
     }
     return true;
   };
+  const ownerAct = (e: Entry) => isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e);
+  const mandatory = (input: OwnerInput) => {
+    if (st.inputs.length < MAX_OWNER_INPUTS) st.inputs.push(input);
+    else st.overflow = true;
+  };
 
   for (; st.idx < log.length; st.idx++) {
     const e = log[st.idx];
-    if (isLegacyNonMonotonic(e, st.idx)) continue;
+    if ((e.op === 'corrected' || e.op === 'said') && e.seq !== st.idx + 1) continue;
     if (e.seq > uptoSeq) break;
+    st.seq = e.seq;
     if (e.op === 'duplicate' || e.op === 'authority') {
+      st.boundary = e.seq;
       st.proposals.clear();
-      st.ownerComments = [];
-      st.ackComments = [];
-      st.signed = [];
+      st.legacyResolutions.clear();
+      st.inputs = [];
+      st.overflow = false;
+      st.signed.clear();
       if (e.op === 'authority') {
         if (opts?.epoch === undefined && typeof e.epoch === 'number') st.epoch = e.epoch;
-        st.sawBoundary = opts?.epoch === undefined || e.epoch === opts.epoch;
+        st.authorityBoundary = (opts?.epoch === undefined || e.epoch === opts.epoch)
+          && (e.owner === undefined || e.owner === owner)
+          && (opts?.workspace === undefined || e.workspace === undefined || e.workspace === opts.workspace) ? 'matched' : 'other';
       }
       continue;
     }
     if (e.op === 'comment') {
-      const text = typeof e.text === 'string' ? e.text.trim() : '';
-      if (!text) continue;
-      if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
-        const bucket = e.parent === undefined && isTrivialAck(text) ? st.ackComments : st.ownerComments;
-        bucket.push(text);
-        if (bucket.length > 64) bucket.splice(0, bucket.length - 32);
-      } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && e.execpolicy === undefined && matchesActiveEpoch(e)) {
-        st.proposals.set(e.seq, text);
+      // A standalone bare acknowledgment is not authority. A direct reply can say no or qualify a proposal.
+      if (ownerAct(e) && (e.parent !== undefined || !isTrivialAck(e.text))) mandatory({ entry: e });
+      else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs
+        && (matchesActiveEpoch(e) || (e.authorityOwner === undefined && e.authorityEpoch === undefined))) {
+        st.proposals.set(e.seq, e);
       }
-    } else if (e.op === 'signoff' && isPerson(e) && !e.note && !e.informs && typeof e.on === 'number') {
-      const propText = st.proposals.get(e.on);
-      st.proposals.delete(e.on);
-      if (e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e) && e.approved !== false && propText) {
-        const note = typeof e.text === 'string' ? e.text.trim() : '';
-        st.signed.push(note ? { seq: e.seq, proposal: propText, note } : { seq: e.seq, proposal: propText });
+    } else if (e.op === 'close' || e.op === 'abandon') {
+      st.proposals.clear();
+      st.signed.clear();
+    } else if ((e.op === 'resolve' || e.op === 'signoff') && e.on === undefined && e.parent === undefined && e.thread) {
+      st.legacyResolutions.set(e.thread, e.seq);
+      // An old sign-off with no explicit pair is not a usable approval, even if it has a thread.
+      if (e.op === 'signoff' && e.approved !== false && ownerAct(e)) st.signed.set(e.seq, { entry: e, by: 'owner' });
+    } else if (typeof e.on === 'number' && (e.op === 'signoff' || e.op === 'reject' || e.op === 'dismiss' || e.op === 'withdraw')) {
+      if (e.note || e.informs || e.on <= st.boundary || e.on >= e.seq) continue;
+      const active = st.signed.get(e.on);
+      const ask = st.proposals.get(e.on) ?? active?.ask;
+      const byOwner = ownerAct(e);
+      if (!ask) {
+        const target = ix.bySeq.get(e.on);
+        if (!target && !active && byOwner && e.op === 'signoff' && e.approved !== false) st.signed.set(e.on, { entry: e, by: 'owner' });
+        // E.g. a dismiss note on a question: useful only as a restriction.
+        if (target?.op === 'comment' && target.by === 'agent' && target.ask === 'question'
+          && byOwner && e.op === 'dismiss' && e.text !== undefined && target.thread === e.thread
+          && matchesActiveEpoch(target)) mandatory({ entry: e, by: 'owner', decision: 'dismiss' });
+        continue;
       }
-    } else if ((e.op === 'reject' || e.op === 'dismiss') && isPerson(e) && !e.note && !e.informs && typeof e.on === 'number') {
+      if (ask.thread !== e.thread) continue;
       st.proposals.delete(e.on);
-    } else if (e.op === 'withdraw' && e.by === 'agent' && typeof e.on === 'number') {
-      st.proposals.delete(e.on);
-    } else if (e.op === 'done' && !e.aborted && !e.error && st.signed.length) {
+      const current = { by: owner, epoch: st.epoch ?? (typeof e.authorityEpoch === 'number' ? e.authorityEpoch : undefined), workspace: opts?.workspace };
+      const byNamed = !byOwner && isPerson(e) && !!e.thread && e.authorityOwner === owner && e.authorityEpoch === current.epoch && matchesActiveEpoch(e)
+        && namedAskTarget(log, st.boundary, e.by, ask, current, 'proposal', e.seq - 1);
+      if ((!byOwner && !byNamed) || !currentMessage(log, ask, current, e.seq - 1)
+        || (ask.noteFor && !(typeof current.epoch === 'number' && ask.noteEpoch === current.epoch))) continue;
+      const by = byOwner ? 'owner' : 'named';
+      if (e.op === 'reject' || (e.op === 'signoff' && e.approved === false) || (e.op === 'dismiss' && byOwner)) {
+        st.signed.delete(e.on);
+        mandatory({ entry: e, ask, by, decision: active ? 'revoked' : e.op === 'dismiss' ? 'dismiss' : 'reject' });
+        if (active?.by === 'owner' && active.entry.text !== undefined && !isTrivialAck(active.entry.text))
+          mandatory({ entry: active.entry, by: 'owner', decision: 'retired' });
+      } else if (e.op === 'signoff' && !active && ask.execpolicy === undefined && (st.legacyResolutions.get(ask.thread) ?? 0) < ask.seq) {
+        st.signed.set(e.on, { entry: e, ask, by });
+      }
+    } else if (e.op === 'done' && e.by === 'server' && !e.aborted && !e.error) {
       const retiredUpTo = typeof e.seen === 'number' ? e.seen : e.seq;
-      st.signed = st.signed.filter(s => s.seq > retiredUpTo);
+      // Sign-offs are inserted in seq order. Each is retired at most once, even across many done entries.
+      for (const [on, signed] of st.signed) {
+        if (signed.entry.seq > retiredUpTo) break;
+        st.signed.delete(on);
+        if (signed.by === 'owner' && signed.entry.text !== undefined && !isTrivialAck(signed.entry.text))
+          mandatory({ entry: signed.entry, by: 'owner', decision: 'retired' });
+      }
     }
   }
 
-  return {
-    autonomous,
-    ownerInstructions: capScrubbedItems(st.ownerComments.length ? st.ownerComments : st.ackComments, 5, 1500),
-    signedProposals: capSignedProposals(st.signed, 5, 1500),
-  };
+  return collectAuthority(st, autonomous);
 }
 
 export function recordStage2Cost(
@@ -634,27 +693,26 @@ export function recordStage2Cost(
   }
 }
 
-function instanceTaskSummary(inst: Instance, authority: AuthorityContext, opts?: { run?: number; site?: string }): string {
+function instanceTaskSummary(inst: Instance, opts?: { run?: number; site?: string }): string {
   const seriesName = inst.seriesId ? treeView().series[inst.seriesId]?.name : undefined;
   const base = seriesName ? `${seriesName} / ${inst.label}` : inst.label;
   const header = opts?.site ? `${base}${opts.run !== undefined ? ` run ${opts.run}` : ''} (${opts.site})` : base;
-  const userNotes = authority.ownerInstructions.slice(-3).join('\n');
-  const combined = userNotes ? `${header}\n${userNotes}` : header;
-  return scrubFreeTextSecrets(combined).slice(0, 1500);
+  return scrubFreeTextSecrets(header).slice(0, 1500);
 }
 
 export function buildRunAuthorityAndTask(
   inst: Instance,
-  opts: { owner: string; uptoSeq?: number; epoch?: number; autonomous?: boolean; run?: number; site?: string; taskOverride?: string },
+  opts: { owner: string; uptoSeq?: number; epoch?: number; workspace?: string; autonomous?: boolean; run?: number; site?: string; taskOverride?: string },
 ): { authority: AuthorityContext; task: string } {
   const authority = instanceAuthorityContext(inst, opts.owner, {
     uptoSeq: opts.uptoSeq,
     epoch: opts.epoch,
+    workspace: opts.workspace,
     autonomous: opts.autonomous,
   });
   const task = opts.taskOverride !== undefined
     ? scrubFreeTextSecrets(opts.taskOverride).slice(0, 1500)
-    : instanceTaskSummary(inst, authority, { run: opts.run, site: opts.site });
+    : instanceTaskSummary(inst, { run: opts.run, site: opts.site });
   return { authority, task };
 }
 
@@ -684,12 +742,13 @@ export function judgeLater(
     ...(input.stage1Action && { stage1Action: input.stage1Action }),
     ...(input.projHash && { projHash: input.projHash }),
   };
-  if (stage2InFlight >= maxInFlight) {
+  if (input.authority?.incomplete || stage2InFlight >= maxInFlight) {
     try {
       inst.append('server', 'verdict', {
         ...common,
-        status: 'skipped',
-        reason: 'max_in_flight',
+        ...(input.authority?.incomplete
+          ? { verdict: { action: 'deny', reason: 'authority_incomplete' } }
+          : { status: 'skipped', reason: 'max_in_flight' }),
       });
     } catch (e) {
       console.error('stage2 verdict:', e);
@@ -1404,15 +1463,14 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const cfg = loadExecPolicyConfig();
       let runEntry = runEntries.get(a);
       if (!runEntry) {
-        runEntry = a.inst.log.findLast(e => e.op === 'run' && e.run === a.n);
+        runEntry = logIndex(a.inst.log).runs.get(a.n)?.[0];
         if (runEntry) runEntries.set(a, runEntry);
       }
       const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string; autonomous?: boolean } | undefined;
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
-      const effectiveMode = cfg.configError
-        ? 'enforce'
-        : resolveExecPolicyMode({ workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined });
+      const scope = { workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined };
+      const effectiveMode = cfg.configError ? 'enforce' : resolveExecPolicyMode(scope);
       const admissionAtSeq = logHeadSeq(a.inst.log);
       const projHash = computeProjectionHash(descriptor.safe);
 
@@ -1454,13 +1512,13 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       if (decision.action === 'escalate') {
         const decide = resolveDecider(cfg);
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
-        const buildDecideInput = (): DecideInput => {
-          const { authority, task } = buildRunAuthorityAndTask(a.inst, {
-            owner: instOwner,
-            uptoSeq: admissionAtSeq,
-            epoch: runAuth?.epoch,
-            autonomous: runAuth?.autonomous,
-          });
+        const authorityOpts = {
+          owner: instOwner,
+          epoch: runAuth?.epoch,
+          workspace: runAuth?.workspace,
+          autonomous: runAuth?.autonomous,
+        };
+        const buildDecideInput = ({ authority, task }: ReturnType<typeof buildRunAuthorityAndTask>): DecideInput => {
           context = evidence(authority);
           return {
             decisionId: decision.decisionId,
@@ -1474,12 +1532,17 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           };
         };
         if (effectiveMode === 'enforce') {
-          decision.stage2 = decide
-            ? await decide(buildDecideInput(), AbortSignal.timeout(deadlineMs)).catch(err => {
-                console.error(`stage2 verdict failed (${decision.decisionId}):`, sanitizeStage2Error(err));
-                return { action: 'deny' as const, reason: 'stage2_error' };
-              })
-            : { action: 'deny', reason: 'no_decider' };
+          const reviewed = buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq });
+          const reviewedSnapshot = JSON.stringify(reviewed);
+          const input = buildDecideInput(reviewed);
+          decision.stage2 = reviewed.authority.incomplete
+            ? { action: 'deny', reason: 'authority_incomplete' }
+            : decide
+              ? await decide(input, AbortSignal.timeout(deadlineMs)).catch(err => {
+                  console.error(`stage2 verdict failed (${decision.decisionId}):`, sanitizeStage2Error(err));
+                  return { action: 'deny' as const, reason: 'stage2_error' };
+                })
+              : { action: 'deny', reason: 'no_decider' };
           recordStage2Cost(a.inst, decision.stage2, {
             run: a.n,
             person: a.runner,
@@ -1495,11 +1558,23 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           if ((a.live && !a.live()) || a.stopped || !current()) {
             throw new HttpError(409, 'run stopped');
           }
-          checkpoint();
-          if (offer) use(a.inst, a.n, offer);
           verifyServiceConnection();
+          // An allow was about the case at admission, not a permit surviving the owner's next act.
+          // Rebuild from the current log/policy after the await. Nothing awaits between here and dispatch.
+          if (loadExecPolicyConfig() !== cfg || resolveExecPolicyMode(scope) !== effectiveMode || resolveDecider(cfg) !== decide) {
+            decision.stage2 = { action: 'deny', reason: 'policy_changed' };
+            refusePolicy();
+            return;
+          }
+          const latest = buildRunAuthorityAndTask(a.inst, authorityOpts);
+          if (latest.authority.incomplete || JSON.stringify(latest) !== reviewedSnapshot) {
+            decision.stage2 = { action: 'deny', reason: latest.authority.incomplete ? 'authority_incomplete' : 'authority_changed' };
+            refusePolicy();
+            return;
+          }
         } else if (decide) {
-          deferredJudge = buildDecideInput();
+          // This write does not wait for the judge. Review the case that was sent, not later changes.
+          deferredJudge = buildDecideInput(buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq }));
         }
       }
 
