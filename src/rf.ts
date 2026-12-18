@@ -60,6 +60,8 @@ rf comment --mine [--json]
   delivered: `rf delivered ITEM --to WHERE --receipt WHAT
   Records that you delivered the output ITEM outside: where to, such as "E1, batch 4471" or the mail's recipients, and what
   proves it, such as the document number a website gave, or the Message-ID or the file's id and eTag Microsoft 365 gave.`,
+  repeats: `rf repeats
+  Lists the current owner's repeat approvals applicable to this run. Read-only.`,
   expired: `rf expired NAME
   Says the website NAME signed your series owner out, as when it shows its sign-in page: its browser closes and your series owner is asked to
   sign in again; once they do, the instance resumes automatically if autonomous runs are enabled, or waits for the owner to comment or wake it.`,
@@ -272,6 +274,7 @@ let res;
 const replacement = REPLACEMENTS.get(cmd);
 if (replacement) res = { ok: false, text: replacement };
 else if (cmd === 'show') res = await send('GET', instance ? `${own}/screen` : 'api/check/screen');
+else if (cmd === 'repeats' && !args.length) res = await send('GET', 'agent/repeats');
 else if (cmd === 'put' && args[0]) res = await send('PUT', `${own}/screen`, readFileSync(args[0] === '-' ? 0 : args[0]));
 else if (cmd === 'comment') res = await comment();
 else if (cmd === 'settle') res = await settle();

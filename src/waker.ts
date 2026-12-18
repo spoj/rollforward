@@ -20,6 +20,7 @@ import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
 import { runKind, RunUsage, select } from './routing.ts';
 import { runWakeCheck } from './wake-check.ts';
+import { workerRepeats } from './repeat.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
 import { redactAuditTarget, scrubText } from './redact.ts';
@@ -46,7 +47,7 @@ const SPACING_MS = 15 * 60_000, MAX_WAKES = 20;
 export type Active = { usage?: RunUsage; inst: Instance; n: number; runner: string; authority: Authority; token: string; view: View; workspace: string; run?: Run; sent: number; noted: number; seen: number; delivered: number; texts: Map<string, number>; done: boolean; cost: number; estimated: boolean; failed?: string; hosts: Map<string, boolean>; links: Map<string, { name: string; offer: string }>; browsers?: Browsers; timer?: NodeJS.Timeout; process: string; thread?: string;
   // Its Pi as it starts, and once its Pi, sandbox and browsers have stopped, after it ends; whether its stop was asked for, from when
   // its token opens nothing (server.ts running()).
-  ready?: Promise<Run>; ended?: Promise<unknown>; stopped?: boolean; interrupted?: boolean; cut?: string };
+  repeatsChanged?: boolean; ready?: Promise<Run>; ended?: Promise<unknown>; stopped?: boolean; interrupted?: boolean; cut?: string };
 export const active = new Map<string, Active>();
 export const activeInSeries = (seriesId: string): Active[] => [...active.values()].filter(a => a.inst.seriesId === seriesId);
 export const byToken = new Map<string, Active>();
@@ -414,6 +415,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     .map(e => e.skippedChecks as SkippedChecks);
   return `Instance ${inst.label}, run ${n}.`
     + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
+    + (owner && can(owner, 'repeat-approval') ? ` Repeat approvals for this series (refresh with rf repeats before use): ${JSON.stringify(workerRepeats(inst, lease))}.` : '')
     + (otherOpen.length ? ` Other open periods at start: ${JSON.stringify(otherOpen)}.` : '')
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : k.label ? `starting ${k.label}` : 'starting a new instance'} at ${k.at}${describeCadence(k)}${k.paused ? ' [paused]' : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
     + (outcomesTail.shown.length ? ` Outcomes on earlier instances${outcomesTail.omitted ? ` (latest ${outcomesTail.shown.length} of ${outcomesTail.total}; older in earlier instances' log.jsonl)` : ''}: ${outcomesTail.shown.join('; ')}.` : '')
@@ -486,6 +488,20 @@ export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instanc
     ro,
     names, series: Object.fromEntries(series.map(id => [at(id), id])), env: Object.assign({}, ...connections().filter(c => lease.logins.some(o => o === loginOf(c).id || o.startsWith(`${loginOf(c).id}:`))).map(c => types[c.type].env?.(c, lease.logins))),
   };
+}
+
+// Not a wake, log entry or vote. A change while Pi starts is delivered after its opening message.
+changes.on('repeats', (sid: string) => {
+  for (const a of activeInSeries(sid)) {
+    a.repeatsChanged = true;
+    if (a.run) refreshRepeats(a);
+  }
+});
+function refreshRepeats(a: Active) {
+  if (!a.repeatsChanged || a.stopped || !a.run) return;
+  a.repeatsChanged = false;
+  a.run.steer('Series repeat approvals changed. Discard the earlier list and read rf repeats before acting.')
+    .catch(err => !a.stopped && finishRun(a, true, String(err)));
 }
 
 // A note on a series reaches every active run of it going at once.
@@ -742,6 +758,7 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
   } finally {
     endMount();
   }
+  refreshRepeats(a);
   flush(a);
   a.timer = setTimeout(() => { finishRun(a, true, 'time limit').catch(e => console.error(`run ${n} of ${inst.id} failed to end`, e)); }, LIMIT_MS);
   settled.then(({ aborted, error, oom }) => finishRun(a, aborted, error ?? a.failed, oom)).catch(e => console.error(`run ${n} of ${inst.id} failed to end`, e));

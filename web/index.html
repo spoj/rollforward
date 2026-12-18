@@ -764,6 +764,7 @@ function land(next, path, d, st) {
       renderPv();
     }
   }
+  if (pv?.settings?.kind === 'repeats' && !repeatSeries(pv.settings)) closePv();
   if (pv?.settings?.kind === 'start' && pv.settings.ws && !tree.some(w => w.id === pv.settings.ws)) closePv();
   if (pv?.settings?.kind === 'wakes' && !tree.some(w => w.series.some(s => s.id === pv.settings.seriesId))) closePv();
 
@@ -1513,7 +1514,7 @@ function renderLog(force = false) {
   // Its two sides, the conversation and the audit, one shown at a time: a half-written comment waits on the other's.
   put($('#lh'), `<div class="lh-row"><span class="seg">${[['Conversation', !ui.audit], ['Audit', ui.audit]].map(([side, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="audit"'}>${ICON[side === 'Audit' ? 'person' : 'chat']}${side}</button>`).join('')}</span>`
     + '<button class="x" data-act="panel" title="Close">\u00D7</button></div>'
-    + (!ui.audit ? `<div class="lh-sub"><span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span></div>` : ''));
+    + (!ui.audit ? `<div class="lh-sub"><span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span>${repeatButton(cur.w, cur.s)}</div>` : ''));
   $('#conv').hidden = ui.audit;
   if (force || !drafting) put($('#conv'), conversationHtml());
   else for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
@@ -2411,6 +2412,7 @@ function renderPv() {
     : `<div class="sub" style="padding:8px 14px">Sign in as you always do, then ${pv.vpn ? 'Connect' : 'Save login'}. Only you see this browser. It closes in <b id="signin-clock"></b>. <span id="signin-status" role="status">${pv.saving ? 'Saving login…' : ''}</span>${!pv.vpn && me.can.includes('keepalive') ? `<label style="display:block;margin-top:6px"><input type="checkbox" id="keep"${pv.keep ? ' checked' : ''}> Keep the login alive for <select id="keep-until">${keepHours.map(hrs => `<option value="${hrs}"${hrs === selectedKeepHours ? ' selected' : ''}>${hrs} hours (${hrs / 24} ${hrs === 24 ? 'day' : 'days'})</option>`).join('')}</select>: the server opens the site every few minutes, so runs while you're away find you signed in.</label>` : ''}</div><div class="pvb"><iframe src="/signins/${pv.signin}/view?drive" title="${esc(pv.title)}" style="width:100%;height:100%;border:0"></iframe></div>`;
   else if (pv.settings?.kind === 'tokens') h += `<div class="pvb vl">${tokensHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'logins') h += `<div class="pvb vl">${loginsHtml(pv.settings)}</div>`;
+  else if (pv.settings?.kind === 'repeats') h += `<div class="pvb vl">${repeatHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'wakes') h += `<div class="pvb vl">${wakesHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'notes') h += `<div class="pvb vl">${notesHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'waiting') h += `<div class="pvb vl">${waiting().html || '<div class="sub">Nothing waits on you.</div>'}</div>`;
@@ -2430,6 +2432,7 @@ function renderPv() {
       const canSteerSeries = s.owner === me.email || !!sw?.manage;
       h += (s.single || !canSteerSeries ? '' : `<h3>Name</h3><input type="text" id="sname" value="${esc(s.name)}">`)
         + `<h3>Who starts runs</h3>${startsHtml(s)}<h3>Wakes</h3>${seriesWakesSummaryHtml(s)}`
+        + repeatButton(sw, s)
         + `<h3>Cost</h3><div class="sub">This series' runs have cost ${usd(s.cost, s.estimated)} so far, ${usd(s.cost / Math.max(1, s.closed), s.estimated)} per closed instance.</div>`
         + (sw?.archived ? (sw.manage ? '<div class="row2"><button class="btn" data-act="archive-workspace">Restore workspace</button></div>' : '') : s.single || !canSteerSeries ? '' : `<div class="row2"><button class="btn${s.archived ? '' : ' danger'}" data-act="archive-series">${s.archived ? 'Restore series' : 'Archive series'}</button></div>`);
     }
@@ -2818,6 +2821,80 @@ function peopleHtml(s) {
 
 // A datetime-local input's value, in the browser's time zone.
 const localInput = iso => new Date(new Date(iso).getTime() - new Date(iso).getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
+
+// A distinct owner action, available before any comment or proposal. Never prefill it from chat.
+const mayRepeat = (w, s) => w && s && !readOnly(w, s) && s.owner === me.email && me.can.includes('repeat-approval');
+function repeatButton(w, s) {
+  return mayRepeat(w, s)
+    ? `<button class="btn" data-act="repeats" data-id="${esc(s.id)}">Repeat for this series</button>` : '';
+}
+function repeatSeries(cfg) {
+  const w = tree.find(w => w.series.some(s => s.id === cfg.series)), s = w?.series.find(s => s.id === cfg.series);
+  return mayRepeat(w, s) && s.epoch === cfg.epoch && w.id === cfg.workspace ? s : null;
+}
+async function openRepeats(id) {
+  const before = pv, at = location.hash, cfg = await api(`/api/series/${id}/repeats`);
+  const s = repeatSeries(cfg);
+  if (!s || pv !== before || location.hash !== at) return;
+  pv = { title: `Repeat for ${s.name}`, settings: { kind: 'repeats', ...cfg, editing: cfg.rules.length ? null : 'new' } };
+  renderPv();
+}
+const repeatDestination = d => `${d.kind === 'site' ? 'Website' : 'API'} · ${esc(d.name)}`;
+function repeatHtml(cfg) {
+  const { rules, editing, choices } = cfg;
+  const intro = '<div class="sub">Approval for every period in this series, including open ones. Saving starts no run, changes no access and leaves pending proposals undecided.</div>';
+  const fields = [['instruction', 'Your instruction', 'What should repeat, in your own words?'], ['action', 'Action', 'Save a draft, never submit'], ['target', 'Target', 'Which records, folder or recipients?'], ['conditions', 'Conditions and limits', 'When, how often and within what limits?']];
+  const utc = t => esc(t.replace('T', ' ').replace(/(:00)?[.]000Z$/, '').replace(/Z$/, '')) + ' UTC';
+  const detail = r => `<h3>${repeatDestination(r)}</h3>` + fields.map(([k, title]) =>
+    `<div><b>${title}:</b> <span style="white-space:pre-wrap">${esc(r[k])}</span></div>`).join('')
+    + `<div class="sub">Recorded ${utc(r.at)} · expires ${utc(r.expires)}</div>`;
+  const list = rules.map(({ rule, original, status }) => {
+    const expired = status === 'expired';
+    return '<hr>' + detail(rule)
+      + (JSON.stringify(rule) === JSON.stringify(original) ? '' : `<details><summary>Original instruction and limits</summary>${detail(original)}</details>`)
+      + (expired ? '<div class="sub">Expired</div>' : (status === 'unavailable' ? '<div class="sub">Not in effect. The destination or credentials changed.</div>' : '')
+        + `<div class="row2"><button class="btn" data-act="repeat-edit" data-id="${esc(rule.id)}"${choices.length ? '' : ' disabled'}>Edit</button><button class="btn danger" data-act="repeat-stop" data-id="${esc(rule.id)}">Stop</button></div>`);
+  }).join('');
+  if (!choices.length) return intro + list + '<div>Select a signed-in website or API connection in Series settings first.</div>';
+  if (!editing) return intro + (list || '<div>No repeat approvals.</div>') + '<button class="btn" data-act="repeat-edit" data-id="new">Add repeat approval</button>';
+  const row = rules.find(x => x.rule.id === editing), r = row?.rule;
+  return intro + `<h3>${r ? 'Edit' : 'New'} repeat approval</h3>`
+    + fields.map(([key, title, hint]) => `<label for="repeat-${key}">${title}</label><textarea id="repeat-${key}" rows="2" placeholder="${esc(hint)}" required>\n${esc(r?.[key])}</textarea>`).join('')
+    + `<label for="repeat-place">Website or API connection</label><select id="repeat-place" required><option value="">Choose…</option>${choices.map((d, i) =>
+      `<option value="${i}"${row?.status === 'active' && r.kind === d.kind && r.name === d.name ? ' selected' : ''}>${repeatDestination(d)}</option>`).join('')}</select>`
+    + `<label for="repeat-end">Expires at (UTC)</label><input id="repeat-end" type="datetime-local" step="any" value="${esc(r?.expires.slice(0, -1))}" required>`
+    + '<div class="sub">Use up to 2,000 characters in total. All limits apply together. Saving takes effect immediately.</div>'
+    + `<div class="row2"><button class="btn primary" data-act="repeat-save">${r ? 'Save changes' : 'Approve repeat'}</button><button class="btn" data-act="repeat-cancel">Cancel</button></div>`;
+}
+async function saveRepeat(stopId) {
+  const p = pv, cfg = p.settings;
+  if (cfg.busy || !repeatSeries(cfg)) return;
+  const change = { revision: cfg.revision };
+  if (stopId) Object.assign(change, { op: 'stop', id: stopId });
+  else {
+    for (const field of $('#pv').querySelectorAll('[required]')) if (!field.reportValidity()) return;
+    const end = new Date($('#repeat-end').value + 'Z');
+    if (!Number.isFinite(end.getTime())) { $('#pvn').textContent = 'Choose a valid expiry in UTC.'; return; }
+    const rule = { ...cfg.choices[$('#repeat-place').value], expires: end.toISOString() };
+    for (const key of ['instruction', 'action', 'target', 'conditions']) rule[key] = $('#repeat-' + key).value;
+    Object.assign(change, cfg.editing === 'new' ? { op: 'add', rule } : { op: 'edit', id: cfg.editing, rule });
+  }
+  cfg.busy = true;
+  try {
+    const next = await api(`/api/series/${cfg.series}/repeats`, { method: 'PUT', body: JSON.stringify(change) });
+    if (pv !== p || !repeatSeries(next)) return;
+    pv.settings = { kind: 'repeats', ...next };
+    renderPv();
+    $('#pv .pvb').scrollTop = $('#pv .pvb').scrollHeight;
+    $('#pvn').textContent = stopId ? 'Stopped. This does not undo actions already sent.' : 'Saved for this series.';
+  } catch (e) {
+    if (pv === p) {
+      $('#pvn').classList.add('err');
+      $('#pvn').setAttribute('role', 'alert');
+      $('#pvn').textContent = e.message;
+    }
+  } finally { cfg.busy = false; }
+}
 
 function openWorkspaceSettings(id = cur?.w?.id) {
   const w = tree.find(x => x.id === id) ?? (id === cur?.w?.id ? cur.w : null);
@@ -3919,6 +3996,15 @@ async function onAct(act, el) {
   }
   if (act === 'preview') await preview(el.dataset.pin ? JSON.parse(el.dataset.pin) : el.dataset.file, data?.doc.items.find(i => i.id === el.dataset.item));
   if (act === 'unpv') closePv(true);
+  if (act === 'repeats') return openRepeats(el.dataset.id);
+  if (act === 'repeat-edit' || act === 'repeat-cancel') {
+    if (pv.settings.busy) return;
+    pv.settings.editing = el.dataset.id;
+    renderPv();
+    $('#pv .pvb').scrollTop = 0;
+    return;
+  }
+  if (act === 'repeat-save' || act === 'repeat-stop') return saveRepeat(el.dataset.id);
   if (act === 'settings') await openSeriesSettings();
   if (act === 'workspace-settings') openWorkspaceSettings();
   if (act === 'signout') { const { next } = await api('/auth/logout', { method: 'POST' }); drafts.clear(); sessionStorage.clear(); location.href = next; }

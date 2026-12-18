@@ -3,6 +3,8 @@ import { createServer } from 'node:http';
 import { HttpError, type Instance } from './store.ts';
 import { Browsers, serveBrowsers, upgradeBrowser } from './browsers.ts';
 import { lender } from './logins.ts';
+import type { Authority } from './series.ts';
+import { workerRepeats } from './repeat.ts';
 
 // What only a run has, behind `rf`: its runner's browsers. (For its own instance, its screen,
 // threads and wakes, `rf` calls the people's API; see server.ts.) Shared by the server, for runs, and by `cli.ts try`, which lets
@@ -10,7 +12,7 @@ import { lender } from './logins.ts';
 //   POST /agent/expired {args}     rf expired NAME: the website signed the run out, so its runner signs in to it again
 // A run's browsers are at $RF_BROWSERS/SITE, on its socket (see browsers.ts).
 // A run as the agent API sees it: its instance, its number, and its browsers.
-export type AgentRun = { inst: Instance; n: number; browsers?: Browsers; stopped?: boolean };
+export type AgentRun = { inst: Instance; n: number; authority?: Authority; browsers?: Browsers; stopped?: boolean };
 
 export type Args = Record<string, string[]>;
 
@@ -59,6 +61,8 @@ export async function serveAgent(inst: Instance): Promise<{ url: string; token: 
 export async function agentCall(a: AgentRun, path: string, method: string, body: () => Promise<Buffer>): Promise<{ status: number; data: unknown } | null> {
   if (a.stopped) throw new HttpError(409, 'run stopped');
   lender(a.inst, a.n);
+  if (path === '/agent/repeats' && method === 'GET')
+    return { status: 200, data: a.authority ? workerRepeats(a.inst, a.authority) : [] };
   const json = async () => { const text = (await body()).toString(); if (a.stopped) throw new HttpError(409, 'run stopped'); lender(a.inst, a.n); try { return JSON.parse(text || '{}'); } catch { throw new HttpError(400, 'the body is JSON'); } };
   const words = async () => ((await json()).args ?? []).map(String) as string[];
   if (path === '/agent/expired' && method === 'POST') {

@@ -20,6 +20,7 @@ import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, cap
 import { act, bypassing, canManage, canSee, canWork, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, connectService, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
+import { parseRepeatChange, repeatSettings } from './repeat.ts';
 import { checkLogins } from './entra.ts';
 import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, types as connectionTypes, disallowedView, drainVerdicts, except, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
@@ -1901,6 +1902,18 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (run && !unified && !(kind === 'instances' && id === run.inst.id && ['screen', 'commit', 'withdraw'].includes(action)) && !(kind === 'instances' && ['comment', 'outcome', 'rename'].includes(action)) && !(kind === 'wakes' && ['PUT', 'PATCH', 'DELETE'].includes(req.method!)) && !(kind === 'series' && action === 'notes' && ['GET', 'POST'].includes(req.method!)) && kind !== 'resolve')
     throw new HttpError(404, 'not found');
   // The body before the tree: a request held open must not save a tree from before others' changes, such as an owner's removal.
+  if (kind === 'series' && action === 'repeats' && !other && !rest.length) {
+    if (run) throw new HttpError(403, 'a run cannot manage repeat approvals');
+    if (req.method !== 'GET' && req.method !== 'PUT') throw new HttpError(405, 'GET or PUT repeat approvals');
+    const change = req.method === 'PUT' ? parseRepeatChange(await body(req)) : undefined;
+    const person = recheckRequest(req, true)!, t = treeView(), s = t.series[id];
+    mustSee(person, s && t.workspaces[s.workspace]);
+    mustKeepNotes(id, s);
+    // Keep instructions and their history in their series, not the global request log.
+    messageWrites.add(req);
+    res.setHeader('cache-control', 'no-store');
+    return send(res, 200, repeatSettings(id, person, change));
+  }
   const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
   if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
   if (writing) {
