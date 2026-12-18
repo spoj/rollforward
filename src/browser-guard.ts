@@ -20,6 +20,7 @@ type Ticket = { id: string; remainingMs: number; request: GuardProjection };
 type Action = 'allow' | 'deny';
 const MAX_HOLD_MS = 2_000;
 const MAX_CALLS = 512;
+class Gone extends Error {}
 
 // This channel can return only one bit of permission to the browser, for one pending id.
 // No callbacks to a supplied URL, no retries of decisions and no service error bodies in logs.
@@ -31,6 +32,7 @@ async function exchange(endpoint: string, signal: AbortSignal, decision?: { id: 
   });
   if (!response.ok || !response.body) {
     await response.body?.cancel();
+    if ([401, 403, 404, 410].includes(response.status)) throw new Gone();
     throw new Error('guard unavailable');
   }
   const parts: Uint8Array[] = [];
@@ -114,9 +116,13 @@ function claimed(log: readonly Entry[], claim: string) {
 // upload capture and both directions over the network, is enforced by the browser.
 let busy = 0;
 const waiters = new Set<() => void>();
-async function acquire(signal: AbortSignal) {
+async function acquire(signal: AbortSignal, mode: GuardMode) {
   while (!signal.aborted) {
-    if (busy < (loadExecPolicyConfig().decide?.maxInFlight ?? 4)) {
+    const capacity = loadExecPolicyConfig().decide?.maxInFlight ?? 4;
+    // Observations can yield; they never join the queue or take the last
+    // enforcement slot when more than one is configured.
+    if (mode === 'observe' && (waiters.size || busy >= Math.max(1, capacity - 1))) return false;
+    if (busy < capacity) {
       busy++;
       return true;
     }
@@ -146,7 +152,22 @@ export function startGuard(s: Session): () => void {
   const { inst, run, owner, site, catalogId, mode } = s;
   const lease = logIndex(inst.log).runs.get(run)?.[0]?.authority as Authority | undefined;
   let calls = 0;
-  if (!lease || lease.owner !== owner || !lease.epoch) throw new Error('missing browser authority');
+  // The browser keeps each HTTP outcome. Record recurring local refusals at
+  // powers of two, not an unbounded stream of synchronous change notifications.
+  const counts = new Map<string, number>();
+  function sample(reason: string) {
+    const n = (counts.get(reason) ?? 0) + 1;
+    counts.set(reason, n);
+    return (n & (n - 1)) === 0 ? n : undefined;
+  }
+  function diagnostic(reason: 'review_error' | 'poll_error' | 'session_gone') {
+    if (life.aborted || inst.hole) return;
+    const occurrences = sample(reason);
+    if (occurrences) try {
+      inst.append('server', 'browser-guard', { run, site, sessionId: s.sessionId, mode, reason, occurrences });
+    } catch { /* An unavailable audit cannot authorize dispatch. */ }
+  }
+  if (!lease || lease.version !== 1 || lease.owner !== owner || !lease.epoch) throw new Error('missing browser authority');
   const current = () => !life.aborted && !inst.hole && s.current() && guardMode(owner, catalogId) === mode;
   const snapshot = () => buildRunAuthorityAndTask(inst, {
     owner, run, site, epoch: lease.epoch, workspace: lease.workspace, autonomous: lease.autonomous, live: { site },
@@ -164,11 +185,13 @@ export function startGuard(s: Session): () => void {
       if (life.aborted || inst.hole) return;
       // The browser's HTTP record, not this attempt, is the source of dispatch status.
       // Claim before answering: a lost reply or crash must not cause a second submission.
-      if (reason !== 'known_read') {
+      const recurring = action === 'deny' && atModel === undefined;
+      const occurrences = recurring && sample(reason);
+      if (reason !== 'known_read' && (!recurring || occurrences)) {
         const record = inst.append('server', 'browser-guard', {
           run, site, sessionId: s.sessionId, decisionId: id, atSeq: seq, mode, action, reason,
           elapsedMs: ms(), ...(atModel !== undefined && { queuedMs: atModel }), ...(facts && { evidence: facts }),
-          ...(claim && { claim }), ...(approval !== undefined && { approval }),
+          ...(occurrences && { occurrences }), ...(claim && { claim }), ...(approval !== undefined && { approval }),
         }, { sync: Boolean(claim) });
         if (!record.seq) return;
       }
@@ -196,9 +219,12 @@ export function startGuard(s: Session): () => void {
     facts = evidence(authority);
     if (authority.incomplete) return answer('deny', 'incomplete_authority');
     const original = JSON.stringify(before);
-    const valid = () => !late() && current() && loadExecPolicyConfig() === cfg &&
-      (s.decide ?? resolveLiveExecPolicyDecider()) === decide && original === JSON.stringify(snapshot());
-    if (!await acquire(signal)) return answer('deny', late() ? 'timeout' : 'busy');
+    const modelBudget = Math.min(remainingMs, cfg.decide?.deadlineMs ?? MAX_HOLD_MS);
+    const modelSignal = modelBudget < remainingMs ? AbortSignal.any([signal, AbortSignal.timeout(modelBudget)]) : signal;
+    const expired = () => modelSignal.aborted || performance.now() - start >= modelBudget;
+    const valid = () => !expired() && current() && loadExecPolicyConfig() === cfg &&
+      (s.decide ?? resolveLiveExecPolicyDecider()) === decide && original === JSON.stringify(snapshot()) && !expired();
+    if (!await acquire(modelSignal, mode)) return answer('deny', expired() ? 'timeout' : 'busy');
     let result;
     try {
       if (!valid()) return answer('deny', 'stale');
@@ -206,14 +232,14 @@ export function startGuard(s: Session): () => void {
       calls++;
       atModel = ms();
       result = await decide({ authority, task: before.task, ...visible, beforeDispatch: true, decisionId: id, stillCurrent: valid,
-        ruleId: 'browser_pending', stage1Action: 'escalate' }, signal);
+        ruleId: 'browser_pending', stage1Action: 'escalate' }, modelSignal);
     } catch {
-      return answer('deny', late() ? 'timeout' : 'unavailable');
+      return answer('deny', expired() ? 'timeout' : 'unavailable');
     } finally {
       release();
     }
     if (!inst.hole) recordStage2Cost(inst, result, { run, person: owner });
-    if (late()) return answer('deny', 'timeout');
+    if (expired()) return answer('deny', 'timeout');
     if (result.action !== 'allow') return answer('deny', 'not_allowed');
     if (!valid()) return answer('deny', 'stale');
     const previous = claimed(inst.log, key);
@@ -243,11 +269,17 @@ export function startGuard(s: Session): () => void {
         if (!Array.isArray(requests) || requests.length > 8) throw new Error('invalid guard batch');
         for (const ticket of requests) {
           // A lost reply is not a reason to resubmit a release. The session expires its own holds.
-          const task = review(ticket, start).catch(() => {}).finally(() => pending.delete(task));
+          const task = review(ticket, start).catch(() => diagnostic('review_error')).finally(() => pending.delete(task));
           pending.add(task);
         }
         if (!requests.length) await sleep(25, undefined, { signal: life });
-      } catch {
+      } catch (e) {
+        if (e instanceof Gone) {
+          diagnostic('session_gone');
+          controller.abort();
+          return;
+        }
+        diagnostic('poll_error');
         if (!life.aborted) await sleep(150, undefined, { signal: life }).catch(() => {});
       }
     }

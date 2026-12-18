@@ -94,11 +94,12 @@ async function until(f: () => boolean) {
     await sleep(3);
   }
 }
-function session(inst: Instance, decide: Decide, mode: GuardMode = 'enforce') {
-  process.env.RF_BROWSER_GUARD = JSON.stringify({ [catalogId]: { mode, reads: ['https://bank.test/base.css'] } });
+function session(inst: Instance, decide: Decide, mode: GuardMode = 'enforce', slug = catalogId) {
+  process.env.RF_BROWSER_GUARD = JSON.stringify({ [catalogId]: { mode: 'enforce', reads: ['https://bank.test/base.css'] },
+    [slug]: { mode, reads: ['https://bank.test/base.css'] } });
   const sessionId = randomBytes(8).toString('hex');
   let live = true;
-  const stop = startGuard({ sessionId, inst, run: 1, site, catalogId, owner, mode, decide, current: () => live });
+  const stop = startGuard({ sessionId, inst, run: 1, site, catalogId: slug, owner, mode, decide, current: () => live });
   const send = async (requests: GuardProjection[], remainingMs = 2000) => {
     await until(() => polls.has(sessionId));
     const batch = requests.map(request => ({ id: randomBytes(16).toString('hex'), remainingMs, request }));
@@ -207,7 +208,40 @@ test('no late release, including a decider which ignores cancellation or loses a
   }
 });
 
+test('observations cannot fill the last live slot; repeated local refusals are sampled', async t => {
+  const inst = period(), pause = Promise.withResolvers<void>();
+  let entered = 0;
+  const enforced = session(inst, change);
+  const observer = session(inst, async () => {
+    entered++;
+    await pause.promise;
+    return { action: 'allow', effect: 'read', reason: 'read' };
+  }, 'observe', 'secondary');
+  t.after(() => { pause.resolve(); observer.stop(); enforced.stop(); });
+  const ids = await observer.send(Array.from({ length: 8 }, () => ({ ...projection('', '/open'), target: { site: 'secondary' } })));
+  await until(() => ids.filter(id => answers.get(id) === 'deny').length >= 5);
+  assert.equal(entered, 3);
+  assert.deepEqual(await enforced.check(projection()), ['allow']);
+  assert.deepEqual(inst.log.filter(e => e.reason === 'busy').map(e => e.occurrences), [1, 2, 4]);
+  pause.resolve();
+  await until(() => ids.every(id => answers.has(id)));
+});
+
+test('a full session stops asking for reviews and avoids one event per subsequent denial', async t => {
+  const inst = period(false);
+  let count = 0;
+  const s = session(inst, async () => { count++; return { action: 'allow', reason: 'lookup', effect: 'read' }; });
+  t.after(s.stop);
+  for (let i = 0; i < 66; i++) {
+    const requests = Array.from({ length: 8 }, () => projection('', '/asset'));
+    assert.deepEqual(await s.check(...requests), Array(8).fill(i < 64 ? 'allow' : 'deny'));
+  }
+  assert.equal(count, 512);
+  assert.deepEqual(inst.log.filter(e => e.reason === 'session_limit').map(e => e.occurrences), [1, 2, 4, 8, 16]);
+});
+
 test('only a live guard receives the exact repeat terms; Stop and an oversized case block release', async t => {
+  process.env.RF_BROWSER_GUARD = JSON.stringify({ [catalogId]: { mode: 'enforce' } });
   writeJson('capabilities.json', { 'browser-guard': [owner], 'repeat-approval': [owner] });
   t.after(() => writeJson('capabilities.json', { 'browser-guard': [owner] }));
   const inst = period(false), me = asPerson(owner)!;
@@ -232,6 +266,22 @@ test('only a live guard receives the exact repeat terms; Stop and an oversized c
   assert.equal(historical.authority.repeatApprovals, undefined);
   assert.deepEqual(await s.check(projection('action=save&row=2')), ['deny']);
   assert.ok(inst.log.some(e => e.reason === 'stale'));
+  const expiring = add(rule.instruction);
+  const end = Date.parse(rule.expires);
+  const clock = t.mock.method(Date, 'now', Date.now);
+  const append = inst.append.bind(inst);
+  const intercept = t.mock.method(inst, 'append', (...args: Parameters<typeof inst.append>) => {
+    const entry = append(...args);
+    if (entry.claim) clock.mock.mockImplementation(() => end);
+    return entry;
+  });
+  const other = session(inst, async () => ({ action: 'allow', effect: 'change', reason: 'fits', approval: expiring.rules[0].rule.id }));
+  t.after(other.stop);
+  const [id] = await other.send([projection('action=save&row=4')]);
+  await until(() => inst.log.some(e => e.decisionId === id && e.claim));
+  await sleep(30);
+  assert.notEqual(answers.get(id), 'allow', 'expiry during the durable claim prevents release');
+  clock.mock.restore(); intercept.mock.restore(); other.stop();
   add('限'.repeat(1500)); add('制'.repeat(1500));
   assert.deepEqual(await s.check(projection('action=save&row=3')), ['deny']);
   assert.equal(consulted, 2);
