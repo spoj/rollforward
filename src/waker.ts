@@ -9,7 +9,7 @@ import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, prune, type Snapshot } from './indexes.ts';
 import { act, canSee, canWork, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
 import { asPerson, can, usersView, type Me, type User } from './auth.ts';
-import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, type Browsers } from './browsers.ts';
+import { hasPendingBrowserAudit, isBrowserNotice, pendingBrowserAuditInsts, pendingGuardWarning, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, type Browsers } from './browsers.ts';
 import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
@@ -189,7 +189,7 @@ const due = (inst: Instance) => inst.doc.status === 'open' && !inst.closing && p
 // What a run is told of: people's acts, other instances' agents' notes, and the server's wakes, expired logins, uploads made items,
 // renames and a run cut or failed; not the server's bookkeeping, such as a run's start, its hosts and screenshots, which the log keeps.
 const told = (e: Entry) => isPerson(e) || !!e.note || ['wake', 'wake-check', 'expired', 'point', 'rename'].includes(e.op)
-  || (e.op === 'browser' && (e.action === 'manual-ended' || e.action === 'manual-cancelled' || e.action === 'audit-gap')) || (e.op === 'done' && (!!e.aborted || !!e.error));
+  || isBrowserNotice(e) || (e.op === 'done' && (!!e.aborted || !!e.error));
 
 // A series' conversation is its whole message book run through, which the sidebar and each summary ask for: made again only once a
 // message comes, or what it reads of an instance changes, its label, status, copy point or log, or the series' epoch moves on.
@@ -416,6 +416,7 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     .map(e => e.skippedChecks as SkippedChecks);
   return `Instance ${inst.label}, run ${n}.`
     + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
+    + (first ? pendingGuardWarning(inst.id) : '')
     + (owner && can(owner, 'repeat-approval') ? ` Repeat approvals for this series (refresh with rf repeats before use): ${JSON.stringify(workerRepeats(inst, lease))}.` : '')
     + (otherOpen.length ? ` Other open periods at start: ${JSON.stringify(otherOpen)}.` : '')
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : k.label ? `starting ${k.label}` : 'starting a new instance'} at ${k.at}${describeCadence(k)}${k.paused ? ' [paused]' : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')

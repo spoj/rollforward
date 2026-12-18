@@ -181,6 +181,8 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
                 stage2: { action: 'allow', reason: 'systemone:allow pAllow=0.950 conf=0.900', model: 'typesafe/jev-1.14' },
               },
             },
+            { seq: 12, at: '2026-11-27T10:00:14Z', by: 'server', op: 'browser', run: 1, site: 'erp', sessionId,
+              action: 'manual-uncertain', text: 'Could not confirm manual control. Check current website state before retrying; autosaves may have taken effect.' },
           ],
           standing: {},
           starts: true,
@@ -220,6 +222,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   const auditFeedText = await page.locator('#audit').textContent() ?? '';
   assert.match(auditFeedText, /stage2: deny/);
   assert.match(auditFeedText, /Overwrite lacks ETag/);
+  assert.match(auditFeedText, /Could not confirm manual control.*Check current website state.*autosaves/);
   assert.match(auditFeedText, /stage2: allow/);
   assert.match(auditFeedText, /Copy matches monthly close/);
   assert.match(auditFeedText, /systemone:allow pAllow=0\.950 conf=0\.900/);

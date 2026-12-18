@@ -1439,10 +1439,9 @@ function logText(e) {
       : e.action === 'refused' ? `Run ${e.run} goes on without ${esc(e.site)}<div class="d">${esc(e.why)}</div>`
       : e.action === 'allowed' ? `${w} let ${e.login ? `${person(e.login)}'s ` : ''}${esc(e.site)} reach ${esc(e.allowed.join(', '))}${Object.entries(e.why ?? {}).map(([h, y]) => `<div class="d">${esc(h)}: ${esc(y)}</div>`).join('')}`
       : e.action === 'drive' ? `${w} took control of run ${e.run}'s browser on ${esc(e.site)}`
-      : e.action === 'audit-gap' ? esc(e.text)
+      : ['audit-gap', 'manual-ended', 'manual-uncertain'].includes(e.action) ? esc(e.text)
       : e.action === 'manual-drive' ? `${w} took manual control on ${esc(e.site)}; business checks paused for that browser`
-      : e.action === 'manual-ended' ? `Manual browser on ${esc(e.site)} closed; check the website before retrying`
-      : e.action === 'manual-cancelled' ? `Manual handoff on ${esc(e.site)} did not connect; its browser closed`
+      : e.action === 'manual-cancelled' ? `Manual handoff on ${esc(e.site)} was not confirmed; check the website before retrying`
       : `${w} closed run ${e.run}'s browser${e.site ? ` on ${esc(e.site)}, in ${person(e.login)}'s login` : ''}<div class="d">${e.error ? esc(e.error) : `${e.requests} requests${e.writes ? `, ${e.writes} writes` : ''}${e.blocked ? `, ${e.blocked} blocked` : ''}${e.cdp ? `, ${e.cdp} CDP` : ''}${e.shots ? `, ${e.shots} shots` : ''}`}</div><div class="f">${e.sessionId ? `<button class="btn" data-act="browser-audit" data-session="${esc(e.sessionId)}">Audit timeline</button> ` : ''}${e.file ? `<a data-act="preview" data-file="${esc(e.file)}">${esc(e.file)}</a>` : ''}${e.cdpFile ? ` · <a data-act="preview" data-file="${esc(e.cdpFile)}">${esc(e.cdpFile)}</a>` : ''}</div>`,
     shot: () => isPublishedV2Session(e.sessionId)
       ? `Run ${e.run}'s browser on ${esc(e.site)} <button class="btn" data-act="browser-audit" data-session="${esc(e.sessionId)}">Verified screenshot${e.shotSeq ? ` #${esc(String(e.shotSeq))}` : ''}</button>`

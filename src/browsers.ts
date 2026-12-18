@@ -15,7 +15,7 @@ import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern }
 import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, isSelfRollForwardHost, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
-import { act, changes, readJson, readView, replaceFile, rfDir, tree, treeView } from './system.ts';
+import { act, changes, readJson, readView, replaceFile, rfDir, touchView, tree, treeView } from './system.ts';
 import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, evidence, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
@@ -2415,7 +2415,11 @@ export type BrowserAuditManifest = {
 };
 
 const journal = () => readJson<Record<string, Opened>>('browsers.json', {});
-const setJournal = (all: Record<string, Opened>) => replaceReadOnly(join(rfDir(), 'browsers.json'), JSON.stringify(all));
+function setJournal(all: Record<string, Opened>) {
+  const path = join(rfDir(), 'browsers.json');
+  replaceReadOnly(path, JSON.stringify(all));
+  touchView(path);
+}
 const updateJournal = (id: string, patch: Partial<Opened>) => {
   const all = journal();
   if (!all[id]) return false;
@@ -2532,15 +2536,42 @@ export function purgeBrowserManifests(instId: string) {
   releasePendingBrowserAuditWaiters(instId);
 }
 
-export function pendingBrowserAuditInsts(): Set<string> {
-  const out = new Set<string>();
-  for (const b of Object.values(journal())) {
-    if (b?.auditV2 && b.phase !== 'published' && typeof b.inst === 'string') out.add(b.inst);
+// A new run has no memory of the previous Browsers. Keep the guarded slot until its journal row is
+// forgotten, even with no credential lease or after publication while the notice or DELETE is pending.
+const auditPending = (b?: Opened) => b?.auditV2 && (b.phase !== 'published' || !!b.guard);
+let auditIndex: { rows: Record<string, Opened>; pending: Map<string, Set<string>>; guarded: Map<string, Set<string>> } | undefined;
+function journalIndex() {
+  const rows = readView<Record<string, Opened>>('browsers.json', {});
+  if (auditIndex?.rows === rows) return auditIndex;
+  const pending = new Map<string, Set<string>>(), guarded = new Map<string, Set<string>>();
+  const add = (index: Map<string, Set<string>>, key: string, id: string) => {
+    let ids = index.get(key);
+    if (!ids) index.set(key, ids = new Set());
+    ids.add(id);
+  };
+  for (const [id, b] of Object.entries(rows)) {
+    if (!auditPending(b)) continue;
+    add(pending, b.inst, id);
+    if (b.guard) add(guarded, `${b.inst} ${b.site}`, id);
   }
-  return out;
+  return auditIndex = { rows, pending, guarded };
 }
 
-export const hasPendingBrowserAudit = (instId: string): boolean => pendingBrowserAuditInsts().has(instId);
+export const pendingBrowserAuditInsts = (): Set<string> => new Set(journalIndex().pending.keys());
+export const hasPendingBrowserAudit = (instId: string): boolean => journalIndex().pending.has(instId);
+
+export function pendingGuardWarning(instId: string): string {
+  const { rows, pending } = journalIndex();
+  const sites = new Set<string>();
+  let manual = false;
+  for (const id of pending.get(instId) ?? []) {
+    const b = rows[id];
+    if (!b.guard) continue;
+    sites.add(b.site);
+    if (b.manual) manual = true;
+  }
+  return sites.size ? ` Guarded browser recovery${manual ? ' after a manual handoff' : ''} is pending on ${[...sites].join(', ')}. Wait for recovery and check current website state before retrying; edits or autosaves may already have taken effect.` : '';
+}
 
 type AuditWaiter = { sessionIds: Set<string>; resolve: (published: boolean) => void };
 const pendingAuditWaiters = new Map<string, Set<AuditWaiter>>();
@@ -2548,13 +2579,10 @@ let reapLoopActive = false;
 
 function notifyAuditWaiters(forceAll = false) {
   if (!pendingAuditWaiters.size) return;
-  const j = forceAll ? undefined : journal();
+  const j = forceAll ? undefined : journalIndex().rows;
   for (const [instId, set] of [...pendingAuditWaiters]) {
     for (const w of [...set]) {
-      const stillPending = !forceAll && [...w.sessionIds].some(id => {
-        const b = j![id];
-        return Boolean(b?.auditV2 && b.phase !== 'published');
-      });
+      const stillPending = !forceAll && [...w.sessionIds].some(id => auditPending(j![id]));
       if (!stillPending) {
         set.delete(w);
         w.resolve(!forceAll);
@@ -2573,11 +2601,8 @@ export function releasePendingBrowserAuditWaiters(instId: string) {
 
 export function waitForPendingBrowserAudits(instId: string): Promise<boolean> | undefined {
   if (!process.env.RF_BROWSER_URL || !reapLoopActive) return undefined;
-  const sessionIds = new Set<string>();
-  for (const [id, b] of Object.entries(journal())) {
-    if (b?.auditV2 && b.phase !== 'published' && b.inst === instId) sessionIds.add(id);
-  }
-  if (!sessionIds.size) return undefined;
+  const sessionIds = journalIndex().pending.get(instId);
+  if (!sessionIds) return undefined;
   return new Promise<boolean>(resolve => {
     let set = pendingAuditWaiters.get(instId);
     if (!set) pendingAuditWaiters.set(instId, set = new Set());
@@ -3603,21 +3628,36 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
   return publishedManifest;
 }
 
+export const isBrowserNotice = (e: Instance['log'][number]) => e.op === 'browser' &&
+  (e.action === 'manual-ended' || e.action === 'manual-uncertain' || e.action === 'manual-cancelled' || e.action === 'audit-gap');
+
 function guardedCloseNotice(inst: Instance, id: string, b: Opened, manifest?: BrowserAuditManifest) {
   if (isInstanceClosed(inst)) return;
   const events = logIndex(inst.log).browserSessions.get(id) ?? [];
-  if (events.some(e => e.action === 'audit-gap')) return;
-  const g = (manifest ?? loadAuditManifest(inst, id)).gaps;
-  if (!(g.ackGap || g.spoolAnomalies || g.droppedGets || g.droppedCdp || g.droppedShots || g.refusedFull)) return;
-  inst.append('server', 'browser', { run: b.run, site: b.site, sessionId: id, action: 'audit-gap',
-    text: `The browser audit on ${b.site} is incomplete. Check current website state before retrying; changes may already have taken effect.` }, { sync: true });
+  // Publication and remote acknowledgement can each outlive this process. The synced notice itself is
+  // the receipt. A reservation without a recorded 101 is not evidence that the driver never connected.
+  if (events.some(isBrowserNotice)) return;
+  if (!manifest) {
+    try { manifest = loadAuditManifest(inst, id); }
+    catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
+  }
+  const g = manifest?.gaps;
+  const gap = !g || g.ackGap || g.spoolAnomalies || g.droppedGets || g.droppedCdp || g.droppedShots || g.refusedFull;
+  if (!b.manual && !gap) return;
+  const confirmed = events.some(e => e.action === 'manual-drive');
+  const handoff = !b.manual ? '' : confirmed ? ' Manual control ended.' : ' RF could not confirm whether manual control connected.';
+  inst.append('server', 'browser', { run: b.run, site: b.site, sessionId: id, ...(b.manual && { driver: b.email }),
+    action: !b.manual ? 'audit-gap' : confirmed ? 'manual-ended' : 'manual-uncertain',
+    text: `The browser on ${b.site} closed.${handoff}${gap ? ' Its audit is incomplete.' : ''} Check current website state in a fresh guarded browser before retrying; edits or autosaves may already have taken effect.` }, { sync: true });
   changes.emit('browser-notice', inst);
 }
 
-async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed: boolean) {
+async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed: boolean, guarded = false) {
   if (remote === 'live') {
-    try { await browserJson('DELETE', `/sessions/${id}${sealed ? '?sealed=1' : ''}`, undefined, CLOSE_MS); }
-    catch (e) { if (!sessionGone(e)) throw e; }
+    try {
+      const ack = await browserJson('DELETE', `/sessions/${id}${sealed || guarded ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
+      if (guarded && ack?.deleted !== true) throw new HttpError(502, 'guarded browser deletion not confirmed');
+    } catch (e) { if (!sessionGone(e)) throw e; }
   }
   forgetSession(id);
 }
@@ -3665,7 +3705,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
   }
 
   if (b.guard) guardedCloseNotice(inst, id, b, publishedManifest);
-  await ackRemoteAndForget(id, remote, sealed || !!b.guard);
+  await ackRemoteAndForget(id, remote, sealed, !!b.guard);
   if (!b.guard) ensurePolicySidecar(inst, id, publishedManifest, decide);
 }
 
@@ -4176,13 +4216,11 @@ changes.on('change', (id: string) => {
 });
 
 type ManualDrive = {
-  actor: string;
   conn: Duplex;
   active: boolean;
   current: () => boolean;
   life: AbortController;
   timer: NodeJS.Timeout;
-  notify: () => void;
 };
 
 type Guarded = {
@@ -4228,7 +4266,6 @@ export class Browsers {
   private opening = new Map<string, Promise<string | undefined>>();
   private closing = new Set<Promise<unknown>>();
   private guardedSites = new Set<string>();
-  private retiringGuarded = new Map<string, { id: string; pending: boolean; reconciled?: () => void }>();
   private opens = new Map<string, number>();
   private refused = new Set<string>();
   private expired = new Set<string>();
@@ -4259,13 +4296,13 @@ export class Browsers {
   }
 
   private checkRetirement(site: string) {
-    const closing = this.retiringGuarded.get(site);
-    if (!closing) return;
-    if (closing.pending || readView<Record<string, Opened>>('browsers.json', {})[closing.id]) {
-      throw new HttpError(409, `the previous guarded browser on ${site} is still closing; wait for its audit to be saved`);
+    if (site === PRINT) return;
+    const ids = journalIndex().guarded.get(`${this.inst.id} ${site}`);
+    if (!ids) return;
+    const current = this.bySite.get(site)?.id;
+    if (!current || ids.size !== 1 || !ids.has(current)) {
+      throw new HttpError(409, `the previous guarded browser on ${site} is still closing; wait for recovery and check current website state before retrying`);
     }
-    this.retiringGuarded.delete(site);
-    closing.reconciled?.();
   }
 
   private makeGuard(site: string, catalogId: string, b: Open, mode: GuardMode, opened: CatalogWebsite, writeEpoch?: string, loginGen?: string): Guarded {
@@ -4681,10 +4718,10 @@ export class Browsers {
       catch { return false; }
     };
     const retire = () => {
-      if (this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
+      if (!this.ended && this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
     };
     const timer = setInterval(() => { if (!guard.current() || !current()) retire(); }, 1_000).unref();
-    const manual: ManualDrive = { conn, actor: email, active: false, current, life: new AbortController(), timer, notify };
+    const manual: ManualDrive = { conn, active: false, current, life: new AbortController(), timer };
     guard.manual = manual;
     conn.once('close', retire);
     clearTimeout(b.idle);
@@ -4698,7 +4735,7 @@ export class Browsers {
         if (!guard.current() || !current()) return retire();
         manual.active = true;
         this.inst.append(email, 'browser', { run: this.run, site, sessionId: sid, action: 'manual-drive',
-          text: `The owner took manual control of the browser on ${site}. Agent browser input is paused until it closes.` });
+          text: `The owner took manual control of the browser on ${site}. Agent browser input is paused until it closes.` }, { sync: true });
         notify();
       },
     };
@@ -4840,15 +4877,6 @@ export class Browsers {
     const targets = [...this.bySite].filter(([site]) => !only || site === only);
     const closing = Promise.allSettled(targets.map(async ([site, b]) => {
       const { id, rec, lease, source, idle, shotPoll } = b;
-      const manual = b.guard?.manual;
-      const reconciled = manual && (() => {
-        if (isInstanceDeleted(this.inst)) return;
-        this.inst.append('server', 'browser', { run: this.run, site, sessionId: id, driver: manual.actor, action: manual.active ? 'manual-ended' : 'manual-cancelled',
-          text: `The browser on ${site} closed after a manual handoff. Check current website state in a fresh guarded browser before retrying; edits or autosaves may already have taken effect.` });
-        manual.notify();
-      });
-      const retirement = b.guard && { id, pending: true, reconciled };
-      if (retirement) this.retiringGuarded.set(site, retirement);
       this.bySite.delete(site);
       this.stopGuard(b);
       clearTimeout(idle);
@@ -4864,9 +4892,7 @@ export class Browsers {
       } finally {
         b.releaseSignInRef?.();
         liveSessions.delete(id);
-        if (retirement) retirement.pending = false;
-        const cur = journal()[id];
-        if (retirement && !cur) this.retiringGuarded.delete(site);
+        const cur = journalIndex().rows[id];
         if (lease) {
           if (needsWritebackHold(cur)) {
             lease.owner = 'restart';
@@ -4878,7 +4904,6 @@ export class Browsers {
         }
         if (cur) scheduleReapRetry?.();
       }
-      reconciled?.();
     })).then(results => {
       const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (failed) throw failed.reason;
