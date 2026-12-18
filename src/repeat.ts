@@ -2,8 +2,10 @@ import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { asPerson, can, type Me } from './auth.ts';
-import { logins, loginSiteId } from './logins.ts';
+import { asPerson, can, graphScopes, type Me } from './auth.ts';
+import { logins, loginGeneration, loginSiteId, repeatCredential, type Login } from './logins.ts';
+import { loadExecPolicyConfig, resolveExecPolicyMode } from './execpolicy.ts';
+import { guardMode } from './guard-policy.ts';
 import { parseJsonSafe, scrubFreeTextSecretsDetailed } from './redact.ts';
 import { seriesSettings, type Authority } from './series.ts';
 import { HttpError, seriesDir, type Instance } from './store.ts';
@@ -70,24 +72,43 @@ function save(state: State, old?: Head) {
 
 // Bind a handle to the signed-in account and catalog entry, and a connector to its actual configuration
 // and selected offers. Reusing a name or adding another mailbox must not broaden an old instruction.
-function destinations(owner: string, ticks: readonly string[], lease?: Authority) {
+function graphWriteScope(login: Login, scope: string) {
+  return graphScopes.includes(scope) && !!login.scopes?.some(s => s.toLowerCase() === scope.toLowerCase());
+}
+function destinations({ owner, workspace, series }: Scope, ticks: readonly string[], lease?: Authority) {
   const mine = new Map(logins(owner).map(l => [l.id, l])), selected = new Set(ticks), captured = lease && new Set(lease.logins);
   const conns = readView<Record<string, { type: string }>>('connections.json', {});
+  function stamp(login: Login) {
+    if (!loginGeneration(login) || login.expired) return;
+    const stamp = repeatCredential(login);
+    if (!lease || lease.repeatCredentials?.[login.id] === stamp) return stamp;
+  }
   function binding(d: Destination) {
     const { kind, name } = d;
     if (kind === 'site') {
       const login = mine.get(`web:${name}`);
       if (!login || login.kind !== 'website' || !selected.has(login.id) || (captured && !captured.has(login.id)) || login.expired) return;
       const catalog = loginSiteId(login), site = getCatalogSite(catalog);
-      if (site?.status === 'active') return digest([kind, name, login.since, catalog, site]);
+      const token = stamp(login);
+      if (!token || site?.status !== 'active') return;
+      try { if (guardMode(owner, catalog) === 'enforce') return digest([kind, name, token, catalog, site]); }
+      catch { /* bad deployment settings cannot authorize or prevent Stop */ }
       return;
     }
+    if (loadExecPolicyConfig().configError || resolveExecPolicyMode({ seriesId: series, workspaceId: workspace }) !== 'enforce') return;
     const c = conns[name];
     if (!c || !['graph', 'databricks', 'service'].includes(c.type)) return;
     const login = mine.get(c.type === 'graph' ? 'm365' : name);
     if (!login || login.kind !== (c.type === 'graph' ? 'm365' : c.type) || login.expired) return;
     const offers = login.offers.filter(o => selected.has(o.id)).map(o => o.id).sort();
-    if (offers.length && (!captured || offers.every(id => captured.has(id)))) return digest([kind, name, login.since, login.account, c, offers]);
+    const token = stamp(login);
+    if (!token || !offers.length || (captured && !offers.every(id => captured.has(id)))) return;
+    if (c.type === 'graph' && (login.account !== owner || !offers.some(o => {
+      if (o.startsWith('m365:mail:')) return ['Mail.ReadWrite', 'Mail.Send'].some(scope =>
+        graphWriteScope(login, scope) && (o === 'm365:mail:' + owner || graphWriteScope(login, scope + '.Shared')));
+      return graphWriteScope(login, o.startsWith('m365:site:') ? 'Sites.ReadWrite.All' : 'Files.ReadWrite.All');
+    }))) return;
+    return digest([kind, name, token, c, offers]);
   }
   // Only the owner form builds the picker. The dispatch path checks at most four named destinations.
   const choices = () => [
@@ -114,7 +135,7 @@ function applicable(inst: Instance, owner: string, epoch: number | undefined, no
     || consent.workspace !== workspace || lease && lease.workspace !== workspace) return empty;
   const head = readHead(series), rows = records({ series, owner, workspace, epoch }, head);
   if (!head || !rows.length) return empty;
-  const { binding } = destinations(owner, consent.logins, lease);
+  const { binding } = destinations({ series, workspace, owner, epoch }, consent.logins, lease);
   const rules = rows.filter(({ rule, binding: stamp }) => (!dest || same(rule, dest)) && current(rule, now)
     && binding(rule) === stamp).map(r => r.rule);
   return deepFreeze({ revision: digest([head.revision, dest, rules.map(r => r.id)]), rules });
@@ -125,7 +146,7 @@ function applicable(inst: Instance, owner: string, epoch: number | undefined, no
 export function eligibleRepeats(inst: Instance, opts: { owner: string; epoch?: number; site?: string; connection?: string; lease?: Authority }, now = Date.now()): Eligible {
   if ((opts.site === undefined) === (opts.connection === undefined)) return empty;
   const d: Destination = opts.site !== undefined ? { kind: 'site', name: opts.site } : { kind: 'connection', name: opts.connection! };
-  if (opts.lease && (opts.lease.owner !== opts.owner || opts.lease.epoch !== opts.epoch)) return empty;
+  if (opts.lease?.version !== 1 || opts.lease.owner !== opts.owner || opts.lease.epoch !== opts.epoch) return empty;
   return destination(d) ? applicable(inst, opts.owner, opts.epoch, now, d, opts.lease) : empty;
 }
 export const workerRepeats = (inst: Instance, lease: Authority) => applicable(inst, lease.owner, lease.epoch, Date.now(), undefined, lease).rules;
@@ -148,7 +169,7 @@ export function repeatSettings(series: string, me: Me, change?: Change) {
   if (w.archived || s.archived) throw new HttpError(409, 'this series is archived');
   const scope = { series, workspace, owner, epoch }, head = readHead(series), rows = records(scope, head);
   const ticks = consent?.by === owner && consent.workspace === workspace ? consent.logins : [];
-  const choices = destinations(owner, ticks).choices(), now = Date.now();
+  const choices = destinations(scope, ticks).choices(), now = Date.now();
   const choice = (d: Destination) => choices.find(c => same(c, d));
   const view = (snapshot?: Head) => ({
     ...scope, revision: digest([scope, snapshot?.revision, choices]), choices: choices.map(({ kind, name }) => ({ kind, name })),

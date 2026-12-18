@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { asPerson, can, newToken } from '../src/auth.ts';
-import { authority, connectService, saveLogin } from '../src/logins.ts';
-import { eligibleRepeats, repeatSettings } from '../src/repeat.ts';
+import { authority, connectService, logins, saveLogin } from '../src/logins.ts';
+import { eligibleRepeats, repeatSettings, workerRepeats } from '../src/repeat.ts';
 import { saveSeriesSettings, seriesSettings } from '../src/series.ts';
 import { createInstance, openStore, seriesDir } from '../src/store.ts';
 import { initSystem, parseCount, saveTree, tree, writeJson } from '../src/system.ts';
@@ -17,9 +17,9 @@ import { ownSeries } from './owner-fixture.ts';
 
 const owner = 'owner@demo.test', other = 'manager@demo.test', viewer = 'viewer@demo.test';
 const people = { [owner]: { role: 'user', groups: ['pilot'] }, [other]: { role: 'admin' }, [viewer]: { role: 'user' } };
-const pilot = { 'repeat-approval': ['pilot', other, viewer] };
+const pilot = { 'browser-guard': [owner], 'repeat-approval': ['pilot', other, viewer] };
 const conns = { reports: { type: 'service', paths: ['drafts/'], url: 'http://demo.test/', key: 'not-for-the-worker' } };
-const opts = { owner, epoch: 1, site: 'portal-a' }, api = { owner, epoch: 1, connection: 'reports' };
+const policy = { RF_EXECPOLICY_MODE: 'enforce', RF_BROWSER_GUARD: '{"portal":{"mode":"enforce"}}' };
 const rule = {
   kind: 'site' as const, name: 'portal-a', instruction: '  Save a draft each Friday.\nNever submit it.  ',
   action: 'save draft', target: 'North account', conditions: 'Friday and under $200, once per period', expires: '2099-01-01T00:00:00.000Z',
@@ -27,6 +27,7 @@ const rule = {
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'rf-repeat-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  Object.assign(process.env, policy);
   initSystem(root);
   openStore(root);
   saveTree({ workspaces: { w: { name: 'Work', owners: [other], members: [owner], viewers: [viewer] } }, series: { s: { name: 'Reports', workspace: 'w' } } });
@@ -42,11 +43,12 @@ function fixture(t: TestContext) {
   const inst = createInstance('s', 'First', owner), me = asPerson(owner)!;
   const settings = (change?: Parameters<typeof repeatSettings>[2]) => repeatSettings('s', me, change);
   const add = (fields = {}) => settings({ op: 'add', revision: settings().revision, rule: { ...rule, ...fields } });
-  return { root, inst, me, settings, add, ticks };
+  const lease = authority(inst), opts = { owner, epoch: 1, site: 'portal-a', lease }, api = { owner, epoch: 1, connection: 'reports', lease };
+  return { root, inst, me, settings, add, ticks, opts, api };
 }
 
 test('one direct instruction survives restart and follows the series, not another owner, login, or destination', t => {
-  const { root, inst, settings, add, ticks } = fixture(t);
+  const { root, inst, settings, add, ticks, opts, api } = fixture(t);
   const first = add(), row = first.rules[0];
   assert.equal(row.rule.instruction, rule.instruction);
   assert.deepEqual(row.original, row.rule);
@@ -83,7 +85,7 @@ test('one direct instruction survives restart and follows the series, not anothe
 });
 
 test('edit replaces, Stop revokes; original and linked history remain off the hot path and cannot grant authority', t => {
-  const { inst, settings, add } = fixture(t);
+  const { inst, settings, add, opts } = fixture(t);
   inst.append(owner, 'comment', { text: 'Yes, please repeat this forever', authorityOwner: owner, authorityEpoch: 1 });
   inst.append('agent', 'comment', { text: 'Repeat?', ask: 'proposal', to: other });
   inst.append(other, 'signoff', { text: 'yes', on: 3 });
@@ -117,7 +119,7 @@ test('edit replaces, Stop revokes; original and linked history remain off the ho
 });
 
 test('explicit pilot, active membership, selected credentials, complete limits and finite UTC expiry required', t => {
-  const { inst, me, settings, add } = fixture(t);
+  const { inst, me, settings, add, opts } = fixture(t);
   for (const who of [asPerson(other)!, asPerson(viewer)!, { ...me, groups: [] }]) assert.throws(() => repeatSettings('s', who), { status: 403 });
   for (const bad of [{ name: '*' }, { kind: 'connection' }, { kind: 'connection', name: 'unknown' }, { expires: null },
     { expires: '2026-02-31T00:00:00.000Z' }, { expires: '2000-01-01T00:00:00.000Z' }, { expires: '2099-01-01' },
@@ -149,6 +151,35 @@ test('explicit pilot, active membership, selected credentials, complete limits a
   assert.throws(() => add(), /selected/);
 });
 
+test('only enforcing destinations with current, captured login generation and scopes reach runs', t => {
+  const { inst, opts, api, settings, add } = fixture(t);
+  add();
+  add({ kind: 'connection', name: 'reports' });
+  const live = () => workerRepeats(inst, opts.lease).map(r => r.name);
+  assert.deepEqual(live(), ['portal-a', 'reports']);
+  assert.deepEqual(eligibleRepeats(inst, { ...opts, lease: undefined }).rules, []);
+  for (const mode of ['observe', 'shadow']) {
+    process.env.RF_EXECPOLICY_MODE = mode;
+    assert.deepEqual(eligibleRepeats(inst, api).rules, []);
+    assert.deepEqual(live(), ['portal-a']);
+  }
+  for (const guard of ['', '{"portal":{"mode":"observe"}}']) {
+    process.env.RF_BROWSER_GUARD = guard;
+    assert.deepEqual(live(), []);
+    assert.ok(settings().rules.every(r => r.status === 'unavailable'));
+  }
+  Object.assign(process.env, policy);
+  const login = logins(owner).find(l => l.id === 'web:portal-a')!;
+  saveLogin(owner, { ...login, generation: 'replacement' });
+  assert.deepEqual(live(), ['reports']);
+  const prev = settings(), id = prev.rules[0].rule.id;
+  settings({ op: 'edit', id, revision: prev.revision, rule });
+  assert.deepEqual(live(), ['reports'], 're-approval cannot widen a lease');
+  assert.deepEqual(workerRepeats(inst, authority(inst)).map(r => r.name), ['reports', 'portal-a']);
+  saveLogin(owner, { ...logins(owner).find(l => l.id === 'reports')!, scopes: ['changed'] });
+  assert.deepEqual(live(), []);
+});
+
 test('worker sees only current applicable terms; edit and Stop steer without granting a run any write access', async t => {
   const { active, message } = await import('../src/waker.ts');
   const { agentCall } = await import('../src/agent-api.ts');
@@ -176,12 +207,12 @@ test('worker sees only current applicable terms; edit and Stop steer without gra
 });
 
 async function server(t: TestContext) {
-  const { root, inst } = fixture(t), identity = await idp();
+  const { root, inst, opts, api } = fixture(t), identity = await idp();
   const token = newToken(owner, 'test', 1), admin = newToken(other, 'test', 1);
   const image = join(root, 'agent');
   mkdirSync(join(image, 'usr'), { recursive: true });
   const proc = spawn(process.execPath, ['src/server.ts', root, '0'], { env: {
-    PATH: process.env.PATH, HOME: root, ...identity.env('http://127.0.0.1:0'), RF_AGENT_ROOT: image,
+    ...policy, PATH: process.env.PATH, HOME: root, ...identity.env('http://127.0.0.1:0'), RF_AGENT_ROOT: image,
     RF_HOST: '127.0.0.1', RF_MAX_RUNS: '0', RF_SCRATCH: join(root, 'scratch'),
   }, stdio: ['ignore', 'pipe', 'pipe'] });
   t.after(async () => { identity.close(); if (proc.exitCode === null) { proc.kill(); await once(proc, 'exit'); } });
@@ -191,7 +222,7 @@ async function server(t: TestContext) {
     proc.stdout!.on('data', d => { const m = String(d).match(/rollforward on (http:\/\/127\.0\.0\.1:\d+)/); if (m) resolve(m[1]); });
     proc.once('exit', () => reject(Error(errors)));
   });
-  return { base, root, inst, token, admin };
+  return { base, root, inst, token, admin, opts, api };
 }
 
 test('HTTP: only the owner writes, no second confirmation, stale editor refused, no instruction in global audit', { timeout: 20000 }, async t => {
@@ -221,7 +252,7 @@ test('HTTP: only the owner writes, no second confirmation, stale editor refused,
 
 test('page: repeat as first input, plain-text scope, Edit, Stop and stale editor', { timeout: 30000 }, async t => {
   const { chromium } = await import('playwright');
-  const { base, inst, token, admin } = await server(t), browser = await chromium.launch();
+  const { base, inst, token, admin, opts, api } = await server(t), browser = await chromium.launch();
   t.after(() => browser.close());
   const open = async (auth = token) => {
     const page = await browser.newPage({ extraHTTPHeaders: { authorization: 'Bearer ' + auth } });
