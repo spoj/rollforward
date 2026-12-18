@@ -18,7 +18,7 @@ test('deleting during a close never restores the instance or writes a close over
   const tmp = mkdtempSync(join(tmpdir(), 'rf-'));
   openStore(tmp);
   const inst = createInstance('monthly', 'deleted', 'alex'), gate = Promise.withResolvers<void>();
-  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex);
+  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex, { deferCompaction: true });
   const forgotten = forget(inst.id);
   inst.markDeleted(alex.email, { cost: 0, runs: [] });
   const refused = assert.rejects(closing, /deleted/);
@@ -36,7 +36,7 @@ test('Close checks item files after the preceding run finishes stopping', async 
   const file = join(inst.dir, 'working', 'pack.csv');
   writeFileSync(file, 'approved output');
   inst.put(JSON.stringify({ ...inst.doc, items: [{ id: 'pack', name: 'Pack', kind: 'output', file: 'working/pack.csv' }] }), 1);
-  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex);
+  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex, { deferCompaction: true });
   const refused = assert.rejects(closing, { status: 409, message: 'pack: no file working/pack.csv' });
   rmSync(file);
   gate.resolve();
@@ -217,7 +217,7 @@ test("closing commits the folder in the runner's name, files and folders a run m
   chmodSync(locked, 0);
   chmodSync(shut, 0o200);
   writeFileSync(join(inst.dir, '.git'), 'not a repository\n');
-  await assert.rejects(inst.close(alex), /invalid gitfile format|git fast-import failed/);
+  await assert.rejects(inst.close(alex, { deferCompaction: true }), /invalid gitfile format|git fast-import failed/);
   assert.deepEqual([inst.doc.status, JSON.parse(readFileSync(join(inst.dir, 'screen.json'), 'utf8')).status, inst.log.at(-1)!.op], ['open', 'open', 'create']);
   rmSync(join(inst.dir, '.git'));
   await inst.close(alex);
@@ -373,12 +373,12 @@ test('close and abandon persist their terminal audit event before screen.json, r
       if (op === 'close') throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
       return origAppend(by, op, fields);
     }) as typeof failClose.append;
-    await assert.rejects(failClose.close(who), /ENOSPC/);
+    await assert.rejects(failClose.close(who, { deferCompaction: true }), /ENOSPC/);
     assert.equal(failClose.doc.status, 'open');
     assert.equal(JSON.parse(readFileSync(join(failClose.dir, 'screen.json'), 'utf8')).status, 'open');
     assert.equal(failClose.log.some(e => e.op === 'close'), false);
     failClose.append = origAppend;
-    await failClose.close(who);
+    await failClose.close(who, { deferCompaction: true });
     assert.equal(failClose.doc.status, 'closed');
     assert.equal(JSON.parse(readFileSync(join(failClose.dir, 'screen.json'), 'utf8')).status, 'closed');
 
@@ -395,12 +395,14 @@ test('close and abandon persist their terminal audit event before screen.json, r
       assert.equal(cutClose.log.at(-1)!.op, 'close');
       throw new Error('simulated crash before screen save');
     };
-    await assert.rejects(cutClose.close(who, true), /simulated crash before screen save/);
+    await assert.rejects(cutClose.close(who, { quiet: true, deferCompaction: true }), /simulated crash before screen save/);
     assert.equal(JSON.parse(readFileSync(join(cutClose.dir, 'screen.json'), 'utf8')).status, 'open');
 
     // First restart repairs screen.json; second restart runs with screen.json already terminal.
     openStore(tmp);
     assert.equal(instance(cutClose.id).doc.status, 'closed');
+    const close = instance(cutClose.id).log.find(e => e.op === 'close')!;
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: cutClose.dir, encoding: 'utf8' }).trim(), close.commit);
     assert.equal(JSON.parse(readFileSync(join(cutClose.dir, 'screen.json'), 'utf8')).status, 'closed');
     openStore(tmp);
 

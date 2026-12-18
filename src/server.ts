@@ -11,6 +11,7 @@ import { basename, dirname, extname, join, posix, relative, resolve, sep } from 
 import { fileURLToPath } from 'node:url';
 import { agentsFile, closedBefore, createInstance, ensureSeriesContent, findInstance, keep, logHeadSeq, renameInstance, HttpError, instance, instances, instancesBySeries, labels, newId, openFile, openStore, folderName, seriesDir, seriesIndexStats, verifyIndexes, type Entry, type Instance } from './store.ts';
 import { AGENT, commit, committed, drainGit, refused } from './git.ts';
+import { lockDataRoot } from './data-root-lock.ts';
 import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
@@ -51,6 +52,8 @@ if (process.argv[4] !== undefined && (!verifyOnly || process.argv.length !== 5))
 const host = verifyOnly ? '127.0.0.1' : process.env.RF_HOST ?? '127.0.0.1';
 const tmpDir = join(root, '.tmp'), previews = join(root, '.previews');
 if (!existsSync(join(agentRoot, 'usr'))) throw new Error(`no agent image at ${agentRoot}: node scripts/agent.ts unpacks agent-${agentId}, which this checkout runs`);
+if (!verifyOnly) mkdirSync(root, { recursive: true });
+lockDataRoot(root);
 checkAuthorityFormat(root, verifyOnly);
 initSystem(root, verifyOnly);
 const initExecCfg = reloadExecPolicyConfig({ strict: true });
@@ -3372,7 +3375,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (active.has(inst.id)) throw new HttpError(409, 'wait for the run to end');
           if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
         };
-        await inst.close(who, { quiet, allow: allowClose });
+        await inst.close(who, { quiet, allow: allowClose, deferCompaction: can(who, 'defer-close-compaction') });
         onInstanceClosed(inst.id);
         return 'ok';
       }

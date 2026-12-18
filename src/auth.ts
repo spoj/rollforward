@@ -19,12 +19,13 @@ export type User = { name?: string; role: Role; disabled?: boolean; sub?: string
 export type Me = { email: string; name: string; role: Role; groups: string[] };
 // Capabilities beyond what every user has, each granted by admins to people and Entra groups: publish, pushing skills, which every
 // run loads; create, making workspaces; and keepalive, keeping one's website logins alive (browsers.ts), which loads the website
-// every few minutes. VPN and wake checks require explicit grants, even for admins.
-export const CAPS = ['publish', 'create', 'keepalive', 'vpn', 'wake-check'], capabilities = () => readJson<Record<string, string[]>>('capabilities.json', {});
+// every few minutes. These pilots require explicit grants, even for admins.
+const explicitCapabilities = ['vpn', 'wake-check', 'defer-close-compaction'];
+export const CAPS = ['publish', 'create', 'keepalive', ...explicitCapabilities], capabilities = () => readJson<Record<string, string[]>>('capabilities.json', {});
 // For what only reads them, such as can() on every request: frozen, parsed once per write (system.ts readView).
 export const capabilitiesView = (): Readonly<Record<string, readonly string[]>> => readView('capabilities.json', {});
 export const can = (me: Me, cap: string, grants?: ReturnType<typeof capabilitiesView>) => (cap !== 'vpn' || !!process.env.RF_TUNNEL_URL)
-  && ((cap !== 'vpn' && cap !== 'wake-check' && me.role === 'admin') || isIn(me, (grants ?? capabilitiesView())[cap] ?? []));
+  && ((!explicitCapabilities.includes(cap) && me.role === 'admin') || isIn(me, (grants ?? capabilitiesView())[cap] ?? []));
 
 export function capabilityListing(me: Me) {
   const grants = capabilitiesView();
