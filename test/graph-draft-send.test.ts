@@ -536,6 +536,110 @@ test('revocation while reading, while judging or during the recheck does not dis
   }
 });
 
+test('ordinary review denies a late allow even if a blocked event loop has not delivered the timer', async () => {
+  const run = runFor();
+  delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
+  writeJson('execpolicy.json', { mode: 'enforce', decide: { deadlineMs: 100 } });
+  reloadExecPolicyConfig();
+  let decided = false;
+  setExecPolicyDecider(async () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+    decided = true;
+    return { action: 'allow', reason: 'late answer' };
+  });
+  assert.equal((await send(run, '/v1.0/me/sendMail')).status, 403);
+  assert.equal(decided, true);
+  assert.equal(stage2(run)?.action, 'deny');
+  assert.deepEqual(calls, []);
+  assert.ok(!run.inst.log.some(e => e.op === 'send'));
+});
+
+test('an API deadline crossed while appending send still prevents the dial', async t => {
+  const run = runFor(), append = run.inst.append.bind(run.inst);
+  delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
+  writeJson('execpolicy.json', { mode: 'enforce', decide: { deadlineMs: 100 } });
+  reloadExecPolicyConfig();
+  t.mock.method(run.inst, 'append', (...args: Parameters<typeof append>) => {
+    const entry = append(...args);
+    if (entry.op === 'send') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+    return entry;
+  });
+  assert.equal((await send(run, '/v1.0/me/sendMail')).status, 409);
+  assert.ok(run.inst.log.some(e => e.op === 'send'));
+  assert.deepEqual(calls, []);
+});
+
+for (const trial of [false, true]) test(`the ${trial ? 'draft' : 'ordinary'} judge's outbound checkpoint rejects a changed case`, async () => {
+  const run = runFor();
+  let initial = false, refused = false;
+  setExecPolicyDecider(async (_, _signal, beforeRequest?: () => void) => {
+    beforeRequest!();
+    initial = true;
+    run.inst.append(owner, 'comment', { authorityOwner: owner, authorityEpoch: authority(run.inst).epoch, text: 'Stop the send.' });
+    try { beforeRequest!(); } catch { refused = true; }
+    return { action: 'allow', reason: 'stale answer' };
+  });
+  assert.equal((await send(run, trial ? path : '/v1.0/me/sendMail')).status, 403);
+  assert.ok(initial && refused);
+  assert.deepEqual(methods(), trial ? ['GET'] : []);
+  assert.ok(!run.inst.log.some(e => e.op === 'send'));
+});
+
+test('ordinary review times out without waiting for an adapter that ignores cancellation', { timeout: 3000 }, async () => {
+  const run = runFor();
+  delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
+  writeJson('execpolicy.json', { mode: 'enforce', decide: { deadlineMs: 150 } });
+  reloadExecPolicyConfig();
+  const release = Promise.withResolvers<void>();
+  let signal: AbortSignal | undefined;
+  setExecPolicyDecider(async (_, sig) => {
+    signal = sig;
+    await release.promise;
+    return { action: 'allow', reason: 'late answer' };
+  });
+  const pending = send(run, '/v1.0/me/sendMail');
+  try {
+    const result = await Promise.race([pending, new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error('waited for the adapter')), 1000).unref();
+    })]);
+    assert.equal(result.status, 403);
+    assert.equal(signal?.aborted, true);
+  } finally { release.resolve(); await pending; }
+  assert.deepEqual(calls, []);
+  assert.ok(!run.inst.log.some(e => e.op === 'send'));
+});
+
+for (const trial of [false, true]) test(`closing the caller cancels ${trial ? 'draft' : 'ordinary'} review while the run is still live`, { timeout: 3000 }, async () => {
+  const run = runFor();
+  run.live = () => true;
+  const entered = Promise.withResolvers<AbortSignal>(), release = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>(), done = Promise.withResolvers<void>();
+  setExecPolicyDecider(async (_, signal) => {
+    entered.resolve(signal);
+    await release.promise;
+    return { action: 'allow', reason: 'late answer' };
+  });
+  const proxy = createServer((req, res) => {
+    res.once('close', () => closed.resolve());
+    void call(run, 'graph.microsoft.com', req, res).then(done.resolve, done.reject);
+  });
+  await new Promise<void>(ok => proxy.listen(0, '127.0.0.1', ok));
+  const base = 'http://127.0.0.1:' + (proxy.address() as { port: number }).port;
+  const stop = new AbortController();
+  const request = fetch(base + (trial ? path : '/v1.0/me/sendMail'), { method: 'POST', signal: stop.signal }).catch(() => {});
+  try {
+    const signal = await entered.promise;
+    stop.abort();
+    await closed.promise;
+    release.resolve();
+    await done.promise;
+    assert.deepEqual(methods(), trial ? ['GET'] : []);
+    assert.equal(signal.aborted, true);
+    assert.equal(stage2(run)?.action, 'deny');
+    assert.ok(!run.inst.log.some(e => e.op === 'send'));
+  } finally { release.resolve(); stop.abort(); await request; proxy.close(); }
+});
+
 test('no late allow and no leaked judge errors; the same deadline applies to both reads and model', async t => {
   const run = runFor();
   const err = t.mock.method(console, 'error', () => {});
