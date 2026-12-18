@@ -1326,6 +1326,26 @@ function pinWrite(c: Connection, by: string, host: string) {
   };
 }
 
+// A custom adapter need not honour cancellation. Stop waiting even then; the monotonic deadline
+// is also checked before dispatch in case a slow synchronous answer wins the timer race.
+async function reviewWrite(decide: Decide, input: DecideInput, deadline: number, closed: AbortSignal, beforeRequest: () => void): Promise<Verdict> {
+  const signal = AbortSignal.any([closed, AbortSignal.timeout(Math.max(0, Math.ceil(deadline - performance.now())))]);
+  const cancelled = Promise.withResolvers<Verdict>();
+  const stop = () => cancelled.resolve({ action: 'deny', reason: 'stage2_error' });
+  const check = () => {
+    signal.throwIfAborted();
+    beforeRequest();
+  };
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    check();
+    return await Promise.race([cancelled.promise, decide(input, signal, check)]);
+  } catch (err) {
+    console.error(`stage2 verdict failed (${input.decisionId}):`, sanitizeStage2Error(err));
+    return { action: 'deny', reason: 'stage2_error' };
+  } finally { signal.removeEventListener('abort', stop); }
+}
+
 export async function call(a: CallRun, host: string, req: IncomingMessage, res: ServerResponse) {
   const started = performance.now(), startedAt = new Date().toISOString();
   const method = req.method!;
@@ -1399,10 +1419,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     const draftBase = upstreams[host] ?? url.origin;
     let authorizeDraft: ((check: () => void) => Promise<string>) | undefined;
     let bearer: string | undefined, permitted: ((scopes?: readonly string[]) => boolean) | undefined;
+    const disconnected = () => req.aborted || res.destroyed || res.closed || res.writableEnded || res.socket?.destroyed;
     const prepare = () => {
       const selected = checkpoint();
       if (!pinned) return;
-      if (a.live && !a.live()) throw new HttpError(409, 'run stopped');
+      if (disconnected() || (a.live && !a.live())) throw new HttpError(409, 'caller disconnected or run stopped');
       if (loadExecPolicyConfig() !== initialPolicy || resolveExecPolicyMode(scope) !== 'enforce' ||
           (draftTarget && draftSelected !== graphDraftTrial(a.inst.seriesId, runOwner)))
         throw new HttpError(409, 'policy changed during request; retry');
@@ -1566,6 +1587,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     let prefixChunks: Buffer[] | undefined;
     let prefixEof = false;
     let deferredJudge: DecideInput | undefined;
+    let beforeDial: (() => void) | undefined;
     if (!s && !link) {
       // Whole-body extraction when already buffered; single readStreamPrefix mechanism for body-bearing streamed writes in all modes.
       let effectiveRaw: Buffer | undefined = body !== undefined ? body : (!bodyExpected ? Buffer.alloc(0) : undefined);
@@ -1715,6 +1737,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           };
         };
         if (effectiveMode === 'enforce') {
+          const deadline = guardedDraft ? draftDeadline : performance.now() + deadlineMs;
+          const closed = new AbortController(), close = () => closed.abort();
           const reviewed = buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq });
           const reviewedSnapshot = JSON.stringify(reviewed);
           const authorityFailure = () => {
@@ -1722,35 +1746,43 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             return latest.authority.incomplete ? 'authority_incomplete'
               : JSON.stringify(latest) !== reviewedSnapshot ? 'authority_changed' : undefined;
           };
+          const staleReason = () => {
+            if (loadExecPolicyConfig() !== cfg || resolveExecPolicyMode(scope) !== effectiveMode || resolveDecider(cfg) !== decide)
+              return 'policy_changed';
+            prepare();
+            verifyServiceConnection();
+            const changed = authorityFailure();
+            if (changed) return changed;
+            if (closed.signal.aborted || disconnected() || performance.now() >= deadline)
+              return guardedDraft ? 'draft_evidence_timeout' : 'stage2_error';
+          };
+          const beforeRequest = () => {
+            if (staleReason()) throw new HttpError(409, 'API review is no longer current');
+          };
           const input = buildDecideInput(reviewed);
           if (reviewed.authority.incomplete) {
             decision.stage2 = { action: 'deny', reason: 'authority_incomplete' };
           } else if (guardedDraft && !reviewed.authority.signedProposals.length && !reviewed.authority.repeatApprovals?.length) {
             decision.stage2 = { action: 'deny', reason: 'draft_no_approval' };
-          } else if (guardedDraft && decide) {
-            const closed = new AbortController(), close = () => closed.abort();
+          } else if (!decide) {
+            decision.stage2 = { action: 'deny', reason: 'no_decider' };
+          } else {
             res.once('close', close);
             try {
-              decision.stage2 = await reviewGraphDraftSend({
+              decision.stage2 = guardedDraft ? await reviewGraphDraftSend({
                 pathname: targetPath, search: url.search, method, hasBody: bodyExpected || !!body?.length,
                 headers: req.headers, base: draftBase, authorize: authorizeDraft!, runner: as, offer,
-                deadline: draftDeadline, signal: closed.signal, authorityCurrent: () => !authorityFailure(),
+                deadline, signal: closed.signal, authorityCurrent: () => !authorityFailure(),
                 checkpoint: () => {
-                  if (!authorizeDraft || res.destroyed || res.closed || resolveDecider(cfg) !== decide)
+                  if (!authorizeDraft || resolveDecider(cfg) !== decide)
                     throw new HttpError(409, 'draft send access changed');
                   const login = prepare();
                   if (bearer === undefined && login?.scopes && !permitted?.(login.scopes))
                     throw new HttpError(409, 'draft send credential lacks current scopes');
                 },
-              }, (graphDraftSend, signal, beforeRequest) => decide({ ...input, graphDraftSend }, signal, beforeRequest));
+              }, (graphDraftSend, signal, check) => decide({ ...input, graphDraftSend }, signal, check))
+                : await reviewWrite(decide, input, deadline, closed.signal, beforeRequest);
             } finally { res.off('close', close); }
-          } else {
-            decision.stage2 = decide
-              ? await decide(input, AbortSignal.timeout(deadlineMs)).catch(err => {
-                  console.error(`stage2 verdict failed (${decision.decisionId}):`, sanitizeStage2Error(err));
-                  return { action: 'deny' as const, reason: 'stage2_error' };
-                })
-              : { action: 'deny', reason: 'no_decider' };
           }
           recordStage2Cost(a.inst, decision.stage2, {
             run: a.n,
@@ -1767,26 +1799,15 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           if ((a.live && !a.live()) || a.stopped || !current()) {
             throw new HttpError(409, 'run stopped');
           }
-          verifyServiceConnection();
-          // An allow was about the case at admission, not a permit surviving the owner's next act.
-          // Rebuild from the current log/policy after the await. Nothing awaits between here and dispatch.
-          if (loadExecPolicyConfig() !== cfg || resolveExecPolicyMode(scope) !== effectiveMode || resolveDecider(cfg) !== decide) {
-            decision.stage2 = { action: 'deny', reason: 'policy_changed' };
-            refusePolicy();
-            return;
-          }
-          prepare();
-          const changed = authorityFailure();
+          // Check after the wait, and once more at the dial: even writing the send audit can
+          // outlast the review or trigger synchronous listeners.
+          const changed = staleReason();
           if (changed) {
-            decision.stage2 = { action: 'deny', reason: changed };
+            decision.stage2 = { ...(guardedDraft && decision.stage2), action: 'deny', reason: changed };
             refusePolicy();
             return;
           }
-          if (guardedDraft && performance.now() >= draftDeadline) {
-            decision.stage2 = { ...decision.stage2, action: 'deny', reason: 'draft_evidence_timeout' };
-            refusePolicy();
-            return;
-          }
+          beforeDial = beforeRequest;
         } else if (decide) {
           // This write does not wait for the judge. Review the case that was sent, not later changes.
           deferredJudge = buildDecideInput(buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq }));
@@ -1830,6 +1851,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       }
     };
     try {
+      beforeDial?.();
       // A Location where the check lets one go, as a redirect's, is a link for this run before the run can follow it.
       const answer = await forward(`${c?.type === 'service' ? (serviceUpstreamBase ?? c.url) : upstreams[host] ?? url.origin}${targetPath}${url.search}`, req, res, {
         auth, body, stripContentEncoding: rewroteEncodedBody, digest, prefixChunks, prefixEof, keep: !link && c?.type !== 'service', service: !!s, retry429: s === openrouter, registerAbort,
