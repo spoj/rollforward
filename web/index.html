@@ -4336,12 +4336,19 @@ async function onAct(act, el) {
   // A task closes as a one-off, or as the first instance of a series it becomes.
   if (act === 'close') {
     const targetInstPath = instPath(), targetSeriesPath = seriesPath(cur), targetWsId = cur.w.id, targetSeriesName = cur.s.name, targetLabel = cur.i.label;
-    const asks = data.waiting.map(w => logAt(w.seq)).filter(e => e?.ask), task = cur.s.single;
+    const at = location.hash, task = cur.s.single;
+    const closePath = `${targetInstPath}/close`, plan = await api(closePath);
+    if (location.hash !== at || !canExec() || cur.i.label !== targetLabel || cur.s.name !== targetSeriesName || cur.s.single !== task || $('#ask').open) return;
+    const asks = data.waiting.map(w => logAt(w.seq)).filter(e => e?.ask);
     const text = [task ? 'It becomes the record, approving nothing.' : "It becomes this period's record and an example for later instances, approving nothing.",
       asks.length && 'Closing accepts what the agent did for each ask still waiting:\n' + asks.map(e => `• ${firstLine(e.text)}`).join('\n')].filter(Boolean).join('\n\n');
-    const html = task ? `<div class="opt"><button class="btn commit" value="close">Close task</button><span>closes it as a one-off</span></div>`
+    const schedules = !plan.endSchedules ? '' : '<p>Closing ends all schedules for this instance, including paused schedules. They won’t roll over. Series schedules stay in place.</p>'
+      + (plan.schedules.length ? `<ul class="close-schedules" tabindex="0" aria-label="Schedules that will end">${plan.schedules.map(k =>
+        `<li>${esc(formatWakeCadence(k))}${k.paused ? ' · Paused' : ''}${k.text ? ` — ${esc(k.text)}` : ''}${k.check ? ` · Check: ${esc(k.check)}` : ''}</li>`).join('')}</ul>`
+        : '<p>No schedules are set for this instance.</p>');
+    const html = schedules + (task ? `<div class="opt"><button class="btn commit" value="close">Close task</button><span>closes it as a one-off</span></div>`
       + `<div class="opts"><label>Series name<input type="text" id="aseries" value="${esc(targetLabel)}" autocomplete="off"></label>`
-      + `<div class="opt"><button class="btn commit" value="series">Start series and close</button><span>this task becomes its first instance, an example for later ones</span></div></div>` : '';
+      + `<div class="opt"><button class="btn commit" value="series">Start series and close</button><span>this task becomes its first instance, an example for later ones</span></div></div>` : '');
     let closed = false;
     if ((await ask({ title: `Close ${targetLabel}?`, text, html, ok: !task && el.textContent, kind: 'commit', busyLabel: 'Closing…', act: async (_, how) => {
       if (how === 'series') {
@@ -4355,7 +4362,7 @@ async function onAct(act, el) {
         if (clean !== targetSeriesName && liveW?.series.some(x => x.name === clean)) throw new Error(`${clean} exists`);
       }
       if (!closed) {
-        await api(`${targetInstPath}/close`, { method: 'POST' });
+        await api(closePath, { method: 'POST', body: JSON.stringify({ scheduleRevision: plan.scheduleRevision }) });
         closed = true;
       }
       return how === 'series' ? api(`${targetSeriesPath}/promote`, { method: 'POST', body: JSON.stringify({ name: $('#aseries').value.trim() }) }) : 'ok';

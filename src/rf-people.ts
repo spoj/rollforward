@@ -54,7 +54,8 @@ rf dismiss PATH cN [TEXT] [--json]   the series owner quietly drops a waiting qu
 rf react PATH [cN] up|down|none   your thumbs up or down on comment cN, or on the instance, or none; quiet, open or closed
 rf close PATH [--as-series NAME]  the series owner freezes it as the record and an example,
                                   approving nothing; a task closes as a one-off, or as the first instance of the series NAME it
-                                  becomes
+                                  becomes. With period-close, schedules targeting the instance end, including paused ones;
+                                  series schedules stay.
 rf delete PATH [--yes]            its workspace's owners and admins delete an instance, in any status, once they confirm, or
                                   with --yes: a run for it is cut, and all the server holds of it goes but its label and place,
                                   shown as deleted, by whom and when; it can't be undone, and copies outside the server stay
@@ -190,7 +191,7 @@ rf cache verify [--json]          admins: each index and view against a fresh re
 ` : ''}rf can [CAP [EMAIL|GROUP,... | --add EMAIL|GROUP,... | --remove EMAIL|GROUP,... | --clear]]
                                   grants to emails and Entra group ids. A bare list replaces the grants; --add and --remove
                                   change only the named grantees; --clear grants to no one. With no change it lists them.
-                                  publish, create and keepalive are implicit for admins; wake-check and browser-guard require explicit grants${vpn ? '\n                                  vpn, using client VPNs, needs an explicit grant even for admins' : ''}${vpn && admin ? '\nrf vpn add NAME fortinet HOST:PORT [--servercert pin-sha256:HASH]   admins with vpn add a client VPN definition, which each\n                                  person signs in to on the page; --servercert pins the gateway key, as a refusal names it\nrf vpn remove NAME               admins with vpn remove a client VPN definition' : ''}`;
+                                  publish, create and keepalive are implicit for admins; wake-check, browser-guard and period-close require explicit grants${vpn ? '\n                                  vpn, using client VPNs, needs an explicit grant even for admins' : ''}${vpn && admin ? '\nrf vpn add NAME fortinet HOST:PORT [--servercert pin-sha256:HASH]   admins with vpn add a client VPN definition, which each\n                                  person signs in to on the page; --servercert pins the gateway key, as a refusal names it\nrf vpn remove NAME               admins with vpn remove a client VPN definition' : ''}`;
   return (c && all.split(/\n(?=\S)/).map(e => e.trimEnd()).filter(e => e.split(/\s/)[1] === c).join('\n')) || all;
 };
 
