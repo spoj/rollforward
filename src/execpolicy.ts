@@ -25,12 +25,15 @@ export type Verdict = {
   // Only server-resolved references, never arbitrary provider identifiers or text.
   approval?: number | string
 }
+// An instance-local post's tile and optional position, not permission or proof of an external target.
+export type AuthorityAnchor = { item: string; ref?: string }
 export type SignedProposal = {
   on: number
   seq: number
   by: 'owner' | 'named'
   proposal: string
   note?: string
+  anchor?: AuthorityAnchor
   inReplyTo?: number // The proposal's parent, if it was posted as a reply.
 }
 export type DecisionRestriction = {
@@ -40,11 +43,12 @@ export type DecisionRestriction = {
   decision: 'reject' | 'dismiss' | 'retired' | 'revoked'
   note?: string
 }
+export type OwnerInstruction = { seq: number; text: string; anchor?: AuthorityAnchor }
 export type OwnerReply = { seq: number; inReplyTo: number; text: string }
-export type AuthorityReferent = { seq: number; kind: 'question' | 'proposal' | 'legacy-ask' | 'comment'; inReplyTo?: number; text: string }
+export type AuthorityReferent = OwnerInstruction & { kind: 'question' | 'proposal' | 'legacy-ask' | 'comment'; inReplyTo?: number }
 export type AuthorityContext = {
   autonomous: boolean
-  ownerInstructions: string[]
+  ownerInstructions: OwnerInstruction[]
   ownerReplies?: OwnerReply[]
   // Quoted posts, addressed by seq; these never supply authority themselves.
   contextOnly?: AuthorityReferent[]

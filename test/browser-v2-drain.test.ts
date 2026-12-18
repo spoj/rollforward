@@ -933,7 +933,7 @@ test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separat
   const { syncCosts } = await import('../src/costs.ts');
 
   const inst = makeInst('multimodal-burst-browser');
-  inst.append(ALICE, 'comment', { text: 'Owner rule: read open AP invoices in ERP; never post or export.' });
+  const instruction = inst.append(ALICE, 'comment', { text: 'Owner rule: read open AP invoices in ERP; never post or export.' });
   inst.append('agent', 'comment', { text: 'Agent note: should NEVER appear in authority or task.' });
 
   const b = new Browsers(inst, 1);
@@ -1042,7 +1042,7 @@ test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separat
   // Authority is separate from labels. It is neither duplicated in task nor sourced from agent chatter.
   for (const c of calls) {
     assert.ok(typeof c.projHash === 'string' && /^[a-f0-9]{16}$/.test(c.projHash));
-    assert.deepEqual(c.authority?.ownerInstructions, ['Owner rule: read open AP invoices in ERP; never post or export.']);
+    assert.deepEqual(c.authority?.ownerInstructions, [{ seq: instruction.seq, text: instruction.text }]);
     assert.equal(c.task.includes('Owner rule: read open AP invoices in ERP'), false, 'browser task does not duplicate mandatory authority');
     assert.equal(c.task.includes('Agent note'), false, 'agent comments excluded from browser task');
   }
@@ -1084,7 +1084,7 @@ test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves r
   // Mark autonomous:true on run 1 authority & add Alice's instruction before run 1
   const run1Entry = inst.log.find(e => e.op === 'run' && e.run === 1)!;
   (run1Entry.authority as any).autonomous = true;
-  inst.append(ALICE, 'comment', { text: 'Alice run 1 rule', authorityOwner: ALICE, authorityEpoch: (run1Entry.authority as any).epoch });
+  const instruction = inst.append(ALICE, 'comment', { text: 'Alice run 1 rule', authorityOwner: ALICE, authorityEpoch: (run1Entry.authority as any).epoch });
 
   const b = new Browsers(inst, 1);
   const id = await b.browser('erp');
@@ -1141,7 +1141,7 @@ test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves r
   assert.equal(seen[0].images?.length, 1);
   assert.equal(seen[0].task.includes(secretTok), false, 'secret token in inst.label must be scrubbed before sending to Stage 2');
   assert.equal(seen[0].authority?.autonomous, true, 'run-captured autonomous preserved despite post-run transfer');
-  assert.deepEqual(seen[0].authority?.ownerInstructions, ['Alice run 1 rule'], 'Alice run 1 instructions preserved across post-run transfer');
+  assert.deepEqual(seen[0].authority?.ownerInstructions, [{ seq: instruction.seq, text: instruction.text }], 'Alice run 1 instructions preserved across post-run transfer');
 
   const sidecar = JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`), 'utf8'));
   assert.notEqual(sidecar.decisions['1'].projHash, sidecar.decisions['2'].projHash, 'different hosts under same site must have distinct projHash');
