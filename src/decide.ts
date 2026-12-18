@@ -95,11 +95,18 @@ async function readBoundedErrorJson(res: Response): Promise<unknown> {
   }
 }
 
+type Stage2KeyLimit = { error: { metadata: { limit_source: 'openrouter_key_limit' } } }
+type Stage2TransportOptions = {
+  apiKey?: () => string
+  // Never pass provider error text or other response data to audit or key/credit handling.
+  onResponse?: (apiKey: string, status: number, limit?: Stage2KeyLimit) => void
+}
+
 async function postStage2Json(
   url: string,
   body: string,
   signal: AbortSignal | undefined,
-  opts?: { apiKey?: () => string; onResponse?: (apiKey: string, status: number, body?: unknown) => void },
+  opts?: Stage2TransportOptions,
 ): Promise<Response> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
@@ -117,12 +124,17 @@ async function postStage2Json(
       opts?.onResponse?.(apiKey, res.status)
       return res
     }
-    const errBody = await readBoundedErrorJson(res)
-    opts?.onResponse?.(apiKey, res.status, errBody)
-    const isKeyLimit403 =
-      res.status === 403 &&
-      (errBody as { error?: { metadata?: { limit_source?: unknown } } } | undefined)?.error?.metadata?.limit_source === 'openrouter_key_limit'
-    if (attempt === 0 && isKeyLimit403 && opts?.apiKey && !signal?.aborted) {
+    let limit: Stage2KeyLimit | undefined
+    if (res.status === 403) {
+      const errBody = await readBoundedErrorJson(res) as { error?: { metadata?: { limit_source?: unknown } } } | undefined
+      if (errBody?.error?.metadata?.limit_source === 'openrouter_key_limit') {
+        limit = { error: { metadata: { limit_source: 'openrouter_key_limit' } } }
+      }
+    } else {
+      void res.body?.cancel().catch(() => {})
+    }
+    opts?.onResponse?.(apiKey, res.status, limit)
+    if (attempt === 0 && limit && opts?.apiKey && !signal?.aborted) {
       const nextKey = opts.apiKey()
       if (nextKey && nextKey !== apiKey) continue
     }
@@ -134,12 +146,10 @@ async function postStage2Json(
 
 export function createDecider(
   cfg: DecideConfig,
-  opts?: {
-    apiKey?: () => string
+  opts?: Stage2TransportOptions & {
     baseUrl?: () => string
     prompt?: string
     allowThreshold?: number
-    onResponse?: (apiKey: string, status: number, body?: unknown) => void
   },
 ): Decide {
   const modelSlug = cfg.model.trim()
