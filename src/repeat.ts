@@ -36,6 +36,12 @@ function validate(rule: Terms, from: number) {
   if (terms.reduce((n, k) => n + rule[k].length, 0) > 2000) throw new HttpError(400, 'use at most 2,000 characters across the instruction and limits');
 }
 
+const unsafeTerms = (r: Terms) => (['name', ...terms] as const).some(k => {
+  const scrubbed = scrubFreeTextSecretsDetailed(r[k]);
+  return scrubbed.redactedUnquotedSpan || scrubbed.text !== r[k];
+});
+const unsafeRules = new WeakSet<RepeatRule>();
+
 // Only the head grants authority. Archive its predecessor before publishing the next head by durable
 // rename. A crash can leave an extra copy, never a partly applied Stop. Neither file is mounted in runs.
 const pathOf = (sid: string) => join(seriesDir(sid), 'repeats.json');
@@ -52,6 +58,8 @@ function readHead(sid: string): Head | undefined {
         if (!instant(rule.at) || !instant(original.at) || !rule.id || rule.id !== original.id || !binding) throw Error();
         validate(rule, Date.parse(rule.at));
         validate(original, Date.parse(original.at));
+        // Older writers could save credentials. Preserve history, but never use those terms.
+        if (unsafeTerms(rule)) unsafeRules.add(rule);
       }
       return head;
     } catch { throw new HttpError(409, 'cannot verify the repeat approvals for this series'); }
@@ -104,7 +112,7 @@ function records(s: Scope, head?: Head) {
 const same = (a: Destination, b: Destination) => a.kind === b.kind && a.name === b.name;
 const current = (r: RepeatRule, now: number) => Date.parse(r.at) <= now && now < Date.parse(r.expires);
 const empty = deepFreeze({ revision: '', rules: [] as readonly RepeatRule[] });
-type Eligible = { readonly revision: string; readonly rules: readonly RepeatRule[] };
+type Eligible = { readonly revision: string; readonly rules: readonly RepeatRule[]; readonly incomplete?: true };
 function applicable(inst: Instance, owner: string, epoch: number | undefined, now: number, dest?: Destination, lease?: Authority): Eligible {
   if (!inst.seriesId || inst.id === 'try' || inst.hole || inst.closing || inst.doc.status !== 'open' || !Number.isSafeInteger(epoch)) return empty;
   const series = inst.seriesId, t = treeView(), s = t.series[series], p = owner && asPerson(owner);
@@ -115,9 +123,12 @@ function applicable(inst: Instance, owner: string, epoch: number | undefined, no
   const head = readHead(series), rows = records({ series, owner, workspace, epoch }, head);
   if (!head || !rows.length) return empty;
   const { binding } = destinations(owner, consent.logins, lease);
-  const rules = rows.filter(({ rule, binding: stamp }) => (!dest || same(rule, dest)) && current(rule, now)
-    && binding(rule) === stamp).map(r => r.rule);
-  return deepFreeze({ revision: digest([head.revision, dest, rules.map(r => r.id)]), rules });
+  const matching = rows.filter(({ rule, binding: stamp }) => (!dest || same(rule, dest)) && current(rule, now)
+    && binding(rule) === stamp);
+  const rules = matching.flatMap(({ rule }) => unsafeRules.has(rule) ? [] : [rule]);
+  // Do not silently drop a potentially limiting instruction and approve from the remainder.
+  return deepFreeze({ revision: digest([head.revision, dest, matching.map(r => r.rule.id)]), rules,
+    ...(matching.length !== rules.length && { incomplete: true as const }) });
 }
 
 // Compare revision again with a fresh time after any wait. A match is evidence, not a verdict:
@@ -153,7 +164,7 @@ export function repeatSettings(series: string, me: Me, change?: Change) {
   const view = (snapshot?: Head) => ({
     ...scope, revision: digest([scope, snapshot?.revision, choices]), choices: choices.map(({ kind, name }) => ({ kind, name })),
     rules: records(scope, snapshot).map(({ rule, original, binding }) => ({ rule, original,
-      status: !current(rule, now) ? 'expired' : choice(rule)?.stamp === binding ? 'active' : 'unavailable' })),
+      status: !current(rule, now) ? 'expired' : !unsafeRules.has(rule) && choice(rule)?.stamp === binding ? 'active' : 'unavailable' })),
   });
   const seen = view(head);
   if (change === undefined) return seen;
@@ -170,11 +181,7 @@ export function repeatSettings(series: string, me: Me, change?: Change) {
     if (!input || !exact(input, ['kind', 'name', ...terms, 'expires'])) throw new HttpError(400, 'give the destination, instruction, limits and expiry');
     validate(input, now);
     // Don't send credentials to runs or the judge. Redacting in place could remove a qualification.
-    for (const k of terms) {
-      const scrubbed = scrubFreeTextSecretsDetailed(input[k]);
-      if (scrubbed.redactedUnquotedSpan || scrubbed.text !== input[k])
-        throw new HttpError(400, 'remove possible credentials from the instruction and limits');
-    }
+    if (unsafeTerms(input)) throw new HttpError(400, 'remove possible credentials from the destination, instruction and limits');
     const binding = choice(input)?.stamp;
     if (!binding) throw new HttpError(400, 'choose a current website or API connection selected for this series');
     if (next.length >= MAX_RULES) throw new HttpError(409, `stop a rule first; at most ${MAX_RULES} repeat approvals per series`);

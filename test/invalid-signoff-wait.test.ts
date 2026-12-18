@@ -85,8 +85,26 @@ test('invalid signoffs reject every semantic failure before waiting for existing
         assert.equal(inst.closing, false);
         assert.deepEqual(['screen.json', 'log.jsonl'].map(file => readFileSync(inst.dir + '/' + file, 'utf8')), before);
       }
+      for (const how of ['approve', 'reject']) {
+        for (const unified of [true, false]) {
+          const cp = 'c' + valid.seq;
+          const route = unified ? '/api/messages' : path + '/' + (how === 'approve' ? 'signoff' : 'reject');
+          const shape = { quiet: true, ...(unified ? { instance: inst.id, id: cp, how } : { thread: cp }) };
+          const ambiguous = JSON.stringify({ ...shape, text: '' }).replace('"text":', '"te' + String.fromCharCode(92) + 'u0078t":"Only after review","text":');
+          for (const body of [ambiguous, JSON.stringify({ ...shape, text: null }), JSON.stringify({ ...shape, text: ['Only after review'] }),
+            JSON.stringify({ ...shape, text: 3 }), JSON.stringify({ ...shape, text: { condition: 'Do not send' } }),
+            JSON.stringify({ ...shape, text: String.fromCharCode(0xd800) }), JSON.stringify({ ...shape, quiet: 'false' }),
+            JSON.stringify({ ...shape, approved: 'false' }), JSON.stringify({ ...shape, [unified ? 'thread' : 'id']: 'c999' })]) {
+            entered = Promise.withResolvers();
+            const request = fetch(base + route, { method: 'POST', headers: { cookie }, body });
+            const response = await Promise.race([request, entered.promise.then(() => { throw Error('an invalid decision entered the Git wait'); })]);
+            assert.equal(response.status, 400, route + ' ' + body);
+            assert.deepEqual(['screen.json', 'log.jsonl'].map(file => readFileSync(inst.dir + '/' + file, 'utf8')), before);
+          }
+        }
+      }
       entered = Promise.withResolvers();
-      const signing = fetch(base + path + '/signoff', { method: 'POST', headers: { cookie }, body: JSON.stringify({ thread: 'c' + valid.seq, text: 'Approved locally.', quiet: true }) });
+      const signing = fetch(base + path + '/signoff', { method: 'POST', headers: { cookie }, body: JSON.stringify({ thread: 'c' + valid.seq, approved: true, text: 'Approved locally.', quiet: true }) });
       await Promise.race([entered.promise, signing.then(r => { throw new Error('valid signoff did not wait: ' + r.status); })]);
       hold.resolve();
       await prior;
@@ -100,6 +118,11 @@ test('invalid signoffs reject every semantic failure before waiting for existing
       assert.ok(show('%B').includes(valid.text + '\\n\\nApproved locally.\\n\\nSigned-off-by: '));
       assert.ok(show('%B').includes('<' + actor + '>'));
       assert.equal(execFileSync('git', ['show', signed.commit + ':working/result.txt'], { cwd: inst.dir, encoding: 'utf8' }), 'Local result to approve');
+      const next = proposal();
+      const refusal = await fetch(base + path + '/reject', { method: 'POST', headers: { cookie }, body: JSON.stringify({ thread: 'c' + next.seq, text: 'Wait for review.', quiet: true }) });
+      assert.equal(refusal.status, 200);
+      assert.equal(inst.log.at(-1).op, 'reject');
+      assert.equal(inst.log.at(-1).text, 'Wait for review.');
       process.exit(0);
     `], { cwd: join(import.meta.dirname, '..'), timeout: 15_000, stdio: 'pipe' });
   } catch (e) {

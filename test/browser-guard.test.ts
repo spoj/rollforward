@@ -289,6 +289,35 @@ test('only a live guard receives the exact repeat terms; Stop and an oversized c
   assert.ok(!JSON.stringify(inst.log).includes(rule.instruction));
 });
 
+test('credential-bearing mandatory evidence holds without reaching the guard judge', async t => {
+  const personal = 'rft_' + 'a_-0'.repeat(8);
+  for (const field of ['owner comment', 'proposal', 'signoff', 'reject', 'task label']) {
+    const inst = period(field === 'owner comment' || field === 'task label');
+    const text = `Only for an account verified using ${personal}`;
+    if (field === 'task label') Object.defineProperty(inst, 'label', { value: text });
+    else if (field === 'owner comment') inst.append(owner, 'comment', { text });
+    else {
+      const ask = inst.append('agent', 'comment', { run: 1, thread: 'c3', ask: 'proposal',
+        text: field === 'proposal' ? text : 'Save the reviewed row.' });
+      inst.append(owner, field === 'reject' ? 'reject' : 'signoff', { on: ask.seq, thread: ask.thread,
+        ...(field !== 'proposal' && { text }) });
+    }
+    const { epoch, workspace } = authority(inst);
+    const snapshot = buildRunAuthorityAndTask(inst, { owner, epoch, workspace, run: 1, site, live: { site } });
+    assert.ok(!JSON.stringify(snapshot).includes(personal), field);
+    let consulted = 0;
+    const s = session(inst, async q => {
+      consulted++;
+      assert.ok(!JSON.stringify(q).includes(personal), field);
+      return { action: 'allow', effect: 'change', reason: 'fits', approval: q.authority?.signedProposals[0]?.seq };
+    });
+    t.after(s.stop);
+    assert.deepEqual(await s.check(projection()), [field === 'task label' ? 'allow' : 'deny'], field);
+    assert.equal(consulted, field === 'task label' ? 1 : 0, field);
+    s.stop();
+  }
+});
+
 test('one ZDR call classifies the effect and checks permission; missing and uncertain effects deny', async t => {
   const decide = createDecider({ model: DEFAULT_DECIDE_MODEL, deadlineMs: 2000, maxInFlight: 2 }, { baseUrl: () => base, apiKey: () => 'test-key' });
   const inst = period(), s = session(inst, decide, 'observe');

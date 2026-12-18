@@ -458,16 +458,19 @@ type OwnerInput = { entry: Entry } | DecisionSource & { decision: DecisionRestri
 const scrubbedAuthorityText = new WeakMap<Entry, { raw: unknown; parent: unknown; on: unknown; thread: unknown; ask: unknown; text: string | null }>();
 function authorityText(e: Entry): string | null {
   const cached = scrubbedAuthorityText.get(e);
+  // A malformed recorded decision cannot be interpreted as an unconditional yes.
+  if (e.op === 'signoff' && e.approved !== undefined && typeof e.approved !== 'boolean') return null;
   // Posts are immutable. Do not silently reinterpret an existing reply against changed cached text or links.
   if (cached) return cached.raw === e.text && cached.parent === e.parent && cached.on === e.on
     && cached.thread === e.thread && cached.ask === e.ask ? cached.text : null;
   let result: string | null = null;
   if (e.text === undefined) {
     result = ''; // Decision notes are optional; callers require text for proposals and owner comments.
-  } else if (typeof e.text === 'string' && e.text.length <= MAX_AUTHORITY_SOURCE_CHARS
+  } else if (typeof e.text === 'string' && e.text.length <= MAX_AUTHORITY_SOURCE_CHARS && e.text.isWellFormed()
       && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(e.text)) {
     const scrubbed = scrubFreeTextSecretsDetailed(e.text);
-    if (!scrubbed.redactedUnquotedSpan && scrubbed.text.length <= MAX_AUTHORITY_RECORD_CHARS) result = scrubbed.text.trim();
+    // A masked value can change the meaning of a mandatory instruction or qualification.
+    if (!scrubbed.redactedUnquotedSpan && scrubbed.text === e.text && e.text.length <= MAX_AUTHORITY_RECORD_CHARS) result = e.text.trim();
   }
   scrubbedAuthorityText.set(e, { raw: e.text, parent: e.parent, on: e.on, thread: e.thread, ask: e.ask, text: result });
   return result;
@@ -616,6 +619,7 @@ export function instanceAuthorityContext(
   if (!ownerLower) return { autonomous, ownerInstructions: [], signedProposals: [], incomplete: true };
 
   const log = inst.log, uptoSeq = opts?.uptoSeq ?? Infinity;
+  const copyBoundary = inst.copied <= uptoSeq ? inst.copied : 0;
   let scans = authorityScans.get(log);
   if (!scans) authorityScans.set(log, scans = new Map());
   const key = JSON.stringify([owner, opts?.epoch, opts?.workspace, uptoSeq < logHeadSeq(log)]);
@@ -645,6 +649,11 @@ export function instanceAuthorityContext(
     return true;
   };
   const ownerAct = (e: Entry) => isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e);
+  // A boundary or an unstamped decision can supply history, not proof that the human had
+  // current execution consent. New decisions record the owner and epoch when appended.
+  const stampedDecision = (e: Entry) => isPerson(e) && e.authorityOwner === owner
+    && typeof e.authorityEpoch === 'number' && Number.isSafeInteger(e.authorityEpoch) && e.authorityEpoch > 0 && matchesActiveEpoch(e);
+  const hasRestriction = (e: Entry) => e.text !== undefined && !isTrivialAck(e.text);
   const mandatory = (input: OwnerInput) => {
     if (st.inputs.length < MAX_OWNER_INPUTS) st.inputs.push(input);
     else st.overflow = true;
@@ -682,10 +691,12 @@ export function instanceAuthorityContext(
       st.signed.clear();
     } else if ((e.op === 'resolve' || e.op === 'signoff') && e.on === undefined && e.parent === undefined && e.thread) {
       st.legacyResolutions.set(e.thread, e.seq);
-      // An old sign-off with no explicit pair is not a usable approval, even if it has a thread.
-      if (e.op === 'signoff' && e.approved !== false && ownerAct(e)) st.signed.set(e.seq, { entry: e, by: 'owner' });
+      // A thread-only legacy decision may settle the thread, but cannot approve a particular action.
+      if (e.op === 'signoff' && e.approved !== false && ownerAct(e) && (stampedDecision(e) || hasRestriction(e)))
+        mandatory({ entry: e, by: 'owner', decision: 'retired', missingTarget: true });
     } else if (typeof e.on === 'number' && (e.op === 'signoff' || e.op === 'reject' || e.op === 'dismiss' || e.op === 'withdraw')) {
-      if (e.note || e.informs || e.on <= st.boundary || e.on >= e.seq) continue;
+      const copied = Math.max(st.boundary, copyBoundary);
+      if (e.note || e.informs || e.on <= copied || e.on >= e.seq) continue;
       const active = st.signed.get(e.on);
       const ask = st.proposals.get(e.on) ?? active?.ask;
       const byOwner = ownerAct(e);
@@ -694,13 +705,15 @@ export function instanceAuthorityContext(
         const target = ix.bySeq.get(e.on);
         // A recorded current decision whose proposal is missing is not an empty, complete case.
         // Non-owner decisions need the server's current owner/epoch stamp even to signal missing evidence.
-        const stampedNamed = isPerson(e) && typeof e.authorityEpoch === 'number' && e.authorityOwner === owner && matchesActiveEpoch(e);
+        const stamped = stampedDecision(e);
         const targetIsAsk = target?.op === 'comment' && target.by === 'agent'
           && (target.ask === 'question' || target.ask === 'proposal' || target.ask === true);
-        if (!targetIsAsk && !active && (byOwner || stampedNamed)) {
+        if (!targetIsAsk && !active && (byOwner || stamped)) {
           const by = byOwner ? 'owner' : 'named';
-          if (e.op === 'signoff' && e.approved !== false) st.signed.set(e.on, { entry: e, by });
-          else if (e.op === 'reject' || (e.op === 'signoff' && e.approved === false) || (e.op === 'dismiss' && byOwner))
+          if (e.op === 'signoff' && e.approved !== false) {
+            if (stamped) st.signed.set(e.on, { entry: e, by });
+            else if (hasRestriction(e)) mandatory({ entry: e, by, decision: 'retired', missingTarget: true });
+          } else if (e.op === 'reject' || (e.op === 'signoff' && e.approved === false) || (e.op === 'dismiss' && byOwner))
             mandatory({ entry: e, by, decision: e.op === 'dismiss' ? 'dismiss' : 'reject', missingTarget: true });
         }
         // E.g. a dismiss note on a question: useful only as a restriction.
@@ -710,9 +723,9 @@ export function instanceAuthorityContext(
       }
       if (ask.thread !== e.thread) continue;
       st.proposals.delete(e.on);
-      const byNamed = !byOwner && isPerson(e) && !!e.thread && e.authorityOwner === owner && e.authorityEpoch === current.epoch && matchesActiveEpoch(e)
-        && namedAskTarget(log, st.boundary, e.by, ask, current, 'proposal', e.seq - 1);
-      if ((!byOwner && !byNamed) || !currentMessage(log, ask, current, e.seq - 1, ix)
+      const byNamed = !byOwner && !!e.thread && stampedDecision(e)
+        && namedAskTarget(log, copied, e.by, ask, current, 'proposal', e.seq - 1);
+      if ((!byOwner && !byNamed) || !currentMessage(log, ask, current, e.seq - 1)
         || (ask.noteFor && !(typeof current.epoch === 'number' && ask.noteEpoch === current.epoch))) continue;
       const by = byOwner ? 'owner' : 'named';
       if (e.op === 'reject' || (e.op === 'signoff' && e.approved === false) || (e.op === 'dismiss' && byOwner)) {
@@ -721,9 +734,10 @@ export function instanceAuthorityContext(
         if (active?.by === 'owner' && active.entry.text !== undefined && !isTrivialAck(active.entry.text))
           mandatory({ entry: active.entry, ask: active.ask, by: 'owner', decision: 'retired' });
       } else if (e.op === 'signoff' && !active && (st.legacyResolutions.get(ask.thread) ?? 0) < ask.seq) {
-        if (ask.execpolicy === undefined) st.signed.set(e.on, { entry: e, ask, by });
-        else if (byOwner && e.text !== undefined && !isTrivialAck(e.text)) {
-          // The retired policy scope cannot grant permission; the owner's note may still contain a limit.
+        if (stampedDecision(e) && currentMessage(log, e, current, e.seq, ix) && ask.execpolicy === undefined)
+          st.signed.set(e.on, { entry: e, ask, by });
+        else if (byOwner && hasRestriction(e)) {
+          // Unproven approvals and retired policy scopes can't grant permission; the note may still limit it.
           mandatory({ entry: e, ask, by: 'owner', decision: 'retired' });
         }
       }
@@ -803,7 +817,8 @@ export function buildRunAuthorityAndTask(
   if (opts.live && opts.run !== undefined) {
     const lease = logIndex(inst.log).runs.get(opts.run)?.[0]?.authority as Authority | undefined;
     if (lease?.version === 1 && lease.workspace === opts.workspace) {
-      const { revision, rules } = eligibleRepeats(inst, { ...opts.live, owner: opts.owner, epoch: opts.epoch, lease });
+      const { revision, rules, incomplete } = eligibleRepeats(inst, { ...opts.live, owner: opts.owner, epoch: opts.epoch, lease });
+      if (incomplete) authority.incomplete = true;
       if (rules.length) {
         authority.repeatApprovals = rules;
         if (Buffer.byteLength(JSON.stringify(authority)) > MAX_AUTHORITY_JSON_BYTES) authority.incomplete = true;
