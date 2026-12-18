@@ -1656,13 +1656,16 @@ test('Stage-2 403 openrouter_key_limit triggers shared-key failover and retries 
   const prevPrimary = process.env.OPENROUTER_API_KEY;
   const prevFallback = process.env.OPENROUTER_FALLBACK_KEY;
   const seenKeys: string[] = [];
-  let mode: 'limit' | 'policy403' = 'limit';
+  let mode: 'limit' | 'policy403' | 'ambiguous403' = 'limit';
   const srv = createServer(async (req, res) => {
     const auth = String(req.headers.authorization ?? '');
     seenKeys.push(auth);
     for await (const _ of req) {}
     if (auth === 'Bearer primary-key') {
       res.writeHead(403, { 'content-type': 'application/json' });
+      if (mode === 'ambiguous403') {
+        return void res.end('{"error":{"metadata":{"limit_source":"moderation","limit_source":"openrouter_key_limit"}}}');
+      }
       res.end(JSON.stringify({
         error: {
           message: 'key limit reached',
@@ -1696,11 +1699,13 @@ test('Stage-2 403 openrouter_key_limit triggers shared-key failover and retries 
     );
     const reqSafe = { descV: 1, redactV: 2, extractorV: 2, surface: 'api', target: { connection: 'erp' }, seq: 1, t: '', kind: 'http', scheme: 'https', authority: 'erp.rf.internal', path: '/AP/x', url: 'https://erp.rf.internal/AP/x', method: 'POST', effectiveMethod: 'POST', methodSource: 'wire', isWrite: true, prefixBytes: 2, bodyComplete: true, decodeComplete: true, completeness: { transport: 'complete', decode: 'complete', extract: 'complete' }, actions: [] } as any;
 
-    // Ordinary policy 403 does NOT switch shared keys
-    mode = 'policy403';
-    await assert.rejects(decider({ decisionId: 'd1', ruleId: 'write_escalate', task: 't', req: reqSafe }), /stage2 HTTP 403/);
-    assert.equal(serverKey(), 'primary-key');
-    assert.deepEqual(seenKeys, ['Bearer primary-key']);
+    // Ordinary and ambiguous 403s do NOT switch shared keys.
+    for (mode of ['policy403', 'ambiguous403'] as const) {
+      seenKeys.length = 0;
+      await assert.rejects(decider({ decisionId: 'd1', ruleId: 'write_escalate', task: 't', req: reqSafe }), /stage2 HTTP 403/);
+      assert.equal(serverKey(), 'primary-key');
+      assert.deepEqual(seenKeys, ['Bearer primary-key']);
+    }
 
     // 403 openrouter_key_limit switches to fallback and retries once within deadline
     seenKeys.length = 0;
