@@ -54,8 +54,7 @@ rf dismiss PATH cN [TEXT] [--json]   the series owner quietly drops a waiting qu
 rf react PATH [cN] up|down|none   your thumbs up or down on comment cN, or on the instance, or none; quiet, open or closed
 rf close PATH [--as-series NAME]  the series owner freezes it as the record and an example,
                                   approving nothing; a task closes as a one-off, or as the first instance of the series NAME it
-                                  becomes. With period-close, schedules targeting the instance end, including paused ones;
-                                  series schedules stay.
+                                  becomes. For a period-close pilot Close with effects to review, use Close on the page.
 rf delete PATH [--yes]            its workspace's owners and admins delete an instance, in any status, once they confirm, or
                                   with --yes: a run for it is cut, and all the server holds of it goes but its label and place,
                                   shown as deleted, by whom and when; it can't be undone, and copies outside the server stay

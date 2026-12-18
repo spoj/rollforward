@@ -36,7 +36,7 @@ import { saveSeriesSettings, seriesSettings, type SeriesSettings } from './serie
 import { openSkills, pushed, pushSkill, skills, versionFiles, versionsOf } from './skills.ts';
 import { answered as askAnswered, askWaitsOn, commentAt, currentMessage, decidable, dismissible, isPerson, logIndex, namedTo, notices, post, waitsOn, type ScopedNote } from './messages.ts';
 import { appendMessage, noteEntries, notesDir } from './message-store.ts';
-import { active, activeInSeries, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stepWeeklyLabel, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
+import { active, activeInSeries, archived, busy, byToken, cancelPendingOom, cancelWake, cancelWakes, canRollAtClose, drain, drained, dropRequest, held, interruptRun, isMounting, isRecurring, isRetiring, kick, named, nextOccurrence, noted, onInstanceClosed, parseDays, parseMonthly, parseTimes, queued, recordOutcome, remove, resumeSchedule, retireSeries, resolveFor, seriesWakeChecks, setWake, standing, standingOf, startWaking, startWith, stepWeeklyLabel, stop, updateWake, updating, validateTz, waitForMount, wakes, wakesView, wakesByTarget, seriesConversation, wakeWith, weekly, wakeCheckStatus, wakeCheckView, reads, CUT, LEGACY_CUT, type Active, type Request, type Wake } from './waker.ts';
 
 const root = resolve(process.argv[2]);
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -75,6 +75,16 @@ openStore(root, verifyOnly ? undefined : () => {
   });
   for (const old of readdirSync(backups).sort().slice(0, -5)) rmSync(join(backups, old), { recursive: true });
 }, verifyOnly);
+const periodCloseSeries = (() => {
+  const configured = process.env.RF_PERIOD_CLOSE_SERIES?.trim();
+  if (!configured) return new Set<string>();
+  const ids = configured.split(',').map(id => id.trim()), series = treeView().series;
+  if (ids.some(id => !/^[\w-]+$/.test(id) || !Object.hasOwn(series, id))) {
+    console.error('Invalid RF_PERIOD_CLOSE_SERIES: period-close pilot disabled. Use exact, existing series IDs.');
+    return new Set<string>();
+  }
+  return new Set(ids);
+})();
 const authorityKey = (epoch: number, workspace: string) => `${epoch}:${workspace}`;
 const authorityBoundaries = new Map(Object.entries(tree().series).map(([sid, s]) => [sid, authorityKey(seriesSettings(seriesDir(sid)).epoch, s.workspace)]));
 changes.on('change', (id: string, actor?: string) => {
@@ -464,13 +474,24 @@ const proposals = (t: Tree) => Object.entries(t.workspaces).filter(([, w]) => {
 
 // A wakes() result's pending wakes by target and its requests by series, grouped once per result, not scanned whole per series.
 type Wakes8 = ReturnType<typeof wakes>;
-const wakeGroups = new WeakMap<Wakes8, { byTarget: Map<string, [string, Wakes8['pending'][string]][]>; requestsBySeries: Map<string, [string, Request][]> }>();
+const wakeGroups = new WeakMap<Wakes8, {
+  byTarget: Map<string, [string, Wake][]>;
+  requestsBySeries: Map<string, [string, Request][]>;
+  requestsByTarget: Map<string, [string, Request][]>;
+}>();
 function grouped(w8: Wakes8) {
   let g = wakeGroups.get(w8);
   if (g) return g;
-  g = { byTarget: new Map(), requestsBySeries: new Map() };
-  for (const e of Object.entries(w8.pending)) g.byTarget.set(e[1].target, [...(g.byTarget.get(e[1].target) ?? []), e]);
-  for (const e of Object.entries(w8.requests)) g.requestsBySeries.set(e[1].series, [...(g.requestsBySeries.get(e[1].series) ?? []), e]);
+  g = { byTarget: new Map(), requestsBySeries: new Map(), requestsByTarget: new Map() };
+  const add = <T>(map: Map<string, T[]>, key: string, row: T) => {
+    const list = map.get(key);
+    if (list) list.push(row); else map.set(key, [row]);
+  };
+  for (const e of Object.entries(w8.pending)) add(g.byTarget, e[1].target, e);
+  for (const e of Object.entries(w8.requests)) {
+    add(g.requestsBySeries, e[1].series, e);
+    if (e[1].target !== undefined) add(g.requestsByTarget, e[1].target, e);
+  }
   wakeGroups.set(w8, g);
   return g;
 }
@@ -502,11 +523,26 @@ function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakesView(),
   return { schedules, scheduleRevision };
 }
 
-function closeSchedulePlan(instId: string, endSchedules: boolean) {
-  const schedules = endSchedules ? (grouped(wakesView()).byTarget.get(instId) ?? [])
-    .map(([id, { at, days, monthly, times, tz, paused, text, check }]) => ({ id, at, days, monthly, times, tz, paused, text, check })) : [];
-  const scheduleRevision = endSchedules ? createHash('sha256').update(JSON.stringify(schedules)).digest('hex') : 'legacy';
-  return { endSchedules, schedules, scheduleRevision };
+function closePlan(inst: Instance, t: Tree, who: Me, settings: Readonly<SeriesSettings>) {
+  const sid = inst.seriesId, s = t.series[sid], log = inst.log;
+  const identity = {
+    instance: inst.id, label: inst.label, series: sid, seriesName: s.name, task: !!s.single,
+    workspace: s.workspace, workspaceName: t.workspaces[s.workspace].name, owner: who.email, epoch: settings.epoch,
+    rename: logIndex(log).byOp.get('rename')?.at(-1)?.seq ?? 0,
+  };
+  const endSchedules = periodCloseSeries.has(sid) && can(who, 'period-close');
+  const { byTarget, requestsByTarget } = grouped(wakesView());
+  const schedules = (byTarget.get(inst.id) ?? []).map(([id, k]) => {
+    const { at, days, monthly, times, tz, paused, text, check } = k;
+    return { id, at, days, monthly, times, tz, paused, text, check, rollsOver: !endSchedules && !s.single && canRollAtClose(k) };
+  });
+  const requests = (requestsByTarget.get(inst.id) ?? []).map(([id, { at, from, text, message }]) => ({ id, at, from, text, message }));
+  const current = { by: who.email, epoch: settings.epoch, workspace: s.workspace };
+  const asks = inst.asking(who.email).filter(e => currentMessage(log, e, current))
+    .map(e => ({ id: `c${e.seq}`, text: askExcerpt(e.text) }));
+  const impact = { identity, endSchedules, schedules, requests, asks };
+  const scheduleRevision = createHash('sha256').update(JSON.stringify(impact)).digest('hex');
+  return { ...impact, scheduleRevision, requiresConfirmation: endSchedules && !!(schedules.length || requests.length || asks.length) };
 }
 
 // Each workspace's series by name, once per tree view rather than a pass over every series per workspace per request.
@@ -2842,9 +2878,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (!run) mustSee(me, t.workspaces[t.series[inst.seriesId].workspace]);
   if (action === 'close' && req.method === 'GET' && !run) {
     const { who, now } = mustUnarchived(by, inst.seriesId, recheckRequest(req) ?? me);
-    mustOwnSeries(who, inst.seriesId, 'close it, making it the record', now);
+    const { settings } = mustOwnSeries(who, inst.seriesId, 'close it, making it the record', now);
     if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
-    return send(res, 200, closeSchedulePlan(inst.id, can(who, 'period-close')));
+    return send(res, 200, closePlan(inst, now, who, settings));
   }
   // Each entry's standing, by its seq, a note's entry saying note too; and whether a comment of yours would start a run now.
   if (!action) {
@@ -3394,18 +3430,24 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         if (mine) throw new HttpError(409, 'wait for the run to end');
         if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
-        const endSchedules = can(who, 'period-close');
         const allowClose = () => {
           const { who: liveWho, now } = mustUnarchived(by, inst.seriesId, recheckRequest(req) ?? who);
-          mustOwnSeries(liveWho, inst.seriesId, 'close it, making it the record', now);
+          const { settings } = mustOwnSeries(liveWho, inst.seriesId, 'close it, making it the record', now);
           if (active.has(inst.id)) throw new HttpError(409, 'wait for the run to end');
           if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
-          if (can(liveWho, 'period-close') !== endSchedules || (payload.scheduleRevision !== undefined
-            && closeSchedulePlan(inst.id, endSchedules).scheduleRevision !== payload.scheduleRevision))
-            throw new HttpError(409, 'The schedule effect of closing has changed. Cancel and reopen Close to review it.');
+          const plan = closePlan(inst, now, liveWho, settings);
+          if (plan.requiresConfirmation && payload.scheduleRevision === undefined)
+            throw new HttpError(409, 'Review the effects of closing this instance in Close on the page before continuing.');
+          if (payload.scheduleRevision !== undefined && payload.scheduleRevision !== plan.scheduleRevision)
+            throw new HttpError(409, 'The instance or effects of closing have changed. Cancel and reopen Close to review them.');
+          return { accepted: plan.asks.map(a => a.id), rolloverWakes: plan.schedules.filter(k => k.rollsOver).map(k => k.id) };
         };
-        await inst.close(who, { quiet, allow: allowClose, deferCompaction: can(who, 'defer-close-compaction') });
-        onInstanceClosed(inst.id, endSchedules);
+        try {
+          await inst.close(who, { quiet, allow: allowClose, deferCompaction: can(who, 'defer-close-compaction') });
+        } finally {
+          // The screen can fail to save after the close is already on record.
+          if (inst.doc.status === 'closed' && inst.terminalEvent?.op === 'close') onInstanceClosed(inst.id);
+        }
         return 'ok';
       }
       throw new HttpError(404, `no action ${action}`);

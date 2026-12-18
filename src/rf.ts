@@ -47,7 +47,7 @@ rf comment --mine [--json]
   A target has as many wakes as are set, firing at least 15 minutes apart; setting a series' wake for a LABEL already pending moves it.
   Each run's first message lists the wakes pending for its instance and series, by ID, which --cancel cancels, --pause pauses,
   and --resume resumes. A closed instance can't be woken directly: use rf outcome PATH TEXT to record an outcome. With the
-  owner's period-close capability, closing ends schedules for that instance. Otherwise recurring wakes may roll over.
+  period-close pilot, closing ends schedules for that instance. Otherwise recurring wakes may roll over.
   With the owner's wake-check capability, --check working/FILE.py or working/FILE.ts checks a wake of your own series in the
   read-only sandbox, with rf show, live skills at $RF_SKILLS and the selected indexes. Print just {"decision":"stop","message":"No new files"} or
   {"decision":"continue","message":"New file found"}. Errors or stale index caches (older than 150m by default, or --max-stale MIN)

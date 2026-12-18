@@ -4421,18 +4421,26 @@ async function onAct(act, el) {
   }
   // A task closes as a one-off, or as the first instance of a series it becomes.
   if (act === 'close') {
-    const targetInstPath = instPath(), targetSeriesPath = seriesPath(cur), targetWsId = cur.w.id, targetSeriesName = cur.s.name, targetLabel = cur.i.label;
-    const at = location.hash, task = cur.s.single;
-    const closePath = `${targetInstPath}/close`, plan = await api(closePath);
-    if (location.hash !== at || !canExec() || cur.i.label !== targetLabel || cur.s.name !== targetSeriesName || cur.s.single !== task || $('#ask').open) return;
-    const asks = data.waiting.map(w => logAt(w.seq)).filter(e => e?.ask);
-    const text = [task ? 'It becomes the record, approving nothing.' : "It becomes this period's record and an example for later instances, approving nothing.",
-      asks.length && 'Closing accepts what the agent did for each ask still waiting:\n' + asks.map(e => `• ${firstLine(e.text)}`).join('\n')].filter(Boolean).join('\n\n');
-    const schedules = !plan.endSchedules ? '' : '<p>Closing ends all schedules for this instance, including paused schedules. They won’t roll over. Series schedules stay in place.</p>'
-      + (plan.schedules.length ? `<ul class="close-schedules" tabindex="0" aria-label="Schedules that will end">${plan.schedules.map(k =>
-        `<li>${esc(formatWakeCadence(k))}${k.paused ? ' · Paused' : ''}${k.text ? ` — ${esc(k.text)}` : ''}${k.check ? ` · Check: ${esc(k.check)}` : ''}</li>`).join('')}</ul>`
-        : '<p>No schedules are set for this instance.</p>');
-    const html = schedules + (task ? `<div class="opt"><button class="btn commit" value="close">Close task</button><span>closes it as a one-off</span></div>`
+    const at = location.hash, closePath = `${instPath()}/close`, plan = await api(closePath);
+    if (location.hash !== at || !canExec() || $('#ask').open) return;
+    const { instance, series, workspace: targetWsId, workspaceName, seriesName: targetSeriesName, label: targetLabel, task, owner, epoch } = plan.identity;
+    if (instance !== cur.i.id || series !== cur.s.id || targetWsId !== cur.w.id || workspaceName !== cur.w.name
+      || targetLabel !== cur.i.label || targetSeriesName !== cur.s.name || task !== !!cur.s.single || owner !== data.owner.by || epoch !== data.owner.epoch) {
+      await refresh();
+      return toast('The instance changed. Reopen Close to review it.');
+    }
+    const targetSeriesPath = seriesPath(cur);
+    const text = task ? 'It becomes the record, approving nothing.' : "It becomes this period's record and an example for later instances, approving nothing.";
+    const list = (cls, label, rows) => rows.length ? `<p>${label}</p><ul class="${cls}">${rows.map(row => `<li>${row}</li>`).join('')}</ul>` : '';
+    const effects = (plan.endSchedules ? '<p>Closing ends all schedules for this instance, including paused schedules. They won’t roll over. Series schedules stay in place.</p>' : '')
+      + list('close-schedules', 'Schedules for this instance:', plan.schedules.map(k =>
+        `${esc(formatWakeCadence(k))}${k.paused ? ' · Paused' : ''}${k.text ? ` — ${esc(k.text)}` : ''}${k.check ? ` · Check: ${esc(k.check)}` : ''} · ${k.rollsOver ? 'Rolls over' : 'Ends'}`))
+      + (plan.endSchedules && !plan.schedules.length ? '<p>No schedules are set for this instance.</p>' : '')
+      + list('close-requests', 'Pending requests to wake this instance will be removed:', plan.requests.map(r =>
+        `${esc(r.from)} · ${esc(when(r.at))}${r.text ? ` — ${esc(r.text)}` : ''}`))
+      + list('close-asks', 'Closing accepts what the agent did for these outstanding asks. It does not approve them:', plan.asks.map(a =>
+        `${esc(a.id)}${a.text ? ` — ${esc(a.text)}` : ''}`));
+    const html = (effects ? `<div class="close-impact" tabindex="0" aria-label="Effects of closing">${effects}</div>` : '') + (task ? `<div class="opt"><button class="btn commit" value="close">Close task</button><span>closes it as a one-off</span></div>`
       + `<div class="opts"><label>Series name<input type="text" id="aseries" value="${esc(targetLabel)}" autocomplete="off"></label>`
       + `<div class="opt"><button class="btn commit" value="series">Start series and close</button><span>this task becomes its first instance, an example for later ones</span></div></div>` : '');
     let closed = false;
