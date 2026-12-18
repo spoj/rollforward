@@ -1463,15 +1463,14 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const cfg = loadExecPolicyConfig();
       let runEntry = runEntries.get(a);
       if (!runEntry) {
-        runEntry = a.inst.log.findLast(e => e.op === 'run' && e.run === a.n);
+        runEntry = logIndex(a.inst.log).runs.get(a.n)?.[0];
         if (runEntry) runEntries.set(a, runEntry);
       }
       const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string; autonomous?: boolean } | undefined;
       const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
       const instOwner = runAuth?.owner ?? a.runner;
-      const effectiveMode = cfg.configError
-        ? 'enforce'
-        : resolveExecPolicyMode({ workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined });
+      const scope = { workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined };
+      const effectiveMode = cfg.configError ? 'enforce' : resolveExecPolicyMode(scope);
       const admissionAtSeq = logHeadSeq(a.inst.log);
       const projHash = computeProjectionHash(descriptor.safe);
 
@@ -1513,14 +1512,13 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       if (decision.action === 'escalate') {
         const decide = resolveDecider(cfg);
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
-        const buildDecideInput = (): DecideInput => {
-          const { authority, task } = buildRunAuthorityAndTask(a.inst, {
-            owner: instOwner,
-            uptoSeq: admissionAtSeq,
-            epoch: runAuth?.epoch,
-            workspace: runAuth?.workspace,
-            autonomous: runAuth?.autonomous,
-          });
+        const authorityOpts = {
+          owner: instOwner,
+          epoch: runAuth?.epoch,
+          workspace: runAuth?.workspace,
+          autonomous: runAuth?.autonomous,
+        };
+        const buildDecideInput = ({ authority, task }: ReturnType<typeof buildRunAuthorityAndTask>): DecideInput => {
           context = evidence(authority);
           return {
             decisionId: decision.decisionId,
@@ -1534,8 +1532,10 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           };
         };
         if (effectiveMode === 'enforce') {
-          const input = buildDecideInput();
-          decision.stage2 = input.authority?.incomplete
+          const reviewed = buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq });
+          const reviewedSnapshot = JSON.stringify(reviewed);
+          const input = buildDecideInput(reviewed);
+          decision.stage2 = reviewed.authority.incomplete
             ? { action: 'deny', reason: 'authority_incomplete' }
             : decide
               ? await decide(input, AbortSignal.timeout(deadlineMs)).catch(err => {
@@ -1558,11 +1558,23 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           if ((a.live && !a.live()) || a.stopped || !current()) {
             throw new HttpError(409, 'run stopped');
           }
-          checkpoint();
-          if (offer) use(a.inst, a.n, offer);
           verifyServiceConnection();
+          // An allow was about the case at admission, not a permit surviving the owner's next act.
+          // Rebuild from the current log/policy after the await. Nothing awaits between here and dispatch.
+          if (loadExecPolicyConfig() !== cfg || resolveExecPolicyMode(scope) !== effectiveMode || resolveDecider(cfg) !== decide) {
+            decision.stage2 = { action: 'deny', reason: 'policy_changed' };
+            refusePolicy();
+            return;
+          }
+          const latest = buildRunAuthorityAndTask(a.inst, authorityOpts);
+          if (latest.authority.incomplete || JSON.stringify(latest) !== reviewedSnapshot) {
+            decision.stage2 = { action: 'deny', reason: latest.authority.incomplete ? 'authority_incomplete' : 'authority_changed' };
+            refusePolicy();
+            return;
+          }
         } else if (decide) {
-          deferredJudge = buildDecideInput();
+          // This write does not wait for the judge. Review the case that was sent, not later changes.
+          deferredJudge = buildDecideInput(buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq }));
         }
       }
 

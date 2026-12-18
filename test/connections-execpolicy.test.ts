@@ -67,6 +67,7 @@ let writeUpstreamHits = 0;
 let lastWriteBody = '';
 let lastWriteLength = 0;
 let lastWriteEncoding: string | string[] | undefined;
+let beforeObserveReply: (() => void) | undefined;
 const upstream = createServer(async (req, res) => {
   const chunks: Buffer[] = [];
   for await (const ch of req) chunks.push(ch as Buffer);
@@ -115,6 +116,7 @@ const upstream = createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     return void res.end(JSON.stringify({ id: 'gen-1', usage: { cost: 0.001 } }));
   }
+  if (req.url === '/AP/observe-authority') beforeObserveReply?.();
   res.writeHead(200, { 'content-type': 'application/json' });
   res.end(JSON.stringify({ ok: true, method: req.method, path: req.url, bytes: rawBuf.length }));
 });
@@ -1557,6 +1559,67 @@ test('enforce holds missing or unsafe authority without dialling either service;
     setExecPolicyDecider(undefined);
     if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
     else process.env.RF_EXECPOLICY_MODE = prevMode;
+    configureExecPolicy(reloadExecPolicyConfig());
+  }
+});
+
+test('API rechecks authority after the judge waits, without rewriting historical observe evidence', { timeout: 6000 }, async () => {
+  const previousMode = process.env.RF_EXECPOLICY_MODE;
+  const hits = writeUpstreamHits;
+  const post = (run: CallRun, path = '/AP/admit') => sendViaProxy(run, 'erp.rf.internal', 'POST', path, { 'content-type': 'application/json' }, '{"qty":1}');
+  const start = () => {
+    const { run, inst } = makeRun(['erp:AP/']);
+    const ask = inst.append('agent', 'comment', { run: run.n, ask: 'proposal', text: 'Save this draft, do not post.' });
+    const signoff = inst.append(ALICE, 'signoff', { on: ask.seq, text: 'Only this draft.' });
+    return { run, inst, ask, signoff };
+  };
+  try {
+    for (const change of ['quiet stop', 'revocation', 'clean retirement', 'policy reload', 'bookkeeping'] as const) {
+      process.env.RF_EXECPOLICY_MODE = 'enforce';
+      const { run, inst, ask, signoff } = start();
+      const entered = Promise.withResolvers<import('../src/execpolicy.ts').DecideInput>();
+      const allow = Promise.withResolvers<import('../src/execpolicy.ts').Verdict>();
+      setExecPolicyDecider(async q => { entered.resolve(q); return allow.promise; });
+      const pending = post(run);
+      const initial = await entered.promise;
+      try {
+        assert.equal(initial.authority?.signedProposals[0]?.seq, signoff.seq);
+        if (change === 'quiet stop') inst.append(ALICE, 'comment', { quiet: true, text: 'Stop. Do not save any draft now.' });
+        else if (change === 'revocation') inst.append(ALICE, 'reject', { on: ask.seq, text: 'Withdraw my approval.' });
+        else if (change === 'clean retirement') inst.append('server', 'done', { run: run.n, seen: signoff.seq });
+        else if (change === 'policy reload') process.env.RF_EXECPOLICY_MODE = 'shadow';
+        else inst.append('server', 'point', { item: 'fixture' });
+      } finally { allow.resolve({ action: 'allow', reason: 'Fixture was allowed' }); }
+      const res = await pending;
+      const expected = change === 'bookkeeping' ? 200 : 403;
+      assert.equal(res.status, expected, change);
+      assert.equal(inst.log.filter(e => e.op === 'send').length, expected === 200 ? 1 : 0);
+      assert.equal(writeUpstreamHits, hits + (expected === 200 ? 1 : 0));
+      const call = inst.log.findLast(e => e.op === 'call')!;
+      if (expected === 403) assert.deepEqual((call.policy as any).stage2, { action: 'deny', reason: change === 'policy reload' ? 'policy_changed' : 'authority_changed' });
+      assert.doesNotMatch(JSON.stringify(call), /draft, do not post|Do not save any draft|Withdraw my approval/);
+    }
+
+    process.env.RF_EXECPOLICY_MODE = 'observe';
+    const { run, inst, signoff } = start();
+    const observed = Promise.withResolvers<import('../src/execpolicy.ts').DecideInput>();
+    beforeObserveReply = () => {
+      inst.append(ALICE, 'comment', { quiet: true, text: 'Stop after the earlier write.' });
+      inst.append('server', 'done', { run: run.n, seen: signoff.seq });
+    };
+    setExecPolicyDecider(async q => { observed.resolve(q); return { action: 'allow', reason: 'Original case' }; });
+    assert.equal((await post(run, '/AP/observe-authority')).status, 200);
+    const judged = await observed.promise;
+    await drainVerdicts();
+    assert.deepEqual(judged.authority?.ownerInstructions, []);
+    assert.equal(judged.authority?.signedProposals[0]?.seq, signoff.seq);
+    assert.equal((inst.log.findLast(e => e.op === 'call')?.policy as any).atSeq, signoff.seq);
+    assert.equal(writeUpstreamHits, hits + 2);
+  } finally {
+    beforeObserveReply = undefined;
+    setExecPolicyDecider(undefined);
+    if (previousMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
+    else process.env.RF_EXECPOLICY_MODE = previousMode;
     configureExecPolicy(reloadExecPolicyConfig());
   }
 });
