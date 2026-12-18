@@ -552,6 +552,23 @@ test("a run's first message lists outcomes on its series' closed instances befor
   await settle();
 });
 
+test('a fresh outcome on an older period stays in the ten most recently recorded outcomes', async () => {
+  const t = tree();
+  saveTree({ ...t, series: { ...t.series, late: { name: 'Late corrections', workspace: 'w' } } });
+  mkdirSync(join(tmp, 'series', 'late'));
+  ownSeries('late', alice);
+  const jan = make('late', '2026-01'), feb = make('late', '2026-02'), current = make('late', '2026-03');
+  await jan.close({ email: alice, name: 'Alice' });
+  await feb.close({ email: alice, name: 'Alice' });
+  for (let k = 1; k <= 10; k++) feb.append(alice, 'outcome', { text: `Update ${k}` });
+  await new Promise(resolve => setTimeout(resolve, 5)); // ensure a distinct timestamp
+  jan.append(alice, 'outcome', { text: 'A late correction' });
+  const first = message(current, 2, [], true);
+  assert.match(first, /latest 10 of 11/);
+  assert.match(first, /2026-02: "Update 10"; 2026-01: "A late correction"/);
+  assert.doesNotMatch(first, /"Update 1"/);
+});
+
 test("a run starts only for a runner who still sees its workspace: one removed from it, as their run waited, has none, and the instance waits for someone to take it over", async () => {
   const t = tree();
   saveTree({ workspaces: { ...t.workspaces, r: { name: 'Removes', owners: ['zed@demo.test'], members: [alice] } }, series: { ...t.series, s9: { name: 'Gone', workspace: 'r' } } });

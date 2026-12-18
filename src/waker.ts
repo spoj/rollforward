@@ -286,8 +286,9 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     }
     return offers.has(l) ? `${l} (${offers.get(l)})` : l;
   };
-  // Outcomes recorded on closed instances before it, so context isn't lost on roll-forward (bounded on long series).
-  const allOutcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => ({ i, e })));
+  // The label selects earlier periods; when the outcome was recorded determines what fits in the tail.
+  const allOutcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => ({ i, e })))
+    .sort((a, b) => Date.parse(a.e.at) - Date.parse(b.e.at));
   const reachableSeries = allOutcomes.length ? new Set([inst.seriesId, ...reach(t, inst.seriesId)]) : undefined;
   const outcomesTail = tailPromptItems(allOutcomes, ({ i, e }) => {
     const see = e.see;
