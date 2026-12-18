@@ -1518,7 +1518,7 @@ test('enforce holds missing or unsafe authority without dialling either service;
   setExecPolicyDecider(async () => { judgments++; return { action: 'allow', reason: 'fixture would approve' }; });
   try {
     process.env.RF_EXECPOLICY_MODE = 'enforce';
-    for (const cause of ['unresolved pair', 'unresolved named pair', 'unresolved rejection', 'ambiguous owner veto', 'byte budget', 'record budget'] as const) {
+    for (const cause of ['unresolved pair', 'unresolved named pair', 'unresolved rejection', 'missing reply target', 'ambiguous owner veto', 'byte budget', 'record budget'] as const) {
       const { run, inst } = makeRun(['erp:AP/']);
       const prop = inst.append('agent', 'comment', { run: run.n, ask: 'proposal', text: 'Save only the draft under review.' });
       inst.append(ALICE, 'signoff', { on: prop.seq });
@@ -1530,6 +1530,8 @@ test('enforce holds missing or unsafe authority without dialling either service;
           ...(cause === 'unresolved named pair' && { by: 'advisor@demo.test' }),
           ...(cause === 'unresolved rejection' && { op: 'reject', text: 'Do not save it' }),
         });
+      } else if (cause === 'missing reply target') {
+        inst.append(ALICE, 'comment', { parent: 99, thread: 'c1', text: 'Yes.' });
       } else if (cause === 'ambiguous owner veto') {
         inst.append(ALICE, 'comment', { text: 'password=ambiguous-token Never publish this draft.' });
       } else if (cause === 'byte budget') {
@@ -1625,6 +1627,160 @@ test('API rechecks authority after the judge waits, without rewriting historical
     if (previousMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
     else process.env.RF_EXECPOLICY_MODE = previousMode;
     configureExecPolicy(reloadExecPolicyConfig());
+  }
+});
+
+test('identical owner replies in one thread keep their exact, distinct questions as context', () => {
+  const at = '2026-12-05T00:00:00Z';
+  const review = (parent: number) => instanceAuthorityContext({ seriesId: '', log: [
+    { seq: 1, at, by: 'agent', op: 'comment', thread: 'c1', ask: 'proposal', text: 'Save the reviewed draft.' },
+    { seq: 2, at, by: ALICE, op: 'signoff', on: 1, thread: 'c1' },
+    { seq: 3, at, by: 'agent', op: 'comment', thread: 'c3', text: 'Draft save discussion.' },
+    { seq: 4, at, by: 'agent', op: 'comment', thread: 'c3', parent: 3, ask: 'question', text: 'Should I hold all draft saves?' },
+    { seq: 5, at, by: 'agent', op: 'comment', thread: 'c3', parent: 3, ask: 'question', text: 'Should I proceed with the approved saves?' },
+    { seq: 6, at, by: ALICE, op: 'comment', thread: 'c3', parent, text: 'Yes.', quiet: true },
+  ] } as Instance, ALICE, { autonomous: false });
+  const hold = review(4), proceed = review(5);
+  assert.notDeepEqual(hold, proceed);
+  assert.deepEqual(hold.signedProposals, proceed.signedProposals);
+  assert.equal(hold.signedProposals.length, 1, 'questions and answers do not become approvals');
+  assert.deepEqual(hold.ownerInstructions, []);
+  assert.deepEqual(hold.ownerReplies, [{ seq: 6, inReplyTo: 4, text: 'Yes.' }]);
+  assert.deepEqual(hold.contextOnly, [
+    { seq: 3, kind: 'comment', text: 'Draft save discussion.' },
+    { seq: 4, kind: 'question', inReplyTo: 3, text: 'Should I hold all draft saves?' },
+  ]);
+  assert.deepEqual(proceed.ownerReplies, [{ seq: 6, inReplyTo: 5, text: 'Yes.' }]);
+  assert.deepEqual(proceed.contextOnly?.map(r => r.seq), [3, 5]);
+  assert.equal(hold.incomplete, undefined);
+  assert.equal(proceed.incomplete, undefined);
+  assert.equal(review(99).incomplete, true);
+});
+
+test('proposal qualifiers, retired approvals, and question dismissals keep context without granting authority', () => {
+  const at = '2026-12-05T00:00:00Z';
+  const log = [
+    { seq: 1, at, by: 'agent', op: 'comment', thread: 'c1', text: 'The June draft for one recipient.' },
+    { seq: 2, at, by: 'agent', op: 'comment', thread: 'c1', parent: 1, ask: 'proposal', text: 'Save that draft.' },
+    { seq: 3, at, by: ALICE, op: 'signoff', thread: 'c1', on: 2, text: 'Only that one. Keep it in Preview.' },
+    { seq: 4, at, by: 'agent', op: 'comment', thread: 'c1', parent: 2, ask: 'question', text: 'Should I Post that draft now?' },
+    { seq: 5, at, by: ALICE, op: 'dismiss', thread: 'c1', on: 4, text: 'No, leave it there.' },
+    { seq: 6, at, by: 'server', op: 'done', seen: 5 },
+  ];
+  const context = (uptoSeq?: number) => instanceAuthorityContext({ seriesId: '', log } as Instance, ALICE, { autonomous: false, uptoSeq });
+  assert.deepEqual(context(3).signedProposals, [{ on: 2, seq: 3, by: 'owner', proposal: 'Save that draft.', note: 'Only that one. Keep it in Preview.', inReplyTo: 1 }]);
+  assert.deepEqual(context(3).contextOnly, [{ seq: 1, kind: 'comment', text: log[0].text }]);
+  const retired = context();
+  assert.equal(retired.incomplete, undefined);
+  assert.deepEqual(retired.signedProposals, []);
+  assert.deepEqual(retired.decisionRestrictions, [
+    { on: 2, seq: 3, by: 'owner', decision: 'retired', note: log[2].text },
+    { on: 4, seq: 5, by: 'owner', decision: 'dismiss', note: log[4].text },
+  ]);
+  assert.deepEqual(retired.contextOnly, [
+    { seq: 1, kind: 'comment', text: log[0].text },
+    { seq: 2, kind: 'proposal', inReplyTo: 1, text: log[1].text },
+    { seq: 4, kind: 'question', inReplyTo: 2, text: log[3].text },
+  ]);
+});
+
+test('owner reply requires the actual local post, not an edited, redacted, stale, or merely nearby post', () => {
+  const at = '2026-12-05T00:00:00Z';
+  const context = (...log: Instance['log']) => instanceAuthorityContext({ seriesId: '', log } as Instance, ALICE, { autonomous: false });
+  const root = { seq: 1, at, by: 'server', op: 'create' };
+  const ask = { seq: 2, at, by: 'agent', op: 'comment', thread: 'c2', ask: 'question', text: 'Hold the save?' };
+  const reply = { seq: 3, at, by: ALICE, op: 'comment', thread: 'c2', parent: 2, text: 'Yes.' };
+  for (const target of [
+    { ...ask, op: 'corrected', inst: 'earlier-period' },
+    { ...ask, op: 'said', inst: 'earlier-period' },
+    { ...ask, op: 'edit' },
+    { ...ask, thread: 'c1' },
+    { ...ask, text: 'password=synthetic-secret Do not write.' },
+    { ...ask, text: '[REDACTED]' },
+    { ...ask, text: 'x'.repeat(4096) + ' Do not write.' },
+    { ...ask, files: ['upload/attachments/required.csv'] },
+    { ...ask, parent: 2 },
+    { ...ask, authorityOwner: 'prior@demo.test', authorityEpoch: 1 },
+  ]) {
+    const result = context(root, target, reply);
+    assert.equal(result.incomplete, true, JSON.stringify(target).slice(0, 200));
+    assert.deepEqual(result.ownerInstructions, []);
+    assert.equal(result.ownerReplies, undefined);
+  }
+  const crossBoundary = context(root, ask, { seq: 3, at, by: 'server', op: 'duplicate' }, { ...reply, seq: 4 });
+  assert.equal(crossBoundary.incomplete, true);
+  const log = [root, { ...ask }, reply];
+  const review = () => instanceAuthorityContext({ seriesId: '', log } as Instance, ALICE, { autonomous: false });
+  assert.equal(review().incomplete, undefined);
+  log[1].text = 'Proceed with the save?'; // Cannot reinterpret Yes against an edited quote.
+  assert.equal(review().incomplete, true);
+  log[1] = { ...ask, text: 'Proceed instead?' };
+  assert.equal(review().incomplete, true);
+
+  const backlink = { seq: 2, at, by: 'server', op: 'corrected', inst: 'earlier-period' };
+  const collision = context(root, ask, backlink, { ...reply, seq: 4 });
+  assert.equal(collision.incomplete, undefined);
+  assert.deepEqual(collision.contextOnly, [{ seq: 2, kind: 'question', text: ask.text }]);
+});
+
+test('a root post is not a reply; a legacy thread is usable only when its referent is unambiguous', () => {
+  const at = '2026-12-05T00:00:00Z';
+  const log: Instance['log'] = [
+    { seq: 1, at, by: ALICE, op: 'comment', thread: 'c1', text: 'Never Post.' },
+    { seq: 2, at, by: 'agent', op: 'comment', thread: 'c2', ask: 'question', text: 'Hold all draft saves?' },
+    { seq: 3, at, by: ALICE, op: 'comment', thread: 'c2', text: 'Yes.' },
+    { seq: 4, at, by: 'agent', op: 'comment', thread: 'c2', parent: 2, ask: 'question', text: 'Resume the draft saves?' },
+    { seq: 5, at, by: ALICE, op: 'comment', thread: 'c2', text: 'Yes.' },
+  ];
+  const review = (uptoSeq: number) => instanceAuthorityContext({ seriesId: '', log } as Instance, ALICE, { autonomous: false, uptoSeq });
+  assert.deepEqual(review(1).ownerInstructions, ['Never Post.']);
+  assert.equal(review(1).contextOnly, undefined);
+  const unambiguous = review(3);
+  assert.equal(unambiguous.incomplete, undefined);
+  assert.deepEqual(unambiguous.ownerReplies, [{ seq: 3, inReplyTo: 2, text: 'Yes.' }]);
+  assert.equal(review(5).incomplete, true, 'same legacy thread does not identify which of its questions was answered');
+});
+
+test('reply ancestry takes bounded reads even on a deep thread; shared ancestors do not multiply the payload', () => {
+  const at = '2026-12-05T00:00:00Z';
+  const log: Instance['log'] = [];
+  let reads = 0;
+  const counted = new Proxy(log, { get: (t, key, r) => { if (typeof key === 'string' && /^\d+$/.test(key)) reads++; return Reflect.get(t, key, r); } });
+  const inst = { seriesId: '', log: counted } as Instance;
+  for (let seq = 1; seq <= 2500; seq++) log.push({ seq, at, by: 'agent', op: 'comment', thread: 'c1', ...(seq > 1 && { parent: seq - 1 }), text: 'Next step?' });
+  const review = () => instanceAuthorityContext(inst, ALICE, { autonomous: false });
+  assert.equal(review().incomplete, undefined);
+  log.push({ seq: 2501, at, by: ALICE, op: 'comment', thread: 'c1', parent: 8, text: 'Only the earlier one.' });
+  log.push({ seq: 2502, at, by: ALICE, op: 'comment', thread: 'c1', parent: 8, text: 'Do not repeat it.' });
+  const within = review();
+  assert.equal(within.incomplete, undefined);
+  assert.equal(within.ownerReplies?.length, 2);
+  assert.equal(within.contextOnly?.length, 8);
+  reads = 0;
+  log.push({ seq: 2503, at, by: ALICE, op: 'comment', thread: 'c1', parent: 2500, text: 'No.' });
+  assert.equal(review().incomplete, true);
+  assert.ok(reads < 50, `read ${reads} log positions, not the full chain or thread`);
+});
+
+test('reply context shares the authority byte budget and has its own unique-quote limit', () => {
+  const at = '2026-12-05T00:00:00Z';
+  for (const limit of ['unique posts', 'encoded bytes'] as const) {
+    const log: Instance['log'] = [];
+    for (let thread = 1; thread <= 5; thread++) {
+      const root = log.length + 1, depth = limit === 'unique posts' ? 8 : 1;
+      for (let hop = 0; hop < depth; hop++) log.push({
+        seq: root + hop, at, by: 'agent', op: 'comment', thread: `c${root}`,
+        ...(hop && { parent: root + hop - 1 }), text: limit === 'unique posts' ? 'Refer to this step.' : '界'.repeat(620),
+      });
+      log.push({ seq: root + depth, at, by: ALICE, op: 'comment', thread: `c${root}`, parent: root + depth - 1, text: 'Do not repeat it.' });
+    }
+    const inst = { seriesId: '', log } as Instance;
+    const four = instanceAuthorityContext(inst, ALICE, { autonomous: false, uptoSeq: log.length - (limit === 'unique posts' ? 9 : 2) });
+    assert.equal(four.incomplete, undefined, limit);
+    const five = instanceAuthorityContext(inst, ALICE, { autonomous: false });
+    assert.equal(five.incomplete, true, limit);
+    assert.equal(five.ownerReplies?.length, 4);
+    assert.ok(Buffer.byteLength(JSON.stringify(five)) <= 8192);
   }
 });
 
@@ -1753,7 +1909,9 @@ test('authority keeps an intact 2299-character pair, holds omitted qualification
   const intact = instanceAuthorityContext(inst, ALICE, { autonomous: false, uptoSeq: 6 });
   assert.equal(intact.incomplete, undefined);
   assert.deepEqual(intact.decisionRestrictions, [{ on: 1, seq: 2, by: 'owner', decision: 'retired', note: 'ok once' }]);
-  assert.equal(JSON.stringify(ctx).includes('legacy scoped send'), false, 'old scope does not reach the judge');
+  assert.equal(JSON.stringify(ctx.signedProposals).includes('legacy scoped send'), false, 'old scope cannot be an approval');
+  assert.deepEqual(intact.contextOnly, [{ seq: 1, kind: 'proposal', text: 'legacy scoped send' }]);
+  assert.equal(JSON.stringify(intact).includes('maxUses'), false, 'old execution scope is not exported with the contextual prose');
   assert.equal(JSON.stringify(ctx).includes('sample-placeholder'), false, 'owner comment password scrubbed');
   assert.equal(JSON.stringify(ctx).includes('DemoOnly42'), false, 'owner comment cookie scrubbed');
 
@@ -2002,7 +2160,8 @@ test('instanceAuthorityContext retires acted-on signoffs after clean done, prese
     { seq: 21, at, by: ALICE, op: 'comment', parent: 11, text: 'ok', ...stamp },
   );
   ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
-  assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday', 'No', 'ok']);
+  assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday', 'No']);
+  assert.deepEqual(ctx.ownerReplies, [{ seq: 21, inReplyTo: 11, text: 'ok' }]);
 
   // 5. Colleague reject/dismiss prunes st.proposals cleanly without granting owner signoff.
   log.push(

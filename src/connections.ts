@@ -9,13 +9,13 @@ import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
 import { seriesSettings, type Authority } from './series.ts';
 import { eligibleRepeats } from './repeat.ts';
-import { currentMessage, isPerson, logIndex, namedAskTarget } from './messages.ts';
+import { currentMessage, isPerson, logIndex, namedAskTarget, type LogIndex } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
-import { compactDecision, evidence, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type Verdict } from './execpolicy.ts';
+import { compactDecision, evidence, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerReply, type Verdict } from './execpolicy.ts';
 import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -445,6 +445,8 @@ const MAX_AUTHORITY_SOURCE_CHARS = 16_384;
 const MAX_AUTHORITY_RECORD_CHARS = 4_096;
 const MAX_OWNER_INPUTS = 32;
 const MAX_LIVE_APPROVALS = 8;
+const MAX_REFERENCE_DEPTH = 8;
+const MAX_REFERENTS = 32;
 const TRIVIAL_ACK_RE = /^(ok(ay)?|thanks?( you)?|thx|ty|got it|looks? good|lgtm|great|nice|cool|sure|noted|good|yes|yep|yeah|好|好的|收到|谢谢|謝謝|可以|没问题|沒問題|👍+|👌+)[.!?。！,\s]*$/i;
 const isTrivialAck = (s: unknown) => typeof s === 'string' && s.length <= 24 && TRIVIAL_ACK_RE.test(s.trim());
 
@@ -453,10 +455,12 @@ type DecisionRestriction = NonNullable<AuthorityContext['decisionRestrictions']>
 type DecisionSource = { entry: Entry; by: SignedProposal['by']; ask?: Entry };
 type OwnerInput = { entry: Entry } | DecisionSource & { decision: DecisionRestriction['decision']; missingTarget?: true };
 
-const scrubbedAuthorityText = new WeakMap<Entry, string | null>();
+const scrubbedAuthorityText = new WeakMap<Entry, { raw: unknown; parent: unknown; on: unknown; thread: unknown; ask: unknown; text: string | null }>();
 function authorityText(e: Entry): string | null {
   const cached = scrubbedAuthorityText.get(e);
-  if (cached !== undefined) return cached;
+  // Posts are immutable. Do not silently reinterpret an existing reply against changed cached text or links.
+  if (cached) return cached.raw === e.text && cached.parent === e.parent && cached.on === e.on
+    && cached.thread === e.thread && cached.ask === e.ask ? cached.text : null;
   let result: string | null = null;
   if (e.text === undefined) {
     result = ''; // Decision notes are optional; callers require text for proposals and owner comments.
@@ -465,8 +469,22 @@ function authorityText(e: Entry): string | null {
     const scrubbed = scrubFreeTextSecretsDetailed(e.text);
     if (!scrubbed.redactedUnquotedSpan && scrubbed.text.length <= MAX_AUTHORITY_RECORD_CHARS) result = scrubbed.text.trim();
   }
-  scrubbedAuthorityText.set(e, result);
+  scrubbedAuthorityText.set(e, { raw: e.text, parent: e.parent, on: e.on, thread: e.thread, ask: e.ask, text: result });
   return result;
+}
+
+// undefined is a new post; null is an ambiguous or malformed link, never a standalone direction.
+function postParent(e: Entry, ix: LogIndex): number | undefined | null {
+  if (e.parent !== undefined || e.on !== undefined) {
+    if (e.parent !== undefined && e.on !== undefined && e.parent !== e.on) return null;
+    const on = e.parent ?? e.on;
+    return typeof on === 'number' && Number.isSafeInteger(on) && on > 0 ? on : null;
+  }
+  if (e.thread === undefined || e.thread === null || e.thread === `c${e.seq}`) return undefined;
+  if (typeof e.thread !== 'string' || !/^c[1-9]\d{0,15}$/.test(e.thread)) return null;
+  // Before replies had a parent, the thread names a unique possible referent only if just its root preceded this reply.
+  const posts = ix.postsByThread.get(e.thread), root = Number(e.thread.slice(1));
+  return posts?.[0]?.seq === root && (posts[1]?.seq ?? Infinity) >= e.seq ? root : null;
 }
 
 // Only eligible entries supply authority. The scan remembers open proposals, resolutions and active
@@ -485,51 +503,102 @@ type AuthorityScan = {
 };
 const authorityScans = new WeakMap<readonly Entry[], Map<string, AuthorityScan>>();
 
-function collectAuthority(st: AuthorityScan, autonomous: boolean): AuthorityContext {
+function collectAuthority(
+  st: AuthorityScan,
+  autonomous: boolean,
+  log: readonly Entry[],
+  ix: LogIndex,
+  current: Parameters<typeof currentMessage>[2],
+): AuthorityContext {
   const authority: AuthorityContext = { autonomous, ownerInstructions: [], signedProposals: [] };
+  const replies: OwnerReply[] = [];
   const restrictions: DecisionRestriction[] = [];
+  const referents: AuthorityReferent[] = [];
+  const quoted = new Set<number>();
   let incomplete = st.overflow || st.signed.size > MAX_LIVE_APPROVALS;
   // Include the maximum fixed envelope and a separator for every record.
-  let remaining = MAX_AUTHORITY_JSON_BYTES - Buffer.byteLength(JSON.stringify({ ...authority, decisionRestrictions: [], incomplete: true }));
+  let remaining = MAX_AUTHORITY_JSON_BYTES - Buffer.byteLength(JSON.stringify({
+    ...authority, ownerReplies: [], contextOnly: [], decisionRestrictions: [], incomplete: true,
+  }));
   const keep = <T>(list: T[], value: T) => {
     const bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
-    if (bytes > remaining) incomplete = true;
-    else {
-      remaining -= bytes;
-      list.push(value);
-    }
+    if (bytes > remaining) { incomplete = true; return false; }
+    remaining -= bytes;
+    list.push(value);
+    return true;
   };
+  const quoteChain = (post: Entry, on: unknown, expected?: Entry) => {
+    if (log[post.seq - 1] !== post) return false;
+    const path: AuthorityReferent[] = [];
+    for (let depth = 0; depth < MAX_REFERENCE_DEPTH; depth++) {
+      if (typeof on !== 'number' || !Number.isSafeInteger(on) || on <= st.boundary || on >= post.seq) return false;
+      const target = ix.bySeq.get(on);
+      // Posts occupy their own position. A missing/replaced row or legacy outcome backlink isn't a text version.
+      if (!target || (expected && target !== expected) || target !== log[on - 1] || target.op !== 'comment' || target.thread !== post.thread
+        || !currentMessage(log, target, current, post.seq - 1, ix) || (Array.isArray(target.files) && target.files.length)) return false;
+      const text = authorityText(target);
+      if (!text || /^\[redacted(?::seg)?\]$/i.test(text)) return false;
+      const parent = postParent(target, ix);
+      if (parent === null) return false;
+      if (!quoted.has(on)) path.push({
+        seq: on,
+        kind: target.ask === 'proposal' || target.ask === 'question' ? target.ask : target.ask === true ? 'legacy-ask' : 'comment',
+        text, ...(parent !== undefined && { inReplyTo: parent }),
+      });
+      if (parent === undefined) {
+        if (referents.length + path.length > MAX_REFERENTS) return false;
+        for (const ref of path.reverse()) {
+          if (!keep(referents, ref)) return false;
+          quoted.add(ref.seq);
+        }
+        return true;
+      }
+      on = parent;
+      post = target;
+      expected = undefined;
+    }
+    return false;
+  };
+
   for (const input of st.inputs) {
-    const note = authorityText(input.entry);
+    const { entry } = input;
+    const note = authorityText(entry);
     if (note === null) { incomplete = true; continue; }
     if (!('decision' in input)) {
-      if (note) keep(authority.ownerInstructions, note);
-      else incomplete = true;
+      const parent = postParent(entry, ix);
+      if (!note || parent === null || (parent !== undefined && !quoteChain(entry, parent))) incomplete = true;
+      else if (parent === undefined) keep(authority.ownerInstructions, note);
+      else keep(replies, { seq: entry.seq, inReplyTo: parent, text: note });
       continue;
     }
-    const { entry, ask, decision, by } = input;
-    if (input.missingTarget) incomplete = true;
-    const proposal = ask ? authorityText(ask) : '';
-    if (proposal === null || (ask && !proposal) || (proposal.length + note.length > MAX_AUTHORITY_RECORD_CHARS)) {
+    if (input.missingTarget || typeof entry.on !== 'number' || !quoteChain(entry, entry.on, input.ask)) {
       incomplete = true;
       continue;
     }
     keep(restrictions, {
-      on: typeof entry.on === 'number' ? entry.on : entry.seq,
-      seq: entry.seq, by, decision, ...(proposal && { proposal }), ...(note && { note }),
+      on: entry.on, seq: entry.seq, by: input.by, decision: input.decision, ...(note && { note }),
     });
   }
   if (st.signed.size <= MAX_LIVE_APPROVALS) {
     for (const { entry, by, ask } of st.signed.values()) {
       const proposal = ask && authorityText(ask);
       const note = authorityText(entry);
-      if (!proposal || note === null || proposal.length + note.length > MAX_AUTHORITY_RECORD_CHARS) {
+      if (!ask || !proposal || note === null || proposal.length + note.length > MAX_AUTHORITY_RECORD_CHARS) {
         incomplete = true;
         continue;
       }
-      keep(authority.signedProposals, { on: ask!.seq, seq: entry.seq, by, proposal, ...(note && { note }) });
+      const parent = postParent(ask, ix);
+      if (parent === null || (parent !== undefined && !quoteChain(ask, parent))) {
+        incomplete = true;
+        continue;
+      }
+      keep(authority.signedProposals, {
+        on: ask.seq, seq: entry.seq, by, proposal, ...(note && { note }), ...(parent !== undefined && { inReplyTo: parent }),
+      });
     }
   }
+  if (replies.length) authority.ownerReplies = replies;
+  if (referents.length) authority.contextOnly = referents.sort((a, b) => a.seq - b.seq);
   if (restrictions.length) authority.decisionRestrictions = restrictions.sort((a, b) => a.seq - b.seq);
   if (incomplete) authority.incomplete = true;
   return authority;
@@ -603,7 +672,7 @@ export function instanceAuthorityContext(
     }
     if (e.op === 'comment') {
       // A standalone bare acknowledgment is not authority. A direct reply can say no or qualify a proposal.
-      if (ownerAct(e) && (e.parent !== undefined || !isTrivialAck(e.text))) mandatory({ entry: e });
+      if (ownerAct(e) && (!isTrivialAck(e.text) || postParent(e, ix) !== undefined)) mandatory({ entry: e });
       else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs
         && (matchesActiveEpoch(e) || (e.authorityOwner === undefined && e.authorityEpoch === undefined))) {
         st.proposals.set(e.seq, e);
@@ -620,41 +689,42 @@ export function instanceAuthorityContext(
       const active = st.signed.get(e.on);
       const ask = st.proposals.get(e.on) ?? active?.ask;
       const byOwner = ownerAct(e);
+      const current = { by: owner, epoch: st.epoch ?? (typeof e.authorityEpoch === 'number' ? e.authorityEpoch : undefined), workspace: opts?.workspace };
       if (!ask) {
         const target = ix.bySeq.get(e.on);
         // A recorded current decision whose proposal is missing is not an empty, complete case.
         // Non-owner decisions need the server's current owner/epoch stamp even to signal missing evidence.
         const stampedNamed = isPerson(e) && typeof e.authorityEpoch === 'number' && e.authorityOwner === owner && matchesActiveEpoch(e);
-        if (!target && !active && (byOwner || stampedNamed)) {
+        const targetIsAsk = target?.op === 'comment' && target.by === 'agent'
+          && (target.ask === 'question' || target.ask === 'proposal' || target.ask === true);
+        if (!targetIsAsk && !active && (byOwner || stampedNamed)) {
           const by = byOwner ? 'owner' : 'named';
           if (e.op === 'signoff' && e.approved !== false) st.signed.set(e.on, { entry: e, by });
           else if (e.op === 'reject' || (e.op === 'signoff' && e.approved === false) || (e.op === 'dismiss' && byOwner))
             mandatory({ entry: e, by, decision: e.op === 'dismiss' ? 'dismiss' : 'reject', missingTarget: true });
         }
         // E.g. a dismiss note on a question: useful only as a restriction.
-        if (target?.op === 'comment' && target.by === 'agent' && target.ask === 'question'
-          && byOwner && e.op === 'dismiss' && e.text !== undefined && target.thread === e.thread
-          && matchesActiveEpoch(target)) mandatory({ entry: e, by: 'owner', decision: 'dismiss' });
+        if (targetIsAsk && target.ask === 'question' && byOwner && e.op === 'dismiss' && e.text !== undefined
+          && currentMessage(log, target, current, e.seq - 1, ix)) mandatory({ entry: e, ask: target, by: 'owner', decision: 'dismiss' });
         continue;
       }
       if (ask.thread !== e.thread) continue;
       st.proposals.delete(e.on);
-      const current = { by: owner, epoch: st.epoch ?? (typeof e.authorityEpoch === 'number' ? e.authorityEpoch : undefined), workspace: opts?.workspace };
       const byNamed = !byOwner && isPerson(e) && !!e.thread && e.authorityOwner === owner && e.authorityEpoch === current.epoch && matchesActiveEpoch(e)
         && namedAskTarget(log, st.boundary, e.by, ask, current, 'proposal', e.seq - 1);
-      if ((!byOwner && !byNamed) || !currentMessage(log, ask, current, e.seq - 1)
+      if ((!byOwner && !byNamed) || !currentMessage(log, ask, current, e.seq - 1, ix)
         || (ask.noteFor && !(typeof current.epoch === 'number' && ask.noteEpoch === current.epoch))) continue;
       const by = byOwner ? 'owner' : 'named';
       if (e.op === 'reject' || (e.op === 'signoff' && e.approved === false) || (e.op === 'dismiss' && byOwner)) {
         st.signed.delete(e.on);
         mandatory({ entry: e, ask, by, decision: active ? 'revoked' : e.op === 'dismiss' ? 'dismiss' : 'reject' });
         if (active?.by === 'owner' && active.entry.text !== undefined && !isTrivialAck(active.entry.text))
-          mandatory({ entry: active.entry, by: 'owner', decision: 'retired' });
+          mandatory({ entry: active.entry, ask: active.ask, by: 'owner', decision: 'retired' });
       } else if (e.op === 'signoff' && !active && (st.legacyResolutions.get(ask.thread) ?? 0) < ask.seq) {
         if (ask.execpolicy === undefined) st.signed.set(e.on, { entry: e, ask, by });
         else if (byOwner && e.text !== undefined && !isTrivialAck(e.text)) {
           // The retired policy scope cannot grant permission; the owner's note may still contain a limit.
-          mandatory({ entry: e, by: 'owner', decision: 'retired' });
+          mandatory({ entry: e, ask, by: 'owner', decision: 'retired' });
         }
       }
     } else if (e.op === 'done' && e.by === 'server' && !e.aborted && !e.error) {
@@ -664,12 +734,12 @@ export function instanceAuthorityContext(
         if (signed.entry.seq > retiredUpTo) break;
         st.signed.delete(on);
         if (signed.by === 'owner' && signed.entry.text !== undefined && !isTrivialAck(signed.entry.text))
-          mandatory({ entry: signed.entry, by: 'owner', decision: 'retired' });
+          mandatory({ entry: signed.entry, ask: signed.ask, by: 'owner', decision: 'retired' });
       }
     }
   }
 
-  return collectAuthority(st, autonomous);
+  return collectAuthority(st, autonomous, log, ix, { by: owner, epoch: st.epoch, workspace: opts?.workspace });
 }
 
 export function recordStage2Cost(
