@@ -22,10 +22,17 @@ export type Verdict = {
   estimated?: true
   shotSeq?: number
 }
+export type SignedProposal = {
+  on: number
+  seq: number
+  by: 'owner' | 'named'
+  proposal: string
+  note?: string
+}
 export type AuthorityContext = {
   autonomous: boolean
   ownerInstructions: string[]
-  signedProposals: string[]
+  signedProposals: SignedProposal[]
 }
 // The size of the actual judge input, without copying the instructions or approvals.
 export function evidence(a: AuthorityContext) {

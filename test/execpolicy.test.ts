@@ -926,7 +926,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
     const authority = {
       autonomous: false,
       ownerInstructions: ['Upload Q4 pack to Finance drive'],
-      signedProposals: ['Overwrite pack.xlsx'],
+      signedProposals: [{ on: 1, seq: 2, by: 'owner' as const, proposal: 'Overwrite pack.xlsx' }],
     };
     const input = {
       decisionId: 'd-s1',

@@ -85,7 +85,7 @@ before(async () => {
       const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
       stage2Requests.push(body);
       const path = String(body.state?.req?.path ?? '');
-      const signed = Array.isArray(body.state?.authority?.signedProposals) ? body.state.authority.signedProposals.join('\n') : '';
+      const signed = Array.isArray(body.state?.authority?.signedProposals) ? body.state.authority.signedProposals.map((p: { proposal: string }) => p.proposal).join('\n') : '';
       const allow = (path.includes('/v1.0/me/messages') && String(body.state?.req?.bodyPreview ?? '').includes('DRAFT_MARKER_OK'))
         || (path.includes(ITEM_A) && signed.includes(ITEM_A));
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({

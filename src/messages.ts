@@ -82,20 +82,29 @@ export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.len
   return { ...proof, explicit, stale: crossed || conflicts(stamp, lease) || !!before && conflicts(proof, before) || !!after && (proposal || conflicts(proof, after)) };
 }
 
-export function currentMessage(log: readonly Entry[], e: Entry, current: Current) {
-  const proof = messageAuthority(log, e);
+function matchesCurrentMessage(e: Entry, proof: ReturnType<typeof messageAuthority>, current: Current) {
   // A transfer may already be saved in series.json when a restart interrupts writing the instance's boundary.
   if ((current.epoch ?? 0) > 1 && proof.epoch === undefined && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)) return false;
   return !proof.stale && !conflicts(proof, { owner: current.by || null, epoch: current.epoch, workspace: current.workspace });
 }
 
-export function namedTo(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current, kind: 'question' | 'proposal', upto = log.length): boolean {
+export function currentMessage(log: readonly Entry[], e: Entry, current: Current, upto = log.length) {
+  return matchesCurrentMessage(e, messageAuthority(log, e, upto), current);
+}
+
+// Shared by message admission, worker standing and the judge's historical scan. The latter already tracks
+// resolutions in a single pass, so this predicate only checks who may answer and the provenance of the ask.
+export function namedAskTarget(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current, kind: 'question' | 'proposal', upto = log.length): boolean {
   if (!current.by || current.epoch === undefined || !ask || ask.op !== 'comment' || ask.by !== 'agent') return false;
   if (kind === 'question' && (typeof ask.thread !== 'string' || !ask.thread)) return false;
   if (ask.ask !== kind || ask.to !== by || ask.seq <= copied) return false;
   if (kind === 'proposal' && (ask.noteFor || ask.execpolicy)) return false;
-  const proof = messageAuthority(log, ask);
-  return proof.explicit && proof.owner === current.by && currentMessage(log, ask, current) && !answered(log, ask, upto, current.by);
+  const proof = messageAuthority(log, ask, upto);
+  return proof.explicit && proof.owner === current.by && matchesCurrentMessage(ask, proof, current);
+}
+
+export function namedTo(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current, kind: 'question' | 'proposal', upto = log.length): boolean {
+  return !!ask && namedAskTarget(log, copied, by, ask, current, kind) && !answered(log, ask, upto, current.by);
 }
 
 export function askWaitsOn(log: readonly Entry[], copied: number, e: Entry, current: Current): string | undefined {

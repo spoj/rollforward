@@ -8,7 +8,7 @@ import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
 import { seriesSettings } from './series.ts';
-import { isPerson } from './messages.ts';
+import { currentMessage, isPerson, logIndex, namedAskTarget } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
@@ -459,63 +459,61 @@ function capScrubbedItems(items: string[], maxItems = 5, maxTotalChars = 1500): 
   return keptRev.reverse();
 }
 
-type SignedProposalItem = { proposal: string; note?: string };
+type SignedProposal = AuthorityContext['signedProposals'][number];
 const MAX_SIGNED_PROPOSAL_RAW_CHARS = 16_384;
 
 // Include a signed proposal pair as positive authority only when both the complete scrubbed proposal and complete owner signoff note fit
 // without clipping and without ambiguous unquoted-span redaction that could strip a trailing qualification.
-function capSignedProposals(items: SignedProposalItem[], maxItems = 5, maxTotalChars = 1500): string[] {
+function capSignedProposals(items: SignedProposal[], maxItems = 5, maxTotalChars = 1500): SignedProposal[] {
   const recent = items.slice(-maxItems);
-  const keptRev: string[] = [];
+  const keptRev: SignedProposal[] = [];
   let remaining = maxTotalChars;
   for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
-    const { proposal, note } = recent[i];
+    const { proposal, note, ...id } = recent[i];
     if (proposal.length > MAX_SIGNED_PROPOSAL_RAW_CHARS || (note && note.length > MAX_SIGNED_PROPOSAL_RAW_CHARS)) continue;
     const propRes = scrubFreeTextSecretsDetailed(proposal);
     if (propRes.redactedUnquotedSpan) continue;
     const cleanProp = propRes.text.trim();
     if (!cleanProp) continue;
-    let suffix = '';
+    let cleanNote = '';
     if (note) {
       const noteRes = scrubFreeTextSecretsDetailed(note);
       if (noteRes.redactedUnquotedSpan) continue;
-      const cleanNote = noteRes.text.trim();
-      if (cleanNote) suffix = ` [owner signoff: ${cleanNote}]`;
+      cleanNote = noteRes.text.trim();
     }
-    const combined = `${cleanProp}${suffix}`;
-    if (combined.length > remaining) continue;
-    keptRev.push(combined);
-    remaining -= combined.length;
+    const chars = cleanProp.length + cleanNote.length;
+    if (chars > remaining) continue;
+    keptRev.push({ ...id, proposal: cleanProp, ...(cleanNote && { note: cleanNote }) });
+    remaining -= chars;
   }
   return keptRev.reverse();
 }
 
-// Strict owner-only provenance for Stage-2 judgment: reads seriesSettings() view (or run-captured autonomous)
-// and scans inst.log (bounded by uptoSeq), resetting at duplicate/authority boundaries. Never includes agent
-// comments, non-owner comments, owner notes (`note`/`informs`), pre-consent comments (missing `authorityEpoch`
-// when server-stamped with `authorityOwner`), mismatched-epoch entries, unapproved proposals, legacy scoped
-// proposals (`execpolicy` field), or working/process.md.
+// Server-built Stage-2 provenance scans inst.log up to the admission bound, resetting at duplicate/authority
+// boundaries. Only the owner supplies directions; a named decision binds to its one typed proposal. Neutral
+// notes, pre-consent/stale entries, legacy scoped proposals and working/process.md are not authority.
 // On long-lived instances, signed proposals retire once a clean `done` run has seen them so months-old approvals
 // cannot replay, resolved proposals are pruned from the map, and short acknowledgment-only replies do not evict
 // substantive standing owner instructions.
 // The scan is kept per log, owner and epoch, and goes on from where it stopped, so each write reads only the entries since.
 const TRIVIAL_ACK_RE = /^(ok(ay)?|thanks?( you)?|thx|ty|got it|looks? good|lgtm|great|nice|cool|sure|noted|good|yes|yep|yeah|好|好的|收到|谢谢|謝謝|可以|没问题|沒問題|👍+|👌+)[.!?。！,\s]*$/i;
 const isTrivialAck = (text: string) => text.length <= 24 && TRIVIAL_ACK_RE.test(text);
-type SignedProposalRecord = SignedProposalItem & { seq: number };
 type AuthorityScan = {
   idx: number;
   epoch?: number;
   sawBoundary: boolean;
-  proposals: Map<number, string>;
+  copied: number;
+  proposals: Map<number, Entry>;
+  legacyResolutions: Map<unknown, number>;
   ownerComments: string[];
   ackComments: string[];
-  signed: SignedProposalRecord[];
+  signed: SignedProposal[];
 };
 const authorityScans = new WeakMap<readonly Entry[], Map<string, AuthorityScan>>();
 export function instanceAuthorityContext(
   inst: Instance,
   owner: string,
-  opts?: { uptoSeq?: number; epoch?: number; autonomous?: boolean },
+  opts?: { uptoSeq?: number; epoch?: number; workspace?: string; autonomous?: boolean },
 ): AuthorityContext {
   const autonomous = opts?.autonomous !== undefined
     ? Boolean(opts.autonomous)
@@ -528,13 +526,15 @@ export function instanceAuthorityContext(
   const log = inst.log, uptoSeq = opts?.uptoSeq ?? Infinity;
   let scans = authorityScans.get(log);
   if (!scans) authorityScans.set(log, scans = new Map());
-  const key = `${ownerLower}\n${opts?.epoch ?? ''}`, cached = scans.get(key);
+  const key = JSON.stringify([owner, opts?.epoch, opts?.workspace]), cached = scans.get(key);
   const isLegacyNonMonotonic = (e: Entry, idx: number) => (e.op === 'corrected' || e.op === 'said') && e.seq !== idx + 1;
   const resumable = cached && cached.idx <= log.length && (cached.idx === 0 || (isLegacyNonMonotonic(log[cached.idx - 1], cached.idx - 1) ? cached.idx <= uptoSeq : log[cached.idx - 1].seq <= uptoSeq));
   const st: AuthorityScan = resumable
     ? cached
-    : { idx: 0, epoch: opts?.epoch, sawBoundary: false, proposals: new Map(), ownerComments: [], ackComments: [], signed: [] };
+    : { idx: 0, epoch: opts?.epoch, sawBoundary: false, copied: 0, proposals: new Map(), legacyResolutions: new Map(), ownerComments: [], ackComments: [], signed: [] };
   if (!resumable) scans.set(key, st);
+  // Shares the append-only index used by lender/standing; indexed proof checks below never search whole threads.
+  logIndex(log);
 
   const matchesActiveEpoch = (e: { authorityOwner?: unknown; authorityEpoch?: unknown }) => {
     if (e.authorityOwner !== undefined) {
@@ -555,6 +555,8 @@ export function instanceAuthorityContext(
     if (e.seq > uptoSeq) break;
     if (e.op === 'duplicate' || e.op === 'authority') {
       st.proposals.clear();
+      st.legacyResolutions.clear();
+      if (e.op === 'duplicate') st.copied = e.seq;
       st.ownerComments = [];
       st.ackComments = [];
       st.signed = [];
@@ -565,26 +567,36 @@ export function instanceAuthorityContext(
       continue;
     }
     if (e.op === 'comment') {
-      const text = typeof e.text === 'string' ? e.text.trim() : '';
-      if (!text) continue;
       if (isPerson(e) && !e.note && !e.informs && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e)) {
+        const text = typeof e.text === 'string' ? e.text.trim() : '';
+        if (!text) continue;
         const bucket = e.parent === undefined && isTrivialAck(text) ? st.ackComments : st.ownerComments;
         bucket.push(text);
         if (bucket.length > 64) bucket.splice(0, bucket.length - 32);
-      } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && e.execpolicy === undefined && matchesActiveEpoch(e)) {
-        st.proposals.set(e.seq, text);
+      } else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs && e.execpolicy === undefined
+        && (matchesActiveEpoch(e) || (e.authorityOwner === undefined && e.authorityEpoch === undefined))) {
+        st.proposals.set(e.seq, e);
       }
-    } else if (e.op === 'signoff' && isPerson(e) && !e.note && !e.informs && typeof e.on === 'number') {
-      const propText = st.proposals.get(e.on);
+    } else if (e.op === 'close' || e.op === 'abandon') {
+      st.proposals.clear();
+    } else if ((e.op === 'resolve' || e.op === 'signoff') && e.on === undefined && e.parent === undefined && e.thread) {
+      st.legacyResolutions.set(e.thread, e.seq);
+    } else if (typeof e.on === 'number' && ['signoff', 'reject', 'dismiss', 'withdraw'].includes(e.op)) {
+      const ask = st.proposals.get(e.on);
+      if (!ask || ask.thread !== e.thread || e.note || e.informs) continue;
+      // Only the worker's eligible, still-open proposal can acquire a named decision. Historical observations
+      // check that rule at the decision's sequence, not against a later transfer or a new owner's workspace.
+      const byOwner = isPerson(e) && e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e);
+      const current = { by: owner, epoch: st.epoch ?? (typeof e.authorityEpoch === 'number' ? e.authorityEpoch : undefined), workspace: opts?.workspace };
+      const byNamed = !byOwner && isPerson(e) && !!e.thread && e.authorityOwner === owner && e.authorityEpoch === current.epoch && matchesActiveEpoch(e)
+        && namedAskTarget(log, st.copied, e.by, ask, current, 'proposal', e.seq - 1);
+      const unanswered = (st.legacyResolutions.get(ask.thread) ?? 0) < ask.seq;
       st.proposals.delete(e.on);
-      if (e.by.toLowerCase() === ownerLower && matchesActiveEpoch(e) && e.approved !== false && propText) {
-        const note = typeof e.text === 'string' ? e.text.trim() : '';
-        st.signed.push(note ? { seq: e.seq, proposal: propText, note } : { seq: e.seq, proposal: propText });
+      if (e.op === 'signoff' && e.approved !== false && unanswered && (byOwner || byNamed) && currentMessage(log, ask, current, e.seq - 1)
+        && (!ask.noteFor || (typeof current.epoch === 'number' && ask.noteEpoch === current.epoch)) && typeof ask.text === 'string' && ask.text.trim()) {
+        const note = typeof e.text === 'string' ? e.text : '';
+        st.signed.push({ on: ask.seq, seq: e.seq, by: byOwner ? 'owner' : 'named', proposal: ask.text, ...(note && { note }) });
       }
-    } else if ((e.op === 'reject' || e.op === 'dismiss') && isPerson(e) && !e.note && !e.informs && typeof e.on === 'number') {
-      st.proposals.delete(e.on);
-    } else if (e.op === 'withdraw' && e.by === 'agent' && typeof e.on === 'number') {
-      st.proposals.delete(e.on);
     } else if (e.op === 'done' && !e.aborted && !e.error && st.signed.length) {
       const retiredUpTo = typeof e.seen === 'number' ? e.seen : e.seq;
       st.signed = st.signed.filter(s => s.seq > retiredUpTo);
@@ -645,11 +657,12 @@ function instanceTaskSummary(inst: Instance, authority: AuthorityContext, opts?:
 
 export function buildRunAuthorityAndTask(
   inst: Instance,
-  opts: { owner: string; uptoSeq?: number; epoch?: number; autonomous?: boolean; run?: number; site?: string; taskOverride?: string },
+  opts: { owner: string; uptoSeq?: number; epoch?: number; workspace?: string; autonomous?: boolean; run?: number; site?: string; taskOverride?: string },
 ): { authority: AuthorityContext; task: string } {
   const authority = instanceAuthorityContext(inst, opts.owner, {
     uptoSeq: opts.uptoSeq,
     epoch: opts.epoch,
+    workspace: opts.workspace,
     autonomous: opts.autonomous,
   });
   const task = opts.taskOverride !== undefined
@@ -1459,6 +1472,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             owner: instOwner,
             uptoSeq: admissionAtSeq,
             epoch: runAuth?.epoch,
+            workspace: runAuth?.workspace,
             autonomous: runAuth?.autonomous,
           });
           context = evidence(authority);
