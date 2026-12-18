@@ -460,10 +460,11 @@ function authorityText(e: Entry): string | null {
   let result: string | null = null;
   if (e.text === undefined) {
     result = ''; // Decision notes are optional; callers require text for proposals and owner comments.
-  } else if (typeof e.text === 'string' && e.text.length <= MAX_AUTHORITY_SOURCE_CHARS
+  } else if (typeof e.text === 'string' && e.text.length <= MAX_AUTHORITY_SOURCE_CHARS && e.text.isWellFormed()
       && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(e.text)) {
     const scrubbed = scrubFreeTextSecretsDetailed(e.text);
-    if (!scrubbed.redactedUnquotedSpan && scrubbed.text.length <= MAX_AUTHORITY_RECORD_CHARS) result = scrubbed.text.trim();
+    // A masked value can change the meaning of a mandatory instruction or qualification.
+    if (!scrubbed.redactedUnquotedSpan && scrubbed.text === e.text && e.text.length <= MAX_AUTHORITY_RECORD_CHARS) result = e.text.trim();
   }
   scrubbedAuthorityText.set(e, result);
   return result;
@@ -733,7 +734,8 @@ export function buildRunAuthorityAndTask(
   if (opts.live && opts.run !== undefined) {
     const lease = logIndex(inst.log).runs.get(opts.run)?.[0]?.authority as Authority | undefined;
     if (lease?.version === 1 && lease.workspace === opts.workspace) {
-      const { revision, rules } = eligibleRepeats(inst, { ...opts.live, owner: opts.owner, epoch: opts.epoch, lease });
+      const { revision, rules, incomplete } = eligibleRepeats(inst, { ...opts.live, owner: opts.owner, epoch: opts.epoch, lease });
+      if (incomplete) authority.incomplete = true;
       if (rules.length) {
         authority.repeatApprovals = rules;
         if (Buffer.byteLength(JSON.stringify(authority)) > MAX_AUTHORITY_JSON_BYTES) authority.incomplete = true;

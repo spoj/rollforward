@@ -1150,19 +1150,17 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     prov.inst.append(ALICE, 'signoff', { on: unapprovedProp.seq, approved: false, text: 'Rejected' });
     prov.inst.append('bob@demo.test', 'signoff', { on: unapprovedProp.seq, text: 'Bob tried signing' });
     prov.inst.append(ALICE, 'signoff', { on: oldProp.seq, text: 'Trying to sign pre-boundary proposal' });
-    prov.inst.append(ALICE, 'comment', { text: 'Update Q4 pack using token sk-secret1234567890abcdefghij' });
-    const okProp = prov.inst.append('agent', 'comment', { ask: 'proposal', text: 'Overwrite pack.xlsx with token sk-propsecret1234567890abcd', run: 2 });
+    prov.inst.append(ALICE, 'comment', { text: 'Update Q4 pack' });
+    const okProp = prov.inst.append('agent', 'comment', { ask: 'proposal', text: 'Overwrite pack.xlsx', run: 2 });
     prov.inst.append(ALICE, 'signoff', { on: okProp.seq, text: 'Approved for Q4' });
 
     const authCtx = instanceAuthorityContext(prov.inst, ALICE);
     assert.equal(authCtx.autonomous, true);
     assert.equal(authCtx.ownerInstructions.length, 1);
     assert.ok(authCtx.ownerInstructions[0].includes('Update Q4 pack'));
-    assert.ok(authCtx.ownerInstructions[0].includes('[REDACTED]') && !authCtx.ownerInstructions[0].includes('sk-secret'));
     assert.equal(authCtx.signedProposals.length, 1);
     assert.ok(authCtx.signedProposals[0].proposal.includes('Overwrite pack.xlsx'));
     assert.ok(authCtx.signedProposals[0].note?.includes('Approved for Q4'));
-    assert.ok(authCtx.signedProposals[0].proposal.includes('[REDACTED]') && !authCtx.signedProposals[0].proposal.includes('sk-propsecret'));
     assert.deepEqual(authCtx.decisionRestrictions?.map(r => r.decision), ['reject']);
     const authJson = JSON.stringify(authCtx);
     for (const forbidden of [
@@ -1643,11 +1641,9 @@ test('instanceAuthorityContext scrubs JWTs without slicing mid-JWT', () => {
   } as unknown as Instance;
   const ctx = instanceAuthorityContext(inst, ALICE, { autonomous: false });
   assert.equal(ctx.incomplete, true, 'the oversized record must not lose a tail and leave permission intact');
-  assert.equal(ctx.ownerInstructions.length, 1);
-  assert.match(ctx.ownerInstructions[0], /tail$/);
-  for (const instr of ctx.ownerInstructions) {
-    assert.equal(instr.includes('eyJ'), false, 'JWT must be scrubbed rather than truncated before its second dot');
-  }
+  assert.deepEqual(ctx.ownerInstructions, [], 'mandatory records needing redaction are never exported');
+  assert.equal(instanceAuthorityContext(inst, ALICE, { autonomous: false, uptoSeq: 1 }).incomplete, true,
+    'even the JWT it could scrub without clipping is part of an instruction, not optional text');
 });
 
 test('Stage-2 403 openrouter_key_limit triggers shared-key failover and retries once; ordinary 403 does not switch keys (S1-15)', async () => {

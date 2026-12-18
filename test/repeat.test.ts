@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import { authority, connectService, saveLogin } from '../src/logins.ts';
 import { eligibleRepeats, repeatSettings } from '../src/repeat.ts';
 import { saveSeriesSettings, seriesSettings } from '../src/series.ts';
 import { createInstance, openStore, seriesDir } from '../src/store.ts';
-import { initSystem, parseCount, saveTree, tree, writeJson } from '../src/system.ts';
+import { initSystem, parseCount, saveTree, touchView, tree, writeJson } from '../src/system.ts';
 import { seedCatalogSites } from './catalog-fixture.ts';
 import { idp } from './idp.ts';
 import { ownSeries } from './owner-fixture.ts';
@@ -193,6 +194,58 @@ async function server(t: TestContext) {
   });
   return { base, root, inst, token, admin };
 }
+
+test('credentials are refused for new repeat terms and a risky old head holds only its destination', async t => {
+  const { inst, add, settings } = fixture(t), lease = authority(inst);
+  const { message } = await import('../src/waker.ts');
+  const { agentCall } = await import('../src/agent-api.ts');
+  const { buildRunAuthorityAndTask, judgeLater } = await import('../src/connections.ts');
+  inst.append('server', 'run', { run: 1, runner: owner, authority: lease });
+  const personal = 'rft_' + 'a_-0'.repeat(8);
+  for (const field of ['instruction', 'action', 'target', 'conditions']) {
+    assert.throws(() => add({ [field]: `Only with ${personal} after review` }), { status: 400 });
+  }
+  add({ conditions: 'This row will be replaced with an old rule.' });
+  const safe = add({ target: 'Safe site row' }).rules[1].rule;
+  const connectionRule = add({ kind: 'connection', name: 'reports' }).rules[2].rule;
+
+  // Simulate a head written before the recognizer rejected these personal tokens.
+  const path = join(seriesDir('s'), 'repeats.json');
+  const head = JSON.parse(readFileSync(path, 'utf8'));
+  const old = head.state.records[0];
+  old.original.conditions = old.rule.conditions = `Only with ${personal} after review`;
+  head.revision = createHash('sha256').update(JSON.stringify(head.state)).digest('hex');
+  writeFileSync(path, JSON.stringify(head));
+  touchView(path);
+
+  const run = { inst, n: 1, authority: lease };
+  const worker = await agentCall(run, '/agent/repeats', 'GET', async () => { throw Error('no body expected'); });
+  assert.deepEqual(worker?.data, [safe, connectionRule]);
+  const opening = message(inst, 1, [], true, [], lease);
+  assert.ok(opening.includes(JSON.stringify(safe)));
+  assert.ok(!opening.includes(personal));
+  const snapshot = (live: NonNullable<Parameters<typeof buildRunAuthorityAndTask>[1]['live']>) =>
+    buildRunAuthorityAndTask(inst, { owner, run: 1, epoch: lease.epoch, workspace: lease.workspace, live });
+  const site = snapshot({ site: 'portal-a' }), connection = snapshot({ connection: 'reports' });
+  assert.ok(!JSON.stringify(site).includes(personal));
+  assert.deepEqual(site.authority.repeatApprovals, [safe]);
+  assert.equal(site.authority.incomplete, true, 'absence of a mandatory limit is not permission');
+  assert.equal(connection.authority.incomplete, undefined);
+  assert.deepEqual(connection.authority.repeatApprovals, [connectionRule]);
+  let calls = 0;
+  const judge = ({ authority, task }: typeof site) => judgeLater(inst, { decisionId: 'test', ruleId: 'write_escalate', authority, task }, {
+    decide: async q => { calls++; assert.ok(!JSON.stringify(q).includes(personal)); return { action: 'allow', reason: 'local test' }; },
+  });
+  await judge(site);
+  assert.equal(calls, 0);
+  await judge(connection);
+  assert.equal(calls, 1);
+  const view = settings();
+  assert.equal(view.rules[0].status, 'unavailable');
+  assert.ok(readFileSync(path, 'utf8').includes(personal), 'history is not rewritten on read');
+  settings({ op: 'stop', id: old.rule.id, revision: view.revision });
+  assert.equal(snapshot({ site: 'portal-a' }).authority.incomplete, undefined);
+});
 
 test('HTTP: only the owner writes, no second confirmation, stale editor refused, no instruction in global audit', { timeout: 20000 }, async t => {
   const { base, root, token, admin } = await server(t);
