@@ -242,6 +242,12 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
+export const repeatNames = { head: 'repeats.json', history: 'repeat-history', attempts: 'repeat-attempts' } as const;
+function taskRepeatFiles(dir: string) {
+  return [repeatNames.head, `${repeatNames.head}.tmp`, repeatNames.history, repeatNames.attempts]
+    .map(name => join(dir, name)).filter(path => lstatSync(path, { throwIfNoEntry: false }));
+}
+
 export function ensureSeriesContent(seriesId: string) {
   const content = join(seriesDir(seriesId), 'content');
   const check = join(content, '.check');
@@ -468,6 +474,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
         if (task) {
           if (existsSync(join(sdir, '.pylib'))) repairs.push(`${join(sdir, '.pylib')}: deleted task .pylib not cleared`);
           if (existsSync(notesDir(sdir))) repairs.push(`${notesDir(sdir)}: deleted task notes not cleared`);
+          for (const path of taskRepeatFiles(sdir)) repairs.push(`${path}: deleted task repeat data not cleared`);
         }
       } else {
         // Non-deleted instances tolerate both 'open' and 'closed' on disk (reader floor for future close-less cutover).
@@ -1162,8 +1169,13 @@ export class Instance {
     }
     for (const name of readdirSync(this.dir, { encoding: 'buffer' })) if (!HOLE.includes(name.toString('latin1'))) wipeAsync(Buffer.concat([Buffer.from(this.dir + sep), name]), trash());
     if (task) {
-      wipeAsync(Buffer.from(join(this.series(), '.pylib')), trash());
-      wipeAsync(Buffer.from(notesDir(this.series())), trash());
+      const dir = this.series(), repeatFiles = taskRepeatFiles(dir);
+      // Move whole histories off the task without walking them on the event loop. Sync the removals
+      // before reporting success; the durable tombstone makes startup retry an interrupted cleanup.
+      for (const path of repeatFiles) wipeAsync(Buffer.from(path), trash());
+      if (repeatFiles.length) syncDirectory(dir);
+      wipeAsync(Buffer.from(join(dir, '.pylib')), trash());
+      wipeAsync(Buffer.from(notesDir(dir)), trash());
     }
     if (/^[a-zA-Z0-9_-]{1,80}$/.test(this.id)) {
       const liveManifests = join(root, '.rf', 'browser-manifests');

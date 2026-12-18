@@ -5,7 +5,7 @@ import type { IncomingHttpHeaders } from 'node:http';
 import { join } from 'node:path';
 import { buildScrubbedBodyPreview } from './extract.ts';
 import { parseJsonSafe } from './redact.ts';
-import { HttpError, seriesDir } from './store.ts';
+import { HttpError, repeatNames, seriesDir } from './store.ts';
 
 export type DraftLimit = Readonly<{ offer: string; report: string; through: string; zone: string; neverSend: true }>;
 export type RepeatOperation = {
@@ -67,7 +67,7 @@ export function draftAttempt(series: string, d: DraftLimit, now: number) {
   if (day.dayOfWeek > 5 || day.toString() > d.through) return;
   const name = d.report.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
   const id = createHash('sha256').update(JSON.stringify([series, d.offer, name, day.toString()])).digest('hex');
-  const book = seriesDir(series), dir = join(book, 'repeat-attempts'), path = join(dir, id);
+  const book = seriesDir(series), dir = join(book, repeatNames.attempts), path = join(dir, id);
   return { day: day.toString(), used: !!lstatSync(path, { throwIfNoEntry: false }), claim(rule: string) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     try { writeFileSync(path, JSON.stringify({ rule, at: new Date(now).toISOString() }), { mode: 0o600, flag: 'wx', flush: true }); }
