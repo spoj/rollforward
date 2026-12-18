@@ -1137,6 +1137,10 @@ test("a run leaves notes only at series level in its workspace, multiple open in
   scripts.push(secondInst);
   const { id: id2 } = await (await call('POST', `/api/series/${rec}`, { label: 'r2' })).json();
   await runs(id2, 1);
+  assert.match(noting.system!, /Before reusing work, check your copy against relevant series notes and earlier outcomes/);
+  assert.match(secondInst.system!, /rf comment \.\. TEXT.*rf outcome \.\.\/LABEL TEXT/);
+  assert.doesNotMatch(noting.prompt!, /Other open periods/);
+  assert.match(secondInst.prompt!, /Other open periods at start: \["r1"\]\./);
   assert.match(secondInst.prompt!, new RegExp(`Series notes: ${n}, from Demo Admin <admin@demo\\.test> at [^,]+, "Parse the bank file only once\\."\\. New log entries:`));
 
   const there = (await (await call('GET', `/api/instances/${fed}`)).json()).log;

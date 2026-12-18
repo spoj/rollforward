@@ -58,7 +58,7 @@ startWaking();
 after(() => (entra.close(), rmSync(tmp, { recursive: true, force: true })));
 
 test("a run's first message names its captured owner and selected offers, including website addresses", () => {
-  assert.match(message(oct, 1, oct.log, true), new RegExp(`^Instance 2026-10, run 1\\. Its series owner and captured execution person is .+ <${alice}>, who delegates no login to you\\. Approvals from an earlier authority epoch are history, not authorization for this owner\\. New log entries:`));
+  assert.match(message(oct, 1, oct.log, true), new RegExp(`^Instance 2026-10, run 1\\. Its series owner and captured execution person is .+ <${alice}>, who delegates no login to you\\. Approvals from an earlier authority epoch are history, not authorization for this owner\\. Other open periods at start: \\["2026-09"\\]\\. New log entries:`));
   seedCatalogSites({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } });
   saveLogin(alice, { id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '', offers: [{ id: 'm365:item:d1/i1', name: 'Folder LFM, Reports' }, { id: 'm365:mail:ann@demo.test', name: 'Mailbox' }] }, 'r');
   saveLogin(alice, { id: 'web:portal', kind: 'website', name: 'portal', since: '', offers: [{ id: 'web:portal', name: 'portal' }] }, '{}');
@@ -96,31 +96,15 @@ test("a run's first message announces wake-check capability only when autonomous
   }
 });
 
-test("the fix-notes pilot follows the captured series owner, only on the first message of recurring work", async () => {
-  const t = tree();
-  saveTree({ ...t, series: { ...t.series, once: { name: 'One-off fix', workspace: 'w', single: true } } });
-  mkdirSync(join(tmp, 'series', 'once'));
-  ownSeries('once', alice);
-  const lease = authority(oct), single = make('once', 'One-off fix');
-  const first = () => message(oct, 1, [], true, [], lease);
-  const { can } = await import('../src/auth.ts');
-  assert.equal(can({ email: alice, name: 'Alice', role: 'admin', groups: [] }, 'fix-notes'), false);
-  assert.doesNotMatch(first(), /Verified fixes/);
-  writeJson('capabilities.json', { 'fix-notes': [alice] });
+test("the opening message names other open periods, not the current, closing or closed ones", () => {
+  assert.match(message(sep, 1, [], true), /Other open periods at start: \["2026-10"\]\./);
+  assert.doesNotMatch(message(sep, 1, []), /Other open periods/);
+  oct.closing = true;
   try {
-    const text = first();
-    assert.match(text, /Verified fixes.*1 other period open.*rf comment \.\. TEXT.*rf outcome/);
-    assert.doesNotMatch(message(oct, 1, [], false, [], lease), /Verified fixes/);
-    assert.doesNotMatch(message(oct, 1, [], true, [], { ...lease, owner: 'bob@demo.test' }), /Verified fixes/);
-    assert.doesNotMatch(message(single, 1, [], true), /Verified fixes/);
-    sep.closing = true;
-    assert.match(first(), /Verified fixes.*0 other periods open/);
+    assert.doesNotMatch(message(sep, 2, [], true), /Other open periods/);
   } finally {
-    sep.closing = false;
-    writeJson('capabilities.json', {});
-    await single.close({ email: alice, name: 'Alice' });
+    oct.closing = false;
   }
-  assert.doesNotMatch(first(), /Verified fixes/);
 });
 
 test("a service prefix is lent at its private address in the run's first message, with no SDK environment", async () => {

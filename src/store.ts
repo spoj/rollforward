@@ -749,7 +749,7 @@ export function instancesBySeries(): (seriesId: string) => Instance[] {
 
 // The closed instances of its series before it, by label: the examples it rolls forward from.
 // Legacy abandoned instances are excluded from roll-forward examples.
-export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && !i.isLegacyAbandoned() && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
+export const closedBefore = (inst: Instance, periods = instances(inst.seriesId)) => periods.filter(i => i.doc.status === 'closed' && !i.isLegacyAbandoned() && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
 
 // A workspace's, a series' or an instance's name is a folder's in a run's view, which holds 255 bytes: one over 200 is refused, leaving
 // room for a number freeName() adds.
