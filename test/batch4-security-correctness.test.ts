@@ -263,7 +263,7 @@ test('Batch 4 (A1-3, A2-1, A2-2, A2-3, A2-4, A4-1): CSRF Origin/CLI token, fd-an
     const afterIdx = openInst.log.length;
     openInst.log.push({ seq: 500, at: new Date().toISOString(), by: alice, op: 'corrected', inst: closedInst.id, label: '2026-10' });
     assert.equal(logHeadSeq(openInst.log), afterIdx, 'logHeadSeq skips legacy non-monotonic corrected seq');
-    openInst.log.push({ seq: afterIdx + 2, at: new Date().toISOString(), by: alice, op: 'comment', thread: 'c10', text: 'Send final payment now', authorityOwner: alice, authorityEpoch: 1 });
+    openInst.log.push({ seq: afterIdx + 2, at: new Date().toISOString(), by: alice, op: 'comment', thread: 'c' + (afterIdx + 2), text: 'Send final payment now', authorityOwner: alice, authorityEpoch: 1 });
     const authCtx = instanceAuthorityContext(openInst, alice, { epoch: 1, uptoSeq: afterIdx + 2 });
     assert.ok(authCtx.ownerInstructions.some(t => t.includes('Send final payment now')), 'instanceAuthorityContext not blinded by legacy non-monotonic corrected entry');
 

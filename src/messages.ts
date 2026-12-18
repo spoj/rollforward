@@ -9,6 +9,7 @@ export type LogIndex = {
   byOp: Map<string, Entry[]>;
   runs: Map<unknown, Entry[]>;
   threads: Map<unknown, Entry[]>;
+  postsByThread: Map<unknown, Entry[]>;
   accepted: Map<string, number[]>;
   bySeq: Map<number, Entry>;
   memo: Map<string, unknown>;
@@ -21,7 +22,7 @@ export function logIndex(log: readonly Entry[]): LogIndex {
   const incremental = Boolean(was && was.n < log.length && was.first === log[0] && (was.n === 0 || was.last === log[was.n - 1]));
   const index: LogIndex = incremental
     ? was!.index
-    : { byOp: new Map(), runs: new Map(), threads: new Map(), accepted: new Map(), bySeq: new Map(), memo: new Map() };
+    : { byOp: new Map(), runs: new Map(), threads: new Map(), postsByThread: new Map(), accepted: new Map(), bySeq: new Map(), memo: new Map() };
   let clearMemo = false;
   for (let i = incremental ? was!.n : 0; i < log.length; i++) {
     const e = log[i];
@@ -29,6 +30,7 @@ export function logIndex(log: readonly Entry[]): LogIndex {
     if (e.op === 'run') { add(index.runs, e.run, e); clearMemo = true; }
     else if (e.op === 'done' || e.op === 'authority' || e.op === 'duplicate') clearMemo = true;
     add(index.threads, e.thread, e);
+    if (e.op === 'comment' && e.thread !== undefined) add(index.postsByThread, e.thread, e);
     if (e.op === 'close' && Array.isArray(e.accepted)) for (const id of e.accepted) add(index.accepted, String(id), e.seq);
     if (!index.bySeq.has(e.seq) || (e.op !== 'corrected' && e.op !== 'said')) index.bySeq.set(e.seq, e);
   }
@@ -62,8 +64,8 @@ function conflicts(a: Proof, b: Proof) {
 }
 
 // A later boundary retires every proposal, including those made before authority was stamped. It does not establish their old authority.
-export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.length): Proof & { stale: boolean; explicit: boolean } {
-  const ix = logIndex(log), lines = ix.byOp.get('authority');
+export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.length, ix = logIndex(log)): Proof & { stale: boolean; explicit: boolean } {
+  const lines = ix.byOp.get('authority');
   const run = e.by === 'agent' && e.ask && e.run !== undefined ? lastUpTo(ix.runs.get(e.run), e.seq - 1) : undefined;
   const lease = (run?.authority ?? {}) as Proof;
   const line = lastUpTo(lines, e.seq - 1);
@@ -88,8 +90,8 @@ function matchesCurrentMessage(e: Entry, proof: ReturnType<typeof messageAuthori
   return !proof.stale && !conflicts(proof, { owner: current.by || null, epoch: current.epoch, workspace: current.workspace });
 }
 
-export function currentMessage(log: readonly Entry[], e: Entry, current: Current, upto = log.length) {
-  return matchesCurrentMessage(e, messageAuthority(log, e, upto), current);
+export function currentMessage(log: readonly Entry[], e: Entry, current: Current, upto = log.length, ix?: LogIndex) {
+  return matchesCurrentMessage(e, messageAuthority(log, e, upto, ix), current);
 }
 
 // Shared by message admission, worker standing and the judge's historical scan. The latter already tracks

@@ -29,18 +29,23 @@ export type SignedProposal = {
   by: 'owner' | 'named'
   proposal: string
   note?: string
+  inReplyTo?: number // The proposal's parent, if it was posted as a reply.
 }
 export type DecisionRestriction = {
   on: number
   seq: number
   by: 'owner' | 'named'
   decision: 'reject' | 'dismiss' | 'retired' | 'revoked'
-  proposal?: string
   note?: string
 }
+export type OwnerReply = { seq: number; inReplyTo: number; text: string }
+export type AuthorityReferent = { seq: number; kind: 'question' | 'proposal' | 'legacy-ask' | 'comment'; inReplyTo?: number; text: string }
 export type AuthorityContext = {
   autonomous: boolean
   ownerInstructions: string[]
+  ownerReplies?: OwnerReply[]
+  // Quoted posts, addressed by seq; these never supply authority themselves.
+  contextOnly?: AuthorityReferent[]
   signedProposals: SignedProposal[]
   repeatApprovals?: readonly import('./repeat.ts').RepeatRule[]
   decisionRestrictions?: DecisionRestriction[]
@@ -51,7 +56,7 @@ export const MAX_AUTHORITY_JSON_BYTES = 8 * 1024
 export function evidence(a: AuthorityContext) {
   return {
     autonomous: a.autonomous,
-    instructions: a.ownerInstructions.length,
+    instructions: a.ownerInstructions.length + (a.ownerReplies?.length ?? 0),
     approvals: a.signedProposals.length,
     ...(a.repeatApprovals?.length && { repeats: a.repeatApprovals.length }),
     ...(a.decisionRestrictions?.length && { restrictions: a.decisionRestrictions.length }),
