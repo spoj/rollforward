@@ -1,6 +1,7 @@
 import { creationWeights, currentPolicy, initializePolicy, models, probabilities, publishPolicy, seriesRoute } from './routing.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { isUtf8 } from 'node:buffer';
 import { closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, read, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Dirent, type ReadStream } from 'node:fs';
 import { access, opendir, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -21,6 +22,7 @@ import { act, bypassing, canManage, canSee, canWork, changes, dropTornLine, ever
 import { checkTicks, connectService, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { parseRepeatChange, repeatSettings } from './repeat.ts';
+import { scanJsonDuplicateKeys } from './redact.ts';
 import { checkLogins } from './entra.ts';
 import { addInternalHost, answered as callsAnswered, byLogin, call, configureExecPolicy, connections, types as connectionTypes, disallowedView, drainVerdicts, except, intercepts, keyStatus, openrouterCreditError, patchDisallowed, refreshKeys, letIn, loginOf, removeConnection, setConnection, setDisallowed, setLetIn, upstreams } from './connections.ts';
 import { getExecPolicyScopes, reloadExecPolicyConfig } from './execpolicy.ts';
@@ -1780,10 +1782,13 @@ const guide = () => join(rfDir(), 'guide.pdf');
 // Each request's JSON body, as read, for the system's log.
 const bodies = new WeakMap<IncomingMessage, object>();
 const messageWrites = new WeakSet<IncomingMessage>();
-const json = async (req: IncomingMessage) => {
-  const text = (await body(req)).toString();
+const json = async (req: IncomingMessage, uniqueFields = false) => {
+  const bytes = await body(req);
+  if (uniqueFields && !isUtf8(bytes)) throw new HttpError(400, 'the body is UTF-8 JSON');
+  const text = bytes.toString();
   let parsed;
   try { parsed = JSON.parse(text || '{}'); } catch { throw new HttpError(400, 'the body is JSON'); }
+  if (uniqueFields && scanJsonDuplicateKeys(text)) throw new HttpError(400, 'give each message field only once');
   bodies.set(req, parsed);
   return parsed;
 };
@@ -1914,7 +1919,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     res.setHeader('cache-control', 'no-store');
     return send(res, 200, repeatSettings(id, person, change));
   }
-  const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req);
+  const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req, writing);
   if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
   if (writing) {
     recheckRequest(req);
@@ -1932,7 +1937,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     } else {
       payload.instance = id;
       delete payload.series;
-      if (action !== 'comment') Object.assign(payload, { id: payload.thread, how: action === 'signoff' ? 'approve' : action === 'withdraw' ? 'withdrawn' : 'reject' });
+      if (action !== 'comment') {
+        const how = action === 'signoff' ? 'approve' : action === 'withdraw' ? 'withdrawn' : 'reject';
+        if ((action === 'signoff' || action === 'reject') && ((payload.id !== undefined && payload.id !== payload.thread)
+          || (payload.how !== undefined && payload.how !== how))) throw new HttpError(400, 'give one proposal and decision');
+        Object.assign(payload, { id: payload.thread, how });
+      }
     }
   }
   if (writing) {
@@ -2037,6 +2047,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           throw new HttpError(403, 'a run withdraws its own asks; people approve or reject');
         }
         action = how === 'approve' ? 'signoff' : how === 'withdrawn' ? 'withdraw' : how === 'dismiss' ? 'dismiss' : 'reject';
+        if ((action === 'signoff' || action === 'reject') && payload.thread !== undefined && payload.thread !== other)
+          throw new HttpError(400, 'give one proposal and decision');
         payload.thread = other;
       } else {
         if (other[0] === 'n') throw new HttpError(400, 'series notes are a chronological log and cannot be settled');
@@ -2051,6 +2063,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         throw new HttpError(400, 'a series comment is not an ask, proposal, or reply on an item');
       action = kind === 'series' ? 'notes' : 'comment';
     }
+  }
+  if (action === 'signoff' || action === 'reject') {
+    if (payload.text !== undefined && (typeof payload.text !== 'string' || !payload.text.isWellFormed()))
+      throw new HttpError(400, 'text must be a string');
+    if (payload.quiet !== undefined && typeof payload.quiet !== 'boolean') throw new HttpError(400, 'quiet must be a boolean');
+    if (payload.approved !== undefined && typeof payload.approved !== 'boolean') throw new HttpError(400, 'approved must be a boolean');
   }
   const t = req.method === 'GET' ? treeView() : tree(), by = me.email;
   const about = t.series[kind === 'instances' ? instance(id).seriesId : kind === 'series' ? id : ''];
