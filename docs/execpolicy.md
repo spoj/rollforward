@@ -139,4 +139,12 @@ Structured `--scope` / `execpolicy` scopes are no longer accepted on new proposa
 
 ## Browser sessions
 
+Browser protection has its own rollout. It requires **both** an explicit `rf can browser-guard` grant to the series owner (even an admin) and a catalogue site in the server's `RF_BROWSER_GUARD` JSON object. A login alias doesn't select a different policy; this doesn't grant credentials or change website access. Without the variable, protection is off. Invalid configuration refuses website opens rather than silently dropping protection.
+
+```json
+{"portal":{"mode":"observe","reads":["https://portal.example/assets/common.css"]}}
+```
+
+Use `observe` for non-blocking trials or `enforce` after verification. Optional `reads` are a deployment assertion: the exact HTTPS GET can never change business state, whatever the page, headers or credentials. Use only for reviewed static resources. No query, body, override, prefix matching or URL verdict cache. Don't include a whole site, logout, tracking pixel or links with side effects. Omit the list if unsure.
+
 Browser sessions (`rollforward-browser`) carry no inline policy hook. Policy evaluation (`judgeBrowserSession`) runs on the RollForward host after session drain/publish (observe-only), never mutating `http.jsonl`. Every evaluated browser write runs Stage 1 + Stage 1.5, records `projHash` in `<id>.policy.json`, and for entries produced by the current hardened redactor/extractor (`redactV >= REDACT_V && extractorV >= EXTRACTOR_V`; legacy pre-v2 entries stay local Stage-1-only without external dispatch) checks `lookupFastPath` first on `write_escalate` (and falls back to per-session `${activeModel}\0${projHash}` dedup strictly when `isVerdictReuseEligible(safe)` holds and `verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5`), feeds live Stage-2 verdicts into `recordFastPathVerdict` attributed to the model captured at dispatch (skipping cache writes if config reloaded to a different model mid-call), passes scrubbed `task` and run-bounded owner-only `authority` context to Stage 2 (`MAX_STAGE2_JUDGMENTS_PER_SESSION = 32`), flags only Stage-1 `deny` or Stage-2 `deny` in `sidecar.flagged`, and batches billable Stage-2 costs onto the run in `.rf/costs.jsonl`.
