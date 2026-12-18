@@ -3734,6 +3734,16 @@ async function onAct(act, el) {
       ui.site = site;
       ui.drive = `${id}/${site}`;
       ui.driveSid = sid ?? null;
+      renderPlayer(); renderBar();
+      // One confirmation, not a reusable URL permission. Only tell the frame
+      // created by this click, never a replacement frame after a redraw.
+      const frame = sid && $('#player iframe');
+      if (frame) frame.addEventListener('load', () => {
+        if (frame !== $('#player iframe') || ui.driveSid !== sid || ui.drive !== `${id}/${site}` ||
+            data?.run?.browserIds?.[site] !== sid || !data?.run?.yours.includes(site) || !works()) return;
+        frame.contentWindow?.postMessage({ type: 'rf-manual-control', sid }, location.origin);
+      }, { once: true });
+      return;
     }
     renderPlayer(); renderBar();
   }

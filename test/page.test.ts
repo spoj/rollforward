@@ -1631,7 +1631,10 @@ test('guarded browser takeover asks first, never attaches to a replacement from 
   await page.route(viewPath, r => {
     const u = new URL(r.request().url());
     if (u.searchParams.has('drive')) driveViews.push(u.search);
-    return r.fulfill({ contentType: 'text/html', body: 'local browser fixture' });
+    return r.fulfill({ contentType: 'text/html', body: `<body><script>
+      addEventListener('message', e => { if (e.source === parent && e.origin === location.origin)
+        document.body.dataset.confirmed = JSON.stringify(e.data); });
+    </script></body>` });
   });
   await page.route(closePath, r => {
     closed.push(new URL(r.request().url()).search);
@@ -1660,6 +1663,9 @@ test('guarded browser takeover asks first, never attaches to a replacement from 
   const frame = player.locator('iframe');
   await frame.waitFor();
   assert.equal(await frame.getAttribute('src'), `/runs/${inst}/bank/view?drive&sid=guard-two&manual=1`);
+  const body = player.frameLocator('iframe').locator('body[data-confirmed]');
+  await body.waitFor({ state: 'attached' });
+  assert.deepEqual(JSON.parse((await body.getAttribute('data-confirmed'))!), { type: 'rf-manual-control', sid: 'guard-two' });
   assert.match(await player.innerText(), /Manual control.*business checks off/);
   await frame.evaluate(el => { el.dataset.kept = 'yes'; });
   manual = true;
