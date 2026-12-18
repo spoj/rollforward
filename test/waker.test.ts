@@ -114,7 +114,7 @@ test("a service prefix is lent at its private address in the run's first message
   saveLogin(alice, { ...loginOf(c), since: '' } as never);
   ownSeries('s5', alice, ['drop:AP/'], true);
   const inst = createInstance('s5', 'Service', alice);
-  assert.match(message(inst, 1, inst.log, true), /who delegates drop:AP\/ \(AP\/ at https:\/\/drop\.rf\.internal\/\) to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. Unticked approved websites in this workspace: portal \(names only; ask them to tick what you need\)\. New log entries:/);
+  assert.match(message(inst, 1, inst.log, true), /who delegates drop:AP\/ \(AP\/ at https:\/\/drop\.rf\.internal\/\) to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. Unticked approved websites in this workspace: portal \(names only; ask them to tick what you need\)\. Other open periods at start: \["2026-10"\]\. New log entries:/);
   assert.deepEqual(view(inst).env, {});
   signOut(alice, 'drop');
   removeConnection('drop');
