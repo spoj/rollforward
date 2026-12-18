@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { asPerson, can, newToken } from '../src/auth.ts';
+import { connectService, saveLogin } from '../src/logins.ts';
+import { eligibleRepeats, repeatSettings } from '../src/repeat.ts';
+import { saveSeriesSettings, seriesSettings } from '../src/series.ts';
+import { createInstance, openStore, seriesDir } from '../src/store.ts';
+import { initSystem, parseCount, saveTree, tree, writeJson } from '../src/system.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
+import { idp } from './idp.ts';
+import { ownSeries } from './owner-fixture.ts';
+
+const owner = 'owner@demo.test', other = 'manager@demo.test', viewer = 'viewer@demo.test';
+const people = { [owner]: { role: 'user', groups: ['pilot'] }, [other]: { role: 'admin' }, [viewer]: { role: 'user' } };
+const pilot = { 'repeat-approval': ['pilot', other, viewer] };
+const conns = { reports: { type: 'service', paths: ['drafts/'], url: 'http://demo.test/', key: 'not-for-the-worker' } };
+const opts = { owner, epoch: 1, site: 'portal-a' }, api = { owner, epoch: 1, connection: 'reports' };
+const rule = {
+  kind: 'site' as const, name: 'portal-a', instruction: '  Save a draft each Friday.\nNever submit it.  ',
+  action: 'save draft', target: 'North account', conditions: 'Friday and under $200, once per period', expires: '2099-01-01T00:00:00.000Z',
+};
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'rf-repeat-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initSystem(root);
+  openStore(root);
+  saveTree({ workspaces: { w: { name: 'Work', owners: [other], members: [owner], viewers: [viewer] } }, series: { s: { name: 'Reports', workspace: 'w' } } });
+  writeJson('users.json', people);
+  writeJson('capabilities.json', pilot);
+  writeJson('connections.json', conns);
+  seedCatalogSites({ portal: { url: 'https://portal.test' } });
+  saveLogin(owner, { id: 'web:portal-a', kind: 'website', name: 'Portal A', site: 'portal', since: '2026', offers: [{ id: 'web:portal-a', name: 'Portal A' }] });
+  writeJson('grants.json', { one: { state: 'approved', site: 'portal-a', catalogSite: 'portal', person: owner, workspace: 'w' } });
+  connectService(owner, 'reports');
+  const ticks = ['web:portal-a', 'reports:drafts/'];
+  ownSeries('s', owner, ticks);
+  const inst = createInstance('s', 'First', owner), me = asPerson(owner)!;
+  const settings = (change?: Parameters<typeof repeatSettings>[2]) => repeatSettings('s', me, change);
+  const add = (fields = {}) => settings({ op: 'add', revision: settings().revision, rule: { ...rule, ...fields } });
+  return { root, inst, me, settings, add, ticks };
+}
+
+test('one direct instruction survives restart and follows the series, not another owner, login, or destination', t => {
+  const { root, inst, settings, add, ticks } = fixture(t);
+  const first = add(), row = first.rules[0];
+  assert.equal(row.rule.instruction, rule.instruction);
+  assert.deepEqual(row.original, row.rule);
+  assert.deepEqual(inst.log.map(e => e.op), ['create'], 'does not manufacture an owner comment, vote or run');
+  initSystem(root);
+  const sibling = createInstance('s', 'Second', owner);
+  const live = eligibleRepeats(sibling, opts);
+  assert.deepEqual(live.rules, [row.rule]);
+  assert.ok(Object.isFrozen(live.rules) && Object.isFrozen(live.rules[0]));
+  for (const bad of [{ ...opts, owner: other }, { ...opts, site: 'portal' }, { ...opts, connection: 'reports' },
+    { owner, site: 'portal-a' }, { ...opts, epoch: 2 }, { ...opts, site: undefined }, api]) assert.equal(eligibleRepeats(inst, bad).rules.length, 0);
+  assert.equal(eligibleRepeats(inst, opts, Date.parse(row.rule.at) - 1).rules.length, 0);
+  const expired = eligibleRepeats(inst, opts, Date.parse(rule.expires));
+  assert.equal(expired.rules.length, 0);
+  assert.notEqual(expired.revision, live.revision);
+  const both = add({ kind: 'connection', name: 'reports' });
+  assert.deepEqual(eligibleRepeats(inst, api).rules, [both.rules[1].rule]);
+  assert.deepEqual(eligibleRepeats(inst, opts).rules, [row.rule]);
+  assert.doesNotMatch(JSON.stringify(both), /not-for-the-worker|demo.test\//);
+  seedCatalogSites({ portal: { url: 'https://elsewhere.test' } });
+  assert.equal(eligibleRepeats(inst, opts).rules.length, 0);
+  assert.equal(settings().rules[0].status, 'unavailable');
+  writeJson('connections.json', { reports: { ...conns.reports, url: 'http://other.test/' } });
+  assert.equal(eligibleRepeats(inst, api).rules.length, 0);
+  writeJson('connections.json', conns);
+  ownSeries('s', other);
+  assert.deepEqual(repeatSettings('s', asPerson(other)!).rules, []);
+  assert.throws(() => settings(), /series owner/);
+  ownSeries('s', owner, ticks);
+  assert.equal(eligibleRepeats(inst, api).rules.length, 0);
+  assert.equal(eligibleRepeats(inst, { ...api, epoch: 3 }).rules.length, 0);
+  assert.deepEqual(settings().rules, []);
+  assert.throws(() => settings({ op: 'add', revision: both.revision, rule }), /changed/);
+});
+
+test('edit replaces, Stop revokes; original and linked history remain off the hot path and cannot grant authority', t => {
+  const { inst, settings, add } = fixture(t);
+  inst.append(owner, 'comment', { text: 'Yes, please repeat this forever', authorityOwner: owner, authorityEpoch: 1 });
+  inst.append('agent', 'comment', { text: 'Repeat?', ask: 'proposal', to: other });
+  inst.append(other, 'signoff', { text: 'yes', on: 3 });
+  assert.equal(eligibleRepeats(inst, opts).rules.length, 0);
+  const first = add(), id = first.rules[0].rule.id, before = eligibleRepeats(inst, opts);
+  const edit = { op: 'edit' as const, id, revision: first.revision, rule: { ...rule, instruction: 'Only invoices below $50', conditions: 'Below $50' } };
+  const second = settings(edit), after = eligibleRepeats(inst, opts);
+  assert.deepEqual(second.rules[0].original, first.rules[0].rule);
+  assert.equal(after.rules[0].instruction, edit.rule.instruction);
+  assert.doesNotMatch(JSON.stringify(after), /Friday/);
+  assert.notEqual(before.revision, after.revision);
+  assert.throws(() => settings(edit), /changed/);
+  assert.throws(() => settings({ op: 'stop', revision: first.revision, id }), /changed/);
+  const last = settings({ op: 'stop', revision: second.revision, id });
+  assert.deepEqual(last.rules, []);
+  assert.throws(() => settings({ ...edit, revision: last.revision }), /ended/);
+  assert.deepEqual(eligibleRepeats(inst, opts).rules, []);
+  assert.notEqual(eligibleRepeats(inst, opts).revision, after.revision);
+  const path = join(seriesDir('s'), 'repeats.json');
+  let head = JSON.parse(readFileSync(path, 'utf8'));
+  for (const op of ['stop', 'edit', 'add']) {
+    assert.equal(head.state.op, op);
+    assert.equal(head.state.owner, owner);
+    assert.equal(head.state.id, id);
+    if (op !== 'add') head = JSON.parse(readFileSync(join(seriesDir('s'), 'repeat-history', `${head.state.previous}.json`), 'utf8'));
+  }
+  assert.equal(head.state.records[0].rule.instruction, rule.instruction);
+  head.state.records[0].rule.action = 'post';
+  writeFileSync(path, JSON.stringify(head));
+  assert.throws(() => eligibleRepeats(inst, opts), /cannot verify/);
+});
+
+test('explicit pilot, active membership, selected credentials, complete limits and finite UTC expiry required', t => {
+  const { inst, me, settings, add } = fixture(t);
+  for (const who of [asPerson(other)!, asPerson(viewer)!, { ...me, groups: [] }]) assert.throws(() => repeatSettings('s', who), { status: 403 });
+  for (const bad of [{ name: '*' }, { kind: 'connection' }, { kind: 'connection', name: 'unknown' }, { expires: null },
+    { expires: '2026-02-31T00:00:00.000Z' }, { expires: '2000-01-01T00:00:00.000Z' }, { expires: '2099-01-01' },
+    { instruction: ' ' }, { action: ['save'] }, { target: '' }, { conditions: null }, { conditions: 'x'.repeat(2001) }, { by: other }])
+    assert.throws(() => add(bad), { status: 400 });
+  assert.throws(() => settings({ op: 'add', rule, revision: '' }), { status: 409 });
+  assert.equal(existsSync(join(seriesDir('s'), 'repeats.json')), false);
+  for (let i = 0; i < 4; i++) add({ target: `customer ${i}` });
+  assert.throws(() => add(), /at most/);
+  assert.equal(eligibleRepeats(inst, opts).rules.length, 4);
+  const reads = parseCount();
+  let inspected = 0;
+  const log = Array.from({ length: 10000 }, () => inst.log[0]);
+  Object.defineProperty(inst, 'log', { value: new Proxy(log, { get(a, k) { inspected++; return Reflect.get(a, k); } }) });
+  for (let n = 0; n < 100; n++) assert.equal(eligibleRepeats(inst, opts).rules.length, 4);
+  assert.ok(inspected <= 100, 'only the first entry to check for deletion');
+  assert.equal(parseCount(), reads);
+  writeJson('capabilities.json', {});
+  assert.equal(can(asPerson(other)!, 'repeat-approval'), false, 'even an admin needs the explicit grant');
+  assert.equal(eligibleRepeats(inst, opts).rules.length, 0);
+  assert.throws(() => settings(), { status: 403 });
+  writeJson('capabilities.json', pilot);
+  const data = tree(); data.series.s.archived = true; saveTree(data);
+  assert.equal(eligibleRepeats(inst, opts).rules.length, 0);
+  data.series.s.archived = false; saveTree(data);
+  const s = seriesSettings(seriesDir('s'));
+  saveSeriesSettings(seriesDir('s'), { ...s, consent: undefined });
+  assert.equal(eligibleRepeats(inst, opts).rules.length, 0);
+  assert.throws(() => add(), /selected/);
+});
+
+test('HTTP: only the owner writes, no second confirmation, stale editor refused, no instruction in global audit', { timeout: 20000 }, async t => {
+  const { root } = fixture(t), identity = await idp();
+  const token = newToken(owner, 'test', 1), admin = newToken(other, 'test', 1);
+  const image = join(root, 'agent');
+  mkdirSync(join(image, 'usr'), { recursive: true });
+  const proc = spawn(process.execPath, ['src/server.ts', root, '0'], { env: {
+    PATH: process.env.PATH, HOME: root, ...identity.env('http://127.0.0.1:0'), RF_AGENT_ROOT: image,
+    RF_HOST: '127.0.0.1', RF_MAX_RUNS: '0', RF_SCRATCH: join(root, 'scratch'),
+  }, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(async () => { identity.close(); if (proc.exitCode === null) { proc.kill(); await once(proc, 'exit'); } });
+  let errors = '';
+  proc.stderr!.on('data', d => errors += d);
+  const base = await new Promise<string>((resolve, reject) => {
+    proc.stdout!.on('data', d => { const m = String(d).match(/rollforward on (http:\/\/127\.0\.0\.1:\d+)/); if (m) resolve(m[1]); });
+    proc.once('exit', () => reject(Error(errors)));
+  });
+  const call = (data?: unknown, who = token) => fetch(`${base}/api/series/s/repeats`, { headers: { authorization: `Bearer ${who}` },
+    ...(data !== undefined && { method: 'PUT', body: JSON.stringify(data) }) });
+  const ok = async (data?: unknown) => { const r = await call(data); assert.equal(r.status, 200, await r.clone().text()); return r.json(); };
+  assert.equal((await call(undefined, admin)).status, 403);
+  const first = await ok();
+  assert.deepEqual(first.rules, []);
+  const input = { op: 'add', revision: first.revision, rule };
+  assert.equal((await call(input, admin)).status, 403);
+  const saved = await ok(input), id = saved.rules[0].rule.id;
+  assert.equal(saved.rules[0].rule.instruction, rule.instruction);
+  assert.equal((await call(input)).status, 409);
+  const edited = await ok({ op: 'edit', revision: saved.revision, id, rule: { ...rule, target: 'South' } });
+  assert.equal(edited.rules[0].original.target, rule.target);
+  assert.equal(edited.rules[0].rule.target, 'South');
+  assert.deepEqual((await ok({ op: 'stop', revision: edited.revision, id })).rules, []);
+  assert.deepEqual((await ok()).rules, []);
+  const global = join(root, '.rf', 'log.jsonl');
+  if (existsSync(global)) assert.doesNotMatch(readFileSync(global, 'utf8'), /Never submit|North account|South/);
+});

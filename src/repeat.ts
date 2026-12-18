@@ -1,0 +1,171 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { asPerson, can, type Me } from './auth.ts';
+import { logins, loginSiteId } from './logins.ts';
+import { seriesSettings, type Authority } from './series.ts';
+import { HttpError, seriesDir, type Instance } from './store.ts';
+import { canWork, deepFreeze, fileView, readView, replaceFile, touchView, treeView } from './system.ts';
+import { getCatalogSite } from './websites.ts';
+
+// Business authority, never a login or a grant. One owner-authored instruction and its limits, not an
+// interpretation of a conversation. All terms apply together; an edit replaces the entire instruction.
+type Destination = { kind: 'site' | 'connection'; name: string };
+type Terms = Destination & { instruction: string; action: string; target: string; conditions: string; expires: string };
+export type RepeatRule = Readonly<Terms & { id: string; at: string }>;
+type RecordOfRule = { original: RepeatRule; rule: RepeatRule; binding: string };
+type Scope = { series: string; workspace: string; owner: string; epoch: number };
+type State = Scope & {
+  version: 1; previous: string; nonce: string; op: 'add' | 'edit' | 'stop'; id: string; at: string; records: RecordOfRule[];
+};
+type Head = { revision: string; state: State };
+const MAX_RULES = 4;
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const exact = (o: unknown, keys: string[]) => !!o && typeof o === 'object' && !Array.isArray(o)
+  && Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
+const instant = (s: string) => typeof s === 'string' && s.length === 24 && Number.isFinite(Date.parse(s)) && new Date(s).toISOString() === s;
+const destination = (d: Destination) => (d.kind === 'site' || d.kind === 'connection') && typeof d.name === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/.test(d.name);
+const terms = ['instruction', 'action', 'target', 'conditions'] as const;
+function validate(rule: Terms, from: number) {
+  if (!destination(rule)) throw new HttpError(400, 'choose a website or API connection');
+  if (!instant(rule.expires) || Date.parse(rule.expires) <= from) throw new HttpError(400, 'choose a future expiry in UTC (ISO with milliseconds)');
+  if (!terms.every(k => typeof rule[k] === 'string' && rule[k].trim() && rule[k].isWellFormed() && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(rule[k])))
+    throw new HttpError(400, 'give the instruction, action, target and conditions in plain text');
+  if (terms.reduce((n, k) => n + rule[k].length, 0) > 2000) throw new HttpError(400, 'use at most 2,000 characters across the instruction and limits');
+}
+
+// Only the head grants authority. Archive its predecessor before publishing the next head by durable
+// rename. A crash can leave an extra copy, never a partly applied Stop. Neither file is mounted in runs.
+const pathOf = (sid: string) => join(seriesDir(sid), 'repeats.json');
+function readHead(sid: string): Head | undefined {
+  const path = pathOf(sid);
+  return fileView(path, () => {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return;
+    try {
+      if (!stat.isFile() || stat.size > 256 * 1024) throw Error();
+      const head: Head = JSON.parse(readFileSync(path, 'utf8')), s = head.state;
+      if (s.version !== 1 || s.series !== sid || head.revision !== digest(s) || !Array.isArray(s.records) || s.records.length > MAX_RULES) throw Error();
+      for (const { rule, original, binding } of s.records) {
+        if (!instant(rule.at) || !instant(original.at) || !rule.id || rule.id !== original.id || !binding) throw Error();
+        validate(rule, Date.parse(rule.at));
+        validate(original, Date.parse(original.at));
+      }
+      return head;
+    } catch { throw new HttpError(409, 'cannot verify the repeat approvals for this series'); }
+  }, 'series/*/repeats.json');
+}
+function save(state: State, old?: Head) {
+  const path = pathOf(state.series);
+  if (old) {
+    const dir = join(seriesDir(state.series), 'repeat-history');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    replaceFile(join(dir, `${old.revision}.json`), JSON.stringify(old), true);
+  }
+  try { replaceFile(path, JSON.stringify({ revision: digest(state), state }), true); }
+  finally { touchView(path); }
+}
+
+// Bind a handle to the signed-in account and catalog entry, and a connector to its actual configuration
+// and selected offers. Reusing a name or adding another mailbox must not broaden an old instruction.
+function destinations(owner: string, ticks: readonly string[], lease?: Authority) {
+  const mine = new Map(logins(owner).map(l => [l.id, l])), selected = new Set(ticks), captured = lease && new Set(lease.logins);
+  const conns = readView<Record<string, { type: string }>>('connections.json', {});
+  function binding(d: Destination) {
+    const { kind, name } = d;
+    if (kind === 'site') {
+      const login = mine.get(`web:${name}`);
+      if (!login || login.kind !== 'website' || !selected.has(login.id) || (captured && !captured.has(login.id)) || login.expired) return;
+      const catalog = loginSiteId(login), site = getCatalogSite(catalog);
+      if (site?.status === 'active') return digest([kind, name, login.since, catalog, site]);
+      return;
+    }
+    const c = conns[name];
+    if (!c || !['graph', 'databricks', 'service'].includes(c.type)) return;
+    const login = mine.get(c.type === 'graph' ? 'm365' : name);
+    if (!login || login.kind !== (c.type === 'graph' ? 'm365' : c.type) || login.expired) return;
+    const offers = login.offers.filter(o => selected.has(o.id)).map(o => o.id).sort();
+    if (offers.length && (!captured || offers.every(id => captured.has(id)))) return digest([kind, name, login.since, login.account, c, offers]);
+  }
+  // Only the owner form builds the picker. The dispatch path checks at most four named destinations.
+  const choices = () => [
+    ...Array.from(selected).filter(t => t.startsWith('web:')).map(t => ({ kind: 'site' as const, name: t.slice(4) })),
+    ...Object.keys(conns).map(name => ({ kind: 'connection' as const, name })),
+  ].filter(destination).flatMap(d => { const stamp = binding(d); return stamp ? [{ ...d, stamp }] : []; });
+  return { binding, choices };
+}
+
+function records(s: Scope, head?: Head) {
+  const old = head?.state;
+  return old && old.epoch === s.epoch && old.owner === s.owner && old.workspace === s.workspace ? old.records : [];
+}
+const same = (a: Destination, b: Destination) => a.kind === b.kind && a.name === b.name;
+const current = (r: RepeatRule, now: number) => Date.parse(r.at) <= now && now < Date.parse(r.expires);
+const empty = deepFreeze({ revision: '', rules: [] as readonly RepeatRule[] });
+type Eligible = { readonly revision: string; readonly rules: readonly RepeatRule[] };
+function applicable(inst: Instance, owner: string, epoch: number | undefined, now: number, dest?: Destination, lease?: Authority): Eligible {
+  if (!inst.seriesId || inst.id === 'try' || inst.hole || inst.closing || inst.doc.status !== 'open' || !Number.isSafeInteger(epoch)) return empty;
+  const series = inst.seriesId, t = treeView(), s = t.series[series], p = owner && asPerson(owner);
+  if (!s || s.archived || !p || !can(p, 'repeat-approval')) return empty;
+  const workspace = s.workspace, w = t.workspaces[workspace], settings = seriesSettings(seriesDir(series)), consent = settings.consent;
+  if (!w || w.archived || !canWork(p, w) || settings.owner !== owner || settings.epoch !== epoch || consent?.by !== owner
+    || consent.workspace !== workspace || lease && lease.workspace !== workspace) return empty;
+  const head = readHead(series), rows = records({ series, owner, workspace, epoch }, head);
+  if (!head || !rows.length) return empty;
+  const { binding } = destinations(owner, consent.logins, lease);
+  const rules = rows.filter(({ rule, binding: stamp }) => (!dest || same(rule, dest)) && current(rule, now)
+    && binding(rule) === stamp).map(r => r.rule);
+  return deepFreeze({ revision: digest([head.revision, dest, rules.map(r => r.id)]), rules });
+}
+
+// Compare revision again with a fresh time after any wait. A match is evidence, not a verdict:
+// the judge still checks the particular effect against every term; the caller checks lease and grants.
+export function eligibleRepeats(inst: Instance, opts: { owner: string; epoch?: number; site?: string; connection?: string }, now = Date.now()): Eligible {
+  if ((opts.site === undefined) === (opts.connection === undefined)) return empty;
+  const d: Destination = opts.site !== undefined ? { kind: 'site', name: opts.site } : { kind: 'connection', name: opts.connection! };
+  return destination(d) ? applicable(inst, opts.owner, opts.epoch, now, d) : empty;
+}
+export const workerRepeats = (inst: Instance, lease: Authority) => applicable(inst, lease.owner, lease.epoch, Date.now(), undefined, lease).rules;
+
+// Caller is a freshly authenticated person (including the request's group restrictions), never a run.
+// The owner must have seen this series, epoch, destination selection and previous revision. No awaits.
+export function repeatSettings(series: string, me: Me, change?: { op: 'add' | 'edit' | 'stop'; revision: string; id?: string; rule?: Terms }) {
+  const t = treeView(), s = t.series[series], w = s && t.workspaces[s.workspace];
+  if (!w || !canWork(me, w) || !can(me, 'repeat-approval')) throw new HttpError(403, 'repeat approvals require the explicit repeat-approval capability and workspace access');
+  const settings = seriesSettings(seriesDir(series)), { epoch, consent } = settings, owner = me.email, workspace = s.workspace;
+  if (settings.owner !== owner) throw new HttpError(403, 'only the series owner manages repeat approvals');
+  if (w.archived || s.archived) throw new HttpError(409, 'this series is archived');
+  const scope = { series, workspace, owner, epoch }, head = readHead(series), rows = records(scope, head);
+  const ticks = consent?.by === owner && consent.workspace === workspace ? consent.logins : [];
+  const choices = destinations(owner, ticks).choices(), now = Date.now();
+  const choice = (d: Destination) => choices.find(c => same(c, d));
+  const view = (snapshot?: Head) => ({
+    ...scope, revision: digest([scope, snapshot?.revision, choices]), choices: choices.map(({ kind, name }) => ({ kind, name })),
+    rules: records(scope, snapshot).map(({ rule, original, binding }) => ({ rule, original,
+      status: !current(rule, now) ? 'expired' : choice(rule)?.stamp === binding ? 'active' : 'unavailable' })),
+  });
+  const seen = view(head);
+  if (change === undefined) return seen;
+  const op = change?.op;
+  if (!['add', 'edit', 'stop'].includes(op) || !exact(change, ['op', 'revision', ...op === 'add' ? [] : ['id'], ...op === 'stop' ? [] : ['rule']]))
+    throw new HttpError(400, 'add, edit or stop a repeat approval');
+  if (change.revision !== seen.revision) throw new HttpError(409, 'repeat approvals or credentials changed; reopen and review them');
+  const before = op === 'add' ? undefined : rows.find(r => r.rule.id === change.id);
+  if (op !== 'add' && (!before || op === 'edit' && !current(before.rule, now))) throw new HttpError(409, 'this repeat approval has ended');
+  const id = before?.rule.id ?? randomUUID(), at = new Date(now).toISOString();
+  const next = rows.filter(r => r !== before && Date.parse(r.rule.expires) > now);
+  if (op !== 'stop') {
+    const input = change.rule;
+    if (!input || !exact(input, ['kind', 'name', ...terms, 'expires'])) throw new HttpError(400, 'give the destination, instruction, limits and expiry');
+    validate(input, now);
+    const binding = choice(input)?.stamp;
+    if (!binding) throw new HttpError(400, 'choose a current website or API connection selected for this series');
+    if (next.length >= MAX_RULES) throw new HttpError(409, `stop a rule first; at most ${MAX_RULES} repeat approvals per series`);
+    if (before?.binding === binding && same(before.rule, input) && before.rule.expires === input.expires
+      && terms.every(k => before.rule[k] === input[k])) return seen;
+    const rule = { ...input, id, at };
+    next.push({ rule, original: before?.original ?? rule, binding });
+  }
+  save({ ...scope, version: 1, op, id, at, nonce: randomUUID(), previous: head?.revision ?? '', records: next }, head);
+  return view(readHead(series));
+}
