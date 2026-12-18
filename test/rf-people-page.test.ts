@@ -205,6 +205,10 @@ test('R4-PEOPLE-04: Start series and close validates name first and promotes onl
       promoted = true;
       return r.fulfill({ status: 200, body: 'ok' });
     }
+    if (path === '/api/instances/ti1/close' && method === 'GET') return r.fulfill({ json: {
+      identity: { instance: 'ti1', label: 'Oct rec', series: 't1', seriesName: 'Oct rec', task: true, workspace: 'w1', workspaceName: 'Finance', owner: person, epoch: 1 },
+      schedules: [], requests: [], asks: [], scheduleRevision: 'ti1-schedules', endSchedules: false,
+    } });
     if (path === '/api/instances/ti1/close' && method === 'POST') {
       if (failClose) return r.fulfill({ status: 409, body: 'u2: no file upload/output.csv' });
       closed = true;
@@ -248,7 +252,7 @@ test('R4-PEOPLE-04: Start series and close validates name first and promotes onl
     assert.equal(closed, true);
     assert.equal(promoted, true);
     assert.deepEqual(calls, [
-      { method: 'POST', path: '/api/instances/ti1/close', body: null },
+      { method: 'POST', path: '/api/instances/ti1/close', body: { scheduleRevision: 'ti1-schedules' } },
       { method: 'POST', path: '/api/series/t1/promote', body: { name: 'Monthly rec' } },
     ]);
   } finally {
