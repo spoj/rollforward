@@ -33,6 +33,15 @@ async function fake(t: TestContext, replies: [number, string | object][] = []) {
   return { calls, run };
 }
 
+test('rf repeats reads current instructions and has no write form', async t => {
+  const { calls, run } = await fake(t, [[200, [{ action: 'save draft' }]]]);
+  const r = await run(['repeats']);
+  assert.equal(r.code, 0);
+  assert.deepEqual(JSON.parse(r.stdout), [{ action: 'save draft' }]);
+  assert.equal((await run(['repeats', 'add'])).code, 1);
+  assert.deepEqual(calls, [['GET', '/agent/repeats']]);
+});
+
 test('comment writes plain messages, questions and proposals to the same endpoint and rejects removed --scope', async t => {
   const { calls, run } = await fake(t, [[200, 'said c7'], [200, 'asked c8, under c7'], [200, 'proposed c9']]);
   assert.deepEqual(await run(['comment', '.', 'Updated', 'the inputs.']), { code: 0, stdout: 'said c7\n', stderr: '' });

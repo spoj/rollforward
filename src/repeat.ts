@@ -5,7 +5,7 @@ import { asPerson, can, type Me } from './auth.ts';
 import { logins, loginSiteId } from './logins.ts';
 import { seriesSettings, type Authority } from './series.ts';
 import { HttpError, seriesDir, type Instance } from './store.ts';
-import { canWork, deepFreeze, fileView, readView, replaceFile, touchView, treeView } from './system.ts';
+import { canWork, changes, deepFreeze, fileView, readView, replaceFile, touchView, treeView } from './system.ts';
 import { getCatalogSite } from './websites.ts';
 
 // Business authority, never a login or a grant. One owner-authored instruction and its limits, not an
@@ -167,5 +167,6 @@ export function repeatSettings(series: string, me: Me, change?: { op: 'add' | 'e
     next.push({ rule, original: before?.original ?? rule, binding });
   }
   save({ ...scope, version: 1, op, id, at, nonce: randomUUID(), previous: head?.revision ?? '', records: next }, head);
+  changes.emit('repeats', series);
   return view(readHead(series));
 }

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { asPerson, can, newToken } from '../src/auth.ts';
-import { connectService, saveLogin } from '../src/logins.ts';
+import { authority, connectService, saveLogin } from '../src/logins.ts';
 import { eligibleRepeats, repeatSettings } from '../src/repeat.ts';
 import { saveSeriesSettings, seriesSettings } from '../src/series.ts';
 import { createInstance, openStore, seriesDir } from '../src/store.ts';
@@ -147,6 +147,32 @@ test('explicit pilot, active membership, selected credentials, complete limits a
   saveSeriesSettings(seriesDir('s'), { ...s, consent: undefined });
   assert.equal(eligibleRepeats(inst, opts).rules.length, 0);
   assert.throws(() => add(), /selected/);
+});
+
+test('worker sees only current applicable terms; edit and Stop steer without granting a run any write access', async t => {
+  const { active, message } = await import('../src/waker.ts');
+  const { agentCall } = await import('../src/agent-api.ts');
+  const { inst, add, settings } = fixture(t), lease = authority(inst);
+  inst.append('server', 'run', { run: 1, runner: owner, authority: lease });
+  const saved = add(), id = saved.rules[0].rule.id, news: string[] = [];
+  const run = { inst, n: 1, authority: lease, run: { steer: async (text: string) => news.push(text) } };
+  const call = (method = 'GET') => agentCall(run, '/agent/repeats', method, async () => { throw Error('no body expected'); });
+  const opening = message(inst, 1, [], true, [], lease);
+  assert.ok(opening.includes(JSON.stringify(saved.rules[0].rule)));
+  assert.doesNotMatch(opening, /not-for-the-worker/);
+  assert.doesNotMatch(message(inst, 1, [], true, [], { ...lease, logins: [] }), /Never submit/);
+  assert.deepEqual((await call())?.data, [saved.rules[0].rule]);
+  assert.equal(await call('PUT'), null);
+  active.set(inst.id, run as unknown as import('../src/waker.ts').Active);
+  try {
+    const edit = settings({ op: 'edit', id, revision: saved.revision, rule: { ...rule, instruction: 'Draft only' } });
+    assert.deepEqual((await call())?.data, [edit.rules[0].rule]);
+    settings({ op: 'stop', id, revision: edit.revision });
+    assert.deepEqual((await call())?.data, []);
+    assert.equal(news.length, 2);
+    assert.ok(news.every(s => s.includes('rf repeats') && !s.includes('Draft only')));
+    assert.deepEqual(inst.log.map(e => e.op), ['create', 'run']);
+  } finally { active.delete(inst.id); }
 });
 
 test('HTTP: only the owner writes, no second confirmation, stale editor refused, no instruction in global audit', { timeout: 20000 }, async t => {
