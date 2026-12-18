@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { can } from '../src/auth.ts';
 import { checkAuthorityFormat } from '../src/authority-format.ts';
-import { commit, committed } from '../src/git.ts';
+import { cleanupStaleGitFiles, commit, committed } from '../src/git.ts';
 import { eventsFile } from '../src/message-store.ts';
 import { createInstance, instance, openStore } from '../src/store.ts';
 import { initSystem } from '../src/system.ts';
@@ -16,6 +18,7 @@ import { initSystem } from '../src/system.ts';
 const owner = { name: 'Alex', email: 'alex@example.test', role: 'admin' as const, groups: [] };
 const cap = 'defer-close-compaction';
 const script = join(import.meta.dirname, '..', 'scripts', 'compact.ts');
+const server = join(import.meta.dirname, '..', 'src', 'server.ts');
 const run = (args: string[], env = process.env) => spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 10_000, env });
 function fixture(t: { after: (f: () => void) => void }) {
   const root = mkdtempSync(join(tmpdir(), 'rf-compact-'));
@@ -92,10 +95,120 @@ test('startup and maintenance refuse the data root while an offline backup or re
   assert.equal(compact.status, 1);
   assert.match(compact.stderr, /data root is already in use/);
   for (const mode of [[], ['--verify-only']]) {
-    const boot = lease([join(import.meta.dirname, '..', 'src', 'server.ts'), root, '0', ...mode]);
+    const boot = lease([server, root, '0', ...mode]);
     assert.equal(boot.status, 1, boot.stderr);
     assert.match(boot.stderr, /data root is already in use/);
   }
+});
+
+test('first server start creates a missing data root privately even under umask 022', t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'rf-private-root-')), root = join(tmp, 'new', 'data');
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  // Boot the actual entry point, but intentionally stop at the missing sign-in config, before listening.
+  const boot = spawnSync('sh', ['-c', 'umask 022; exec "$@"', 'sh', process.execPath, server, root, '0'], {
+    encoding: 'utf8', timeout: 10_000, env: { PATH: process.env.PATH, RF_AGENT_ROOT: '/' },
+  });
+  assert.match(boot.stderr, /sign-in needs an app registered/);
+  assert.equal(statSync(root).mode & 0o777, 0o700);
+  assert.equal(statSync(join(root, '..')).mode & 0o777, 0o700);
+});
+
+test('startup Git recovery removes a stale staged ref lock and leaves the history usable', async t => {
+  const { inst } = fixture(t);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: inst.dir, encoding: 'utf8' }).trim();
+  const prior = await commit(inst.id, owner, 'Last run');
+  await committed(inst.id);
+  git('update-ref', 'refs/rf/staged', prior);
+  const ref = join(inst.dir, '.git', 'refs', 'rf', 'staged');
+  writeFileSync(ref + '.lock', prior + '\n');
+  cleanupStaleGitFiles(inst.dir);
+  assert.ok(!existsSync(ref));
+  assert.ok(!existsSync(ref + '.lock'));
+  assert.equal(git('rev-parse', 'HEAD'), prior);
+  await inst.close(owner, { deferCompaction: true });
+  assert.equal(inst.log.at(-1)?.commit, git('rev-parse', 'HEAD'));
+  assert.equal(git('rev-parse', 'HEAD^'), prior);
+});
+
+test('first deferred Close flushes earlier loose and packed Git objects off the event loop before sealing', async t => {
+  const { root, inst } = fixture(t);
+  const report = join(inst.dir, 'working', 'report.csv');
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: inst.dir, encoding: 'utf8' }).trim();
+  writeFileSync(report, 'baseline\n');
+  await commit(inst.id, owner, 'Older revision');
+  await committed(inst.id);
+  git('repack', '-ad');
+  const objects = join(inst.dir, '.git', 'objects'), packDir = join(objects, 'pack');
+  const oldPack = readdirSync(packDir).find(name => name.endsWith('.pack'))!;
+  assert.ok(oldPack);
+  git('config', 'fastimport.unpackLimit', '9999');
+  writeFileSync(report, 'final report, reused in the snapshot\n');
+  await delay(1100); // Cache this file's object hash, so fast-import need not write it again at Close.
+  const prior = await commit(inst.id, owner, 'Latest revision');
+  await committed(inst.id);
+  const oid = git('rev-parse', `${prior}:working/report.csv`), fanOut = join(objects, oid.slice(0, 2));
+  const loose = join(fanOut, oid.slice(2));
+  assert.ok(existsSync(loose));
+  assert.ok(readFileSync(join(inst.dir, '.git', 'rf-seen.json'), 'latin1').includes(oid));
+
+  const synced = new Set<string>(), entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const original = fs.open;
+  let failOnce = true;
+  const patched = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    const fd = await original(...args), sync = fd.sync.bind(fd);
+    fd.sync = async () => {
+      if (args[0] === loose && failOnce) {
+        failOnce = false;
+        entered.resolve();
+        await release.promise;
+        throw Object.assign(new Error('simulated loose-object sync failure'), { code: 'EIO' });
+      }
+      await sync();
+      synced.add(String(args[0]));
+    };
+    return fd;
+  });
+  syncBuiltinESMExports();
+  try {
+    const closing = inst.close(owner, { deferCompaction: true });
+    const flushed = await Promise.race([entered.promise.then(() => true), closing.then(() => false, () => false)]);
+    try {
+      assert.ok(flushed, 'Close must sync the reused loose blob even on first opt-in');
+      await delay(1); // Simulate the disk holding up a sync while another event-loop turn runs.
+      assert.equal(inst.doc.status, 'open');
+      assert.equal(inst.log.some(e => e.op === 'close'), false);
+    } finally { release.resolve(); }
+    await assert.rejects(closing, /simulated loose-object sync failure/);
+    assert.equal(git('rev-parse', 'HEAD'), prior);
+    assert.equal(inst.closing, false);
+    openStore(root);
+    assert.equal(instance(inst.id).doc.status, 'open');
+    await instance(inst.id).close(owner, { deferCompaction: true });
+    for (const path of [loose, fanOut, join(packDir, oldPack), join(packDir, oldPack.replace(/\.pack$/, '.idx')), packDir, objects]) {
+      assert.ok(synced.has(path), `synced ${path}`);
+    }
+    assert.equal(instance(inst.id).log.at(-1)?.commit, git('rev-parse', 'HEAD'));
+    assert.equal(git('rev-parse', 'HEAD^'), prior);
+    assert.equal(git('show', 'HEAD:working/report.csv'), 'final report, reused in the snapshot');
+    git('fsck', '--full', '--no-dangling');
+  } finally {
+    patched.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('deferred Close does not seal a snapshot from an external Git object store', async t => {
+  const { inst } = fixture(t);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: inst.dir, encoding: 'utf8' }).trim();
+  const prior = await commit(inst.id, owner, 'Last run');
+  await committed(inst.id);
+  const alternates = join(inst.dir, '.git', 'objects', 'info', 'alternates');
+  writeFileSync(alternates, '/external-objects\n');
+  await assert.rejects(inst.close(owner, { deferCompaction: true }), /self-contained instance Git object store/);
+  assert.equal(inst.doc.status, 'open');
+  assert.equal(inst.log.some(e => e.op === 'close'), false);
+  rmSync(alternates);
+  assert.equal(git('rev-parse', 'HEAD'), prior);
 });
 
 test('killing the offline command cannot unlock the root while its Git child still writes', async t => {
