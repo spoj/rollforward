@@ -291,7 +291,7 @@ const settleClose = (p: Promise<unknown>): Promise<{ ok: true } | { ok: false; e
 const runState = (inst: Instance, mine: Active | undefined, by: string) => {
   if (!mine) return null;
   const startedAt = inst.log.findLast(e => e.op === 'run' && e.run === mine.n)?.at;
-  const watch = mine.browsers?.watchable();
+  const watch = mine.browsers?.watchable(), guarded = mine.browsers?.guardedViews();
   return {
     n: mine.n,
     cost: +mine.cost.toFixed(6),
@@ -300,18 +300,19 @@ const runState = (inst: Instance, mine: Active | undefined, by: string) => {
     sent: mine.sent,
     browsers: [...(watch?.keys() ?? [])],
     browserIds: Object.fromEntries(watch ?? []),
+    ...(guarded && Object.keys(guarded).length > 0 && { browserGuard: guarded }),
     yours: mine.browsers?.yours(by) ?? [],
   };
 };
 
 // A run's browser on a website, for whoever sees its instance to watch, its viewers too, or for who works there to take control of,
 // as only its login's person may (browsers.ts): the run's browsers, and its session on the browser service.
-function watched(me: Me, id: string, site: string, how = 'watch'): { browsers: Browsers; id: string } {
-  const t = tree(), inst = instance(id), a = active.get(inst.id);
+function watched(me: Me, id: string, site: string, how = 'watch', sid?: string | null) {
+  const t = treeView(), inst = instance(id), a = active.get(inst.id);
   (how === 'watch' ? mustSee : mustWork)(me, t.workspaces[t.series[inst.seriesId].workspace]);
-  const b = a?.browsers?.watchable().get(site);
-  if (!b) throw new HttpError(404, `no browser of a run on ${site} for you to watch`);
-  return { browsers: a!.browsers!, id: b };
+  const b = a?.browsers?.view(site, sid);
+  if (!b) throw new HttpError(404, `no matching browser of a run on ${site}`);
+  return { browsers: a!.browsers!, inst, ...b };
 }
 
 // What waits in an open instance, which each listing and /api/status ask of every one: made again only once its log, its copy
@@ -3993,15 +3994,28 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       res.writeHead(200, { 'content-type': 'text/html' }).end(html);
     }
     else if (/^\/runs\/\w+\/[a-z0-9-]+\/view$/.test(url.pathname) && req.method === 'GET') {
-      const [, , id, site] = url.pathname.split('/'), html = await viewPage(watched(me, id, site).id);
-      res.writeHead(200, { 'content-type': 'text/html' }).end(html);
+      const [, , id, site] = url.pathname.split('/'), sid = url.searchParams.get('sid');
+      const b = watched(me, id, site, 'watch', sid);
+      if (b.guarded && url.searchParams.has('drive') && (!sid || url.searchParams.get('manual') !== '1'))
+        throw new HttpError(409, 'confirm manual control for this guarded browser from its instance page');
+      const html = await viewPage(b.id).catch(e => {
+        if (!b.guarded) throw e;
+        throw new HttpError(502, 'guarded browser view is unavailable');
+      });
+      if (b.guarded) watched(recheckRequest(req) ?? me, id, site, 'watch', b.id);
+      res.writeHead(200, { 'content-type': 'text/html', ...(b.guarded && { 'cache-control': 'no-store' }) }).end(html);
     }
     else if (/^\/runs\/\w+\/[a-z0-9-]+\/view\/activity$/.test(url.pathname) && req.method === 'GET') {
       const [, , id, site] = url.pathname.split('/');
       const num = (k: string) => { const v = url.searchParams.get(k); return v !== null ? Number(v) || 0 : undefined; };
       const httpAfter = num('httpAfter'), cdpAfter = num('cdpAfter');
       const query = (httpAfter !== undefined || cdpAfter !== undefined) ? { httpAfter, cdpAfter } : (num('after') ?? 0);
-      const data = await viewActivity(watched(me, id, site).id, query);
+      const b = watched(me, id, site, 'watch', url.searchParams.get('sid'));
+      const data = await viewActivity(b.id, query).catch(e => {
+        if (!b.guarded || (e instanceof HttpError && e.status === 404)) throw e;
+        throw new HttpError(502, 'guarded browser activity is unavailable');
+      });
+      if (b.guarded) watched(recheckRequest(req) ?? me, id, site, 'watch', b.id);
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(data));
     }
     else if (/^\/runs\/\w+\/[a-z0-9-]+\/close$/.test(url.pathname) && req.method === 'POST') {
@@ -4013,9 +4027,9 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
       if (owner !== me.email && !canManage(me, ws))
         throw new HttpError(403, `only ${owner ? `its series owner, ${owner}, ` : ''}the workspace's owners and admins stop its browser`);
       recheckRequest(req);
-      const a = active.get(inst.id);
-      if (!a?.browsers?.watchable().has(site)) throw new HttpError(404, `no browser of a run on ${site} to close`);
-      await a.browsers.close(site, { by: me.email });
+      const a = active.get(inst.id), sid = url.searchParams.get('sid'), b = a?.browsers?.view(site, sid);
+      if (!b || (b.guarded && !sid)) throw new HttpError(404, `no matching browser of a run on ${site} to close`);
+      await a!.browsers!.close(site, { by: me.email });
       send(res, 200, 'ok');
     }
     // Saved, a login may be kept alive, by those granted keepalive; or thrown away.
@@ -4065,9 +4079,9 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
 server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => socket.destroy());
   if (verifyOnly) return socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
-  const me = req.headers.origin === publicOrigin() ? session(req) : null, path = URL.parse(req.url!, 'http://x')?.pathname ?? '';
+  const me = req.headers.origin === publicOrigin() ? session(req) : null, url = URL.parse(req.url!, 'http://x'), path = url?.pathname ?? '';
   const signIn = /^\/signins\/(\w+)\/(view\/(?:watch|drive))$/.exec(path), probe = /^\/probes\/(\w+)\/(view\/(?:watch|drive))$/.exec(path), run = /^\/runs\/(\w+)\/([a-z0-9-]+)\/view\/(watch|drive)$/.exec(path);
-  let to;
+  let to, handoff: ReturnType<Browsers['beginManual']> | undefined;
   if (me && signIn && (isSignIn(me.email, signIn[1]) || can(me, 'vpn') && isVpnSignIn(me.email, signIn[1]))) {
     to = `/sessions/${signIn[1]}/${signIn[2]}`;
     const may = () => { const now = session(req); return !!now && (isSignIn(now.email, signIn[1]) || can(now, 'vpn') && isVpnSignIn(now.email, signIn[1])); };
@@ -4083,16 +4097,33 @@ server.on('upgrade', (req, socket, head) => {
     socket.on('close', () => changes.off('change', cut));
   }
   if (me && run) try {
-    const w = watched(me, run[1], run[2], run[3]);
-    to = `/sessions/${run[3] === 'drive' ? w.browsers.drive(run[2], me.email, socket) : w.id}/view/${run[3]}`;
-    // It lasts while they may watch: a change to the workspaces or people, such as their removal or disabling, cuts it once they may not.
-    const may = () => { const now = session(req); try { return !!now && !!watched(now, run[1], run[2], run[3]); } catch { return false; } };
-    const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
-    changes.on('change', cut);
-    socket.on('close', () => changes.off('change', cut));
+    const sid = url!.searchParams.get('sid'), how = run[3], w = watched(me, run[1], run[2], how, sid);
+    // It lasts while this authenticated person has access to this exact browser, not a later run's browser on the same site.
+    const may = () => {
+      const now = session(req);
+      try { return now?.email === me.email && watched(now, run[1], run[2], how, w.id).browsers === w.browsers; }
+      catch { return false; }
+    };
+    if (how === 'drive') {
+      if (w.guarded) {
+        if (!sid || url!.searchParams.get('manual') !== '1') throw new HttpError(404, 'no matching manual handoff');
+        handoff = w.browsers.beginManual(run[2], me.email, sid, socket, may, () => {
+          if (active.get(w.inst.id)?.browsers === w.browsers) kick(w.inst, true);
+        });
+      } else {
+        if (url!.searchParams.has('manual')) throw new HttpError(404, 'no matching manual handoff');
+        w.browsers.drive(run[2], me.email, socket);
+      }
+    }
+    to = `/sessions/${w.id}/view/${how}`;
+    if (!handoff) {
+      const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
+      changes.on('change', cut);
+      socket.on('close', () => changes.off('change', cut));
+    }
   } catch {}
   if (!to) return socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
-  passUpgrade(req, socket, head, to);
+  passUpgrade(req, socket, head, to, undefined, handoff);
 });
 // An update drains the server before it stops it (waker.ts drain()), heard before top-level awaits yield, as Node ends on a
 // SIGUSR2 it doesn't handle.

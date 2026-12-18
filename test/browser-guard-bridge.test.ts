@@ -1,0 +1,356 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { after, afterEach, beforeEach, mock, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { authority, saveLogin, secret } from '../src/logins.ts';
+import { startMessageStore } from '../src/message-store.ts';
+import { createInstance, openStore, type Entry } from '../src/store.ts';
+import { initSystem, readJson, readView, rfDir, saveTree, writeJson } from '../src/system.ts';
+import { seedCatalogSites } from './catalog-fixture.ts';
+import { ownSeries } from './owner-fixture.ts';
+
+type Guard = typeof import('../src/browser-guard.ts');
+type Mode = ReturnType<Guard['guardMode']>;
+const OPTIONS = { timeout: 10_000 };
+
+if (!process.execArgv.includes('--experimental-test-module-mocks')) {
+  test('RF guarded browser lifecycle (private browser service and polling stub)', { timeout: 60_000 }, () => {
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    execFileSync(process.execPath, ['--experimental-test-module-mocks', '--test', fileURLToPath(import.meta.url)], { env, stdio: 'inherit', timeout: 55_000 });
+  });
+} else {
+  const owner = 'owner@demo.test', catalog = 'accounts', site = 'vendor', login = `web:${site}`;
+  const baseSite = { url: 'https://erp.example.test/app', hosts: ['assets.example.test'], writeback: true };
+  const cookie = (value: string) => ({ cookies: [{ name: 'sid', value, domain: 'erp.example.test', path: '/', expires: -1, secure: true }], origins: [] });
+  const grants = { test: { workspace: 'w', person: owner, site, catalogSite: catalog, at: '', state: 'approved' } };
+  const remoteSecret = 'fake_upstream_private_value';
+  const log = [
+    { n: 1, rec: 'http', method: 'POST', url: 'https://erp.example.test/save', status: 0, dispatch: 'unknown' },
+    { n: 2, rec: 'http_end', ref: 1, status: 200, dispatch: 'dispatched', guard: { mode: 'enforce', result: 'manual', ms: 0 } },
+  ];
+  const remotes = new Set<string>(), stopped: string[] = [], opened: { id: string; path: string; body: any }[] = [], deleted: string[] = [];
+  const polls = new Map<string, Parameters<Guard['startGuard']>[0]>();
+  let rejectV5 = false, echo: 'missing' | 'wrong' | undefined, startFails = false, sealFails = false;
+  let startGate: PromiseWithResolvers<void> | undefined, sealGate: PromiseWithResolvers<void> | undefined;
+  let startSeen: PromiseWithResolvers<string>, sealSeen: PromiseWithResolvers<string>;
+  let root: string, serial = 0;
+
+  const service = createServer(async (req, res) => {
+    const { pathname } = new URL(req.url!, 'http://private.test'), [,, id, what, action] = pathname.split('/');
+    const send = (status: number, body: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+    if (pathname === '/capabilities') return send(200, { version: 'test', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true, guardV1: !rejectV5 });
+    if (pathname === '/sessions' && req.method === 'GET') return send(200, [...remotes].map(id => ({ id })));
+    if (req.method === 'POST' && ['/v5/sessions', '/v4/sessions', '/sessions'].includes(pathname)) {
+      const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
+      const id = `test-${++serial}`;
+      opened.push({ id, path: pathname, body });
+      if (pathname === '/v5/sessions' && rejectV5) return send(404, { error: remoteSecret });
+      remotes.add(id);
+      return send(201, { id, ...(body.guard && echo !== 'missing' && { guard: echo === 'wrong' ? { v: 1, mode: 'observe', state: remoteSecret } : body.guard }) });
+    }
+    if (!remotes.has(id)) return send(404, { error: 'no such session' });
+    if (what === 'guard' && action === 'start') {
+      startSeen.resolve(id);
+      await startGate?.promise;
+      return startFails ? send(500, { error: remoteSecret }) : send(200, { started: true });
+    }
+    if (what === 'seal') {
+      sealSeen.resolve(id);
+      await sealGate?.promise;
+      return sealFails ? send(502, { error: remoteSecret }) : send(200, { sealed: true, state: cookie(remoteSecret), logCursor: log.length, cdpCursor: 0, shotCursor: 0 });
+    }
+    if (what === 'log') return send(200, { entries: log, nextCursor: log.length });
+    if (req.method === 'DELETE' && pathname === `/sessions/${id}`) {
+      if (sealFails) return send(502, { error: remoteSecret });
+      remotes.delete(id);
+      deleted.push(id);
+      return send(200, { deleted: true, state: cookie(remoteSecret), log: [] });
+    }
+    return send(404, {});
+  });
+  service.listen(0, '127.0.0.1');
+  await once(service, 'listening');
+  Object.assign(process.env, {
+    RF_BROWSER_URL: `http://127.0.0.1:${(service.address() as { port: number }).port}`,
+    RF_BROWSER_KEY: 'bridge-test', RF_BROWSER_FINALIZE_ATTEMPTS: '1',
+  });
+  delete process.env.RF_TUNNEL_URL;
+  delete process.env.OPENROUTER_API_KEY;
+  delete process.env.RF_EXECPOLICY_DECIDE_MODEL;
+  const select = (forOwner: string, forCatalog: string): Mode => forOwner === owner && forCatalog === catalog
+    ? readView<{ mode?: Mode }>('test-guard.json', {}).mode : undefined;
+  mock.module(new URL('../src/browser-guard.ts', import.meta.url), { exports: {
+    guardMode: select,
+    startGuard: (opts: Parameters<Guard['startGuard']>[0]) => {
+      assert.equal(readJson<Record<string, { guard?: Mode }>>('browsers.json', {})[opts.sessionId].guard, opts.mode, 'journaled before poll');
+      assert.equal(opts.current(), true, 'eligible before navigation');
+      polls.set(opts.sessionId, opts);
+      return () => stopped.push(opts.sessionId);
+    },
+  } });
+  const { Browsers, drainBrowserJudgments, judgeBrowserSession, listBrowserAudits, probeCapabilities, readBrowserAudit, reap, resumePendingBrowserJudgments } = await import('../src/browsers.ts');
+  const all: InstanceType<typeof Browsers>[] = [];
+  const loginAs = (value: string, generation = 'first') => saveLogin(owner, { id: login, kind: 'website', site: catalog, name: 'Vendor', since: 'fixed', generation, offers: [{ id: login, name: 'Vendor' }] }, JSON.stringify(cookie(value)));
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'rf-browser-guard-bridge-'));
+    initSystem(root);
+    openStore(root);
+    saveTree({ workspaces: { w: { name: 'Work', owners: [owner], members: [] } }, series: { s: { name: 'Site work', workspace: 'w' } } });
+    writeJson('users.json', { [owner]: { role: 'user' } });
+    writeJson('grants.json', grants);
+    seedCatalogSites({ [catalog]: baseSite });
+    loginAs('seed');
+    writeJson('test-guard.json', { mode: 'enforce' });
+    polls.clear();
+    remotes.clear();
+    opened.length = deleted.length = stopped.length = 0;
+    rejectV5 = startFails = sealFails = false;
+    echo = undefined;
+    startSeen = Promise.withResolvers();
+    sealSeen = Promise.withResolvers();
+    startGate = sealGate = undefined;
+  });
+  function running(decide?: ConstructorParameters<typeof Browsers>[2]) {
+    const dir = join(root, 'series', 's');
+    mkdirSync(dir, { recursive: true });
+    startMessageStore(dir);
+    ownSeries('s', owner, [login]);
+    const inst = createInstance('s', 'Week', owner);
+    inst.append('server', 'run', { run: 1, runner: owner, authority: authority(inst) });
+    const b = new Browsers(inst, 1, decide);
+    all.push(b);
+    return b;
+  }
+  afterEach(async () => {
+    startGate?.resolve();
+    sealGate?.resolve();
+    sealFails = false;
+    await Promise.allSettled(all.splice(0).map(b => b.end()));
+    if (remotes.size) await (await reap()).closed;
+    rmSync(root, { recursive: true, force: true });
+  });
+  after(() => new Promise<void>(ok => service.close(() => ok())));
+
+  test('v5 registers and starts its poll before navigation and exposes no connection until start succeeds', OPTIONS, async () => {
+    assert.equal((await probeCapabilities()).guardV1, true);
+    const b = running();
+    startGate = Promise.withResolvers();
+    const first = b.browser(site);
+    const id = await startSeen.promise;
+    assert.deepEqual(opened.map(x => x.path), ['/v5/sessions']);
+    assert.deepEqual(opened[0].body.guard, { v: 1, mode: 'enforce' });
+    assert.equal(opened[0].body.site.siteName, catalog);
+    assert.equal(opened[0].body.auditV2.v, 2);
+    assert.equal(polls.get(id)?.site, site);
+    assert.equal(polls.get(id)?.catalogId, catalog);
+    assert.equal(b.watchable().size, 0);
+    assert.equal(b.view(site), undefined);
+    const pending = new PassThrough();
+    assert.equal(b.connected(site, id, pending), false);
+    const second = b.browser(site, pending);
+    startGate.resolve();
+    assert.deepEqual(await Promise.all([first, second]), [id, id]);
+    assert.deepEqual([...b.watchable()], [[site, id]]);
+    assert.deepEqual(b.guardedViews(), { [site]: { mode: 'enforce', manual: false } });
+    pending.destroy();
+  });
+
+  test('protected creation fails closed on an old service, unconfirmed guard or failed start', OPTIONS, async () => {
+    const b = running();
+    for (const variant of ['unsupported', 'missing', 'wrong', 'start-failure']) {
+      rejectV5 = variant === 'unsupported';
+      echo = variant === 'missing' || variant === 'wrong' ? variant : undefined;
+      startFails = variant === 'start-failure';
+      await assert.rejects(b.browser(site), err => err instanceof Error && !err.message.includes(remoteSecret) && /guard/i.test(err.message));
+      assert.equal(b.watchable().size, 0);
+      assert.equal(remotes.size, 0);
+      assert.equal(Object.keys(readJson('browsers.json', {})).length, 0);
+    }
+    assert.deepEqual(opened.map(x => x.path), Array(4).fill('/v5/sessions'));
+    assert.deepEqual(deleted, opened.slice(1).map(x => x.id));
+  });
+
+  test('a grant revoked during startup stops the poll and never exposes CDP or a view', OPTIONS, async () => {
+    const b = running();
+    startGate = Promise.withResolvers();
+    const first = assert.rejects(b.browser(site), /guarded session/);
+    const id = await startSeen.promise;
+    writeJson('grants.json', {});
+    assert.equal(polls.get(id)?.current(), false);
+    assert.equal(b.view(site), undefined);
+    assert.deepEqual(stopped, [id]);
+    startGate.resolve();
+    await first;
+    await b.end();
+    assert.deepEqual(deleted, [id]);
+    assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed');
+  });
+
+  test('request-time current check is bounded and rejects host policy changes without a tree event', OPTIONS, async () => {
+    const b = running();
+    let probes = 0;
+    const entries: Entry[] = [...b.inst.log, ...Array.from({ length: 8_000 }, (_, i) => ({ seq: i + 3, by: 'agent', op: 'call', at: '' }))];
+    const counted = new Proxy(entries, { get(target, key, rec) { if (typeof key === 'string' && /^\d+$/.test(key)) ++probes; return Reflect.get(target, key, rec); } });
+    Object.defineProperty(b.inst, 'log', { configurable: true, get: () => counted });
+    const id = (await b.browser(site))!;
+    const check = polls.get(id)!.current;
+    probes = 0;
+    for (let i = 0; i < 50; i++) assert.equal(check(), true);
+    assert.ok(probes < 500, `request-time checks read ${probes} log entries`);
+    const ws = readJson<any>('websites.json', {});
+    ws.sites[catalog].hosts = [];
+    writeFileSync(join(rfDir(), 'websites.json'), JSON.stringify(ws));
+    assert.equal(check(), false);
+    assert.equal(b.view(site), undefined);
+    delete (b.inst as any).log;
+    await b.end();
+    assert.deepEqual(deleted, [id]);
+  });
+
+  test('manual handoff fences old and new agent access; disconnect is terminal and audit reconciles before replacement', OPTIONS, async () => {
+    seedCatalogSites({ [catalog]: { ...baseSite, writeback: false } });
+    const b = running();
+    const id = (await b.browser(site))!;
+    const agent = new PassThrough(), driver = new PassThrough();
+    assert.equal(b.connected(site, id, agent), true);
+    assert.throws(() => b.drive(site, owner, driver), /no browser/);
+    assert.throws(() => b.beginManual(site, owner, 'stale', driver, () => true, () => {}), /no guarded browser/);
+    assert.throws(() => b.beginManual(site, 'other@demo.test', id, driver, () => true, () => {}), /no guarded browser/);
+    assert.throws(() => b.beginManual(site, owner, id, driver, () => false, () => {}), /no guarded browser/);
+    assert.equal(agent.destroyed, false, 'refusals must not take the browser over');
+    assert.equal(polls.get(id)?.current(), true);
+    const handoff = b.beginManual(site, owner, id, driver, () => true, () => {});
+    assert.equal(agent.destroyed, true, 'fenced before upgrade acknowledgement');
+    assert.deepEqual(stopped, [id]);
+    assert.equal(polls.get(id)?.current(), false);
+    assert.equal(b.view(site, id)?.id, id, 'watching still works');
+    assert.throws(() => b.connected(site, id, agent), /manual control/);
+    assert.throws(() => b.beginManual(site, owner, id, new PassThrough(), () => true, () => {}), /no guarded browser/);
+    await assert.rejects(b.browser(site), /manual control/);
+    await assert.rejects(b.download(site, 'file', {} as never), /manual control/);
+    await assert.rejects(b.expire(site), /manual control/);
+    assert.equal(b.inst.log.some(e => e.action === 'manual-drive'), false, 'not yet a successful upgrade');
+    handoff.onStatus(101);
+    assert.equal(b.inst.log.at(-1)?.action, 'manual-drive');
+    sealGate = Promise.withResolvers();
+    driver.destroy();
+    assert.equal(await sealSeen.promise, id);
+    assert.equal(handoff.signal.aborted, true);
+    await assert.rejects(b.browser(site), /still closing/);
+    assert.equal(opened.length, 1);
+    sealGate.resolve();
+    await wait(() => b.inst.log.some(e => e.action === 'manual-ended'));
+    assert.match(String(b.inst.log.find(e => e.action === 'manual-ended')?.text), /Check current website state/);
+    assert.deepEqual(stopped, [id]);
+    assert.deepEqual(deleted, [id]);
+    const next = (await b.browser(site))!;
+    assert.notEqual(next, id);
+    assert.equal(b.view(site, id), undefined);
+    assert.throws(() => b.beginManual(site, owner, id, new PassThrough(), () => true, () => {}), /no guarded browser/);
+    assert.equal(polls.get(next)?.current(), true);
+    const audit = readBrowserAudit(b.inst, id);
+    assert.equal(audit.manifest.guard, 'enforce');
+    assert.equal(audit.http[0].dispatch, 'dispatched');
+    assert.equal(audit.http[0].guard.result, 'manual');
+    assert.doesNotMatch(JSON.stringify([audit, b.inst.log]), new RegExp(remoteSecret));
+    assert.equal(audit.policy, undefined);
+  });
+
+  test('losing guard eligibility during manual control cuts the socket, stops writeback and cannot downgrade that run', OPTIONS, async () => {
+    const b = running();
+    const id = (await b.browser(site))!;
+    const driver = new PassThrough();
+    const handoff = b.beginManual(site, owner, id, driver, () => true, () => {});
+    handoff.onStatus(101);
+    writeJson('test-guard.json', {});
+    assert.equal(handoff.signal.aborted, true, 'monitor cuts manual upgrades without another request');
+    assert.equal(driver.destroyed, true);
+    await wait(() => b.inst.log.some(e => e.action === 'manual-ended'));
+    await assert.rejects(b.browser(site), /protection.*no longer available/);
+    assert.equal(opened.length, 1);
+    assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed');
+  });
+
+  test('a failed manual close stays fenced until remote recovery publishes the audit and discards returned login state', OPTIONS, async () => {
+    const b = running();
+    const id = (await b.browser(site))!;
+    const driver = new PassThrough();
+    b.beginManual(site, owner, id, driver, () => true, () => {}).onStatus(101);
+    sealFails = true;
+    await assert.rejects(b.close(site), e => e instanceof Error && /could not finish closing/.test(e.message) && !e.message.includes(remoteSecret));
+    assert.equal(driver.destroyed, true);
+    await assert.rejects(b.browser(site), /still closing/);
+    assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed');
+    sealFails = false;
+    await (await reap({ skipLive: true })).closed;
+    assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed', 'even a returned snapshot cannot replace the owner login after manual control');
+    assert.deepEqual(deleted, [id]);
+    assert.notEqual(await b.browser(site), id);
+    assert.equal(b.inst.log.filter(e => e.action === 'manual-ended').length, 1);
+  });
+
+  test('an observe session closes on superseded login even without an open socket or guard verdict', OPTIONS, async () => {
+    writeJson('test-guard.json', { mode: 'observe' });
+    const b = running();
+    const id = (await b.browser(site))!;
+    assert.deepEqual(opened[0].body.guard, { v: 1, mode: 'observe' });
+    loginAs('new', 'second');
+    assert.deepEqual(stopped, [id]);
+    assert.equal(polls.get(id)?.current(), false);
+    assert.equal(b.view(site), undefined);
+    await b.end();
+    assert.deepEqual(deleted, [id]);
+    assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'new');
+  });
+
+  test('guarded restart recovery retains evidence without running the old post-session judge', OPTIONS, async () => {
+    let decisions = 0;
+    const b = running(async () => { decisions++; return { verdict: 'allow' } as never; });
+    const id = (await b.browser(site))!;
+    b.cut();
+    await (await reap()).closed;
+    const [m] = listBrowserAudits(b.inst.id);
+    assert.equal(m.guard, 'enforce');
+    const marker = join(rfDir(), 'browser-manifests', b.inst.id, `${id}.policy.pending`);
+    assert.equal(existsSync(marker), false);
+    assert.equal(await judgeBrowserSession(b.inst, m, { decide: async () => { decisions++; throw Error('not used'); } }), undefined);
+    writeFileSync(marker, ''); // even a leftover marker must not run the old judge
+    resumePendingBrowserJudgments();
+    await drainBrowserJudgments(200);
+    assert.equal(existsSync(marker), false);
+    assert.equal(decisions, 0);
+    assert.equal(readBrowserAudit(b.inst, id).policy, undefined);
+    assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, remoteSecret, 'ordinary guarded sessions retain bounded login writeback');
+    assert.deepEqual(deleted, [id]);
+  });
+
+  test('v4 run browsers still use ordinary Take control without a guard or a terminal disconnect', OPTIONS, async () => {
+    writeJson('test-guard.json', {});
+    const b = running();
+    const id = (await b.browser(site))!;
+    assert.equal(opened[0].path, '/v4/sessions');
+    assert.equal(opened[0].body.guard, undefined);
+    assert.equal(polls.size, 0);
+    const driver = new PassThrough();
+    assert.equal(b.drive(site, owner, driver), id);
+    const gone = once(driver, 'close');
+    driver.destroy();
+    await gone;
+    assert.equal(await b.browser(site), id);
+  });
+}
+
+async function wait(ready: () => boolean) {
+  for (let i = 0; !ready(); i++) {
+    assert.ok(i < 200, 'browser did not finish closing');
+    await new Promise(ok => setTimeout(ok, 10));
+  }
+}
