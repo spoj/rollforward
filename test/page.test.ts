@@ -181,7 +181,7 @@ before(async () => {
   const port = (probe.address() as { port: number }).port;
   await new Promise(ok => probe.close(ok));
   entra = await idp();
-  Object.assign(env, entra.env(`http://127.0.0.1:${port}`), { RF_ADMINS: 'admin@demo.test', RF_DRAIN_MIN: '0.05', RF_MIN_FREE_GB: '0', RF_WAKE_TICK_MS: '200' });
+  Object.assign(env, entra.env(`http://127.0.0.1:${port}`), { RF_ADMINS: 'admin@demo.test', RF_DRAIN_MIN: '0.05', RF_MIN_FREE_GB: '0', RF_WAKE_TICK_MS: '200', RF_PERIOD_CLOSE_SERIES: 'a5c0ff5e1fee' });
   proc = spawn(process.execPath, [join(app, 'src', 'server.ts'), root, String(port)], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((ok, fail) => {
     proc.stdout!.on('data', d => String(d).includes('rollforward on') && ok(null));
@@ -393,6 +393,7 @@ test("Back to another instance closes a confirmation dialog without acting on ei
     await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
     await tab.click('#bar [data-act=close]');
     await tab.waitForSelector('#ask[open]');
+    assert.match(await tab.locator('#ask .close-asks').innerText(), /c2 — The pack is ready to send to the bank/);
     await tab.goBack();
     await tab.waitForSelector('#bar h1 .t:text-is("2026-10")');
     assert.equal(await tab.locator('#ask').evaluate((e: HTMLDialogElement) => e.open), false);
@@ -4696,15 +4697,15 @@ test('Close shows the instance schedules that will end, not the series schedule,
     return response.json();
   };
   try {
-    const { id: series } = await json(call('POST', '/api/series', { workspace: '1b3031035ff6', name: 'Close preview', logins: [], autonomous: false }));
-    const { id: inst } = await json(call('POST', `/api/series/${series}`, { label: 'Apr', quiet: true }));
+    const series = 'a5c0ff5e1fee', inst = 'a5c0ff5e1f02';
     await json(call('PUT', `/api/wakes/${inst}`, { at: '+3d', text: 'One-time check' }));
     await json(call('PUT', `/api/wakes/${inst}`, { at: '+3d', monthly: { kind: 'last' }, paused: true, text: '<b>Monthly check</b>' }));
     const keep = await json(call('PUT', `/api/wakes/${series}`, { at: '+3d', text: 'Keep series schedule' }));
+    await fireFixtureRequests(root, { closepreview: { target: inst, from: 'bob@demo.test', text: 'Pending check request' } });
     await tab.goto(`${origin}/#/${inst}`);
     await tab.click('#bar [data-act=close]');
     await tab.waitForSelector('#ask[open]');
-    assert.equal(await tab.locator('#ask .close-schedules').count(), 0, 'ungranted admin sees the old confirmation');
+    assert.match(await tab.locator('#ask .close-schedules').innerText(), /Monthly.*Rolls over/, 'ungranted admin sees the default outcome');
     await tab.click('#ask button:text-is("Cancel")');
     await json(call('PUT', '/capabilities', { cap: 'period-close', add: ['admin@demo.test'] }));
     await tab.click('#bar [data-act=close]');
@@ -4714,6 +4715,7 @@ test('Close shows the instance schedules that will end, not the series schedule,
     assert.match(wording, /Once .*One-time check/);
     assert.match(wording, /Monthly .*Paused — <b>Monthly check<\/b>/);
     assert.equal(await tab.locator('#ask .close-schedules b').count(), 0, 'schedule text is shown as text');
+    assert.match(await tab.locator('#ask .close-requests').innerText(), /Pending check request/);
     assert.doesNotMatch(wording, /Keep series schedule/);
 
     await json(call('PUT', `/api/wakes/${inst}`, { at: '+4d', text: 'Late schedule' }));
@@ -4725,8 +4727,10 @@ test('Close shows the instance schedules that will end, not the series schedule,
     await tab.click('#ask button:text-is("Close")');
     await tab.waitForSelector('#bar .state:text("Closed · read-only")');
     const rows = (await json(call('GET', '/api'))).flatMap(w => w.series);
-    assert.deepEqual(rows.find(s => s.id === series).wakes.map(k => k.id), [keep.id]);
-    assert.deepEqual(rows.find(s => s.id === series).instances.find(i => i.id === inst).wakes, []);
+    const row = rows.find(s => s.id === series);
+    assert.ok(row.wakes.some(k => k.id === keep.id));
+    assert.ok(!row.requests.some(r => r.id === 'closepreview'));
+    assert.deepEqual(row.instances.find(i => i.id === inst).wakes, []);
   } finally {
     await call('PUT', '/capabilities', { cap: 'period-close', remove: ['admin@demo.test'] });
     await tab.close();

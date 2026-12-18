@@ -1503,44 +1503,47 @@ export function cancelWake(id: string) {
   saveWakes(w);
 }
 
-// Every wake and request for these series and instances, as they close or are archived.
-export function cancelWakes(targets: string[], opts?: { preserveRollover?: boolean }) {
-  const w = wakes(), t = opts?.preserveRollover ? treeView() : undefined;
+// Every wake and request for these series and instances, as they are archived.
+export function cancelWakes(targets: string[]) {
+  const target = new Set(targets), w = wakes();
   let changed = false;
-  for (const [id, k] of Object.entries(w.pending)) {
-    if (!targets.includes(k.target)) continue;
-    if (opts?.preserveRollover && isRecurring(k) && k.rollover === true) {
-      const sid = t!.series[k.target] ? k.target : (() => { try { return instance(k.target).seriesId; } catch { return undefined; } })();
-      if (sid && t!.series[sid] && !t!.series[sid].single && !archived(t!, sid)) continue;
-    }
-    delete w.pending[id];
-    changed = true;
+  for (const [id, k] of Object.entries(w.pending)) if (target.has(k.target)) { delete w.pending[id]; changed = true; }
+  for (const [id, r] of Object.entries(w.requests)) {
+    if (target.has(r.series) || (r.target !== undefined && target.has(r.target))) { delete w.requests[id]; changed = true; }
   }
-  for (const [id, r] of Object.entries(w.requests)) if ([r.series, r.target].some(x => targets.includes(x!))) { delete w.requests[id]; changed = true; }
   if (changed) saveWakes(w);
 }
 
-// Run only after the durable close event. In the period-close pilot, never arm rollover: if cleanup is interrupted,
-// the terminal event still closes the instance on restart and recover() prunes its wakes without the rollover flag.
-// Otherwise keep the existing rollover behaviour for recurring wakes on a multi-instance series.
-export function onInstanceClosed(instId: string, endSchedules = false) {
-  if (endSchedules) return cancelWakes([instId]);
-  const w = wakes(), t = treeView(), inst = instance(instId), s = t.series[inst.seriesId];
-  const allowRollover = Boolean(s && !s.single && !archived(t, inst.seriesId));
+export const canRollAtClose = (k: Wake) => isRecurring(k) && (!k.inst || k.inst === k.target);
+
+type Rollover = ReadonlySet<string> | 'preserve' | 'arm' | null;
+function rolloverOf(inst: Instance, t: Tree, historical: 'preserve' | 'arm'): Rollover {
+  if (t.series[inst.seriesId]?.single || archived(t, inst.seriesId)) return null;
+  const recorded = inst.terminalEvent?.rolloverWakes;
+  return Array.isArray(recorded) ? new Set(recorded) : historical;
+}
+
+// Read the recorded decision, not today's grants. Only present wakes can be armed; never recreate an ended or moved one.
+function settleClosedWakes(closed: ReadonlyMap<string, Rollover>) {
+  if (!closed.size) return;
+  const w = wakes();
   let changed = false;
   for (const [id, k] of Object.entries(w.pending)) {
-    if (k.target !== instId) continue;
-    if (allowRollover && isRecurring(k) && (!k.inst || k.inst === instId)) {
-      if (!k.rollover || k.immediate) { k.rollover = true; delete k.immediate; changed = true; }
-    } else {
-      delete w.pending[id];
-      changed = true;
-    }
+    const disposition = closed.get(k.target);
+    if (disposition === undefined) continue;
+    const keep = disposition === 'preserve' ? isRecurring(k) && k.rollover === true
+      : (disposition === 'arm' || disposition?.has(id)) && canRollAtClose(k);
+    if (!keep) { delete w.pending[id]; changed = true; }
+    else if (k.rollover !== true) { k.rollover = true; delete k.immediate; changed = true; }
   }
   for (const [id, r] of Object.entries(w.requests)) {
-    if (r.target === instId) { delete w.requests[id]; changed = true; }
+    if (r.target !== undefined && closed.has(r.target)) { delete w.requests[id]; changed = true; }
   }
   if (changed) saveWakes(w);
+}
+
+export function onInstanceClosed(instId: string) {
+  settleClosedWakes(new Map([[instId, rolloverOf(instance(instId), treeView(), 'arm')]]));
 }
 
 // Archiving cancels any pending logged OOM retry wake with a targeted quiet interrupt so restore never revives it
@@ -2137,17 +2140,19 @@ export type ReapWait = Promise<unknown> | {
 
 export function recover(after?: ReapWait) {
   // A deletion a restart cut is done: what's left of its folder goes.
-  const t = treeView();
-  for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => i.hole)) inst.clear();
-  // Prune pending wakes targeting already-closed instances, preserving intentionally closed rollover wakes.
-  const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && i.doc.status === 'closed').map(i => i.id));
-  if (terminal.length) cancelWakes(terminal, { preserveRollover: true });
+  const t = treeView(), bySeries = instancesBySeries(), series = Object.keys(t.series), terminal = new Map<string, Rollover>();
+  for (const id of series) for (const inst of bySeries(id)) {
+    if (inst.hole) inst.clear();
+    else if (inst.doc.status === 'closed') terminal.set(inst.id, rolloverOf(inst, t, 'preserve'));
+  }
+  settleClosedWakes(terminal);
   const isHandle = Boolean(after && typeof after === 'object' && !('then' in after));
   const globalWait = (isHandle ? (after as { closed?: Promise<unknown> }).closed : after as Promise<unknown> | undefined)?.catch(() => {});
   const closedFor = isHandle ? (after as { closedFor?: (instId: string) => Promise<unknown> | undefined }).closedFor : undefined;
   const initialPending = isHandle ? (after as { pending?: ReadonlySet<string> }).pending : undefined;
   const pendingAudits = new Set<string>([...(initialPending ?? []), ...pendingBrowserAuditInsts()]);
-  for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => !i.hole)) {
+  for (const id of series) for (const inst of bySeries(id)) {
+    if (inst.hole) continue;
     cleanupStaleGitFiles(inst.dir);
     if (inst.doc.status !== 'open') continue;
     const run = inst.log.findLast(e => e.op === 'run' || e.op === 'done');
