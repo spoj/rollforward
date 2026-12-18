@@ -10,7 +10,8 @@ import { createInstance, instance, keep, openFile, openStore, safeName } from '.
 import { commit, forget } from '../src/git.ts';
 import { addNote, notes } from '../src/messages.ts';
 import { messagesFile } from '../src/message-store.ts';
-import { act, initSystem } from '../src/system.ts';
+import { act, initSystem, saveTree } from '../src/system.ts';
+import { ownSeries } from './owner-fixture.ts';
 
 const alex = { email: 'alex', name: 'Alex' };
 
@@ -337,6 +338,49 @@ test('a createInstance cut short leaves no instance behind, and openStore remove
   assert.equal(instance(hole.id).hole, true);
   assert.equal(instance(hole.id).dir, join(tmp, 'series', 'monthly', 'deleted', hole.id));
   rmSync(tmp, { recursive: true, force: true });
+});
+
+test('deleting a one-off task clears repeat data durably, including at recovery, without touching a continuing series', t => {
+  const root = mkdtempSync(join(tmpdir(), 'rf-repeat-delete-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initSystem(root);
+  openStore(root);
+  const task = 'Task', cut = 'Interrupted task', monthly = 'Monthly';
+  saveTree({ workspaces: { w: { name: 'Work', owners: ['alex@example.test'], members: [] } }, series: {
+    task: { name: task, workspace: 'w', single: true }, cut: { name: cut, workspace: 'w', single: true }, monthly: { name: monthly, workspace: 'w' },
+  } });
+  for (const sid of ['task', 'cut', 'monthly']) ownSeries(sid, 'alex@example.test', []);
+  const single = createInstance('task', task, 'alex@example.test'), interrupted = createInstance('cut', cut, 'alex@example.test');
+  const period = createInstance('monthly', 'March', 'alex@example.test');
+  createInstance('monthly', 'April', 'alex@example.test');
+  function seed(dir: string) {
+    const files = ['repeats.json', 'repeats.json.tmp', 'repeat-history/old.json', 'repeat-history/old.json.tmp', 'repeat-attempts/claim'].map(name => join(dir, name));
+    for (const folder of ['repeat-history', 'repeat-attempts']) mkdirSync(join(dir, folder));
+    for (const file of files) writeFileSync(file, 'synthetic repeat record');
+    return files;
+  }
+  const liveFiles = seed(single.series()), cutFiles = seed(interrupted.series()), seriesFiles = seed(period.series());
+  for (const inst of [single, interrupted, period]) inst.markDeleted('alex@example.test', { cost: 0, runs: [] });
+  const fsync = fs.fsyncSync;
+  let repeatRemovalSynced = false;
+  const sync = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    fsync(fd);
+    if (fs.readlinkSync(`/proc/self/fd/${fd}`) === single.series() && liveFiles.every(file => !existsSync(file))) repeatRemovalSynced = true;
+  });
+  syncBuiltinESMExports();
+  try { single.clear(); }
+  finally { sync.mock.restore(); syncBuiltinESMExports(); }
+  period.clear();
+  assert.ok(liveFiles.every(file => !existsSync(file)), 'completed task deletion removes all repeat paths');
+  assert.ok(repeatRemovalSynced, 'task deletion syncs the series directory after removing its repeat data');
+  assert.throws(() => openStore(root, undefined, true), /repeats\.json: deleted task repeat data not cleared/);
+  assert.ok(cutFiles.every(file => existsSync(file)), 'read-only verification does not perform cleanup');
+  openStore(root);
+  assert.ok(instance(interrupted.id).hole);
+  assert.ok(cutFiles.every(file => !existsSync(file)), 'recovery finishes task deletion after a durable tombstone');
+  for (const file of seriesFiles) assert.equal(readFileSync(file, 'utf8'), 'synthetic repeat record');
+  assert.doesNotThrow(() => openStore(root, undefined, true));
+  openStore(root);
 });
 
 test('screen put distinguishes a missing rev from a stale rev without leaking the current rev', () => {

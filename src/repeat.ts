@@ -8,7 +8,7 @@ import { loadExecPolicyConfig, resolveExecPolicyMode } from './execpolicy.ts';
 import { guardMode } from './guard-policy.ts';
 import { parseJsonSafe, scrubFreeTextSecretsDetailed } from './redact.ts';
 import { seriesSettings, type Authority } from './series.ts';
-import { HttpError, seriesDir, type Instance } from './store.ts';
+import { HttpError, repeatNames, seriesDir, type Instance } from './store.ts';
 import { canWork, changes, deepFreeze, fileView, readView, replaceFile, touchView, treeView } from './system.ts';
 import { logIndex } from './messages.ts';
 import { draftAttempt, draftMatches, draftTerms, mailOffer, type DraftLimit, type RepeatOperation } from './repeat-draft.ts';
@@ -54,7 +54,7 @@ const unsafeRules = new WeakSet<RepeatRule>();
 
 // Only the head grants authority. Archive its predecessor before publishing the next head by durable
 // rename. A crash can leave an extra copy, never a partly applied Stop. Neither file is mounted in runs.
-const pathOf = (sid: string) => join(seriesDir(sid), 'repeats.json');
+const pathOf = (sid: string) => join(seriesDir(sid), repeatNames.head);
 function readHead(sid: string): Head | undefined {
   const path = pathOf(sid);
   return fileView(path, () => {
@@ -78,7 +78,7 @@ function readHead(sid: string): Head | undefined {
 function save(state: State, old?: Head) {
   const path = pathOf(state.series);
   if (old) {
-    const dir = join(seriesDir(state.series), 'repeat-history');
+    const dir = join(seriesDir(state.series), repeatNames.history);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     replaceFile(join(dir, `${old.revision}.json`), JSON.stringify(old), true);
   }

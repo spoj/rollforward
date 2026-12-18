@@ -1924,6 +1924,8 @@ async function monitor(me: Me, req: IncomingMessage, res: ServerResponse, url: U
 
 async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: URL) {
   let [kind, id = '', action, other = '', ...rest] = url.pathname.split('/').slice(2).map(decodeURIComponent);
+  const confirmedClose = kind === 'instances' && action === 'close-confirmed';
+  if (confirmedClose && (other || rest.length)) throw new HttpError(404, 'not found');
   // A run reads and writes its own instance's screen and threads, commits its folder, sets wakes, corrects closed instances and leaves
   // notes in other open ones and on series in its own workspace, and finds what a folder it can read names; nothing else here.
   const run = me.run;
@@ -1956,7 +1958,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     res.setHeader('cache-control', 'no-store');
     return send(res, 200, repeatSettings(id, person, change));
   }
-  const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req, writing);
+  const payload = ['upload', 'attach', 'screen'].includes(action) ? {} : await json(req, writing || confirmedClose);
   if (run && running(run.token) !== run) throw new HttpError(409, 'its run has ended');
   if (writing) {
     recheckRequest(req);
@@ -3086,6 +3088,17 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   }
   if (action === 'screen') throw new HttpError(405, "GET, or PUT by the instance's own run");
   if (req.method !== 'POST') throw new HttpError(405, 'POST only');
+  if (action === 'close' || confirmedClose) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new HttpError(400, 'the body is a JSON object');
+    // A separate path makes an already-open confirmation fail on an older server instead of silently losing its revision check.
+    if (confirmedClose) {
+      if (typeof payload.scheduleRevision !== 'string' || !/^[a-f0-9]{64}$/.test(payload.scheduleRevision))
+        throw new HttpError(400, 'give the current Close plan revision');
+      action = 'close';
+    } else if (Object.hasOwn(payload, 'scheduleRevision')) {
+      throw new HttpError(400, 'reload the page to submit a confirmed Close');
+    }
+  }
   if (run && action === 'rename' && run.inst.id !== inst.id) throw new HttpError(403, 'a run can only rename its own instance');
   if (inst.doc.status === 'deleted') throw new HttpError(409, `${inst.label} was deleted: nothing is left of it but its place in its series`);
   if (action === 'delete') {
@@ -3455,9 +3468,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           if (active.has(inst.id)) throw new HttpError(409, 'wait for the run to end');
           if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
           const plan = closePlan(inst, now, liveWho, settings);
-          if (plan.requiresConfirmation && payload.scheduleRevision === undefined)
+          if (plan.requiresConfirmation && !confirmedClose)
             throw new HttpError(409, 'Review the effects of closing this instance in Close on the page before continuing.');
-          if (payload.scheduleRevision !== undefined && payload.scheduleRevision !== plan.scheduleRevision)
+          if (confirmedClose && payload.scheduleRevision !== plan.scheduleRevision)
             throw new HttpError(409, 'The instance or effects of closing have changed. Cancel and reopen Close to review them.');
           return { accepted: plan.asks.map(a => a.id), rolloverWakes: plan.schedules.filter(k => k.rollsOver).map(k => k.id) };
         };
