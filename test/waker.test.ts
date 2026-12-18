@@ -97,7 +97,11 @@ test("a run's first message announces wake-check capability only when autonomous
 });
 
 test("the fix-notes pilot follows the captured series owner, only on the first message of recurring work", async () => {
-  const lease = authority(oct), single = make('s4', 'one-off fix');
+  const t = tree();
+  saveTree({ ...t, series: { ...t.series, once: { name: 'One-off fix', workspace: 'w', single: true } } });
+  mkdirSync(join(tmp, 'series', 'once'));
+  ownSeries('once', alice);
+  const lease = authority(oct), single = make('once', 'One-off fix');
   const first = () => message(oct, 1, [], true, [], lease);
   const { can } = await import('../src/auth.ts');
   assert.equal(can({ email: alice, name: 'Alice', role: 'admin', groups: [] }, 'fix-notes'), false);
