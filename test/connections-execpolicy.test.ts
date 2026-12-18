@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { initSystem, saveTree, tree, viewStats, writeJson } from '../src/system.ts';
 import { reloadExecPolicyConfig } from '../src/execpolicy.ts';
 import { binds, decidable } from '../src/messages.ts';
-import { createInstance, openStore, type Instance } from '../src/store.ts';
+import { createInstance, openStore, type Entry, type Instance } from '../src/store.ts';
 import type { CallRun } from '../src/connections.ts';
 import { idp } from './idp.ts';
 import { ownSeries } from './owner-fixture.ts';
@@ -1418,7 +1418,9 @@ test('instanceAuthorityContext keeps all mandatory input, and historical reads d
   assert.deepEqual(first.ownerInstructions, ['Never Post', 'c4', 'c6', 'c8', 'c10', 'c12', 'c14']);
   assert.equal(first.incomplete, undefined);
   reads = 0;
-  log.push({ seq: 2001, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'p' }, { seq: 2002, at, by: ALICE, op: 'signoff', on: 2001, text: 'ok' });
+  const stamp = { authorityOwner: ALICE, authorityEpoch: 1 };
+  log.push({ seq: 2001, at, by: 'agent', op: 'comment', thread: 'c2001', ask: 'proposal', text: 'p', ...stamp },
+    { seq: 2002, at, by: ALICE, op: 'signoff', thread: 'c2001', on: 2001, text: 'ok', ...stamp });
   const next = instanceAuthorityContext(inst, ALICE, { autonomous: false });
   assert.deepEqual(next.signedProposals, [{ on: 2001, seq: 2002, by: 'owner', proposal: 'p', note: 'ok' }]);
   assert.ok(reads < 20, `read ${reads} entries for 2 new ones`);
@@ -1734,7 +1736,7 @@ test('authority keeps an intact 2299-character pair, holds omitted qualification
       { seq: 8, at, by: ALICE, op: 'signoff', on: 7, text: 'Yes.' + ' '.repeat(70_000) + 'Only after approval.' },
       // Owner comment containing plaintext password and cookie header must be scrubbed before Stage 2
       { seq: 9, at, by: ALICE, op: 'comment', text: 'Use password=sample-placeholder and Cookie: JSESSIONID=DemoOnly42' },
-    ],
+    ].map(e => ({ ...e, authorityOwner: ALICE, authorityEpoch: 1 })),
   } as unknown as Instance;
   const ctx = instanceAuthorityContext(inst, ALICE, { autonomous: false });
   assert.equal(ctx.incomplete, true);
@@ -1838,7 +1840,7 @@ test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified si
       { seq: 3, at, by: ALICE, op: 'signoff', on: 2, text: 'Approve publication. Use password=example only after finance approval.' },
       { seq: 4, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Send summary.' },
       { seq: 5, at, by: ALICE, op: 'signoff', on: 4, text: 'Approved for Q4 only.' },
-    ],
+    ].map(e => ({ ...e, authorityOwner: ALICE, authorityEpoch: 1 })),
   } as unknown as Instance;
   const ctx = instanceAuthorityContext(authInst, ALICE, { autonomous: false });
   assert.equal(JSON.stringify(ctx).includes('OwnerInstrLeak99'), false, 'labeled password in owner instruction scrubbed');
@@ -1912,7 +1914,7 @@ test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified si
           { seq: 7, at, by: ALICE, op: 'signoff', on: 6, text: 'Approved. -----BEGIN PRIVATE KEY-----\nMIIE_ONLY_AFTER_CFO' },
           { seq: 8, at, by: 'agent', op: 'comment', ask: 'proposal', text: 'Send receipt.' },
           { seq: 9, at, by: ALICE, op: 'signoff', on: 8, text: 'Approved for Q4.' },
-        ],
+        ].map(e => ({ ...e, authorityOwner: ALICE, authorityEpoch: 1 })),
       } as unknown as Instance;
       const r5Ctx = instanceAuthorityContext(r5AuthInst, ALICE, { autonomous: false });
       assert.equal(JSON.stringify(r5Ctx).includes('ArrOwnerPw99'), false);
@@ -1940,6 +1942,46 @@ test('Round 3 execpolicy hardening: labeled owner secret scrubbing, qualified si
     else process.env.RF_EXECPOLICY_MODE = prevMode;
     configureExecPolicy(reloadExecPolicyConfig());
   }
+});
+
+test('only a proven current decision can approve an exact proposal; legacy decisions stay history', () => {
+  const at = '2026-01-01T00:00:00.000Z';
+  for (const scenario of ['unstamped', 'unstamped after boundary', 'epoch only', 'owner only', 'copied', 'old epoch',
+    'malformed approval flag', 'current', 'current on legacy proposal']) {
+    const log = [{ seq: 1, at, op: 'create', by: ALICE }] as Entry[];
+    const epoch = scenario === 'unstamped after boundary' || scenario === 'old epoch' ? 2 : 1;
+    const stamp = { authorityOwner: ALICE, authorityEpoch: epoch };
+    if (epoch === 2) log.push({ seq: 2, at, op: 'authority', by: 'server', owner: ALICE, epoch });
+    const ask = { seq: log.length + 1, at, op: 'comment', by: 'agent', thread: 'c2',
+      ask: scenario === 'current on legacy proposal' ? true : 'proposal', text: 'Send the reviewed report.',
+      ...(scenario !== 'current on legacy proposal' && stamp) };
+    const decisionStamp = scenario.startsWith('unstamped') ? {}
+      : scenario === 'epoch only' ? { authorityEpoch: epoch }
+      : scenario === 'owner only' ? { authorityOwner: ALICE }
+      : scenario === 'old epoch' ? { ...stamp, authorityEpoch: 1 }
+      : stamp;
+    const signed = { seq: ask.seq + 1, at, op: 'signoff', by: ALICE, thread: ask.thread, on: ask.seq,
+      ...decisionStamp, ...(scenario === 'malformed approval flag' && { approved: 'false' }) };
+    log.push(ask, signed);
+    const inst = { seriesId: '', copied: scenario === 'copied' ? ask.seq : 0, log } as unknown as Instance;
+    const context = () => instanceAuthorityContext(inst, ALICE, { epoch, autonomous: false });
+    const approved = scenario === 'current' || scenario === 'current on legacy proposal';
+    assert.equal(context().signedProposals.length, approved ? 1 : 0, scenario);
+    assert.equal(context().incomplete, scenario === 'malformed approval flag' ? true : undefined, scenario);
+    assert.equal(log.at(-1), signed, 'historical decisions are not changed');
+  }
+
+  // A legacy restriction is not silently turned into approval or forgotten when its proposal can be found.
+  const log = [
+    { seq: 1, at, op: 'comment', by: 'agent', thread: 'c1', ask: true, text: 'Send June report?' },
+    { seq: 2, at, op: 'signoff', by: ALICE, thread: 'c1', on: 1, text: 'Do not send it outside the company.' },
+  ];
+  const { signedProposals, decisionRestrictions } = instanceAuthorityContext(
+    { log, copied: 0, seriesId: '' } as unknown as Instance, ALICE, { epoch: 1, autonomous: false },
+  );
+  assert.deepEqual(signedProposals, []);
+  assert.equal(decisionRestrictions?.[0]?.note, log[1].text);
+  assert.equal(decisionRestrictions?.[0]?.seq, 2);
 });
 
 test('instanceAuthorityContext retires acted-on signoffs after clean done, preserves standing directives past casual acks, and rejects unstamped pre-v0.7 entries at epoch > 1', () => {
