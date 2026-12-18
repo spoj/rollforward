@@ -1439,6 +1439,7 @@ function logText(e) {
       : e.action === 'refused' ? `Run ${e.run} goes on without ${esc(e.site)}<div class="d">${esc(e.why)}</div>`
       : e.action === 'allowed' ? `${w} let ${e.login ? `${person(e.login)}'s ` : ''}${esc(e.site)} reach ${esc(e.allowed.join(', '))}${Object.entries(e.why ?? {}).map(([h, y]) => `<div class="d">${esc(h)}: ${esc(y)}</div>`).join('')}`
       : e.action === 'drive' ? `${w} took control of run ${e.run}'s browser on ${esc(e.site)}`
+      : e.action === 'audit-gap' ? esc(e.text)
       : e.action === 'manual-drive' ? `${w} took manual control on ${esc(e.site)}; business checks paused for that browser`
       : e.action === 'manual-ended' ? `Manual browser on ${esc(e.site)} closed; check the website before retrying`
       : e.action === 'manual-cancelled' ? `Manual handoff on ${esc(e.site)} did not connect; its browser closed`
@@ -2377,9 +2378,16 @@ function browserAuditHtml(ba) {
   const filter = ba.filter ?? 'all';
   const tapSum = ba.cdpSummary ?? (ba.cdp ?? []).findLast(c => c?.rec === '_tap.summary');
   const filters = [['all', 'All'], ['key', 'Key'], ['writes', 'Writes'], ['blocked', 'Blocked / Errors'], ['shots', 'Shots'], ['cdp', 'CDP']];
+  const g = m.gaps ?? {};
+  const gaps = [g.ackGap && !g.remoteGone && 'could not collect the full audit',
+    g.spoolAnomalies && 'damaged local records', g.droppedGets && `${g.droppedGets} reads omitted`, g.refusedFull && `${g.refusedFull} refused requests omitted`,
+    g.droppedCdp && `${g.droppedCdp} CDP events omitted`, g.droppedShots && `${g.droppedShots} screenshots omitted`].filter(Boolean);
+  const incomplete = g.ackGap || gaps.length;
+  if (g.remoteGone) gaps.unshift('browser session unavailable at recovery');
   const mismatchMsg = [...(integ.tampered ?? []).map(f => `tampered ${f}`), ...(integ.missing ?? []).map(f => `missing ${f}`)].join(', ');
   return `<div class="ba-wrap"><div class="ba-meta">`
     + `<div class="ba-integ ${integ.ok ? 'ok' : 'bad'}">${integ.ok ? esc(`Host manifest verified (${integ.checked} files)`) : esc(`Integrity mismatch: ${mismatchMsg}`)}</div>`
+    + (gaps.length ? `<div class="ba-integ bad">${incomplete ? 'Audit incomplete' : 'Audit warning'}: ${esc(gaps.join(' · '))}. Check the website before retrying.</div>` : '')
     + `<div class="ba-links">${m.file ? `<a href="${fileUrl(m.file)}">Download HTTP log</a>` : ''}${m.cdpFile ? ` · <a href="${fileUrl(m.cdpFile)}">Download CDP log</a>` : ''}${m.guard ? ` · Browser guard: ${m.guard === 'enforce' ? 'protected' : 'observing'}` : ''}${ba.policy ? ` · Policy: ${esc(String(ba.policy.totalWrites))} writes (${esc(String(ba.policy.flagged?.length ?? 0))} flagged)` : ''}</div>`
     + `<div class="ba-bar"><span class="seg">${filters.map(([k, lbl]) => `<button class="${filter === k ? 'sel' : ''}" data-act="ba-filter" data-filter="${k}">${lbl}</button>`).join('')}</span><input type="text" id="ba-q" placeholder="Filter URL, action, method…" value="${esc(ba.q ?? '')}"></div>`
     + `</div><div class="ba-list" id="ba-list">${browserAuditRowsHtml(ba)}</div>`

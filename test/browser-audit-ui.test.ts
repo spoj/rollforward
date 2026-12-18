@@ -42,6 +42,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
       email: me,
       file: 'browser/run 1 erp.jsonl',
       cdpFile: 'browser/run 1 erp.cdp.jsonl',
+      gaps: { remoteGone: true, ackGap: 'remote_gone_before_drain', droppedShots: 2 },
     },
     policy: { mode: 'observe', totalWrites: 2, allow: 0, deny: 1, escalate: 1, flagged: [{ n: 2, op: 'POST', ruleId: 'write_duplicate_json_keys', action: 'deny' }] },
     integrity: { ok: true, checked: 3, tampered: [], missing: [] },
@@ -229,6 +230,7 @@ test('Browser Audit Timeline modal merges shots, HTTP writes, and CDP commands c
   await dialog.waitFor({ state: 'visible' });
   await page.locator('.ba-integ.ok').waitFor({ state: 'visible' });
   assert.match(await page.locator('.ba-integ.ok').textContent() ?? '', /Host manifest verified \(3 files\)/);
+  assert.match(await page.locator('.ba-meta').textContent() ?? '', /Audit incomplete.*browser session unavailable.*2 screenshots/i);
 
   // Chronological order: 10:00:01 HTTP GET (merged http_end error) -> 10:00:02 CDP -> 10:00:03 HTTP POST->DELETE -> 10:00:04 Shot 1 -> 10:00:04.2 Shot 2
   const kinds = await page.locator('#ba-list .ba-card').evaluateAll(els => els.map(e => e.getAttribute('data-kind')));

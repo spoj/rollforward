@@ -38,6 +38,8 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
   const remotes = new Set<string>(), stopped: string[] = [], opened: { id: string; path: string; body: any }[] = [], deleted: string[] = [];
   const polls = new Map<string, Parameters<Guard['startGuard']>[0]>();
   let rejectV5 = false, echo: 'missing' | 'wrong' | undefined, startFails = false, sealFails = false;
+  let drainFails = false, malformedPage = false;
+  const drains: number[] = [], deletes: string[] = [];
   let startGate: PromiseWithResolvers<void> | undefined, sealGate: PromiseWithResolvers<void> | undefined;
   let startSeen: PromiseWithResolvers<string>, sealSeen: PromiseWithResolvers<string>;
   let root: string, serial = 0;
@@ -66,12 +68,21 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
       await sealGate?.promise;
       return sealFails ? send(502, { error: remoteSecret }) : send(200, { sealed: true, state: cookie(remoteSecret), logCursor: log.length, cdpCursor: 0, shotCursor: 0 });
     }
-    if (what === 'log') return send(200, { entries: log, nextCursor: log.length });
+    const params = new URL(req.url!, 'http://private.test').searchParams;
+    if (what === 'shots') return send(200, { items: [], nextSeq: 0 });
+    if (what === 'log') {
+      const after = Number(params.get('after'));
+      drains.push(after);
+      if (malformedPage) return send(200, { entries: [{ method: 'POST' }], nextCursor: log.length });
+      return drainFails ? send(502, { error: remoteSecret }) : send(200, { entries: log.slice(after), nextCursor: log.length });
+    }
     if (req.method === 'DELETE' && pathname === `/sessions/${id}`) {
-      if (sealFails) return send(502, { error: remoteSecret });
+      deletes.push(req.url!);
       remotes.delete(id);
       deleted.push(id);
-      return send(200, { deleted: true, state: cookie(remoteSecret), log: [] });
+      // Plain DELETE on a guarded browser returns the whole reduced log, without numbers or attribution.
+      return send(200, params.get('sealed') === '1' ? { deleted: true }
+        : { state: cookie(remoteSecret), log: [{ method: log[0].method, url: log[0].url, status: 200 }] });
     }
     return send(404, {});
   });
@@ -112,7 +123,8 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     polls.clear();
     remotes.clear();
     opened.length = deleted.length = stopped.length = 0;
-    rejectV5 = startFails = sealFails = false;
+    rejectV5 = startFails = sealFails = drainFails = malformedPage = false;
+    drains.length = deletes.length = 0;
     echo = undefined;
     startSeen = Promise.withResolvers();
     sealSeen = Promise.withResolvers();
@@ -132,7 +144,7 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
   afterEach(async () => {
     startGate?.resolve();
     sealGate?.resolve();
-    sealFails = false;
+    sealFails = drainFails = malformedPage = false;
     await Promise.allSettled(all.splice(0).map(b => b.end()));
     if (remotes.size) await (await reap()).closed;
     rmSync(root, { recursive: true, force: true });
@@ -295,6 +307,67 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     assert.deepEqual(deleted, [id]);
     assert.notEqual(await b.browser(site), id);
     assert.equal(b.inst.log.filter(e => e.action === 'manual-ended').length, 1);
+  });
+
+  for (const failure of ['seal', 'drain', 'malformed numbered page']) test(`guarded ${failure} outage retains the numbered spool and retries without plain DELETE`, OPTIONS, async () => {
+    const b = running(), id = (await b.browser(site))!;
+    const dir = join(rfDir(), 'browser-spool', id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'http.jsonl'), JSON.stringify(log[0]) + '\n');
+    sealFails = failure === 'seal';
+    drainFails = failure === 'drain';
+    malformedPage = failure === 'malformed numbered page';
+    const closed = await Promise.allSettled([b.close(site)]);
+    const summary = b.inst.log.find(e => e.op === 'browser' && !e.action && e.sessionId === id);
+    assert.deepEqual({ deletes, requests: summary?.requests, writes: summary?.writes, closed: closed[0].status },
+      { deletes: [], requests: undefined, writes: undefined, closed: 'rejected' });
+    assert.equal(remotes.has(id), true);
+    assert.equal(readJson<any>('browsers.json', {})[id]?.phase, sealFails ? 'open' : 'sealed');
+    assert.equal(listBrowserAudits(b.inst.id).length, 0);
+    sealFails = drainFails = malformedPage = false;
+    await (await reap({ skipLive: true })).closed;
+    assert.equal(drains.at(-1), 1);
+    assert.deepEqual(deletes, [`/sessions/${id}?sealed=1`]);
+    assert.deepEqual(b.inst.log.filter(e => e.sessionId === id && !e.action).map(e => [e.requests, e.writes]), [[1, 1]]);
+    const audit = readBrowserAudit(b.inst, id);
+    assert.equal(audit.http[0].guard.result, 'manual');
+    assert.equal(audit.manifest.finalCursors.log, log.length);
+    assert.equal(audit.manifest.gaps.ackGap, undefined);
+    assert.equal(audit.integrity.ok, true);
+  });
+
+  test('remote loss before seal retains local evidence with an explicit audit gap and check-before-retry warning', OPTIONS, async () => {
+    const b = running(), id = (await b.browser(site))!;
+    const dir = join(rfDir(), 'browser-spool', id);
+    mkdirSync(dir, { recursive: true });
+    // Even a spool recovered from the former plain-DELETE fallback must not double-count an unnumbered copy.
+    writeFileSync(join(dir, 'http.jsonl'), JSON.stringify(log[0]) + '\n{"method":"POST"}\n');
+    remotes.delete(id);
+    await b.close(site);
+    const audit = readBrowserAudit(b.inst, id);
+    assert.equal(audit.integrity.ok, true);
+    assert.equal(audit.http.length, 1);
+    assert.equal(audit.manifest.gaps.remoteGone, true);
+    assert.equal(audit.manifest.gaps.spoolAnomalies, 1);
+    assert.equal(audit.manifest.gaps.ackGap, 'remote_gone_before_seal');
+    const { message } = await import('../src/waker.ts');
+    assert.match(message(b.inst, 1, b.inst.log), /audit-gap.*incomplete.*Check current website state/);
+  });
+
+  test('repeat guarded drains look up shots and close state without rescanning a long run', OPTIONS, async () => {
+    const b = running();
+    await b.browser(site);
+    b.bySite.get(site)!.hasShots = true;
+    let reads = 0;
+    const entries = [...b.inst.log, ...Array.from({ length: 8_000 }, (_, i) => ({ seq: i + 3, by: 'agent', op: 'call', at: '' }))];
+    const log = new Proxy(entries, { get(target, key, rec) { if (typeof key === 'string' && /^\d+$/.test(key)) reads++; return Reflect.get(target, key, rec); } });
+    Object.defineProperty(b.inst, 'log', { configurable: true, get: () => log });
+    try {
+      await b.shoot();
+      reads = 0;
+      for (let i = 0; i < 10; i++) await b.shoot();
+      assert.ok(reads < 500, `10 drains read ${reads} log entries`);
+    } finally { delete (b.inst as any).log; }
   });
 
   test('an observe session closes on superseded login even without an open socket or guard verdict', OPTIONS, async () => {

@@ -20,6 +20,7 @@ import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from '
 import { compactDecision, evidence, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { guardMode, startGuard, type GuardMode } from './browser-guard.ts';
+import { logIndex } from './messages.ts';
 import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubFreeTextSecrets, scrubText } from './redact.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
@@ -2660,7 +2661,7 @@ function writeBrowserArtifact(instDir: string, rel: string, data: Buffer | strin
 }
 
 // Truncate any torn last NDJSON line (missing trailing '\n'); count anomalies into gaps instead of wedging finalize.
-function repairJsonlStream(filePath: string): { entries: any[]; maxCursor: number; anomalies: number } {
+function repairJsonlStream(filePath: string, numberedOnly = false): { entries: any[]; maxCursor: number; anomalies: number } {
   if (!existsSync(filePath)) return { entries: [], maxCursor: 0, anomalies: 0 };
   const raw = readFileSync(filePath);
   const lastNl = raw.lastIndexOf(10);
@@ -2681,8 +2682,9 @@ function repairJsonlStream(filePath: string): { entries: any[]; maxCursor: numbe
     const n = obj.n;
     if (typeof n === 'number' && Number.isInteger(n) && n >= 1) {
       if (n <= maxCursor) continue;
+      if (numberedOnly && n !== maxCursor + 1) anomalies++;
       maxCursor = n;
-    }
+    } else if (numberedOnly) { anomalies++; continue; }
     entries.push(obj);
   }
   return { entries, maxCursor, anomalies };
@@ -2717,8 +2719,8 @@ const isInstanceDeleted = (inst: Instance): boolean => Boolean(inst.hole || inst
 
 function isInstanceClosed(inst: Instance): boolean {
   if (isInstanceDeleted(inst)) return true;
-  const copied = inst.copied ?? 0;
-  return inst.doc?.status === 'closed' || inst.log.some(e => e.seq > copied && (e.op === 'close' || e.op === 'abandon'));
+  const { byOp } = logIndex(inst.log);
+  return inst.doc?.status === 'closed' || Math.max(byOp.get('close')?.at(-1)?.seq ?? 0, byOp.get('abandon')?.at(-1)?.seq ?? 0) > (inst.copied ?? 0);
 }
 
 async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCursor'>(
@@ -2742,16 +2744,21 @@ async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCurso
   }
 }
 
-const consumeJsonlPage = (filePath: string) => (page: any, cursor: number) => {
+const consumeJsonlPage = (filePath: string, guarded: boolean) => (page: any, cursor: number) => {
   const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
   const next = typeof page?.nextCursor === 'number' ? page.nextCursor : 0;
+  // A v5 HTTP/CDP cursor counts retained records. Never advance past evidence we didn't actually spool.
+  if (guarded && (!Array.isArray(page?.entries) || entries.some((e, i) => e?.n !== cursor + i + 1)
+    || (page.nextCursor !== undefined && page.nextCursor !== cursor + entries.length))) {
+    throw new HttpError(502, 'malformed numbered browser audit page');
+  }
   cursor = entries.length ? Math.max(cursor, appendSpoolEntries(filePath, entries, cursor), next) : Math.max(cursor, next);
   return { cursor, count: entries.length };
 };
 
 async function drainV2Streams(
   id: string,
-  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile'> & { hasShots?: boolean },
+  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile' | 'guard'> & { hasShots?: boolean },
   inst: Instance,
   state: DrainState,
   opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean; signal?: AbortSignal } = {},
@@ -2760,15 +2767,15 @@ async function drainV2Streams(
   if (shouldStop()) return;
   const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const loggedShots = new Set<number>(inst.log.filter(e => e.op === 'shot' && e.sessionId === id && typeof e.shotSeq === 'number').map(e => e.shotSeq as number));
+  const loggedShots = new Set<number>((logIndex(inst.log).browserSessions.get(id) ?? []).filter(e => e.op === 'shot' && typeof e.shotSeq === 'number').map(e => e.shotSeq as number));
   const seenShotSeqs = new Set<number>(state.shotState.published.map(s => s.seq));
 
   // 1. Drain HTTP log pages (per-page 5s timeout only; no overall deadline)
-  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'http.jsonl')) });
+  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'http.jsonl'), !!b.guard) });
 
   // 2. Drain CDP log pages
   if (b.cdpFile) {
-    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'cdp.jsonl')) });
+    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'cdp.jsonl'), !!b.guard) });
   }
 
   // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
@@ -3484,17 +3491,26 @@ async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: D
       sealCursors = { log: snap.logCursor, cdp: snap.cdpCursor, shot: snap.shotCursor };
       const g = snap.gaps ?? {};
       baseGaps = { droppedGets: Number(g.droppedGets) || 0, droppedCdp: Number(g.droppedCdp) || 0, droppedShots: Number(g.droppedShots) || 0, refusedFull: Number(g.refusedFull) || 0 };
-      sealedAt = new Date().toISOString();
-      Object.assign(b, { phase: 'sealed' as const, sealCursors, sealGaps: baseGaps, sealedAt });
-      // Never write `state` to spool or journal!
-      updateJournal(id, { phase: 'sealed', sealCursors, sealGaps: baseGaps, sealedAt });
+      if (b.guard && b.phase === 'sealed' && b.sealCursors) {
+        const prev = b.sealCursors;
+        if (prev.log !== sealCursors.log || prev.cdp !== sealCursors.cdp || prev.shot !== sealCursors.shot) {
+          throw new HttpError(502, 'guarded browser seal changed during recovery');
+        }
+      } else {
+        sealedAt = new Date().toISOString();
+        Object.assign(b, { phase: 'sealed' as const, sealCursors, sealGaps: baseGaps, sealedAt });
+        // Never write `state` to spool or journal!
+        updateJournal(id, { phase: 'sealed', sealCursors, sealGaps: baseGaps, sealedAt });
+      }
       await drainV2Streams(id, b, inst, drainState, { targetCursors: sealCursors });
       return { state, sealCursors, baseGaps, sealedAt, remote: 'live' };
     } catch (e) {
       if (!(e instanceof HttpError) || e.status === 500) throw e;
       if (sessionGone(e)) return { state, sealCursors, baseGaps, sealedAt, remote: 'gone' };
       if (attempt + 1 === attempts) {
-        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps`, b.guard ? '' : e);
+        // Plain DELETE returns an unnumbered, reduced copy of the whole v5 log and destroys the original.
+        if (b.guard) throw new HttpError(502, 'guarded browser audit still pending');
+        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps`, e);
         return { state, sealCursors, baseGaps, sealedAt, remote: 'live', failureReason: sealCursors ? 'drain_failed' : 'seal_failed' };
       }
     }
@@ -3518,7 +3534,7 @@ async function salvageUnsealedDelete(id: string, drainState: DrainState, state: 
 
 function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResult, spool: SpoolInit, source?: () => boolean, by = 'server'): BrowserAuditManifest | undefined {
   if (isInstanceDeleted(inst)) return undefined;
-  const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl')), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
+  const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl'), !!b.guard), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'), !!b.guard);
   const shotState = spool.drainState.shotState, httpEntries = httpSpool.entries as Entry[], cdpRaw = cdpSpool.entries;
 
   // Never mutate http.jsonl; serialize verbatim from the drained v2 log and hash BEFORE exporting to inst.dir/browser/.
@@ -3530,6 +3546,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
 
   const finalCursors = { log: httpSpool.maxCursor, cdp: cdpSpool.maxCursor, shot: Math.max(shotState.cursor ?? 0, ...allShots.map(s => s.seq)) };
   const incompleteDrain = Boolean(sr.sealCursors && (finalCursors.log < sr.sealCursors.log || (b.cdpFile && finalCursors.cdp < sr.sealCursors.cdp) || finalCursors.shot < sr.sealCursors.shot));
+  if (b.guard && sr.remote === 'live' && incompleteDrain) throw new HttpError(502, 'guarded browser audit still pending');
   const droppedShots = Math.max(0, Math.max(sr.sealCursors?.shot ?? 0, finalCursors.shot) - allShots.length);
   const manifest: BrowserAuditManifest = {
     version: 1, sessionId: id, openId: id, inst: inst.id, run: b.run, site: b.site, openIndex: b.openIndex ?? 1, email: b.email, file: b.file,
@@ -3537,7 +3554,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V, sealedAt: sr.sealedAt, finalCursors,
     ...(b.guard && { guard: b.guard }),
     gaps: gapsOf({
-      base: sr.baseGaps,
+      base: b.guard && !sr.sealCursors && sr.remote === 'gone' ? { ...sr.baseGaps, ackGap: 'remote_gone_before_seal' } : sr.baseGaps,
       remoteGone: sr.remote === 'gone',
       failureReason: sr.failureReason,
       spoolAnomalies: Math.max(spool.httpAnomalies, httpSpool.anomalies) + Math.max(spool.cdpAnomalies, cdpSpool.anomalies) + spool.shotAnomalies,
@@ -3571,7 +3588,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     const blocked = httpReqs.filter(e => e.blocked).length;
     const hosts: Record<string, number> = Object.create(null);
     for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) hosts[h] = (hosts[h] ?? 0) + 1;
-    if (!inst.log.some(e => e.op === 'browser' && !e.action && e.sessionId === id)) {
+    if (!logIndex(inst.log).browserSessions.get(id)?.some(e => e.op === 'browser' && !e.action)) {
       inst.append(by, 'browser', {
         run: b.run, site: b.site, sessionId: id, ...(b.email && { login: b.email }),
         requests: httpReqs.length, writes, blocked, ...(allShots.length > 0 && { shots: allShots.length }),
@@ -3584,6 +3601,17 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
   updateJournal(id, { phase: 'published' });
   notifyAuditWaiters();
   return publishedManifest;
+}
+
+function guardedCloseNotice(inst: Instance, id: string, b: Opened, manifest?: BrowserAuditManifest) {
+  if (isInstanceClosed(inst)) return;
+  const events = logIndex(inst.log).browserSessions.get(id) ?? [];
+  if (events.some(e => e.action === 'audit-gap')) return;
+  const g = (manifest ?? loadAuditManifest(inst, id)).gaps;
+  if (!(g.ackGap || g.spoolAnomalies || g.droppedGets || g.droppedCdp || g.droppedShots || g.refusedFull)) return;
+  inst.append('server', 'browser', { run: b.run, site: b.site, sessionId: id, action: 'audit-gap',
+    text: `The browser audit on ${b.site} is incomplete. Check current website state before retrying; changes may already have taken effect.` }, { sync: true });
+  changes.emit('browser-notice', inst);
 }
 
 async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed: boolean) {
@@ -3612,8 +3640,10 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
       return ackRemoteAndForget(id, sr.remote, sealed);
     }
-    // Unsealed DELETE fallback when /seal failed all attempts; rethrows on transient error keeping phase 'open'.
-    if (!sealed && sr.remote === 'live') ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
+    if (!sealed && sr.remote === 'live') {
+      if (b.guard) throw new HttpError(502, 'guarded browser seal still pending');
+      ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
+    }
     remote = sr.remote;
     if (isInstanceDeleted(inst)) {
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
@@ -3634,7 +3664,8 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
     }
   }
 
-  await ackRemoteAndForget(id, remote, sealed);
+  if (b.guard) guardedCloseNotice(inst, id, b, publishedManifest);
+  await ackRemoteAndForget(id, remote, sealed || !!b.guard);
   if (!b.guard) ensurePolicySidecar(inst, id, publishedManifest, decide);
 }
 
