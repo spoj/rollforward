@@ -559,7 +559,7 @@ test("$RF_BROWSERS/NAME is the run's browser there: its CDP discovery, its webso
     assert.equal(await got.text(), 'file at /sessions/b9/files/tmp/playwright-artifacts-x/1a2b');
     assert.match(await (await fetch(`${base}/crm/downloads/tmp%5C..%5C..%5Csessions`)).text(), /a path without \. or \.\. in it/);
     assert.deepEqual(inst.log.filter(e => e.op === 'call').map(e => [e.by, e.run, e.name, e.method, e.path, e.status, e.bytes]), [
-      ['agent', 0, 'crm', 'GET', '/downloads/tmp/x.csv', 409, 0], ['agent', 0, 'crm', 'GET', '/downloads/tmp/playwright-artifacts-x/1a2b', 200, 58], ['agent', 0, 'crm', 'GET', '/downloads/tmp\\..\\..\\sessions', 400, 0],
+      ['agent', 0, 'crm', 'GET', '/downloads', 409, 0], ['agent', 0, 'crm', 'GET', '/downloads', 200, 58], ['agent', 0, 'crm', 'GET', '/downloads', 400, 0],
     ]);
   } finally {
     await api.close();

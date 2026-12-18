@@ -4143,7 +4143,7 @@ const hasGuardMode = (email: string, catalogId: string, mode: GuardMode) => {
   try { return guardMode(email, catalogId) === mode; } catch { return false; }
 };
 
-// Only active v5 sessions have a monitor. Access changes should cut them even with no CDP or pending guard request.
+// Watch only active and opening website browsers, not the fleet. A tree change can change an existing session's admission.
 const guardChecks = new Set<() => void>();
 changes.on('change', (id: string) => {
   if (id === 'tree') for (const check of guardChecks) check();
@@ -4170,8 +4170,18 @@ type Guarded = {
   unmonitor?: () => void;
 };
 
+type Enrollment = {
+  current(): boolean;
+  stop(): void;
+  finishOpen(): void;
+  signal: AbortSignal;
+  retired?: Promise<unknown>;
+};
+type ModeRetirement = { id?: string; pending: boolean };
+
 type Open = {
   id: string;
+  enrollment?: Enrollment;
   guard?: Guarded;
   rec: Opened;
   hasShots: boolean;
@@ -4201,7 +4211,9 @@ export class Browsers {
   bySite = new Map<string, Open>();
   private opening = new Map<string, Promise<string | undefined>>();
   private closing = new Set<Promise<unknown>>();
-  private guardedSites = new Set<string>();
+  private guardedCatalogs = new Set<string>();
+  private enrollmentChecks = new Map<string, Set<() => boolean>>();
+  private modeRetirements = new Map<string, Set<ModeRetirement>>();
   private retiringGuarded = new Map<string, { id: string; pending: boolean; reconciled?: () => void }>();
   private opens = new Map<string, number>();
   private refused = new Set<string>();
@@ -4228,8 +4240,79 @@ export class Browsers {
 
   private modeFor(email: string, catalogId: string): GuardMode | undefined {
     if (this.inst.id === 'try' || this.run <= 0) return undefined;
-    try { return guardMode(email, catalogId); }
-    catch { throw new HttpError(503, 'browser guard configuration is invalid'); }
+    try {
+      const mode = guardMode(email, catalogId);
+      if (mode) this.guardedCatalogs.add(catalogId);
+      return mode;
+    } catch { throw new HttpError(503, 'browser guard configuration is invalid'); }
+  }
+
+  private checkCatalog(catalogId: string) {
+    for (const check of this.enrollmentChecks.get(catalogId) ?? []) check();
+    const retiring = this.modeRetirements.get(catalogId);
+    if (!retiring) return;
+    let journal: Readonly<Record<string, Opened>> | undefined;
+    for (const hold of retiring) {
+      if (hold.pending || (hold.id && (journal ??= readView<Record<string, Opened>>('browsers.json', {}))[hold.id])) {
+        throw new HttpError(409, `a browser for ${catalogId} is still closing after a guard change`);
+      }
+      retiring.delete(hold);
+    }
+    this.modeRetirements.delete(catalogId);
+  }
+
+  // Register before POST: v4 may navigate during creation, so we must collect
+  // its id even if revoked, then retire it without exposing it to RF callers.
+  private monitorEnrollment(site: string, email: string, catalogId: string, mode?: GuardMode): Enrollment {
+    const life = new AbortController();
+    let hold: ModeRetirement | undefined;
+    const checks = this.enrollmentChecks.get(catalogId) ?? new Set<() => boolean>();
+    this.enrollmentChecks.set(catalogId, checks);
+    const release = () => {
+      const retiring = this.modeRetirements.get(catalogId);
+      if (hold) retiring?.delete(hold);
+      if (!retiring?.size) this.modeRetirements.delete(catalogId);
+    };
+    const current = () => {
+      if (!hold) {
+        if (this.ended || life.signal.aborted) return false;
+        try {
+          if (this.modeFor(email, catalogId) === mode && (mode || !this.guardedCatalogs.has(catalogId))) return true;
+        } catch { /* Invalid enrollment is not permission to use v4. */ }
+        hold = { pending: true };
+        const retiring = this.modeRetirements.get(catalogId) ?? new Set<ModeRetirement>();
+        retiring.add(hold);
+        this.modeRetirements.set(catalogId, retiring);
+        enrollment.stop();
+      }
+      const b = this.bySite.get(site);
+      if (b?.enrollment === enrollment) {
+        const retiring = hold;
+        retiring.id = b.id;
+        enrollment.retired = this.close(site).then(release, () => {
+          retiring.pending = false;
+          this.logEnrollmentCleanupFailure(site);
+        });
+      }
+      return false;
+    };
+    const enrollment: Enrollment = {
+      current, signal: life.signal,
+      stop: () => {
+        guardChecks.delete(current);
+        checks.delete(current);
+        if (!checks.size && this.enrollmentChecks.get(catalogId) === checks) this.enrollmentChecks.delete(catalogId);
+        life.abort();
+      },
+      finishOpen: () => { if (!enrollment.retired) release(); },
+    };
+    guardChecks.add(current);
+    checks.add(current);
+    return enrollment;
+  }
+
+  private logEnrollmentCleanupFailure(site: string) {
+    if (!isInstanceDeleted(this.inst)) this.inst.append('server', 'browsers', { run: this.run, error: `the browser on ${site} could not finish closing after a guard change` });
   }
 
   private checkRetirement(site: string) {
@@ -4251,11 +4334,11 @@ export class Browsers {
       if (this.ended || this.bySite.get(site) !== b || this.inst.doc.status !== 'open' || this.inst.closing || this.inst.hole
         || (b.lease && (leases.get(b.lease.key) !== b.lease || b.lease.closing))) return false;
       try {
+        if (!b.enrollment?.current()) return false;
         const cur = use(this.inst, this.run, `web:${site}`);
         const w = getCatalogSite(catalogId);
         if (cur.email !== email || cur.login.id !== `web:${site}` || cur.login.expired || loginSiteId(cur.login) !== catalogId || loginGeneration(cur.login) !== loginGen
-          || !workspace || !w || w.status !== 'active' || loginEpoch(email, site, catalogId, cur.login, w) !== writeEpoch
-          || !hasGuardMode(email, catalogId, mode)) return false;
+          || !workspace || !w || w.status !== 'active' || loginEpoch(email, site, catalogId, cur.login, w) !== writeEpoch) return false;
         const grants = grantsView();
         if (grantView !== grants) {
           granted = Object.values(grants).some(g => g.kind !== 'service' && g.state === 'approved' && g.person === email
@@ -4295,6 +4378,7 @@ export class Browsers {
   }
 
   private stopGuard(b: Open) {
+    b.enrollment?.stop();
     const guard = b.guard;
     if (!guard) return;
     guard.unmonitor?.();
@@ -4308,6 +4392,7 @@ export class Browsers {
   }
 
   private mustAllowAgent(site: string, b?: Open) {
+    if (b?.enrollment && !b.enrollment.current()) throw new HttpError(409, `browser guard access changed on ${site}`);
     if (b?.guard?.manual) throw new HttpError(409, `${site} is in the owner's manual control; wait for that browser to close, then check the website's state before retrying`);
     if (b?.guard && (b.guard.agent.signal.aborted || !b.guard.current())) {
       if (!this.ended && this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
@@ -4327,6 +4412,7 @@ export class Browsers {
       if (!approved(site, email, ws, login)) throw Object.assign(new HttpError(403, unapproved(email, site, ws, login)), { refused: true });
       if (login.expired) throw Object.assign(new HttpError(409, `${email}'s login to ${site} has expired: they sign in to it again on the Logins page${resumeCopy(this.inst, this.run)}`), { login: login.id, since: loginGeneration(login) ?? '' });
       const catalogId = loginSiteId(login);
+      this.checkCatalog(catalogId);
       const w = getCatalogSite(catalogId);
       if (!w) throw Object.assign(new HttpError(403, `${catalogId} is not configured in this deployment; this run goes on without it`), { refused: true });
       if (w.status !== 'active') throw Object.assign(new HttpError(403, `${catalogId} is archived; this run goes on without it`), { refused: true });
@@ -4349,15 +4435,15 @@ export class Browsers {
       if (!approved(site, email, treeView().series[this.inst.seriesId]?.workspace, current.login)) throw Object.assign(new HttpError(403, `${email}'s grant to use ${site} was revoked; this run goes on without it`), { refused: true });
       if (isHostDisallowed(new URL(latest.url).hostname)) throw Object.assign(new HttpError(403, `${site} is blocked by deployment policy; this run goes on without it`), { refused: true });
       this.checkRetirement(site);
+      this.checkCatalog(latestCatalogId);
       if (!quiet) this.mustAllowAgent(site, had);
       const mode = this.modeFor(email, latestCatalogId);
-      if (mode) this.guardedSites.add(site);
       if (had && (had.guard?.mode !== mode || (had.guard && !had.guard.current()))) {
         await this.close(site);
         if (quiet) return { email, login: current.login, catalogId: latestCatalogId, website: latest, had: undefined, via, mode };
         return this.lent(site, quiet);
       }
-      if (this.guardedSites.has(site) && !mode) throw new HttpError(409, `guard protection for ${site} is no longer available in this run`);
+      if (this.guardedCatalogs.has(latestCatalogId) && !mode) throw new HttpError(409, `guard protection for ${latestCatalogId} is no longer available in this run`);
       if (had) {
         const nowAllowed = new Set(allowedHosts(latest));
         if (had.via?.token !== via?.token || had.via?.url !== via?.url || had.internal.join(',') !== internalHosts(latest).join(',') || had.allowed.some(h => !nowAllowed.has(h)) || had.policyRev !== policyRevision(latest.packs ?? [])) {
@@ -4393,6 +4479,8 @@ export class Browsers {
       this.mustAllowAgent(site, had);
       if (had && (!had.guard || had.guard.ready)) return had.id;
       if (this.opening.has(site)) return this.opening.get(site);
+      // Re-read enrollment after an async service probe, before sending a create.
+      if (w && !browserCeilingVerified) { await ensureCeilingVerified(); continue; }
       const writeback = !!w?.writeback, key = `${email} ${site}`, other = writeback ? leases.get(key) : undefined;
       if (other) {
         if (this.ended || conn?.destroyed) return undefined;
@@ -4433,8 +4521,9 @@ export class Browsers {
         if (!lease) { releaseSignInRef?.(); continue; }
       }
       const generation = w?.generation ?? 0, loginGen = loginGeneration(login);
+      const enrollment = w && this.run > 0 && this.inst.id !== 'try' ? this.monitorEnrollment(site, email, catalogId, mode) : undefined;
       const opening = w ? openSession(catalogId, w, 7200, state, via, this.run > 0, mode) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined, guard: undefined }));
-      let registered = false, createdId: string | undefined;
+      let registered = false, uncertainCreate = false, createdId: string | undefined;
       const ready = opening.then(async ({ id, shots: shotsPath, cdpLog, guard: echoed }) => {
         createdId = typeof id === 'string' && SAFE_OPEN_ID_RE.test(id) ? id : undefined;
         if (mode && (!createdId || !echoed || typeof echoed !== 'object' || !('v' in echoed) || echoed.v !== 1 || !('mode' in echoed) || echoed.mode !== mode)) {
@@ -4453,12 +4542,16 @@ export class Browsers {
           ...(loadedEmptyUnderPolicy && { loadedEmptyUnderPolicy: true }),
           ...(mode && { guard: mode, siteId: catalogId, loginGeneration: loginGen }),
         };
-        const b: Open = { id, rec, hasShots, lease, epoch: reuseEpoch, source, conns: 0, via, internal, allowed, policyRev: pRev, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 }, releaseSignInRef };
+        const b: Open = { id, rec, hasShots, lease, enrollment, epoch: reuseEpoch, source, conns: 0, via, internal, allowed, policyRev: pRev, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 }, releaseSignInRef };
         if (mode && w) b.guard = this.makeGuard(site, catalogId, b, mode, w, writeEpoch, loginGen);
         setJournal({ ...journal(), [id]: rec });
         this.opens.set(site, n);
         this.bySite.set(site, b);
         registered = true;
+        if (!this.ended && enrollment && !enrollment.current()) {
+          await enrollment.retired;
+          throw new HttpError(409, `browser guard access changed while opening ${site}`);
+        }
         const guard = b.guard;
         if (guard) {
           try {
@@ -4472,7 +4565,8 @@ export class Browsers {
             guard.unmonitor = () => { guardChecks.delete(check); };
             try {
               guard.stop = startGuard({ sessionId: id, inst: this.inst, run: this.run, site, catalogId, owner: email, mode: guard.mode,
-                decide: this.decide, current: () => !guard.manual && !guard.agent.signal.aborted && check() });
+                decide: this.decide, current: () => !guard.manual && !guard.agent.signal.aborted && check(),
+                onFault: () => { if (!guard.manual && !guard.agent.signal.aborted) this.evictGone(site, id); } });
               if (guard.agent.signal.aborted) this.fenceAgent(guard);
             } catch { throw new HttpError(502, 'could not start the browser guard'); }
             let started;
@@ -4508,11 +4602,13 @@ export class Browsers {
         return id;
       }).catch(async e => {
         if (!registered) {
-          if (mode) {
+          if (mode || enrollment?.signal.aborted) {
             if (createdId) {
-              try { await close(createdId); } catch { scheduleReapRetry?.(); }
+              try { await close(createdId); }
+              catch (err) { if (!sessionGone(err)) { uncertainCreate = true; scheduleReapRetry?.(); } }
               finally { liveSessions.delete(createdId); }
             } else if (!(e instanceof HttpError && e.upstreamStatus === 404)) {
+              uncertainCreate = true;
               scheduleReapRetry?.(); // creation may have succeeded without a usable response
             }
           }
@@ -4520,7 +4616,11 @@ export class Browsers {
         }
         if (lease && !lease.closing) lease.release();
         throw e;
-      }).finally(() => this.opening.delete(site));
+      }).finally(() => {
+        this.opening.delete(site);
+        if (!uncertainCreate) enrollment?.finishOpen();
+        if (!registered || this.ended) enrollment?.stop();
+      });
       this.opening.set(site, ready);
       return ready;
     }
@@ -4535,7 +4635,7 @@ export class Browsers {
     const id = typeof idOrConn === 'string' ? idOrConn : undefined;
     const conn = typeof idOrConn === 'string' ? maybeConn! : idOrConn;
     const b = this.bySite.get(site);
-    if (!b || (id !== undefined && b.id !== id)) return false;
+    if (!b || (id !== undefined && b.id !== id) || (b.enrollment && !b.enrollment.current())) return false;
     this.mustAllowAgent(site, b);
     if (b.guard && !b.guard.ready) return false;
     b.used = true;
@@ -4617,7 +4717,7 @@ export class Browsers {
 
   view(site: string, sid?: string | null): { id: string; guarded: boolean } | undefined {
     const b = this.bySite.get(site);
-    if (this.ended || site === PRINT || !b || (sid != null && b.id !== sid) || (b.guard && (!b.guard.ready || !b.guard.current()))) return;
+    if (this.ended || site === PRINT || !b || (sid != null && b.id !== sid) || (b.enrollment && !b.enrollment.current()) || (b.guard && (!b.guard.ready || !b.guard.current()))) return;
     return { id: b.id, guarded: !!b.guard };
   }
 
@@ -4697,13 +4797,14 @@ export class Browsers {
   // A file in the machine of the run's browser on `site`, such as a download where Playwright says it is, streamed, and logged as a
   // call to the website, as a refusal is.
   async download(site: string, path: string, res: ServerResponse) {
-    let status = 200, bytes = 0, refused: string | undefined;
+    let status = 200, bytes = 0;
     try {
       const { had } = await this.lent(site);
       if (!had || (had.guard && !had.guard.ready)) throw new HttpError(409, `no browser on ${site} in this run: connect to it at $RF_BROWSERS/${site} first`);
+      this.mustAllowAgent(site, had);
       let file: IncomingMessage;
       try {
-        file = await request('GET', files(had.id, path), undefined, undefined, had.guard?.agent.signal);
+        file = await request('GET', files(had.id, path), undefined, undefined, had.guard?.agent.signal ?? had.enrollment?.signal);
       } catch (e) {
         if (sessionGone(e) && (e.upstreamStatus === 410 || /no such session|session gone/i.test(e.message))) {
           this.evictGone(site, had.id);
@@ -4721,10 +4822,9 @@ export class Browsers {
       await pipeline(file, res);
     } catch (e) {
       status = (e as HttpError).status ?? 500;
-      if (status === 403) refused = (e as Error).message;
       throw e;
     } finally {
-      this.inst.append('agent', 'call', { run: this.run, name: site, method: 'GET', path: `/downloads/${path}`, status, bytes, ...(refused && { refused }) });
+      this.inst.append('agent', 'call', { run: this.run, name: site, method: 'GET', path: '/downloads', status, bytes });
     }
   }
 
@@ -4770,7 +4870,7 @@ export class Browsers {
     try {
       await drainV2Streams(b.id, { ...b.rec, hasShots: b.hasShots }, this.inst, state, {
         abortIf: () => this.ended || Boolean(b.guard && this.bySite.get(b.rec.site) !== b),
-        signal: b.guard?.audit.signal,
+        signal: b.guard?.audit.signal ?? b.enrollment?.signal,
       });
     } catch (e) {
       if (sessionGone(e)) this.evictGone(b.rec.site, b.id);
