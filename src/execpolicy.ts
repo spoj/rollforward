@@ -29,14 +29,31 @@ export type SignedProposal = {
   proposal: string
   note?: string
 }
+export type DecisionRestriction = {
+  on: number
+  seq: number
+  by: 'owner' | 'named'
+  decision: 'reject' | 'dismiss' | 'retired' | 'revoked'
+  proposal?: string
+  note?: string
+}
 export type AuthorityContext = {
   autonomous: boolean
   ownerInstructions: string[]
   signedProposals: SignedProposal[]
+  decisionRestrictions?: DecisionRestriction[]
+  incomplete?: true
 }
-// The size of the actual judge input, without copying the instructions or approvals.
+export const MAX_AUTHORITY_JSON_BYTES = 8 * 1024
+// Counts only; do not copy any authority contents into audit data.
 export function evidence(a: AuthorityContext) {
-  return { autonomous: a.autonomous, instructions: a.ownerInstructions.length, approvals: a.signedProposals.length };
+  return {
+    autonomous: a.autonomous,
+    instructions: a.ownerInstructions.length,
+    approvals: a.signedProposals.length,
+    ...(a.decisionRestrictions?.length && { restrictions: a.decisionRestrictions.length }),
+    ...(a.incomplete && { incomplete: true as const }),
+  };
 }
 export type DecideImage = {
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp'
