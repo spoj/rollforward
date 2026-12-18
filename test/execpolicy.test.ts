@@ -988,7 +988,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
     scenario = 'deny_choice';
     assert.equal((await jevDecider(input, AbortSignal.timeout(2000))).action, 'deny');
     scenario = 'deny_inconsistent';
-    assert.equal((await jevDecider(input, AbortSignal.timeout(2000))).action, 'deny');
+    await assert.rejects(jevDecider(input, AbortSignal.timeout(2000)), /invalid stage2 systemone verdict fields/);
 
     const datedDecider = createDecider(
       { model: 'microsoft/microsoft-decision-1.1-20261117', deadlineMs: 2000, maxInFlight: 2 },

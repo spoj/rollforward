@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem } from '../src/system.ts';
-import { keyOut, keyStatus, openrouterCreditError, resetKeyCache, serverCall, serverKey, upstreams } from '../src/connections.ts';
+import { configureExecPolicy, getExecPolicyDecider, keyOut, keyStatus, openrouterCreditError, resetKeyCache, serverCall, serverKey, upstreams } from '../src/connections.ts';
 import { call as proxyCall, type CallRun } from '../src/connections.ts';
 import { saveTree, writeJson } from '../src/system.ts';
 import { saveSeriesSettings } from '../src/series.ts';
@@ -131,6 +131,36 @@ test('403 openrouter_key_limit switches keys on serverCall, while policy 403 and
   answerBody = undefined;
   await call();
   assert.deepEqual(sent.slice(-2), [DAY, MONTH]);
+});
+
+test('configured Stage 2 latches a fixed 402 audit and credit alert, not the echoed case', async t => {
+  const fixed = 'OpenRouter account credits exhausted (402)';
+  const sensitive = 'Synthetic case: allowance for private-person@example.test';
+  const stderr = t.mock.method(console, 'error', () => {});
+  const before = creditActs().length, sentBefore = sent.length;
+  answer = 402;
+  // Even a key-limit flag must not switch keys for a 402.
+  answerBody = { error: { code: 402, message: `${sensitive} ${DAY}`, metadata: { limit_source: 'openrouter_key_limit' } } };
+  configureExecPolicy({ mode: 'enforce', decide: { model: 'typesafe/jev-1.14', maxInFlight: 2, deadlineMs: 1000 } });
+  try {
+    const decide = getExecPolicyDecider()!;
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(decide({ decisionId: 'synthetic', ruleId: 'write_escalate', task: sensitive }, AbortSignal.timeout(1000)), { message: 'stage2 HTTP 402' });
+    }
+    assert.deepEqual(sent.slice(sentBefore), [DAY, DAY], 'no fallback or retries for a 402');
+    const entries = creditActs().slice(before);
+    assert.equal(entries.length, 1, 'one persisted entry for the outage');
+    assert.equal(entries[0].status, 402);
+    assert.equal(entries[0].message, fixed);
+    assert.deepEqual(stderr.mock.calls.map(c => c.arguments), [[`OpenRouter shared primary key answered 402: ${fixed}`]]);
+    const alert = (await keyStatus())?.credit_error;
+    assert.ok(alert?.at);
+    assert.equal(alert.message, fixed);
+    assert.deepEqual(openrouterCreditError(), alert, 'both admin credit alert sources are fixed');
+    assert.ok(!JSON.stringify({ entries, alert }).includes(sensitive));
+  } finally {
+    configureExecPolicy({ mode: 'observe' });
+  }
 });
 
 test('proxy call() path matches serverCall(): 402 latches credit_error without switching, GET 200 keeps latch, POST 200 clears, 403 key limit switches', async () => {

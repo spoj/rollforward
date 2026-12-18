@@ -1,7 +1,7 @@
 import { OPENROUTER_CLASSIFIER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models'
 import * as openrouter from './connections/openrouter.ts'
 import { MAX_AUTHORITY_JSON_BYTES, type AuthorityContext, type Decide, type DecideConfig, type Verdict } from './execpolicy.ts'
-import { scrubText } from './redact.ts'
+import { parseJsonSafe, scrubText } from './redact.ts'
 
 export const DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD = 0.85
 
@@ -63,59 +63,83 @@ const EFFECT_QUESTION = {
   },
 } as const
 
-function browserEffect(answer: unknown, threshold: number): Verdict['effect'] {
-  const value = answer as { type?: string; choice?: string; probabilities?: Record<string, unknown> } | undefined
-  const kind = value?.choice
-  if (value?.type !== 'choice' || (kind !== 'read' && kind !== 'change')) return 'unclear'
-  const p = value.probabilities?.[kind]
-  return typeof p === 'number' && p >= threshold && p <= 1 ? kind : 'unclear'
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+const unit = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1
+const DISTRIBUTION_ROUNDING = 0.010000000001 // Providers may round to two decimal places.
+
+// Validate against the exact criteria sent for this question. Optional confidence need not equal the winning probability.
+// A response without probabilities can be well formed, but cannot pass any probability-based authorization threshold.
+export function checkedChoice<K extends string>(answer: unknown, criteria: Readonly<Record<K, string>>): {
+  choice: K
+  probability?: number
+  confidence?: number
+  probabilities?: Readonly<Partial<Record<K, number>>>
+} | undefined {
+  if (!object(answer) || answer.type !== 'choice' || typeof answer.choice !== 'string' || !Object.hasOwn(criteria, answer.choice)) return
+  const choice = answer.choice as K
+  const { probabilities, confidence } = answer
+  if (confidence !== undefined && !unit(confidence)) return
+  if (probabilities === undefined) return { choice, confidence }
+  if (!object(probabilities) || !Object.hasOwn(probabilities, choice)) return
+  const probability = probabilities[choice]
+  if (!unit(probability)) return
+  let sum = 0, count = 0
+  for (const [key, p] of Object.entries(probabilities)) {
+    if (!Object.hasOwn(criteria, key) || !unit(p) || (key !== choice && p >= probability)) return
+    sum += p
+    count++
+  }
+  const unreported = 1 - sum
+  // If some alternatives are omitted, even giving all unreported mass to one of them must leave a unique winner.
+  if (unreported < -DISTRIBUTION_ROUNDING || (count === Object.keys(criteria).length
+    ? unreported > DISTRIBUTION_ROUNDING
+    : unreported >= probability)) return
+  return { choice, probability, confidence, probabilities: probabilities as Partial<Record<K, number>> }
 }
 
-const MAX_ERROR_BODY_BYTES = 16_384
+function browserEffect(answer: unknown, threshold: number): NonNullable<Verdict['effect']> {
+  const result = checkedChoice(answer, EFFECT_QUESTION.criteria)
+  return result?.probability !== undefined && result.probability >= threshold ? result.choice : 'unclear'
+}
 
-async function readBoundedErrorJson(res: Response): Promise<unknown> {
+const MAX_ERROR_BODY_BYTES = 16 * 1024
+const MAX_SUCCESS_BODY_BYTES = 64 * 1024
+
+async function boundedJson(res: Response, maxBytes: number): Promise<{ value: unknown; bytes: number } | undefined> {
   const reader = res.body?.getReader()
   if (!reader) return undefined
   const chunks: Uint8Array[] = []
-  let total = 0
-  let sawEof = false
+  let bytes = 0, eof = false
   try {
-    while (total < MAX_ERROR_BODY_BYTES) {
+    if (Number(res.headers.get('content-length')) > maxBytes) return undefined
+    for (;;) {
       const { value, done } = await reader.read()
-      if (done) {
-        sawEof = true
-        break
-      }
-      if (!value) continue
-      const remain = MAX_ERROR_BODY_BYTES - total
-      const slice = value.byteLength > remain ? value.subarray(0, remain) : value
-      chunks.push(slice)
-      total += slice.byteLength
-      if (value.byteLength >= remain) {
-        await reader.cancel().catch(() => {})
-        sawEof = true
-        break
-      }
+      if (done) { eof = true; break }
+      if ((bytes += value.byteLength) > maxBytes) return undefined
+      chunks.push(value)
     }
-    if (!sawEof) await reader.cancel().catch(() => {})
+    const parsed = parseJsonSafe(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes)))
+    return parsed.ok && !parsed.dupKeys ? { value: parsed.value, bytes } : undefined
   } catch {
     return undefined
   } finally {
+    if (!eof) void reader.cancel().catch(() => {})
     reader.releaseLock()
   }
-  if (!total) return undefined
-  try {
-    return JSON.parse(Buffer.concat(chunks, total).toString('utf8'))
-  } catch {
-    return undefined
-  }
+}
+
+type Stage2KeyLimit = { error: { metadata: { limit_source: 'openrouter_key_limit' } } }
+type Stage2TransportOptions = {
+  apiKey?: () => string
+  // Never pass provider error text or other response data to audit or key/credit handling.
+  onResponse?: (apiKey: string, status: number, limit?: Stage2KeyLimit) => void
 }
 
 async function postStage2Json(
   url: string,
   body: string,
   signal: AbortSignal | undefined,
-  opts?: { apiKey?: () => string; onResponse?: (apiKey: string, status: number, body?: unknown) => void },
+  opts?: Stage2TransportOptions,
   stillCurrent?: () => boolean,
 ): Promise<Response> {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -135,12 +159,17 @@ async function postStage2Json(
       opts?.onResponse?.(apiKey, res.status)
       return res
     }
-    const errBody = await readBoundedErrorJson(res)
-    opts?.onResponse?.(apiKey, res.status, errBody)
-    const isKeyLimit403 =
-      res.status === 403 &&
-      (errBody as { error?: { metadata?: { limit_source?: unknown } } } | undefined)?.error?.metadata?.limit_source === 'openrouter_key_limit'
-    if (attempt === 0 && isKeyLimit403 && opts?.apiKey && !signal?.aborted) {
+    let limit: Stage2KeyLimit | undefined
+    if (res.status === 403) {
+      const errBody = (await boundedJson(res, MAX_ERROR_BODY_BYTES))?.value as { error?: { metadata?: { limit_source?: unknown } } } | undefined
+      if (errBody?.error?.metadata?.limit_source === 'openrouter_key_limit') {
+        limit = { error: { metadata: { limit_source: 'openrouter_key_limit' } } }
+      }
+    } else {
+      void res.body?.cancel().catch(() => {})
+    }
+    opts?.onResponse?.(apiKey, res.status, limit)
+    if (attempt === 0 && limit && opts?.apiKey && !signal?.aborted) {
       const nextKey = opts.apiKey()
       if (nextKey && nextKey !== apiKey) continue
     }
@@ -152,12 +181,10 @@ async function postStage2Json(
 
 export function createDecider(
   cfg: DecideConfig,
-  opts?: {
-    apiKey?: () => string
+  opts?: Stage2TransportOptions & {
     baseUrl?: () => string
     prompt?: string
     allowThreshold?: number
-    onResponse?: (apiKey: string, status: number, body?: unknown) => void
   },
 ): Decide {
   const modelSlug = cfg.model.trim()
@@ -214,48 +241,24 @@ export function createDecider(
       : []
     const payload = imageParts.length ? { ...textPayload, state: [...imageParts, stateObj] } : textPayload
     const res = await postStage2Json(`${base}/api/v1/systemone`, imageParts.length ? JSON.stringify(payload) : json, signal, opts, q.stillCurrent)
-    const rawText = await res.text()
-    let data: Record<string, unknown>
-    try { data = JSON.parse(rawText) } catch { throw new Error('invalid stage2 systemone payload') }
-    if (!data || typeof data !== 'object' || Array.isArray(data)) {
-      throw new Error('invalid stage2 systemone payload')
-    }
-    const answers = data.answers
-    if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
-      throw new Error('invalid stage2 systemone answers')
-    }
-    const rawVerdict = (answers as Record<string, unknown>).verdict
-    if (!rawVerdict || typeof rawVerdict !== 'object' || Array.isArray(rawVerdict)) {
-      throw new Error('invalid stage2 systemone verdict')
-    }
-    const v = rawVerdict as Record<string, unknown>
-    const choice = v.choice
-    const probs = v.probabilities
-    const pAllow = probs && typeof probs === 'object' && !Array.isArray(probs)
-      ? (probs as Record<string, unknown>).allow
-      : undefined
-    const confidence = v.confidence
-    if (
-      v.type !== 'choice' ||
-      (choice !== 'allow' && choice !== 'deny') ||
-      typeof pAllow !== 'number' || !Number.isFinite(pAllow) || pAllow < 0 || pAllow > 1 ||
-      typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1
-    ) {
-      throw new Error('invalid stage2 systemone verdict fields')
-    }
-
-    const effect = classify ? browserEffect((answers as Record<string, unknown>).effect, threshold) : undefined
-    const selection = (answers as Record<string, any>).basis
-    const selected = basis && selection?.type === 'choice' && typeof selection.choice === 'string' &&
-      Object.hasOwn(basis.question.criteria, selection.choice) && typeof selection.probabilities?.[selection.choice] === 'number' &&
-      selection.probabilities[selection.choice] >= threshold && selection.probabilities[selection.choice] <= 1
-      ? selection.choice : undefined
+    const response = await boundedJson(res, MAX_SUCCESS_BODY_BYTES)
+    if (!response || !object(response.value)) throw new Error('invalid stage2 systemone payload')
+    const data = response.value, answers = data.answers
+    if (!object(answers)) throw new Error('invalid stage2 systemone answers')
+    const v = checkedChoice(answers.verdict, SYSTEM_ONE_VERDICT_CRITERIA)
+    if (!v) throw new Error('invalid stage2 systemone verdict fields')
+    const { choice, confidence } = v, pAllow = v.probabilities?.allow
+    const effect = classify ? browserEffect(answers.effect, threshold) : undefined
+    const selection = basis && checkedChoice(answers.basis, basis.question.criteria)
+    const selected = selection?.probability !== undefined && selection.probability >= threshold ? selection.choice : undefined
     const approval = basis && selected ? basis.refs.get(selected) : undefined
     const covered = q.graphDraftSend || effect === 'change' ? approval !== undefined && (!classify || effect === 'change')
       : !classify || effect === 'read' && (!basis || selected === 'none')
-    const action: 'allow' | 'deny' = choice === 'allow' && pAllow >= threshold && covered ? 'allow' : 'deny'
-    const rawReason = `systemone:${choice} pAllow=${pAllow.toFixed(3)} conf=${confidence.toFixed(3)}${action !== choice ? !covered ? ' (scope)' : ` (<${threshold})` : ''}`
-    const reason = scrubText(rawReason).text.slice(0, 240)
+    const action: 'allow' | 'deny' = choice === 'allow' && pAllow !== undefined && pAllow >= threshold && covered ? 'allow' : 'deny'
+    const outcome = choice === 'allow'
+      ? pAllow === undefined ? ' (no probability)' : pAllow < threshold ? ` (<${threshold})` : effect === 'unclear' ? ' (unclear effect)' : !covered ? ' (scope)' : ''
+      : ''
+    const reason = scrubText(`systemone:${choice} pAllow=${pAllow?.toFixed(3) ?? '?'} conf=${confidence?.toFixed(3) ?? '?'}${outcome}`).text.slice(0, 240)
     // The model name is audited; unknown provider text in this field is not a model identifier we trust.
     const reportedModel = typeof data.model === 'string' && data.model.length <= 120 ? data.model.trim() : ''
     const model = reportedModel === modelSlug || canonicalSystemOneSlug(reportedModel) ? reportedModel : modelSlug
@@ -268,7 +271,7 @@ export function createDecider(
     } else {
       const estModel = systemOneBaseSlug ?? payload.model
       const estReq = estModel === payload.model ? payload : { ...payload, model: estModel }
-      cost = openrouter.estimate('/api/v1/systemone', estReq, [data], Buffer.byteLength(rawText))
+      cost = openrouter.estimate('/api/v1/systemone', estReq, [data], response.bytes)
       estimated = true
     }
 
@@ -278,8 +281,8 @@ export function createDecider(
       ...(effect && { effect }),
       ...(action === 'allow' && approval !== undefined && { approval }),
       model,
-      pAllow,
-      confidence,
+      ...(pAllow !== undefined && { pAllow }),
+      ...(confidence !== undefined && { confidence }),
       cost,
       ...(estimated && { estimated }),
     }
