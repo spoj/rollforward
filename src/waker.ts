@@ -188,7 +188,8 @@ const due = (inst: Instance) => inst.doc.status === 'open' && !inst.closing && p
 
 // What a run is told of: people's acts, other instances' agents' notes, and the server's wakes, expired logins, uploads made items,
 // renames and a run cut or failed; not the server's bookkeeping, such as a run's start, its hosts and screenshots, which the log keeps.
-const told = (e: Entry) => isPerson(e) || !!e.note || ['wake', 'wake-check', 'expired', 'point', 'rename'].includes(e.op) || (e.op === 'done' && (!!e.aborted || !!e.error));
+const told = (e: Entry) => isPerson(e) || !!e.note || ['wake', 'wake-check', 'expired', 'point', 'rename'].includes(e.op)
+  || (e.op === 'browser' && (e.action === 'manual-ended' || e.action === 'manual-cancelled')) || (e.op === 'done' && (!!e.aborted || !!e.error));
 
 // A series' conversation is its whole message book run through, which the sidebar and each summary ask for: made again only once a
 // message comes, or what it reads of an instance changes, its label, status, copy point or log, or the series' epoch moves on.

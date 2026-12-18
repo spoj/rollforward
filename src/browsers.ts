@@ -8,17 +8,18 @@ import { request as httpsRequest } from 'node:https';
 import type { Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { HttpError, instance, newId, openFile, openFileDetailed, replaceReadOnly, type Instance } from './store.ts';
-import { lender, loginGeneration, logins, loginSiteId, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Login } from './logins.ts';
+import { grantMatchesLogin, lender, loginGeneration, logins, loginSiteId, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Login } from './logins.ts';
 import { getDomain } from 'tldts';
 import { buildRunAuthorityAndTask, ceilingRev, checkHost, covers, disallowedView, except, isHostDisallowed, letIn, liveStage2DeadlineMs, liveStage2SupportsImages, policyRevision, recordStage2Cost, resolveLiveExecPolicyDecider, resolvesInternal, sanitizeStage2Error, setLetIn, withStage2Slot } from './connections.ts';
 import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, isSelfRollForwardHost, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
-import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
+import { act, changes, readJson, readView, replaceFile, rfDir, tree, treeView } from './system.ts';
 import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, evidence, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
+import { guardMode, startGuard, type GuardMode } from './browser-guard.ts';
 import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubFreeTextSecrets, scrubText } from './redact.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
@@ -33,9 +34,9 @@ const key = () => ({ authorization: `Bearer ${process.env.RF_BROWSER_KEY}` });
 // The service's answer, as it streams; a refusal is a 502, as is `ms` without a byte from it: a close, which hands back a browser's
 // state, may take long, so it waits RF_BROWSER_CLOSE_MS.
 const CLOSE_MS = Number(process.env.RF_BROWSER_CLOSE_MS ?? 300_000);
-function request(method: string, path: string, body?: unknown, ms = method === 'DELETE' ? CLOSE_MS : 120_000): Promise<IncomingMessage> {
+function request(method: string, path: string, body?: unknown, ms = method === 'DELETE' ? CLOSE_MS : 120_000, signal?: AbortSignal): Promise<IncomingMessage> {
   return new Promise((ok, fail) => {
-    const req = (tls ? httpsRequest : httpRequest)(base + path, { method, headers: key(), timeout: ms }, res => {
+    const req = (tls ? httpsRequest : httpRequest)(base + path, { method, headers: key(), timeout: ms, signal }, res => {
       if (res.statusCode! < 300) return ok(res);
       const chunks: Buffer[] = [];
       let size = 0;
@@ -57,8 +58,8 @@ function request(method: string, path: string, body?: unknown, ms = method === '
     req.end(body === undefined || Buffer.isBuffer(body) ? body : JSON.stringify(body));
   });
 }
-async function call(method: string, path: string, body?: unknown, ms?: number) {
-  const res = await request(method, path, body, ms), chunks: Buffer[] = [];
+async function call(method: string, path: string, body?: unknown, ms?: number, signal?: AbortSignal) {
+  const res = await request(method, path, body, ms, signal), chunks: Buffer[] = [];
   let size = 0;
   try {
     for await (const c of res as AsyncIterable<Buffer>) {
@@ -118,10 +119,11 @@ export async function ensureCeilingVerified(): Promise<void> {
   }
 }
 
-export async function browserJson(method: string, path: string, body?: unknown, ms?: number) {
+export async function browserJson(method: string, path: string, body?: unknown, ms?: number, signal?: AbortSignal) {
   const isV4Create = method === 'POST' && path === '/v4/sessions';
-  const isCreate = isV4Create || (method === 'POST' && path === '/sessions');
-  if (isV4Create && !browserCeilingVerified) {
+  const isV5Create = method === 'POST' && path === '/v5/sessions';
+  const isCreate = isV4Create || isV5Create || (method === 'POST' && path === '/sessions');
+  if ((isV4Create || isV5Create) && !browserCeilingVerified) {
     await ensureCeilingVerified();
   }
   if (isCreate) {
@@ -131,7 +133,7 @@ export async function browserJson(method: string, path: string, body?: unknown, 
   try {
     let raw: string;
     try {
-      raw = (await call(method, path, body, ms)).toString();
+      raw = (await call(method, path, body, ms, signal)).toString();
     } catch (e) {
       if (isV4Create && e instanceof HttpError && e.upstreamStatus === 404) {
         const msg = `browser service at ${base} does not support POST /v4/sessions: rollforward-browser >= 0.4.0 required`;
@@ -139,6 +141,10 @@ export async function browserJson(method: string, path: string, body?: unknown, 
         browserIncompatibleMessage = msg;
         lastCapProbeFailedAt = Date.now();
         throw new HttpError(503, msg, 404);
+      }
+      if (isV5Create) {
+        if (e instanceof HttpError && e.upstreamStatus === 404) throw new HttpError(503, 'browser service does not support guarded website sessions', 404);
+        throw new HttpError(502, 'browser service could not create the guarded session');
       }
       if (method === 'DELETE' && path.startsWith('/sessions/') && sessionGone(e)) {
         liveSessions.delete(path.slice('/sessions/'.length).split(/[/?]/)[0]);
@@ -148,6 +154,9 @@ export async function browserJson(method: string, path: string, body?: unknown, 
     let parsed: any;
     try { parsed = JSON.parse(raw); } catch { throw new HttpError(502, 'browser service: invalid JSON'); }
     if (isCreate && parsed && typeof parsed === 'object' && typeof parsed.id === 'string') {
+      if (isV5Create && (!SAFE_OPEN_ID_RE.test(parsed.id) || liveSessions.has(parsed.id))) {
+        throw new HttpError(502, 'browser service returned an invalid guarded session id');
+      }
       liveSessions.add(parsed.id);
     } else if (method === 'DELETE' && path.startsWith('/sessions/')) {
       liveSessions.delete(path.slice('/sessions/'.length).split(/[/?]/)[0]);
@@ -194,6 +203,7 @@ export type BrowserCapabilities = {
   activity: boolean;
   ceiling: boolean;
   sessionsV4: boolean;
+  guardV1?: boolean;
 };
 
 export class BrowserIncompatibleError extends Error {
@@ -232,7 +242,8 @@ export async function probeCapabilities(): Promise<BrowserCapabilities> {
     typeof raw.seal !== 'boolean' ||
     typeof raw.activity !== 'boolean' ||
     (raw.ceiling !== undefined && typeof raw.ceiling !== 'boolean') ||
-    (raw.sessionsV4 !== undefined && typeof raw.sessionsV4 !== 'boolean')
+    (raw.sessionsV4 !== undefined && typeof raw.sessionsV4 !== 'boolean') ||
+    (raw.guardV1 !== undefined && typeof raw.guardV1 !== 'boolean')
   ) {
     browserCeilingVerified = false;
     browserIncompatibleMessage = 'browser service: malformed /capabilities response';
@@ -245,6 +256,7 @@ export async function probeCapabilities(): Promise<BrowserCapabilities> {
     activity: raw.activity,
     ceiling: raw.ceiling === true,
     sessionsV4: raw.sessionsV4 === true,
+    ...(typeof raw.guardV1 === 'boolean' && { guardV1: raw.guardV1 }),
   };
   if (caps.auditV2 < 2 || !caps.seal || !caps.ceiling || !caps.sessionsV4) {
     const msg = `browser service at ${base} (version ${caps.version}, auditV2=${caps.auditV2}, seal=${caps.seal}, ceiling=${caps.ceiling}, sessionsV4=${caps.sessionsV4}) is incompatible: rollforward-browser >= 0.4.0 required`;
@@ -521,12 +533,14 @@ const openSession = async (
   state?: unknown,
   via?: Via,
   audit = false,
-): Promise<{ id: string; shots?: string; seal?: string; logV2?: string; cdpLog?: string; activity?: string }> => {
+  mode?: GuardMode,
+): Promise<{ id: string; shots?: string; seal?: string; logV2?: string; cdpLog?: string; activity?: string; guard?: unknown }> => {
   const hosts = allowedHosts(w);
   const internal = exactInternalHosts(w);
   const hardEx = except();
   const disallow = [...disallowedView()];
-  return browserJson('POST', '/v4/sessions', {
+  return browserJson('POST', mode ? '/v5/sessions' : '/v4/sessions', {
+    ...(mode && { guard: { v: 1, mode } }),
     site: {
       siteName,
       hosts,
@@ -576,7 +590,9 @@ const close = (id: string): Promise<{ state: unknown; log: Entry[] }> => browser
 const sessionGone = (e: unknown) => e instanceof HttpError && (e.upstreamStatus === 404 || e.upstreamStatus === 410);
 
 // A websocket passed through to the service's `path`, with the key added.
-export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, path: string, onGone?: () => void) {
+export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, path: string, onGone?: () => void,
+  opts?: { signal: AbortSignal; onStatus: (status: number) => void }) {
+  if (opts?.signal.aborted || socket.destroyed) return;
   const port = Number(u.port || (tls ? 443 : 80));
   const dialHost = u.hostname.replace(/^\[(.*)\]$/, '$1');
   const up = tls ? tlsConnect({ host: dialHost, port, servername: isIP(dialHost) ? undefined : dialHost }) : connect(port, dialHost);
@@ -597,6 +613,11 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
   up.on('error', () => socket.destroy());
   socket.on('error', () => up.destroy());
   socket.on('close', () => up.destroy());
+  if (opts) {
+    const cut = () => { up.destroy(); socket.destroy(); };
+    opts.signal.addEventListener('abort', cut, { once: true });
+    up.once('close', () => opts.signal.removeEventListener('abort', cut));
+  }
   const headers: Record<string, unknown> = { ...req.headers, host: u.host, ...key() };
   delete headers.cookie;
   // Strip all x-rf-* and x_rf_* headers so external callers can never spoof internal nonces (§3.1.1).
@@ -606,7 +627,7 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
   up.write(`GET ${path} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`);
   up.write(head);
   socket.pipe(up);
-  if (!onGone) {
+  if (!onGone && !opts) {
     up.once('close', closeDownstream);
     up.pipe(socket);
     return;
@@ -616,8 +637,9 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
   const checkStatus = (line: string) => {
     const status = Number(/^HTTP\/\d+\.\d+\s+(\d{3})\b/.exec(line)?.[1]);
     if (status === 404 || status === 410) {
-      try { onGone(); } catch {}
+      try { onGone?.(); } catch {}
     }
+    try { opts?.onStatus(status); } catch { socket.destroy(); }
   };
   const onEnd = () => {
     if (done) return;
@@ -2320,6 +2342,9 @@ export type Opened = {
   disallow?: string[];
   hardExcept?: string[];
   loadedEmptyUnderPolicy?: boolean;
+  guard?: GuardMode;
+  loginGeneration?: string;
+  manual?: true;
 };
 
 export type ShotManifestItem = {
@@ -2380,6 +2405,7 @@ export type BrowserAuditManifest = {
   descV: number;
   redactV: number;
   extractorV: number;
+  guard?: GuardMode;
   sealedAt: string;
   finalCursors: { log: number; cdp: number; shot: number };
   gaps: SealGaps;
@@ -2391,9 +2417,10 @@ const journal = () => readJson<Record<string, Opened>>('browsers.json', {});
 const setJournal = (all: Record<string, Opened>) => replaceReadOnly(join(rfDir(), 'browsers.json'), JSON.stringify(all));
 const updateJournal = (id: string, patch: Partial<Opened>) => {
   const all = journal();
-  if (!all[id]) return;
+  if (!all[id]) return false;
   all[id] = { ...all[id], ...patch };
   setJournal(all);
+  return true;
 };
 
 const spoolRoot = () => join(rfDir(), 'browser-spool');
@@ -2696,14 +2723,15 @@ function isInstanceClosed(inst: Instance): boolean {
 
 async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCursor'>(
   state: DrainState, key: K,
-  opts: { path: (c: number) => string; target?: number; tolerate404: boolean; shouldStop: () => boolean; consume: (page: any, c: number) => { cursor: number; count: number } },
+  opts: { path: (c: number) => string; target?: number; tolerate404: boolean; shouldStop: () => boolean; signal?: AbortSignal; consume: (page: any, c: number) => { cursor: number; count: number } },
 ) {
   if (opts.target !== undefined && opts.target <= state[key]) return;
   for (;;) {
     if (opts.shouldStop()) return;
     let page: any;
-    try { page = await browserJson('GET', opts.path(state[key]), undefined, 5_000); }
+    try { page = await browserJson('GET', opts.path(state[key]), undefined, 5_000, opts.signal); }
     catch (e) {
+      if (opts.signal?.aborted) return;
       if (opts.tolerate404 && e instanceof HttpError && e.upstreamStatus === 404 && !(opts.target !== undefined && opts.target > state[key])) break;
       throw e;
     }
@@ -2726,7 +2754,7 @@ async function drainV2Streams(
   b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile'> & { hasShots?: boolean },
   inst: Instance,
   state: DrainState,
-  opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean } = {},
+  opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean; signal?: AbortSignal } = {},
 ) {
   const shouldStop = () => isInstanceDeleted(inst) || Boolean(opts.abortIf?.());
   if (shouldStop()) return;
@@ -2736,11 +2764,11 @@ async function drainV2Streams(
   const seenShotSeqs = new Set<number>(state.shotState.published.map(s => s.seq));
 
   // 1. Drain HTTP log pages (per-page 5s timeout only; no overall deadline)
-  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, consume: consumeJsonlPage(join(dir, 'http.jsonl')) });
+  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'http.jsonl')) });
 
   // 2. Drain CDP log pages
   if (b.cdpFile) {
-    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, consume: consumeJsonlPage(join(dir, 'cdp.jsonl')) });
+    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'cdp.jsonl')) });
   }
 
   // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
@@ -2748,7 +2776,7 @@ async function drainV2Streams(
     const shotsDone = () => state.shotState.published.length >= MAX_SHOTS || isInstanceClosed(inst);
     if (!shotsDone()) {
       await drainPagedStream(state, 'shotCursor', {
-        path: c => `/sessions/${id}/shots?after=${c}`, target: opts.targetCursors?.shot, tolerate404: true, shouldStop: () => shouldStop() || shotsDone(),
+        path: c => `/sessions/${id}/shots?after=${c}`, target: opts.targetCursors?.shot, tolerate404: true, shouldStop: () => shouldStop() || shotsDone(), signal: opts.signal,
         consume: (resp, cursor) => {
           const items: any[] = Array.isArray(resp?.items) ? resp.items : [];
           let changed = false;
@@ -2822,7 +2850,7 @@ async function drainV2Streams(
 function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
   let login: Login | undefined;
   let w: CatalogWebsite | undefined;
-  if (b.writeback) try {
+  if (b.writeback && !b.manual) try {
     const lent = use(inst, b.run, `web:${b.site}`);
     const catalogId = loginSiteId(lent.login);
     const cat = getCatalogSite(catalogId);
@@ -2833,7 +2861,8 @@ function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
       cat.status === 'active' &&
       cat.writeback === true &&
       !isHostDisallowed(new URL(cat.url).hostname) &&
-      b.generation === (cat.generation ?? 0)
+      b.generation === (cat.generation ?? 0) &&
+      (!b.guard || (b.siteId === catalogId && loginGeneration(lent.login) === b.loginGeneration && hasGuardMode(b.email, catalogId, b.guard)))
     ) {
       login = lent.login;
       w = cat;
@@ -2893,7 +2922,7 @@ export async function judgeBrowserSession(
   manifest: BrowserAuditManifest,
   opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string } = {},
 ): Promise<BrowserPolicySidecar | undefined> {
-  if (isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
+  if (manifest.guard || isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
   const res = readVerifiedWorkspaceFile(inst.dir, manifest.file, manifest.artifacts[manifest.file], MAX_AUDIT_LOG_BYTES);
   if (res.status === 'io_error') throw res.error ?? new Error(`failed reading browser audit log ${manifest.file}`);
@@ -3299,6 +3328,11 @@ function pumpBrowserJudgeQueue() {
         }
         return;
       }
+      if (manifest.guard) {
+        browserJudgeFailedThisPass.delete(key);
+        rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true });
+        return;
+      }
       await judgeBrowserSession(inst, manifest, { decide: job.decide });
       if (existsSync(policyPendingPathOf(inst.id, job.sessionId))) {
         // Missing/tampered audit left marker unresolved; defer for this refill pass so healthy overflow jobs still run.
@@ -3460,7 +3494,7 @@ async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: D
       if (!(e instanceof HttpError) || e.status === 500) throw e;
       if (sessionGone(e)) return { state, sealCursors, baseGaps, sealedAt, remote: 'gone' };
       if (attempt + 1 === attempts) {
-        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps:`, e);
+        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps`, b.guard ? '' : e);
         return { state, sealCursors, baseGaps, sealedAt, remote: 'live', failureReason: sealCursors ? 'drain_failed' : 'seal_failed' };
       }
     }
@@ -3501,6 +3535,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     version: 1, sessionId: id, openId: id, inst: inst.id, run: b.run, site: b.site, openIndex: b.openIndex ?? 1, email: b.email, file: b.file,
     ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
     descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V, sealedAt: sr.sealedAt, finalCursors,
+    ...(b.guard && { guard: b.guard }),
     gaps: gapsOf({
       base: sr.baseGaps,
       remoteGone: sr.remote === 'gone',
@@ -3516,11 +3551,11 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
   if (!instanceClosed) {
     mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
     replaceFile(manifestPathOf(inst.id, id), JSON.stringify(manifest, null, 1));
-    replaceFile(policyPendingPathOf(inst.id, id), '');
+    if (!b.guard) replaceFile(policyPendingPathOf(inst.id, id), '');
   }
 
   // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
-  if (sr.state != null && !b.writebackDone) {
+  if (sr.state != null && !b.writebackDone && !b.manual) {
     if (!source || source()) writebackLoginState(inst, b, sr.state);
     b.writebackDone = true;
     updateJournal(id, { writebackDone: true });
@@ -3585,7 +3620,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
       return ackRemoteAndForget(id, remote, sealed);
     }
     publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source, by);
-  } else if (!readPolicySidecar(inst.id, id)) {
+  } else if (!b.guard && !readPolicySidecar(inst.id, id)) {
     let hasManifest = false;
     try {
       statSync(manifestPathOf(inst.id, id));
@@ -3600,7 +3635,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
   }
 
   await ackRemoteAndForget(id, remote, sealed);
-  ensurePolicySidecar(inst, id, publishedManifest, decide);
+  if (!b.guard) ensurePolicySidecar(inst, id, publishedManifest, decide);
 }
 
 // ---- Closed-Session Browser Audit Manifest Reader & Integrity Verifier ----
@@ -3696,6 +3731,8 @@ function mergeHttpEntries(raw: any[]): any[] {
       ...(typeof end.resBytes === 'number' ? { resBytes: end.resBytes } : {}),
       ...(typeof end.ms === 'number' ? { ms: end.ms } : {}),
       ...(end.policy && !e.policy ? { policy: end.policy } : {}),
+      ...(end.guard && { guard: end.guard }),
+      ...((end.guard || e.guard) && typeof end.dispatch === 'string' && { dispatch: end.dispatch }),
     };
     if (!end.incomplete) delete next.incomplete;
     merged.push(next);
@@ -3729,7 +3766,7 @@ function readPolicySidecar(instId: string, sessionId: string): BrowserPolicySide
 
 export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offset?: number; limit?: number } = {}) {
   const manifest = loadAuditManifest(inst, sessionId);
-  const sidecar = readPolicySidecar(inst.id, sessionId);
+  const sidecar = manifest.guard ? undefined : readPolicySidecar(inst.id, sessionId);
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const limit = Math.min(2000, Math.max(1, Math.floor(opts.limit ?? 500)));
 
@@ -3925,7 +3962,8 @@ export async function reap(opts?: { skipLive?: boolean }) {
           if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
           await ackRemoteAndForget(id, remoteIds.has(id) ? 'live' : 'gone', latest.phase === 'sealed' || latest.phase === 'published');
         } else {
-          await finalizeV2Session(id, latest, inst, undefined, remoteIds.has(id));
+          try { await finalizeV2Session(id, latest, inst, undefined, remoteIds.has(id)); }
+          catch (e) { if (!latest.guard) throw e; throw new Error('guarded browser recovery failed'); }
         }
       } else {
         if (opts?.skipLive && (liveSessions.has(id) || journal()[id])) return;
@@ -4096,8 +4134,40 @@ export async function startBrowserReap(): Promise<BrowserReapHandle> {
   }
 }
 
+const hasGuardMode = (email: string, catalogId: string, mode: GuardMode) => {
+  try { return guardMode(email, catalogId) === mode; } catch { return false; }
+};
+
+// Only active v5 sessions have a monitor. Access changes should cut them even with no CDP or pending guard request.
+const guardChecks = new Set<() => void>();
+changes.on('change', (id: string) => {
+  if (id === 'tree') for (const check of guardChecks) check();
+});
+
+type ManualDrive = {
+  actor: string;
+  conn: Duplex;
+  active: boolean;
+  current: () => boolean;
+  life: AbortController;
+  timer: NodeJS.Timeout;
+  notify: () => void;
+};
+
+type Guarded = {
+  mode: GuardMode;
+  manual?: ManualDrive;
+  ready: boolean;
+  agent: AbortController;
+  audit: AbortController;
+  current: () => boolean;
+  stop?: () => void;
+  unmonitor?: () => void;
+};
+
 type Open = {
   id: string;
+  guard?: Guarded;
   rec: Opened;
   hasShots: boolean;
   lease?: WritebackLease;
@@ -4126,6 +4196,8 @@ export class Browsers {
   bySite = new Map<string, Open>();
   private opening = new Map<string, Promise<string | undefined>>();
   private closing = new Set<Promise<unknown>>();
+  private guardedSites = new Set<string>();
+  private retiringGuarded = new Map<string, { id: string; pending: boolean; reconciled?: () => void }>();
   private opens = new Map<string, number>();
   private refused = new Set<string>();
   private expired = new Set<string>();
@@ -4149,13 +4221,104 @@ export class Browsers {
     this.inst.append('server', 'expired', { run: this.run, login, name: site, runner });
   }
 
+  private modeFor(email: string, catalogId: string): GuardMode | undefined {
+    if (this.inst.id === 'try' || this.run <= 0) return undefined;
+    try { return guardMode(email, catalogId); }
+    catch { throw new HttpError(503, 'browser guard configuration is invalid'); }
+  }
+
+  private checkRetirement(site: string) {
+    const closing = this.retiringGuarded.get(site);
+    if (!closing) return;
+    if (closing.pending || readView<Record<string, Opened>>('browsers.json', {})[closing.id]) {
+      throw new HttpError(409, `the previous guarded browser on ${site} is still closing; wait for its audit to be saved`);
+    }
+    this.retiringGuarded.delete(site);
+    closing.reconciled?.();
+  }
+
+  private makeGuard(site: string, catalogId: string, b: Open, mode: GuardMode, opened: CatalogWebsite, writeEpoch?: string, loginGen?: string): Guarded {
+    const email = b.rec.email, workspace = treeView().series[this.inst.seriesId]?.workspace;
+    let grantView: ReturnType<typeof grantsView> | undefined, granted = false;
+    let policyInputs: readonly unknown[] = [], policyMatches = false;
+    const readonlyHosts = (w: CatalogWebsite) => (w.readOnlyHosts ?? []).join(',');
+    const current = () => {
+      if (this.ended || this.bySite.get(site) !== b || this.inst.doc.status !== 'open' || this.inst.closing || this.inst.hole
+        || (b.lease && (leases.get(b.lease.key) !== b.lease || b.lease.closing))) return false;
+      try {
+        const cur = use(this.inst, this.run, `web:${site}`);
+        const w = getCatalogSite(catalogId);
+        if (cur.email !== email || cur.login.id !== `web:${site}` || cur.login.expired || loginSiteId(cur.login) !== catalogId || loginGeneration(cur.login) !== loginGen
+          || !workspace || !w || w.status !== 'active' || loginEpoch(email, site, catalogId, cur.login, w) !== writeEpoch
+          || !hasGuardMode(email, catalogId, mode)) return false;
+        const grants = grantsView();
+        if (grantView !== grants) {
+          granted = Object.values(grants).some(g => g.kind !== 'service' && g.state === 'approved' && g.person === email
+            && g.site === site && g.workspace === workspace && grantMatchesLogin(g, cur.login));
+          grantView = grants;
+        }
+        if (!granted) return false;
+        if (w.via) {
+          const p = asPerson(email);
+          if (!b.via || !p || !can(p, 'vpn') || !vpnDefinitions()[w.via] || !hasActiveVpnTunnel(email, w.via, b.via.token)) return false;
+        }
+        const inputs = [w, hostPacksView(), letIn(), disallowedView(), readView('connections.json', {}), ceilingRev()];
+        if (inputs.some((v, i) => v !== policyInputs[i])) {
+          const host = new URL(w.url).hostname;
+          policyMatches = !isHostDisallowed(host) && !matchesAnyHost(except(), host)
+            && w.writeback === opened.writeback && readonlyHosts(w) === readonlyHosts(opened)
+            && allowedHosts(w).join(',') === b.allowed.join(',') && internalHosts(w).join(',') === b.internal.join(',')
+            && policyRevision(w.packs ?? []) === b.policyRev;
+          policyInputs = inputs;
+        }
+        return policyMatches;
+      } catch { return false; }
+    };
+    return { mode, current, ready: false, agent: new AbortController(), audit: new AbortController() };
+  }
+
+  private logGuardCleanupFailure(site: string) {
+    if (isInstanceDeleted(this.inst)) return;
+    this.inst.append('server', 'browsers', { run: this.run, error: `the guarded browser on ${site} could not finish closing; recovery will retry` });
+  }
+
+  private fenceAgent(guard: Guarded) {
+    guard.agent.abort();
+    const stop = guard.stop;
+    guard.stop = undefined;
+    stop?.();
+  }
+
+  private stopGuard(b: Open) {
+    const guard = b.guard;
+    if (!guard) return;
+    guard.unmonitor?.();
+    guard.audit.abort();
+    this.fenceAgent(guard);
+    if (guard.manual) {
+      clearInterval(guard.manual.timer);
+      guard.manual.life.abort();
+      guard.manual.conn.destroy();
+    }
+  }
+
+  private mustAllowAgent(site: string, b?: Open) {
+    if (b?.guard?.manual) throw new HttpError(409, `${site} is in the owner's manual control; wait for that browser to close, then check the website's state before retrying`);
+    if (b?.guard && (b.guard.agent.signal.aborted || !b.guard.current())) {
+      if (!this.ended && this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
+      throw new HttpError(409, `agent access to the guarded browser on ${site} ended`);
+    }
+  }
+
   // The login a browser on a website may use now, and the run's browser there if open: checked at every call and new connection,
   // and as its lending changes. One its runner must sign in to again is logged, so the instance carries on once they do.
   async lent(site: string, quiet = false) {
     try {
       if (this.ended) throw new HttpError(409, 'run stopped');
+      this.checkRetirement(site);
       // A try's stand-in instance (cli.ts) is in no workspace: any approved grant of its runner's does.
-      const { email, login } = use(this.inst, this.run, `web:${site}`), had = this.bySite.get(site), ws = tree().series[this.inst.seriesId]?.workspace;
+      const { email, login } = use(this.inst, this.run, `web:${site}`), had = this.bySite.get(site), ws = treeView().series[this.inst.seriesId]?.workspace;
+      if (!quiet) this.mustAllowAgent(site, had);
       if (!approved(site, email, ws, login)) throw Object.assign(new HttpError(403, unapproved(email, site, ws, login)), { refused: true });
       if (login.expired) throw Object.assign(new HttpError(409, `${email}'s login to ${site} has expired: they sign in to it again on the Logins page${resumeCopy(this.inst, this.run)}`), { login: login.id, since: loginGeneration(login) ?? '' });
       const catalogId = loginSiteId(login);
@@ -4178,8 +4341,18 @@ export class Browsers {
       const via = await vpnVia(email, w), current = use(this.inst, this.run, `web:${site}`), latestCatalogId = loginSiteId(current.login), latest = getCatalogSite(latestCatalogId);
       if (this.ended || current.email !== email || current.login.expired || !latest || latest.status !== 'active' || sessionEpoch(email, site, latestCatalogId, current.login, latest) !== epoch) throw new HttpError(409, `this run's login to ${site} changed while connecting`);
       if (this.bySite.get(site) !== had) return this.lent(site, quiet);
-      if (!approved(site, email, tree().series[this.inst.seriesId]?.workspace, current.login)) throw Object.assign(new HttpError(403, `${email}'s grant to use ${site} was revoked; this run goes on without it`), { refused: true });
+      if (!approved(site, email, treeView().series[this.inst.seriesId]?.workspace, current.login)) throw Object.assign(new HttpError(403, `${email}'s grant to use ${site} was revoked; this run goes on without it`), { refused: true });
       if (isHostDisallowed(new URL(latest.url).hostname)) throw Object.assign(new HttpError(403, `${site} is blocked by deployment policy; this run goes on without it`), { refused: true });
+      this.checkRetirement(site);
+      if (!quiet) this.mustAllowAgent(site, had);
+      const mode = this.modeFor(email, latestCatalogId);
+      if (mode) this.guardedSites.add(site);
+      if (had && (had.guard?.mode !== mode || (had.guard && !had.guard.current()))) {
+        await this.close(site);
+        if (quiet) return { email, login: current.login, catalogId: latestCatalogId, website: latest, had: undefined, via, mode };
+        return this.lent(site, quiet);
+      }
+      if (this.guardedSites.has(site) && !mode) throw new HttpError(409, `guard protection for ${site} is no longer available in this run`);
       if (had) {
         const nowAllowed = new Set(allowedHosts(latest));
         if (had.via?.token !== via?.token || had.via?.url !== via?.url || had.internal.join(',') !== internalHosts(latest).join(',') || had.allowed.some(h => !nowAllowed.has(h)) || had.policyRev !== policyRevision(latest.packs ?? [])) {
@@ -4188,7 +4361,7 @@ export class Browsers {
           return this.lent(site, quiet);
         }
       }
-      return { email, login, catalogId: latestCatalogId, website: latest, had, via };
+      return { email, login: current.login, catalogId: latestCatalogId, website: latest, had, via, mode };
     } catch (e) {
       if (!quiet) {
         const { login, since, refused } = e as { login?: string; since?: string; refused?: true };
@@ -4206,11 +4379,14 @@ export class Browsers {
       if (this.ended) return undefined;
       lender(this.inst, this.run);
       let lent;
-      try { lent = site === PRINT ? { email: '', login: undefined, catalogId: PRINT, website: undefined, had: this.bySite.get(site), via: undefined } : await this.lent(site); }
+      try { lent = site === PRINT ? { email: '', login: undefined, catalogId: PRINT, website: undefined, had: this.bySite.get(site), via: undefined, mode: undefined } : await this.lent(site); }
       catch (e) { if (this.ended) return undefined; throw e; }
-      const { email, login, catalogId, website: w, had, via } = lent;
-      if (this.ended) return undefined;
-      if (had) return had.id;
+      const { email, login, catalogId, website: w, had, via, mode } = lent;
+      if (this.ended || conn?.destroyed) return undefined;
+      this.checkRetirement(site);
+      if (this.bySite.get(site) !== had || (w && this.modeFor(email, catalogId) !== mode)) continue;
+      this.mustAllowAgent(site, had);
+      if (had && (!had.guard || had.guard.ready)) return had.id;
       if (this.opening.has(site)) return this.opening.get(site);
       const writeback = !!w?.writeback, key = `${email} ${site}`, other = writeback ? leases.get(key) : undefined;
       if (other) {
@@ -4223,7 +4399,14 @@ export class Browsers {
       const internal = w ? internalHosts(w) : [], allowed = w ? allowedHosts(w) : [], pRev = policyRevision(w?.packs ?? []);
       const openedDisallow = w ? Object.freeze([...disallowedView()]) : [];
       const openedHardExcept = w ? except() : [];
-      const rawState = w ? JSON.parse(secret(email, login!.id)) : undefined;
+      let rawState: unknown;
+      if (w) {
+        try { rawState = JSON.parse(secret(email, login!.id)); }
+        catch (e) {
+          if (!mode) throw e;
+          throw new HttpError(409, `could not read the saved login for ${site}; sign in again on the Logins page`);
+        }
+      }
       const state = w ? trimBrowserState(rawState, allowed, openedHardExcept, openedDisallow) : undefined;
       const loadedEmptyUnderPolicy = Boolean(w && hasUsableBrowserState(rawState) && !hasUsableBrowserState(state));
       const reuseEpoch = w ? sessionEpoch(email, site, catalogId, login, w) : undefined;
@@ -4233,7 +4416,7 @@ export class Browsers {
         if (loginEpoch(email, site, catalogId) !== writeEpoch) return false;
         try {
           const cur = use(this.inst, this.run, `web:${site}`);
-          return cur.email === email && !cur.login.expired && approved(site, email, tree().series[this.inst.seriesId]?.workspace, cur.login);
+          return cur.email === email && !cur.login.expired && approved(site, email, treeView().series[this.inst.seriesId]?.workspace, cur.login);
         } catch (e) {
           if (e instanceof HttpError) return false;
           throw e;
@@ -4244,10 +4427,14 @@ export class Browsers {
         lease = tryTakeLease(key, this, () => this.nudge(site, lease!));
         if (!lease) { releaseSignInRef?.(); continue; }
       }
-      const generation = w?.generation ?? 0;
-      const opening = w ? openSession(catalogId, w, 7200, state, via, this.run > 0) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined }));
-      let registered = false;
-      const ready = opening.then(async ({ id, shots: shotsPath, cdpLog }) => {
+      const generation = w?.generation ?? 0, loginGen = loginGeneration(login);
+      const opening = w ? openSession(catalogId, w, 7200, state, via, this.run > 0, mode) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined, guard: undefined }));
+      let registered = false, createdId: string | undefined;
+      const ready = opening.then(async ({ id, shots: shotsPath, cdpLog, guard: echoed }) => {
+        createdId = typeof id === 'string' && SAFE_OPEN_ID_RE.test(id) ? id : undefined;
+        if (mode && (!createdId || !echoed || typeof echoed !== 'object' || !('v' in echoed) || echoed.v !== 1 || !('mode' in echoed) || echoed.mode !== mode)) {
+          throw new HttpError(502, 'browser service did not confirm the requested guard');
+        }
         const n = (this.opens.get(site) ?? 0) + 1;
         const suffix = n > 1 ? ` ${n}` : '';
         const file = `browser/run ${this.run} ${site}${suffix}.jsonl`;
@@ -4259,12 +4446,41 @@ export class Browsers {
           ...(openedDisallow.length && { disallow: [...openedDisallow] }),
           ...(openedHardExcept.length && { hardExcept: openedHardExcept }),
           ...(loadedEmptyUnderPolicy && { loadedEmptyUnderPolicy: true }),
+          ...(mode && { guard: mode, siteId: catalogId, loginGeneration: loginGen }),
         };
         const b: Open = { id, rec, hasShots, lease, epoch: reuseEpoch, source, conns: 0, via, internal, allowed, policyRev: pRev, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 }, releaseSignInRef };
+        if (mode && w) b.guard = this.makeGuard(site, catalogId, b, mode, w, writeEpoch, loginGen);
+        setJournal({ ...journal(), [id]: rec });
         this.opens.set(site, n);
         this.bySite.set(site, b);
         registered = true;
-        setJournal({ ...journal(), [id]: rec });
+        const guard = b.guard;
+        if (guard) {
+          try {
+            if (!guard.current()) throw new HttpError(409, 'website access changed while opening its guarded browser');
+            const check = () => {
+              if (guard.current() && (!guard.manual || guard.manual.current())) return true;
+              if (!this.ended && this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
+              return false;
+            };
+            guardChecks.add(check);
+            guard.unmonitor = () => { guardChecks.delete(check); };
+            try {
+              guard.stop = startGuard({ sessionId: id, inst: this.inst, run: this.run, site, catalogId, owner: email, mode: guard.mode,
+                decide: this.decide, current: () => !guard.manual && !guard.agent.signal.aborted && check() });
+              if (guard.agent.signal.aborted) this.fenceAgent(guard);
+            } catch { throw new HttpError(502, 'could not start the browser guard'); }
+            let started;
+            try { started = await browserJson('POST', `/sessions/${id}/guard/start`, {}, 35_000, guard.agent.signal); }
+            catch { throw new HttpError(502, 'browser service did not start the guarded session'); }
+            if (started?.started !== true || !guard.current()) throw new HttpError(502, 'guarded session did not start with current access');
+            guard.ready = true;
+          } catch (e) {
+            if (this.bySite.get(site) === b) await this.close(site).catch(() => this.logGuardCleanupFailure(site));
+            if (this.ended) return undefined;
+            throw e instanceof HttpError ? e : new HttpError(502, 'could not start the guarded browser');
+          }
+        }
         if (w && !this.cutted && !this.ended) {
           b.shotPoll = setInterval(() => { void this.drain(b).catch(() => {}); }, 15_000);
           b.shotPoll.unref?.();
@@ -4285,8 +4501,18 @@ export class Browsers {
         }
         this.idle(site, b);
         return id;
-      }).catch(e => {
-        if (!registered) releaseSignInRef?.();
+      }).catch(async e => {
+        if (!registered) {
+          if (mode) {
+            if (createdId) {
+              try { await close(createdId); } catch { scheduleReapRetry?.(); }
+              finally { liveSessions.delete(createdId); }
+            } else if (!(e instanceof HttpError && e.upstreamStatus === 404)) {
+              scheduleReapRetry?.(); // creation may have succeeded without a usable response
+            }
+          }
+          releaseSignInRef?.();
+        }
         if (lease && !lease.closing) lease.release();
         throw e;
       }).finally(() => this.opening.delete(site));
@@ -4305,6 +4531,8 @@ export class Browsers {
     const conn = typeof idOrConn === 'string' ? maybeConn! : idOrConn;
     const b = this.bySite.get(site);
     if (!b || (id !== undefined && b.id !== id)) return false;
+    this.mustAllowAgent(site, b);
+    if (b.guard && !b.guard.ready) return false;
     b.used = true;
     b.conns++;
     this.conns.set(conn, site);
@@ -4334,6 +4562,7 @@ export class Browsers {
     this.state = 'cut';
     this.life.abort();
     for (const b of this.bySite.values()) {
+      this.stopGuard(b);
       clearTimeout(b.idle);
       b.idle = undefined;
       clearInterval(b.shotPoll);
@@ -4345,7 +4574,7 @@ export class Browsers {
   private idle(site: string, b: Open) {
     clearTimeout(b.idle);
     b.idle = undefined;
-    if (this.ended || b.conns > 0) return;
+    if (this.ended || b.conns > 0 || b.guard?.manual) return;
     if (!b.rec.writeback && site !== PRINT) return;
     const wait = site === PRINT || (b.used && b.lease && b.lease.waiters > 0) ? 0 : IDLE_MS;
     b.idle = setTimeout(() => this.close(site).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: e.message })), wait).unref();
@@ -4356,7 +4585,7 @@ export class Browsers {
     if (lease.closing) return true;
     if (this.ended) return false;
     const b = this.bySite.get(site);
-    if (!b || b.conns > 0 || !b.used) return false;
+    if (!b || b.conns > 0 || !b.used || b.guard?.manual) return false;
     clearTimeout(b.idle);
     b.idle = undefined;
     void this.close(site).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: e.message }));
@@ -4365,7 +4594,9 @@ export class Browsers {
 
   async closeUnlent() {
     await Promise.all([...this.bySite.keys()].filter(site => site !== PRINT).map(async site => {
-      try { await this.lent(site, true); } catch { await this.close(site); }
+      const guard = this.bySite.get(site)?.guard;
+      if (guard) { if (!guard.current() || (guard.manual && !guard.manual.current())) await this.close(site); }
+      else try { await this.lent(site, true); } catch { await this.close(site); }
     }));
   }
 
@@ -4376,27 +4607,77 @@ export class Browsers {
 
   // The run's open browsers on websites, which whoever sees its instance may watch, by website, with their sessions.
   watchable(): Map<string, string> {
-    return new Map([...this.bySite].filter(([site]) => site !== PRINT).map(([site, b]) => [site, b.id]));
+    return new Map([...this.bySite].filter(([site, b]) => site !== PRINT && (!b.guard || b.guard.ready)).map(([site, b]) => [site, b.id]));
+  }
+
+  view(site: string, sid?: string | null): { id: string; guarded: boolean } | undefined {
+    const b = this.bySite.get(site);
+    if (this.ended || site === PRINT || !b || (sid != null && b.id !== sid) || (b.guard && (!b.guard.ready || !b.guard.current()))) return;
+    return { id: b.id, guarded: !!b.guard };
+  }
+
+  guardedViews() {
+    return Object.fromEntries([...this.bySite].flatMap(([site, b]) => b.guard?.ready ? [[site, { mode: b.guard.mode, manual: !!b.guard.manual }]] : []));
   }
 
   // Those of them in `email`'s login, which they may take control of from the page.
   yours(email: string): string[] {
-    return [...this.bySite].filter(([, b]) => b.rec.email === email).map(([site]) => site);
+    return [...this.bySite].filter(([, b]) => b.rec.email === email && (!b.guard || b.guard.ready)).map(([site]) => site);
   }
 
   // Its person taking control of the run's browser on `site` over `conn`, which holds it open as the agent's connections do: logged
   // as theirs.
   drive(site: string, email: string, conn: Duplex): string {
-    if (!this.yours(email).includes(site)) throw new HttpError(404, `no browser of this run on ${site} in your login`);
     const b = this.bySite.get(site);
-    if (!b || !this.connected(site, b.id, conn)) throw new HttpError(404, `no browser of this run on ${site} in your login`);
+    if (!b || b.rec.email !== email || b.guard || !this.connected(site, b.id, conn)) throw new HttpError(404, `no browser of this run on ${site} in your login`);
     this.inst.append(email, 'browser', { run: this.run, site, action: 'drive' });
     return b.id;
+  }
+
+  // Reserve the exact page before dialing its drive socket. Only the browser service can turn off its guard, on a successful upgrade.
+  beginManual(site: string, email: string, sid: string, conn: Duplex, may: () => boolean, notify: () => void) {
+    const b = this.bySite.get(site), guard = b?.guard;
+    if (!b || !guard?.ready || guard.manual || b.id !== sid || b.rec.email !== email || conn.destroyed || !guard.current() || !may()) {
+      throw new HttpError(404, `no guarded browser of this run on ${site} available for manual control in your login`);
+    }
+    // A driver could sign in to a different account. Never write back this session's state,
+    // even across restart or if the upgrade succeeded remotely but RF never got its answer.
+    if (!updateJournal(sid, { manual: true })) throw new HttpError(409, 'no journal for the guarded browser');
+    b.rec.manual = true;
+    const deadline = performance.now() + 10_000;
+    const current = () => {
+      try { return !conn.destroyed && (manual.active || performance.now() < deadline) && may(); }
+      catch { return false; }
+    };
+    const retire = () => {
+      if (this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
+    };
+    const timer = setInterval(() => { if (!guard.current() || !current()) retire(); }, 1_000).unref();
+    const manual: ManualDrive = { conn, actor: email, active: false, current, life: new AbortController(), timer, notify };
+    guard.manual = manual;
+    conn.once('close', retire);
+    clearTimeout(b.idle);
+    this.fenceAgent(guard);
+    for (const [agent, on] of this.conns) if (on === site) agent.destroy();
+    changes.emit('change', this.inst.id);
+    return {
+      signal: manual.life.signal,
+      onStatus: (status: number) => {
+        if (status !== 101) return; // pass the refusal through; the disconnect then retires this session
+        if (!guard.current() || !current()) return retire();
+        manual.active = true;
+        this.inst.append(email, 'browser', { run: this.run, site, sessionId: sid, action: 'manual-drive',
+          text: `The owner took manual control of the browser on ${site}. Agent browser input is paused until it closes.` });
+        notify();
+      },
+    };
   }
 
   // The agent found the website signed out: the runner's login is marked expired, and logged so, for them to sign in again, which
   // wakes the instance, and its browser closes.
   async expire(site: string): Promise<string> {
+    this.checkRetirement(site);
+    this.mustAllowAgent(site, this.bySite.get(site));
     const { email, login } = use(this.inst, this.run, `web:${site}`);
     saveLogin(email, { ...login, expired: true });
     this.logExpired(login.id, loginGeneration(login) ?? '', site, email);
@@ -4414,17 +4695,22 @@ export class Browsers {
     let status = 200, bytes = 0, refused: string | undefined;
     try {
       const { had } = await this.lent(site);
-      if (!had) throw new HttpError(409, `no browser on ${site} in this run: connect to it at $RF_BROWSERS/${site} first`);
+      if (!had || (had.guard && !had.guard.ready)) throw new HttpError(409, `no browser on ${site} in this run: connect to it at $RF_BROWSERS/${site} first`);
       let file: IncomingMessage;
       try {
-        file = await request('GET', files(had.id, path));
+        file = await request('GET', files(had.id, path), undefined, undefined, had.guard?.agent.signal);
       } catch (e) {
         if (sessionGone(e) && (e.upstreamStatus === 410 || /no such session|session gone/i.test(e.message))) {
           this.evictGone(site, had.id);
         }
+        if (had.guard) throw new HttpError(502, 'guarded browser download failed');
         throw e;
       }
-      try { if (this.ended) throw new HttpError(409, 'run stopped'); lender(this.inst, this.run); } catch (e) { file.destroy(); throw e; }
+      try {
+        if (this.ended) throw new HttpError(409, 'run stopped');
+        this.mustAllowAgent(site, had);
+        lender(this.inst, this.run);
+      } catch (e) { file.destroy(); throw e; }
       file.on('data', c => (bytes += c.length));
       res.writeHead(200, { 'content-type': file.headers['content-type'] ?? 'application/octet-stream' });
       await pipeline(file, res);
@@ -4459,7 +4745,8 @@ export class Browsers {
   // Evict a session that the browser service reported gone (404/410) so polling stops and the next connection opens a fresh browser.
   // Run normal finalization so TTL-sealed audited sessions still salvage state and audit tail via /seal.
   evictGone(site: string, id: string, skipConn?: Duplex) {
-    if (this.ended || this.bySite.get(site)?.id !== id) return;
+    const b = this.bySite.get(site);
+    if (this.ended || b?.id !== id || (skipConn && b.guard?.manual)) return;
     void this.close(site, { skipConn }).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: (e as Error).message }));
   }
 
@@ -4477,7 +4764,8 @@ export class Browsers {
     const state = { logCursor: b.logCursor, cdpCursor: b.cdpCursor, shotCursor: b.shotSeq, shotState: b.shotState };
     try {
       await drainV2Streams(b.id, { ...b.rec, hasShots: b.hasShots }, this.inst, state, {
-        abortIf: () => this.ended,
+        abortIf: () => this.ended || Boolean(b.guard && this.bySite.get(b.rec.site) !== b),
+        signal: b.guard?.audit.signal,
       });
     } catch (e) {
       if (sessionGone(e)) this.evictGone(b.rec.site, b.id);
@@ -4521,7 +4809,17 @@ export class Browsers {
     const targets = [...this.bySite].filter(([site]) => !only || site === only);
     const closing = Promise.allSettled(targets.map(async ([site, b]) => {
       const { id, rec, lease, source, idle, shotPoll } = b;
+      const manual = b.guard?.manual;
+      const reconciled = manual && (() => {
+        if (isInstanceDeleted(this.inst)) return;
+        this.inst.append('server', 'browser', { run: this.run, site, sessionId: id, driver: manual.actor, action: manual.active ? 'manual-ended' : 'manual-cancelled',
+          text: `The browser on ${site} closed after a manual handoff. Check current website state in a fresh guarded browser before retrying; edits or autosaves may already have taken effect.` });
+        manual.notify();
+      });
+      const retirement = b.guard && { id, pending: true, reconciled };
+      if (retirement) this.retiringGuarded.set(site, retirement);
       this.bySite.delete(site);
+      this.stopGuard(b);
       clearTimeout(idle);
       clearInterval(shotPoll);
       if (lease) lease.closing = true;
@@ -4529,10 +4827,15 @@ export class Browsers {
       try {
         await b.draining?.catch(() => {});
         await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide, opts?.by ?? 'server');
+      } catch (e) {
+        if (!b.guard) throw e;
+        throw new HttpError(502, `guarded browser on ${site} could not finish closing`);
       } finally {
         b.releaseSignInRef?.();
         liveSessions.delete(id);
+        if (retirement) retirement.pending = false;
         const cur = journal()[id];
+        if (retirement && !cur) this.retiringGuarded.delete(site);
         if (lease) {
           if (needsWritebackHold(cur)) {
             lease.owner = 'restart';
@@ -4544,6 +4847,7 @@ export class Browsers {
         }
         if (cur) scheduleReapRetry?.();
       }
+      reconciled?.();
     })).then(results => {
       const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (failed) throw failed.reason;
