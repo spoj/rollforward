@@ -1,5 +1,6 @@
 import { createHash, createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError } from './store.ts';
@@ -313,6 +314,31 @@ export function session(req: IncomingMessage): Me | null {
   const id = unb64(email), u = usersView()[id];
   if (!u || !(Number(exp) > Date.now()) || !same(sig, mac(`${id} ${exp} ${u.epoch ?? 0}`))) return null;
   return asPerson(id, u);
+}
+
+// Clearing the cookie in another tab cannot change the original Upgrade
+// request. Hold only live sockets by a digest of the verified session signature.
+const logoutSockets = new Map<string, Set<Duplex>>();
+function logoutId(req: IncomingMessage) {
+  const sig = cookies(req).rf_session?.split('.')[2];
+  return sig && createHash('sha256').update(sig).digest('hex');
+}
+export function closeOnLogout(req: IncomingMessage, socket: Duplex) {
+  const id = logoutId(req);
+  if (!id || !session(req) || socket.destroyed) return void socket.destroy();
+  let set = logoutSockets.get(id);
+  if (!set) logoutSockets.set(id, set = new Set());
+  set.add(socket);
+  socket.once('close', () => {
+    set.delete(socket);
+    if (!set.size && logoutSockets.get(id) === set) logoutSockets.delete(id);
+  });
+}
+function disconnectSession(req: IncomingMessage) {
+  const id = logoutId(req);
+  if (!id) return;
+  for (const socket of logoutSockets.get(id) ?? []) socket.destroy();
+  logoutSockets.delete(id);
 }
 
 // Lets someone in whom Microsoft has vouched for: records them, with the Entra groups their token names (once the
@@ -711,7 +737,9 @@ export async function authenticate(req: IncomingMessage, res: ServerResponse, ur
     res.end(JSON.stringify({ clientId: oidc.clientId, resource: oidc.clientId ? `api://${oidc.clientId}` : '', scope: oidc.clientId ? `api://${oidc.clientId}/${apiScope}` : '' }));
   } else if (url.pathname === '/auth/logout' && req.method === 'POST') {
     const { publicUrl } = requireResolvedOrigin();
+    disconnectSession(req);
     const end = (await discovery().catch(() => undefined))?.end_session_endpoint;
+    disconnectSession(req); // also cut upgrades racing the identity-provider lookup
     res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': cookie('rf_session', '', 0) });
     res.end(JSON.stringify({ next: end ? `${end}?post_logout_redirect_uri=${encodeURIComponent(publicUrl + '/')}` : '/' }));
   } else {
