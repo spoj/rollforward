@@ -8,14 +8,14 @@ import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
 import { seriesSettings, type Authority } from './series.ts';
-import { eligibleRepeats } from './repeat.ts';
+import { claimApiRepeat, eligibleRepeats, graphRepeatTrial, type RepeatOperation } from './repeat.ts';
 import { currentMessage, isPerson, logIndex, namedAskTarget, type LogIndex } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
-import { compactDecision, evidence, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerReply, type Verdict } from './execpolicy.ts';
+import { compactDecision, evidence, includesApproval, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerReply, type Verdict } from './execpolicy.ts';
 import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
@@ -804,7 +804,7 @@ export function buildRunAuthorityAndTask(
   inst: Instance,
   opts: { owner: string; uptoSeq?: number; epoch?: number; workspace?: string; autonomous?: boolean; run?: number; site?: string; taskOverride?: string;
     // Opt in explicitly at dispatch. Retrospective windows must never borrow a later approval.
-    live?: { site: string; connection?: never } | { connection: string; site?: never } },
+    live?: { site: string; connection?: never } | { connection: string; site?: never; operation?: RepeatOperation } },
 ): { authority: AuthorityContext; task: string; repeatRevision?: string } {
   const authority = instanceAuthorityContext(inst, opts.owner, {
     uptoSeq: opts.uptoSeq,
@@ -1415,6 +1415,8 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     const initialPolicy = c && mayWrite && resolveExecPolicyMode(scope) === 'enforce' ? loadExecPolicyConfig() : undefined;
     const pinned = c && initialPolicy ? pinWrite(c, runOwner, host) : undefined;
     const draftArmed = c?.type === 'graph' && draftSelected && !!initialPolicy;
+    const draftPilot = () => c?.type === 'graph' && graphRepeatTrial(a.inst.seriesId, runOwner);
+    const repeatTrial = !!pinned && draftPilot();
     const draftDeadline = graphDraftDeadline(started, initialPolicy?.decide?.deadlineMs);
     const draftBase = upstreams[host] ?? url.origin;
     let authorizeDraft: ((check: () => void) => Promise<string>) | undefined;
@@ -1425,7 +1427,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       if (!pinned) return;
       if (disconnected() || (a.live && !a.live())) throw new HttpError(409, 'caller disconnected or run stopped');
       if (loadExecPolicyConfig() !== initialPolicy || resolveExecPolicyMode(scope) !== 'enforce' ||
-          (draftTarget && draftSelected !== graphDraftTrial(a.inst.seriesId, runOwner)))
+          (draftTarget && draftSelected !== graphDraftTrial(a.inst.seriesId, runOwner)) || repeatTrial !== draftPilot())
         throw new HttpError(409, 'policy changed during request; retry');
       if (selected && selected.email !== runOwner) throw new HttpError(409, 'credential owner changed');
       pinned(selected?.login, bearer, permitted);
@@ -1715,13 +1717,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       if (decision.action === 'escalate') {
         const decide = resolveDecider(cfg);
         const deadlineMs = cfg.decide?.deadlineMs ?? 8000;
+        // Raw bytes and headers are for the local operation check only. Do not
+        // attach them to the judge payload, repeat terms, request log or audit.
+        const operation = { host, method, target: req.url!, pathname: targetPath, search: url.search, headers: req.headers, offer, raw, body };
         const authorityOpts = {
           owner: instOwner,
           epoch: runAuth?.epoch,
           workspace: runAuth?.workspace,
           autonomous: runAuth?.autonomous,
           run: a.n,
-          ...(c && { live: { connection: c.name } }),
+          ...(c && effectiveMode === 'enforce' && { live: { connection: c.name, operation } }),
         };
         const buildDecideInput = ({ authority, task }: ReturnType<typeof buildRunAuthorityAndTask>): DecideInput => {
           context = evidence(authority);
@@ -1760,9 +1765,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             if (staleReason()) throw new HttpError(409, 'API review is no longer current');
           };
           const input = buildDecideInput(reviewed);
+          const hasRules = !!reviewed.authority.repeatApprovals?.length;
+          // No fallback to a read classification or an unbound allow after the
+          // daily claim, Stop, or an unsupported operation filters out the rule.
+          const needsApproval = guardedDraft || repeatTrial || hasRules;
+          if (needsApproval) input.requireChangeApproval = true;
+          const authorizedChange = (v: Verdict) => includesApproval(reviewed.authority, v.approval)
+            && (v.effect === 'change' || (v.effect === undefined && !hasRules));
           if (reviewed.authority.incomplete) {
             decision.stage2 = { action: 'deny', reason: 'authority_incomplete' };
-          } else if (guardedDraft && !reviewed.authority.signedProposals.length && !reviewed.authority.repeatApprovals?.length) {
+          } else if (needsApproval && !reviewed.authority.signedProposals.length && !hasRules) {
             decision.stage2 = { action: 'deny', reason: 'draft_no_approval' };
           } else if (!decide) {
             decision.stage2 = { action: 'deny', reason: 'no_decider' };
@@ -1772,7 +1784,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
               decision.stage2 = guardedDraft ? await reviewGraphDraftSend({
                 pathname: targetPath, search: url.search, method, hasBody: bodyExpected || !!body?.length,
                 headers: req.headers, base: draftBase, authorize: authorizeDraft!, runner: as, offer,
-                deadline, signal: closed.signal, authorityCurrent: () => !authorityFailure(),
+                deadline, signal: closed.signal, authorityCurrent: () => !authorityFailure(), authorizedChange,
                 checkpoint: () => {
                   if (!authorizeDraft || resolveDecider(cfg) !== decide)
                     throw new HttpError(409, 'draft send access changed');
@@ -1783,6 +1795,10 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
               }, (graphDraftSend, signal, check) => decide({ ...input, graphDraftSend }, signal, check))
                 : await reviewWrite(decide, input, deadline, closed.signal, beforeRequest);
             } finally { res.off('close', close); }
+          }
+          if (decision.stage2.action === 'allow' && (needsApproval || decision.stage2.approval !== undefined)
+              && !authorizedChange(decision.stage2)) {
+            decision.stage2 = { action: 'deny', reason: 'no_matching_approval' };
           }
           recordStage2Cost(a.inst, decision.stage2, {
             run: a.n,
@@ -1807,7 +1823,18 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             refusePolicy();
             return;
           }
-          beforeDial = beforeRequest;
+          const ref = decision.stage2.approval;
+          beforeDial = () => {
+            beforeRequest();
+            if (typeof ref !== 'string') return;
+            // The send audit itself can run synchronous listeners. Do not spend
+            // the day until everything else has passed, including that last check.
+            let claimed = false;
+            try { claimed = !!c && claimApiRepeat(a.inst, a.n, c.name, operation, ref, reviewed.repeatRevision); }
+            catch { /* An uncertain marker cannot release this request. */ }
+            if (!claimed || closed.signal.aborted || disconnected() || performance.now() >= deadline)
+              throw new HttpError(409, 'cannot verify repeat attempt; check the destination before retrying');
+          };
         } else if (decide) {
           // This write does not wait for the judge. Review the case that was sent, not later changes.
           deferredJudge = buildDecideInput(buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq }));

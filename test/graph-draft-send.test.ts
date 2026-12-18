@@ -104,7 +104,7 @@ beforeEach(async () => {
   await setConnection('graph', { type: 'graph' }, owner);
   saveLogin(owner, login(), entra.refresh(owner));
   onRead = (_, res) => { json(res, draft()); };
-  setExecPolicyDecider(async () => ({ action: 'allow', reason: 'test allow' }));
+  setExecPolicyDecider(async q => ({ action: 'allow', reason: 'test allow', approval: q.graphDraftSend && q.authority?.signedProposals[0]?.seq }));
 });
 after(() => {
   setExecPolicyDecider(undefined);
@@ -166,7 +166,7 @@ test('a current API repeat rule can supply approval, but editing it during the s
   const { repeatSettings } = await import('../src/repeat.ts');
   writeJson('capabilities.json', { 'repeat-approval': [owner] });
   t.after(() => writeJson('capabilities.json', {}));
-  saveLogin(owner, { ...login(), scopes: scopes.split(' ') }, entra.refresh(owner));
+  saveLogin(owner, { ...login(), account: owner, scopes: scopes.split(' ') }, entra.refresh(owner));
   const run = runFor(undefined, false), me = asPerson(owner)!;
   const rule = { kind: 'connection' as const, name: 'graph', instruction: 'Send the monthly summary to the accounts list.',
     action: 'Send summary', target: 'Accounts list', conditions: 'Only after review', expires: '2099-01-01T00:00:00.000Z' };
@@ -176,7 +176,7 @@ test('a current API repeat rule can supply approval, but editing it during the s
     assert.deepEqual(q.authority?.repeatApprovals, [rules[0].rule]);
     assert.deepEqual(q.graphDraftSend, expected());
     reviewed++;
-    return { action: 'allow', reason: 'within terms' };
+    return { action: 'allow', reason: 'within terms', effect: 'change', approval: rules[0].rule.id };
   });
   assert.equal((await send(run)).status, 202);
   calls.length = 0;
@@ -197,7 +197,7 @@ test('Stop on a repeat-only draft prevents the second read, even with an allow',
   const { repeatSettings } = await import('../src/repeat.ts');
   writeJson('capabilities.json', { 'repeat-approval': [owner] });
   t.after(() => writeJson('capabilities.json', {}));
-  saveLogin(owner, { ...login(), scopes: scopes.split(' ') }, entra.refresh(owner));
+  saveLogin(owner, { ...login(), account: owner, scopes: scopes.split(' ') }, entra.refresh(owner));
   const run = runFor(undefined, false), me = asPerson(owner)!;
   const rule = { kind: 'connection' as const, name: 'graph', instruction: 'Send the summary.',
     action: 'Send', target: 'Accounts', conditions: 'On Friday only', expires: '2099-01-01T00:00:00.000Z' };
@@ -248,7 +248,8 @@ test('opted-in send adjudicates only exact address facts, rechecks, then dispatc
     assert.doesNotMatch(JSON.stringify(factsOf(q)), /synthetic-draft|opaque-revision|ignored-name|sk-or-v1/);
     assert.ok(!JSON.stringify(q.authority).includes(privateTo), 'facts are separate from authority');
     // A provider or test adapter may echo arbitrary data. It is never copied into the audit.
-    return { action: 'allow', reason: privateTo + secretMarker, model: privateBcc, cost: 0.000001, pAllow: 0.99 };
+    return { action: 'allow', reason: privateTo + secretMarker, model: privateBcc, cost: 0.000001, pAllow: 0.99,
+      approval: q.authority?.signedProposals[0]?.seq };
   });
   assert.equal((await send(run, path, { headers: { authorization: 'Bearer client-supplied-credential' } })).status, 202);
   assert.equal(seen, 1);
@@ -266,6 +267,19 @@ test('opted-in send adjudicates only exact address facts, rechecks, then dispatc
   assert.equal(stage2(run)?.reason, 'draft_review_allowed');
   const log = JSON.stringify(run.inst.log);
   for (const value of [privateTo, privateBcc, secretMarker, draftId, 'opaque-revision', calls[2].bearer!, 'client-supplied-credential']) assert.ok(!log.includes(value));
+});
+
+test('an unbound or contradictory draft allow cannot cause a second lookup or send', async () => {
+  for (const ref of [undefined, 999, privateBcc, 'read']) {
+    const run = runFor();
+    calls.length = 0;
+    setExecPolicyDecider(async q => ({ action: 'allow', reason: 'test', effect: ref === 'read' ? 'read' : 'change',
+      approval: ref === 'read' ? q.authority?.signedProposals[0]?.seq : ref }));
+    assert.equal((await send(run)).status, 403);
+    assert.equal(stage2(run)?.reason, 'draft_no_approval');
+    assert.deepEqual(methods(), ['GET']);
+    assert.ok(!JSON.stringify(run.inst.log).includes(privateBcc));
+  }
 });
 
 test('no additional RPCs when not opted in, outside enforce, for other operations, or without a judge', async () => {
@@ -303,7 +317,7 @@ test('checks the selected mailbox first and supports a ticked shared mailbox wit
   onRead = (_, res) => { json(res, draft(shared)); };
   setExecPolicyDecider(async q => {
     assert.deepEqual(factsOf(q), expected(shared));
-    return { action: 'allow', reason: 'test' };
+    return { action: 'allow', reason: 'test', approval: q.authority?.signedProposals[0]?.seq };
   });
   assert.equal((await send(run, sharedPath, { headers: { prefer: 'IdType="ImmutableId"' } })).status, 202);
   assert.deepEqual(methods(), ['GET', 'GET', 'POST']);
@@ -316,7 +330,7 @@ test('draft reads need positive evidence from this bearer, even for an already s
   let granted: string | undefined;
   renewal(t, () => ({ scope: granted }));
   let judges = 0;
-  setExecPolicyDecider(async () => { judges++; return { action: 'allow', reason: 'test' }; });
+  setExecPolicyDecider(async q => { judges++; return { action: 'allow', reason: 'test', approval: q.authority?.signedProposals[0]?.seq }; });
   for (const box of [owner, shared]) {
     const run = runFor([toOffer(box)]);
     const target = `/v1.0/users/${box}/messages/${draftId}/send`;
@@ -483,9 +497,9 @@ test('a decided allow does not dispatch after recipients, version or the second 
     { ...draft(), id: 'replacement' },
   ]) {
     onRead = (_, res) => { json(res, draft()); };
-    setExecPolicyDecider(async () => {
+    setExecPolicyDecider(async q => {
       onRead = (_, res) => { json(res, changed); };
-      return { action: 'allow', reason: privateBcc };
+      return { action: 'allow', reason: privateBcc, approval: q.authority?.signedProposals[0]?.seq };
     });
     assert.equal((await send(run)).status, 403);
     assert.equal(stage2(run)?.reason, changed.id === draftId ? 'draft_evidence_changed' : 'draft_evidence_unavailable');
@@ -522,7 +536,7 @@ test('revocation while reading, while judging or during the recheck does not dis
   }
   process.env.RF_EXECPOLICY_MODE = 'enforce';
   let invoked = 0;
-  setExecPolicyDecider(async () => { invoked++; return { action: 'allow', reason: 'approved' }; });
+  setExecPolicyDecider(async q => { invoked++; return { action: 'allow', reason: 'approved', approval: q.authority?.signedProposals[0]?.seq }; });
   for (const reads of [1, 2]) {
     await setConnection('graph', { type: 'graph' }, owner);
     const run = runFor();
@@ -659,7 +673,7 @@ test('no late allow and no leaked judge errors; the same deadline applies to bot
   calls.length = 0;
   for (const reads of [1, 2]) {
     calls.length = 0;
-    setExecPolicyDecider(async () => ({ action: 'allow', reason: 'approved' }));
+    setExecPolicyDecider(async q => ({ action: 'allow', reason: 'approved', approval: q.authority?.signedProposals[0]?.seq }));
     onRead = (_, res) => {
       if (calls.length === reads) setTimeout(() => json(res, draft()), 250);
       else json(res, draft());

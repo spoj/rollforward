@@ -99,6 +99,7 @@ type DraftCheck = {
   // Checks current limits, liveness, mode, connection and login generation against this pending send.
   checkpoint: () => void;
   authorityCurrent: () => boolean;
+  authorizedChange: (v: Verdict) => boolean;
 };
 
 function readPlan(o: DraftCheck) {
@@ -203,9 +204,13 @@ export async function reviewGraphDraftSend(o: DraftCheck, judge: (facts: GraphDr
     judging = false;
     check();
     if (verdict.action !== 'allow') return { action: 'deny', reason: 'draft_review_denied', ...telemetry(verdict) };
+    // No second disclosure on an unbound allow, conflicting read verdict or
+    // a model-supplied identifier which the local authority never offered.
+    beforeRequest();
+    if (!o.authorizedChange(verdict)) return { action: 'deny', reason: 'draft_no_approval', ...telemetry(verdict) };
     const after = await read();
     if (before.revision !== after.revision || before.exact !== after.exact) throw new DraftRefusal('draft_evidence_changed');
-    return { action: 'allow', reason: 'draft_review_allowed', ...telemetry(verdict) };
+    return { action: 'allow', reason: 'draft_review_allowed', approval: verdict.approval, effect: 'change', ...telemetry(verdict) };
   } catch (e) {
     return { action: 'deny', reason: timedOut() ? 'draft_evidence_timeout' : e instanceof DraftRefusal ? e.message : judging ? 'draft_review_error' : 'draft_evidence_unavailable', ...telemetry(verdict) };
   } finally {
