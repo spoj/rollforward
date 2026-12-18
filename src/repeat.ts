@@ -1,8 +1,10 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { asPerson, can, type Me } from './auth.ts';
 import { logins, loginSiteId } from './logins.ts';
+import { parseJsonSafe, scrubFreeTextSecretsDetailed } from './redact.ts';
 import { seriesSettings, type Authority } from './series.ts';
 import { HttpError, seriesDir, type Instance } from './store.ts';
 import { canWork, changes, deepFreeze, fileView, readView, replaceFile, touchView, treeView } from './system.ts';
@@ -127,9 +129,17 @@ export function eligibleRepeats(inst: Instance, opts: { owner: string; epoch?: n
 }
 export const workerRepeats = (inst: Instance, lease: Authority) => applicable(inst, lease.owner, lease.epoch, Date.now(), undefined, lease).rules;
 
+type Change = { op: 'add' | 'edit' | 'stop'; revision: string; id?: string; rule?: Terms };
+export function parseRepeatChange(bytes: Buffer): Change {
+  if (bytes.length > 32768) throw new HttpError(413, 'a repeat approval request holds at most 32 KB');
+  const parsed = isUtf8(bytes) && parseJsonSafe(bytes.toString());
+  if (!parsed || !parsed.ok || parsed.dupKeys) throw new HttpError(400, 'give one JSON object with each field only once');
+  return parsed.value as Change; // shape and field values checked against the current scope below
+}
+
 // Caller is a freshly authenticated person (including the request's group restrictions), never a run.
 // The owner must have seen this series, epoch, destination selection and previous revision. No awaits.
-export function repeatSettings(series: string, me: Me, change?: { op: 'add' | 'edit' | 'stop'; revision: string; id?: string; rule?: Terms }) {
+export function repeatSettings(series: string, me: Me, change?: Change) {
   const t = treeView(), s = t.series[series], w = s && t.workspaces[s.workspace];
   if (!w || !canWork(me, w) || !can(me, 'repeat-approval')) throw new HttpError(403, 'repeat approvals require the explicit repeat-approval capability and workspace access');
   const settings = seriesSettings(seriesDir(series)), { epoch, consent } = settings, owner = me.email, workspace = s.workspace;
@@ -158,6 +168,12 @@ export function repeatSettings(series: string, me: Me, change?: { op: 'add' | 'e
     const input = change.rule;
     if (!input || !exact(input, ['kind', 'name', ...terms, 'expires'])) throw new HttpError(400, 'give the destination, instruction, limits and expiry');
     validate(input, now);
+    // Don't send credentials to runs or the judge. Redacting in place could remove a qualification.
+    for (const k of terms) {
+      const scrubbed = scrubFreeTextSecretsDetailed(input[k]);
+      if (scrubbed.redactedUnquotedSpan || scrubbed.text !== input[k])
+        throw new HttpError(400, 'remove possible credentials from the instruction and limits');
+    }
     const binding = choice(input)?.stamp;
     if (!binding) throw new HttpError(400, 'choose a current website or API connection selected for this series');
     if (next.length >= MAX_RULES) throw new HttpError(409, `stop a rule first; at most ${MAX_RULES} repeat approvals per series`);

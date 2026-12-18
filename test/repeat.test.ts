@@ -121,7 +121,7 @@ test('explicit pilot, active membership, selected credentials, complete limits a
   for (const who of [asPerson(other)!, asPerson(viewer)!, { ...me, groups: [] }]) assert.throws(() => repeatSettings('s', who), { status: 403 });
   for (const bad of [{ name: '*' }, { kind: 'connection' }, { kind: 'connection', name: 'unknown' }, { expires: null },
     { expires: '2026-02-31T00:00:00.000Z' }, { expires: '2000-01-01T00:00:00.000Z' }, { expires: '2099-01-01' },
-    { instruction: ' ' }, { action: ['save'] }, { target: '' }, { conditions: null }, { conditions: 'x'.repeat(2001) }, { by: other }])
+    { instruction: ' ' }, { conditions: 'password=synthetic only after review' }, { target: 'https://demo.test/?token=synthetic' }, { action: ['save'] }, { target: '' }, { conditions: null }, { conditions: 'x'.repeat(2001) }, { by: other }])
     assert.throws(() => add(bad), { status: 400 });
   assert.throws(() => settings({ op: 'add', rule, revision: '' }), { status: 409 });
   assert.equal(existsSync(join(seriesDir('s'), 'repeats.json')), false);
@@ -204,6 +204,9 @@ test('HTTP: only the owner writes, no second confirmation, stale editor refused,
   assert.deepEqual(first.rules, []);
   const input = { op: 'add', revision: first.revision, rule };
   assert.equal((await call(input, admin)).status, 403);
+  const duplicate = JSON.stringify(input).replace('"action":', '"ac\\u0074ion":"publish","action":');
+  const ambiguous = await fetch(base + '/api/series/s/repeats', { method: 'PUT', headers: { authorization: 'Bearer ' + token }, body: duplicate });
+  assert.equal(ambiguous.status, 400, 'do not silently discard one action');
   const saved = await ok(input), id = saved.rules[0].rule.id;
   assert.equal(saved.rules[0].rule.instruction, rule.instruction);
   assert.equal((await call(input)).status, 409);
