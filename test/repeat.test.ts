@@ -207,13 +207,20 @@ test('worker sees only current applicable terms; edit and Stop steer without gra
   } finally { active.delete(inst.id); }
 });
 
-async function server(t: TestContext) {
-  const { root, inst, opts, api } = fixture(t), identity = await idp();
+async function server(t: TestContext, outlook = false) {
+  const { root, inst, opts, api, ticks } = fixture(t), identity = await idp();
+  if (outlook) {
+    writeJson('connections.json', { ...conns, graph: { type: 'graph' } });
+    const mail = 'm365:mail:' + owner, shared = 'm365:mail:reports@demo.test';
+    saveLogin(owner, { id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '2026', account: owner, generation: 'abc',
+      scopes: ['Mail.ReadWrite', 'Mail.ReadWrite.Shared'], offers: [{ id: shared, name: 'Reports' }, { id: mail, name: 'Mine' }] });
+    ownSeries('s', owner, [...ticks, shared, mail]);
+  }
   const token = newToken(owner, 'test', 1), admin = newToken(other, 'test', 1);
   const image = join(root, 'agent');
   mkdirSync(join(image, 'usr'), { recursive: true });
   const proc = spawn(process.execPath, ['src/server.ts', root, '0'], { env: {
-    ...policy, PATH: process.env.PATH, HOME: root, ...identity.env('http://127.0.0.1:0'), RF_AGENT_ROOT: image,
+    ...policy, ...(outlook && { RF_REPEAT_DRAFT_TRIAL: 's:' + owner, RF_M365_SCOPES: 'Mail.ReadWrite Mail.ReadWrite.Shared' }), PATH: process.env.PATH, HOME: root, ...identity.env('http://127.0.0.1:0'), RF_AGENT_ROOT: image,
     RF_HOST: '127.0.0.1', RF_MAX_RUNS: '0', RF_SCRATCH: join(root, 'scratch'),
   }, stdio: ['ignore', 'pipe', 'pipe'] });
   t.after(async () => { identity.close(); if (proc.exitCode === null) { proc.kill(); await once(proc, 'exit'); } });
@@ -301,6 +308,79 @@ test('HTTP: only the owner writes, no second confirmation, stale editor refused,
   assert.deepEqual((await ok()).rules, []);
   const global = join(root, '.rf', 'log.jsonl');
   if (existsSync(global)) assert.doesNotMatch(readFileSync(global, 'utf8'), /Never submit|North account|South/);
+});
+
+test('page: unsent words to a weekday Outlook rule, explicit missing facts, one save, no post or schedule', { timeout: 30000 }, async t => {
+  const { chromium } = await import('playwright');
+  const { base, inst, token, admin } = await server(t, true), browser = await chromium.launch();
+  t.after(() => browser.close());
+  const open = async (auth: string) => {
+    const page = await browser.newPage({ extraHTTPHeaders: { authorization: 'Bearer ' + auth } });
+    page.setDefaultTimeout(5000);
+    await page.goto(base + '/#/' + inst.id);
+    await page.waitForSelector('#lh .view-seg');
+    return page;
+  };
+  const manager = await open(admin);
+  assert.equal(await manager.locator('[data-act=repeat-compose]').count(), 0);
+  const page = await open(token), writes: string[] = [];
+  page.on('request', r => { if (r.method() !== 'GET') writes.push(r.method() + ' ' + new URL(r.url()).pathname); });
+  const words = '  Every weekday through 31 January, put one copy of the factoring report in my Outlook Drafts. Never send it.\n';
+  await page.fill('#newcomment', words);
+  assert.match(await page.innerText('#repeat-hint'), /Not approved .*factoring report .*31 January .*year needed.*Time zone needed/);
+  const start = async () => {
+    await page.getByRole('button', { name: 'Record as repeat' }).click();
+    await page.waitForSelector('#repeat-instruction');
+  };
+  await start();
+  assert.equal(await page.inputValue('#repeat-instruction'), words);
+  assert.equal(await page.inputValue('#repeat-year'), '');
+  assert.equal(await page.inputValue('#repeat-zone'), '');
+  assert.equal(await page.inputValue('#repeat-report'), 'factoring report');
+  assert.match(await page.innerText('#repeat-box option:checked'), /owner@demo.test · graph/);
+  for (const text of ['Never send', 'No schedule created', 'At most one draft per weekday', '31 January']) assert.ok((await page.innerText('#pv')).includes(text));
+  await page.click('[data-act=repeat-save]');
+  assert.equal(writes.filter(w => w.endsWith('/repeats')).length, 0);
+  await page.click('[data-act=repeat-cancel]');
+  assert.equal(await page.inputValue('#newcomment'), words);
+  await start();
+  await page.fill('#repeat-year', '2099');
+  await page.fill('#repeat-zone', 'Asia/Hong_Kong');
+  await page.click('[data-act=repeat-save]');
+  await page.waitForSelector('[data-act=repeat-stop]');
+  assert.equal(await page.inputValue('#newcomment'), '');
+  assert.equal(await page.isVisible('#repeat-hint'), false);
+  assert.deepEqual(writes.filter(w => /repeat|wake|message|comment|consent|login/.test(w)), ['PUT /api/series/s/repeats']);
+  const read = async () => (await page.request.get(base + '/api/series/s/repeats')).json();
+  const saved = (await read()).rules[0];
+  assert.deepEqual(saved.rule, saved.original);
+  assert.equal(saved.rule.instruction, words);
+  assert.deepEqual(saved.rule.draft, { offer: 'm365:mail:' + owner, report: 'factoring report', through: '2099-01-31', zone: 'Asia/Hong_Kong', neverSend: true });
+  assert.equal(saved.rule.expires, '2099-01-31T16:00:00.000Z');
+  assert.match(await page.innerText('#pv'), /2099-01-31 inclusive \(Asia\/Hong_Kong\)/);
+  await page.click('[data-act=repeat-edit]');
+  await page.fill('#repeat-instruction', 'Only if all entries were reconciled. Never send.');
+  await page.click('[data-act=repeat-save]');
+  await page.click('#pv details summary');
+  assert.ok((await page.textContent('#pv details'))?.includes(words));
+  await page.click('[data-act=repeat-stop]');
+  await page.getByText('No repeat approvals.', { exact: true }).waitFor();
+  await page.click('#pv [data-act=unpv]');
+  const full = words.replace('31 January', '31 January 2099 (Asia/Hong_Kong)');
+  await page.fill('#newcomment', full);
+  await start();
+  assert.equal(await page.inputValue('#repeat-through'), '2099-01-31');
+  assert.equal(await page.inputValue('#repeat-zone'), 'Asia/Hong_Kong');
+  await page.click('[data-act=repeat-cancel]');
+  await page.fill('#newcomment', 'Please draft something in their mailbox every Friday.');
+  await start();
+  for (const k of ['box', 'zone', 'through', 'report']) assert.equal(await page.inputValue('#repeat-' + k), '');
+  await page.click('[data-act=repeat-cancel]');
+  await page.fill('#newcomment', full);
+  await page.check('#comment-quiet');
+  await page.click('#conv [data-act=comment]');
+  await page.waitForFunction(() => !document.querySelector<HTMLTextAreaElement>('#newcomment')?.value);
+  assert.deepEqual((await read()).rules, [], 'a plain Comment, even matching exactly, grants no approval');
 });
 
 test('page: repeat as first input, plain-text scope, Edit, Stop and stale editor', { timeout: 30000 }, async t => {
