@@ -1282,16 +1282,18 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   try {
     const url = URL.parse(req.url!, `https://${host}`);
     if (!url) throw new HttpError(403, `invalid request target: ${redactAuditTarget(req.url ?? '')}`);
+    // A stale run can fail the first lender() check. Don't wait for a valid lease to mask the target.
+    const draftTarget = host === 'graph.microsoft.com' && a.inst.id !== 'try' && !SAFE_METHODS.has(method) && isGraphDraftSend(url.pathname);
+    if (draftTarget) { privateDraft = true; path = '/graph/draft/send'; }
     const link = a.links.get(url.href), s = link ? undefined : own(host);
-    if (link) { name = link.name; path = url.origin + sanitizePath(url.pathname); }
+    if (link) { name = link.name; if (!privateDraft) path = url.origin + sanitizePath(url.pathname); }
     // Of the connections that take the host, the one a tick names it under, as a Databricks workspace's warehouse does, or the first.
     const serving = link || s ? [] : connections().filter(c => types[c.type].hosts?.(c).some(h => covers(h, host)));
     jsonApi = !!s || serving.some(c => c.type === 'graph' || c.type === 'databricks');
     // The runner's own OpenRouter key, where they use it, in place of the server's, never falling back to it.
     const runner = a.runner, { by: runOwner, logins: ticked } = lender(a.inst, a.n), mine = s === openrouter ? logins(runner).find(l => l.id === 'openrouter' && l.enabled) : undefined;
     const c = serving.find(c => ticked.some(t => t.startsWith(`${loginOf(c).id}:${host}/`))) ?? serving[0];
-    const draftSelected = c?.type === 'graph' && host === 'graph.microsoft.com' && a.inst.id !== 'try' && !SAFE_METHODS.has(method) &&
-      graphDraftTrial(a.inst.seriesId, runOwner) && isGraphDraftSend(url.pathname);
+    const draftSelected = draftTarget && graphDraftTrial(a.inst.seriesId, runOwner);
     const parsedMethods = parseSemanticMethods(method, req.headers);
     const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
     const mayWrite = !SAFE_METHODS.has(parsedMethods.wireMethod) || !SAFE_METHODS.has(parsedMethods.effectiveMethod) ||
@@ -1307,7 +1309,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     const scope = { workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined };
     const initialPolicy = c && mayWrite && resolveExecPolicyMode(scope) === 'enforce' ? loadExecPolicyConfig() : undefined;
     const pinned = c && initialPolicy ? pinWrite(c, runOwner, host) : undefined;
-    const draftArmed = draftSelected && !!initialPolicy;
+    const draftArmed = c?.type === 'graph' && draftSelected && !!initialPolicy;
     const draftDeadline = graphDraftDeadline(started, initialPolicy?.decide?.deadlineMs);
     const draftBase = upstreams[host] ?? url.origin;
     let authorizeDraft: ((check: () => void) => Promise<string>) | undefined;
@@ -1317,7 +1319,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       if (!pinned) return;
       if (a.live && !a.live()) throw new HttpError(409, 'run stopped');
       if (loadExecPolicyConfig() !== initialPolicy || resolveExecPolicyMode(scope) !== 'enforce' ||
-          (draftSelected && !graphDraftTrial(a.inst.seriesId, runOwner)))
+          (draftTarget && draftSelected !== graphDraftTrial(a.inst.seriesId, runOwner)))
         throw new HttpError(409, 'policy changed during request; retry');
       if (selected && selected.email !== runOwner) throw new HttpError(409, 'credential owner changed');
       pinned(selected?.login, bearer, permitted);
@@ -1325,7 +1327,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     };
     jsonApi = !!s || c?.type === 'graph' || c?.type === 'databricks';
     name = link?.name ?? c?.name ?? s?.name ?? host;
-    privateDraft = draftArmed;
+    privateDraft = draftArmed || (draftSelected && !c && !link);
     path = privateDraft ? '/graph/draft/send' : link ? url.origin + sanitizePath(url.pathname) : redactAuditTarget(url.pathname + url.search);
     // A target such as //elsewhere/… or https://elsewhere/… would take the request, and the credential put in, to another host, and
     // one such as http://HOST/… to it in the clear.
@@ -1545,7 +1547,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       const cfg = loadExecPolicyConfig();
       const effectiveMode = resolveExecPolicyMode(scope);
       if (isWrite && effectiveMode === 'enforce' && !pinned) throw new HttpError(409, 'policy changed during request; retry');
-      const guardedDraft = draftSelected && effectiveMode === 'enforce' && offer.startsWith('m365:mail:') && isGraphDraftSend(targetPath);
+      const guardedDraft = draftArmed && offer.startsWith('m365:mail:') && isGraphDraftSend(targetPath);
       if (guardedDraft) {
         privateDraft = true;
         path = '/graph/draft/send'; // No mailbox or draft ID in the trial audit or judge projection.
@@ -1630,6 +1632,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         if (effectiveMode === 'enforce') {
           const reviewed = buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq });
           const reviewedSnapshot = JSON.stringify(reviewed);
+          const authorityFailure = () => {
+            const latest = buildRunAuthorityAndTask(a.inst, authorityOpts);
+            return latest.authority.incomplete ? 'authority_incomplete'
+              : JSON.stringify(latest) !== reviewedSnapshot ? 'authority_changed' : undefined;
+          };
           const input = buildDecideInput(reviewed);
           if (reviewed.authority.incomplete) {
             decision.stage2 = { action: 'deny', reason: 'authority_incomplete' };
@@ -1642,7 +1649,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
               decision.stage2 = await reviewGraphDraftSend({
                 pathname: targetPath, search: url.search, method, hasBody: bodyExpected || !!body?.length,
                 headers: req.headers, base: draftBase, authorize: authorizeDraft!, runner: as, offer,
-                deadline: draftDeadline, signal: closed.signal,
+                deadline: draftDeadline, signal: closed.signal, authorityCurrent: () => !authorityFailure(),
                 checkpoint: () => {
                   if (!authorizeDraft || res.destroyed || res.closed || resolveDecider(cfg) !== decide)
                     throw new HttpError(409, 'draft send access changed');
@@ -1650,11 +1657,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
                   if (bearer === undefined && login?.scopes && !permitted?.(login.scopes))
                     throw new HttpError(409, 'draft send credential lacks current scopes');
                 },
-              }, (graphDraftSend, signal) => {
-                if (JSON.stringify(buildRunAuthorityAndTask(a.inst, authorityOpts)) !== reviewedSnapshot)
-                  return Promise.resolve({ action: 'deny', reason: 'authority_changed' });
-                return decide({ ...input, graphDraftSend }, signal);
-              });
+              }, (graphDraftSend, signal, beforeRequest) => decide({ ...input, graphDraftSend }, signal, beforeRequest));
             } finally { res.off('close', close); }
           } else {
             decision.stage2 = decide
@@ -1688,9 +1691,9 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             return;
           }
           prepare();
-          const latest = buildRunAuthorityAndTask(a.inst, authorityOpts);
-          if (latest.authority.incomplete || JSON.stringify(latest) !== reviewedSnapshot) {
-            decision.stage2 = { action: 'deny', reason: latest.authority.incomplete ? 'authority_incomplete' : 'authority_changed' };
+          const changed = authorityFailure();
+          if (changed) {
+            decision.stage2 = { action: 'deny', reason: changed };
             refusePolicy();
             return;
           }

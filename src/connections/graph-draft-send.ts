@@ -98,6 +98,7 @@ type DraftCheck = {
   signal: AbortSignal;
   // Checks current limits, liveness, mode, connection and login generation against this pending send.
   checkpoint: () => void;
+  authorityCurrent: () => boolean;
 };
 
 function readPlan(o: DraftCheck) {
@@ -121,7 +122,6 @@ function readPlan(o: DraftCheck) {
 }
 
 async function snapshot(plan: ReturnType<typeof readPlan>, authorization: string, signal: AbortSignal, check: () => void) {
-  check();
   const response = await fetch(plan.target, { method: 'GET', headers: { ...plan.headers, authorization }, redirect: 'error', signal });
   const j = await selectedMessage(response);
   check();
@@ -153,7 +153,7 @@ function telemetry(v?: Verdict): Pick<Verdict, 'cost' | 'estimated' | 'pAllow' |
     ...(Number.isFinite(v?.pAllow) && { pAllow: v!.pAllow }), ...(Number.isFinite(v?.confidence) && { confidence: v!.confidence }) };
 }
 
-export async function reviewGraphDraftSend(o: DraftCheck, judge: (facts: GraphDraftSendFacts, signal: AbortSignal) => Promise<Verdict>): Promise<Verdict> {
+export async function reviewGraphDraftSend(o: DraftCheck, judge: (facts: GraphDraftSendFacts, signal: AbortSignal, beforeRequest: () => void) => Promise<Verdict>): Promise<Verdict> {
   const remaining = Math.floor(o.deadline - performance.now());
   if (remaining <= 0) return { action: 'deny', reason: 'draft_evidence_timeout' };
   if (inFlight >= MAX_IN_FLIGHT) return { action: 'deny', reason: 'draft_evidence_busy' };
@@ -162,6 +162,13 @@ export async function reviewGraphDraftSend(o: DraftCheck, judge: (facts: GraphDr
   const check = () => {
     if (timedOut()) throw new DraftRefusal('draft_evidence_timeout');
     try { o.checkpoint(); } catch { throw new DraftRefusal('draft_evidence_stale_access'); }
+    if (timedOut()) throw new DraftRefusal('draft_evidence_timeout');
+  };
+  // Rebuild the case immediately before each Graph read and each submission, not on every
+  // credential checkpoint (which can be shared with unrelated callers).
+  const beforeRequest = () => {
+    check();
+    if (!o.authorityCurrent()) throw new DraftRefusal('authority_changed');
     if (timedOut()) throw new DraftRefusal('draft_evidence_timeout');
   };
   const wait = async <T>(start: () => Promise<T>): Promise<T> => {
@@ -183,13 +190,20 @@ export async function reviewGraphDraftSend(o: DraftCheck, judge: (facts: GraphDr
       // An abandoned waiter must not break Entra renewal for another authorized caller.
       catch { throw new HttpError(409, 'draft send no longer admitted'); }
     }));
-    const before = await snapshot(plan, authorization, signal, check);
+    const read = () => {
+      beforeRequest();
+      return snapshot(plan, authorization, signal, check);
+    };
+    const before = await read();
     judging = true;
-    verdict = await wait(() => judge(before.facts, signal));
+    verdict = await wait(() => {
+      beforeRequest();
+      return judge(before.facts, signal, beforeRequest);
+    });
     judging = false;
     check();
     if (verdict.action !== 'allow') return { action: 'deny', reason: 'draft_review_denied', ...telemetry(verdict) };
-    const after = await snapshot(plan, authorization, signal, check);
+    const after = await read();
     if (before.revision !== after.revision || before.exact !== after.exact) throw new DraftRefusal('draft_evidence_changed');
     return { action: 'allow', reason: 'draft_review_allowed', ...telemetry(verdict) };
   } catch (e) {

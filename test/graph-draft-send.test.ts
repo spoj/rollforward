@@ -65,7 +65,7 @@ function runFor(ticks = [toOffer(owner)], signed = true): CallRun {
   if (signed) {
     const ask = inst.append('agent', 'comment', { run: 1, text: 'Send the single reviewed item to the listed recipients.',
       ask: 'proposal', authorityOwner: owner, authorityEpoch: captured.epoch });
-    inst.append(owner, 'signoff', { on: ask.seq, approved: true });
+    inst.append(owner, 'signoff', { on: ask.seq, approved: true, authorityOwner: owner, authorityEpoch: captured.epoch });
   }
   inst.append('server', 'run', { run: 1, runner: owner, initiator: owner, authority: captured });
   return { inst, n: 1, runner: owner, links: new Map(), cost: 0 };
@@ -130,6 +130,37 @@ test('the read cannot take the place of approval; a later restriction on the sec
   assert.equal(stage2(run)?.reason, 'authority_changed');
 });
 
+test('a rejected lease never records a shared draft target', async () => {
+  const run = runFor([toOffer(shared)]);
+  ownSeries('trial', owner, []);
+  const result = await send(run, `/v1.0/users/${shared}/messages/${draftId}/send`);
+  assert.equal(result.status, 403);
+  assert.deepEqual(calls, []);
+  const refused = run.inst.log.findLast(e => e.op === 'call')!;
+  assert.equal(refused.path, '/graph/draft/send');
+  for (const value of [shared, draftId]) assert.ok(!JSON.stringify([result, refused]).includes(value));
+});
+
+for (const pause of ['renewal', 'lookup', 'judgment']) test(`a new owner restriction during ${pause} prevents the next Graph or judge request`, async () => {
+  saveLogin(owner, { ...login(), generation: crypto.randomUUID() }, entra.refresh(owner));
+  const run = runFor();
+  const stop = () => run.inst.append(owner, 'comment', {
+    authorityOwner: owner, authorityEpoch: authority(run.inst).epoch, text: 'Stop. Do not send this draft.',
+  });
+  if (pause === 'renewal') beforeRenew = async () => { stop(); };
+  if (pause === 'lookup') onRead = (_, res) => { stop(); json(res, draft()); };
+  let judges = 0;
+  setExecPolicyDecider(async () => {
+    judges++;
+    if (pause === 'judgment') stop();
+    return { action: 'allow', reason: 'late answer' };
+  });
+  assert.equal((await send(run)).status, 403);
+  assert.deepEqual(methods(), pause === 'renewal' ? [] : ['GET']);
+  assert.equal(judges, pause === 'judgment' ? 1 : 0);
+  assert.equal(run.inst.log.some(e => e.op === 'send'), false);
+});
+
 test('a current API repeat rule can supply approval, but editing it during the second read cancels dispatch', async t => {
   const { asPerson } = await import('../src/auth.ts');
   const { repeatSettings } = await import('../src/repeat.ts');
@@ -159,6 +190,28 @@ test('a current API repeat rule can supply approval, but editing it during the s
   assert.equal(stage2(run)?.reason, 'authority_changed');
   assert.equal(reviewed, 2);
   assert.ok(!JSON.stringify(run.inst.log).includes(rule.instruction));
+});
+
+test('Stop on a repeat-only draft prevents the second read, even with an allow', async t => {
+  const { asPerson } = await import('../src/auth.ts');
+  const { repeatSettings } = await import('../src/repeat.ts');
+  writeJson('capabilities.json', { 'repeat-approval': [owner] });
+  t.after(() => writeJson('capabilities.json', {}));
+  saveLogin(owner, { ...login(), scopes: scopes.split(' ') }, entra.refresh(owner));
+  const run = runFor(undefined, false), me = asPerson(owner)!;
+  const rule = { kind: 'connection' as const, name: 'graph', instruction: 'Send the summary.',
+    action: 'Send', target: 'Accounts', conditions: 'On Friday only', expires: '2099-01-01T00:00:00.000Z' };
+  const { rules, revision } = repeatSettings('trial', me, { op: 'add', revision: repeatSettings('trial', me).revision, rule });
+  let stopped = false;
+  setExecPolicyDecider(async () => {
+    repeatSettings('trial', me, { op: 'stop', id: rules.find(r => r.rule.instruction === rule.instruction)!.rule.id, revision });
+    stopped = true;
+    return { action: 'allow', reason: 'late answer' };
+  });
+  assert.equal((await send(run)).status, 403);
+  assert.equal(stopped, true);
+  assert.deepEqual(methods(), ['GET']);
+  assert.equal(run.inst.log.some(e => e.op === 'send'), false);
 });
 
 test('the configured ZDR adapter actually gets draft recipients, never credential or revision', async t => {
