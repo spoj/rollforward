@@ -12,7 +12,7 @@ import { idp } from './idp.ts';
 import { writeFixtureTree } from './owner-fixture.ts';
 
 const tmp = mkdtempSync(join(tmpdir(), 'rf-wake-check-')), root = join(tmp, 'data');
-const admin = 'admin@demo.test', bob = 'bob@demo.test';
+const admin = 'admin@demo.test', bob = 'bob@demo.test', alice = 'alice@demo.test';
 const mailbox = { id: `m365:mail:${admin}`, name: 'Mailbox' }, revokeIndex = '/screen?revoke-index';
 const cookies: Record<string, string> = {}, prompts: string[] = [];
 let proc: ChildProcess, base: string, workspace: string, entra: Awaited<ReturnType<typeof idp>>;
@@ -52,8 +52,8 @@ async function startServer() {
     proc.once('exit', code => reject(new Error(`server exited ${code}`)));
   });
 }
-async function json(path: string, method = 'GET', body?: unknown) {
-  const res = await call(method, path, body);
+async function json(path: string, method = 'GET', body?: unknown, who = admin) {
+  const res = await call(method, path, body, who);
   assert.equal(res.status, 200, await res.clone().text());
   return res.json();
 }
@@ -94,7 +94,7 @@ before(async () => {
     });
   `;
   await startServer();
-  for (const who of [admin, bob]) cookies[who] = (await entra.signIn(base, who)).headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
+  for (const who of [admin, bob, alice]) cookies[who] = (await entra.signIn(base, who)).headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
   workspace = (await json('/api/workspaces', 'POST', { name: 'Test' })).id;
   await call('PUT', `/api/workspaces/${workspace}`, { members: [bob] });
 });
@@ -169,9 +169,10 @@ test('one stopped one-off arms its deadline and continues without a second check
   assert.ok(prompts.some(p => p.includes('Deadline escalation')));
   const r = done.log.find(e => e.op === 'run'), d = done.log.find(e => e.op === 'done');
   const config = await json('/routing');
-  assert.deepEqual(config.policy.tiers, { low: { main: 1 }, standard: { main: 1 }, critical: { main: 1 } });
+  const series = Object.fromEntries((await json('/api')).flatMap(w => w.series).map(s => [s.id, { main: 1 }]));
+  assert.deepEqual(config.policy, { configs: { main: config.policy.configs.main }, default: { main: 1 }, series });
   assert.ok(r.route.draw >= 0 && r.route.draw < 1);
-  assert.deepEqual(r.route, { status: 'assigned', stakes: 'standard', hash: config.revision, draw: r.route.draw,
+  assert.deepEqual(r.route, { status: 'assigned', hash: (await json(`/api/series/${sid}/routing`)).revision, draw: r.route.draw,
     weights: { main: 1 }, choice: 'main', probability: 1, kind: 'scheduled', seriesId: sid, epoch: 1, instanceId: iid, config: config.policy.configs.main });
   assert.equal(r.provenance.gate, 'deadline');
   assert.equal(r.provenance.previousStops, 1);
@@ -184,58 +185,139 @@ test('one stopped one-off arms its deadline and continues without a second check
   assert.deepEqual(visible.actual, d.actual);
 });
 
-test('admin table and series tier affect the next Pi run without enrollment, and are reversible', async () => {
-  const { sid, iid: first } = await fixture('Tiered', '');
-  const { id: second } = await json('/api/series/' + sid, 'POST', { label: '2026-12', quiet: true });
-  const { revision, policy: initial, models } = await json('/routing');
-  assert.ok(models.some(m => m.model === 'google/gemini-4-neon' && m.levels.includes('xhigh')));
-  const tier = '/api/series/' + sid + '/stakes';
-  const change = { stakes: 'low', expectedStakes: 'standard', expectedEpoch: 1 };
-  const series = async () => (await json('/api')).flatMap(w => w.series).find(s => s.id === sid);
-  assert.equal((await series()).stakes, 'standard');
-  assert.equal((await call('PUT', tier, change, bob)).status, 403);
-  assert.equal((await call('PUT', tier, { ...change, expectedEpoch: 2 })).status, 409);
-  assert.equal((await call('PUT', tier, { ...change, stakes: 'experimental' })).status, 400);
-  assert.equal((await call('PUT', tier, { ...change, owner: bob })).status, 400);
-  const policy = {
-    configs: { ...initial.configs, x: { provider: 'openrouter', model: 'google/gemini-4-neon', thinking: 'xhigh' } },
-    tiers: { ...initial.tiers, low: { main: 0, x: 1 } },
-  };
+const neon = { provider: 'openrouter', model: 'google/gemini-4-neon', thinking: 'xhigh' };
+const mainWeights = { main: 1 }, neonWeights = { main: 0, x: 2 };
+async function assertRoutedRun({ sid, iid }: { sid: string; iid: string },
+  view: { policy: { configs: Record<string, typeof neon> } }, choice: 'main' | 'x',
+  kind: 'scheduled' | 'interactive' = 'scheduled', n = 1) {
+  await json(`/api/wakes/${iid}`, 'PUT', { at: kind === 'scheduled' ? iso(1100) : 'now', text: `Test routing ${n}` });
+  const log = await until('Pi to finish', async () => {
+    const { log } = await info(iid);
+    return log.some(e => e.op === 'done' && e.run === n) && log;
+  });
+  const { route } = log.find(e => e.op === 'run' && e.run === n);
+  const config = view.policy.configs[choice];
+  assert.ok(route.draw >= 0 && route.draw < 1);
+  assert.deepEqual(route, { status: 'assigned', hash: (await json(`/api/series/${sid}/routing`)).revision, draw: route.draw,
+    weights: choice === 'main' ? mainWeights : { main: 0, x: 1 }, choice, probability: 1,
+    kind, seriesId: sid, epoch: 1, instanceId: iid, config });
+  const done = log.find(e => e.op === 'done' && e.run === n);
+  assert.equal(done.error, undefined);
+  assert.equal(done.actual[0].model, config.model);
+  assert.equal(done.actual[0].providerThinking ?? done.actual[0].thinking, config.thinking);
+}
+
+test('admin routing requires all and only series rows and can roll back the next Pi run', async () => {
+  const unchanged = await fixture('Main route', ''), overridden = await fixture('Overridden route', '');
+  const { sid, iid } = overridden;
+  const before = await json('/routing'), { revision, policy: initial, models } = before;
+  assert.ok(models.some(m => m.model === neon.model && m.levels.includes(neon.thinking)));
+  const policy = { ...initial, configs: { ...initial.configs, x: neon }, series: { ...initial.series, [sid]: neonWeights } };
   const patch = { policy, revision };
-  assert.equal((await call('PUT', '/routing', patch, bob)).status, 403);
   assert.equal((await call('GET', '/routing', undefined, bob)).status, 403);
-  assert.equal((await call('PUT', '/routing', { ...patch, policy: {} })).status, 400);
-  assert.equal((await call('PUT', '/routing', { ...patch, policy: null })).status, 400);
+  assert.equal((await call('PUT', '/routing', patch, bob)).status, 403);
+  const missing = { ...policy.series };
+  delete missing[unchanged.sid];
+  for (const invalid of [null, {}, { ...policy, series: missing }, { ...policy, series: { ...policy.series, [iid]: mainWeights } }]) {
+    assert.equal((await call('PUT', '/routing', { revision, policy: invalid })).status, 400);
+  }
+  assert.deepEqual(await json('/routing'), before);
   const published = await json('/routing', 'PUT', patch);
   try {
+    assert.notEqual(published.revision, revision);
+    assert.deepEqual(published.policy, policy);
     assert.equal((await call('PUT', '/routing', patch)).status, 409);
-    for (const iid of [first, second]) {
-      if (iid === second) {
-        await json(tier, 'PUT', change);
-        assert.equal((await call('PUT', tier, change)).status, 409);
-        const after = await series();
-        assert.equal(after.stakes, 'low');
-        assert.equal(after.epoch, 1);
-      }
-      await json('/api/wakes/' + iid, 'PUT', { at: iso(1100), text: 'Tiered' });
-      const log = await until('Pi to finish', async () => {
-        const { log } = await info(iid);
-        return log.some(e => e.op === 'done' && e.run === 1) && log;
-      });
-      const route = log.find(e => e.op === 'run' && e.run === 1).route;
-      assert.equal(route.status, 'assigned');
-      assert.equal(route.stakes, iid === first ? 'standard' : 'low');
-      assert.equal(route.choice, iid === first ? 'main' : 'x');
-      assert.equal(route.config.thinking, iid === first ? initial.configs.main.thinking : 'xhigh');
-      const done = log.find(e => e.op === 'done' && e.run === 1);
-      assert.equal(done.error, undefined);
-      assert.equal(done.actual[0].model, iid === first ? initial.configs.main.model : policy.configs.x.model);
-      if (iid === second) assert.equal(neonEffort, 'xhigh');
-      assert.equal(done.actual[0].providerThinking ?? done.actual[0].thinking, route.config.thinking);
-    }
+    await assertRoutedRun(unchanged, published, 'main');
+    neonEffort = undefined;
+    await assertRoutedRun(overridden, published, 'x');
+    assert.equal(neonEffort, 'xhigh');
   } finally {
-    assert.equal((await json('/routing', 'PUT', { revision: published.revision, policy: initial })).revision, revision);
+    assert.deepEqual(await json('/routing', 'PUT', { revision: published.revision, policy: initial }), before);
   }
+  await assertRoutedRun(overridden, before, 'main', 'interactive', 2);
+});
+
+test('series and tasks copy the current default once and keep those weights for future runs', async () => {
+  const initial = await json('/routing');
+  let current = await json('/routing', 'PUT', { revision: initial.revision,
+    policy: { ...initial.policy, configs: { ...initial.policy.configs, x: neon }, default: neonWeights } });
+  const create = async (spec: { name: string } | { single: true }, weights: Record<string, number>) => {
+    const before = current;
+    const created = await json('/api/series', 'POST', { workspace, logins: [], autonomous: true, ...spec });
+    current = await json('/routing');
+    assert.notEqual(current.revision, before.revision);
+    assert.deepEqual(current.policy, { ...before.policy, series: { ...before.policy.series, [created.id]: weights } });
+    assert.equal((await call('PUT', '/routing', { revision: before.revision, policy: before.policy })).status, 409);
+    return created;
+  };
+  const { id: sid } = await create({ name: 'Copied series route' }, neonWeights);
+  const task = await create({ single: true }, neonWeights);
+  const original = await json(`/api/series/${sid}/routing`);
+  const { revision } = current, policy = { ...current.policy, default: mainWeights };
+  current = await json('/routing', 'PUT', { revision, policy });
+  assert.notEqual(current.revision, revision);
+  assert.deepEqual(current.policy, policy);
+  await create({ name: 'New main series route' }, mainWeights);
+  assert.deepEqual(await json(`/api/series/${sid}/routing`), original);
+
+  const { id: iid } = await json(`/api/series/${sid}`, 'POST', { label: '2026-11', quiet: true });
+  await assertRoutedRun({ sid, iid }, current, 'x', 'interactive');
+  await assertRoutedRun({ sid: task.id, iid: task.instance }, current, 'x', 'interactive');
+});
+
+test('only workspace managers and admins can read or CAS a scoped routing row, without changing consent', async () => {
+  const { id: space } = await json('/api/workspaces', 'POST', { name: 'Workspace routing' });
+  assert.equal((await call('PUT', `/api/workspaces/${space}`, { owners: [alice], members: [bob] })).status, 200);
+  const { id: sid } = await json('/api/series', 'POST', { workspace: space, name: 'Member route', logins: [], autonomous: true }, bob);
+  const { id: peer } = await json('/api/series', 'POST', { workspace: space, name: 'Manager route' }, alice);
+  const path = `/api/series/${sid}/routing`, credentials = `/api/series/${sid}/credentials`;
+  const authority = await json(credentials), adminView = await json('/routing');
+  assert.equal(authority.owner, bob);
+  assert.equal(authority.consent?.autonomous, true);
+  const w = (await json('/api', 'GET', undefined, bob)).find(w => w.id === space);
+  assert.equal(w.manage, false);
+  assert.deepEqual(w.owners, [alice]);
+  assert.equal(Object.hasOwn(w.series.find(s => s.id === sid), 'stakes'), false);
+
+  const before = await json(path, 'GET', undefined, alice);
+  assert.deepEqual(before, { revision: before.revision, configs: adminView.policy.configs, weights: adminView.policy.series[sid] });
+  assert.deepEqual(await json(path), before);
+  const patch = { revision: before.revision, weights: { main: 2 } };
+  for (const denied of [path, `/api/series/${peer}/routing`]) {
+    assert.equal((await call('GET', denied, undefined, bob)).status, 403);
+    assert.equal((await call('PUT', denied, patch, bob)).status, 403);
+  }
+  assert.equal((await call('GET', '/routing', undefined, alice)).status, 403);
+  assert.equal((await call('PUT', '/routing', { revision: adminView.revision, policy: adminView.policy }, alice)).status, 403);
+  const legacy = `/api/series/${sid}/stakes`;
+  assert.equal((await call('GET', legacy, undefined, alice)).status, 404);
+  assert.equal((await call('PUT', legacy, { stakes: 'low', expectedStakes: 'standard', expectedEpoch: 1 }, alice)).status, 404);
+  assert.equal((await call('POST', '/api/series', { workspace: space, name: 'Sneak', weights: patch.weights }, bob)).status, 400);
+  assert.equal((await call('PUT', `/api/series/${sid}`, { weights: patch.weights }, bob)).status, 400);
+  assert.deepEqual(await json('/routing'), adminView);
+
+  const changed = await json(path, 'PUT', patch, alice);
+  assert.notEqual(changed.revision, before.revision);
+  assert.deepEqual(changed, { ...before, revision: changed.revision, weights: patch.weights });
+  assert.deepEqual(await json(path, 'GET', undefined, alice), changed);
+  const after = await json('/routing');
+  assert.notEqual(after.revision, adminView.revision);
+  assert.deepEqual(after.policy, { ...adminView.policy, series: { ...adminView.policy.series, [sid]: patch.weights } });
+
+  assert.equal((await call('PUT', path, { revision: before.revision, weights: before.weights }, alice)).status, 409);
+  const { revision } = changed;
+  for (const invalid of [{ revision }, { revision, weights: { main: 0 } }, { revision, weights: { unknown: 1 } },
+    { revision, weights: before.weights, default: before.weights }]) {
+    assert.equal((await call('PUT', path, invalid, alice)).status, 400);
+  }
+  assert.deepEqual(await json('/routing'), after);
+  const restored = await json(path, 'PUT', { revision, weights: before.weights });
+  assert.deepEqual(restored, await json(path));
+  assert.deepEqual(restored.weights, before.weights);
+  assert.deepEqual(await json(credentials), authority);
+  assert.equal((await call('PUT', `/api/workspaces/${space}`, { owners: [admin], members: [bob, alice] })).status, 200);
+  assert.equal((await call('PUT', path, patch, alice)).status, 403);
+  assert.deepEqual(await json(path), restored);
 });
 
 test('a stalled check confirmation cannot postpone the deadline', { timeout: 15_000 }, async () => {

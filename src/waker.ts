@@ -701,7 +701,7 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     const queuedWhy = queuedWhyMap.get(instId) ?? 'immediate';
     queuedWhyMap.delete(instId);
     const kind = runKind(cause);
-    const selection = select({ stakes: treeView().series[inst.seriesId].stakes ?? 'standard', instance: instId,
+    const selection = select({ seriesId: inst.seriesId, instance: instId,
       run: n, kind, at: new Date().toISOString(), shared: key === 'shared' });
     const route = { ...selection, kind, seriesId: inst.seriesId, epoch: lease.epoch, instanceId: instId };
     const provenance = { cause: cause.seq, ...(cause.op === 'wake' && {

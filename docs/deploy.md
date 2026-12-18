@@ -288,9 +288,13 @@ The admin skill shell also requires explicit selection: `node --env-file=.env sr
 
 ## Rolling back
 
-**v0.22.0 worker routing.** The first writable start imports `RF_MODEL` and `RF_THINKING` once into `.rf/model-policy.json`. If omitted, they default to `openrouter/anthropic/claude-opus-5.5` and `high`. Use a supported non-batch Pi OpenRouter pair. Keep model, provider and thinking flags out of `RF_PI_ARGS`. All series without an explicit tier start at Standard. Previous `.rf/routing.json` pilot rules and grants are ignored and left in place. A previous pilot must be reviewed before assigning any new weights.
+**Direct series routing.** On the first writable start, the server saves the worker configurations, creation template and every series' weights together in `.rf/tree.json`. It copies each series' previous effective weights from the v0.22–v0.24 policy, even for archived work, and sets the creation template to the old Standard weights. It leaves `.rf/model-policy.json` and old priority fields in place for rollback. Check the [routing API](routing.md) after upgrading. A damaged legacy table is not overwritten; repair it through `PUT /routing`. A fresh installation without that file imports `RF_MODEL` and `RF_THINKING` once (by default `openrouter/anthropic/claude-opus-5.5` and `high`). Keep model, provider and thinking flags out of `RF_PI_ARGS`.
 
-To revert a split, save 100% Main in every tier. To roll back the server to v0.21.1, pause the updater, check the old deployment settings and ensure any old pilot is inactive before restarting. That version ignores the new file and the optional series tier field, and resumes its old settings and grants. Leave the new file in place for re-upgrade.
+Before rolling back to a tiered release, pause the updater and check the old policy and series priorities: the older server uses those, not direct weights. On re-upgrade, existing direct weights resume. Series created during rollback can have no weights. Their routing row reads `null`; explicitly supply their weights before resuming work. A run missing a row uses the stock worker with status `invalid`, not the current template. For a routing-only rollback on the new release, restore a saved table after reconciling newer series IDs, or set every row and the template to `{"main":1}`.
+
+**Earlier releases.** v0.22.0 first imported deployment settings into `.rf/model-policy.json`. The earlier `.rf/routing.json` pilot rules and grants are ignored and left in place.
+
+On v0.22–v0.24 only, revert a split by saving 100% Main in every tier. To roll back the server to v0.21.1, pause the updater, check the old deployment settings and ensure any old pilot is inactive before restarting. That version ignores the new file and the optional series tier field, and resumes its old settings and grants. Leave the new file in place for re-upgrade.
 
 Going back to a version from before service connections, deleting instances, and rejecting and withdrawing asks:
 

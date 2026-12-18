@@ -91,7 +91,7 @@ test('a viewer changes nothing: every write to the workspace, its series and its
     ['POST', '/api/series', { workspace: 'ws', single: true }],
     ['PUT', `/api/series/${sid}`, { name: 'Renamed' }], ['PUT', `/api/series/${sid}`, { archived: true }],
     ['PUT', `/api/series/${sid}/owner`, { owner: vic }], ['PUT', `/api/series/${sid}/credentials`, { logins: [], autonomous: true }],
-    ['PUT', `/api/series/${sid}/stakes`, { stakes: 'high', expectedStakes: 'standard', expectedEpoch: 1 }],
+    ['PUT', `/api/series/${sid}/routing`, { weights: { main: 1 }, revision: 'older' }],
     ['POST', `/api/series/${sid}`, { label: 'Feb' }], ['POST', `/api/series/${sid}/promote`, { name: 'P' }],
     ['POST', `/api/series/${sid}/attach?name=a.txt`, {}], ['POST', `/api/series/${sid}/notes`, { text: 'A note' }],
     ['POST', '/api/messages', { series: sid, text: 'A note' }], ['POST', '/api/messages', { instance: inst, text: 'Hello' }],

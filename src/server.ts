@@ -1,4 +1,4 @@
-import { currentPolicy, initializePolicy, mainOnly, models, publishPolicy, stakes } from './routing.ts';
+import { creationWeights, currentPolicy, initializePolicy, models, probabilities, publishPolicy, seriesRoute } from './routing.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { closeSync, constants, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, read, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Dirent, type ReadStream } from 'node:fs';
@@ -518,7 +518,7 @@ function listing(me: Me, shared?: { t: Tree; w8: ReturnType<typeof wakes>; us: R
       const periods = instancesOf(sid), discussion = seriesConversation(sid, periods, epoch);
       const { scheduleRevision } = seriesOwnerSchedules(sid, s.name, w8, periods);
       return {
-        id: sid, name: s.name, stakes: s.stakes ?? 'standard', archived: !!s.archived, single: !!s.single, owner: owner ?? null, ownerUnavailable: !person || !canWork(person, w), epoch, since, consent: consent ?? null,
+        id: sid, name: s.name, archived: !!s.archived, single: !!s.single, owner: owner ?? null, ownerUnavailable: !person || !canWork(person, w), epoch, since, consent: consent ?? null,
         scheduleRevision,
         wakes: wakesFor(sid), fired: w8.fired[sid] ?? null, notes: discussion.notes.filter(n => !n.anchor).length,
         noteNotices: s.archived || w.archived || !canWork(me, w) ? [] : notices(discussion.notes, discussion.dismissed, me.email, owner, s.name),
@@ -2251,6 +2251,9 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     }
     return send(res, 200, 'ok');
   }
+  if (kind === 'series' && !action && (req.method === 'PUT' || !id && req.method === 'POST')
+    && ['weights', 'routing', 'stakes'].some(k => Object.hasOwn(payload ?? {}, k)))
+    throw new HttpError(400, 'manage model weights separately through the series routing endpoint');
   if (kind === 'series' && !id && req.method === 'POST') {
     // A series, or a task: a single series named Untitled, until its first prompt or a rename names it, and its one instance.
     const { workspace, name: asked, single, logins, autonomous = false } = payload;
@@ -2260,7 +2263,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const name = single ? freeName(t, workspace, 'Untitled') : folderName(String(asked ?? ''));
     if (Object.values(t.series).some(s => s.workspace === workspace && s.name === name)) throw new HttpError(409, `${name} exists`);
     const ticks = logins === undefined ? undefined : checkTicks(by, logins, workspace), sid = newId(), at = new Date().toISOString();
-    t.series[sid] = { name, workspace, ...(single && { single: true }) };
+    let weights;
+    try { weights = creationWeights(t); }
+    catch { throw new HttpError(409, 'an admin must repair worker routing before creating a series'); }
+    t.series[sid] = { name, workspace, weights, ...(single && { single: true }) };
     mkdirSync(seriesDir(sid));
     saveSeriesSettings(seriesDir(sid), { version: 1, owner: by, epoch: 1, since: at, ...(ticks && { consent: { by, at, workspace, logins: ticks, autonomous } }) });
     ensureSeriesContent(sid);
@@ -2286,24 +2292,24 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       const { schedules, scheduleRevision } = seriesOwnerSchedules(id, s.name);
       return send(res, 200, { owner: settings.owner, epoch: settings.epoch, consent: settings.consent, schedules, scheduleRevision });
     }
-    if (action === 'stakes') {
-      if (req.method !== 'PUT' || other || rest.length) throw new HttpError(405, 'PUT stakes');
-      return inOrder(id, async () => {
-        recheckRequest(req);
-        const { who, now } = mustUnarchived(by, id, me), settings = seriesSettings(seriesDir(id));
-        if (by !== settings.owner && who.role !== 'admin') throw new HttpError(403, 'only the series owner or an admin sets the tier');
-        if (!payload || !stakes.includes(payload.stakes) || !stakes.includes(payload.expectedStakes)
-          || !Number.isSafeInteger(payload.expectedEpoch) || Object.keys(payload).length !== 3)
-          throw new HttpError(400, 'provide stakes, expectedStakes and expectedEpoch');
-        const series = now.series[id], before = series.stakes ?? 'standard';
-        if (before !== payload.expectedStakes || settings.epoch !== payload.expectedEpoch)
-          throw new HttpError(409, 'the tier or owner changed, reopen series settings');
-        if (before !== payload.stakes) {
-          series.stakes = payload.stakes;
-          saveTree(now, by);
-        }
-        return send(res, 200, { stakes: payload.stakes });
-      });
+    if (action === 'routing' && !other && !rest.length) {
+      if (!canManage(me, t.workspaces[s.workspace])) throw new HttpError(403, 'only workspace owners and admins set model weights');
+      const view = () => {
+        try { return seriesRoute(t, id); }
+        catch { throw new HttpError(409, 'an admin must repair the model configurations'); }
+      };
+      if (req.method === 'GET') return send(res, 200, view());
+      if (req.method !== 'PUT') throw new HttpError(405, 'use GET or PUT');
+      if (!payload?.weights || typeof payload.revision !== 'string' || Object.keys(payload).length !== 2)
+        throw new HttpError(400, 'provide weights and revision');
+      const before = view();
+      if (payload.revision !== before.revision) throw new HttpError(409, 'series routing changed; read it again');
+      try { probabilities(payload.weights, before.configs); }
+      catch { throw new HttpError(400, 'use nonnegative weights for configured models with a positive total'); }
+      if (JSON.stringify(payload.weights) === JSON.stringify(before.weights)) return send(res, 200, before);
+      s.weights = payload.weights;
+      saveTree(t, by);
+      return send(res, 200, view());
     }
     if (['owner', 'credentials'].includes(action) && req.method === 'PUT') return inOrder(id, async () => {
       recheckRequest(req);
@@ -3592,19 +3598,15 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     } else if (url.pathname === '/routing') {
       if (me.role !== 'admin') throw new HttpError(403, 'admins manage routing');
       if (req.method !== 'GET' && req.method !== 'PUT') throw new HttpError(405, 'use GET or PUT');
-      const view = () => {
-        const p = currentPolicy();
-        return { revision: p ? p.hash : 'invalid', policy: p ? p.policy : mainOnly(), models };
-      };
+      const view = () => ({ ...currentPolicy(), models });
       if (req.method === 'PUT') {
         const input = await json(req);
         recheckRequest(req);
         if (!input?.policy || Object.keys(input).length !== 2) throw new HttpError(400, 'provide a policy and revision');
         const before = view();
         if (input.revision !== before.revision) throw new HttpError(409, 'routing policy changed, read GET /routing before resubmitting');
-        if (before.revision !== 'invalid' && JSON.stringify(input.policy) === JSON.stringify(before.policy)) return send(res, 200, before);
         try {
-          publishPolicy(input.policy);
+          publishPolicy(input.policy, me.email);
         } catch (e) {
           if (e instanceof HttpError || !(e instanceof Error) || 'code' in e) throw e;
           throw new HttpError(400, e.message);

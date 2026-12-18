@@ -748,7 +748,7 @@ function land(next, path, d, st) {
     const liveW = tree.find(w => w.series.some(s => s.id === pv.settings.id));
     const liveS = liveW?.series.find(s => s.id === pv.settings.id);
     if (!liveS) closePv();
-    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.wsWork !== liveW.work || pv.settings.archived !== liveS.archived || pv.settings.epoch !== liveS.epoch || pv.settings.owner !== liveS.owner || pv.settings.stakes !== liveS.stakes) {
+    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.wsWork !== liveW.work || pv.settings.archived !== liveS.archived || pv.settings.epoch !== liveS.epoch || pv.settings.owner !== liveS.owner) {
       Object.assign(pv.settings, liveS, { wsArchived: liveW.archived, wsManage: liveW.manage, wsWork: liveW.work });
       renderPv();
     }
@@ -1359,13 +1359,11 @@ function callVerdictHtml(e) {
   return s1 + s2;
 }
 
-const accuracyPriorities = { low: 'Flexible', standard: 'Standard', critical: 'High' };
 function routeDetail(r) {
   if (!r?.config || !r.weights) return '';
   const weights = Object.entries(r.weights).map(([id, p]) => `${id} ${+(100 * p).toFixed(4)}%`).join(', ');
   const draw = r.draw == null ? '' : ` · draw ${r.draw}`;
-  const priority = Object.hasOwn(accuracyPriorities, r.stakes) ? `Accuracy priority · ${accuracyPriorities[r.stakes]}` : r.stakes;
-  const policy = [priority, r.status === 'protected' || r.status === 'invalid' ? r.status : '', r.version ?? r.hash?.slice(0, 10)].filter(Boolean).map(k => ` · ${k}`).join('');
+  const policy = [r.status === 'protected' || r.status === 'invalid' ? r.status : '', r.version ?? r.hash?.slice(0, 10)].filter(Boolean).map(k => ` · ${k}`).join('');
   return `<div class="d">${esc(`${r.config.model} · ${r.config.thinking} · selected ${r.choice} (${weights})${draw}${policy}`)}</div>`;
 }
 function actualDetail(actual) {
@@ -2366,14 +2364,6 @@ function browserAuditHtml(ba) {
     + `</div>`;
 }
 
-function tierHtml(s) {
-  const canSet = s.owner === me.email || me.role === 'admin', tier = s.stakes ?? 'standard';
-  const opts = Object.entries(accuracyPriorities).map(([value, name]) => `<option value="${value}"${tier === value ? ' selected' : ''}>${name}</option>`);
-  return '<h3>Accuracy priority</h3><div class="sub" id="priority-hint">Helps RF choose a model for this series. Standard suits most work.</div>'
-    + `<div class="row2"><select id="series-tier" aria-label="Accuracy priority" aria-describedby="priority-hint"${canSet ? '' : ' disabled'}>${opts.join('')}</select>`
-    + (canSet ? '<button class="btn" data-act="save-tier" disabled>Save priority</button>' : '') + '</div><div id="tier-error" role="alert"></div>';
-}
-
 function renderPv() {
   const d = $('#pv');
   if (!pv) return void (d.open && d.close());
@@ -2428,7 +2418,6 @@ function renderPv() {
       const canSteerSeries = s.owner === me.email || !!sw?.manage;
       h += (s.single || !canSteerSeries ? '' : `<h3>Name</h3><input type="text" id="sname" value="${esc(s.name)}">`)
         + `<h3>Who starts runs</h3>${startsHtml(s)}<h3>Wakes</h3>${seriesWakesSummaryHtml(s)}`
-        + tierHtml(s)
         + `<h3>Cost</h3><div class="sub">This series' runs have cost ${usd(s.cost, s.estimated)} so far, ${usd(s.cost / Math.max(1, s.closed), s.estimated)} per closed instance.</div>`
         + (sw?.archived ? (sw.manage ? '<div class="row2"><button class="btn" data-act="archive-workspace">Restore workspace</button></div>' : '') : s.single || !canSteerSeries ? '' : `<div class="row2"><button class="btn${s.archived ? '' : ' danger'}" data-act="archive-series">${s.archived ? 'Restore series' : 'Archive series'}</button></div>`);
     }
@@ -3919,21 +3908,6 @@ async function onAct(act, el) {
   if (act === 'preview') await preview(el.dataset.pin ? JSON.parse(el.dataset.pin) : el.dataset.file, data?.doc.items.find(i => i.id === el.dataset.item));
   if (act === 'unpv') closePv(true);
   if (act === 'settings') await openSeriesSettings();
-  if (act === 'save-tier') {
-    const own = pv, s = own.settings, select = $('#series-tier');
-    const body = { stakes: select.value, expectedStakes: s.stakes ?? 'standard', expectedEpoch: s.epoch };
-    select.disabled = el.disabled = true;
-    try {
-      await api(`/api/series/${s.id}/stakes`, { method: 'PUT', body: JSON.stringify(body) });
-      s.stakes = body.stakes;
-      if (own === pv) { $('#tier-error').textContent = ''; saved(); }
-      await refresh();
-    } catch (err) {
-      if (own === pv) $('#tier-error').textContent = err.message;
-      el.disabled = false;
-    } finally { select.disabled = false; }
-    return;
-  }
   if (act === 'workspace-settings') openWorkspaceSettings();
   if (act === 'signout') { const { next } = await api('/auth/logout', { method: 'POST' }); drafts.clear(); sessionStorage.clear(); location.href = next; }
   if (act === 'wadd' || act === 'wremove') {
@@ -4864,10 +4838,6 @@ $('#picker').addEventListener('change', e => upload([...e.target.files], e.targe
 // Settings save as they change: a name once it's left or Enter is pressed, a tick at once.
 document.addEventListener('change', async ev => {
   const el = ev.target, group = el.closest('details.tgroup'), own = pv;
-  if (el.id === 'series-tier') {
-    $('#pv [data-act=save-tier]').disabled = el.value === (own.settings.stakes ?? 'standard');
-    return;
-  }
   // A group's tick ticks all under it, as one change of theirs; its own follows theirs.
   if (el.matches('input.tickall')) {
     const kids = [...group.querySelectorAll('input.tick')];

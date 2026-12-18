@@ -1631,19 +1631,24 @@ test('PROD-BROWSE-POLISH: Audit wraps long tokens, done.seen clears stale spinne
   }
 });
 
-test('Audit shows the selected configuration, probabilities and observed effort to workspace members', async () => {
+test('Audit shows selected routes and observed effort without accuracy tiers', async () => {
   const log = [
     { seq: 1, at: '2026-12-09T10:00:00.000Z', by: 'server', op: 'run', run: 1, runner: ownerEmail,
       route: { stakes: 'low', config: { model: 'example/a', thinking: 'high' }, weights: { global: .95, x: .05 }, choice: 'x', draw: .98 } },
     { seq: 2, at: '2026-12-09T10:01:00.000Z', by: 'server', op: 'done', run: 1, cost: .2,
       actual: [{ model: 'example/a', responseModel: 'example/<b>v2</b>', providerThinking: 'medium', turns: 2 }] },
+    { seq: 3, at: '2026-12-09T10:02:00.000Z', by: 'server', op: 'run', run: 2, runner: ownerEmail,
+      route: { config: { model: 'example/b', thinking: 'medium' }, weights: { main: .8, x: .2 }, choice: 'main', draw: .15 } },
+    { seq: 4, at: '2026-12-09T10:03:00.000Z', by: 'server', op: 'done', run: 2, cost: .2 },
   ];
   const { page, pageErrors } = await openApp({ email: collabEmail, details: { i1: mkDetail('i1', '2026-01', { log }) } });
   try {
     await page.click('#lh [data-act="audit"]');
     await page.waitForSelector('#audit :text("Pi reported")', { timeout: 5000 });
     const text = await page.innerText('#audit');
-    assert.match(text, /example\/a · high · selected x \(global 95%, x 5%\) · draw 0.98 · Accuracy priority · Flexible/);
+    assert.match(text, /example\/a · high · selected x \(global 95%, x 5%\) · draw 0\.98/);
+    assert.match(text, /example\/b · medium · selected main \(main 80%, x 20%\) · draw 0\.15/);
+    assert.doesNotMatch(text, /Accuracy priority|Flexible|\blow\b/);
     assert.match(text, /Pi reported example\/<b>v2<\/b> · medium · 2 turns/);
     assert.deepEqual(pageErrors, []);
   } finally {
@@ -1663,33 +1668,18 @@ test('admins and users see the same sidebar settings without a routing editor', 
   }
 });
 
-test('series owners can save a tier, collaborators can only read it', async () => {
+test('series settings have no accuracy priority controls or requests', async () => {
   for (const email of [ownerEmail, collabEmail]) {
-    const { page, workspaces, customHandlers, requests, pageErrors } = await openApp({ email });
+    const { page, requests, pageErrors } = await openApp({ email });
     try {
-      customHandlers.push(async (url, method, r) => {
-        if (url.pathname !== '/api/series/s1/stakes' || method !== 'PUT') return false;
-        (workspaces[0].series as any)[0].stakes = 'critical';
-        await r.fulfill({ json: { stakes: 'critical' } });
-        return true;
-      });
       await page.hover('#tree .row.ser:has(> a[href="#/s1"])');
       await page.click('#tree [data-act="settings"][data-id="s1"]');
-      const priority = page.getByRole('combobox', { name: 'Accuracy priority' });
-      assert.equal(await priority.inputValue(), 'standard');
-      assert.deepEqual(await priority.locator('option').evaluateAll(options =>
-        options.map(o => [o.textContent, o.getAttribute('value')])), [['Flexible', 'low'], ['Standard', 'standard'], ['High', 'critical']]);
-      if (email === ownerEmail) {
-        await priority.selectOption({ label: 'High' });
-        assert.equal(requests.filter(r => r.method === 'PUT').length, 0);
-        await page.click('[data-act=save-tier]');
-        await page.waitForFunction(() => document.querySelector('#pv .saved')?.textContent === 'Saved');
-        assert.deepEqual(requests.find(r => r.path.endsWith('/stakes'))?.body,
-          { stakes: 'critical', expectedStakes: 'standard', expectedEpoch: 1 });
-      } else {
-        assert.ok(await page.isDisabled('#series-tier'));
-        assert.equal(await page.locator('[data-act=save-tier]').count(), 0);
-      }
+      const settings = page.locator('#pv[open]');
+      const text = await settings.innerText();
+      assert.match(text, /Who starts runs/);
+      assert.doesNotMatch(text, /Accuracy priority|Save priority/i);
+      assert.equal(await settings.locator('#series-tier, [data-act=save-tier]').count(), 0);
+      assert.ok(!requests.some(r => r.path.startsWith('/api/series/s1/stakes')));
       assert.deepEqual(pageErrors, []);
     } finally { await page.close(); }
   }
