@@ -175,8 +175,8 @@ test('worker sees only current applicable terms; edit and Stop steer without gra
   } finally { active.delete(inst.id); }
 });
 
-test('HTTP: only the owner writes, no second confirmation, stale editor refused, no instruction in global audit', { timeout: 20000 }, async t => {
-  const { root } = fixture(t), identity = await idp();
+async function server(t: TestContext) {
+  const { root, inst } = fixture(t), identity = await idp();
   const token = newToken(owner, 'test', 1), admin = newToken(other, 'test', 1);
   const image = join(root, 'agent');
   mkdirSync(join(image, 'usr'), { recursive: true });
@@ -191,6 +191,11 @@ test('HTTP: only the owner writes, no second confirmation, stale editor refused,
     proc.stdout!.on('data', d => { const m = String(d).match(/rollforward on (http:\/\/127\.0\.0\.1:\d+)/); if (m) resolve(m[1]); });
     proc.once('exit', () => reject(Error(errors)));
   });
+  return { base, root, inst, token, admin };
+}
+
+test('HTTP: only the owner writes, no second confirmation, stale editor refused, no instruction in global audit', { timeout: 20000 }, async t => {
+  const { base, root, token, admin } = await server(t);
   const call = (data?: unknown, who = token) => fetch(`${base}/api/series/s/repeats`, { headers: { authorization: `Bearer ${who}` },
     ...(data !== undefined && { method: 'PUT', body: JSON.stringify(data) }) });
   const ok = async (data?: unknown) => { const r = await call(data); assert.equal(r.status, 200, await r.clone().text()); return r.json(); };
@@ -209,4 +214,62 @@ test('HTTP: only the owner writes, no second confirmation, stale editor refused,
   assert.deepEqual((await ok()).rules, []);
   const global = join(root, '.rf', 'log.jsonl');
   if (existsSync(global)) assert.doesNotMatch(readFileSync(global, 'utf8'), /Never submit|North account|South/);
+});
+
+test('page: repeat as first input, plain-text scope, Edit, Stop and stale editor', { timeout: 30000 }, async t => {
+  const { chromium } = await import('playwright');
+  const { base, inst, token, admin } = await server(t), browser = await chromium.launch();
+  t.after(() => browser.close());
+  const open = async (auth = token) => {
+    const page = await browser.newPage({ extraHTTPHeaders: { authorization: 'Bearer ' + auth } });
+    page.setDefaultTimeout(5000);
+    await page.goto(base + '/#/' + inst.id);
+    await page.waitForSelector('#lh .view-seg');
+    return page;
+  };
+  const manager = await open(admin);
+  assert.equal(await manager.locator('[data-act=repeats]').count(), 0);
+  const page = await open();
+  let writes = 0;
+  page.on('request', req => { if (req.method() === 'PUT' && req.url().endsWith('/repeats')) writes++; });
+  await page.click('#lh [data-act=repeats]');
+  const instruction = '\n  Repeat <img src=x onerror=alert(1)> & only drafts.  ';
+  for (const k of ['instruction', 'action', 'target', 'conditions'] as const)
+    await page.fill('#repeat-' + k, k === 'instruction' ? instruction : rule[k]);
+  await page.selectOption('#repeat-place', { label: 'Website · portal-a' });
+  await page.fill('#repeat-end', '2099-01-01T00:00');
+  await page.click('[data-act=repeat-save]');
+  await page.waitForSelector('[data-act=repeat-stop]');
+  assert.equal(writes, 1);
+  assert.equal(await page.locator('#pv img').count(), 0);
+  const summary = await page.textContent('#pv');
+  for (const term of [instruction, rule.action, rule.target, rule.conditions, '2099-01-01 00:00 UTC']) assert.ok(summary?.includes(term), `${term} not in ${summary}`);
+  const second = await open();
+  await second.click('#lh [data-act=repeats]');
+  await second.click('[data-act=repeat-edit]');
+  await page.click('[data-act=repeat-edit]');
+  assert.equal(await page.inputValue('#repeat-instruction'), instruction);
+  await page.fill('#repeat-instruction', 'Draft only. No transfers.');
+  await page.click('[data-act=repeat-save]');
+  await page.click('#pv details summary');
+  assert.ok((await page.textContent('#pv details'))?.includes(instruction));
+  assert.equal(eligibleRepeats(inst, opts).rules[0].instruction, 'Draft only. No transfers.');
+  await page.click('[data-act=repeat-stop]');
+  await page.getByText('No repeat approvals.', { exact: true }).waitFor();
+  assert.equal(writes, 3);
+  await second.click('[data-act=repeat-save]');
+  await second.locator('#pvn[role=alert]').waitFor();
+  assert.match(await second.innerText('#pvn'), /changed/);
+  assert.equal(eligibleRepeats(inst, opts).rules.length, 0);
+  await page.click('#pv [data-act=unpv]');
+  await page.click('#side [data-act=settings][data-id=s]');
+  await page.click('#pv [data-act=repeats]');
+  await page.selectOption('#repeat-place', { label: 'API · reports' });
+  for (const k of ['instruction', 'action', 'target', 'conditions'] as const) await page.fill('#repeat-' + k, rule[k]);
+  await page.fill('#repeat-end', '2099-01-01T00:00');
+  await page.click('[data-act=repeat-save]');
+  await page.waitForSelector('[data-act=repeat-stop]');
+  assert.equal(eligibleRepeats(inst, api).rules.length, 1);
+  assert.equal(eligibleRepeats(inst, opts).rules.length, 0);
+  assert.deepEqual(inst.log.map(e => e.op), ['create']);
 });
