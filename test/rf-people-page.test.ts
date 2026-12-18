@@ -176,7 +176,8 @@ test('R4-PEOPLE-04: Start series and close validates name first and promotes onl
   const page = await browser.newPage();
   await page.setViewportSize({ width: 1280, height: 800 });
   const calls: { method: string; path: string; body: unknown }[] = [];
-  let promoted = false, closed = false, failClose = true;
+  let promoted = false, closed = false, failClose = true, olderServer = false;
+  const revision = '1'.repeat(64);
 
   await page.route('**/*', async r => {
     const url = new URL(r.request().url()), path = url.pathname, method = r.request().method();
@@ -207,11 +208,16 @@ test('R4-PEOPLE-04: Start series and close validates name first and promotes onl
     }
     if (path === '/api/instances/ti1/close' && method === 'GET') return r.fulfill({ json: {
       identity: { instance: 'ti1', label: 'Oct rec', series: 't1', seriesName: 'Oct rec', task: true, workspace: 'w1', workspaceName: 'Finance', owner: person, epoch: 1 },
-      schedules: [], requests: [], asks: [], scheduleRevision: 'ti1-schedules', endSchedules: false,
+      schedules: [], requests: [], asks: [], scheduleRevision: revision, endSchedules: false,
     } });
-    if (path === '/api/instances/ti1/close' && method === 'POST') {
+    if (path === '/api/instances/ti1/close-confirmed' && method === 'POST') {
+      if (olderServer) return r.fulfill({ status: 404, body: 'no action close-confirmed' });
       if (failClose) return r.fulfill({ status: 409, body: 'u2: no file upload/output.csv' });
       closed = true;
+      return r.fulfill({ status: 200, body: 'ok' });
+    }
+    if (olderServer && path === '/api/instances/ti1/close' && method === 'POST') {
+      closed = true; // A downgrade would still accept the old route, ignoring a revision.
       return r.fulfill({ status: 200, body: 'ok' });
     }
     return r.continue();
@@ -223,13 +229,24 @@ test('R4-PEOPLE-04: Start series and close validates name first and promotes onl
     await page.click('#bar [data-act=close]');
     await page.waitForSelector('#ask[open] #aseries');
 
-    // Refused close leaves the task unpromoted so retrying after fixing succeeds cleanly.
+    // If a downgrade happens after preview, the still-open dialog never falls back to the old POST.
+    olderServer = true;
     await page.fill('#aseries', 'Monthly rec');
+    await page.click('#ask button[value=series]');
+    await page.waitForSelector('#ask button[value=series]:not([aria-busy])');
+    assert.match(await page.textContent('#ask .err') ?? '', /Reload the page/);
+    assert.deepEqual(calls.map(c => c.path), ['/api/instances/ti1/close-confirmed']);
+    assert.equal(closed, false);
+    assert.equal(promoted, false);
+
+    // Refused close leaves the task unpromoted so retrying after fixing succeeds cleanly.
+    calls.length = 0;
+    olderServer = false;
     await page.click('#ask button[value=series]');
     await page.waitForSelector('#ask button[value=series]:not([aria-busy])');
     assert.equal(await page.textContent('#ask .err'), 'u2: no file upload/output.csv');
     assert.equal(promoted, false);
-    assert.deepEqual(calls.map(c => c.path), ['/api/instances/ti1/close']);
+    assert.deepEqual(calls.map(c => c.path), ['/api/instances/ti1/close-confirmed']);
 
     // Invalid names and existing series names are rejected before any mutation.
     calls.length = 0;
@@ -252,7 +269,7 @@ test('R4-PEOPLE-04: Start series and close validates name first and promotes onl
     assert.equal(closed, true);
     assert.equal(promoted, true);
     assert.deepEqual(calls, [
-      { method: 'POST', path: '/api/instances/ti1/close', body: { scheduleRevision: 'ti1-schedules' } },
+      { method: 'POST', path: '/api/instances/ti1/close-confirmed', body: { scheduleRevision: revision } },
       { method: 'POST', path: '/api/series/t1/promote', body: { name: 'Monthly rec' } },
     ]);
   } finally {

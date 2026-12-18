@@ -4521,7 +4521,7 @@ async function onAct(act, el) {
   }
   // A task closes as a one-off, or as the first instance of a series it becomes.
   if (act === 'close') {
-    const at = location.hash, closePath = `${instPath()}/close`, plan = await api(closePath);
+    const at = location.hash, targetInstPath = instPath(), plan = await api(`${targetInstPath}/close`);
     if (location.hash !== at || !canExec() || $('#ask').open) return;
     const { instance, series, workspace: targetWsId, workspaceName, seriesName: targetSeriesName, label: targetLabel, task, owner, epoch } = plan.identity;
     if (instance !== cur.i.id || series !== cur.s.id || targetWsId !== cur.w.id || workspaceName !== cur.w.name
@@ -4556,7 +4556,10 @@ async function onAct(act, el) {
         if (clean !== targetSeriesName && liveW?.series.some(x => x.name === clean)) throw new Error(`${clean} exists`);
       }
       if (!closed) {
-        await api(closePath, { method: 'POST', body: JSON.stringify({ scheduleRevision: plan.scheduleRevision }) });
+        await api(`${targetInstPath}/close-confirmed`, { method: 'POST', body: JSON.stringify({ scheduleRevision: plan.scheduleRevision }) }).catch(e => {
+          if (e.cause === 404) throw new Error('This Close confirmation is no longer available. Reload the page before trying again.');
+          throw e;
+        });
         closed = true;
       }
       return how === 'series' ? api(`${targetSeriesPath}/promote`, { method: 'POST', body: JSON.stringify({ name: $('#aseries').value.trim() }) }) : 'ok';

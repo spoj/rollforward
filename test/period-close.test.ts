@@ -55,6 +55,7 @@ test('period-close is explicit and owner-only; new closes end instance schedules
   };
   const instancePath = (id: string) => `/api/instances/${id}`;
   const closePath = (id: string) => `${instancePath(id)}/close`;
+  const confirmedPath = (id: string) => `${instancePath(id)}/close-confirmed`;
   const wakePath = (id: string) => `/api/wakes/${id}`;
   const newSeries = (name: string, who: string) => json(call('POST', '/api/series', { workspace: 'ws', name, logins: [], autonomous: false }, who));
   const newPeriod = (sid: string, label: string, who = owner) => json(call('POST', `/api/series/${sid}`, { label, quiet: true }, who));
@@ -96,6 +97,9 @@ test('period-close is explicit and owner-only; new closes end instance schedules
     const siblingWake = await schedule(sibling, { days: ['tue'], text: 'Sibling schedule' });
     const legacyPreview = await json(call('GET', closePath(current)));
     assert.equal(legacyPreview.endSchedules, false);
+    assert.equal((await call('POST', closePath(current), { scheduleRevision: legacyPreview.scheduleRevision })).status, 400, 'the old route rejects confirmations even with the pilot off');
+    assert.equal((await call('POST', confirmedPath(current))).status, 400, 'the confirmed route always requires a revision');
+    assert.equal((await call('GET', confirmedPath(current))).status, 405);
     assert.equal((await call('GET', closePath(current), undefined, admin)).status, 403);
     assert.deepEqual((await grant('add'))['period-close'], [owner]);
     assert.ok((await json(call('GET', '/me'))).can.includes('period-close'));
@@ -119,16 +123,21 @@ test('period-close is explicit and owner-only; new closes end instance schedules
     assert.equal((await call('POST', closePath(unlistedPeriod))).status, 200);
     assert.equal(stored().pending[unlistedWake.id].rollover, true);
 
-    assert.equal((await call('POST', closePath(current), { scheduleRevision: legacyPreview.scheduleRevision })).status, 409, 'confirmation may not change after opt-in');
-    assert.equal((await call('POST', closePath(current), { scheduleRevision: 'spoofed' }, admin)).status, 403, 'grant does not alter close authority');
+    assert.equal((await call('POST', confirmedPath(current), { scheduleRevision: legacyPreview.scheduleRevision })).status, 409, 'confirmation may not change after opt-in');
+    assert.equal((await call('POST', confirmedPath(current), { scheduleRevision: legacyPreview.scheduleRevision }, admin)).status, 403, 'grant does not alter close authority');
     const plan = await json(call('GET', closePath(current)));
     assert.equal(plan.endSchedules, true);
     assert.deepEqual(new Set(plan.schedules.map(k => k.id)), new Set([one.id, weekly.id, paused.id]));
     assert.equal(plan.schedules.find(k => k.id === paused.id).paused, true);
     assert.equal((await call('POST', closePath(current))).status, 409, 'an old client cannot end a pilot schedule with no preview');
+    assert.equal((await call('POST', closePath(current), { scheduleRevision: plan.scheduleRevision })).status, 400, 'the old route cannot apply even the current confirmation');
+    for (const revision of [null, '', true, 'wrong']) {
+      assert.equal((await call('POST', confirmedPath(current), { scheduleRevision: revision })).status, 400);
+    }
+    assert.equal((await call('POST', confirmedPath(current), { scheduleRevision: '0'.repeat(64) })).status, 409);
     assert.equal((await call('POST', `${instancePath(current)}/rename?as=Apr`, undefined, admin)).status, 200);
     const { id: replacement } = await newPeriod(sid, 'Feb');
-    const closeWith = (p: { scheduleRevision: string }) => call('POST', closePath(current), { scheduleRevision: p.scheduleRevision });
+    const closeWith = (p: { scheduleRevision: string }) => call('POST', confirmedPath(current), { scheduleRevision: p.scheduleRevision });
     const currentPlan = () => json(call('GET', closePath(current)));
     const detail = (id: string) => json(call('GET', `${instancePath(id)}?peek=1`));
     assert.equal((await closeWith(plan)).status, 409, 'a confirmation for Feb cannot close the renamed Apr');

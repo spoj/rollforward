@@ -534,7 +534,7 @@ test('Batch 4 (A5-01 & A5-03 Frontend): SSE tree removal auto-closes stale Close
     if (u.pathname === '/api/instances/i2') return r.fulfill({ json: detail('i2') });
     if (u.pathname === '/api/instances/i1/close' && r.request().method() === 'GET') return r.fulfill({ json: {
       identity: { instance: 'i1', label: '2026-11', owner, epoch: 1, workspace: 'w1', workspaceName: 'WS One', series: 's1', seriesName: 'Series One', task: false },
-      schedules: [], requests: [], asks: [], scheduleRevision: 'i1-schedules', endSchedules: false,
+      schedules: [], requests: [], asks: [], scheduleRevision: '1'.repeat(64), endSchedules: false,
     } });
     if (u.pathname.endsWith('/delta')) return r.fulfill({ json: { reset: true } });
     if (u.pathname.endsWith('/trace')) return r.fulfill({ json: [] });
