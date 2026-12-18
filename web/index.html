@@ -1520,7 +1520,7 @@ function renderLog(force = false) {
   else for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
   for (const [k, v] of Object.entries(draft.kept)) {
     const [seq, mode] = k.split(':'), box = mode ? $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"] textarea`) : $(`#${k}`);
-    if (box) { box.value = v; if (box.id === 'newcomment') autoGrow(box); delete draft.kept[k]; }
+    if (box) { box.value = v; if (box.id === 'newcomment') { autoGrow(box); showDraftHint(v); } delete draft.kept[k]; }
   }
   for (const [k, fl] of Object.entries(draft.keptFiles ?? {})) {
     const [seq, mode] = k.split(':'), inp = mode ? $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"] input[type=file]`) : $(`#${k}`);
@@ -2108,7 +2108,8 @@ function conversationHtml() {
       : '';
   if (open && mine) h += `<div class="compose">${liveFoot}${draft.on ? `<div class="compose-on"><h3>Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}</h3><button class="quiet" data-act="clear-on" title="Comment on the instance instead">\u00d7</button></div>` : ''}`
     + (!data.starts ? '<div class="sub">Save series credentials to start runs</div>' : '')
-    + `<textarea id="newcomment" rows="1" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'Message the agent…'}"></textarea><input type="file" id="newfiles" class="sr-file" aria-label="Attach files" tabindex="-1" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button><label class="attach-btn" for="newfiles" tabindex="0" role="button" aria-label="Attach files" title="Attach files">${ICON.clip}<span class="attach-cnt"></span></label>${data.starts ? `<label class="stage-quiet" title="Applies to comments and replies. A run already in progress still receives them."><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Don’t start a run</label>` : ''}</div></div>`;
+    + `<textarea id="newcomment" rows="1" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'Message the agent…'}"></textarea><input type="file" id="newfiles" class="sr-file" aria-label="Attach files" tabindex="-1" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button>${mayRepeat(cur.w, cur.s) ? '<button class="btn" data-act="repeat-compose" title="Use these words for an Outlook draft approval instead of posting a comment">Record as repeat</button>' : ''}<label class="attach-btn" for="newfiles" tabindex="0" role="button" aria-label="Attach files" title="Attach files">${ICON.clip}<span class="attach-cnt"></span></label>${data.starts ? `<label class="stage-quiet" title="Applies to comments and replies. A run already in progress still receives them."><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Don’t start a run</label>` : ''}</div>`
+    + (mayRepeat(cur.w, cur.s) ? '<output id="repeat-hint" for="newcomment" hidden></output>' : '') + '</div>';
   else if (data.doc.status === 'open' && !works() && !archived()) h += `<div class="compose view-only">${liveFoot}<div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. ` : ''}You view this workspace: only its owners and members leave feedback.</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Read Series Notes</button></div></div>`;
   else if (open) h += `<div class="compose view-only">${liveFoot}<div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. View-only here — leave feedback or requests in Series Notes.` : 'No series owner selected. Leave feedback or requests in Series Notes.'}</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Open Series Notes</button></div></div>`;
   if (data.doc.status === 'closed' && !readOnly() && steers()) h += '<div class="compose"><div><button class="btn" data-act="outcome">Record outcome</button></div></div>';
@@ -2832,17 +2833,54 @@ function repeatSeries(cfg) {
   const w = tree.find(w => w.series.some(s => s.id === cfg.series)), s = w?.series.find(s => s.id === cfg.series);
   return mayRepeat(w, s) && s.epoch === cfg.epoch && w.id === cfg.workspace ? s : null;
 }
-async function openRepeats(id) {
+async function openRepeats(id, composer) {
   const before = pv, at = location.hash, cfg = await api(`/api/series/${id}/repeats`);
   const s = repeatSeries(cfg);
   if (!s || pv !== before || location.hash !== at) return;
-  pv = { title: `Repeat for ${s.name}`, settings: { kind: 'repeats', ...cfg, editing: cfg.rules.length ? null : 'new' } };
+  if (composer && (draft !== composer.draft || $('#newcomment')?.value !== composer.text || $('#conv [data-act=comment]')?.disabled)) return;
+  pv = { title: `Repeat for ${s.name}`, settings: { kind: 'repeats', ...cfg, composer, editing: composer ? 'draft' : cfg.rules.length ? null : 'new' } };
   renderPv();
+}
+// Suggestions only for one unambiguous pattern. Never mine posts, choose a year or use the device's zone.
+function draftHints(text) {
+  const m = /^Every weekday through (\d{1,2}) ([a-z]+)(?: (\d{4}))?(?: \((UTC|[A-Za-z_]+\/[A-Za-z_0-9+\-/]+)\))?, put one copy of the ([\p{L}\d &-]{1,100} report) in my Outlook Drafts\. Never send it\.?$/iu.exec(text.trim());
+  if (!m) return {};
+  const month = 'january february march april may june july august september october november december'.split(' ').indexOf(m[2].toLowerCase()) + 1;
+  if (!month || !+m[1] || +m[1] > 31) return {};
+  const md = String(month).padStart(2, '0') + '-' + m[1].padStart(2, '0');
+  return { report: m[5], monthDay: md, label: m[1] + ' ' + m[2], year: m[3], zone: m[4], offer: 'm365:mail:' + me.email };
+}
+function showDraftHint(text) {
+  const hint = $('#repeat-hint');
+  if (!hint) return;
+  const d = draftHints(text);
+  hint.hidden = !d.report;
+  hint.textContent = d.report ? `Not approved · Draft only: ${d.report} · Weekdays through ${d.label} ${d.year || '(year needed)'} · ${d.zone || 'Time zone needed'} · Never send` : '';
+}
+function draftRepeatHtml(cfg, row) {
+  const { composer, mailboxes } = cfg;
+  if (!mailboxes.length) return '<p>Outlook draft only is unavailable. It needs pilot enrollment, enforcement and a selected Microsoft 365 mailbox with draft access. No comment or approval recorded.</p>';
+  const r = row?.rule, instruction = r?.instruction ?? composer?.text ?? '', hints = r ? {} : draftHints(instruction);
+  const d = r?.draft ?? hints;
+  const match = m => r ? row.status === 'active' && m.name === r.name && m.offer === d.offer : m.offer === hints.offer;
+  const mailbox = mailboxes.filter(match).length === 1 ? mailboxes.findIndex(match) : -1;
+  return `<h3>${r ? 'Edit' : 'Record'} · Outlook draft only</h3>`
+    + '<div><b>At most one draft per weekday · Never send</b><br>Monday–Friday. One attempt across the series. Plain text only, no recipients or attachments.</div>'
+    + `<label for="repeat-instruction">Your instruction</label><textarea id="repeat-instruction" rows="3" required${composer?.text ? ' readonly' : ''}>\n${esc(instruction)}</textarea>`
+    + `<label for="repeat-report">Report name (exact subject)</label><input id="repeat-report" type="text" value="${esc(d.report)}" maxlength="160" required>`
+    + `<label for="repeat-box">Save in Drafts of</label><select id="repeat-box" required><option value="">Choose a mailbox…</option>${mailboxes.map(({ name, offer }, i) =>
+      `<option value="${i}"${mailbox === i ? ' selected' : ''}>${esc(offer.slice(10))} · ${esc(name)} (signed in as ${esc(cfg.owner)})</option>`).join('')}</select>`
+    + (hints.monthDay && !hints.year
+      ? `<label for="repeat-year">Through ${esc(hints.label)} (inclusive) — which year?</label><input id="repeat-year" type="text" inputmode="numeric" pattern="[0-9]{4}" placeholder="YYYY" data-day="${hints.monthDay}" required>`
+      : `<label for="repeat-through">Through (inclusive)</label><input id="repeat-through" type="date" value="${esc(d.through ?? (hints.year ? hints.year + '-' + hints.monthDay : ''))}" required>`)
+    + `<label for="repeat-zone">Time zone</label><input type="text" id="repeat-zone" list="repeat-zones" value="${esc(d.zone)}" placeholder="e.g. Asia/Hong_Kong or UTC" required>`
+    + `<datalist id="repeat-zones">${['UTC', ...Intl.supportedValuesOf('timeZone')].map(zone => `<option value="${esc(zone)}">`).join('')}</datalist>`
+    + `<div class="row2"><button class="btn primary" data-act="repeat-save">${r ? 'Save changes' : 'Approve draft only'}</button><button class="btn" data-act="repeat-cancel">Cancel</button></div>`;
 }
 const repeatDestination = d => `${d.kind === 'site' ? 'Website' : 'API'} · ${esc(d.name)}`;
 function repeatHtml(cfg) {
   const { rules, editing, choices } = cfg;
-  const intro = '<div class="sub">Approval for every period in this series, including open ones. Saving starts no run, changes no access and leaves pending proposals undecided.</div>';
+  const intro = '<div class="sub">Applies immediately to this series, including open periods. <b>No schedule created.</b> Eligible runs and existing wakes can use it. Saving starts no run, enables no autonomous work and decides no pending proposal.</div>';
   const fields = [['instruction', 'Your instruction', 'What should repeat, in your own words?'], ['action', 'Action', 'Save a draft, never submit'], ['target', 'Target', 'Which records, folder or recipients?'], ['conditions', 'Conditions and limits', 'When, how often and within what limits?']];
   const utc = t => esc(t.replace('T', ' ').replace(/(:00)?[.]000Z$/, '').replace(/Z$/, '')) + ' UTC';
   const detail = r => `<h3>${repeatDestination(r)}</h3>` + fields.map(([k, title]) =>
@@ -2853,12 +2891,14 @@ function repeatHtml(cfg) {
     return '<hr>' + detail(rule)
       + (JSON.stringify(rule) === JSON.stringify(original) ? '' : `<details><summary>Original instruction and limits</summary>${detail(original)}</details>`)
       + (expired ? '<div class="sub">Expired</div>' : (status === 'unavailable' ? '<div class="sub">Not in effect. The destination or credentials changed.</div>' : '')
-        + `<div class="row2"><button class="btn" data-act="repeat-edit" data-id="${esc(rule.id)}"${choices.length ? '' : ' disabled'}>Edit</button><button class="btn danger" data-act="repeat-stop" data-id="${esc(rule.id)}">Stop</button></div>`);
+        + `<div class="row2"><button class="btn" data-act="repeat-edit" data-id="${esc(rule.id)}"${(rule.draft ? cfg.mailboxes.length : choices.length) ? '' : ' disabled'}>Edit</button><button class="btn danger" data-act="repeat-stop" data-id="${esc(rule.id)}">Stop</button></div>`);
   }).join('');
-  if (!choices.length) return intro + list + '<div>Select a signed-in website or API connection in Series settings first.</div>';
-  if (!editing) return intro + (list || '<div>No repeat approvals.</div>') + '<button class="btn" data-act="repeat-edit" data-id="new">Add repeat approval</button>';
   const row = rules.find(x => x.rule.id === editing), r = row?.rule;
-  return intro + `<h3>${r ? 'Edit' : 'New'} repeat approval</h3>`
+  if (editing === 'draft' || r?.draft) return intro + draftRepeatHtml(cfg, row);
+  if (!choices.length) return intro + list + '<div>Select a signed-in website or API connection with enforcement in Series settings first.</div>';
+  const outlook = cfg.mailboxes.length ? '<button class="btn" data-act="repeat-edit" data-id="draft">Outlook draft only</button>' : '';
+  if (!editing) return intro + (list || '<div>No repeat approvals.</div>') + outlook + '<button class="btn" data-act="repeat-edit" data-id="new">Add repeat approval</button>';
+  return intro + (!r ? outlook : '') + `<h3>${r ? 'Edit' : 'New'} repeat approval</h3>`
     + fields.map(([key, title, hint]) => `<label for="repeat-${key}">${title}</label><textarea id="repeat-${key}" rows="2" placeholder="${esc(hint)}" required>\n${esc(r?.[key])}</textarea>`).join('')
     + `<label for="repeat-place">Website or API connection</label><select id="repeat-place" required><option value="">Choose…</option>${choices.map((d, i) =>
       `<option value="${i}"${row?.status === 'active' && r.kind === d.kind && r.name === d.name ? ' selected' : ''}>${repeatDestination(d)}</option>`).join('')}</select>`
@@ -2873,15 +2913,30 @@ async function saveRepeat(stopId) {
   if (stopId) Object.assign(change, { op: 'stop', id: stopId });
   else {
     for (const field of $('#pv').querySelectorAll('[required]')) if (!field.reportValidity()) return;
-    const end = new Date($('#repeat-end').value + 'Z');
-    if (!Number.isFinite(end.getTime())) { $('#pvn').textContent = 'Choose a valid expiry in UTC.'; return; }
-    const rule = { ...cfg.choices[$('#repeat-place').value], expires: end.toISOString() };
-    for (const key of ['instruction', 'action', 'target', 'conditions']) rule[key] = $('#repeat-' + key).value;
-    Object.assign(change, cfg.editing === 'new' ? { op: 'add', rule } : { op: 'edit', id: cfg.editing, rule });
+    let rule;
+    if ($('#repeat-box')) {
+      const { name, offer } = cfg.mailboxes[$('#repeat-box').value], year = $('#repeat-year');
+      const through = year ? year.value + '-' + year.dataset.day : $('#repeat-through').value;
+      rule = { kind: 'connection', name, instruction: cfg.composer?.text || $('#repeat-instruction').value,
+        draft: { offer, report: $('#repeat-report').value, through, zone: $('#repeat-zone').value, neverSend: true } };
+    } else {
+      const end = new Date($('#repeat-end').value + 'Z');
+      if (!Number.isFinite(end.getTime())) { $('#pvn').textContent = 'Choose a valid expiry in UTC.'; return; }
+      rule = { ...cfg.choices[$('#repeat-place').value], expires: end.toISOString() };
+      for (const key of ['instruction', 'action', 'target', 'conditions']) rule[key] = $('#repeat-' + key).value;
+    }
+    Object.assign(change, ['new', 'draft'].includes(cfg.editing) ? { op: 'add', rule } : { op: 'edit', id: cfg.editing, rule });
   }
   cfg.busy = true;
   try {
     const next = await api(`/api/series/${cfg.series}/repeats`, { method: 'PUT', body: JSON.stringify(change) });
+    const source = cfg.composer;
+    if (source && source.draft === draft && $('#newcomment')?.value === source.text) {
+      $('#newcomment').value = '';
+      $('#newcomment').style.height = '';
+      delete draft.kept.newcomment;
+      showDraftHint('');
+    }
     if (pv !== p || !repeatSeries(next)) return;
     pv.settings = { kind: 'repeats', ...next };
     renderPv();
@@ -3868,7 +3923,7 @@ async function onAct(act, el) {
           ui.justQueued = { id: instance, seq: seqBefore, at: Date.now() };
           justQueuedTimer = setTimeout(() => { if (ui.justQueued?.id === instance) { clearJustQueued(); renderBar(); renderLog(); } }, 5000);
         }
-        if (box.value.trim() === text) { box.value = ''; if (box.id === 'newcomment') box.style.height = ''; }
+        if (box.value.trim() === text) { box.value = ''; if (box.id === 'newcomment') { box.style.height = ''; if (draft === own) showDraftHint(''); } }
         if (picked) thumbs(picked, new DataTransfer().files);
         if (at) at.hidden = true;
         delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
@@ -3997,8 +4052,14 @@ async function onAct(act, el) {
   if (act === 'preview') await preview(el.dataset.pin ? JSON.parse(el.dataset.pin) : el.dataset.file, data?.doc.items.find(i => i.id === el.dataset.item));
   if (act === 'unpv') closePv(true);
   if (act === 'repeats') return openRepeats(el.dataset.id);
+  if (act === 'repeat-compose') {
+    if ($('#newfiles')?.files.length) return toast('Remove attachments first. A repeat uses only your words.');
+    if (!mayRepeat(cur.w, cur.s) || $('#conv [data-act=comment]')?.disabled) return;
+    return openRepeats(cur.s.id, { draft, text: $('#newcomment').value });
+  }
   if (act === 'repeat-edit' || act === 'repeat-cancel') {
     if (pv.settings.busy) return;
+    if (pv.settings.composer && act === 'repeat-cancel') return closePv();
     pv.settings.editing = el.dataset.id;
     renderPv();
     $('#pv .pvb').scrollTop = 0;
@@ -5073,7 +5134,7 @@ function thumbs(input, files) {
   }
 }
 $('#log').addEventListener('input', e => {
-  if (e.target.id === 'newcomment') autoGrow(e.target);
+  if (e.target.id === 'newcomment') { autoGrow(e.target); showDraftHint(e.target.value); }
 });
 $('#log').addEventListener('keydown', e => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('.attach-btn')) {
