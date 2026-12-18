@@ -46,8 +46,8 @@ after(() => {
   setExecPolicyDecider(undefined); upstream.close(); entra.close();
   rmSync(root, { recursive: true, force: true });
 });
-async function post(run: CallRun, path = target, data: unknown = message) {
-  const proxy = createServer((req, res) => void call(run, 'graph.microsoft.com', req, res));
+async function post(run: CallRun, path = target, data: unknown = message, host = 'graph.microsoft.com') {
+  const proxy = createServer((req, res) => void call(run, host, req, res));
   await new Promise<void>(ok => proxy.listen(0, '127.0.0.1', ok));
   try {
     const res = await fetch(`http://127.0.0.1:${(proxy.address() as { port: number }).port}${path}`, {
@@ -138,7 +138,10 @@ test('the configured adapter sees exactly the complete draft and one applicable 
   assert.deepEqual(Object.keys(sent[1].questions.basis.criteria), ['none', 'r0']);
   assert.equal(sent[1].state.authority.repeatApprovals[0].instruction, rule.instruction);
   assert.equal(sent[1].state.req.bodyPreview, JSON.stringify(message));
-  assert.doesNotMatch(JSON.stringify(sent), /stand-in|authorization|at\\.|repeatRevision|repeatCredentials/i);
+  assert.match(sent[1].questions.verdict.instructions, /unused weekday attempt/);
+  assert.match(sent[1].questions.verdict.instructions, /report content/);
+  assert.doesNotMatch(JSON.stringify(sent), /stand-in|authorization|repeatRevision|repeatCredentials/i);
+  assert.ok(!JSON.stringify(sent).includes('at.' + Buffer.from(owner).toString('base64url')));
   assert.equal(posts.length, 1);
 });
 
@@ -160,6 +163,67 @@ test('the weekday claim is atomic across two reviewed periods and not spent by a
   const results = await Promise.all([post(run), post(start('Second'))]);
   assert.deepEqual(results.sort(), [201, 403]);
   assert.equal(posts.length, 1);
+});
+
+test('the spent draft still needs proof after enrollment is revoked, even in another run', async t => {
+  const { run, start } = trial(t);
+  assert.equal(await post(run), 201);
+  writeJson('capabilities.json', {});
+  t.after(() => writeJson('capabilities.json', { 'repeat-approval': [owner] }));
+  let submissions = 0;
+  setExecPolicyDecider(async () => { submissions++; return { action: 'allow', reason: 'verdict without approval' }; });
+  assert.equal(await post(run), 403);
+  assert.equal(await post(start('New run')), 403);
+  delete process.env.RF_REPEAT_DRAFT_TRIAL;
+  assert.equal(await post(start('Still no grant')), 403);
+  assert.equal(submissions, 0);
+  assert.equal(posts.length, 1);
+});
+
+test('stopping the last generic approval cannot restore a verdict-only Graph write', async t => {
+  const { run, start, id, stop } = trial(t);
+  stop();
+  delete process.env.RF_REPEAT_DRAFT_TRIAL;
+  const person = asPerson(owner)!;
+  const { revision, rules } = repeatSettings(id, person, { op: 'add', revision: repeatSettings(id, person).revision,
+    rule: { kind: 'connection', name: 'graph', instruction: 'Save the checked report only', action: 'Create draft',
+      target: 'My mailbox', conditions: 'Only this report', expires: '2027-03-10T00:00:00.000Z' } });
+  const approval = rules[0].rule.id;
+  setExecPolicyDecider(async () => ({ action: 'allow', effect: 'change', approval, reason: 'fixture' }));
+  assert.equal(await post(run), 201);
+  repeatSettings(id, person, { op: 'stop', revision, id: approval });
+  setExecPolicyDecider(async () => ({ action: 'allow', reason: 'verdict without approval' }));
+  assert.equal(await post(run), 403);
+  assert.equal(await post(start('After Stop')), 403);
+  assert.equal(posts.length, 1);
+});
+
+test('a read-only SQL POST needs a clear read, not an unrelated update approval', async t => {
+  const { id, start, stop } = trial(t);
+  stop();
+  const host = 'adb-1.azuredatabricks.net', tick = 'dbx:' + host + '/one';
+  await setConnection('dbx', { type: 'databricks' }, owner);
+  upstreams[host] = endpoints.graph;
+  saveLogin(owner, { id: 'dbx', kind: 'databricks', name: 'DBX', since: new Date().toISOString(), generation: id,
+    offers: [{ id: tick, name: 'One' }] }, entra.refresh(owner));
+  ownSeries(id, owner, [tick]);
+  const run = start('Query'), person = asPerson(owner)!;
+  const { revision, rules } = repeatSettings(id, person, { op: 'add', revision: repeatSettings(id, person).revision,
+    rule: { kind: 'connection', name: 'dbx', instruction: 'Mark completed runs', action: 'Update the control table',
+      target: 'Test table', conditions: 'Only checked rows', expires: '2027-03-10T00:00:00.000Z' } });
+  const statement = (sql: string) => post(run, '/api/2.0/sql/statements', { warehouse_id: 'one', statement: sql }, host);
+  setExecPolicyDecider(async () => ({ action: 'allow', effect: 'read', reason: 'fixture' }));
+  assert.equal(await statement('SELECT 1'), 201);
+  setExecPolicyDecider(async () => ({ action: 'allow', effect: 'read', reason: 'contradiction', approval: rules[0].rule.id }));
+  assert.equal(await statement('SELECT 2'), 403);
+  repeatSettings(id, person, { op: 'stop', revision, id: rules[0].rule.id });
+  setExecPolicyDecider(async () => ({ action: 'allow', reason: 'verdict without approval' }));
+  assert.equal(await statement('UPDATE example SET done = true'), 403);
+  setExecPolicyDecider(async () => ({ action: 'allow', effect: 'change', reason: 'unbound' }));
+  assert.equal(await statement('UPDATE example SET done = true'), 403);
+  setExecPolicyDecider(async () => ({ action: 'allow', effect: 'read', reason: 'read' }));
+  assert.equal(await statement('SELECT 3'), 201);
+  assert.equal(posts.length, 2);
 });
 
 test('a Stop observed during the local send audit still prevents the dial', async t => {

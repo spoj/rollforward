@@ -211,7 +211,8 @@ export function createDecider(
       ...(q.graphDraftSend && { graphDraftSend: q.graphDraftSend }),
     }
     const required = q.requireChangeApproval || !!q.graphDraftSend
-    const classify = !!q.beforeDispatch || !!q.authority?.repeatApprovals?.length
+    const classify = !!q.beforeDispatch || !!q.classifyEffect || !!q.authority?.repeatApprovals?.length
+    const verifiedDraft = q.requireChangeApproval && q.authority?.repeatApprovals?.some(r => r.draft)
     const basis = classify || required ? approvalChoices(q.authority) : undefined
     const textPayload = {
       model: modelSlug,
@@ -224,7 +225,9 @@ export function createDecider(
             ? verdictInstructions + ' This is an individual, pending browser request. Require a clear effect. For any change require a currently valid signed proposal or an applicable explicit repeat rule covering the exact action, target and terms. A general task or instruction is not sign-off. Never assume a missing or masked value. An unknown effect must be denied.'
             : q.graphDraftSend
               ? verdictInstructions + ' This would send an existing message. state.graphDraftSend is a fresh read of its sender and complete address lists, not approval. Require the exact sender and all recipients including CC, BCC and reply-to to be authorized. These fields alone never establish the approved message or attachments.'
-              : verdictInstructions,
+              : verifiedDraft
+                ? verdictInstructions + ' For entries with structured draft limits only, RF verified this exact Graph create-draft route, the selected mailbox, subject, plain-text shape without recipients or attachments, local date, expiry and unused weekday attempt. RF rechecks and claims the attempt before sending the request. You must still verify the report content and every further condition. No permission to send mail follows.'
+                : verdictInstructions,
           criteria: SYSTEM_ONE_VERDICT_CRITERIA,
         },
         ...(classify && { effect: EFFECT_QUESTION }),

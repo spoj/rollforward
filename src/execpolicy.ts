@@ -103,6 +103,7 @@ export type DecideInput = {
   window?: BrowserWindowContext
   images?: DecideImage[]
   beforeDispatch?: true
+  classifyEffect?: true
   // Enrolled API writes cannot use a read classification to bypass an operation limit.
   requireChangeApproval?: true
   graphDraftSend?: import('./connections/graph-draft-send.ts').GraphDraftSendFacts
