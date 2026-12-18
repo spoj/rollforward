@@ -186,7 +186,7 @@ function toast(text, kind = '') {
 // one you took control of, as instance/site; full, the long comments opened in full; alone, the comment the conversation shows
 // alone, with what hangs under it, when a thread runs deeper than the panel shows; and withdrawn, those withdrawn opened to show
 // what they said.
-const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, playerOpen: null, confirmInterrupt: null, justQueued: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false, fromAll: null };
+const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, driveSid: null, playerOpen: null, confirmInterrupt: null, justQueued: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false, fromAll: null };
 let interruptTimer = null, justQueuedTimer = null;
 const pendingDecisions = new Set();
 function clearConfirmInterrupt() {
@@ -1427,6 +1427,9 @@ function logText(e) {
       : e.action === 'refused' ? `Run ${e.run} goes on without ${esc(e.site)}<div class="d">${esc(e.why)}</div>`
       : e.action === 'allowed' ? `${w} let ${e.login ? `${person(e.login)}'s ` : ''}${esc(e.site)} reach ${esc(e.allowed.join(', '))}${Object.entries(e.why ?? {}).map(([h, y]) => `<div class="d">${esc(h)}: ${esc(y)}</div>`).join('')}`
       : e.action === 'drive' ? `${w} took control of run ${e.run}'s browser on ${esc(e.site)}`
+      : e.action === 'manual-drive' ? `${w} took manual control on ${esc(e.site)}; business checks paused for that browser`
+      : e.action === 'manual-ended' ? `Manual browser on ${esc(e.site)} closed; check the website before retrying`
+      : e.action === 'manual-cancelled' ? `Manual handoff on ${esc(e.site)} did not connect; its browser closed`
       : `${w} closed run ${e.run}'s browser${e.site ? ` on ${esc(e.site)}, in ${person(e.login)}'s login` : ''}<div class="d">${e.error ? esc(e.error) : `${e.requests} requests${e.writes ? `, ${e.writes} writes` : ''}${e.blocked ? `, ${e.blocked} blocked` : ''}${e.cdp ? `, ${e.cdp} CDP` : ''}${e.shots ? `, ${e.shots} shots` : ''}`}</div><div class="f">${e.sessionId ? `<button class="btn" data-act="browser-audit" data-session="${esc(e.sessionId)}">Audit timeline</button> ` : ''}${e.file ? `<a data-act="preview" data-file="${esc(e.file)}">${esc(e.file)}</a>` : ''}${e.cdpFile ? ` · <a data-act="preview" data-file="${esc(e.cdpFile)}">${esc(e.cdpFile)}</a>` : ''}</div>`,
     shot: () => isPublishedV2Session(e.sessionId)
       ? `Run ${e.run}'s browser on ${esc(e.site)} <button class="btn" data-act="browser-audit" data-session="${esc(e.sessionId)}">Verified screenshot${e.shotSeq ? ` #${esc(String(e.shotSeq))}` : ''}</button>`
@@ -1633,19 +1636,24 @@ async function toggleAuditRun(runNum) {
 // it's in may take control of it, popped over the page with an orange border until they give it back, it closes or they go to another instance.
 function renderPlayer() {
   const sites = data?.run?.browsers ?? [], site = sites.includes(ui.site) ? ui.site : sites[0];
-  if (!works() || !data?.run?.yours.includes(site) || ui.drive !== `${cur?.i?.id}/${site}`) ui.drive = null;
+  const guard = data?.run?.browserGuard?.[site], sid = data?.run?.browserIds?.[site];
+  if (!works() || !data?.run?.yours.includes(site) || ui.drive !== `${cur?.i?.id}/${site}` || (ui.driveSid !== null && sid !== ui.driveSid) || (guard && ui.driveSid !== sid)) {
+    ui.drive = ui.driveSid = null;
+  }
   if (ui.playerOpen && cur?.i?.id && (!site || !sites.some(s => ui.playerOpen === `${cur.i.id}/${s}`))) ui.playerOpen = null;
-  const drive = !!ui.drive;
+  const drive = !!ui.drive, manual = drive && !!guard;
   const folded = !isPlayerOpen(site);
   $('#player').hidden = !site;
   $('#player').classList.toggle('drive', drive);
   $('#player').classList.toggle('folded', Boolean(site && folded && !drive));
   // Emptied as it hides, so a browser opened again is a new view.
+  const sidAttr = guard && sid ? ` data-sid="${esc(sid)}"` : '';
   put($('#player'), !site ? '' : `<div class="plh"><b>Run ${data.run.n}'s browser</b>${sites.length > 1 && !drive ? `<span class="seg">${sites.map(s => `<button class="${s === site ? 'sel' : ''}" data-act="watch" data-site="${esc(s)}">${esc(s)}</button>`).join('')}</span>` : `<span>on ${esc(site)}${drive ? ', in your control' : ''}</span>`}`
-    + (drive ? '<button class="quiet" data-act="drive">Give back control</button></div>'
-      : `${works() && data.run.yours.includes(site) ? `<button class="quiet" data-act="drive" data-site="${esc(site)}" title="Pops it over the page for you to use, in your login, while the run goes on">Take control</button>` : ''}`
-        + `${steers() ? `<button class="quiet" data-act="stop-browser" data-site="${esc(site)}" title="Closes this browser session; the agent run continues">Stop browser</button>` : ''}<button class="x" data-act="player" data-site="${esc(site)}" title="${folded ? 'Open' : 'Fold'}">${folded ? '\u25B4' : '\u25BE'}</button></div>`)
-    + (folded && !drive ? '' : `<iframe src="/runs/${cur.i.id}/${enc(site)}/view?${drive ? 'drive' : 'watch'}${data.run.browserIds?.[site] ? `&sid=${enc(data.run.browserIds[site])}` : ''}" title="Run ${data.run.n}'s browser on ${esc(site)}"></iframe>`));
+    + (manual ? '<span>Manual control · business checks off when connected</span>' : guard ? `<span>${guard.manual ? 'Owner in manual control' : guard.mode === 'enforce' ? 'Protected browser' : 'Browser guard observing'}</span>` : '')
+    + (drive ? `<button class="quiet" data-act="drive"${sidAttr}${manual ? ` data-site="${esc(site)}"` : ''}>${manual ? 'Give back and close' : 'Give back control'}</button></div>`
+      : `${works() && data.run.yours.includes(site) && (!guard || sid && !guard.manual) ? `<button class="quiet" data-act="drive" data-site="${esc(site)}"${sidAttr} title="Pops it over the page for you to use, in your login, while the run goes on">${guard ? 'Take manual control' : 'Take control'}</button>` : ''}`
+        + `${steers() ? `<button class="quiet" data-act="stop-browser" data-site="${esc(site)}"${sidAttr} title="Closes this browser session; the agent run continues">Stop browser</button>` : ''}<button class="x" data-act="player" data-site="${esc(site)}" title="${folded ? 'Open' : 'Fold'}">${folded ? '\u25B4' : '\u25BE'}</button></div>`)
+    + (folded && !drive ? '' : `<iframe src="/runs/${cur.i.id}/${enc(site)}/view?${drive ? 'drive' : 'watch'}${sid ? `&sid=${enc(sid)}` : ''}${manual ? '&manual=1' : ''}" title="Run ${data.run.n}'s browser on ${esc(site)}"></iframe>`));
 }
 
 // The audit shows with the session's steps, fetched for it.
@@ -2341,7 +2349,9 @@ function browserAuditRowsHtml(ba) {
     const pol = e.policy
       ? `<span class="ba-pill${e.policy.action !== 'allow' ? ' ba-warn' : ''}">${esc(e.policy.action)} \u00b7 ${esc(e.policy.ruleId)}</span>${s2 ? `<span class="ba-pill${s2.action !== 'allow' ? ' ba-warn' : ''}">stage2: ${esc(s2.action)}</span>${typeof s2.shotSeq === 'number' ? `<span class="ba-pill">shot #${esc(String(s2.shotSeq))}</span>` : ''}` : ''}` : '';
     const s2Reason = s2?.reason ? `<div class="ba-sub">Stage 2 (${esc(s2.action)}): ${esc(s2.reason)}</div>` : '';
-    return `<div class="ba-card ba-http${it.isWrite ? ' ba-write' : ''}${e.live || e.liveAtEnd ? ' ba-live' : ''}" data-kind="http" data-write="${it.isWrite ? '1' : '0'}"><div class="ba-hdr">${ts}<span class="ba-pill${it.isWrite ? ' ba-pill-write' : ''}">${esc(eff)}</span><span class="ba-pill">${esc(String(e.status ?? 0))}</span>${pol}${e.live || e.liveAtEnd ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${warns.map(w => `<span class="ba-pill ba-warn">${esc(w)}</span>`).join('')}<span class="ba-url">${esc(e.url || '')}</span></div>${acts}${s2Reason}${preview}${shape}</div>`;
+    const guard = e.guard && ({ allow: 'Guard allowed', deny: 'Guard denied', timeout: 'Guard timed out', cancelled: 'Guard cancelled', unsupported: 'Guard unsupported request', observe: 'Guard observed', manual: 'Manual control' })[e.guard.result];
+    const dispatch = e.guard && ({ dispatched: 'Sent', not_dispatched: 'Not sent', unknown: 'Delivery unknown' })[e.dispatch];
+    return `<div class="ba-card ba-http${it.isWrite ? ' ba-write' : ''}${e.live || e.liveAtEnd ? ' ba-live' : ''}" data-kind="http" data-write="${it.isWrite ? '1' : '0'}"><div class="ba-hdr">${ts}<span class="ba-pill${it.isWrite ? ' ba-pill-write' : ''}">${esc(eff)}</span><span class="ba-pill">${esc(String(e.status ?? 0))}</span>${pol}${guard ? `<span class="ba-pill">${esc(guard)}</span>` : ''}${dispatch ? `<span class="ba-pill">${esc(dispatch)}</span>` : ''}${e.live || e.liveAtEnd ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${warns.map(w => `<span class="ba-pill ba-warn">${esc(w)}</span>`).join('')}<span class="ba-url">${esc(e.url || '')}</span></div>${acts}${s2Reason}${preview}${shape}</div>`;
   }).join('');
 }
 
@@ -2356,7 +2366,7 @@ function browserAuditHtml(ba) {
   const mismatchMsg = [...(integ.tampered ?? []).map(f => `tampered ${f}`), ...(integ.missing ?? []).map(f => `missing ${f}`)].join(', ');
   return `<div class="ba-wrap"><div class="ba-meta">`
     + `<div class="ba-integ ${integ.ok ? 'ok' : 'bad'}">${integ.ok ? esc(`Host manifest verified (${integ.checked} files)`) : esc(`Integrity mismatch: ${mismatchMsg}`)}</div>`
-    + `<div class="ba-links">${m.file ? `<a href="${fileUrl(m.file)}">Download HTTP log</a>` : ''}${m.cdpFile ? ` · <a href="${fileUrl(m.cdpFile)}">Download CDP log</a>` : ''}${ba.policy ? ` · Policy: ${esc(String(ba.policy.totalWrites))} writes (${esc(String(ba.policy.flagged?.length ?? 0))} flagged)` : ''}</div>`
+    + `<div class="ba-links">${m.file ? `<a href="${fileUrl(m.file)}">Download HTTP log</a>` : ''}${m.cdpFile ? ` · <a href="${fileUrl(m.cdpFile)}">Download CDP log</a>` : ''}${m.guard ? ` · Browser guard: ${m.guard === 'enforce' ? 'protected' : 'observing'}` : ''}${ba.policy ? ` · Policy: ${esc(String(ba.policy.totalWrites))} writes (${esc(String(ba.policy.flagged?.length ?? 0))} flagged)` : ''}</div>`
     + `<div class="ba-bar"><span class="seg">${filters.map(([k, lbl]) => `<button class="${filter === k ? 'sel' : ''}" data-act="ba-filter" data-filter="${k}">${lbl}</button>`).join('')}</span><input type="text" id="ba-q" placeholder="Filter URL, action, method…" value="${esc(ba.q ?? '')}"></div>`
     + `</div><div class="ba-list" id="ba-list">${browserAuditRowsHtml(ba)}</div>`
     + (ba.hasMore ? `<div class="sub" style="padding:8px 0"><button class="btn" data-act="ba-more">Load more</button></div>` : '')
@@ -3618,7 +3628,26 @@ async function onAct(act, el) {
     ui.playerOpen = `${cur.i.id}/${site}`;
     renderPlayer(); renderBar();
   }
-  if (act === 'drive') { ui.drive = ui.drive ? null : `${cur.i.id}/${el.dataset.site}`; renderPlayer(); renderBar(); }
+  if (act === 'drive') {
+    const { sid, site } = el.dataset, id = cur.i.id, path = instPath();
+    if (ui.drive && sid) {
+      await withBusyLabel(el, 'Closing…', async () => {
+        await api(`/runs/${enc(id)}/${enc(site)}/close?sid=${enc(sid)}`, { method: 'POST' });
+        if (ui.driveSid === sid) ui.drive = ui.driveSid = null;
+        await refreshCurrent(path);
+        toast('Manual browser closed. The agent must check the website before retrying.', 'ok');
+      });
+    } else if (ui.drive) ui.drive = ui.driveSid = null;
+    else {
+      if (sid && !await ask({ title: `Take manual control of ${site}?`, ok: 'Take manual control', act: () => true,
+        text: 'Agent input to this browser pauses. Business checks turn off for this browser only, including autosaves and other background actions. Site and login limits still apply. Giving it back or disconnecting closes this browser. The agent will use a fresh guarded browser and should check what changed before retrying.' })) return;
+      if (cur?.i?.id !== id || (sid && (data?.run?.browserIds?.[site] !== sid || data?.run?.browserGuard?.[site]?.manual))) return;
+      ui.site = site;
+      ui.drive = `${id}/${site}`;
+      ui.driveSid = sid ?? null;
+    }
+    renderPlayer(); renderBar();
+  }
   if (act === 'player') {
     const site = el.dataset.site || (data?.run?.browsers ?? [])[0];
     const openNow = isPlayerOpen(site);
@@ -3626,10 +3655,10 @@ async function onAct(act, el) {
     renderPlayer(); renderBar();
   }
   if (act === 'stop-browser') {
-    const site = el.dataset.site, id = cur.i.id, path = instPath();
+    const { site, sid } = el.dataset, id = cur.i.id, path = instPath();
     await withBusyLabel(el, 'Closing…', async () => {
-      await api(`/runs/${enc(id)}/${enc(site)}/close`, { method: 'POST' });
-      if (ui.drive === `${id}/${site}`) ui.drive = null;
+      await api(`/runs/${enc(id)}/${enc(site)}/close${sid ? `?sid=${enc(sid)}` : ''}`, { method: 'POST' });
+      if (ui.drive === `${id}/${site}` && (!sid || ui.driveSid === sid)) ui.drive = ui.driveSid = null;
       if (ui.playerOpen === `${id}/${site}`) ui.playerOpen = null;
       await refreshCurrent(path);
     });

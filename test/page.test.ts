@@ -1616,6 +1616,64 @@ test("while a run's browser is open it starts folded so it never covers outputs,
   for (const url of [at, '**/runs/*/*/close', '**/runs/*/*/view*', `${at}/interrupt`]) await page.unroute(url);
 });
 
+test('guarded browser takeover asks first, never attaches to a replacement from a stale dialog, and closes only the exact session', { timeout: 8_000 }, async t => {
+  const inst = 'a5c0ff5e1f00', path = `/api/instances/${inst}`, url = `**${path}`;
+  let sid = 'guard-one', manual = false;
+  const closed: string[] = [], driveViews: string[] = [], closePath = '**/runs/*/*/close*', viewPath = '**/runs/*/*/view*';
+  await page.route(url, async r => {
+    const res = await r.fetch();
+    await r.fulfill({ response: res, json: { ...await res.json(), delta: false, run: sid
+      ? { n: 3, cost: 0, browsers: ['bank'], yours: ['bank'], browserIds: { bank: sid }, browserGuard: { bank: { mode: 'enforce', manual } } }
+      : { n: 3, cost: 0, browsers: [], yours: [] } } });
+  });
+  await page.route(viewPath, r => {
+    const u = new URL(r.request().url());
+    if (u.searchParams.has('drive')) driveViews.push(u.search);
+    return r.fulfill({ contentType: 'text/html', body: 'local browser fixture' });
+  });
+  await page.route(closePath, r => {
+    closed.push(new URL(r.request().url()).search);
+    sid = '';
+    return r.fulfill({ body: 'ok' });
+  });
+  t.after(async () => {
+    for (const r of [url, viewPath, closePath]) await page.unroute(r);
+    await page.evaluate(() => { delete localStorage.player; });
+  });
+  await page.evaluate(id => { location.hash = `#/${id}`; }, inst);
+  await page.reload();
+  const player = page.locator('#player'), ask = page.locator('#ask');
+  const take = player.getByRole('button', { name: 'Take manual control' });
+  await take.click();
+  assert.match(await ask.innerText(), /Agent input.*autosaves and other background actions.*Site and login limits/s);
+  sid = 'guard-two';
+  await page.evaluate(p => refreshCurrent(p), path);
+  await ask.getByRole('button', { name: 'Take manual control' }).click();
+  await ask.waitFor({ state: 'hidden' });
+  assert.deepEqual(driveViews, [], 'confirmation for guard-one must not attach to guard-two');
+  assert.equal(await player.getByRole('button', { name: 'Give back and close' }).count(), 0);
+
+  await take.click();
+  await ask.getByRole('button', { name: 'Take manual control' }).click();
+  const frame = player.locator('iframe');
+  await frame.waitFor();
+  assert.equal(await frame.getAttribute('src'), `/runs/${inst}/bank/view?drive&sid=guard-two&manual=1`);
+  assert.match(await player.innerText(), /Manual control.*business checks off/);
+  await frame.evaluate(el => { el.dataset.kept = 'yes'; });
+  manual = true;
+  await page.evaluate(p => refreshCurrent(p), path);
+  assert.equal(await frame.getAttribute('data-kept'), 'yes', 'player redraw does not disconnect a manual session');
+  await player.getByRole('button', { name: 'Give back and close' }).click();
+  await player.waitFor({ state: 'hidden' });
+  assert.deepEqual(driveViews, ['?drive&sid=guard-two&manual=1']);
+  assert.deepEqual(closed, ['?sid=guard-two']);
+  const timeline = await page.evaluate(() => browserAuditRowsHtml({ http: [
+    { n: 1, method: 'POST', guard: { result: 'timeout' }, dispatch: 'not_dispatched' },
+    { n: 2, method: 'POST', guard: { result: 'manual' }, dispatch: 'unknown' },
+  ] }));
+  assert.match(timeline, /Guard timed out.*Not sent.*Manual control.*Delivery unknown/s);
+});
+
 test('a thread is a tree: a reply hangs under the comment it answers, three levels deep, past which the rest opens on its own, and a long comment folds', async () => {
   await page.evaluate(() => { location.hash = '#/a5c0ff5e1f00'; });
   await page.waitForSelector('#newcomment');
