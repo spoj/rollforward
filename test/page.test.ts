@@ -365,6 +365,7 @@ test("only the series owner closes, from the Close dialog, whose buttons for a t
   await page.waitForSelector('#pv .saved:text-is("Saved")');
   await page.mouse.click(5, 5);
   await page.click('#bar [data-act=close]');
+  await page.waitForSelector('#ask[open]');
   assert.deepEqual(await page.locator('#ask button').allTextContents(), ['Close', 'Cancel']);
   await page.click('#ask button:text-is("Cancel")');
   assert.match(await page.textContent('#bar .state') ?? '', /No run yet/);
@@ -374,6 +375,7 @@ test("only the series owner closes, from the Close dialog, whose buttons for a t
   assert.equal(await page.locator('#bar [data-act=rename]').count(), 0, 'closed instances cannot be renamed via UI');
   await page.click('.row.grp ~ a.row.inst .l:text-is("Apple orchard audit for 2026")');
   await page.click('#bar [data-act=close]');
+  await page.waitForSelector('#ask[open]');
   assert.deepEqual(await page.$$eval('#ask .opt', os => os.map(o => [o.querySelector('button')!.className, o.textContent])), [
     ['btn commit', 'Close taskcloses it as a one-off'], ['btn commit', 'Start series and closethis task becomes its first instance, an example for later ones']]);
   assert.equal(await page.locator('#ask .abandon').count(), 0, 'no Abandon instead button');
@@ -4612,6 +4614,53 @@ test('unified series Wakes modal shows series and instance schedules, supports w
     assert.equal(await tab.evaluate(() => cur.s.single), false, 'ungrouped task was atomically promoted to a series');
     assert.equal(await tab.locator('#pv .wake-promote-note').count(), 0);
   } finally {
+    await tab.close();
+  }
+});
+
+test('Close shows the instance schedules that will end, not the series schedule, and refuses a stale confirmation', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  const call = (method: string, path: string, data?: Record<string, unknown>) => tab.request.fetch(`${origin}${path}`, { method, ...(data !== undefined && { data }) });
+  const json = async (r: ReturnType<typeof call>) => {
+    const response = await r;
+    assert.ok(response.ok(), await response.text());
+    return response.json();
+  };
+  try {
+    const { id: series } = await json(call('POST', '/api/series', { workspace: '1b3031035ff6', name: 'Close preview', logins: [], autonomous: false }));
+    const { id: inst } = await json(call('POST', `/api/series/${series}`, { label: 'Apr', quiet: true }));
+    await json(call('PUT', `/api/wakes/${inst}`, { at: '+3d', text: 'One-time check' }));
+    await json(call('PUT', `/api/wakes/${inst}`, { at: '+3d', monthly: { kind: 'last' }, paused: true, text: '<b>Monthly check</b>' }));
+    const keep = await json(call('PUT', `/api/wakes/${series}`, { at: '+3d', text: 'Keep series schedule' }));
+    await tab.goto(`${origin}/#/${inst}`);
+    await tab.click('#bar [data-act=close]');
+    await tab.waitForSelector('#ask[open]');
+    assert.equal(await tab.locator('#ask .close-schedules').count(), 0, 'ungranted admin sees the old confirmation');
+    await tab.click('#ask button:text-is("Cancel")');
+    await json(call('PUT', '/capabilities', { cap: 'period-close', add: ['admin@demo.test'] }));
+    await tab.click('#bar [data-act=close]');
+    await tab.waitForSelector('#ask[open] .close-schedules');
+    const wording = await tab.locator('#ask').innerText();
+    assert.match(wording, /They won’t roll over\. Series schedules stay in place\./);
+    assert.match(wording, /Once .*One-time check/);
+    assert.match(wording, /Monthly .*Paused — <b>Monthly check<\/b>/);
+    assert.equal(await tab.locator('#ask .close-schedules b').count(), 0, 'schedule text is shown as text');
+    assert.doesNotMatch(wording, /Keep series schedule/);
+
+    await json(call('PUT', `/api/wakes/${inst}`, { at: '+4d', text: 'Late schedule' }));
+    await tab.click('#ask button:text-is("Close")');
+    await tab.waitForSelector('#ask .err:text("Cancel and reopen Close")');
+    await tab.click('#ask button:text-is("Cancel")');
+    await tab.click('#bar [data-act=close]');
+    await tab.waitForSelector('#ask .close-schedules li:text("Late schedule")');
+    await tab.click('#ask button:text-is("Close")');
+    await tab.waitForSelector('#bar .state:text("Closed · read-only")');
+    const rows = (await json(call('GET', '/api'))).flatMap(w => w.series);
+    assert.deepEqual(rows.find(s => s.id === series).wakes.map(k => k.id), [keep.id]);
+    assert.deepEqual(rows.find(s => s.id === series).instances.find(i => i.id === inst).wakes, []);
+  } finally {
+    await call('PUT', '/capabilities', { cap: 'period-close', remove: ['admin@demo.test'] });
     await tab.close();
   }
 });

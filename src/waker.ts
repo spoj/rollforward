@@ -1502,9 +1502,11 @@ export function cancelWakes(targets: string[], opts?: { preserveRollover?: boole
   if (changed) saveWakes(w);
 }
 
-// When an open instance is intentionally closed, mark its recurring wakes for rollover (on multi-instance series)
-// and remove one-off wakes and instance-targeted requests.
-export function onInstanceClosed(instId: string) {
+// Run only after the durable close event. In the period-close pilot, never arm rollover: if cleanup is interrupted,
+// the terminal event still closes the instance on restart and recover() prunes its wakes without the rollover flag.
+// Otherwise keep the existing rollover behaviour for recurring wakes on a multi-instance series.
+export function onInstanceClosed(instId: string, endSchedules = false) {
+  if (endSchedules) return cancelWakes([instId]);
   const w = wakes(), t = treeView(), inst = instance(instId), s = t.series[inst.seriesId];
   const allowRollover = Boolean(s && !s.single && !archived(t, inst.seriesId));
   let changed = false;

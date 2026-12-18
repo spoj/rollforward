@@ -498,6 +498,13 @@ function seriesOwnerSchedules(sid: string, seriesName: string, w8 = wakesView(),
   return { schedules, scheduleRevision };
 }
 
+function closeSchedulePlan(instId: string, endSchedules: boolean) {
+  const schedules = endSchedules ? (grouped(wakesView()).byTarget.get(instId) ?? [])
+    .map(([id, { at, days, monthly, times, tz, paused, text, check }]) => ({ id, at, days, monthly, times, tz, paused, text, check })) : [];
+  const scheduleRevision = endSchedules ? createHash('sha256').update(JSON.stringify(schedules)).digest('hex') : 'legacy';
+  return { endSchedules, schedules, scheduleRevision };
+}
+
 // Each workspace's series by name, once per tree view rather than a pass over every series per workspace per request.
 const seriesBySpace = new WeakMap<Tree, Map<string, [string, Tree['series'][string]][]>>();
 function seriesOf(t: Tree) {
@@ -2817,6 +2824,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (kind !== 'instances') throw new HttpError(404, 'not found');
   const inst = instance(id);
   if (!run) mustSee(me, t.workspaces[t.series[inst.seriesId].workspace]);
+  if (action === 'close' && req.method === 'GET' && !run) {
+    const { who, now } = mustUnarchived(by, inst.seriesId, recheckRequest(req) ?? me);
+    mustOwnSeries(who, inst.seriesId, 'close it, making it the record', now);
+    if (inst.doc.status !== 'open' || inst.closing) throw new HttpError(409, `instance is ${inst.closing ? 'closing' : inst.doc.status}`);
+    return send(res, 200, closeSchedulePlan(inst.id, can(who, 'period-close')));
+  }
   // Each entry's standing, by its seq, a note's entry saying note too; and whether a comment of yours would start a run now.
   if (!action) {
     const items = inst.doc.items;
@@ -3365,15 +3378,18 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
         if (mine) throw new HttpError(409, 'wait for the run to end');
         if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
+        const endSchedules = can(who, 'period-close');
         const allowClose = () => {
-          recheckRequest(req);
-          mustUnarchived(by, inst.seriesId, who);
-          mustOwnSeries(who, inst.seriesId, 'close it, making it the record');
+          const { who: liveWho, now } = mustUnarchived(by, inst.seriesId, recheckRequest(req) ?? who);
+          mustOwnSeries(liveWho, inst.seriesId, 'close it, making it the record', now);
           if (active.has(inst.id)) throw new HttpError(409, 'wait for the run to end');
           if (hasPendingBrowserAudit(inst.id)) throw new HttpError(409, 'browser audit is still finishing; try closing again shortly');
+          if (can(liveWho, 'period-close') !== endSchedules || (payload.scheduleRevision !== undefined
+            && closeSchedulePlan(inst.id, endSchedules).scheduleRevision !== payload.scheduleRevision))
+            throw new HttpError(409, 'The schedule effect of closing has changed. Cancel and reopen Close to review it.');
         };
         await inst.close(who, { quiet, allow: allowClose });
-        onInstanceClosed(inst.id);
+        onInstanceClosed(inst.id, endSchedules);
         return 'ok';
       }
       throw new HttpError(404, `no action ${action}`);

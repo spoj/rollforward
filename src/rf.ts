@@ -45,8 +45,8 @@ rf comment --mine [--json]
   in --tz (an IANA timezone such as Asia/Hong_Kong). A series' optional legacy LABEL with a date moves on with weekly days.
   A target has as many wakes as are set, firing at least 15 minutes apart; setting a series' wake for a LABEL already pending moves it.
   Each run's first message lists the wakes pending for its instance and series, by ID, which --cancel cancels, --pause pauses,
-  and --resume resumes. A closed instance can't be woken directly (recurring wakes on an open instance roll over to a new instance
-  when closed): to record an outcome on a closed instance, use rf outcome PATH TEXT.
+  and --resume resumes. A closed instance can't be woken directly: use rf outcome PATH TEXT to record an outcome. With the
+  owner's period-close capability, closing ends schedules for that instance. Otherwise recurring wakes may roll over.
   With the owner's wake-check capability, --check working/FILE.py or working/FILE.ts checks a wake of your own series in the
   read-only sandbox, with rf show, live skills at $RF_SKILLS and the selected indexes. Print just {"decision":"stop","message":"No new files"} or
   {"decision":"continue","message":"New file found"}. Errors or stale index caches (older than 150m by default, or --max-stale MIN)

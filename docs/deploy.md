@@ -124,6 +124,15 @@ Run the image under podman, as a systemd service. The image is the agent image, 
 
   Then `systemctl --user enable --now rollforward-update.timer`; `journalctl --user -u rollforward-update` shows what it did. It restarts the server as above; `OnCalendar=*-*-* 02:00` in place of the two lines above updates at night only.
 
+## Rolling out period-close
+
+The release does not turn this on. No migration, scheduling changes, or notices are automatic. Only the current series owner can Close; the pilot changes what their Close does, not who can do it.
+
+1. At release, use the admin tree (`GET /api`, or `rf ls --json` for status and `rf wakes --json` for schedules) to recount the open instances with schedules targeting their instance IDs. Include paused schedules and schedules set by other people. Group by current owner and series, keeping series-target schedules and already-pending rollovers separate. Don’t reuse an earlier list.
+2. Before any grant, send a targeted **Series Note** to each affected series of that owner. Name the instance and schedules that will stop on Close, including paused ones, and explain that they won’t carry forward. If the work still needs to run, it can be scheduled on the series or explicitly on another open instance. No acknowledgement is needed when stopping is right. Series Notes start no run and raise no Waiting notice.
+3. Recheck that the notices cover the owner’s affected series, including any changes since the count; hold the grant if coverage is incomplete. Start with the named owners only: `rf can period-close --add EMAIL`. Use individual addresses, not groups, even for admins. Check `rf can period-close` to verify the list. Leave already-pending rollovers and their requests for their owners to resolve; do not cancel or retarget them at cutover.
+4. To stop the pilot for an owner, `rf can period-close --remove EMAIL` restores the old rule for their **future** closes. It does not restore schedules that already ended. Recheck and remove pilot grants before rolling back if they should not apply when this code is deployed again.
+
 ## Upgrading to v0.15.1 (Manual)
 
 `v0.15.1` is a `Manual:` release: it replaces per-person `people/*/websites.json` definitions and LLM host-vetting with an admin-managed deployment website catalog (`.rf/websites.json`), reusable host packs (`.rf/host-packs.json`), deployment disallow ceiling rules (`.rf/disallow.json`), user website proposals (`.rf/website-requests.json`), `login.site` / `login.legacyHeader` bindings, and `grant.catalogSite` bindings. Because the tag carries a `Manual:` line, automatic updates pause until an operator performs this offline cutover.
