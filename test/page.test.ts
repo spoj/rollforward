@@ -767,7 +767,7 @@ test("an ask from before questions and proposals shows the files it links and th
   assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nView in conversation →');
   // Closing the conversation drawer reveals the full action strip in #needs; reopening deduplicates it again.
   await page.click('#bar [data-act=panel]');
-  assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nApprove\u2026\nReject\u2026\nDismiss');
+  assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nReview proposal\nDismiss');
   await page.click('#bar [data-act=panel]');
   const thread = page.locator('#log .thread', { hasText: 'The pack is ready to send to the bank.' });
   await thread.waitFor();
@@ -833,7 +833,7 @@ test("a question asks, with Reply alone; a proposal offers only Approve and Reje
   await page.locator('#needs', { hasText: 'Which account' }).waitFor();
   assert.equal(await page.locator('#needs').innerText(), '2 waiting on you\nWhich account does it go to? See c2.\nView in conversation →');
   await page.click('#bar [data-act=panel]');
-  assert.equal(await page.locator('#needs').innerText(), 'Question\nWhich account does it go to? See c2.\nReply\nDismiss\nProposal\nI will send the pack to the bank, as last month.\nApprove\u2026\nReject\u2026\nDismiss');
+  assert.equal(await page.locator('#needs').innerText(), 'Question\nWhich account does it go to? See c2.\nReply\nDismiss\nProposal\nI will send the pack to the bank, as last month.\nReview proposal\nDismiss');
   await page.click('#bar [data-act=panel]');
   const question = page.locator('#conv .post[data-seq="3"]'), proposal = page.locator('#conv .post[data-seq="4"]'), label = (post: typeof question) => post.evaluate(e => {
     const s = getComputedStyle(e.querySelector(':scope > b')!, '::after');
@@ -3610,7 +3610,7 @@ test('#/<workspace> pins resolved hash to the instance id so subsequent refreshe
   }
 });
 
-test('clicking Reply or Approve in Needs you on a collapsed post unfolds it and focuses the reply box', async () => {
+test('Needs you unfolds a collapsed question for Reply or proposal for review while keeping the draft', async () => {
   const origin = new URL(page.url()).origin;
   const tab = await browser.newPage({ storageState: await page.context().storageState() });
   try {
@@ -3642,18 +3642,22 @@ test('clicking Reply or Approve in Needs you on a collapsed post unfolds it and 
     await tab.click('#conv .post[data-seq="3"] .fold');
     await tab.waitForSelector('#conv .post.folded[data-seq="3"]');
 
-    // Close the drawer so #needs displays full per-item Reply/Approve actions
+    // Close the drawer so Needs you displays the per-item Reply and Review proposal links.
     await tab.click('#bar [data-act=panel]');
     await tab.click('#needs [data-act=reply][data-seq="2"]');
     assert.equal(await tab.locator('#conv .post.folded[data-seq="2"]').count(), 0);
     await tab.waitForSelector('#conv .post[data-seq="2"] > .reply[data-mode="reply"]:not([hidden])');
     assert.equal(await tab.evaluate(() => document.activeElement === document.querySelector('#conv .post[data-seq="2"] > .reply[data-mode="reply"] textarea')), true);
 
+    const questionDraft = tab.locator('#conv .post[data-seq="2"] > .reply textarea');
+    await questionDraft.fill('Keep this unfinished reply.');
     await tab.click('#bar [data-act=panel]');
-    await tab.click('#needs [data-act=reply][data-mode="approve"][data-seq="3"]');
-    assert.equal(await tab.locator('#conv .post.folded[data-seq="3"]').count(), 0);
-    await tab.waitForSelector('#conv .post[data-seq="3"] > .reply[data-mode="approve"]:not([hidden])');
-    assert.equal(await tab.evaluate(() => document.activeElement === document.querySelector('#conv .post[data-seq="3"] > .reply[data-mode="approve"] textarea')), true);
+    await tab.locator('#needs').getByRole('button', { name: 'Review proposal' }).click();
+    const post = tab.locator('#conv .post[data-seq="3"]');
+    assert.equal(await post.locator(':scope > .pb').innerText(), 'I will send the pack.');
+    assert.equal(await post.locator(':scope > .reply:not([hidden])').count(), 0, 'review does not open a decision box');
+    assert.equal(await post.evaluate(el => document.activeElement === el), true, 'focus starts at the proposal');
+    assert.equal(await questionDraft.inputValue(), 'Keep this unfinished reply.');
   } finally {
     await tab.close();
   }
