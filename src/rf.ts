@@ -19,9 +19,10 @@ rf comment --mine [--json]
   In TEXT, [name](PATH) links a file and ![name](PATH) shows an image. Link a comment with cN, [name](#cN), or
   [name](../<label>#cN) for another instance. - reads TEXT from stdin.
   In your own instance, --ask asks for information and --propose asks for approval to act. Either waits on --to EMAIL,
-  else the series owner. Propose actions in plain language, linking the exact files or items you will use.
-  Before acting on an approval, use git diff
-  against the signoff commit to check that what you use is unchanged. Comments are not proposal decisions.
+  else the series owner. Propose one business outcome per decision, with its mechanical steps together. For a one-off,
+  prepare privately and ask once on the finished item, before it leaves the series or changes anything outside it.
+  Say what will happen, where or to whom, and link the exact files. Before acting, use git diff against the signoff commit
+  to check that what you use is unchanged. A reply is not approval, and a one-off approval does not carry forward.
   --request marks a series-level note as a request for the series owner to consider, not authority to act.
   Without TEXT, list a series' chronological notes; --mine lists your own notes.`,
   settle: `rf settle cN withdrawn|taken|aside [--see cM] TEXT|-

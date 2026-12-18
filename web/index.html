@@ -554,19 +554,30 @@ function ensureSeqVisible(seq) {
   return false;
 }
 
-// A comment brought into view and marked a moment: the panel open on the conversation, its thread unfolded and withdrawn asks opened
-// down to it, shown alone from it if it's deeper than the conversation shows; a half-written reply holds the conversation still, as it was.
+// A comment brought into view: unfold its thread, or show it alone if it's deep. A proposal review starts at the top of the text.
 function showComment(seq) {
   const info = unfoldPost(seq);
   if (!info) return;
+  const proposal = editable() && canDecideProposal(logAt(seq));
   closePv();
   Object.assign(ui, { open: true, audit: false, alone: !ui.timeline && info.depth > 4 ? seq : null });
   if (!ui.alone) ensureSeqVisible(seq);
   renderLog(); renderBar(); renderNeeds(); renderAudit();
-  const el = $(`#conv .post[data-seq="${seq}"]`);
+  const selector = `#conv .post[data-seq="${seq}"]`;
+  let el = $(selector);
+  // A draft can hold a collapsed or different thread in the DOM. Keep the draft but honor an explicit review link.
+  if (proposal && !el?.hasAttribute('tabindex') && !$('#conv :is([data-act=comment], [data-act=reply-post], [data-mode=reject], [data-act=ask-dismiss]):disabled')) {
+    keepConvDrafts();
+    renderLog(true);
+    el = $(selector);
+  }
   if (!el) return;
-  el.scrollIntoView({ block: 'center' });
-  $('#log').dataset.end = 'no';
+  const log = $('#log');
+  if (proposal) {
+    el.focus({ preventScroll: true });
+    log.scrollBy({ top: el.getBoundingClientRect().top - $('#lh').getBoundingClientRect().bottom - 8 });
+  } else el.scrollIntoView({ block: 'center' });
+  log.dataset.end = 'no';
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 2000);
 }
@@ -1435,7 +1446,9 @@ function logText(e) {
   }[e.op]?.() ?? `${w} ${esc(e.op)}`;
 }
 
-const canDecideProposal = e => !!data.decidableProposals?.includes(e.seq);
+// An ask from before questions and proposals, ask true, may have been either.
+const isProposal = e => e?.ask === 'proposal' || e?.ask === true;
+const canDecideProposal = e => !!data?.decidableProposals?.includes(e?.seq);
 const canDismissAsk = e => editable() && ownsInst() && !!data.dismissibleAsks?.includes(e.seq);
 
 // Threads and expired logins that need you, with nonblocking note notices alongside.
@@ -1443,22 +1456,22 @@ function renderNeeds() {
   $('#draining').hidden = me.draining == null;
   put($('#draining'), me.draining == null ? '' : `An update is waiting for ${plural(me.draining, 'run')} to finish; new runs start after it.`);
   const held = data?.owner.by === me.email ? (data.held ?? []).map(l => lastExpired(l, me.email)).filter(Boolean) : [];
-  const act = (e, mode, name) => `<button class="btn ${mode === 'reply' ? 'reply-to' : ''}" data-act="reply" data-mode="${mode}" data-seq="${e.seq}">${name}</button>`;
+  const replyBtn = e => `<button class="btn reply-to" data-act="reply" data-mode="reply" data-seq="${e.seq}">Reply</button>`;
   const dismissBtn = e => canDismissAsk(e) ? `<button class="quiet" data-act="ask-dismiss" data-instance="${esc(cur.i.id)}" data-seq="${e.seq}" title="Quietly drop this without starting a run">Dismiss</button>` : '';
   const waitItems = data ? data.waiting.filter(w => w.who === me.email).map(w => logAt(w.seq)).filter(Boolean) : [];
   let waitHtml = '';
+  const jump = (e, text, cls) => `<button class="${cls}" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${e.seq}">${text}</button>`;
   if (waitItems.length && ui.open) {
     const first = waitItems[0];
-    const hasProp = waitItems.some(e => e.ask === 'proposal' || e.ask === true);
+    const hasProp = waitItems.some(isProposal);
     const lbl = waitItems.length === 1
       ? ({ question: 'Question', proposal: 'Proposal', true: 'Ask' }[first.ask] ?? 'Note')
       : `${waitItems.length} waiting on you`;
-    waitHtml = `<div class="needs-jump"><b class="${hasProp ? 'propose' : ''}">${lbl}</b><span>${esc(plainQuote(first.text))}</span><button class="quiet" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${first.seq}">View in conversation \u2192</button></div>`;
+    waitHtml = `<div class="needs-jump"><b class="${hasProp ? 'propose' : ''}">${lbl}</b><span>${esc(plainQuote(first.text))}</span>${jump(first, 'View in conversation \u2192', 'quiet')}</div>`;
   } else {
     waitHtml = waitItems.map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(plainQuote(e.text))}</span>`
-      + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
-        : e.ask === 'proposal' || e.ask === true ? (canDecideProposal(e) ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`)
-        : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + dismissBtn(e) + '</div>').join('');
+      + (isProposal(e) ? jump(e, editable() && canDecideProposal(e) ? 'Review proposal' : 'Open', 'btn')
+        : editable() && canAnswerAsk(e) ? replyBtn(e) : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + dismissBtn(e) + '</div>').join('');
   }
   const h = waitHtml
     + (works() ? data?.noteNotices ?? [] : []).map(n => noteNoticeHtml(cur.s, n)).join('')
@@ -1926,9 +1939,9 @@ function noteChip(state) {
 }
 
 // A comment, with its reactions, its cN, which copies a link to it, and Reply, or, for a proposal this person hasn't approved or
-// rejected, Approve and Reject, each opening a box of its own, there all along so that it opens where it is, and how many runs went
-// since, which may have changed what it links; then what hangs under it, three levels deep, past which a link opens the rest as a
-// thread of its own. A long one folds until More. Its twisty collapses it, with what hangs under it, to its first line, as this
+// rejected, its full text with Approve and Reject below, and how many runs went since, which may have changed what it links;
+// then what hangs under it, three levels deep, past which a link opens the rest as a thread of its own. Other long posts fold
+// until More. A twisty collapses the post, with what hangs under it and any actions, to its first line, as this
 // browser keeps it until someone adds to it. One the agent withdrew shows as why, a line until a click opens it.
 // For a long agent post containing a Markdown table, truncate at a clean block or row boundary so collapsing never slices mid-table or hides its horizontal scrollbar.
 function previewMd(text) {
@@ -1964,13 +1977,12 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
   const kids = flat ? [] : t.posts.filter(k => k.under === p.seq), open = editable();
   const deciding = pendingDecisions.has(`${cur.i.id}:${p.seq}`);
   const offApprove = data.run || deciding ? ' disabled' : '', offApproveTitle = data.run ? ' title="Available when the run ends"' : '', offAny = deciding ? ' disabled' : '';
-  // An ask from before questions and proposals, ask true, may have been either.
-  const proposal = p.ask === 'proposal' || p.ask === true, kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
+  const proposal = isProposal(p), kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
   const decides = open && proposal && canDecideProposal(p) && p.seq > copied() && !p.withdrawn, since = decides && logIndex().runs.filter(e => e.seq > p.seq).length;
   const chip = `<span class="note-state">${noteChip(data.noteStates?.[`c${p.seq}`])}</span>`;
   const agentMd = !p.see && p.by === 'agent' && p.op === 'comment';
   const hasTable = agentMd && /(?:^|\n)\s*\|/.test(p.text);
-  const rawLong = !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12);
+  const rawLong = !decides && !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12);
   const bodyText = rawLong && hasTable ? previewMd(p.text) : p.text;
   const tablePreview = rawLong && hasTable && bodyText.length < p.text.trimEnd().length;
   const long = rawLong && (!hasTable || tablePreview);
@@ -1985,7 +1997,7 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
   const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' && ownsInst() ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
   const canReply = open && p.op === 'comment' && !proposal && canAnswerAsk(p);
   const canDismiss = open && p.op === 'comment' && canDismissAsk(p) && !p.withdrawn;
-  let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
+  let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${decides ? ' tabindex="-1"' : ''}${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
     + `<div class="pb ${agentMd ? 'say ' : ''}${long ? 'long' : ''}${tablePreview ? ' table-preview' : ''}">${p.see ? esc(p.text) : crefs(agentMd ? md(bodyText) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
   if (p.op === 'comment' && (canReply || decides || canDismiss)) h += `<div class="pa">${canReply ? `<button class="pa-btn reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
@@ -3824,8 +3836,8 @@ async function onAct(act, el) {
       if (cur?.i?.id === instance) renderLog();
     }
   }
-  // A comment's box, to reply, approve or reject, opened or closed where it is, the others closing; from elsewhere, such as Needs
-  // you, opened, the comment shown alone if it's deeper than the conversation shows, unless a draft holds the conversation still.
+  // Open or close a comment's box in place, the others closing. From the Needs strip, open a question's reply box,
+  // showing the question alone if it's deeper than the conversation shows, unless a draft holds the conversation still.
   if (act === 'reply') {
     const seq = +el.dataset.seq, mode = el.dataset.mode ?? 'reply', toggle = !!el.closest('.post');
     if (!toggle) {
@@ -4251,6 +4263,7 @@ async function onAct(act, el) {
   // A thread brought into view, with a reply box under its first comment unless it's a proposal.
   if (act === 'thread') {
     const rootSeq = +el.dataset.thread.slice(1);
+    if (editable() && canDecideProposal(logAt(rootSeq))) return showComment(rootSeq);
     unfoldPost(rootSeq);
     closePv();
     Object.assign(ui, { open: true, audit: false, alone: null });
