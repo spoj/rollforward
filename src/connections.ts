@@ -19,9 +19,9 @@ import { compactDecision, evidence, computeProjectionHash, loadExecPolicyConfig,
 import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecrets, scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import type { EntraLogin } from './auth.ts';
-import { token } from './entra.ts';
-import { lender, loginGeneration, logins, resumeCopy, saveLogin, secret, use, type Offer } from './logins.ts';
-import graph from './connections/graph.ts';
+import { token, tokenScopes } from './entra.ts';
+import { lender, loginGeneration, logins, resumeCopy, saveLogin, secret, use, type Login, type Offer } from './logins.ts';
+import graph, { graphScopesAvailable } from './connections/graph.ts';
 import { graphDraftDeadline, graphDraftScopesAvailable, graphDraftTrial, isGraphDraftSend, reviewGraphDraftSend } from './connections/graph-draft-send.ts';
 import databricks from './connections/databricks.ts';
 import service, { normalizeServiceUpstreamBase } from './connections/service.ts';
@@ -45,6 +45,7 @@ import * as exa from './connections/exa.ts';
 
 export type Connection = { name: string; type: string; [setting: string]: any };
 export type Request = { method: string; url: URL; headers: Record<string, string | string[] | undefined>; json?: any; body?: Buffer; target?: string };
+type CheckedRequest = { offer: string; json?: unknown; redirect?: string | true; pathname?: string; requiredScopes?: string[] };
 export type Type = {
   settings(input: Record<string, unknown>): Record<string, unknown>;
   // Its person's login: Entra with its scope, or a credential-free service with its offers.
@@ -53,7 +54,7 @@ export type Type = {
   // The offer a request needs ticked, its JSON body as it goes on, if the type rewrote it, and the origin where its answer's
   // Location is a link (true accepts any Location, still granting only its exact URL); or a refusal.
   // Async policy and link work checkpoints before each new outbound request, including after awaiting credentials.
-  check?(c: Connection, runner: string, ticks: string[], r: Request, checkpoint: () => void): Promise<{ offer: string; json?: unknown; redirect?: string | true; pathname?: string }> | { offer: string; json?: unknown; redirect?: string | true; pathname?: string };
+  check?(c: Connection, runner: string, ticks: string[], r: Request, checkpoint: () => void): Promise<CheckedRequest> | CheckedRequest;
   links?(answer: any, path: string, email: string, ticks: string[], checkpoint: () => void, method?: string, status?: number): Array<string | { url: string; kind: 'upload_session' | 'download' | 'redirect' }> | Promise<Array<string | { url: string; kind: 'upload_session' | 'download' | 'redirect' }>>;
   // What a run's environment holds for it, given the instance's ticks.
   env?(c: Connection, ticks: string[]): Record<string, string>;
@@ -1303,15 +1304,36 @@ async function readStreamPrefix(
   });
 }
 
+// A selected offer can survive a reconnect or even removal of its connection. Pin both before
+// waiting for the body, metadata or renewal, then check the bearer actually obtained for this write.
+function pinWrite(c: Connection, by: string, host: string) {
+  const connection = () => readView<Record<string, unknown>>('connections.json', {})[c.name];
+  const before = connection(), base = upstreams[host], { id, kind } = loginOf(c);
+  const current = () => logins(by).find(l => l.id === id);
+  const original = current(), generation = loginGeneration(original);
+  return (selected?: Login, bearer?: string, permitted?: (scopes?: readonly string[]) => boolean) => {
+    if (!before || connection() !== before || upstreams[host] !== base)
+      throw new HttpError(409, `${c.name} settings changed during request; retry`);
+    const now = selected ?? current();
+    if (!generation || original?.kind !== kind || !now || now.kind !== kind || now.id !== id ||
+        now.account !== original.account || loginGeneration(now) !== generation)
+      throw new HttpError(409, `${c.name} login changed during request; retry`);
+    if (original.expired || now.expired)
+      throw Object.assign(new HttpError(409, `${c.name} login expired; reconnect on the Logins page`), { login: id, since: generation });
+    if (bearer !== undefined && (!permitted?.(tokenScopes(by, id, generation, bearer)) ||
+        ((kind === 'm365' || now.scopes !== undefined) && !permitted(now.scopes))))
+      throw new HttpError(409, `${c.name} token expired or missing required permissions; reconnect on the Logins page`);
+  };
+}
+
 export async function call(a: CallRun, host: string, req: IncomingMessage, res: ServerResponse) {
   const started = performance.now(), startedAt = new Date().toISOString();
   const method = req.method!;
   let name = host, path = redactAuditTarget(req.url ?? '/'), offer = '', privateDraft = false;
   const checkpoint = () => {
     if (a.stopped) throw new HttpError(409, 'run stopped');
-    const lent = lender(a.inst, a.n);
-    if (offer) use(a.inst, a.n, offer);
-    return lent;
+    if (offer) return use(a.inst, a.n, offer);
+    lender(a.inst, a.n);
   };
   const current = () => {
     try { checkpoint(); return true; }
@@ -1345,27 +1367,52 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   try {
     const url = URL.parse(req.url!, `https://${host}`);
     if (!url) throw new HttpError(403, `invalid request target: ${redactAuditTarget(req.url ?? '')}`);
+    // A stale run can fail the first lender() check. Don't wait for a valid lease to mask the target.
+    const draftTarget = host === 'graph.microsoft.com' && a.inst.id !== 'try' && !SAFE_METHODS.has(method) && isGraphDraftSend(url.pathname);
+    if (draftTarget) { privateDraft = true; path = '/graph/draft/send'; }
     const link = a.links.get(url.href), s = link ? undefined : own(host);
-    if (link) { name = link.name; path = url.origin + sanitizePath(url.pathname); }
+    if (link) { name = link.name; if (!privateDraft) path = url.origin + sanitizePath(url.pathname); }
     // Of the connections that take the host, the one a tick names it under, as a Databricks workspace's warehouse does, or the first.
     const serving = link || s ? [] : connections().filter(c => types[c.type].hosts?.(c).some(h => covers(h, host)));
     jsonApi = !!s || serving.some(c => c.type === 'graph' || c.type === 'databricks');
     // The runner's own OpenRouter key, where they use it, in place of the server's, never falling back to it.
     const runner = a.runner, { by: runOwner, logins: ticked } = lender(a.inst, a.n), mine = s === openrouter ? logins(runner).find(l => l.id === 'openrouter' && l.enabled) : undefined;
     const c = serving.find(c => ticked.some(t => t.startsWith(`${loginOf(c).id}:${host}/`))) ?? serving[0];
-    const draftSelected = c?.type === 'graph' && host === 'graph.microsoft.com' && a.inst.id !== 'try' && !SAFE_METHODS.has(method) &&
-      graphDraftTrial(a.inst.seriesId, runOwner) && isGraphDraftSend(url.pathname);
-    const draftCfg = draftSelected ? loadExecPolicyConfig() : undefined;
-    const draftArmed = draftSelected && resolveExecPolicyMode({ workspaceId: treeView().series[a.inst.seriesId]?.workspace, seriesId: a.inst.seriesId }) === 'enforce';
-    const draftDeadline = graphDraftDeadline(started, draftCfg?.decide?.deadlineMs);
-    const graphConnectionRef = () => readView<Record<string, unknown>>('connections.json', {})[c!.name];
-    const draftConnection = draftArmed ? graphConnectionRef() : undefined;
-    const graphBase = () => upstreams['graph.microsoft.com'] ?? 'https://graph.microsoft.com';
-    const draftBase = draftArmed ? graphBase() : undefined;
-    let draftLoginGeneration: string | undefined, authorizeDraft: ((check: () => void) => Promise<string>) | undefined;
+    const draftSelected = draftTarget && graphDraftTrial(a.inst.seriesId, runOwner);
+    const parsedMethods = parseSemanticMethods(method, req.headers);
+    const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
+    const mayWrite = !SAFE_METHODS.has(parsedMethods.wireMethod) || !SAFE_METHODS.has(parsedMethods.effectiveMethod) ||
+      parsedMethods.invalidOrConflictingOverride || bodyExpected;
+    let runEntry = runEntries.get(a);
+    if (c && !runEntry) {
+      runEntry = logIndex(a.inst.log).runs.get(a.n)?.[0];
+      if (runEntry) runEntries.set(a, runEntry);
+    }
+    const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string; autonomous?: boolean } | undefined;
+    const instWorkspace = runAuth?.workspace ?? (c && a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
+    const instOwner = runAuth?.owner ?? a.runner;
+    const scope = { workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined };
+    const initialPolicy = c && mayWrite && resolveExecPolicyMode(scope) === 'enforce' ? loadExecPolicyConfig() : undefined;
+    const pinned = c && initialPolicy ? pinWrite(c, runOwner, host) : undefined;
+    const draftArmed = c?.type === 'graph' && draftSelected && !!initialPolicy;
+    const draftDeadline = graphDraftDeadline(started, initialPolicy?.decide?.deadlineMs);
+    const draftBase = upstreams[host] ?? url.origin;
+    let authorizeDraft: ((check: () => void) => Promise<string>) | undefined;
+    let bearer: string | undefined, permitted: ((scopes?: readonly string[]) => boolean) | undefined;
+    const prepare = () => {
+      const selected = checkpoint();
+      if (!pinned) return;
+      if (a.live && !a.live()) throw new HttpError(409, 'run stopped');
+      if (loadExecPolicyConfig() !== initialPolicy || resolveExecPolicyMode(scope) !== 'enforce' ||
+          (draftTarget && draftSelected !== graphDraftTrial(a.inst.seriesId, runOwner)))
+        throw new HttpError(409, 'policy changed during request; retry');
+      if (selected && selected.email !== runOwner) throw new HttpError(409, 'credential owner changed');
+      pinned(selected?.login, bearer, permitted);
+      return selected?.login;
+    };
     jsonApi = !!s || c?.type === 'graph' || c?.type === 'databricks';
     name = link?.name ?? c?.name ?? s?.name ?? host;
-    privateDraft = draftArmed;
+    privateDraft = draftArmed || (draftSelected && !c && !link);
     path = privateDraft ? '/graph/draft/send' : link ? url.origin + sanitizePath(url.pathname) : redactAuditTarget(url.pathname + url.search);
     // A target such as //elsewhere/… or https://elsewhere/… would take the request, and the credential put in, to another host, and
     // one such as http://HOST/… to it in the clear.
@@ -1374,8 +1421,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     if (link) use(a.inst, a.n, link.offer);
     if (mine?.expired) throw Object.assign(new HttpError(409, `${runner}'s own OpenRouter key is out of credits: they save another, or stop using it, on the Logins page${resumeCopy(a.inst, a.n)}`), { login: 'openrouter', since: loginGeneration(mine) ?? '' });
     if (!link && !c && !s) throw new HttpError(403, `${url.origin + sanitizePath(url.pathname)} is no link a connection's answer gave this run`);
-    const parsedMethods = parseSemanticMethods(method, req.headers);
-    const bodyExpected = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
     // A draft send never has a body. Don't wait for one, or for credentials, just to refuse an unsupported send.
     if (draftArmed && bodyExpected) throw new HttpError(403, 'protected Graph draft send must not have a request body');
     // Gate granted links before policy: allow GET/HEAD on any link, and PUT/DELETE only on upload_session links.
@@ -1461,15 +1506,17 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     const r = { method, url, headers: req.headers, json, body: raw, target: req.url! };
     let out = json, auth: Record<string, string> = {}, as = '', ticks: string[] = [], redirect: string | true | undefined, targetPath = url.pathname;
-    const lent = checkpoint();
+    prepare();
     if (c) {
-      const { by, logins } = lent, checked = await types[c.type].check!(c, by, ticks = logins, r, checkpoint), login = loginOf(c) as EntraLogin;
+      const checked = await types[c.type].check!(c, runOwner, ticks = ticked, r, prepare), login = loginOf(c) as EntraLogin;
+      prepare();
       out = checked.json ?? json;
       redirect = checked.redirect;
       targetPath = checked.pathname ?? url.pathname;
       const selected = use(a.inst, a.n, offer = checked.offer);
       as = selected.email;
-      if (draftArmed) draftLoginGeneration = loginGeneration(selected.login);
+      if (pinned && as !== runOwner) throw new HttpError(409, 'credential owner changed');
+      pinned?.(selected.login);
       if (c.type === 'service') {
         let k = process.env[`RF_SERVICE_KEY_${c.name.toUpperCase().replaceAll('-', '_')}`];
         if (c.key) {
@@ -1479,9 +1526,19 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         }
         if (!k) throw new HttpError(502, `${c.name}: set --key or RF_SERVICE_KEY_${c.name.toUpperCase().replaceAll('-', '_')}`);
         auth = { authorization: `Bearer ${k}`, 'x-rf-runner': as, 'x-rf-instance': a.inst.id, 'x-rf-run': String(a.n), 'x-rf-series': a.inst.seriesId, 'x-rf-workspace': a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace ?? '' : '' };
-      } else if (draftArmed && offer.startsWith('m365:mail:') && isGraphDraftSend(targetPath)) {
-        authorizeDraft = async check => auth.authorization = `Bearer ${await token(as, login.id, login.scope, check)}`;
-      } else auth = { authorization: `Bearer ${await token(as, login.id, login.scope, checkpoint)}` };
+      } else {
+        const draft = draftArmed && offer.startsWith('m365:mail:') && isGraphDraftSend(targetPath);
+        if (pinned) permitted = draft ? scopes => graphDraftScopesAvailable(scopes, offer !== `m365:mail:${as}`)
+          : c.type === 'graph' ? scopes => graphScopesAvailable(scopes, checked.requiredScopes ?? [])
+          : scopes => c.type === 'databricks' && !!scopes?.some(s => login.scope.includes(s) || s === 'user_impersonation');
+        const authorize = async (check: () => void) => {
+          bearer = await token(as, login.id, login.scope, check);
+          if (pinned) check();
+          return auth.authorization = `Bearer ${bearer}`;
+        };
+        if (draft) authorizeDraft = authorize;
+        else await authorize(prepare);
+      }
     }
     if (s) {
       // The key goes in both headers SDKs send one in: Authorization, and x-api-key, as Anthropic's, Pi's among them, and Exa's do.
@@ -1497,9 +1554,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     }
     let body = out === undefined ? raw : Buffer.from(JSON.stringify(out));
     const rewroteEncodedBody = decodedRequestEncoding && out !== undefined;
-    if (a.stopped) throw new HttpError(409, 'run stopped');
-    lender(a.inst, a.n);
-    if (offer) use(a.inst, a.n, offer);
+    prepare();
     if (link) use(a.inst, a.n, link.offer);
 
     // Unified RequestDescriptor + pure transport projection + execpolicy admission for non-LLM, non-link API connections.
@@ -1570,25 +1625,14 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           }
         }
         // Recheck run/authority/offer and service connection settings after awaiting streamed prefix/buffered body bytes.
-        checkpoint();
-        if (offer) use(a.inst, a.n, offer);
+        prepare();
         verifyServiceConnection();
       }
 
       const cfg = loadExecPolicyConfig();
-      let runEntry = runEntries.get(a);
-      if (!runEntry) {
-        runEntry = logIndex(a.inst.log).runs.get(a.n)?.[0];
-        if (runEntry) runEntries.set(a, runEntry);
-      }
-      const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string; autonomous?: boolean } | undefined;
-      const instWorkspace = runAuth?.workspace ?? (a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
-      const instOwner = runAuth?.owner ?? a.runner;
-      const scope = { workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined };
-      const effectiveMode = cfg.configError || authorizeDraft
-        ? 'enforce'
-        : resolveExecPolicyMode(scope);
-      const guardedDraft = draftSelected && effectiveMode === 'enforce' && offer.startsWith('m365:mail:') && isGraphDraftSend(targetPath);
+      const effectiveMode = resolveExecPolicyMode(scope);
+      if (isWrite && effectiveMode === 'enforce' && !pinned) throw new HttpError(409, 'policy changed during request; retry');
+      const guardedDraft = draftArmed && offer.startsWith('m365:mail:') && isGraphDraftSend(targetPath);
       if (guardedDraft) {
         privateDraft = true;
         path = '/graph/draft/send'; // No mailbox or draft ID in the trial audit or judge projection.
@@ -1673,6 +1717,11 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         if (effectiveMode === 'enforce') {
           const reviewed = buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq });
           const reviewedSnapshot = JSON.stringify(reviewed);
+          const authorityFailure = () => {
+            const latest = buildRunAuthorityAndTask(a.inst, authorityOpts);
+            return latest.authority.incomplete ? 'authority_incomplete'
+              : JSON.stringify(latest) !== reviewedSnapshot ? 'authority_changed' : undefined;
+          };
           const input = buildDecideInput(reviewed);
           if (reviewed.authority.incomplete) {
             decision.stage2 = { action: 'deny', reason: 'authority_incomplete' };
@@ -1684,24 +1733,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             try {
               decision.stage2 = await reviewGraphDraftSend({
                 pathname: targetPath, search: url.search, method, hasBody: bodyExpected || !!body?.length,
-                headers: req.headers, base: draftBase!, authorize: authorizeDraft!, runner: as, offer,
-                deadline: draftDeadline, signal: closed.signal,
+                headers: req.headers, base: draftBase, authorize: authorizeDraft!, runner: as, offer,
+                deadline: draftDeadline, signal: closed.signal, authorityCurrent: () => !authorityFailure(),
                 checkpoint: () => {
-                  if (!authorizeDraft || a.stopped || (a.live && !a.live()) || res.destroyed || res.closed ||
-                      !graphDraftTrial(a.inst.seriesId, as) || graphBase() !== draftBase || graphConnectionRef() !== draftConnection ||
-                      loadExecPolicyConfig() !== draftCfg || resolveExecPolicyMode({ workspaceId: instWorkspace, seriesId: a.inst.seriesId }) !== 'enforce')
+                  if (!authorizeDraft || res.destroyed || res.closed || resolveDecider(cfg) !== decide)
                     throw new HttpError(409, 'draft send access changed');
-                  const { email, login } = use(a.inst, a.n, offer);
-                  if (email !== as || login.id !== 'm365' || login.expired || !draftLoginGeneration || loginGeneration(login) !== draftLoginGeneration)
-                    throw new HttpError(409, 'draft send credential changed');
-                  if (!graphDraftScopesAvailable(login.scopes, offer !== `m365:mail:${as}`))
+                  const login = prepare();
+                  if (bearer === undefined && login?.scopes && !permitted?.(login.scopes))
                     throw new HttpError(409, 'draft send credential lacks current scopes');
                 },
-              }, (graphDraftSend, signal) => {
-                if (JSON.stringify(buildRunAuthorityAndTask(a.inst, authorityOpts)) !== reviewedSnapshot)
-                  return Promise.resolve({ action: 'deny', reason: 'authority_changed' });
-                return decide({ ...input, graphDraftSend }, signal);
-              });
+              }, (graphDraftSend, signal, beforeRequest) => decide({ ...input, graphDraftSend }, signal, beforeRequest));
             } finally { res.off('close', close); }
           } else {
             decision.stage2 = decide
@@ -1734,9 +1775,10 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             refusePolicy();
             return;
           }
-          const latest = buildRunAuthorityAndTask(a.inst, authorityOpts);
-          if (latest.authority.incomplete || JSON.stringify(latest) !== reviewedSnapshot) {
-            decision.stage2 = { action: 'deny', reason: latest.authority.incomplete ? 'authority_incomplete' : 'authority_changed' };
+          prepare();
+          const changed = authorityFailure();
+          if (changed) {
+            decision.stage2 = { action: 'deny', reason: changed };
             refusePolicy();
             return;
           }

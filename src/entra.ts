@@ -9,7 +9,15 @@ import { loginGeneration, logins, personDir, saveLogin, seal, secret } from './l
 // sealed refresh token, which turns over as it's used and is sealed again. A login Microsoft no longer renews is marked expired,
 // for its person to sign in again on the Logins page.
 
-const tokens = new Map<string, { token: string; exp: number; generation: string }>();
+const tokens = new Map<string, { token: string; exp: number; generation: string; scopes?: string[] }>();
+
+// Only this renewal's answer proves the permissions of this bearer. A previous login's grants,
+// or the permissions requested from Microsoft, are not proof when the token response omits scope.
+export function tokenScopes(email: string, id: string, generation: string, access: string): readonly string[] | undefined {
+  const t = tokens.get(`${id} ${email}`);
+  if (access && t?.token === access && t.generation === generation && t.exp > Date.now()) return t.scopes;
+}
+
 const inFlight = new Map<string, { run: Promise<string>; waiters: Set<{ checkpoint?: () => void }> }>();
 
 // The login as it is now: its person may change its offers, or sign out, while Microsoft answers.
@@ -44,9 +52,11 @@ export function token(email: string, id: string, scope: string[], checkpoint?: (
         const now = current(email, id);
         if (!asPerson(email)) throw new HttpError(409, `${email} is disabled or removed`);
         if (now && loginGeneration(now) === generation) {
-          if (id === 'm365' && r.scopes && JSON.stringify(r.scopes) !== JSON.stringify(now.scopes)) saveLogin(email, { ...now, scopes: r.scopes }, r.refresh);
+          // A late response cannot restore permissions withdrawn since this renewal began.
+          if (id === 'm365' && r.scopes && JSON.stringify(r.scopes) !== JSON.stringify(now.scopes) &&
+              JSON.stringify(now.scopes) === JSON.stringify(login.scopes)) saveLogin(email, { ...now, scopes: r.scopes }, r.refresh);
           else if (r.refresh !== sealed) seal(email, id, r.refresh);
-          tokens.set(key, { token: r.access, exp: r.expires, generation });
+          tokens.set(key, { token: r.access, exp: r.expires, generation, scopes: r.scopes });
         }
         return r.access;
       } catch (e) {

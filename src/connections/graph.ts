@@ -21,6 +21,12 @@ const encodePart = encodeGraphPathPart;
 export const endpoints = { graph: 'https://graph.microsoft.com' };
 export const scope = () => graphScopes.map(s => `https://graph.microsoft.com/${s}`);
 
+export function graphScopesAvailable(scopes: readonly string[] | undefined, required: readonly string[]): boolean {
+  if (!scopes || !required.length) return false;
+  const current = new Set(scopes.map(s => s.toLowerCase()));
+  return required.every(s => current.has(s.toLowerCase()) || current.has(s.replace(/\.Read(?=\.|$)/, '.ReadWrite').toLowerCase()));
+}
+
 // A GET's JSON, as a person; an error names what Microsoft said, such as no access to a mailbox.
 export async function graph(email: string, path: string, checkpoint?: () => void): Promise<any> {
   const access = await token(email, 'm365', scope(), checkpoint);
@@ -61,7 +67,10 @@ function mime(body: Buffer | undefined, box: string, bare: string): void {
 
 // The offer that lets a request through, or why not; and, for files, the origin allowed for Location, or any Graph-issued
 // Location for a validated file's content without a SharePoint site. Each redirect grants only the exact URL.
-async function check(runner: string, ticks: string[], { method, url, headers, json, body: raw }: Request, checkpoint: () => void): Promise<{ offer: string; redirect?: string | true; pathname: string }> {
+async function check(runner: string, ticks: string[], { method, url, headers, json, body: raw }: Request, checkpoint: () => void): Promise<{ offer: string; redirect?: string | true; pathname: string; requiredScopes: string[] }> {
+  // Keep the live token check tied to the same operation and mailbox classification as the deployment check.
+  const requiredScopes: string[] = [];
+  const requireScope = (scope: string, what: string) => { needs(scope, what); requiredScopes.push(scope); };
   const [, ver] = /^\/(v1\.0|beta)\//.exec(url.pathname) ?? [];
   if (!ver) throw new HttpError(403, `${sanitizePath(url.pathname)}: Microsoft Graph, under /v1.0/ or /beta/`);
   // Neither another method in a header, nor a Prefer that redeems a sharing link, which grants the runner access.
@@ -92,15 +101,15 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
   if (mailbox) {
     const scope = !write ? 'Mail.Read' : ['sendmail', 'send', 'reply', 'replyall', 'forward', 'unsubscribe'].includes(action!) ? 'Mail.Send' : 'Mail.ReadWrite';
     const what = { 'Mail.Read': ['read mail', 'read shared mailboxes'], 'Mail.Send': ['send mail', 'send from shared mailboxes'], 'Mail.ReadWrite': ['write mail', 'write to shared mailboxes'] }[scope];
-    needs(scope, what[0]);
-    if (id.toLowerCase() !== runner) needs(`${scope}.Shared`, what[1]);
+    requireScope(scope, what[0]);
+    if (id.toLowerCase() !== runner) requireScope(`${scope}.Shared`, what[1]);
     offer = `m365:mail:${id.toLowerCase()}`;
     mail = true;
     if (write && body && !object) mime(String(headers['content-type']).toLowerCase().startsWith('text/plain') ? raw : undefined, id.toLowerCase(), safeBare);
     const said = [json, ...keyed(json, 'message')].flatMap(m => [...keyed(m, 'from'), ...keyed(m, 'sender')]), at = (x: unknown) => keyed(x, 'emailaddress').flatMap(e => keyed(e, 'address'));
     if (said.some(x => !at(x).length || at(x).some(a => String(a).toLowerCase() !== id.toLowerCase()))) throw new HttpError(403, `${safeBare}: mail from ${sanitizePath(id)} goes out as ${sanitizePath(id)}`);
   } else if (top === 'drives' || top === 'shares' || (['users', 'sites'].includes(top) && part === 'drive') || (top === 'sites' && part === 'drives' && segs[3])) {
-    needs(write ? 'Files.ReadWrite.All' : 'Files.Read.All', `${write ? 'save' : 'read'} OneDrive or SharePoint files`);
+    requireScope(write ? 'Files.ReadWrite.All' : 'Files.Read.All', `${write ? 'save' : 'read'} OneDrive or SharePoint files`);
     // A share's site and list are the whole site and library its item is in, past what is ticked.
     // A drive's own search, recent, sharedWithMe and following list other drives' items too; a search under its root stays in it.
     const idx = top === 'sites' && part === 'drives' ? 4 : part === 'drive' ? 3 : 2, of = segs[idx] ?? '';
@@ -115,7 +124,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     const site = (await siteOf(runner, item.parentReference.driveId, checkpoint)).split(',')[0];
     redirect = site ? `https://${site}` : !write && action === 'content' ? true : undefined;
   } else if (top === 'sites') {
-    needs(!write ? 'Sites.Read.All' : part === 'drives' ? 'Files.ReadWrite.All' : 'Sites.ReadWrite.All', `${write ? 'write' : 'read'} SharePoint sites`);
+    requireScope(!write ? 'Sites.Read.All' : part === 'drives' ? 'Files.ReadWrite.All' : 'Sites.ReadWrite.All', `${write ? 'write' : 'read'} SharePoint sites`);
     if (segments.some(s => /(^|\.)getbypath\(/i.test(s))) throw new HttpError(403, `${safeBare}: getByPath reaches any site by its path; read the ticked one by its id`);
     if (actions[2] === 'sites') throw new HttpError(403, `${safeBare}: a site's subsites are ticked by themselves`);
     if (actions.slice(3).some(a => a === 'drive' || a === 'drives')) throw new HttpError(403, `${safeBare}: read a library's files through /drives/ID or /sites/ID/drives/ID`);
@@ -132,7 +141,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
       if (!await covering(runner, ticks, folder.parentReference.driveId, folder.id, folder.parentReference.id, checkpoint)) throw new HttpError(403, `${safeBare} would put it in a folder no tick covers`);
     }
   }
-  return { offer, redirect, pathname: `/${ver}${bare}` };
+  return { offer, redirect, pathname: `/${ver}${bare}`, requiredScopes };
 }
 
 // Links an answer gives, which the run may then use as they are, read from the path as check() reads it: an upload session's, from
