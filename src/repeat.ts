@@ -249,8 +249,11 @@ export function repeatSettings(series: string, me: Me, change?: Change) {
   const choice = (d: Terms) => choices.find(c => same(c, d) && (!d.draft || mailboxes.some(m => m.name === d.name && m.offer === d.draft!.offer)));
   const view = (snapshot?: Head) => ({
     ...scope, mailboxes, revision: digest([scope, snapshot?.revision, choices, mailboxes]), choices: choices.map(({ kind, name }) => ({ kind, name })),
-    rules: records(scope, snapshot).map(({ rule, original, binding }) => ({ rule, original,
-      status: !current(rule, now) ? 'expired' : !unsafeRules.has(rule) && choice(rule)?.stamp === binding ? 'active' : 'unavailable' })),
+    rules: records(scope, snapshot).map(({ rule, original, binding }) => {
+      const status = !current(rule, now) ? 'expired' : !unsafeRules.has(rule) && choice(rule)?.stamp === binding ? 'active' : 'unavailable';
+      const attempt = status === 'active' && rule.draft ? draftAttempt(series, rule.draft, now) : undefined;
+      return { rule, original, status, ...(attempt?.used && { attemptUsedOn: attempt.day }) };
+    }),
   });
   const seen = view(head);
   if (change === undefined) return seen;

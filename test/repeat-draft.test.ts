@@ -117,7 +117,9 @@ test('draft-only evidence and final claim both exclude every unsupported operati
 test('once per local weekday across interrupted attempts, siblings, restart, edit, Stop and re-add', t => {
   const { root, me, add, settings, inst, sibling, review, worker, claim } = fixture(t);
   const saved = add(), id = saved.id, first = review();
+  assert.equal(settings().rules[0].attemptUsedOn, undefined);
   assert.equal(claim(id, first.revision), true);
+  assert.equal(settings().rules[0].attemptUsedOn, '2027-03-08');
   assert.equal(claim(id, first.revision, operation(), sibling), false);
   assert.deepEqual(worker(), []);
   const dir = join(seriesDir('s'), 'repeat-attempts'), files = readdirSync(dir);
@@ -134,6 +136,7 @@ test('once per local weekday across interrupted attempts, siblings, restart, edi
   const at = (iso: string) => t.mock.timers.setTime(Date.parse(iso));
   at('2027-03-09T04:59:59Z'); assert.deepEqual(worker(), []);
   at('2027-03-09T05:00:00Z'); const second = review(); assert.deepEqual(second.rules, [added]);
+  assert.equal(settings().rules[0].attemptUsedOn, undefined);
   at('2027-03-10T05:00:00Z'); assert.equal(claim(added.id, second.revision), false, 'no approval carried into a different day');
   assert.equal(claim(added.id, review().revision), true);
   at('2027-03-13T05:00:00Z'); assert.deepEqual(review().rules, []); assert.deepEqual(worker(), []);

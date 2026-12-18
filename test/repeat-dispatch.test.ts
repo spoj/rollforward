@@ -112,6 +112,7 @@ test('a named weekday draft dispatches once, survives a lost result, and never g
   t.mock.timers.setTime(monday + 5 * 86_400_000);
   assert.equal(await post(run), 403);
   assert.equal(posts.length, 2);
+  assert.deepEqual(run.inst.log.filter(e => e.op === 'call' && e.draftAttempt).map(e => e.status), [502, 201]);
   assert.ok(!JSON.stringify(run.inst.log).includes(message.body.content));
 });
 

@@ -1361,7 +1361,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   };
   // A request that may write, to anything but the server's own services, is logged as it goes too, so a cut leaves it as sent,
   // and a stop waits for its answer.
-  let sent: number | undefined, digest: { hash: Hash; size: number } | undefined;
+  let sent: number | undefined, digest: { hash: Hash; size: number } | undefined, draftAttempt = false;
   let auditMeta: {
     effectiveMethod?: string;
     isWrite?: boolean;
@@ -1376,6 +1376,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     a.inst.append('agent', 'call', {
       run: a.n, name, method, path, status, bytes, startedAt,
       ...(sent && { sent }),
+      ...(draftAttempt && { draftAttempt }),
       ...(digest && { sha256: digest.hash.copy().digest('hex'), size: digest.size }),
       ...(auditMeta && { ...auditMeta }),
       ...more,
@@ -1837,6 +1838,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             let claimed = false;
             try { claimed = !!c && claimApiRepeat(a.inst, a.n, c.name, operation, ref, reviewed.repeatRevision); }
             catch { /* An uncertain marker cannot release this request. */ }
+            draftAttempt = claimed && !!reviewed.authority.repeatApprovals?.some(r => r.id === ref && r.draft);
             if (!claimed || closed.signal.aborted || disconnected() || performance.now() >= deadline)
               throw new HttpError(409, 'cannot verify repeat attempt; check the destination before retrying');
           };
