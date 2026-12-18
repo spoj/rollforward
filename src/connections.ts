@@ -8,7 +8,7 @@ import { lookup } from 'node:dns/promises';
 import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
 import { seriesSettings, type Authority } from './series.ts';
-import { claimApiRepeat, eligibleRepeats, graphRepeatTrial, type RepeatOperation } from './repeat.ts';
+import { claimApiRepeat, eligibleRepeats, graphRepeatTrial, needsRepeatReview, type RepeatOperation } from './repeat.ts';
 import { currentMessage, isPerson, logIndex, namedAskTarget, type LogIndex } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
@@ -1361,7 +1361,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
   };
   // A request that may write, to anything but the server's own services, is logged as it goes too, so a cut leaves it as sent,
   // and a stop waits for its answer.
-  let sent: number | undefined, digest: { hash: Hash; size: number } | undefined;
+  let sent: number | undefined, digest: { hash: Hash; size: number } | undefined, draftAttempt = false;
   let auditMeta: {
     effectiveMethod?: string;
     isWrite?: boolean;
@@ -1376,6 +1376,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     a.inst.append('agent', 'call', {
       run: a.n, name, method, path, status, bytes, startedAt,
       ...(sent && { sent }),
+      ...(draftAttempt && { draftAttempt }),
       ...(digest && { sha256: digest.hash.copy().digest('hex'), size: digest.size }),
       ...(auditMeta && { ...auditMeta }),
       ...more,
@@ -1408,15 +1409,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       runEntry = logIndex(a.inst.log).runs.get(a.n)?.[0];
       if (runEntry) runEntries.set(a, runEntry);
     }
-    const runAuth = runEntry?.authority as { epoch?: number; owner?: string; workspace?: string; autonomous?: boolean } | undefined;
+    const runAuth = runEntry?.authority as Authority | undefined;
     const instWorkspace = runAuth?.workspace ?? (c && a.inst.seriesId ? treeView().series[a.inst.seriesId]?.workspace : undefined);
     const instOwner = runAuth?.owner ?? a.runner;
     const scope = { workspaceId: instWorkspace, seriesId: a.inst.seriesId || undefined };
     const initialPolicy = c && mayWrite && resolveExecPolicyMode(scope) === 'enforce' ? loadExecPolicyConfig() : undefined;
     const pinned = c && initialPolicy ? pinWrite(c, runOwner, host) : undefined;
     const draftArmed = c?.type === 'graph' && draftSelected && !!initialPolicy;
-    const draftPilot = () => c?.type === 'graph' && graphRepeatTrial(a.inst.seriesId, runOwner);
-    const repeatTrial = !!pinned && draftPilot();
+    const repeatPolicy = () => (c?.type === 'graph' && graphRepeatTrial(a.inst.seriesId, runOwner)) ||
+      needsRepeatReview(a.inst.seriesId, runOwner, runAuth);
+    const repeatTrial = !!pinned && repeatPolicy();
     const draftDeadline = graphDraftDeadline(started, initialPolicy?.decide?.deadlineMs);
     const draftBase = upstreams[host] ?? url.origin;
     let authorizeDraft: ((check: () => void) => Promise<string>) | undefined;
@@ -1427,7 +1429,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
       if (!pinned) return;
       if (disconnected() || (a.live && !a.live())) throw new HttpError(409, 'caller disconnected or run stopped');
       if (loadExecPolicyConfig() !== initialPolicy || resolveExecPolicyMode(scope) !== 'enforce' ||
-          (draftTarget && draftSelected !== graphDraftTrial(a.inst.seriesId, runOwner)) || repeatTrial !== draftPilot())
+          (draftTarget && draftSelected !== graphDraftTrial(a.inst.seriesId, runOwner)) || repeatTrial !== repeatPolicy())
         throw new HttpError(409, 'policy changed during request; retry');
       if (selected && selected.email !== runOwner) throw new HttpError(409, 'credential owner changed');
       pinned(selected?.login, bearer, permitted);
@@ -1768,13 +1770,15 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           const hasRules = !!reviewed.authority.repeatApprovals?.length;
           // No fallback to a read classification or an unbound allow after the
           // daily claim, Stop, or an unsupported operation filters out the rule.
-          const needsApproval = guardedDraft || repeatTrial || hasRules;
-          if (needsApproval) input.requireChangeApproval = true;
+          const classify = hasRules || (repeatTrial && c?.type !== 'graph');
+          const needsChange = guardedDraft || (c?.type === 'graph' && (repeatTrial || hasRules));
+          if (classify) input.classifyEffect = true;
+          if (needsChange) input.requireChangeApproval = true;
           const authorizedChange = (v: Verdict) => includesApproval(reviewed.authority, v.approval)
-            && (v.effect === 'change' || (v.effect === undefined && !hasRules));
+            && (v.effect === 'change' || (v.effect === undefined && !classify));
           if (reviewed.authority.incomplete) {
             decision.stage2 = { action: 'deny', reason: 'authority_incomplete' };
-          } else if (needsApproval && !reviewed.authority.signedProposals.length && !hasRules) {
+          } else if (needsChange && !reviewed.authority.signedProposals.length && !hasRules) {
             decision.stage2 = { action: 'deny', reason: 'draft_no_approval' };
           } else if (!decide) {
             decision.stage2 = { action: 'deny', reason: 'no_decider' };
@@ -1796,8 +1800,10 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
                 : await reviewWrite(decide, input, deadline, closed.signal, beforeRequest);
             } finally { res.off('close', close); }
           }
-          if (decision.stage2.action === 'allow' && (needsApproval || decision.stage2.approval !== undefined)
-              && !authorizedChange(decision.stage2)) {
+          // A read-only SQL POST can pass without borrowing a write rule.
+          const read = !needsChange && classify && decision.stage2.effect === 'read' && decision.stage2.approval === undefined;
+          if (decision.stage2.action === 'allow' && (needsChange || classify || decision.stage2.approval !== undefined)
+              && !read && !authorizedChange(decision.stage2)) {
             decision.stage2 = { action: 'deny', reason: 'no_matching_approval' };
           }
           recordStage2Cost(a.inst, decision.stage2, {
@@ -1832,6 +1838,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             let claimed = false;
             try { claimed = !!c && claimApiRepeat(a.inst, a.n, c.name, operation, ref, reviewed.repeatRevision); }
             catch { /* An uncertain marker cannot release this request. */ }
+            draftAttempt = claimed && !!reviewed.authority.repeatApprovals?.some(r => r.id === ref && r.draft);
             if (!claimed || closed.signal.aborted || disconnected() || performance.now() >= deadline)
               throw new HttpError(409, 'cannot verify repeat attempt; check the destination before retrying');
           };

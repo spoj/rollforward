@@ -1368,7 +1368,10 @@ function callVerdictHtml(e) {
   const s1 = p.action !== 'allow' || s2
     ? ` <span class="ba-pill${p.action !== 'allow' ? ' ba-warn' : ''}">${esc(p.action)} \u00b7 ${esc(p.ruleId)}</span>`
     : '';
-  return s1 + s2;
+  const draft = !e.draftAttempt ? '' : e.status === 201 && !e.incomplete && !e.failed
+    ? '<div><b>Draft created</b> · Microsoft Graph returned 201</div>'
+    : '<div><b>Draft creation not confirmed.</b> Check Outlook before trying again.</div>';
+  return draft + s1 + s2;
 }
 
 function routeDetail(r) {
@@ -2896,9 +2899,10 @@ function repeatHtml(cfg) {
   const detail = r => `<h3>${repeatDestination(r)}</h3>` + fields.map(([k, title]) =>
     `<div><b>${title}:</b> <span style="white-space:pre-wrap">${esc(r[k])}</span></div>`).join('')
     + `<div class="sub">Recorded ${utc(r.at)} · expires ${utc(r.expires)}</div>`;
-  const list = rules.map(({ rule, original, status }) => {
+  const list = rules.map(({ rule, original, status, attemptUsedOn }) => {
     const expired = status === 'expired';
     return '<hr>' + detail(rule)
+      + (attemptUsedOn ? `<div><b>Attempt used for ${esc(attemptUsedOn)}.</b> Check Audit or Outlook for the result.</div>` : '')
       + (JSON.stringify(rule) === JSON.stringify(original) ? '' : `<details><summary>Original instruction and limits</summary>${detail(original)}</details>`)
       + (expired ? '<div class="sub">Expired</div>' : (status === 'unavailable' ? '<div class="sub">Not in effect. The destination or credentials changed.</div>' : '')
         + `<div class="row2"><button class="btn" data-act="repeat-edit" data-id="${esc(rule.id)}"${(rule.draft ? cfg.mailboxes.length : choices.length) ? '' : ' disabled'}>Edit</button><button class="btn danger" data-act="repeat-stop" data-id="${esc(rule.id)}">Stop</button></div>`);
@@ -2951,7 +2955,7 @@ async function saveRepeat(stopId) {
     pv.settings = { kind: 'repeats', ...next };
     renderPv();
     $('#pv .pvb').scrollTop = $('#pv .pvb').scrollHeight;
-    $('#pvn').textContent = stopId ? 'Stopped. This does not undo actions already sent.' : 'Saved for this series.';
+    $('#pvn').textContent = stopId ? 'Stopped. This does not undo earlier actions or cancel work already in flight.' : 'Saved for this series.';
   } catch (e) {
     if (pv === p) {
       $('#pvn').classList.add('err');

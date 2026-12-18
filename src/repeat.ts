@@ -88,10 +88,19 @@ function save(state: State, old?: Head) {
 
 // Bind a handle to the signed-in account and catalog entry, and a connector to its actual configuration
 // and selected offers. Reusing a name or adding another mailbox must not broaden an old instruction.
+// Policy and permission are separate. The pair keeps requiring proof even
+// after a grant is revoked; both granting and using a repeat still require can().
 export function graphRepeatTrial(series: string, owner: string) {
-  const person = asPerson(owner);
-  return !!series && !!person && can(person, 'repeat-approval')
-    && (process.env.RF_REPEAT_DRAFT_TRIAL ?? '').split(',').some(pair => pair.trim() === `${series}:${owner}`);
+  return !!series && (process.env.RF_REPEAT_DRAFT_TRIAL ?? '').split(',').some(pair => pair.trim() === `${series}:${owner}`);
+}
+
+// Stop leaves an empty head. Neither Stop nor a new run without the former
+// capability may silently change a protected request to a verdict-only review.
+export function needsRepeatReview(series: string, owner: string, lease?: Authority) {
+  if (!series || lease?.version !== 1 || lease.owner !== owner) return false;
+  if (lease.repeatCredentials) return true;
+  const state = readHead(series)?.state;
+  return state?.owner === owner && state.epoch === lease.epoch && state.workspace === lease.workspace;
 }
 function graphWriteScope(login: Login, scope: string) {
   return graphScopes.includes(scope) && !!login.scopes?.some(s => s.toLowerCase() === scope.toLowerCase());
@@ -240,8 +249,11 @@ export function repeatSettings(series: string, me: Me, change?: Change) {
   const choice = (d: Terms) => choices.find(c => same(c, d) && (!d.draft || mailboxes.some(m => m.name === d.name && m.offer === d.draft!.offer)));
   const view = (snapshot?: Head) => ({
     ...scope, mailboxes, revision: digest([scope, snapshot?.revision, choices, mailboxes]), choices: choices.map(({ kind, name }) => ({ kind, name })),
-    rules: records(scope, snapshot).map(({ rule, original, binding }) => ({ rule, original,
-      status: !current(rule, now) ? 'expired' : !unsafeRules.has(rule) && choice(rule)?.stamp === binding ? 'active' : 'unavailable' })),
+    rules: records(scope, snapshot).map(({ rule, original, binding }) => {
+      const status = !current(rule, now) ? 'expired' : !unsafeRules.has(rule) && choice(rule)?.stamp === binding ? 'active' : 'unavailable';
+      const attempt = status === 'active' && rule.draft ? draftAttempt(series, rule.draft, now) : undefined;
+      return { rule, original, status, ...(attempt?.used && { attemptUsedOn: attempt.day }) };
+    }),
   });
   const seen = view(head);
   if (change === undefined) return seen;
