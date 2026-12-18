@@ -20,7 +20,7 @@ export type Me = { email: string; name: string; role: Role; groups: string[] };
 // Capabilities beyond what every user has, each granted by admins to people and Entra groups: publish, pushing skills, which every
 // run loads; create, making workspaces; and keepalive, keeping one's website logins alive (browsers.ts), which loads the website
 // every few minutes. All other capabilities require explicit grants, even for admins.
-export const CAPS = ['publish', 'create', 'keepalive', 'vpn', 'wake-check', 'browser-guard', 'period-close'], capabilities = () => readJson<Record<string, string[]>>('capabilities.json', {});
+export const CAPS = ['publish', 'create', 'keepalive', 'vpn', 'wake-check', 'browser-guard', 'period-close', 'defer-close-compaction'], capabilities = () => readJson<Record<string, string[]>>('capabilities.json', {});
 // For what only reads them, such as can() on every request: frozen, parsed once per write (system.ts readView).
 export const capabilitiesView = (): Readonly<Record<string, readonly string[]>> => readView('capabilities.json', {});
 export const can = (me: Me, cap: string, grants?: ReturnType<typeof capabilitiesView>) => (cap !== 'vpn' || !!process.env.RF_TUNNEL_URL)

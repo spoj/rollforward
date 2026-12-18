@@ -2075,9 +2075,11 @@ export async function sweepIdleUngrouped(
       if (!isIdleUngroupedEligible(sid, inst, now, idleMs, allowedOwners, false, t, w)) continue;
       sweeping.add(inst.id);
       try {
+        const owner = asPerson(ownerOf(inst, t).by);
         await inst.close(AGENT, {
           quiet: true,
           skipFileCheck: true,
+          deferCompaction: !!owner && can(owner, 'defer-close-compaction'),
           allow: () => {
             if (hasPendingBrowserAudit(inst.id)) throw SKIP_SWEEP;
             if (!isIdleUngroupedEligible(sid, inst, Math.max(now, Date.now()), idleMs, allowedOwners, true)) throw SKIP_SWEEP;

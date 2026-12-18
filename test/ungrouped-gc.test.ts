@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, saveTree, tree, writeJson } from '../src/system.ts';
 import { seedCatalogSites } from './catalog-fixture.ts';
@@ -15,7 +15,7 @@ import { ask, grants } from '../src/grants.ts';
 import { personDir, saveLogin } from '../src/logins.ts';
 import { createServer } from 'node:http';
 
-test('sweepIdleUngrouped abandons single:true open instances idle >= 24h and leaves recent or recurring ones open', async () => {
+test('sweepIdleUngrouped closes idle tasks for a pilot owner even if packing would fail, leaving recent and recurring instances open', async () => {
   const root = mkdtempSync(join(tmpdir(), 'rf-ungrouped-gc-'));
   try {
     initSystem(root);
@@ -40,8 +40,14 @@ test('sweepIdleUngrouped abandons single:true open instances idle >= 24h and lea
     const oldAt = new Date(now - UNGROUPED_IDLE_MS - 3_600_000).toISOString();
     oldInst.log.at(-1)!.at = oldAt;
     recInst.log.at(-1)!.at = oldAt;
+    saveSeriesSettings(seriesDir('s_old'), { version: 1, owner: 'alice@example.com', epoch: 1, since: oldAt });
+    writeJson('capabilities.json', { 'defer-close-compaction': ['alice@example.com'] });
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: oldInst.dir });
+    const lock = join(oldInst.dir, '.git', 'gc.pid');
+    writeFileSync(lock, `${process.pid} ${hostname()}`);
 
     const closed = await sweepIdleUngrouped(now);
+    assert.ok(existsSync(lock));
     assert.deepEqual(closed, [oldInst.id]);
     assert.equal(instance(oldInst.id).doc.status, 'closed');
     assert.equal(instance(oldInst.id).log.at(-2)?.op, 'close');

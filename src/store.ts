@@ -1076,10 +1076,11 @@ export class Instance {
   // 'closed' only once the durable close event lands.
   async close(
     by: Who,
-    opts: boolean | { quiet?: boolean; skipFileCheck?: boolean; allow?: () => void } = false,
+    opts: boolean | { quiet?: boolean; skipFileCheck?: boolean; deferCompaction?: boolean; allow?: () => void } = false,
   ) {
     const quiet = typeof opts === 'boolean' ? opts : !!opts.quiet;
-    const skipFileCheck = typeof opts === 'boolean' ? false : !!opts.skipFileCheck;
+    const skipFileCheck = typeof opts !== 'boolean' && opts.skipFileCheck;
+    const deferCompaction = typeof opts !== 'boolean' && opts.deferCompaction;
     const allow = typeof opts === 'boolean' ? undefined : opts.allow;
     const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.closing = true;
@@ -1094,13 +1095,14 @@ export class Instance {
           closeSync(fd);
         }
       }
-      const hash = await commit(this.id, by, `Close ${this.label}`, undefined, allow ? {
+      const hash = await commit(this.id, by, `Close ${this.label}`, undefined, {
         allow: () => {
           if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-          allow();
+          allow?.();
         },
-      } : undefined);
-      await pack(this.id);
+        deferCompaction,
+      });
+      if (!deferCompaction) await pack(this.id);
       if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
       allow?.();
       // Persist the terminal audit event durably before screen.json: once logged, the close is final.
