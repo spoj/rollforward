@@ -226,7 +226,9 @@ export function createDecider(
     const action: 'allow' | 'deny' = (choice === 'allow' && pAllow >= threshold) ? 'allow' : 'deny'
     const rawReason = `systemone:${choice} pAllow=${pAllow.toFixed(3)} conf=${confidence.toFixed(3)}${action !== choice ? ` (<${threshold})` : ''}`
     const reason = scrubText(rawReason).text.slice(0, 240)
-    const model = typeof data.model === 'string' && data.model.trim() ? data.model.trim().slice(0, 120) : modelSlug
+    // The model name is audited; unknown provider text in this field is not a model identifier we trust.
+    const reportedModel = typeof data.model === 'string' && data.model.length <= 120 ? data.model.trim() : ''
+    const model = reportedModel === modelSlug || canonicalSystemOneSlug(reportedModel) ? reportedModel : modelSlug
 
     const inlineCost = openrouter.cost(data)
     let cost: number

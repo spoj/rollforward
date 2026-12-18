@@ -851,6 +851,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
 
   type Scenario =
     | 'allow_high'
+    | 'echoed_model'
     | 'allow_low'
     | 'deny_choice'
     | 'deny_inconsistent'
@@ -895,7 +896,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
     }
 
     const baseAnswers =
-      scenario === 'allow_high' || scenario === 'no_inline_cost' || scenario === 'no_usage'
+      scenario === 'allow_high' || scenario === 'echoed_model' || scenario === 'no_inline_cost' || scenario === 'no_usage'
         ? { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.912, deny: 0.088 }, confidence: 0.824 } }
         : scenario === 'allow_low'
           ? { verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.781, deny: 0.219 }, confidence: 0.563 } }
@@ -912,7 +913,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
 
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
-      model: `${sawBody.model}-20261117`,
+      model: scenario === 'echoed_model' ? sawBody.state.authority.ownerInstructions[0] : `${sawBody.model}-20261117`,
       answers: baseAnswers,
       ...(usage && { usage }),
       id: 'gen-dec-test123',
@@ -974,6 +975,10 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
       { model: 'typesafe/jev-1.14', deadlineMs: 2000, maxInFlight: 2 },
       { apiKey: () => 'sk-test-s1', baseUrl: () => baseUrl },
     );
+
+    scenario = 'echoed_model';
+    const echo = await jevDecider(input, AbortSignal.timeout(2000));
+    assert.equal(echo.model, 'typesafe/jev-1.14', 'provider cannot echo authority into an audited model field');
 
     scenario = 'allow_low';
     const vLow = await jevDecider(input, AbortSignal.timeout(2000));

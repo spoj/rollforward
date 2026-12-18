@@ -450,7 +450,7 @@ const isTrivialAck = (s: unknown) => typeof s === 'string' && s.length <= 24 && 
 type SignedProposal = AuthorityContext['signedProposals'][number];
 type DecisionRestriction = NonNullable<AuthorityContext['decisionRestrictions']>[number];
 type DecisionSource = { entry: Entry; by: SignedProposal['by']; ask?: Entry };
-type OwnerInput = { entry: Entry } | DecisionSource & { decision: DecisionRestriction['decision'] };
+type OwnerInput = { entry: Entry } | DecisionSource & { decision: DecisionRestriction['decision']; missingTarget?: true };
 
 const scrubbedAuthorityText = new WeakMap<Entry, string | null>();
 function authorityText(e: Entry): string | null {
@@ -507,6 +507,7 @@ function collectAuthority(st: AuthorityScan, autonomous: boolean): AuthorityCont
       continue;
     }
     const { entry, ask, decision, by } = input;
+    if (input.missingTarget) incomplete = true;
     const proposal = ask ? authorityText(ask) : '';
     if (proposal === null || (ask && !proposal) || (proposal.length + note.length > MAX_AUTHORITY_RECORD_CHARS)) {
       incomplete = true;
@@ -620,7 +621,15 @@ export function instanceAuthorityContext(
       const byOwner = ownerAct(e);
       if (!ask) {
         const target = ix.bySeq.get(e.on);
-        if (!target && !active && byOwner && e.op === 'signoff' && e.approved !== false) st.signed.set(e.on, { entry: e, by: 'owner' });
+        // A recorded current decision whose proposal is missing is not an empty, complete case.
+        // Non-owner decisions need the server's current owner/epoch stamp even to signal missing evidence.
+        const stampedNamed = isPerson(e) && typeof e.authorityEpoch === 'number' && e.authorityOwner === owner && matchesActiveEpoch(e);
+        if (!target && !active && (byOwner || stampedNamed)) {
+          const by = byOwner ? 'owner' : 'named';
+          if (e.op === 'signoff' && e.approved !== false) st.signed.set(e.on, { entry: e, by });
+          else if (e.op === 'reject' || (e.op === 'signoff' && e.approved === false) || (e.op === 'dismiss' && byOwner))
+            mandatory({ entry: e, by, decision: e.op === 'dismiss' ? 'dismiss' : 'reject', missingTarget: true });
+        }
         // E.g. a dismiss note on a question: useful only as a restriction.
         if (target?.op === 'comment' && target.by === 'agent' && target.ask === 'question'
           && byOwner && e.op === 'dismiss' && e.text !== undefined && target.thread === e.thread
@@ -640,8 +649,12 @@ export function instanceAuthorityContext(
         mandatory({ entry: e, ask, by, decision: active ? 'revoked' : e.op === 'dismiss' ? 'dismiss' : 'reject' });
         if (active?.by === 'owner' && active.entry.text !== undefined && !isTrivialAck(active.entry.text))
           mandatory({ entry: active.entry, by: 'owner', decision: 'retired' });
-      } else if (e.op === 'signoff' && !active && ask.execpolicy === undefined && (st.legacyResolutions.get(ask.thread) ?? 0) < ask.seq) {
-        st.signed.set(e.on, { entry: e, ask, by });
+      } else if (e.op === 'signoff' && !active && (st.legacyResolutions.get(ask.thread) ?? 0) < ask.seq) {
+        if (ask.execpolicy === undefined) st.signed.set(e.on, { entry: e, ask, by });
+        else if (byOwner && e.text !== undefined && !isTrivialAck(e.text)) {
+          // The retired policy scope cannot grant permission; the owner's note may still contain a limit.
+          mandatory({ entry: e, by: 'owner', decision: 'retired' });
+        }
       }
     } else if (e.op === 'done' && e.by === 'server' && !e.aborted && !e.error) {
       const retiredUpTo = typeof e.seen === 'number' ? e.seen : e.seq;
