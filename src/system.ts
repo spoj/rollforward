@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { redactAuditTarget } from './redact.ts';
+import { redactEvidenceTarget } from './evidence-redaction.ts';
 import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { BlockList } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -220,7 +220,7 @@ export function act(by: string, fields: Record<string, unknown>) {
   appendLine(
     p,
     JSON.stringify({ ...fields, seq: acts + 1, at: new Date().toISOString(), by }, (k, v) =>
-      UNLOGGED.includes(k) ? undefined : ((k === 'url' || k === 'keepalive') && typeof v === 'string' ? redactAuditTarget(v) : v)),
+      UNLOGGED.includes(k) ? undefined : ((k === 'url' || k === 'keepalive') && typeof v === 'string' ? redactEvidenceTarget(v) : v)),
     0o600,
   );
   acts++;

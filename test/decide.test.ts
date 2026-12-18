@@ -94,6 +94,30 @@ test('key failover cannot re-export a case after the run or approval changes', a
   assert.equal(checks, 2)
 })
 
+test('provider JSON keeps ordinary legacy window evidence but not a credential route or its value', async t => {
+  const sent: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url, req) => {
+    sent.push(String(req?.body));
+    return new Response(body());
+  });
+  const decide = createDecider({ model: 'typesafe/jev-1.14', deadlineMs: 1000, maxInFlight: 1 }, { apiKey: () => 'test' });
+  const pageUrl = 'https://shop.test/items/17', pin = '832417', route = `https://shop.test/otp/${pin}`;
+  const write = { method: 'POST', effectiveMethod: 'POST', url: pageUrl, path: '/items/17', count: 1,
+    completeness: { transport: 'complete', decode: 'complete', extract: 'complete' } as const };
+  const window = { site: 'shop', pageUrl, writes: [write] };
+  const judge = (input: Partial<Parameters<typeof decide>[0]>) => decide({ ...q, window, ...input }, AbortSignal.timeout(1000));
+  for (const input of [{ window: { ...window, pageUrl: route } },
+    { window: { ...window, writes: [{ ...write, bodyPreview: JSON.stringify({ reference: `See ${route}.` }) }] } },
+    { window: { ...window, trigger: `Go to //shop.test/verify/${pin}` } }]) {
+    assert.deepEqual(await judge(input), { action: 'deny', reason: 'evidence_uninspectable' });
+  }
+  assert.equal(sent.length, 0);
+  assert.equal((await judge({ task: `Check ${route}` })).action, 'allow');
+  assert.equal(sent.length, 1);
+  assert.ok(!sent[0].includes(pin));
+  assert.deepEqual(JSON.parse(sent[0]).state.window, window);
+});
+
 test('System One rejects duplicate fields, including escaped keys, before using any answer', async t => {
   let reply = ''
   const decide = await fixture(t, res => res.end(reply))

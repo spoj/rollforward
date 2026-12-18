@@ -339,3 +339,39 @@ test('one ZDR call classifies the effect and checks permission; missing and unce
   assert.ok(!JSON.stringify(seenModel).includes('should-not-be-forwarded'));
   assert.ok(!inst.log.some(e => e.claim), 'an observation cannot spend approval');
 });
+
+test('serialized guard evidence withholds credential routes but keeps ordinary references', async t => {
+  const decide = createDecider({ model: DEFAULT_DECIDE_MODEL, deadlineMs: 2000, maxInFlight: 2 }, { baseUrl: () => base, apiKey: () => 'test-key' });
+  classification = { type: 'choice', choice: 'read', probabilities: { read: 0.99, change: 0.01, unclear: 0 } };
+  basis = undefined;
+  const sentinel = '832417';
+  const otp = `https://bank.test/otp/${sentinel}`;
+  const reference = 'https://bank.test/reports/2026?region=west';
+  const initialCalls = seenModel.length;
+  for (const field of ['instruction', 'signoff', 'quoted reply', 'standalone title', 'old standalone title', 'target', 'body', 'ordinary']) {
+    const inst = period(false), input = `Check [the page](${otp}) before proceeding.`;
+    if (field === 'instruction') inst.append(owner, 'comment', { text: input });
+    if (field === 'signoff') {
+      const ask = inst.append('agent', 'comment', { run: 1, ask: 'proposal', text: 'Save the row.' });
+      inst.append(owner, 'signoff', { on: ask.seq, text: input });
+    }
+    if (field === 'quoted reply') {
+      const ask = inst.append('agent', 'comment', { run: 1, ask: 'question', text: `Confirm https://bank.test/%6f%74%70%2f${sentinel}?` });
+      inst.append(owner, 'comment', { parent: ask.seq, text: 'No, not now.' });
+    }
+    if (field.includes('title')) {
+      Object.defineProperty(inst, 'label', { value: `Task: ${field.startsWith('old') ? otp.replaceAll('/', '_') : otp}` });
+    }
+    if (field === 'ordinary') inst.append(owner, 'comment', { text: `Use (${reference}).` });
+    const s = session(inst, decide);
+    t.after(s.stop);
+    const [result] = await s.check(field === 'target' ? projection('', `/otp/${sentinel}`)
+      : field === 'body' ? projection(`reference=${otp}`) : projection('', '/stock'));
+    s.stop();
+    assert.ok(!JSON.stringify(seenModel.slice(initialCalls)).includes(sentinel), `provider body: ${field}`);
+    assert.ok(!JSON.stringify(inst.log.filter(e => e.op === 'browser-guard')).includes(sentinel), `guard audit: ${field}`);
+    assert.equal(result, field === 'ordinary' || field.includes('title') ? 'allow' : 'deny', field);
+  }
+  assert.equal(seenModel.length - initialCalls, 3);
+  assert.deepEqual(seenModel.at(-1).state.authority.ownerInstructions, [`Use (${reference}).`]);
+});

@@ -119,6 +119,42 @@ test('admin-owned catalog CRUD, Host Packs expansion, and readOnlyHosts are enfo
   assert.equal(hostPacksView().custom, undefined);
 });
 
+test('credential routes are not catalog entry points or exported worker references', async () => {
+  const { message } = await import('../src/waker.ts');
+  const { proposeWebsiteRequest, serveBrowsers } = await import('../src/browsers.ts');
+  const { seedCatalogSites } = await import('./catalog-fixture.ts');
+  const pin = '832417', risky = `https://e1.example.com/otp/${pin}`;
+  const safe = 'https://e1.example.com/reports/832418';
+  // A normal sign-in page is still a valid setting; a one-time sign-in URL is not.
+  await addCatalogSite(admin, 'login', { url: 'https://e1.example.com/login' });
+  await addCatalogSite(admin, 'report', { url: safe });
+  const refusal = (err: Error & { status?: number }) => err.status === 400 && !err.message.includes(pin);
+  await assert.rejects(addCatalogSite(admin, 'once', { url: risky }), refusal);
+  await assert.rejects(setCatalogSite(admin, 'report', { url: `https://e1.example.com/%6ftp%2f${pin}` }), refusal);
+  await assert.rejects(setCatalogSite(admin, 'report', { keepalive: `/#/otp/${pin}` }), refusal);
+  assert.doesNotMatch(readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8'), new RegExp(pin));
+
+  seedCatalogSites({ once: { url: risky, keepalive: `/#/otp/${pin}` }, report: { url: safe } });
+  await assert.rejects(proposeWebsiteRequest(alice, { url: 'https://e1.example.com/other' }),
+    (err: Error & { status?: number; existing?: unknown }) => err.status === 409 && !(`${err.message}${JSON.stringify(err.existing)}`).includes(pin));
+  const ids = ['web:once', 'web:report'];
+  for (const id of ids) saveLogin(aliceEmail, { id, kind: 'website', name: id, site: id.slice(4), since: '2026', offers: [{ id, name: id }] });
+  writeJson('grants.json', Object.fromEntries(ids.map(id => [id, { state: 'approved', workspace: 'w', person: aliceEmail, site: id.slice(4), catalogSite: id.slice(4) }])));
+  const inst = runningInst('Browse', ids), b = new Browsers(inst, 1);
+  const opening = message(inst, 1, [], true);
+  assert.ok(opening.includes('web:once') && opening.includes(safe));
+  assert.ok(!opening.includes(pin));
+  let list = '';
+  const res = { writeHead() { return this; }, end(text: string) { list = text; } };
+  await serveBrowsers(b, '', [], { method: 'GET' } as never, res as never);
+  assert.ok(list.includes('once') && list.includes(safe));
+  assert.ok(!list.includes(pin));
+  await setCatalogSite(admin, 'once', { description: 'Existing setting still manageable' });
+  assert.equal(getCatalogSite('once')?.url, risky, 'configuration is not rewritten on read or unrelated edit');
+  assert.doesNotMatch(readFileSync(join(root, '.rf', 'log.jsonl'), 'utf8'), new RegExp(pin));
+  await b.end();
+});
+
 test('multi-account login.site indirection, archiving reversibility, and pack tightening close live run browsers', async () => {
   await setHostPack(admin, 'erp-cdn', { hosts: ['cdn1.erp.test', 'cdn2.erp.test'] });
   await addCatalogSite(admin, 'e1', { url: 'https://e1.example.com/', packs: ['erp-cdn'], hosts: ['sso.e1.example.com'] });

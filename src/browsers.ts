@@ -20,7 +20,8 @@ import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from '
 import { compactDecision, evidence, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { guardMode, startGuard, type GuardMode } from './browser-guard.ts';
-import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubFreeTextSecrets, scrubText } from './redact.ts';
+import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubText } from './redact.ts';
+import { hasCredentialLink, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
 // throwaway container per session, driven over CDP, whose proxy keeps to a website's hosts and logs every request. A website login is
@@ -1206,7 +1207,7 @@ function assertNotLogoutUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
   }
 }
 
-function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url', resolved?: URL) {
+function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url', resolved?: URL, changed = true) {
   const u = resolved ?? URL.parse(raw);
   if (!u) return;
   if (u.username || u.password) {
@@ -1259,6 +1260,9 @@ function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url', r
     if (isSensitiveKey(k) || isSensitiveContainerKey(k) || isSensitiveValue(k) || isSensitiveValue(v)) {
       throw new HttpError(400, `${field}: remove credential or token query parameters from the URL`);
     }
+  }
+  if (changed && hasCredentialLink(u.href, true)) {
+    throw new HttpError(400, `${field}: use a stable sign-in or portal address, not a link carrying sign-in data`);
   }
   if (rawNoFrag && redactAuditTarget(rawNoFrag) !== rawNoFrag) {
     throw new HttpError(400, `${field}: remove credential or token parameters from the URL`);
@@ -1476,8 +1480,8 @@ export async function setCatalogSite(by: Me, name: string, change: Record<string
     const parsedKeepalive = URL.parse(rawKeepalive, targetUrl);
     if (!parsedKeepalive || parsedKeepalive.origin !== new URL(targetUrl).origin)
       throw new HttpError(400, 'keepalive: a page of the website, by its address or path, such as https://portal.example.com/app/');
-    assertSafeWebsiteUrl(rawKeepalive, 'keepalive', parsedKeepalive);
-    assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive');
+    assertSafeWebsiteUrl(rawKeepalive, 'keepalive', parsedKeepalive, change.keepalive !== undefined);
+    assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive', parsedKeepalive, change.keepalive !== undefined);
     assertNotLogoutUrl(parsedKeepalive.href, 'keepalive');
   }
   if (rawEvery !== undefined && !(every && Number(every[1]) > 0)) throw new HttpError(400, 'every: minutes or hours, such as 10m or 1h');
@@ -1872,7 +1876,7 @@ export async function proposeWebsiteRequest(by: Me, input: Record<string, unknow
     .map(([k, w]) => {
       const p = URL.parse(w.url);
       if (!p || p.origin.toLowerCase() !== origin) return null;
-      return { slug: k, url: w.url, description: w.description ?? '', pathname: normalizeOriginPath(w.url).pathname };
+      return { slug: k, url: redactEvidenceTarget(w.url), description: w.description ?? '', pathname: normalizeOriginPath(w.url).pathname };
     })
     .filter((x): x is { slug: string; url: string; description: string; pathname: string } => x !== null);
   const existingSummary: ExistingCatalogSiteSummary[] = sameOrigin.map(({ slug, url: u, description: d }) => ({ slug, url: u, description: d }));
@@ -1922,7 +1926,7 @@ export async function proposeWebsiteRequest(by: Me, input: Record<string, unknow
     return r.slug === slug;
   });
   if (dupPending) {
-    throw new HttpError(409, `you already have a pending website request for ${dupPending.slug} (${dupPending.url})`);
+    throw new HttpError(409, `you already have a pending website request for ${dupPending.slug} (${redactEvidenceTarget(dupPending.url)})`);
   }
 
   if (myPending.length >= MAX_PENDING_WEBSITE_REQUESTS_PER_USER) {
@@ -3050,6 +3054,7 @@ export async function judgeBrowserSession(
     authority: ReturnType<typeof buildRunAuthorityAndTask>['authority'],
   ): Promise<{ verdict: BrowserDecideVerdict; failed: boolean } | undefined> => {
     if (isInstanceDeleted(inst) || stage2Calls >= MAX_STAGE2_JUDGMENTS_PER_SESSION) return undefined;
+    if (authority.incomplete) return { verdict: { action: 'deny', reason: 'authority_incomplete' }, failed: true };
     stage2Calls++;
     let failed = false;
     const verdict = await withStage2Slot(async () => {
@@ -4992,7 +4997,7 @@ export async function keepAlive(now?: Date) {
         if (ka.cancelled || !current()) return;
         const page = new URL(w.keepalive ?? w.url, w.url);
         if (isLogoutUrl(page.href)) {
-          console.error(`keeping ${email}'s login to ${site} alive: skipped sign-out URL ${redactAuditTarget(page.href)}`);
+          console.error(`keeping ${email}'s login to ${site} alive: skipped sign-out URL ${redactEvidenceTarget(page.href)}`);
           return;
         }
         const kaSite = { ...w, url: page.href };
@@ -5118,13 +5123,13 @@ export async function keepAlive(now?: Date) {
         const emptyState = mergedResult != null && !hasUsableBrowserState(loadedUsable ? mergedResult.freshTrimmed : mergedResult.state, saveNowSec);
         const over = pageOver || emptyState;
         saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(mergedResult!.state));
-        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${at ? redactAuditTarget(at.origin + at.pathname) : redactAuditTarget(shown.url || '(empty)')}`);
+        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${at && !hasCredentialLink(at.href) ? redactAuditTarget(at.origin + at.pathname) : redactEvidenceTarget(shown.url || '(empty)')}`);
       } catch (e) {
         if (ka?.policyAborted && current()) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
         } else if (!ka?.cancelled) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
-          console.error(`keeping ${email}'s login to ${site} alive: ${scrubFreeTextSecrets((e as Error)?.message ?? String(e))}`);
+          console.error(`keeping ${email}'s login to ${site} alive: ${redactEvidenceLabel((e as Error)?.message ?? String(e))}`);
         }
       } finally {
         queuedKeepAlives.delete(key);
@@ -5159,7 +5164,7 @@ export async function serveBrowsers(b: Browsers, base: string, [site, what, ...p
       const handle = l.slice(4), resolved = resolveLoginSite(by, handle);
       return resolved.site && resolved.site.status === 'active' && !isHostDisallowed(new URL(resolved.site.url).hostname) ? [handle, resolved.site] as const : null;
     }).filter((x): x is readonly [string, CatalogWebsite] => x !== null);
-    return void res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(`${BROWSERS}\n${mine.map(([s, w]) => `  ${s}  ${redactAuditTarget(w.url)}`).join('\n') || '  no website'}\n`);
+    return void res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(`${BROWSERS}\n${mine.map(([s, w]) => `  ${s}  ${redactEvidenceTarget(w.url)}`).join('\n') || '  no website'}\n`);
   }
   if (req.method === 'GET' && what === 'json' && path.join('/').replace(/\/$/, '') === 'version') {
     if (site !== PRINT) await b.lent(site);

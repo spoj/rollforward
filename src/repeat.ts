@@ -7,6 +7,7 @@ import { logins, loginGeneration, loginSiteId, repeatCredential, type Login } fr
 import { loadExecPolicyConfig, resolveExecPolicyMode } from './execpolicy.ts';
 import { guardMode } from './guard-policy.ts';
 import { parseJsonSafe, scrubFreeTextSecretsDetailed } from './redact.ts';
+import { hasCredentialLink } from './evidence-redaction.ts';
 import { seriesSettings, type Authority } from './series.ts';
 import { HttpError, seriesDir, type Instance } from './store.ts';
 import { canWork, changes, deepFreeze, fileView, readView, replaceFile, touchView, treeView } from './system.ts';
@@ -48,7 +49,7 @@ function validate(rule: Terms, from: number) {
 
 const unsafeTerms = (r: Terms) => (['name', ...terms] as const).some(k => {
   const scrubbed = scrubFreeTextSecretsDetailed(r[k]);
-  return scrubbed.redactedUnquotedSpan || scrubbed.text !== r[k];
+  return scrubbed.redactedUnquotedSpan || scrubbed.text !== r[k] || hasCredentialLink(r[k]);
 });
 const unsafeRules = new WeakSet<RepeatRule>();
 

@@ -2,6 +2,7 @@ import { OPENROUTER_CLASSIFIER_MODELS } from '@earendil-works/pi-ai/providers/op
 import * as openrouter from './connections/openrouter.ts'
 import { MAX_AUTHORITY_JSON_BYTES, type AuthorityContext, type Decide, type DecideConfig, type Verdict } from './execpolicy.ts'
 import { parseJsonSafe, scrubText } from './redact.ts'
+import { hasCredentialLink, redactEvidenceLabel } from './evidence-redaction.ts'
 
 export const DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD = 0.85
 
@@ -204,7 +205,7 @@ export function createDecider(
     const stateObj = {
       ruleId: q.ruleId,
       stage1Action: q.stage1Action ?? 'escalate',
-      task: q.task,
+      task: redactEvidenceLabel(q.task),
       ...(q.authority && { authority: q.authority }),
       ...(reqForJudge && { req: reqForJudge }),
       ...(q.window && { window: q.window }),
@@ -231,7 +232,15 @@ export function createDecider(
         ...(basis && { basis: basis.question }),
       },
     }
-    const json = JSON.stringify(textPayload)
+    // Request/window metadata is evidence too. The older browser audit and API
+    // projections can contain links the live browser would withhold. Never send
+    // a partial case as if its target or payload were exact. Images are separate.
+    let unsafe = false
+    const json = JSON.stringify(textPayload, (k, v) => {
+      unsafe ||= hasCredentialLink(k) || (typeof v === 'string' && hasCredentialLink(v))
+      return v
+    })
+    if (unsafe) return { action: 'deny', reason: 'evidence_uninspectable' }
     // A UTF-8 byte per text token is conservative; reserve provider framing separately. Images
     // already have separate caller limits, and the provider still rejects inputs it cannot fit.
     if (contextWindow && Buffer.byteLength(json) + 256 > contextWindow) return { action: 'deny', reason: 'stage2_input_too_large' }
