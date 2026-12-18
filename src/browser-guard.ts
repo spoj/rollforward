@@ -14,7 +14,7 @@ export { guardMode, type GuardMode };
 
 type Session = {
   sessionId: string; inst: Instance; run: number; site: string; catalogId: string; owner: string;
-  mode: GuardMode; decide?: Decide; current: () => boolean;
+  mode: GuardMode; decide?: Decide; current: () => boolean; onFault?: () => void;
 };
 type Ticket = { id: string; remainingMs: number; request: GuardProjection };
 type Action = 'allow' | 'deny';
@@ -31,7 +31,7 @@ async function exchange(endpoint: string, signal: AbortSignal, decision?: { id: 
     ...(decision && { body: JSON.stringify(decision) }),
   });
   if (!response.ok || !response.body) {
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => {});
     if ([401, 403, 404, 410].includes(response.status)) throw new Gone();
     throw new Error('guard unavailable');
   }
@@ -278,7 +278,10 @@ export function startGuard(s: Session): () => void {
       } catch (e) {
         if (e instanceof Gone) {
           diagnostic('session_gone');
-          controller.abort();
+          if (!life.aborted) {
+            controller.abort();
+            s.onFault?.();
+          }
           return;
         }
         diagnostic('poll_error');
