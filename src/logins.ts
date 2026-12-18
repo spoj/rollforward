@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError, type Entry, type Instance } from './store.ts';
 import { canWork, changes, fileView, key, readJson, readView, replaceFile, rfDir, touchView, tree, treeView, type Tree } from './system.ts';
-import { asPerson, usersView, type User } from './auth.ts';
+import { asPerson, can, usersView, type User } from './auth.ts';
 import { saveSeriesSettings, seriesSettings, type Authority, type SeriesConsent, type SeriesSettings } from './series.ts';
 import { seriesDir } from './store.ts';
 import service from './connections/service.ts';
@@ -181,13 +181,25 @@ export function ownerOf(inst: Instance | string, t?: Tree, settings?: SeriesSett
   return { by: s.owner ?? '', logins: s.consent?.logins ?? [], epoch: s.epoch, workspace: (t ?? treeView()).series[sid].workspace, consent: s.consent };
 }
 
+// Only repeat approval needs a run to keep the credential as well as the offer name. An old lease
+// can't acquire new business authority by signing into another account under the same handle.
+export const repeatCredential = (l: Login) => createHash('sha256').update(JSON.stringify([
+  l.id, l.kind, l.account, l.site, loginGeneration(l), l.since, [...new Set(l.scopes?.map(s => s.toLowerCase()))].sort(),
+])).digest('hex');
+
 export function authority(inst: Instance | string): Authority {
   const t = treeView(), r = ownerOf(inst, t), p = asPerson(r.by);
   if (!p || !canWork(p, t.workspaces[r.workspace]))
     throw new HttpError(403, 'the series owner must be enabled and an owner or member of its workspace');
   if (!r.consent || r.consent.by !== r.by || r.consent.workspace !== r.workspace)
     throw new HttpError(403, 'the series owner must explicitly select credentials for ALL instances, including an empty selection');
-  return { version: 1, owner: r.by, epoch: r.epoch, workspace: r.workspace, logins: [...r.logins], autonomous: r.consent.autonomous };
+  const lease: Authority = { version: 1, owner: r.by, epoch: r.epoch, workspace: r.workspace, logins: [...r.logins], autonomous: r.consent.autonomous };
+  if (r.logins.length && can(p, 'repeat-approval')) {
+    const selected = new Set(r.logins);
+    lease.repeatCredentials = Object.fromEntries(logins(r.by).filter(l => !l.expired && loginGeneration(l) && l.offers.some(o => selected.has(o.id)))
+      .map(l => [l.id, repeatCredential(l)]));
+  }
+  return lease;
 }
 
 export function sameAuthority(inst: Instance | string, lease: Authority, t?: Tree, settings?: SeriesSettings, us?: Record<string, User>): boolean {

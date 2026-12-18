@@ -2,18 +2,23 @@ import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { asPerson, can, type Me } from './auth.ts';
-import { logins, loginSiteId } from './logins.ts';
+import { asPerson, can, graphScopes, type Me } from './auth.ts';
+import { logins, loginGeneration, loginSiteId, repeatCredential, type Login } from './logins.ts';
+import { loadExecPolicyConfig, resolveExecPolicyMode } from './execpolicy.ts';
+import { guardMode } from './guard-policy.ts';
 import { parseJsonSafe, scrubFreeTextSecretsDetailed } from './redact.ts';
 import { seriesSettings, type Authority } from './series.ts';
 import { HttpError, seriesDir, type Instance } from './store.ts';
 import { canWork, changes, deepFreeze, fileView, readView, replaceFile, touchView, treeView } from './system.ts';
+import { logIndex } from './messages.ts';
+import { draftAttempt, draftMatches, draftTerms, mailOffer, type DraftLimit, type RepeatOperation } from './repeat-draft.ts';
+export type { RepeatOperation } from './repeat-draft.ts';
 import { getCatalogSite } from './websites.ts';
 
 // Business authority, never a login or a grant. One owner-authored instruction and its limits, not an
 // interpretation of a conversation. All terms apply together; an edit replaces the entire instruction.
 type Destination = { kind: 'site' | 'connection'; name: string };
-type Terms = Destination & { instruction: string; action: string; target: string; conditions: string; expires: string };
+type Terms = Destination & { instruction: string; action: string; target: string; conditions: string; expires: string; draft?: DraftLimit };
 export type RepeatRule = Readonly<Terms & { id: string; at: string }>;
 type RecordOfRule = { original: RepeatRule; rule: RepeatRule; binding: string };
 type Scope = { series: string; workspace: string; owner: string; epoch: number };
@@ -30,6 +35,11 @@ const destination = (d: Destination) => (d.kind === 'site' || d.kind === 'connec
 const terms = ['instruction', 'action', 'target', 'conditions'] as const;
 function validate(rule: Terms, from: number) {
   if (!destination(rule)) throw new HttpError(400, 'choose a website or API connection');
+  if (Object.hasOwn(rule, 'draft')) {
+    const limits = draftTerms(rule.draft!);
+    if (rule.kind !== 'connection' || Object.entries(limits).some(([k, v]) => rule[k as keyof Terms] !== v))
+      throw new HttpError(400, 'the draft limits do not match the instruction');
+  }
   if (!instant(rule.expires) || Date.parse(rule.expires) <= from) throw new HttpError(400, 'choose a future expiry in UTC (ISO with milliseconds)');
   if (!terms.every(k => typeof rule[k] === 'string' && rule[k].trim() && rule[k].isWellFormed() && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(rule[k])))
     throw new HttpError(400, 'give the instruction, action, target and conditions in plain text');
@@ -78,31 +88,62 @@ function save(state: State, old?: Head) {
 
 // Bind a handle to the signed-in account and catalog entry, and a connector to its actual configuration
 // and selected offers. Reusing a name or adding another mailbox must not broaden an old instruction.
-function destinations(owner: string, ticks: readonly string[], lease?: Authority) {
+export function graphRepeatTrial(series: string, owner: string) {
+  const person = asPerson(owner);
+  return !!series && !!person && can(person, 'repeat-approval')
+    && (process.env.RF_REPEAT_DRAFT_TRIAL ?? '').split(',').some(pair => pair.trim() === `${series}:${owner}`);
+}
+function graphWriteScope(login: Login, scope: string) {
+  return graphScopes.includes(scope) && !!login.scopes?.some(s => s.toLowerCase() === scope.toLowerCase());
+}
+function destinations({ owner, workspace, series }: Scope, ticks: readonly string[], lease?: Authority) {
   const mine = new Map(logins(owner).map(l => [l.id, l])), selected = new Set(ticks), captured = lease && new Set(lease.logins);
   const conns = readView<Record<string, { type: string }>>('connections.json', {});
-  function binding(d: Destination) {
+  function stamp(login: Login) {
+    if (!loginGeneration(login) || login.expired) return;
+    const stamp = repeatCredential(login);
+    if (!lease || lease.repeatCredentials?.[login.id] === stamp) return stamp;
+  }
+  function draftOffers(name: string) {
+    const l = mine.get('m365');
+    return l?.account === owner && conns[name]?.type === 'graph' && graphRepeatTrial(series, owner) && graphWriteScope(l, 'Mail.ReadWrite')
+      ? l.offers.map(o => o.id).filter(id => mailOffer(id) && selected.has(id) && (!captured || captured.has(id))
+        && (id === 'm365:mail:' + owner || graphWriteScope(l, 'Mail.ReadWrite.Shared'))) : [];
+  }
+  function binding(d: Destination & { draft?: DraftLimit }) {
     const { kind, name } = d;
     if (kind === 'site') {
       const login = mine.get(`web:${name}`);
       if (!login || login.kind !== 'website' || !selected.has(login.id) || (captured && !captured.has(login.id)) || login.expired) return;
       const catalog = loginSiteId(login), site = getCatalogSite(catalog);
-      if (site?.status === 'active') return digest([kind, name, login.since, catalog, site]);
+      const token = stamp(login);
+      if (!token || site?.status !== 'active') return;
+      try { if (guardMode(owner, catalog) === 'enforce') return digest([kind, name, token, catalog, site]); }
+      catch { /* bad deployment settings cannot authorize or prevent Stop */ }
       return;
     }
+    if (loadExecPolicyConfig().configError || resolveExecPolicyMode({ seriesId: series, workspaceId: workspace }) !== 'enforce') return;
     const c = conns[name];
     if (!c || !['graph', 'databricks', 'service'].includes(c.type)) return;
     const login = mine.get(c.type === 'graph' ? 'm365' : name);
     if (!login || login.kind !== (c.type === 'graph' ? 'm365' : c.type) || login.expired) return;
+    if (d.draft && !draftOffers(name).includes(d.draft.offer)) return;
     const offers = login.offers.filter(o => selected.has(o.id)).map(o => o.id).sort();
-    if (offers.length && (!captured || offers.every(id => captured.has(id)))) return digest([kind, name, login.since, login.account, c, offers]);
+    const token = stamp(login);
+    if (!token || !offers.length || (captured && !offers.every(id => captured.has(id)))) return;
+    if (c.type === 'graph' && (login.account !== owner || !offers.some(o => {
+      if (o.startsWith('m365:mail:')) return ['Mail.ReadWrite', 'Mail.Send'].some(scope =>
+        graphWriteScope(login, scope) && (o === 'm365:mail:' + owner || graphWriteScope(login, scope + '.Shared')));
+      return graphWriteScope(login, o.startsWith('m365:site:') ? 'Sites.ReadWrite.All' : 'Files.ReadWrite.All');
+    }))) return;
+    return digest([kind, name, token, c, offers]);
   }
   // Only the owner form builds the picker. The dispatch path checks at most four named destinations.
   const choices = () => [
     ...Array.from(selected).filter(t => t.startsWith('web:')).map(t => ({ kind: 'site' as const, name: t.slice(4) })),
     ...Object.keys(conns).map(name => ({ kind: 'connection' as const, name })),
   ].filter(destination).flatMap(d => { const stamp = binding(d); return stamp ? [{ ...d, stamp }] : []; });
-  return { binding, choices };
+  return { binding, choices, draftOffers };
 }
 
 function records(s: Scope, head?: Head) {
@@ -113,35 +154,70 @@ const same = (a: Destination, b: Destination) => a.kind === b.kind && a.name ===
 const current = (r: RepeatRule, now: number) => Date.parse(r.at) <= now && now < Date.parse(r.expires);
 const empty = deepFreeze({ revision: '', rules: [] as readonly RepeatRule[] });
 type Eligible = { readonly revision: string; readonly rules: readonly RepeatRule[]; readonly incomplete?: true };
-function applicable(inst: Instance, owner: string, epoch: number | undefined, now: number, dest?: Destination, lease?: Authority): Eligible {
+function applicable(inst: Instance, owner: string, epoch: number | undefined, now: number, lease: Authority, dest?: Destination, operation?: RepeatOperation): Eligible {
   if (!inst.seriesId || inst.id === 'try' || inst.hole || inst.closing || inst.doc.status !== 'open' || !Number.isSafeInteger(epoch)) return empty;
   const series = inst.seriesId, t = treeView(), s = t.series[series], p = owner && asPerson(owner);
   if (!s || s.archived || !p || !can(p, 'repeat-approval')) return empty;
   const workspace = s.workspace, w = t.workspaces[workspace], settings = seriesSettings(seriesDir(series)), consent = settings.consent;
   if (!w || w.archived || !canWork(p, w) || settings.owner !== owner || settings.epoch !== epoch || consent?.by !== owner
-    || consent.workspace !== workspace || lease && lease.workspace !== workspace) return empty;
+    || consent.workspace !== workspace || lease.version !== 1 || lease.workspace !== workspace || !lease.logins.every(o => consent.logins.includes(o))) return empty;
   const head = readHead(series), rows = records({ series, owner, workspace, epoch }, head);
   if (!head || !rows.length) return empty;
-  const { binding } = destinations(owner, consent.logins, lease);
-  const matching = rows.filter(({ rule, binding: stamp }) => (!dest || same(rule, dest)) && current(rule, now)
-    && binding(rule) === stamp);
-  const rules = matching.flatMap(({ rule }) => unsafeRules.has(rule) ? [] : [rule]);
-  // Do not silently drop a potentially limiting instruction and approve from the remainder.
-  return deepFreeze({ revision: digest([head.revision, dest, matching.map(r => r.rule.id)]), rules,
-    ...(matching.length !== rules.length && { incomplete: true as const }) });
+  const { binding } = destinations({ series, workspace, owner, epoch }, consent.logins, lease);
+  let incomplete = false;
+  const days: string[] = [], rules: RepeatRule[] = [];
+  for (const { rule, binding: stamp } of rows) {
+    if (dest && !same(rule, dest) || !current(rule, now) || binding(rule) !== stamp) continue;
+    // Do not silently drop a potentially limiting instruction and approve from the remainder.
+    if (unsafeRules.has(rule)) { incomplete = true; continue; }
+    if (rule.draft) {
+      if (dest && (!operation || !draftMatches(rule.draft, owner, operation))) continue;
+      const attempt = draftAttempt(series, rule.draft, now);
+      if (!attempt || attempt.used) continue;
+      days.push(attempt.day);
+    }
+    rules.push(rule);
+  }
+  // Bind even a syntactically valid replacement report to its own review. Neither this snapshot
+  // nor the request itself is part of the returned rules or audit.
+  const reviewed = days.length && operation ? [operation.target, operation.body?.toString()] : undefined;
+  return deepFreeze({ revision: digest([head.revision, dest, rules.map(r => r.id), days, reviewed]), rules, ...(incomplete && { incomplete: true as const }) });
 }
 
 // Compare revision again with a fresh time after any wait. A match is evidence, not a verdict:
 // the judge still checks the particular effect against every term; the caller checks lease and grants.
-export function eligibleRepeats(inst: Instance, opts: { owner: string; epoch?: number; site?: string; connection?: string; lease?: Authority }, now = Date.now()): Eligible {
+export function eligibleRepeats(inst: Instance, opts: { owner: string; epoch?: number; site?: string; connection?: string; lease?: Authority; operation?: RepeatOperation }, now = Date.now()): Eligible {
   if ((opts.site === undefined) === (opts.connection === undefined)) return empty;
   const d: Destination = opts.site !== undefined ? { kind: 'site', name: opts.site } : { kind: 'connection', name: opts.connection! };
-  if (opts.lease && (opts.lease.owner !== opts.owner || opts.lease.epoch !== opts.epoch)) return empty;
-  return destination(d) ? applicable(inst, opts.owner, opts.epoch, now, d, opts.lease) : empty;
+  if (opts.lease?.version !== 1 || opts.lease.owner !== opts.owner || opts.lease.epoch !== opts.epoch) return empty;
+  return destination(d) ? applicable(inst, opts.owner, opts.epoch, now, opts.lease, d, opts.operation) : empty;
 }
-export const workerRepeats = (inst: Instance, lease: Authority) => applicable(inst, lease.owner, lease.epoch, Date.now(), undefined, lease).rules;
+export const workerRepeats = (inst: Instance, lease: Authority) => applicable(inst, lease.owner, lease.epoch, Date.now(), lease).rules;
 
-type Change = { op: 'add' | 'edit' | 'stop'; revision: string; id?: string; rule?: Terms };
+// The caller verifies the verdict and all other authority. Nothing may await between this and dispatch.
+export function claimApiRepeat(inst: Instance, run: number, connection: string, operation: RepeatOperation,
+  approval: number | string | undefined, reviewedRevision: string | undefined): boolean {
+  if (typeof approval !== 'string' || !reviewedRevision) return false;
+  const start = logIndex(inst.log).runs.get(run)?.[0], lease = start?.authority as Authority | undefined;
+  if (!lease || start?.runner !== lease.owner) return false;
+  const now = Date.now(), fresh = eligibleRepeats(inst, { owner: lease.owner, epoch: lease.epoch, lease, connection, operation }, now);
+  const rule = fresh.rules.find(r => r.id === approval);
+  if (fresh.incomplete || !rule || fresh.revision !== reviewedRevision) return false;
+  if (!rule.draft) return true;
+  const attempt = draftAttempt(inst.seriesId, rule.draft, now);
+  if (!attempt || attempt.used || !attempt.claim(rule.id)) return false;
+  // The durable marker can straddle local midnight. Do not spend the next day's
+  // permission against a case reviewed for yesterday (or dispatch on a weekend).
+  const end = Date.now();
+  return current(rule, end) && draftAttempt(inst.seriesId, rule.draft, end)?.day === attempt.day;
+}
+
+type Change = { op: 'add' | 'edit' | 'stop'; revision: string; id?: string; rule?: Terms | Destination & { instruction: string; draft: DraftLimit } };
+function submitted(input: Change['rule']): Terms {
+  if (input && exact(input, ['kind', 'name', 'instruction', 'draft'])) return { ...input, ...draftTerms(input.draft!) };
+  if (!input || !exact(input, ['kind', 'name', ...terms, 'expires'])) throw new HttpError(400, 'give the destination, instruction, limits and expiry');
+  return input as Terms;
+}
 export function parseRepeatChange(bytes: Buffer): Change {
   if (bytes.length > 32768) throw new HttpError(413, 'a repeat approval request holds at most 32 KB');
   const parsed = isUtf8(bytes) && parseJsonSafe(bytes.toString());
@@ -159,10 +235,11 @@ export function repeatSettings(series: string, me: Me, change?: Change) {
   if (w.archived || s.archived) throw new HttpError(409, 'this series is archived');
   const scope = { series, workspace, owner, epoch }, head = readHead(series), rows = records(scope, head);
   const ticks = consent?.by === owner && consent.workspace === workspace ? consent.logins : [];
-  const choices = destinations(owner, ticks).choices(), now = Date.now();
-  const choice = (d: Destination) => choices.find(c => same(c, d));
+  const { choices: available, draftOffers } = destinations(scope, ticks), choices = available(), now = Date.now();
+  const mailboxes = choices.filter(d => d.kind === 'connection').flatMap(({ name }) => draftOffers(name).map(offer => ({ name, offer })));
+  const choice = (d: Terms) => choices.find(c => same(c, d) && (!d.draft || mailboxes.some(m => m.name === d.name && m.offer === d.draft!.offer)));
   const view = (snapshot?: Head) => ({
-    ...scope, revision: digest([scope, snapshot?.revision, choices]), choices: choices.map(({ kind, name }) => ({ kind, name })),
+    ...scope, mailboxes, revision: digest([scope, snapshot?.revision, choices, mailboxes]), choices: choices.map(({ kind, name }) => ({ kind, name })),
     rules: records(scope, snapshot).map(({ rule, original, binding }) => ({ rule, original,
       status: !current(rule, now) ? 'expired' : !unsafeRules.has(rule) && choice(rule)?.stamp === binding ? 'active' : 'unavailable' })),
   });
@@ -177,8 +254,8 @@ export function repeatSettings(series: string, me: Me, change?: Change) {
   const id = before?.rule.id ?? randomUUID(), at = new Date(now).toISOString();
   const next = rows.filter(r => r !== before && Date.parse(r.rule.expires) > now);
   if (op !== 'stop') {
-    const input = change.rule;
-    if (!input || !exact(input, ['kind', 'name', ...terms, 'expires'])) throw new HttpError(400, 'give the destination, instruction, limits and expiry');
+    const input = submitted(change.rule);
+    if (before && !!input.draft !== !!before.rule.draft) throw new HttpError(400, 'stop this approval before changing its type');
     validate(input, now);
     // Don't send credentials to runs or the judge. Redacting in place could remove a qualification.
     if (unsafeTerms(input)) throw new HttpError(400, 'remove possible credentials from the destination, instruction and limits');
