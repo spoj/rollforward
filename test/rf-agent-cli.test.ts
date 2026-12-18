@@ -34,12 +34,14 @@ async function fake(t: TestContext, replies: [number, string | object][] = []) {
 }
 
 test('rf repeats reads current instructions and has no write form', async t => {
-  const { calls, run } = await fake(t, [[200, [{ action: 'save draft' }]]]);
+  const rule = { action: 'save draft', draft: { report: 'Factoring report', offer: 'm365:mail:owner@example.test', zone: 'UTC', through: '2027-01-31', neverSend: true } };
+  const { calls, run } = await fake(t, [[200, [rule]], [200, []]]);
   const r = await run(['repeats']);
   assert.equal(r.code, 0);
-  assert.deepEqual(JSON.parse(r.stdout), [{ action: 'save draft' }]);
+  assert.deepEqual(JSON.parse(r.stdout), [rule]);
+  assert.deepEqual(JSON.parse((await run(['repeats'])).stdout), []);
   assert.equal((await run(['repeats', 'add'])).code, 1);
-  assert.deepEqual(calls, [['GET', '/agent/repeats']]);
+  assert.deepEqual(calls, [['GET', '/agent/repeats'], ['GET', '/agent/repeats']]);
 });
 
 test('comment writes plain messages, questions and proposals to the same endpoint and rejects removed --scope', async t => {
