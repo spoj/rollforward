@@ -443,7 +443,7 @@ test('createDecider multimodal System One: state-image-urls on vision models, pl
       ruleId: 'write_escalate',
       stage1Action: 'escalate' as const,
       task: 'Look up open AP invoices in ERP',
-      authority: { autonomous: false, ownerInstructions: ['Query open AP invoices'], signedProposals: [] },
+      authority: { autonomous: false, ownerInstructions: [{ seq: 1, text: 'Query open AP invoices' }], signedProposals: [] },
       window: {
         site: 'erp',
         shotSeq: 3,
@@ -913,7 +913,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
 
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
-      model: scenario === 'echoed_model' ? sawBody.state.authority.ownerInstructions[0] : `${sawBody.model}-20261117`,
+      model: scenario === 'echoed_model' ? sawBody.state.authority.ownerInstructions[0].text : `${sawBody.model}-20261117`,
       answers: baseAnswers,
       ...(usage && { usage }),
       id: 'gen-dec-test123',
@@ -926,7 +926,7 @@ test('Stage 2 System One: model auto-detection, /api/v1/systemone wire protocol,
   try {
     const authority = {
       autonomous: false,
-      ownerInstructions: ['Upload Q4 pack to Finance drive'],
+      ownerInstructions: [{ seq: 1, text: 'Upload Q4 pack to Finance drive' }],
       signedProposals: [{ on: 1, seq: 2, by: 'owner' as const, proposal: 'Overwrite pack.xlsx' }],
     };
     const input = {

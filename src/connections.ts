@@ -15,7 +15,7 @@ import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES
 import { REDACTED, redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
-import { compactDecision, evidence, includesApproval, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerReply, type Verdict } from './execpolicy.ts';
+import { compactDecision, evidence, includesApproval, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerInstruction, type OwnerReply, type Verdict } from './execpolicy.ts';
 import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import { hasCredentialLink, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
@@ -445,6 +445,7 @@ export function sanitizeStage2Error(err: unknown): string {
 // bound redaction work and the exported JSON without clipping any record or hiding a veto.
 const MAX_AUTHORITY_SOURCE_CHARS = 16_384;
 const MAX_AUTHORITY_RECORD_CHARS = 4_096;
+const MAX_ANCHOR_CHARS = 256;
 const MAX_OWNER_INPUTS = 32;
 const MAX_LIVE_APPROVALS = 8;
 const MAX_REFERENCE_DEPTH = 8;
@@ -457,26 +458,37 @@ type DecisionRestriction = NonNullable<AuthorityContext['decisionRestrictions']>
 type DecisionSource = { entry: Entry; by: SignedProposal['by']; ask?: Entry };
 type OwnerInput = { entry: Entry } | DecisionSource & { decision: DecisionRestriction['decision']; missingTarget?: true };
 
-const scrubbedAuthorityText = new WeakMap<Entry, { raw: unknown; parent: unknown; on: unknown; thread: unknown; ask: unknown; text: string | null }>();
-function authorityText(e: Entry): string | null {
-  const cached = scrubbedAuthorityText.get(e);
+const hasAnchor = (e: Entry) => e.item != null || e.ref != null;
+const hasFiles = (e: Entry) => e.files !== undefined && (!Array.isArray(e.files) || e.files.length > 0);
+const intact = (s: string) => {
+  if (!s.isWellFormed() || /\[redacted(?::seg)?\]|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/iu.test(s)) return false;
+  const scrubbed = scrubFreeTextSecretsDetailed(s);
+  // A masked value can change the meaning of a mandatory instruction, qualification or target.
+  return !scrubbed.redactedUnquotedSpan && scrubbed.text === s && !hasCredentialLink(s);
+};
+const anchorPart = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= MAX_ANCHOR_CHARS
+  && v.trim() === v && !/[\r\n\t\u2028\u2029]/u.test(v) && intact(v);
+
+type AuthorityRecord = Omit<OwnerInstruction, 'seq'>;
+const scrubbedAuthorityRecords = new WeakMap<Entry, { raw: unknown; parent: unknown; on: unknown; thread: unknown; ask: unknown;
+  item: unknown; ref: unknown; files: unknown; record: AuthorityRecord | null }>();
+function authorityRecord(e: Entry): AuthorityRecord | null {
+  const cached = scrubbedAuthorityRecords.get(e);
   // A malformed recorded decision cannot be interpreted as an unconditional yes.
   if (e.op === 'signoff' && e.approved !== undefined && typeof e.approved !== 'boolean') return null;
-  // Posts are immutable. Do not silently reinterpret an existing reply against changed cached text or links.
-  if (cached) return cached.raw === e.text && cached.parent === e.parent && cached.on === e.on
-    && cached.thread === e.thread && cached.ask === e.ask ? cached.text : null;
-  let result: string | null = null;
-  if (e.text === undefined) {
-    result = ''; // Decision notes are optional; callers require text for proposals and owner comments.
-  } else if (typeof e.text === 'string' && e.text.length <= MAX_AUTHORITY_SOURCE_CHARS && e.text.isWellFormed()
-      && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(e.text)) {
-    const scrubbed = scrubFreeTextSecretsDetailed(e.text);
-    // A masked value can change the meaning of a mandatory instruction or qualification.
-    if (!scrubbed.redactedUnquotedSpan && scrubbed.text === e.text && e.text.length <= MAX_AUTHORITY_RECORD_CHARS &&
-        !hasCredentialLink(e.text)) result = e.text.trim();
+  // Do not reinterpret an immutable post against changed cached text, links or anchors.
+  if (cached) return cached.raw === e.text && cached.parent === e.parent && cached.on === e.on && cached.thread === e.thread
+    && cached.ask === e.ask && cached.item === e.item && cached.ref === e.ref && cached.files === e.files ? cached.record : null;
+  // Decision notes are optional; callers require text for proposals and owner comments.
+  const { text = '', item, ref } = e;
+  let record: AuthorityRecord | null = null;
+  if (typeof text === 'string' && text.length <= MAX_AUTHORITY_SOURCE_CHARS && intact(text) && text.length <= MAX_AUTHORITY_RECORD_CHARS) {
+    if (!hasAnchor(e)) record = { text: text.trim() };
+    else if (e.op === 'comment' && !hasFiles(e) && anchorPart(item) && (ref == null || anchorPart(ref)))
+      record = { text: text.trim(), anchor: Object.freeze({ item, ...(ref != null && { ref }) }) };
   }
-  scrubbedAuthorityText.set(e, { raw: e.text, parent: e.parent, on: e.on, thread: e.thread, ask: e.ask, text: result });
-  return result;
+  scrubbedAuthorityRecords.set(e, { raw: e.text, parent: e.parent, on: e.on, thread: e.thread, ask: e.ask, item, ref, files: e.files, record });
+  return record;
 }
 
 // undefined is a new post; null is an ambiguous or malformed link, never a standalone direction.
@@ -541,15 +553,15 @@ function collectAuthority(
       const target = ix.bySeq.get(on);
       // Posts occupy their own position. A missing/replaced row or legacy outcome backlink isn't a text version.
       if (!target || (expected && target !== expected) || target !== log[on - 1] || target.op !== 'comment' || target.thread !== post.thread
-        || !currentMessage(log, target, current, post.seq - 1, ix) || (Array.isArray(target.files) && target.files.length)) return false;
-      const text = authorityText(target);
-      if (!text || /^\[redacted(?::seg)?\]$/i.test(text)) return false;
+        || !currentMessage(log, target, current, post.seq - 1, ix) || hasFiles(target)) return false;
+      const record = authorityRecord(target);
       const parent = postParent(target, ix);
-      if (parent === null) return false;
+      // Only a thread root carries a tile/cell. A reply inherits it through the exact parent chain.
+      if (!record?.text || parent === null || (record.anchor && parent !== undefined)) return false;
       if (!quoted.has(on)) path.push({
         seq: on,
         kind: target.ask === 'proposal' || target.ask === 'question' ? target.ask : target.ask === true ? 'legacy-ask' : 'comment',
-        text, ...(parent !== undefined && { inReplyTo: parent }),
+        ...record, ...(parent !== undefined && { inReplyTo: parent }),
       });
       if (parent === undefined) {
         if (referents.length + path.length > MAX_REFERENTS) return false;
@@ -568,15 +580,17 @@ function collectAuthority(
 
   for (const input of st.inputs) {
     const { entry } = input;
-    const note = authorityText(entry);
-    if (note === null) { incomplete = true; continue; }
+    const record = authorityRecord(entry);
+    if (!record) { incomplete = true; continue; }
     if (!('decision' in input)) {
       const parent = postParent(entry, ix);
-      if (!note || parent === null || (parent !== undefined && !quoteChain(entry, parent))) incomplete = true;
-      else if (parent === undefined) keep(authority.ownerInstructions, note);
-      else keep(replies, { seq: entry.seq, inReplyTo: parent, text: note });
+      if (!record.text || parent === null || (record.anchor && (parent !== undefined || log[entry.seq - 1] !== entry))
+        || (parent !== undefined && !quoteChain(entry, parent))) incomplete = true;
+      else if (parent === undefined) keep(authority.ownerInstructions, { seq: entry.seq, ...record });
+      else keep(replies, { seq: entry.seq, inReplyTo: parent, text: record.text });
       continue;
     }
+    const note = record.text;
     if (input.missingTarget || typeof entry.on !== 'number' || !quoteChain(entry, entry.on, input.ask)) {
       incomplete = true;
       continue;
@@ -587,19 +601,21 @@ function collectAuthority(
   }
   if (st.signed.size <= MAX_LIVE_APPROVALS) {
     for (const { entry, by, ask } of st.signed.values()) {
-      const proposal = ask && authorityText(ask);
-      const note = authorityText(entry);
-      if (!ask || !proposal || note === null || proposal.length + note.length > MAX_AUTHORITY_RECORD_CHARS) {
+      const context = ask && authorityRecord(ask);
+      const note = authorityRecord(entry)?.text;
+      if (!ask || !context?.text || note === undefined || context.text.length + note.length > MAX_AUTHORITY_RECORD_CHARS) {
         incomplete = true;
         continue;
       }
       const parent = postParent(ask, ix);
-      if (parent === null || (parent !== undefined && !quoteChain(ask, parent))) {
+      const { text: proposal, anchor } = context;
+      if (parent === null || (anchor && (parent !== undefined || log[ask.seq - 1] !== ask))
+        || (parent !== undefined && !quoteChain(ask, parent))) {
         incomplete = true;
         continue;
       }
       keep(authority.signedProposals, {
-        on: ask.seq, seq: entry.seq, by, proposal, ...(note && { note }), ...(parent !== undefined && { inReplyTo: parent }),
+        on: ask.seq, seq: entry.seq, by, proposal, ...(note && { note }), ...(anchor && { anchor }), ...(parent !== undefined && { inReplyTo: parent }),
       });
     }
   }
@@ -683,8 +699,8 @@ export function instanceAuthorityContext(
       continue;
     }
     if (e.op === 'comment') {
-      // A standalone bare acknowledgment is not authority. A direct reply can say no or qualify a proposal.
-      if (ownerAct(e) && (!isTrivialAck(e.text) || postParent(e, ix) !== undefined)) mandatory({ entry: e });
+      // Only unanchored standalone acknowledgments can be ignored; an item comment or reply has a target.
+      if (ownerAct(e) && (!isTrivialAck(e.text) || hasAnchor(e) || postParent(e, ix) !== undefined)) mandatory({ entry: e });
       else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs
         && (matchesActiveEpoch(e) || (e.authorityOwner === undefined && e.authorityEpoch === undefined))) {
         st.proposals.set(e.seq, e);

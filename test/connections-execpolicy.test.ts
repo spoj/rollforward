@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, saveTree, tree, viewStats, writeJson } from '../src/system.ts';
 import { reloadExecPolicyConfig } from '../src/execpolicy.ts';
-import { binds, decidable } from '../src/messages.ts';
+import { binds, decidable, post } from '../src/messages.ts';
 import { createInstance, openStore, type Entry, type Instance } from '../src/store.ts';
 import type { CallRun } from '../src/connections.ts';
 import { idp } from './idp.ts';
@@ -1150,14 +1150,14 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     prov.inst.append(ALICE, 'signoff', { on: unapprovedProp.seq, approved: false, text: 'Rejected' });
     prov.inst.append('bob@demo.test', 'signoff', { on: unapprovedProp.seq, text: 'Bob tried signing' });
     prov.inst.append(ALICE, 'signoff', { on: oldProp.seq, text: 'Trying to sign pre-boundary proposal' });
-    prov.inst.append(ALICE, 'comment', { text: 'Update Q4 pack' });
+    const item = 'quarterly-pack', ref = 'Totals!$B$8';
+    const instruction = post({ op: 'comment', by: ALICE, inst: prov.inst, text: 'Update Q4 pack', item, ref, files: [], quiet: true });
     const okProp = prov.inst.append('agent', 'comment', { ask: 'proposal', text: 'Overwrite pack.xlsx', run: 2 });
     prov.inst.append(ALICE, 'signoff', { on: okProp.seq, text: 'Approved for Q4' });
 
     const authCtx = instanceAuthorityContext(prov.inst, ALICE);
     assert.equal(authCtx.autonomous, true);
-    assert.equal(authCtx.ownerInstructions.length, 1);
-    assert.ok(authCtx.ownerInstructions[0].includes('Update Q4 pack'));
+    assert.deepEqual(authCtx.ownerInstructions, [{ seq: instruction.seq, text: 'Update Q4 pack', anchor: { item, ref } }]);
     assert.equal(authCtx.signedProposals.length, 1);
     assert.ok(authCtx.signedProposals[0].proposal.includes('Overwrite pack.xlsx'));
     assert.ok(authCtx.signedProposals[0].note?.includes('Approved for Q4'));
@@ -1177,10 +1177,10 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     const dupRun = makeScopedRun('w-prov', 's-prov-dup', ticks, false);
     dupRun.inst.append(ALICE, 'comment', { text: 'Before duplicate' });
     dupRun.inst.append('server', 'duplicate', { from: 'earlier' });
-    dupRun.inst.append(ALICE, 'comment', { text: 'After duplicate' });
+    const after = dupRun.inst.append(ALICE, 'comment', { text: 'After duplicate' });
     const dupCtx = instanceAuthorityContext(dupRun.inst, ALICE);
     assert.equal(dupCtx.autonomous, false);
-    assert.deepEqual(dupCtx.ownerInstructions, ['After duplicate']);
+    assert.deepEqual(dupCtx.ownerInstructions, [{ seq: after.seq, text: after.text }]);
 
     // --- 2. Enforce mode with System One (default decide: {} -> typesafe/jev-1.14) + ZDR bodyPreview + cost logging + fallback key ---
     writeFileSync(cfgPath, JSON.stringify({ mode: 'enforce', decide: { deadlineMs: 2000, maxInFlight: 4 } }));
@@ -1219,6 +1219,8 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     assert.equal(orCalls[0].body.state.authority.autonomous, true);
     assert.deepEqual(orCalls[0].body.state.authority.ownerInstructions, authCtx.ownerInstructions);
     assert.deepEqual(orCalls[0].body.state.authority.signedProposals, authCtx.signedProposals);
+    assert.match(orCalls[0].body.questions.verdict.instructions, /anchor alone does not authorize anything/);
+    assert.doesNotMatch(JSON.stringify(prov.inst.log.filter(e => ['call', 'send', 'verdict'].includes(e.op))), /quarterly-pack|Totals!/);
     assert.equal(String(orCalls[0].body.state.task).includes('BOB NON-OWNER'), false);
     assert.equal(String(orCalls[0].body.state.task).includes('OLD PRE-BOUNDARY'), false);
     const previewSent = String(orCalls[0].body.state.req?.bodyPreview ?? '');
@@ -1380,7 +1382,7 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
 
     const boundedAuth = instanceAuthorityContext(provInst, ALICE, { uptoSeq: 108, epoch: epochNow, autonomous: false });
     assert.equal(boundedAuth.autonomous, false);
-    assert.deepEqual(boundedAuth.ownerInstructions, ['valid current-epoch owner rule']);
+    assert.deepEqual(boundedAuth.ownerInstructions, [{ seq: 106, text: 'valid current-epoch owner rule' }]);
     assert.deepEqual(boundedAuth.signedProposals, [{ on: 107, seq: 108, by: 'owner', proposal: 'valid agent proposal', note: 'approved' }]);
 
     provInst.log.push({ seq: 200, at: new Date().toISOString(), by: 'server', op: 'authority', owner: ALICE, epoch: epochNow } as any);
@@ -1388,7 +1390,7 @@ test('Stage 2 System One proxy integration: owner-only provenance, cost logging,
     provInst.log.push({ seq: 202, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'named reply while bob owned', authorityOwner: 'bob@demo.test', authorityEpoch: epochNow + 1 } as any);
     provInst.log.push({ seq: 203, at: new Date().toISOString(), by: ALICE, op: 'comment', text: 'valid pinned epoch rule', authorityOwner: ALICE, authorityEpoch: epochNow + 1 } as any);
     const pinnedAuth = instanceAuthorityContext(provInst, ALICE, { uptoSeq: 203, epoch: epochNow + 1, autonomous: false });
-    assert.deepEqual(pinnedAuth.ownerInstructions, ['valid pinned epoch rule']);
+    assert.deepEqual(pinnedAuth.ownerInstructions, [{ seq: 203, text: 'valid pinned epoch rule' }]);
     assert.deepEqual(pinnedAuth.signedProposals, []);
   } finally {
     upstreams['openrouter.ai'] = prevOrUpstream;
@@ -1414,8 +1416,9 @@ test('instanceAuthorityContext keeps all mandatory input, and historical reads d
   const inst = { log: counted, seriesId: '' } as unknown as Instance;
   const at = new Date().toISOString();
   for (let i = 1; i <= 2000; i++) log.push({ seq: i, at, by: i <= 14 && i % 2 === 0 ? ALICE : 'agent', op: 'comment', text: i === 2 ? 'Never Post' : `c${i}` });
+  log[1].item = 'fixture-item';
   const first = instanceAuthorityContext(inst, ALICE, { autonomous: false });
-  assert.deepEqual(first.ownerInstructions, ['Never Post', 'c4', 'c6', 'c8', 'c10', 'c12', 'c14']);
+  assert.deepEqual(first.ownerInstructions, [2, 4, 6, 8, 10, 12, 14].map(seq => ({ seq, text: log[seq - 1].text, ...(seq === 2 && { anchor: { item: 'fixture-item' } }) })));
   assert.equal(first.incomplete, undefined);
   reads = 0;
   const stamp = { authorityOwner: ALICE, authorityEpoch: 1 };
@@ -1424,10 +1427,10 @@ test('instanceAuthorityContext keeps all mandatory input, and historical reads d
   const next = instanceAuthorityContext(inst, ALICE, { autonomous: false });
   assert.deepEqual(next.signedProposals, [{ on: 2001, seq: 2002, by: 'owner', proposal: 'p', note: 'ok' }]);
   assert.ok(reads < 20, `read ${reads} entries for 2 new ones`);
-  assert.deepEqual(instanceAuthorityContext(inst, ALICE, { uptoSeq: 10, autonomous: false }).ownerInstructions, ['Never Post', 'c4', 'c6', 'c8', 'c10']);
+  assert.deepEqual(instanceAuthorityContext(inst, ALICE, { uptoSeq: 10, autonomous: false }).ownerInstructions, first.ownerInstructions.slice(0, 5));
   reads = 0;
   log.push({ seq: 2003, at, by: 'server', op: 'authority', owner: ALICE, epoch: 2 }, { seq: 2004, at, by: ALICE, op: 'comment', text: 'after boundary' });
-  assert.deepEqual(instanceAuthorityContext(inst, ALICE, { autonomous: false }), { autonomous: false, ownerInstructions: ['after boundary'], signedProposals: [] });
+  assert.deepEqual(instanceAuthorityContext(inst, ALICE, { autonomous: false }), { autonomous: false, ownerInstructions: [{ seq: 2004, text: 'after boundary' }], signedProposals: [] });
   assert.ok(reads < 25, `historical reads left the live cursor intact: ${reads} reads`);
 });
 
@@ -1447,6 +1450,7 @@ test('the judge uses worker standing for a named one-off, including historical b
       ...(scenario !== 'unsigned' && { run: 1 }),
       ...(scenario === 'scoped' && { execpolicy: { action: 'send' } }),
       ...(scenario === 'note-linked' && { noteFor: 'c1', noteEpoch: 2 }),
+      ...(scenario === 'valid' && { item: 'reviewed', ref: 'Draft!B3' }),
     };
     log.push(ask);
     if (scenario === 'withdrawn') log.push({ seq: 3, at, by: 'agent', op: 'withdraw', on: 2, thread: 'c2' });
@@ -1462,7 +1466,7 @@ test('the judge uses worker standing for a named one-off, including historical b
     log.push(signoff);
     if (scenario === 'valid') assert.equal(binds(inst, signoff, ALICE, current), 'answer');
     const context = (uptoSeq?: number) => instanceAuthorityContext(inst, ALICE, { epoch: 2, workspace: 'w', autonomous: false, uptoSeq });
-    const expected = scenario === 'valid' ? [{ on: 2, seq: signoff.seq, by: 'named', proposal: ask.text, note: signoff.text }] : [];
+    const expected = scenario === 'valid' ? [{ on: 2, seq: signoff.seq, by: 'named', proposal: ask.text, note: signoff.text, anchor: { item: 'reviewed', ref: 'Draft!B3' } }] : [];
     assert.deepEqual(context().signedProposals, expected, scenario);
     log.push({ seq: log.length + 1, at, by: 'server', op: 'done', seen: signoff.seq });
     assert.deepEqual(context().signedProposals, [], 'clean done retires even a named approval');
@@ -1518,7 +1522,7 @@ test('enforce holds missing or unsafe authority without dialling either service;
   setExecPolicyDecider(async () => { judgments++; return { action: 'allow', reason: 'fixture would approve' }; });
   try {
     process.env.RF_EXECPOLICY_MODE = 'enforce';
-    for (const cause of ['unresolved pair', 'unresolved named pair', 'unresolved rejection', 'missing reply target', 'ambiguous owner veto', 'byte budget', 'record budget'] as const) {
+    for (const cause of ['unresolved pair', 'unresolved named pair', 'unresolved rejection', 'missing reply target', 'ambiguous owner veto', 'masked cell anchor', 'byte budget', 'record budget'] as const) {
       const { run, inst } = makeRun(['erp:AP/']);
       const prop = inst.append('agent', 'comment', { run: run.n, ask: 'proposal', text: 'Save only the draft under review.' });
       inst.append(ALICE, 'signoff', { on: prop.seq });
@@ -1534,6 +1538,8 @@ test('enforce holds missing or unsafe authority without dialling either service;
         inst.append(ALICE, 'comment', { parent: 99, thread: 'c1', text: 'Yes.' });
       } else if (cause === 'ambiguous owner veto') {
         inst.append(ALICE, 'comment', { text: 'password=ambiguous-token Never publish this draft.' });
+      } else if (cause === 'masked cell anchor') {
+        inst.append(ALICE, 'comment', { item: 'pack', ref: 'password=synthetic-ref-secret', text: 'Not this one.' });
       } else if (cause === 'byte budget') {
         for (let i = 0; i < 3; i++) inst.append(ALICE, 'comment', { text: '界'.repeat(1400) + ' Only this recipient.' });
       } else {
@@ -1548,7 +1554,8 @@ test('enforce holds missing or unsafe authority without dialling either service;
       const call = inst.log.findLast(e => e.op === 'call')!;
       assert.deepEqual((call.policy as any).stage2, { action: 'deny', reason: 'authority_incomplete' });
       assert.equal((call.policy as any).evidence.incomplete, true);
-      assert.doesNotMatch(JSON.stringify(call), /draft under review|ambiguous-token|Only this recipient|Keep restriction/);
+      assert.doesNotMatch(JSON.stringify(call), /draft under review|ambiguous-token|Only this recipient|Keep restriction|Not this one/);
+      assert.doesNotMatch(JSON.stringify([context, call]), /synthetic-ref-secret/);
       assert.equal(judgments, 0);
       assert.equal(writeUpstreamHits, hits);
     }
@@ -1640,6 +1647,93 @@ test('API rechecks authority after the judge waits, without rewriting historical
   }
 });
 
+test('identical owner restrictions distinguish opposite item and cell anchors', () => {
+  const at = '2026-12-05T00:00:00Z';
+  const stamp = { authorityOwner: ALICE, authorityEpoch: 1 };
+  const march = { item: 'march', ref: "'Reviewed Lines'!$C$4" };
+  const june = { item: 'june', ref: "'Reviewed Lines'!$C$4" };
+  const otherCell = { ...march, ref: "'Reviewed Lines'!$D$9" };
+  const review = (anchor: typeof march, uptoSeq = 8, approved = march) => instanceAuthorityContext({ seriesId: '', log: [
+    { seq: 1, at, by: 'agent', op: 'comment', thread: 'c1', ask: 'proposal', ...approved, text: 'Save this as a draft only.' },
+    { seq: 2, at, by: ALICE, op: 'signoff', on: 1, thread: 'c1', ...stamp, text: 'Never post this one.' },
+    { seq: 3, at, by: ALICE, op: 'comment', thread: 'c3', ...anchor, ...stamp, text: 'Not this one.' },
+    { seq: 4, at, by: 'agent', op: 'comment', thread: 'c4', ...anchor, text: 'The draft to review.' },
+    { seq: 5, at, by: 'agent', op: 'comment', thread: 'c4', parent: 4, ask: 'question', text: 'Should I save it?' },
+    { seq: 6, at, by: ALICE, op: 'comment', thread: 'c4', parent: 5, ...stamp, text: 'No.' },
+    { seq: 7, at, by: 'agent', op: 'comment', thread: 'c7', ask: 'proposal', ...anchor, text: 'Post this draft?' },
+    { seq: 8, at, by: ALICE, op: 'reject', on: 7, thread: 'c7', ...stamp, text: 'No, leave it as a draft.' },
+    { seq: 9, at, by: 'server', op: 'done', seen: 8 },
+  ] } as Instance, ALICE, { autonomous: false, uptoSeq });
+  const cases = [march, june, otherCell].map(anchor => review(anchor));
+  assert.notDeepEqual(cases[0], cases[1], 'identical words, different items');
+  assert.notDeepEqual(cases[0], cases[2], 'identical words and item, different cell');
+  for (const [i, anchor] of [march, june, otherCell].entries()) {
+    const context = cases[i];
+    assert.equal(context.incomplete, undefined);
+    assert.deepEqual(context.ownerInstructions, [{ seq: 3, anchor, text: 'Not this one.' }]);
+    assert.deepEqual(context.ownerReplies, [{ seq: 6, inReplyTo: 5, text: 'No.' }]);
+    assert.deepEqual(context.contextOnly, [
+      { seq: 4, kind: 'comment', anchor, text: 'The draft to review.' },
+      { seq: 5, kind: 'question', inReplyTo: 4, text: 'Should I save it?' },
+      { seq: 7, kind: 'proposal', anchor, text: 'Post this draft?' },
+    ]);
+    assert.deepEqual(context.decisionRestrictions, [{ on: 7, seq: 8, by: 'owner', decision: 'reject', note: 'No, leave it as a draft.' }]);
+    assert.deepEqual(context.signedProposals, [{ on: 1, seq: 2, by: 'owner', anchor: march, proposal: 'Save this as a draft only.', note: 'Never post this one.' }]);
+  }
+  assert.deepEqual(review(march, 2, june).signedProposals, [
+    { on: 1, seq: 2, by: 'owner', anchor: june, proposal: 'Save this as a draft only.', note: 'Never post this one.' },
+  ]);
+  const retired = review(june, 9);
+  assert.equal(retired.incomplete, undefined);
+  assert.deepEqual(retired.signedProposals, []);
+  assert.deepEqual(retired.decisionRestrictions?.[0], { on: 1, seq: 2, by: 'owner', decision: 'retired', note: 'Never post this one.' });
+  assert.deepEqual(retired.contextOnly?.[0], { seq: 1, kind: 'proposal', anchor: march, text: 'Save this as a draft only.' });
+});
+
+test('authority holds unverifiable anchors without exporting them or broadening their scope', () => {
+  const at = '2026-12-05T00:00:00Z';
+  const stamp = { authorityOwner: ALICE, authorityEpoch: 1 };
+  const ctx = (log: Entry[]) => instanceAuthorityContext({ seriesId: '', log } as Instance, ALICE, { autonomous: false });
+  const root = { seq: 1, at, by: 'agent', op: 'comment', thread: 'c1', ask: 'proposal', text: 'Save it.' };
+  const reply = { seq: 2, at, by: ALICE, op: 'comment', thread: 'c1', parent: 1, text: 'No.' };
+  const signed = { seq: 2, at, by: ALICE, op: 'signoff', thread: 'c1', on: 1, text: 'Keep this in preview.', ...stamp };
+  const done = { seq: 3, at, by: 'server', op: 'done', seen: 2 };
+  for (const anchor of [
+    { item: 'password=synthetic-item-secret' },
+    { item: 'pack', ref: 'Bearer synthetic-masked-ref' },
+    { item: 'pack', ref: 'https://portal.example.test/otp/832417' },
+    { item: 'pack', ref: 'sheet [REDACTED:seg]!B2' },
+    { item: 'pack', ref: 'x'.repeat(257) },
+    { item: 'pack', ref: 'invalid\u202e!B2' },
+    { item: 'pack', ref: '\ud800' },
+    { item: 'pack', ref: { formula: 'not-a-ref' } },
+    { item: 'pack', ref: '' },
+    { item: null, ref: 'A5' },
+    { item: 'pack', files: ['upload/attachments/hidden.csv'] },
+  ]) {
+    const target = { ...root, ...anchor };
+    for (const log of [[{ ...target, by: ALICE, text: 'Yes.' }], [target, reply], [target, signed], [target, signed, done], [target, { ...signed, op: 'reject' }]]) {
+      const result = ctx(log);
+      assert.deepEqual(result, { autonomous: false, ownerInstructions: [], signedProposals: [], incomplete: true }, JSON.stringify(anchor).slice(0, 100));
+    }
+  }
+  const target = { ...root, item: 'pack', ref: 'Totals!B2' };
+  assert.equal(ctx([target, { ...reply, item: 'other-pack' }]).incomplete, true, 'only the root can carry an anchor');
+  assert.equal(ctx([target, { ...signed, ref: 'Totals!B3' }]).incomplete, true, 'a decision inherits its proposal target');
+  const log = [target, reply];
+  assert.equal(ctx(log).incomplete, undefined);
+  target.ref = 'Totals!B3';
+  assert.equal(ctx(log).incomplete, true, 'cannot retarget a previously reviewed post');
+
+  // Individually safe Unicode anchors still count towards the total JSON byte budget.
+  const large = Array.from({ length: 12 }, (_, i) => ({
+    ...root, by: ALICE, seq: i + 1, thread: `c${i + 1}`, text: 'Do not post.', item: '界'.repeat(250),
+  }));
+  assert.equal(ctx(large.slice(0, 10)).incomplete, undefined);
+  assert.equal(ctx(large).incomplete, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(ctx(large))) <= 8192);
+});
+
 test('identical owner replies in one thread keep their exact, distinct questions as context', () => {
   const at = '2026-12-05T00:00:00Z';
   const review = (parent: number) => instanceAuthorityContext({ seriesId: '', log: [
@@ -1670,7 +1764,7 @@ test('identical owner replies in one thread keep their exact, distinct questions
 test('proposal qualifiers, retired approvals, and question dismissals keep context without granting authority', () => {
   const at = '2026-12-05T00:00:00Z';
   const log = [
-    { seq: 1, at, by: 'agent', op: 'comment', thread: 'c1', text: 'The June draft for one recipient.' },
+    { seq: 1, at, by: 'agent', op: 'comment', thread: 'c1', item: 'june', ref: 'Totals!C2', text: 'The June draft for one recipient.' },
     { seq: 2, at, by: 'agent', op: 'comment', thread: 'c1', parent: 1, ask: 'proposal', text: 'Save that draft.' },
     { seq: 3, at, by: ALICE, op: 'signoff', thread: 'c1', on: 2, text: 'Only that one. Keep it in Preview.', authorityOwner: ALICE, authorityEpoch: 1 },
     { seq: 4, at, by: 'agent', op: 'comment', thread: 'c1', parent: 2, ask: 'question', text: 'Should I Post that draft now?' },
@@ -1679,7 +1773,8 @@ test('proposal qualifiers, retired approvals, and question dismissals keep conte
   ];
   const context = (uptoSeq?: number) => instanceAuthorityContext({ seriesId: '', log } as Instance, ALICE, { autonomous: false, uptoSeq });
   assert.deepEqual(context(3).signedProposals, [{ on: 2, seq: 3, by: 'owner', proposal: 'Save that draft.', note: 'Only that one. Keep it in Preview.', inReplyTo: 1 }]);
-  assert.deepEqual(context(3).contextOnly, [{ seq: 1, kind: 'comment', text: log[0].text }]);
+  const quotedRoot = { seq: 1, kind: 'comment', anchor: { item: 'june', ref: 'Totals!C2' }, text: log[0].text };
+  assert.deepEqual(context(3).contextOnly, [quotedRoot]);
   const retired = context();
   assert.equal(retired.incomplete, undefined);
   assert.deepEqual(retired.signedProposals, []);
@@ -1688,7 +1783,7 @@ test('proposal qualifiers, retired approvals, and question dismissals keep conte
     { on: 4, seq: 5, by: 'owner', decision: 'dismiss', note: log[4].text },
   ]);
   assert.deepEqual(retired.contextOnly, [
-    { seq: 1, kind: 'comment', text: log[0].text },
+    quotedRoot,
     { seq: 2, kind: 'proposal', inReplyTo: 1, text: log[1].text },
     { seq: 4, kind: 'question', inReplyTo: 2, text: log[3].text },
   ]);
@@ -1743,7 +1838,7 @@ test('a root post is not a reply; a legacy thread is usable only when its refere
     { seq: 5, at, by: ALICE, op: 'comment', thread: 'c2', text: 'Yes.' },
   ];
   const review = (uptoSeq: number) => instanceAuthorityContext({ seriesId: '', log } as Instance, ALICE, { autonomous: false, uptoSeq });
-  assert.deepEqual(review(1).ownerInstructions, ['Never Post.']);
+  assert.deepEqual(review(1).ownerInstructions, [{ seq: 1, text: 'Never Post.' }]);
   assert.equal(review(1).contextOnly, undefined);
   const unambiguous = review(3);
   assert.equal(unambiguous.incomplete, undefined);
@@ -2172,7 +2267,7 @@ test('instanceAuthorityContext retires acted-on signoffs after clean done, prese
 
   // 1. Pre-v0.7 unstamped comment rejected at epoch > 1; signoff survives failed run for retry.
   let ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
-  assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday']);
+  assert.deepEqual(ctx.ownerInstructions, [{ seq: 2, text: log[1].text }]);
   assert.deepEqual(ctx.signedProposals, [{ on: 3, seq: 4, by: 'owner', proposal: 'Wire $50,000 to Acme Jan invoice', note: 'Approved for Jan' }]);
 
   // 2. Clean done with seen >= 4 retires the Jan signoff; a late signoff arriving past seen survives for next run.
@@ -2201,14 +2296,14 @@ test('instanceAuthorityContext retires acted-on signoffs after clean done, prese
     log.push({ seq: 14 + offset, at, by: ALICE, op: 'comment', text: ack, ...stamp });
   }
   ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
-  assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday']);
+  assert.deepEqual(ctx.ownerInstructions, [{ seq: 2, text: log[1].text }]);
 
   log.push(
     { seq: 20, at, by: ALICE, op: 'comment', text: 'No', ...stamp },
     { seq: 21, at, by: ALICE, op: 'comment', parent: 11, text: 'ok', ...stamp },
   );
   ctx = instanceAuthorityContext(inst, ALICE, { epoch: 2, autonomous: false });
-  assert.deepEqual(ctx.ownerInstructions, ['Send weekly cash summary to cfo@demo.test every Friday', 'No']);
+  assert.deepEqual(ctx.ownerInstructions, [{ seq: 2, text: log[1].text }, { seq: 20, text: 'No' }]);
   assert.deepEqual(ctx.ownerReplies, [{ seq: 21, inReplyTo: 11, text: 'ok' }]);
 
   // 5. Colleague reject/dismiss prunes st.proposals cleanly without granting owner signoff.
