@@ -103,11 +103,12 @@ export type DecideInput = {
   window?: BrowserWindowContext
   images?: DecideImage[]
   beforeDispatch?: true
-  // Recheck before a retry can export the same evidence again. Not part of state.
-  stillCurrent?: () => boolean
+  // Enrolled API writes cannot use a read classification to bypass an operation limit.
+  requireChangeApproval?: true
   graphDraftSend?: import('./connections/graph-draft-send.ts').GraphDraftSendFacts
 }
-export type Decide = (q: DecideInput, signal: AbortSignal) => Promise<Verdict>
+// Recheck before each outgoing request, including key failover. Never part of model state.
+export type Decide = (q: DecideInput, signal: AbortSignal, beforeRequest?: () => void) => Promise<Verdict>
 
 export type DecideConfig = {
   model: string

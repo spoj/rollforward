@@ -231,8 +231,10 @@ export function startGuard(s: Session): () => void {
       if (calls >= MAX_CALLS) return answer('deny', 'session_limit');
       calls++;
       atModel = ms();
-      result = await decide({ authority, task: before.task, ...visible, beforeDispatch: true, decisionId: id, stillCurrent: valid,
-        ruleId: 'browser_pending', stage1Action: 'escalate' }, modelSignal);
+      result = await decide({ authority, task: before.task, ...visible, beforeDispatch: true, decisionId: id,
+        ruleId: 'browser_pending', stage1Action: 'escalate' }, modelSignal, () => {
+          if (!valid()) throw new Error('browser review no longer current');
+        });
     } catch {
       return answer('deny', expired() ? 'timeout' : 'unavailable');
     } finally {

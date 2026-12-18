@@ -140,12 +140,13 @@ async function postStage2Json(
   body: string,
   signal: AbortSignal | undefined,
   opts?: Stage2TransportOptions,
-  stillCurrent?: () => boolean,
+  beforeRequest?: () => void,
 ): Promise<Response> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (signal?.aborted || (stillCurrent && !stillCurrent())) throw new Error('stage2 review no longer current')
     const apiKey = opts?.apiKey?.() ?? process.env.OPENROUTER_API_KEY ?? ''
     if (!apiKey) throw new Error('missing OpenRouter API key')
+    signal?.throwIfAborted()
+    beforeRequest?.()
     const res = await fetch(url, {
       method: 'POST', redirect: 'error',
       signal,
@@ -194,7 +195,7 @@ export function createDecider(
   const threshold = opts?.allowThreshold ?? DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD
   const verdictInstructions = opts?.prompt ?? SYSTEM_ONE_VERDICT_INSTRUCTIONS
 
-  return async (q, signal): Promise<Verdict> => {
+  return async (q, signal, beforeRequest): Promise<Verdict> => {
     if (q.authority && (q.authority.incomplete || Buffer.byteLength(JSON.stringify(q.authority)) > MAX_AUTHORITY_JSON_BYTES)) {
       return { action: 'deny', reason: 'authority_incomplete' }
     }
@@ -209,8 +210,9 @@ export function createDecider(
       ...(q.window && { window: q.window }),
       ...(q.graphDraftSend && { graphDraftSend: q.graphDraftSend }),
     }
+    const required = q.requireChangeApproval || !!q.graphDraftSend
     const classify = !!q.beforeDispatch || !!q.authority?.repeatApprovals?.length
-    const basis = classify || q.graphDraftSend ? approvalChoices(q.authority) : undefined
+    const basis = classify || required ? approvalChoices(q.authority) : undefined
     const textPayload = {
       model: modelSlug,
       provider: { data_collection: 'deny' as const, zdr: true },
@@ -240,7 +242,7 @@ export function createDecider(
         }))
       : []
     const payload = imageParts.length ? { ...textPayload, state: [...imageParts, stateObj] } : textPayload
-    const res = await postStage2Json(`${base}/api/v1/systemone`, imageParts.length ? JSON.stringify(payload) : json, signal, opts, q.stillCurrent)
+    const res = await postStage2Json(`${base}/api/v1/systemone`, imageParts.length ? JSON.stringify(payload) : json, signal, opts, beforeRequest)
     const response = await boundedJson(res, MAX_SUCCESS_BODY_BYTES)
     if (!response || !object(response.value)) throw new Error('invalid stage2 systemone payload')
     const data = response.value, answers = data.answers
@@ -252,7 +254,7 @@ export function createDecider(
     const selection = basis && checkedChoice(answers.basis, basis.question.criteria)
     const selected = selection?.probability !== undefined && selection.probability >= threshold ? selection.choice : undefined
     const approval = basis && selected ? basis.refs.get(selected) : undefined
-    const covered = q.graphDraftSend || effect === 'change' ? approval !== undefined && (!classify || effect === 'change')
+    const covered = required || effect === 'change' ? approval !== undefined && (!classify || effect === 'change')
       : !classify || effect === 'read' && (!basis || selected === 'none')
     const action: 'allow' | 'deny' = choice === 'allow' && pAllow !== undefined && pAllow >= threshold && covered ? 'allow' : 'deny'
     const outcome = choice === 'allow'

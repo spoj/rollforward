@@ -73,6 +73,27 @@ test('only a single, confidently identified current approval covers a change', a
   }
 })
 
+test('key failover cannot re-export a case after the run or approval changes', async t => {
+  let key = 'first', current = true, calls = 0, checks = 0
+  const server = createServer((req, res) => {
+    calls++
+    req.resume()
+    res.writeHead(403).end(JSON.stringify({ error: { metadata: { limit_source: 'openrouter_key_limit' } } }))
+  })
+  await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok))
+  t.after(() => { server.close(); server.closeAllConnections() })
+  const decide = createDecider({ model: 'typesafe/jev-1.14', deadlineMs: 1000, maxInFlight: 1 }, {
+    apiKey: () => key, baseUrl: () => 'http://127.0.0.1:' + (server.address() as { port: number }).port,
+    onResponse: () => { key = 'second'; current = false },
+  })
+  await assert.rejects(decide(q, AbortSignal.timeout(1000), () => {
+    checks++
+    if (!current) throw new Error('stale review')
+  }), /stale review/)
+  assert.equal(calls, 1)
+  assert.equal(checks, 2)
+})
+
 test('System One rejects duplicate fields, including escaped keys, before using any answer', async t => {
   let reply = ''
   const decide = await fixture(t, res => res.end(reply))
