@@ -1,4 +1,5 @@
 import { needs } from '../auth.ts';
+import { graphScopesAvailable } from './graph.ts';
 import { HttpError } from '../store.ts';
 import { scanJsonDuplicateKeys, scrubFreeTextSecrets, sanitizePath } from '../shared/redact.ts';
 import type { Verdict } from '../execpolicy.ts';
@@ -30,12 +31,10 @@ export function isGraphDraftSend(path: string): boolean {
   } catch { return false; }
 }
 
-// Old logins may not record a scope list; Graph still has to accept each operation with the pinned token.
 export function graphDraftScopesAvailable(scopes: readonly string[] | undefined, shared: boolean): boolean {
-  if (!scopes) return true;
-  const current = new Set(scopes.map(s => s.toLowerCase()));
-  const has = (s: string) => current.has(s) || current.has(s.replace('.read', '.readwrite'));
-  return has('mail.read') && has('mail.send') && (!shared || has('mail.read.shared') && has('mail.send.shared'));
+  return graphScopesAvailable(scopes, shared
+    ? ['Mail.Read', 'Mail.Send', 'Mail.Read.Shared', 'Mail.Send.Shared']
+    : ['Mail.Read', 'Mail.Send']);
 }
 
 const MAX_DRAFT_REVIEW_MS = 2000;

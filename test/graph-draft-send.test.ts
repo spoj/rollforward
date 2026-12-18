@@ -1,4 +1,4 @@
-import { after, beforeEach, test } from 'node:test';
+import { after, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -70,14 +70,23 @@ function runFor(ticks = [toOffer(owner)], signed = true): CallRun {
   inst.append('server', 'run', { run: 1, runner: owner, initiator: owner, authority: captured });
   return { inst, n: 1, runner: owner, links: new Map(), cost: 0 };
 }
-async function send(run: CallRun, target = path, opts: RequestInit = {}) {
-  const proxy = createServer((req, res) => void call(run, 'graph.microsoft.com', req, res));
+async function send(run: CallRun, target = path, opts: RequestInit = {}, host = 'graph.microsoft.com') {
+  const proxy = createServer((req, res) => void call(run, host, req, res));
   await new Promise<void>(ok => proxy.listen(0, '127.0.0.1', ok));
   const port = (proxy.address() as { port: number }).port;
   try {
     const res = await fetch(`http://127.0.0.1:${port}${target}`, { method: 'POST', redirect: 'manual', ...opts });
     return { status: res.status, body: await res.text() };
   } finally { proxy.close(); }
+}
+// Alter only the stand-in's renewal response, keeping RF's real credential cache and proxy in the loop.
+function renewal(t: TestContext, change: () => { scope?: string; expires_in?: number }) {
+  const original = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+    const answer = await original(...args);
+    if (answer.url !== process.env.RF_OIDC_ISSUER + '/token') return answer;
+    return Response.json({ ...await answer.json(), ...change() });
+  });
 }
 const methods = () => calls.map(c => c.method);
 const stage2 = (run: CallRun): Verdict | undefined => (run.inst.log.findLast(e => e.op === 'call')?.policy as any)?.stage2;
@@ -126,6 +135,7 @@ test('a current API repeat rule can supply approval, but editing it during the s
   const { repeatSettings } = await import('../src/repeat.ts');
   writeJson('capabilities.json', { 'repeat-approval': [owner] });
   t.after(() => writeJson('capabilities.json', {}));
+  saveLogin(owner, { ...login(), scopes: scopes.split(' ') }, entra.refresh(owner));
   const run = runFor(undefined, false), me = asPerson(owner)!;
   const rule = { kind: 'connection' as const, name: 'graph', instruction: 'Send the monthly summary to the accounts list.',
     action: 'Send summary', target: 'Accounts list', conditions: 'Only after review', expires: '2099-01-01T00:00:00.000Z' };
@@ -247,6 +257,111 @@ test('checks the selected mailbox first and supports a ticked shared mailbox wit
   assert.equal(decodeURIComponent(new URL(calls[0].url, base).pathname), `/v1.0/users/${shared}/messages/${draftId}`);
   assert.deepEqual(calls.map(c => c.prefer), ['IdType="ImmutableId"', 'IdType="ImmutableId"', 'IdType="ImmutableId"']);
   assert.equal(calls[0].bearer, calls[2].bearer);
+});
+
+test('draft reads need positive evidence from this bearer, even for an already scoped login or a cached token', async t => {
+  let granted: string | undefined;
+  renewal(t, () => ({ scope: granted }));
+  let judges = 0;
+  setExecPolicyDecider(async () => { judges++; return { action: 'allow', reason: 'test' }; });
+  for (const box of [owner, shared]) {
+    const run = runFor([toOffer(box)]);
+    const target = `/v1.0/users/${box}/messages/${draftId}/send`;
+    for (granted of [undefined, '', 'Mail.Send', 'Mail.Read', ...(box === shared ? ['Mail.ReadWrite Mail.Send Mail.Send.Shared', 'Mail.ReadWrite Mail.Send Mail.Read.Shared'] : [])]) {
+      saveLogin(owner, { ...login(), generation: crypto.randomUUID(), scopes: scopes.split(' ') }, entra.refresh(owner));
+      for (let i = 0; i < 2; i++) {
+        assert.equal((await send(run, target)).status, 403);
+        assert.deepEqual(methods(), []);
+        assert.equal(judges, 0);
+      }
+    }
+    granted = 'MAIL.READWRITE mail.send mail.READWRITE.Shared MAIL.SEND.SHARED';
+    saveLogin(owner, { ...login(), generation: crypto.randomUUID() }, entra.refresh(owner));
+    onRead = (_, res) => { json(res, draft(box)); };
+    assert.equal((await send(run, target)).status, 202);
+    assert.deepEqual(methods(), ['GET', 'GET', 'POST']);
+    calls.length = judges = 0;
+  }
+});
+
+test('an ordinary enforced one-off cannot dispatch on a replaced, expired or mismatched login or a retired connector', async () => {
+  const db = 'adb-1.azuredatabricks.net', wh = `dbx:${db}/one`;
+  upstreams[db] = base;
+  for (const isDb of [false, true]) {
+    const connection = isDb ? 'dbx' : 'graph', id = isDb ? 'dbx' : 'm365';
+    const sendWrite = (run: CallRun) => isDb
+      ? send(run, '/api/2.0/sql/statements', { headers: { 'content-type': 'application/json' }, body: '{"warehouse_id":"one","statement":"SELECT 1"}' }, db)
+      : send(run, '/v1.0/me/sendMail');
+    for (const change of ['generation', 'kind', 'expiry', 'scopes', 'connector', 'same-name', 'unchanged']) {
+      const settings = { type: isDb ? 'databricks' : 'graph' };
+      await setConnection(connection, settings, owner);
+      saveLogin(owner, { ...login(), id, kind: isDb ? 'databricks' : 'm365', generation: crypto.randomUUID(),
+        ...(isDb && { offers: [{ id: wh, name: 'One' }] }) }, entra.refresh(owner));
+      const run = runFor([isDb ? wh : toOffer(owner)]);
+      let judged = false;
+      setExecPolicyDecider(async () => {
+        judged = true;
+        const now = logins(owner).find(l => l.id === id)!;
+        if (change === 'generation') saveLogin(owner, { ...now, generation: crypto.randomUUID() }, entra.refresh(owner));
+        if (change === 'kind') saveLogin(owner, { ...now, kind: 'wrong' });
+        if (change === 'expiry') saveLogin(owner, { ...now, expired: true });
+        if (change === 'scopes') saveLogin(owner, { ...now, scopes: ['Mail.Read'] });
+        if (change === 'connector' || change === 'same-name') removeConnection(connection);
+        if (change === 'same-name') await setConnection(connection, settings, owner);
+        return { action: 'allow', reason: 'test' };
+      });
+      calls.length = 0;
+      const r = await sendWrite(run);
+      assert.ok(judged, change);
+      assert.equal(r.status, change === 'unchanged' ? 202 : 409, change);
+      assert.deepEqual(methods(), change === 'unchanged' ? ['POST'] : [], change);
+      assert.equal(run.inst.log.some(e => e.op === 'send'), change === 'unchanged');
+    }
+  }
+});
+
+test('changing credentials, connection or enforcement during ordinary renewal stops even the first judge call', async () => {
+  let judged = 0;
+  setExecPolicyDecider(async () => { judged++; return { action: 'allow', reason: 'test' }; });
+  for (const change of ['generation', 'scopes', 'connector', 'mode']) {
+    await setConnection('graph', { type: 'graph' }, owner);
+    saveLogin(owner, { ...login(), generation: crypto.randomUUID() }, entra.refresh(owner));
+    const run = runFor();
+    beforeRenew = async () => {
+      if (change === 'generation') saveLogin(owner, { ...logins(owner).find(l => l.id === 'm365')!, generation: crypto.randomUUID() }, entra.refresh(owner));
+      if (change === 'scopes') saveLogin(owner, { ...logins(owner).find(l => l.id === 'm365')!, scopes: ['Mail.Read'] });
+      if (change === 'connector') removeConnection('graph');
+      if (change === 'mode') process.env.RF_EXECPOLICY_MODE = 'observe';
+    };
+    assert.equal((await send(run, '/v1.0/me/sendMail')).status, 409, change);
+    assert.deepEqual(calls, []);
+    assert.equal(judged, 0);
+  }
+});
+
+test('ordinary enforce requires a usable bearer with the scope of the actual operation; legacy observe does not add a scope gate', async t => {
+  let response: { scope?: string; expires_in?: number } = {};
+  renewal(t, () => response);
+  const run = runFor([toOffer(owner), toOffer(shared)]);
+  let judged = 0;
+  setExecPolicyDecider(async () => { judged++; return { action: 'allow', reason: 'test' }; });
+  for (const [target, result] of [
+    ['/v1.0/me/sendMail', { scope: undefined }],
+    ['/v1.0/me/sendMail', { scope: 'Mail.Read Mail.ReadWrite' }],
+    ['/v1.0/me/sendMail', { scope: scopes, expires_in: 1 }],
+    [`/v1.0/users/${shared}/sendMail`, { scope: 'Mail.Send' }],
+  ] as const) {
+    response = result;
+    saveLogin(owner, { ...login(), generation: crypto.randomUUID() }, entra.refresh(owner));
+    assert.equal((await send(run, target)).status, 409);
+    assert.deepEqual(calls, []);
+    assert.equal(judged, 0);
+  }
+  response = { scope: undefined };
+  process.env.RF_EXECPOLICY_MODE = 'observe';
+  saveLogin(owner, { ...login(), generation: crypto.randomUUID() }, entra.refresh(owner));
+  assert.equal((await send(run, '/v1.0/me/sendMail')).status, 202);
+  assert.deepEqual(methods(), ['POST']);
 });
 
 test('unsupported path aliases, queries, bodies and routing headers do not reach a lookup or fallback judge', async () => {
