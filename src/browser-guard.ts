@@ -1,11 +1,11 @@
 import { createHmac } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildRunAuthorityAndTask, recordStage2Cost, resolveLiveExecPolicyDecider } from './connections.ts';
-import { evidence, loadExecPolicyConfig, stage1, type AuthorityContext, type Decide } from './execpolicy.ts';
+import { evidence, includesApproval, loadExecPolicyConfig, stage1, type Decide, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, REDACT_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
 import { guardMode, knownRead, type GuardMode, type GuardProjection } from './guard-policy.ts';
 import { logIndex } from './messages.ts';
-import { parseJsonSafe, scrubFreeTextSecrets } from './redact.ts';
+import { parseJsonSafe, sanitizeUrl, scrubFreeTextSecretsDetailed } from './redact.ts';
 import type { Authority } from './series.ts';
 import { logHeadSeq, type Entry, type Instance } from './store.ts';
 import { key } from './system.ts';
@@ -51,19 +51,28 @@ function project(site: string, r: GuardProjection): { req: SafeRequestProjection
   if (r?.descV !== DESC_V || r.redactV !== REDACT_V || r.extractorV !== EXTRACTOR_V || r.surface !== 'browser' ||
       r.kind !== 'http' || r.live || !r.target || !('site' in r.target) || r.target.site !== site ||
       (r.scheme !== 'https' && r.scheme !== 'http') || !Number.isSafeInteger(r.seq) || r.seq < 1 ||
-      !r.bodyComplete || !r.decodeComplete || r.reqOmitted || r.reqTrunc || r.dupKeys ||
+      r.bodyComplete !== true || r.decodeComplete !== true || r.reqOmitted || r.reqTrunc || r.dupKeys || r.logoutNav ||
+      !['wire', 'x-http-method', 'x-http-method-override', 'x-method-override'].includes(r.methodSource) ||
+      (r.methodSource === 'wire' && r.method !== r.effectiveMethod) ||
       r.hdrConflict || r.overrideInvalid || r.overrideDowngrade || !/^[A-Z]{3,16}$/.test(r.method) || !/^[A-Z]{3,16}$/.test(r.effectiveMethod) ||
       typeof r.isWrite !== 'boolean' || !Number.isSafeInteger(r.prefixBytes) || r.prefixBytes < 0 ||
       (r.declaredBytes !== undefined && r.declaredBytes !== r.prefixBytes) ||
       (!r.isWrite && (!SAFE_METHODS.has(r.method) || r.method !== r.effectiveMethod || r.methodSource !== 'wire' || r.hdr || r.prefixBytes)) ||
-      r.completeness?.transport !== 'complete' || !['complete', 'none'].includes(r.completeness.decode) ||
-      (r.isWrite && r.completeness.extract !== 'complete') || !Array.isArray(r.actions) ||
+      r.completeness?.transport !== 'complete' || r.completeness.decode !== (r.prefixBytes ? 'complete' : 'none') ||
+      r.completeness.extract !== (r.isWrite ? 'complete' : 'none') || !Array.isArray(r.actions) || r.actions.length !== Number(r.isWrite) ||
       r.actions.some(a => a?.coverage !== 'complete' || a.family !== 'rest' || a.op !== `rest:${r.effectiveMethod}`)) return;
+  // A templated query can conceal the operation itself. Even a nominal GET may
+  // have an effect. Do not let a classifier fill in a missing amount, target or verb.
   if (typeof r.authority !== 'string' || !r.authority || typeof r.path !== 'string' || !r.path.startsWith('/') ||
-      typeof r.url !== 'string' || r.url.split('?')[0] !== `${r.scheme}://${r.authority}${r.path}` ||
-      r.url.includes('…') || (r.reqType !== undefined && typeof r.reqType !== 'string')) return;
+      r.url !== `${r.scheme}://${r.authority}${r.path}` || /[?#…]|\[redacted/i.test(r.url) ||
+      sanitizeUrl(r.url).url !== r.url || (r.reqType !== undefined && (typeof r.reqType !== 'string' ||
+        !/^(?:application\/(?:json|x-www-form-urlencoded)|text\/plain)(?:;\s*charset=utf-8)?$/i.test(r.reqType)))) return;
   const preview = r.bodyPreview;
-  if (r.prefixBytes && (typeof preview !== 'string' || !preview || Buffer.byteLength(preview) > 2048 || preview.includes('…'))) return;
+  if (r.prefixBytes) {
+    if (typeof preview !== 'string' || !preview || Buffer.byteLength(preview) > 2048 || /…|\[redacted/i.test(preview)) return;
+    const scrubbed = scrubFreeTextSecretsDetailed(preview);
+    if (scrubbed.redactedUnquotedSpan || scrubbed.text !== preview) return;
+  } else if (preview !== undefined) return;
   const { descV, redactV, extractorV, seq, scheme, authority, path, url, method, effectiveMethod, methodSource, isWrite,
     reqType, declaredBytes, prefixBytes, bodyComplete, decodeComplete } = r;
   const { transport, decode, extract } = r.completeness;
@@ -74,29 +83,30 @@ function project(site: string, r: GuardProjection): { req: SafeRequestProjection
       bodyComplete, decodeComplete, completeness: { transport, decode, extract },
       actions: r.actions.map(({ family, op, coverage }) => ({ family, op, coverage, resource: path })),
     },
-    ...(prefixBytes && { bodyPreview: scrubFreeTextSecrets(preview!) }),
+    ...(prefixBytes && { bodyPreview: preview }),
   };
 }
 
 // The model may help identify a change. It cannot manufacture a human decision. A
 // repeated *visible* change under the same authority needs reconciliation, not an
 // implicit retry. These keys can refuse a replay; they must never grant permission.
-function claimOf(s: Session, lease: Authority, a: AuthorityContext, req: SafeRequestProjection, preview?: string) {
+function claimOf(s: Session, req: SafeRequestProjection, preview?: string) {
+  // Not keyed by the list of live permissions. An unrelated edit (or session,
+  // owner, login alias or verdict change) must not turn a retry into a first try.
   return createHmac('sha256', key('session.key')).update('browser-change-v1\0').update(JSON.stringify([
-    s.inst.id, lease.epoch, s.catalogId, s.site, a.signedProposals.map(p => p.seq), a.repeatApprovals?.map(r => [r.id, r.at]),
-    req.effectiveMethod, req.url, req.reqType, preview,
+    s.inst.id, s.catalogId, req.effectiveMethod, req.url, preview,
   ])).digest('hex');
 }
-const claimIndexes = new WeakMap<readonly Entry[], { count: number; keys: Set<string> }>();
+const claimIndexes = new WeakMap<readonly Entry[], { count: number; keys: Map<string, number> }>();
 function claimed(log: readonly Entry[], claim: string) {
   const entries = logIndex(log).byOp.get('browser-guard') ?? [];
   let index = claimIndexes.get(log);
-  if (!index || index.count > entries.length) claimIndexes.set(log, index = { count: 0, keys: new Set() });
+  if (!index || index.count > entries.length) claimIndexes.set(log, index = { count: 0, keys: new Map() });
   for (; index.count < entries.length; index.count++) {
     const entry = entries[index.count];
-    if (entry.by === 'server' && typeof entry.claim === 'string') index.keys.add(entry.claim);
+    if (entry.by === 'server' && typeof entry.claim === 'string') index.keys.set(entry.claim, entry.seq);
   }
-  return index.keys.has(claim);
+  return index.keys.get(claim);
 }
 
 // A separate, bounded live pool: queued retrospective audits cannot consume its slots.
@@ -150,7 +160,7 @@ export function startGuard(s: Session): () => void {
     const ms = () => Math.round(performance.now() - start);
     const seq = logHeadSeq(inst.log);
     let atModel: number | undefined, facts: ReturnType<typeof evidence> | undefined;
-    const answer = (action: Action, reason: string, claim?: string) => {
+    const answer = (action: Action, reason: string, check?: () => boolean, claim?: string, approval?: Verdict['approval']) => {
       if (life.aborted || inst.hole) return;
       // The browser's HTTP record, not this attempt, is the source of dispatch status.
       // Claim before answering: a lost reply or crash must not cause a second submission.
@@ -158,11 +168,13 @@ export function startGuard(s: Session): () => void {
         const record = inst.append('server', 'browser-guard', {
           run, site, sessionId: s.sessionId, decisionId: id, atSeq: seq, mode, action, reason,
           elapsedMs: ms(), ...(atModel !== undefined && { queuedMs: atModel }), ...(facts && { evidence: facts }),
-          ...(claim && { claim }),
+          ...(claim && { claim }), ...(approval !== undefined && { approval }),
         }, { sync: Boolean(claim) });
         if (!record.seq) return;
       }
-      if (late() || !current()) return;
+      // A durable append can take us past a rule expiry. Recheck at the last
+      // possible point, including after synchronous log notifications.
+      if (late() || !current() || (check && !check()) || late()) return;
       return exchange(endpoint, signal, { id, action });
     };
     if (!current()) return;
@@ -171,7 +183,10 @@ export function startGuard(s: Session): () => void {
     const { req, bodyPreview } = visible;
     const first = stage1(req, { mode, decisionId: id });
     if (first.action === 'deny') return answer('deny', first.ruleId);
-    if (first.action === 'allow' && knownRead(catalogId, request)) return answer('allow', 'known_read');
+    const key = claimOf(s, req, bodyPreview);
+    if (first.action === 'allow' && knownRead(catalogId, request)) {
+      return claimed(inst.log, key) ? answer('deny', 'check_previous_attempt') : answer('allow', 'known_read');
+    }
     if (calls >= MAX_CALLS) return answer('deny', 'session_limit');
     const cfg = loadExecPolicyConfig();
     const decide = s.decide ?? resolveLiveExecPolicyDecider();
@@ -190,7 +205,7 @@ export function startGuard(s: Session): () => void {
       if (calls >= MAX_CALLS) return answer('deny', 'session_limit');
       calls++;
       atModel = ms();
-      result = await decide({ authority, task: before.task, ...visible, beforeDispatch: true, decisionId: id,
+      result = await decide({ authority, task: before.task, ...visible, beforeDispatch: true, decisionId: id, stillCurrent: valid,
         ruleId: 'browser_pending', stage1Action: 'escalate' }, signal);
     } catch {
       return answer('deny', late() ? 'timeout' : 'unavailable');
@@ -201,12 +216,19 @@ export function startGuard(s: Session): () => void {
     if (late()) return answer('deny', 'timeout');
     if (result.action !== 'allow') return answer('deny', 'not_allowed');
     if (!valid()) return answer('deny', 'stale');
-    if (result.effect === 'read') return answer('allow', 'read');
+    const previous = claimed(inst.log, key);
+    if (result.effect === 'read') {
+      if (previous) return answer('deny', 'check_previous_attempt');
+      if (result.approval !== undefined) return answer('deny', 'conflicting_effect');
+      return answer('allow', 'read', valid);
+    }
     if (result.effect !== 'change') return answer('deny', 'unknown_effect');
-    if (!authority.signedProposals.length && !authority.repeatApprovals?.length) return answer('deny', 'no_approval');
-    const claim = claimOf(s, lease, authority, req, bodyPreview);
-    if (claimed(inst.log, claim)) return answer('deny', 'check_previous_attempt');
-    return answer('allow', 'change', mode === 'enforce' ? claim : undefined);
+    if (!includesApproval(authority, result.approval)) return answer('deny', 'no_approval');
+    // Only an identified new one-off sign-off *after* the recorded attempt
+    // can authorize an identical change again. Repeat-rule edits cannot.
+    if (previous && (typeof result.approval !== 'number' || result.approval <= previous))
+      return answer('deny', 'check_previous_attempt');
+    return answer('allow', 'change', valid, mode === 'enforce' ? key : undefined, result.approval);
   }
 
   async function runPoll() {

@@ -60,11 +60,11 @@ function projection(body = 'action=save&row=1', path = '/form'): GuardProjection
 const polls = new Map<string, ServerResponse>();
 const answers = new Map<string, string>();
 const seenModel: any[] = [];
-let classification: unknown;
+let classification: unknown, basis: unknown;
 const service = createServer(async (req, res) => {
   if (req.url === '/api/v1/systemone') {
     seenModel.push(JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString()));
-    return void res.end(JSON.stringify({ usage: { cost: 0 }, answers: { effect: classification,
+    return void res.end(JSON.stringify({ usage: { cost: 0 }, answers: { effect: classification, basis,
       verdict: { type: 'choice', choice: 'allow', probabilities: { allow: 0.96, deny: 0.04 }, confidence: 0.91 } } }));
   }
   const match = /^\/sessions\/([a-f0-9]+)\/guard$/.exec(req.url!);
@@ -113,7 +113,7 @@ function session(inst: Instance, decide: Decide, mode: GuardMode = 'enforce') {
     return ids.map(id => answers.get(id));
   } };
 }
-const change: Decide = async () => ({ action: 'allow', effect: 'change', reason: 'allow' });
+const change: Decide = async q => ({ action: 'allow', effect: 'change', reason: 'allow', approval: q.authority?.signedProposals[0]?.seq });
 
 test('a clear read can pass; a change needs an actual approval, and unknown or missing facts never pass', async t => {
   const inst = period(false), seen: DecideInput[] = [];
@@ -144,6 +144,39 @@ test('only one concurrent claim; no retry even across browser sessions; another 
   assert.deepEqual(await other.check(projection(), projection('action=save&row=2')), ['deny', 'allow']);
   assert.equal(inst.log.filter(e => e.claim).length, 2);
   assert.ok(!JSON.stringify(inst.log).includes('action=save'));
+});
+
+test('hidden facts, an unbound allow and a nonexistent approval are not authority', async t => {
+  const inst = period();
+  let calls = 0;
+  const s = session(inst, async () => ({ action: 'allow', effect: 'change', reason: 'unbound', approval: calls++ ? 999 : undefined }));
+  t.after(s.stop);
+  assert.deepEqual(await s.check(
+    { ...projection(), url: 'https://bank.test/form?action=<str>&row=<num>' }, projection('action=[REDACTED]'),
+    { ...projection('', '/open'), logoutNav: true }, { ...projection(), reqType: 'application/json; private=raw' },
+    { ...projection(), reqOmitted: 'live' }, projection(), projection()), Array(7).fill('deny'));
+  assert.equal(calls, 2, 'missing facts stay local');
+  assert.equal(inst.log.filter(e => e.claim).length, 0);
+});
+
+test('a prior attempt stays fenced across unrelated approvals and even a different read verdict', async t => {
+  const inst = period();
+  const first = inst.log.at(-1)!.seq;
+  let vote: number | undefined = first;
+  const s = session(inst, async () => ({ action: 'allow', effect: vote ? 'change' : 'read', reason: 'case', approval: vote }));
+  t.after(s.stop);
+  const add = (text: string) => {
+    const ask = inst.append('agent', 'comment', { ask: 'proposal', text, run: 1, authorityOwner: owner, authorityEpoch: authority(inst).epoch });
+    return inst.append(owner, 'signoff', { on: ask.seq, approved: true }).seq;
+  };
+  assert.deepEqual(await s.check(projection()), ['allow']);
+  add('Save an unrelated draft.');
+  assert.deepEqual(await s.check(projection()), ['deny']);
+  vote = undefined;
+  assert.deepEqual(await s.check(projection()), ['deny']);
+  vote = add('Checked the site. Save the same row again.');
+  assert.deepEqual(await s.check(projection(), projection()), ['allow', 'deny']);
+  assert.deepEqual(inst.log.filter(e => e.claim).map(e => e.approval), [first, vote]);
 });
 
 test('a newer owner instruction invalidates an outstanding allow, regardless of the model', async t => {
@@ -190,7 +223,7 @@ test('only a live guard receives the exact repeat terms; Stop and an oversized c
     assert.deepEqual(q.authority?.repeatApprovals, [active.rules[0].rule]);
     assert.equal(Object.hasOwn(q, 'repeatRevision'), false);
     if (consulted === 2) repeatSettings('s', me, { op: 'stop', revision: active.revision, id: active.rules[0].rule.id });
-    return { action: 'allow', effect: 'change', reason: 'fits' };
+    return { action: 'allow', effect: 'change', reason: 'fits', approval: active.rules[0].rule.id };
   });
   t.after(s.stop);
   assert.deepEqual(await s.check(projection()), ['allow']);
@@ -210,13 +243,18 @@ test('one ZDR call classifies the effect and checks permission; missing and unce
   const decide = createDecider({ model: DEFAULT_DECIDE_MODEL, deadlineMs: 2000, maxInFlight: 2 }, { baseUrl: () => base, apiKey: () => 'test-key' });
   const inst = period(), s = session(inst, decide, 'observe');
   t.after(s.stop);
-  for (const [effect, action] of [[undefined, 'deny'], [{ type: 'choice', choice: 'read', probabilities: { read: 0.6 } }, 'deny'],
-    [{ type: 'choice', choice: 'change', probabilities: { change: 0.97 } }, 'allow']] as const) {
+  const approved = { type: 'choice', choice: 'p0', probabilities: { p0: 0.97, none: 0.03 }, confidence: 0.97 };
+  const changes = { type: 'choice', choice: 'change', probabilities: { change: 0.97, read: 0.02, unclear: 0.01 }, confidence: 0.97 };
+  for (const [effect, selected, action] of [[undefined, approved, 'deny'],
+    [{ type: 'choice', choice: 'read', probabilities: { read: 0.6, unclear: 0.4 }, confidence: 0.6 }, approved, 'deny'],
+    [changes, undefined, 'deny'], [changes, { ...approved, choice: 'unlisted' }, 'deny'], [changes, approved, 'allow']] as const) {
     classification = effect;
+    basis = selected;
     assert.deepEqual(await s.check(Object.assign(projection(), { unusedHeader: 'should-not-be-forwarded' })), [action]);
   }
-  assert.equal(seenModel.length, 3);
-  assert.deepEqual(Object.keys(seenModel[0].questions), ['verdict', 'effect']);
+  assert.equal(seenModel.length, 5);
+  assert.deepEqual(Object.keys(seenModel[0].questions), ['verdict', 'effect', 'basis']);
+  assert.deepEqual(Object.keys(seenModel[0].questions.basis.criteria), ['none', 'p0']);
   assert.deepEqual(seenModel[0].provider, { data_collection: 'deny', zdr: true });
   assert.equal(seenModel[0].state.req.bodyPreview, 'action=save&row=1');
   assert.ok(!JSON.stringify(seenModel).includes('should-not-be-forwarded'));

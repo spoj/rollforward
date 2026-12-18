@@ -22,6 +22,8 @@ export type Verdict = {
   estimated?: true
   shotSeq?: number
   effect?: 'read' | 'change' | 'unclear'
+  // Only server-resolved references, never arbitrary provider identifiers or text.
+  approval?: number | string
 }
 export type SignedProposal = {
   on: number
@@ -47,6 +49,10 @@ export type AuthorityContext = {
   incomplete?: true
 }
 export const MAX_AUTHORITY_JSON_BYTES = 8 * 1024
+export function includesApproval(a: AuthorityContext, ref: Verdict['approval']): ref is string | number {
+  return typeof ref === 'number' ? a.signedProposals.some(p => p.seq === ref)
+    : typeof ref === 'string' && !!a.repeatApprovals?.some(r => r.id === ref)
+}
 // Counts only; do not copy any authority contents into audit data.
 export function evidence(a: AuthorityContext) {
   return {
@@ -92,6 +98,8 @@ export type DecideInput = {
   window?: BrowserWindowContext
   images?: DecideImage[]
   beforeDispatch?: true
+  // Recheck before a retry can export the same evidence again. Not part of state.
+  stillCurrent?: () => boolean
   graphDraftSend?: import('./connections/graph-draft-send.ts').GraphDraftSendFacts
 }
 export type Decide = (q: DecideInput, signal: AbortSignal) => Promise<Verdict>
