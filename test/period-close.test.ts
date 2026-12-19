@@ -82,6 +82,11 @@ test('period-close is explicit and owner-only; new closes end instance schedules
     const { id: defaultPeriod } = await newPeriod(sid, 'Default');
     const defaultWake = await schedule(defaultPeriod, { days: ['mon'], paused: true });
     const defaultOne = await schedule(defaultPeriod);
+    const defaultRequest = await schedule(defaultPeriod, { days: ['tue'], paused: true, text: 'Future rollover request' }, admin);
+    const defaultPreview = await json(call('GET', closePath(defaultPeriod)));
+    const futureRollover = defaultPreview.schedules.find(k => k.id === defaultRequest.id);
+    assert.deepEqual([futureRollover.requestOnly, futureRollover.from, futureRollover.rollsOver], [true, admin, true]);
+    assert.deepEqual(defaultPreview.requests, [], 'a future wake is not already waiting for approval');
     assert.equal(stored().pending[legacy.id].rollover, true, 'ordinary owners keep the old rule before the grant');
     // Fire the old recurrence without autonomous consent, so it creates a real pending request to start a new period.
     await json(call('PATCH', wakePath(legacy.id), { at: new Date(Date.now() - 1000).toISOString() }));
@@ -95,12 +100,26 @@ test('period-close is explicit and owner-only; new closes end instance schedules
     const paused = await schedule(current, { monthly: { kind: 'last' }, paused: true, text: 'Monthly intake' });
     const seriesWake = await schedule(sid, { days: ['tue'], text: 'Series schedule' });
     const siblingWake = await schedule(sibling, { days: ['tue'], text: 'Sibling schedule' });
+    const future = await schedule(current, { days: ['fri'], paused: true, text: 'Future pilot request' }, admin);
+    const beforeLegacy = await json(call('GET', closePath(current)));
+    assert.equal(beforeLegacy.schedules.find(k => k.id === one.id).requestOnly, undefined);
+    // An old wake without the request flag also cannot run automatically. Change only that flag.
+    await kill();
+    const oldFormat = stored();
+    delete oldFormat.pending[one.id].request;
+    writeFileSync(wakesFile, JSON.stringify(oldFormat));
+    await start();
     const legacyPreview = await json(call('GET', closePath(current)));
+    const legacyRequest = legacyPreview.schedules.find(k => k.id === one.id);
+    assert.deepEqual([legacyRequest.requestOnly, legacyRequest.from, legacyRequest.rollsOver], [true, owner, false]);
+    assert.equal((await call('POST', confirmedPath(current), { scheduleRevision: beforeLegacy.scheduleRevision })).status, 409, 'a change in request-only status invalidates the preview');
     assert.equal(legacyPreview.endSchedules, false);
     assert.equal((await call('POST', closePath(current), { scheduleRevision: legacyPreview.scheduleRevision })).status, 400, 'the old route rejects confirmations even with the pilot off');
     assert.equal((await call('POST', confirmedPath(current))).status, 400, 'the confirmed route always requires a revision');
     assert.equal((await call('GET', confirmedPath(current))).status, 405);
-    assert.equal((await call('GET', closePath(current), undefined, admin)).status, 403);
+    const nonOwnerPreview = await call('GET', closePath(current), undefined, admin);
+    assert.equal(nonOwnerPreview.status, 403);
+    assert.doesNotMatch(await nonOwnerPreview.text(), /Future pilot request/);
     assert.deepEqual((await grant('add'))['period-close'], [owner]);
     assert.ok((await json(call('GET', '/me'))).can.includes('period-close'));
     assert.equal((await json(call('GET', closePath(current)))).endSchedules, false, 'grant without allowlist keeps the default');
@@ -113,6 +132,8 @@ test('period-close is explicit and owner-only; new closes end instance schedules
     await start();
     assert.equal(stored().pending[defaultWake.id].rollover, true, 'interrupted default Close still rolls over after the owner enters the pilot');
     assert.equal(stored().pending[defaultWake.id].paused, true);
+    assert.equal(stored().pending[defaultRequest.id].rollover, true, 'default Close still rolls a request-only recurrence over');
+    assert.equal(stored().pending[defaultRequest.id].request, true, 'rollover does not grant automatic run authority');
     assert.equal(stored().pending[defaultOne.id], undefined);
     assert.equal((await json(call('GET', closePath(adminPeriod), undefined, admin))).endSchedules, false, 'the allowlist does not implicitly grant an admin the pilot');
     assert.equal((await call('POST', closePath(adminPeriod), undefined, admin)).status, 200);
@@ -127,7 +148,9 @@ test('period-close is explicit and owner-only; new closes end instance schedules
     assert.equal((await call('POST', confirmedPath(current), { scheduleRevision: legacyPreview.scheduleRevision }, admin)).status, 403, 'grant does not alter close authority');
     const plan = await json(call('GET', closePath(current)));
     assert.equal(plan.endSchedules, true);
-    assert.deepEqual(new Set(plan.schedules.map(k => k.id)), new Set([one.id, weekly.id, paused.id]));
+    assert.deepEqual(new Set(plan.schedules.map(k => k.id)), new Set([one.id, weekly.id, paused.id, future.id]));
+    const futureEnd = plan.schedules.find(k => k.id === future.id);
+    assert.deepEqual([futureEnd.requestOnly, futureEnd.from, futureEnd.rollsOver], [true, admin, false]);
     assert.equal(plan.schedules.find(k => k.id === paused.id).paused, true);
     assert.equal((await call('POST', closePath(current))).status, 409, 'an old client cannot end a pilot schedule with no preview');
     assert.equal((await call('POST', closePath(current), { scheduleRevision: plan.scheduleRevision })).status, 400, 'the old route cannot apply even the current confirmation');
@@ -187,9 +210,9 @@ test('period-close is explicit and owner-only; new closes end instance schedules
     assert.equal((await detail(current)).doc.status, 'open');
     const fresh = await currentPlan();
     const before = stored(), screen = join(root, 'series', sid, 'content', 'Apr', 'screen.json'), beforeScreen = readFileSync(screen);
-    const ended = new Set([one.id, weekly.id, paused.id, later.id]);
+    const ended = new Set([one.id, weekly.id, paused.id, future.id, later.id]);
     const expected = Object.fromEntries(Object.entries(before.pending).filter(([id]) => !ended.has(id)));
-    assert.deepEqual(new Set(Object.keys(expected)), new Set([legacy.id, adminWake.id, defaultWake.id, unlistedWake.id, seriesWake.id, siblingWake.id]));
+    assert.deepEqual(new Set(Object.keys(expected)), new Set([legacy.id, adminWake.id, defaultWake.id, defaultRequest.id, unlistedWake.id, seriesWake.id, siblingWake.id]));
     assert.equal((await closeWith(fresh)).status, 200);
     assert.deepEqual(stored().pending, expected);
     assert.deepEqual(Object.keys(stored().requests), [oldRequest[0]]);
