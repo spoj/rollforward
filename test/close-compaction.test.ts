@@ -174,6 +174,22 @@ test('startup Git recovery removes a stale staged ref lock and leaves the histor
   assert.equal(git('rev-parse', 'HEAD^'), prior);
 });
 
+test('a refused snapshot left in staging does not prevent another guarded commit before restart', async t => {
+  const { inst } = fixture(t);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: inst.dir, encoding: 'utf8' }).trim();
+  const first = await commit(inst.id, owner, 'First draft');
+  await committed(inst.id);
+  // The refused commit was a child of main; its cleanup failed. The next snapshot is its sibling, not its child.
+  const abandoned = git('-c', 'user.name=Alex', '-c', 'user.email=alex@example.test', 'commit-tree', first + '^{tree}', '-p', first, '-m', 'Abandoned');
+  git('update-ref', 'refs/rf/staged', abandoned);
+  writeFileSync(join(inst.dir, 'working', 'final.csv'), 'finished\n');
+  await inst.close(owner, { deferCompaction: true });
+  assert.equal(git('rev-parse', 'HEAD^'), first);
+  assert.equal(git('show', 'HEAD:working/final.csv'), 'finished');
+  assert.equal(inst.log.at(-1)?.commit, git('rev-parse', 'HEAD'));
+  assert.equal(git('for-each-ref', 'refs/rf/staged'), '');
+});
+
 test('a signalled importer cannot seal an earlier staged snapshot as the current Close', async t => {
   const { inst } = fixture(t);
   const report = join(inst.dir, 'working', 'report.csv');
