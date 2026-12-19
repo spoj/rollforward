@@ -391,6 +391,8 @@ test("the proxy refuses, with a plain 403 and why, what isn't ticked: the runner
   for (const out of ['/drives/b!d1/recent()', "/drives/b!d1/search(q='pay')", '/me/drive/sharedWithMe()', '/drives/b!d1/following', '/sites/host,site1,web1/drive/recent()', "/sites/host,site1,web1/drives/b!d1/search(q='pay')", '/sites/host,site1,web1/Drive/recent()', "/sites/host,site1,web1/Drives/b!d1/search(q='pay')"]) await refused(out, /lists other drives' items too/);
   for (const out of ['/sites/host,site1,web1/lists/l1/drive/sharedWithMe()', '/sites/host,site1,web1/lists/l1/Drive/recent()']) await refused(out, /read a library's files through \/drives\/ID/);
   for (const out of ['/sites/host,site1,web1/Drives/b!own/items/secret/content', '/sites/host,site1,web1/drives/b!own']) await refused(out, /is in no folder, file or SharePoint site ticked/);
+  await refused('/sites/host,site1,web1/Drives/b!own/items/otp/832417', /\[REDACTED\] is in no folder/);
+  assert.doesNotMatch(JSON.stringify(calls().at(-1)), /832417/);
   assert.equal((await via('PUT', `${G}/sites/host,site1,web1/Drives/b!own/items/secret/content`, { body: 'x' })).status, 403);
   for (const out of ["/sites/host,site1,web1/drives('b!own')", `${share('https://share.test/reports')}/items('y2025')/children`]) await refused(out, /name resources as \/drives\/ID/);
   await refused(`/Users/${AP}/Messages`, /m365:mail:ap@demo.test is outside this run's selected series credentials/);

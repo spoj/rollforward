@@ -373,5 +373,5 @@ test('serialized guard evidence withholds credential routes but keeps ordinary r
     assert.equal(result, field === 'ordinary' || field.includes('title') ? 'allow' : 'deny', field);
   }
   assert.equal(seenModel.length - initialCalls, 3);
-  assert.deepEqual(seenModel.at(-1).state.authority.ownerInstructions, [`Use (${reference}).`]);
+  assert.deepEqual(seenModel.at(-1).state.authority.ownerInstructions, [{ seq: 3, text: `Use (${reference}).` }]);
 });
