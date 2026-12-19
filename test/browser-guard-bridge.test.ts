@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -35,6 +36,8 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     { n: 1, rec: 'http', method: 'POST', url: 'https://erp.example.test/save', status: 0, dispatch: 'unknown' },
     { n: 2, rec: 'http_end', ref: 1, status: 200, dispatch: 'dispatched', guard: { mode: 'enforce', result: 'manual', ms: 0 } },
   ];
+  let httpRows: unknown[] = log, cdpRows: unknown[] = [];
+  const cdpDrains: number[] = [];
   const remotes = new Set<string>(), stopped: string[] = [], opened: { id: string; path: string; body: any }[] = [], deleted: string[] = [];
   const polls = new Map<string, Parameters<Guard['startGuard']>[0]>();
   let rejectV5 = false, echo: 'missing' | 'wrong' | undefined, startFails = false, sealFails = false;
@@ -56,7 +59,7 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
       opened.push({ id, path: pathname, body });
       if (pathname === '/v5/sessions' && rejectV5) return send(404, { error: remoteSecret });
       remotes.add(id);
-      return send(201, { id, ...(body.guard && echo !== 'missing' && { guard: echo === 'wrong' ? { v: 1, mode: 'observe', state: remoteSecret } : body.guard }) });
+      return send(201, { id, ...(cdpRows.length && { cdpLog: `/sessions/${id}/cdp-log` }), ...(body.guard && echo !== 'missing' && { guard: echo === 'wrong' ? { v: 1, mode: 'observe', state: remoteSecret } : body.guard }) });
     }
     if (!remotes.has(id)) return send(404, { error: 'no such session' });
     if (what === 'guard' && action === 'start') {
@@ -67,15 +70,16 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     if (what === 'seal') {
       sealSeen.resolve(id);
       await sealGate?.promise;
-      return sealFails ? send(502, { error: remoteSecret }) : send(200, { sealed: true, state: cookie(remoteSecret), logCursor: log.length, cdpCursor: 0, shotCursor: 0 });
+      return sealFails ? send(502, { error: remoteSecret }) : send(200, { sealed: true, state: cookie(remoteSecret), logCursor: httpRows.length, cdpCursor: cdpRows.length, shotCursor: 0 });
     }
     const params = new URL(req.url!, 'http://private.test').searchParams;
     if (what === 'shots') return send(200, { items: [], nextSeq: 0 });
-    if (what === 'log') {
-      const after = Number(params.get('after'));
-      drains.push(after);
-      if (malformedPage) return send(200, { entries: [{ method: 'POST' }], nextCursor: log.length });
-      return drainFails ? send(502, { error: remoteSecret }) : send(200, { entries: log.slice(after), nextCursor: log.length });
+    if (what === 'log' || what === 'cdp-log') {
+      const after = Number(params.get('after')), rows = what === 'log' ? httpRows : cdpRows;
+      (what === 'log' ? drains : cdpDrains).push(after);
+      if (malformedPage) return send(200, { entries: [{ method: 'POST' }], nextCursor: rows.length });
+      const entries = rows.slice(after, after + 500), nextCursor = after + entries.length;
+      return drainFails ? send(502, { error: remoteSecret }) : send(200, { entries, nextCursor, hasMore: nextCursor < rows.length });
     }
     if (req.method === 'DELETE' && pathname === `/sessions/${id}`) {
       deletes.push(req.url!);
@@ -128,7 +132,9 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     remotes.clear();
     opened.length = deleted.length = stopped.length = 0;
     rejectV5 = startFails = sealFails = drainFails = malformedPage = false;
-    drains.length = deletes.length = 0;
+    httpRows = log;
+    cdpRows = [];
+    drains.length = cdpDrains.length = deletes.length = 0;
     echo = undefined;
     startSeen = Promise.withResolvers();
     sealSeen = Promise.withResolvers();
@@ -482,6 +488,98 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     assert.equal(audit.manifest.finalCursors.log, log.length);
     assert.equal(audit.manifest.gaps.ackGap, undefined);
     assert.equal(audit.integrity.ok, true);
+  });
+
+  const numbered = [
+    { n: 1, method: 'GET', status: 200, url: 'https://erp.example.test/view' },
+    { n: 2, method: 'POST', status: 200, url: 'https://erp.example.test/manual-save', guard: { mode: 'enforce', result: 'manual' }, dispatch: 'dispatched' },
+    { n: 3, method: 'POST', status: 200, url: 'https://erp.example.test/autosave' },
+    { n: 4, rec: '_summary' },
+  ];
+  const lines = (rows: unknown[]) => rows.map(row => JSON.stringify(row) + '\n').join('');
+
+  for (const row of [1, 2]) test(`a short local write in row ${row} rolls back the whole guarded batch before the next live poll`, OPTIONS, async () => {
+    const b = running(), id = (await b.browser(site))!;
+    b.bySite.get(site)!.hasShots = true;
+    const spool = join(rfDir(), 'browser-spool', id, 'http.jsonl');
+    httpRows = numbered.slice(0, 1);
+    await b.shoot();
+    b.beginManual(site, owner, id, new PassThrough(), () => true, () => {}).onStatus(101);
+    httpRows = numbered.slice(0, 3);
+    const append = fs.appendFileSync;
+    fs.appendFileSync = ((path, data, opts) => {
+      if (!String(data).includes('/manual-save')) return append(path, data, opts);
+      const start = row === 1 ? 0 : String(data).indexOf('\n') + 1;
+      append(path, String(data).slice(0, start + 3), opts);
+      throw Object.assign(new Error('short append'), { code: 'ENOSPC' });
+    }) as typeof fs.appendFileSync;
+    syncBuiltinESMExports();
+    try { await assert.rejects(b.shoot(), /short append/); }
+    finally { fs.appendFileSync = append; syncBuiltinESMExports(); }
+    const rolledBack = readFileSync(spool, 'utf8');
+    await b.shoot();
+    httpRows = numbered;
+    await b.close(site);
+    assert.deepEqual(drains, [0, 1, 1, 3]);
+    const audit = readBrowserAudit(b.inst, id);
+    assert.deepEqual(audit.http, numbered.slice(0, 3));
+    assert.equal(rolledBack, lines(numbered.slice(0, 1)));
+    assert.equal(audit.manifest.gaps.spoolAnomalies, undefined);
+    assert.deepEqual(b.inst.log.filter(e => e.sessionId === id && !e.action).map(e => [e.requests, e.writes]), [[3, 2]]);
+    assert.deepEqual(deletes, [`/sessions/${id}?sealed=1`]);
+  });
+
+  for (const gone of [false, true]) test(`guarded startup resumes HTTP and CDP from the first hole; remote ${gone ? 'expires during repair' : 'repairs missing rows'}`, OPTIONS, async () => {
+    httpRows = numbered;
+    cdpRows = [1, 2, 3].map(n => ({ n, method: 'Page.navigate' }));
+    const b = running(), id = (await b.browser(site))!;
+    const dir = join(rfDir(), 'browser-spool', id);
+    mkdirSync(dir, { recursive: true });
+    // A pre-fix torn row glued to its retry, followed by valid higher numbers and a torn tail.
+    writeFileSync(join(dir, 'http.jsonl'), lines([numbered[0]]) + '{"n' + lines(numbered.slice(1)) + '{"');
+    writeFileSync(join(dir, 'cdp.jsonl'), lines([cdpRows[0], cdpRows[2]]));
+    const inst = reload(b);
+    drainFails = gone;
+    const attempt = await reap();
+    await attempt.closed;
+    assert.deepEqual(drains, [1]);
+    if (gone) {
+      assert.equal(attempt.failed(), true);
+      assert.deepEqual(deletes, []);
+      assert.equal(readJson<any>('browsers.json', {})[id]?.phase, 'sealed');
+      remotes.delete(id);
+      await (await reap()).closed;
+    } else {
+      assert.deepEqual(cdpDrains, [1]);
+      assert.deepEqual(deletes, [`/sessions/${id}?sealed=1`]);
+    }
+    const audit = readBrowserAudit(inst, id);
+    assert.equal(audit.integrity.ok, true);
+    assert.deepEqual(audit.http, gone ? [numbered[0], numbered[2]] : numbered.slice(0, 3));
+    assert.deepEqual(audit.cdp, gone ? [cdpRows[0], cdpRows[2]] : cdpRows);
+    assert.equal(audit.manifest.gaps.ackGap, gone ? 'remote_gone_before_drain' : undefined);
+    assert.equal(inst.log.filter(e => e.action === 'audit-gap').length, gone ? 1 : 0);
+    assert.deepEqual(inst.log.filter(e => e.sessionId === id && !e.action).map(e => [e.requests, e.writes]), gone ? [[2, 1]] : [[3, 2]]);
+  });
+
+  test('a torn guarded tail resumes over many pages without rescanning the growing spool per page', OPTIONS, async t => {
+    httpRows = Array.from({ length: 4_000 }, (_, i) => ({ n: i + 1, method: 'GET', status: 200 }));
+    const b = running(), id = (await b.browser(site))!;
+    const dir = join(rfDir(), 'browser-spool', id), spool = join(dir, 'http.jsonl');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(spool, lines(httpRows.slice(0, 1_000)) + '{"n":1001');
+    const inst = reload(b);
+    const read = t.mock.method(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    try { await (await reap()).closed; }
+    finally { read.mock.restore(); syncBuiltinESMExports(); }
+    assert.deepEqual(drains, [1000, 1500, 2000, 2500, 3000, 3500]);
+    const reads = read.mock.calls.filter(call => call.arguments[0] === spool).length;
+    assert.ok(reads > 0 && reads <= 2, `expected only load and publication, got ${reads} reads`);
+    const audit = readBrowserAudit(inst, id);
+    assert.equal(audit.httpTotal, httpRows.length);
+    assert.equal(audit.manifest.gaps.spoolAnomalies, undefined);
+    assert.deepEqual(deleted, [id]);
   });
 
   test('remote loss before seal retains local evidence with an explicit audit gap and check-before-retry warning', OPTIONS, async () => {
