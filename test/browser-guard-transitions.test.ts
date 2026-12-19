@@ -19,6 +19,8 @@ const owner = 'owner@demo.test', catalog = 'portal', site = 'vendor', alias = 'v
 const selected = [site, alias];
 const opens: { id: string; path: string }[] = [], remotes = new Set<string>();
 let root = '', serial = 0, pollStatus = 200;
+let firstCreate: 'lost' | 'refused' | 'bad-echo' | undefined;
+let refuseDelete = false;
 let createSeen: PromiseWithResolvers<string>, startSeen: PromiseWithResolvers<string>, pollSeen: PromiseWithResolvers<string>;
 let upstreamClosed: PromiseWithResolvers<void>, capsSeen: PromiseWithResolvers<void>;
 let capsGate: PromiseWithResolvers<void> | undefined;
@@ -36,14 +38,19 @@ const service = createServer(async (req, res) => {
     await capsGate?.promise;
     return send(200, { version: 'test', auditV2: 2, ceiling: true, seal: true, activity: true, sessionsV4: true, guardV1: true });
   }
-  if (pathname === '/sessions') return send(200, [...remotes].map(id => ({ id })));
+  if (pathname === '/sessions') return send(200, firstCreate === 'bad-echo' ? [] : [...remotes].map(id => ({ id })));
   if (req.method === 'POST' && (pathname === '/v4/sessions' || pathname === '/v5/sessions')) {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
     const id = `test-${++serial}`;
     opens.push({ id, path: pathname });
     remotes.add(id);
     createSeen.resolve(id);
-    if (opens.length === 1) await createGate?.promise;
+    if (opens.length === 1) {
+      await createGate?.promise;
+      if (firstCreate === 'lost') { remotes.delete(id); return res.destroy(); }
+      if (firstCreate === 'refused') { remotes.delete(id); return send(503, { error: 'private service detail' }); }
+      if (firstCreate === 'bad-echo') return send(201, { id });
+    }
     return send(201, { id, ...(body.guard && { guard: body.guard }) });
   }
   if (!remotes.has(id)) return send(404, {});
@@ -62,6 +69,7 @@ const service = createServer(async (req, res) => {
     return send(200, { sealed: true, state: null, logCursor: 0, cdpCursor: 0, shotCursor: 0 });
   }
   if (req.method === 'DELETE') {
+    if (refuseDelete) return send(503, {});
     remotes.delete(id);
     return send(200, { deleted: true });
   }
@@ -105,6 +113,8 @@ beforeEach(() => {
   grantPilot(false);
   opens.length = 0;
   pollStatus = 200;
+  firstCreate = undefined;
+  refuseDelete = false;
   createSeen = Promise.withResolvers();
   startSeen = Promise.withResolvers();
   pollSeen = Promise.withResolvers();
@@ -208,6 +218,57 @@ test('a transient pilot grant while v4 create is pending fences the reply and pi
   await waitFor(() => !remotes.has(id));
   await assert.rejects(b.browser(alias), /protect/);
   assert.deepEqual(opens.map(o => o.path), ['/v4/sessions']);
+});
+
+test('a lost v4 create across enrollment is not cleared by an empty list and requires reconciliation', opts, async () => {
+  const b = running();
+  firstCreate = 'lost';
+  createGate = Promise.withResolvers();
+  const opening = assert.rejects(b.browser(site));
+  await createSeen.promise;
+  grantPilot(true);
+  createGate.resolve();
+  await opening;
+  await (await reap({ skipLive: true })).closed;
+  for (const name of selected) await assert.rejects(b.browser(name), /end this run.*check the website/i);
+  assert.equal(opens.length, 1);
+});
+
+test('a guarded create refusal before navigation does not strand a changed enrollment', opts, async () => {
+  grantPilot(true);
+  const b = running();
+  firstCreate = 'refused';
+  createGate = Promise.withResolvers();
+  const opening = assert.rejects(b.browser(site), err => err instanceof Error && !err.message.includes('private service detail'));
+  await createSeen.promise;
+  enroll('enforce');
+  grantPilot(true);
+  createGate.resolve();
+  await opening;
+  assert.ok(await b.browser(alias));
+  assert.deepEqual(opens.map(o => o.path), ['/v5/sessions', '/v5/sessions']);
+});
+
+test('a changed enrollment can reopen only after confirming cleanup of a rejected guard echo', opts, async () => {
+  grantPilot(true);
+  const b = running();
+  firstCreate = 'bad-echo';
+  createGate = Promise.withResolvers();
+  const opening = assert.rejects(b.browser(site), /guard/);
+  const id = await createSeen.promise;
+  enroll('enforce');
+  grantPilot(true);
+  refuseDelete = true;
+  createGate.resolve();
+  try {
+    await opening;
+    assert.equal(remotes.has(id), true);
+    await assert.rejects(b.browser(alias), /still closing/);
+  } finally { refuseDelete = false; }
+  await (await reap({ skipLive: true })).closed;
+  assert.equal(remotes.has(id), false, 'retry the known id even when the listing omits it');
+  assert.ok(await b.browser(alias));
+  assert.deepEqual(opens.map(o => o.path), ['/v5/sessions', '/v5/sessions']);
 });
 
 test('removing eligibility after a guarded open cannot downgrade another handle of the same catalog', opts, async () => {
