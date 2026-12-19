@@ -599,6 +599,26 @@ for (const trial of [false, true]) test(`the ${trial ? 'draft' : 'ordinary'} jud
   assert.ok(!run.inst.log.some(e => e.op === 'send'));
 });
 
+for (const trial of [false, true]) test(`an incomplete case found at the ${trial ? 'draft' : 'ordinary'} outbound checkpoint explains the first refusal`, async () => {
+  const run = runFor();
+  let attempted = 0;
+  setExecPolicyDecider(async (_, _signal, beforeRequest) => {
+    beforeRequest!();
+    attempted++;
+    run.inst.append(owner, 'comment', { authorityOwner: owner, authorityEpoch: authority(run.inst).epoch, text: 'Restrict delivery. '.repeat(300) });
+    beforeRequest!(); // A key retry must stop here, even if the adapter surfaces only a generic denial.
+    attempted++;
+    return { action: 'deny', reason: 'fallback' };
+  });
+  const result = await send(run, trial ? path : '/v1.0/me/sendMail');
+  assert.equal(result.status, 403);
+  assert.equal(attempted, 1);
+  assert.deepEqual(methods(), trial ? ['GET'] : []);
+  assert.ok(!run.inst.log.some(e => e.op === 'send'));
+  assert.equal(JSON.parse(result.body).error.ruleId, 'authority_incomplete');
+  assert.doesNotMatch(result.body, /Restrict delivery/);
+});
+
 test('ordinary review times out without waiting for an adapter that ignores cancellation', { timeout: 3000 }, async () => {
   const run = runFor();
   delete process.env.RF_EXECPOLICY_DECIDE_MODEL;

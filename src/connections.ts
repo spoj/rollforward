@@ -1776,10 +1776,16 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           const closed = new AbortController(), close = () => closed.abort();
           const reviewed = buildRunAuthorityAndTask(a.inst, { ...authorityOpts, uptoSeq: admissionAtSeq });
           const reviewedSnapshot = JSON.stringify(reviewed);
+          // An outbound recheck can stop a second read or key retry. The adapter
+          // may translate that stop to a generic denial; retain the local cause.
+          let incomplete = reviewed.authority.incomplete;
           const authorityFailure = () => {
             const latest = buildRunAuthorityAndTask(a.inst, authorityOpts);
-            return latest.authority.incomplete ? 'authority_incomplete'
-              : JSON.stringify(latest) !== reviewedSnapshot ? 'authority_changed' : undefined;
+            if (latest.authority.incomplete) {
+              incomplete = true;
+              return 'authority_incomplete';
+            }
+            return JSON.stringify(latest) !== reviewedSnapshot ? 'authority_changed' : undefined;
           };
           const staleReason = () => {
             if (loadExecPolicyConfig() !== cfg || resolveExecPolicyMode(scope) !== effectiveMode || resolveDecider(cfg) !== decide)
@@ -1843,7 +1849,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             },
           });
           if (decision.stage2.action !== 'allow') {
-            refusePolicy(reviewed.authority.incomplete);
+            refusePolicy(incomplete);
             return;
           }
           if ((a.live && !a.live()) || a.stopped || !current()) {
