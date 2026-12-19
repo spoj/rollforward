@@ -75,6 +75,9 @@ async function call(method: string, path: string, body?: unknown, ms?: number, s
   return Buffer.concat(chunks);
 }
 const liveSessions = new Set<string>();
+// Created but not registered, and our first DELETE failed. A subsequent listing
+// can omit a session; retry by its known id until deletion or a definite gone.
+const abandonedCreates = new Set<string>();
 let inFlightSessionCreates = 0;
 let sessionCreateEpoch = 0;
 let browserCeilingVerified = false;
@@ -146,7 +149,7 @@ export async function browserJson(method: string, path: string, body?: unknown, 
       }
       if (isV5Create) {
         if (e instanceof HttpError && e.upstreamStatus === 404) throw new HttpError(503, 'browser service does not support guarded website sessions', 404);
-        throw new HttpError(502, 'browser service could not create the guarded session');
+        throw new HttpError(502, 'browser service could not create the guarded session', e instanceof HttpError ? e.upstreamStatus : undefined);
       }
       if (method === 'DELETE' && path.startsWith('/sessions/') && sessionGone(e)) {
         liveSessions.delete(path.slice('/sessions/'.length).split(/[/?]/)[0]);
@@ -3973,7 +3976,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const preRemoteJournalIds = new Set(Object.keys(journal()));
   const sessions: { id: string }[] = await browserJson('GET', '/sessions', undefined, 10_000);
   const createRaced = Boolean(opts?.skipLive && (createsBefore > 0 || inFlightSessionCreates > 0 || sessionCreateEpoch !== createEpochBefore));
-  const remoteIds = new Set(sessions.map(o => o.id));
+  const remoteIds = new Set([...sessions.map(o => o.id), ...abandonedCreates]);
   const postRemoteJournal = journal();
   const left: Record<string, Opened> = {};
   let deferredConcurrent = false;
@@ -4064,6 +4067,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
       } else {
         if (opts?.skipLive && (liveSessions.has(id) || journal()[id])) return;
         try { await close(id); } catch (e) { if (!sessionGone(e)) throw e; }
+        abandonedCreates.delete(id);
       }
     } catch (e) {
       hadFailure = true;
@@ -4262,11 +4266,11 @@ type Guarded = {
 type Enrollment = {
   current(): boolean;
   stop(): void;
-  finishOpen(): void;
+  finishOpen(uncertain: boolean, id?: string): void;
   signal: AbortSignal;
   retired?: Promise<unknown>;
 };
-type ModeRetirement = { id?: string; pending: boolean };
+type ModeRetirement = { id?: string; pending: boolean; unknown?: boolean };
 
 type Open = {
   id: string;
@@ -4341,7 +4345,8 @@ export class Browsers {
     if (!retiring) return;
     let journal: Readonly<Record<string, Opened>> | undefined;
     for (const hold of retiring) {
-      if (hold.pending || (hold.id && (journal ??= readView<Record<string, Opened>>('browsers.json', {}))[hold.id])) {
+      if (hold.unknown) throw new HttpError(409, `cannot confirm browser startup for ${catalogId} after a guard change; end this run and check the website before retrying`);
+      if (hold.pending || (hold.id && (abandonedCreates.has(hold.id) || (journal ??= readView<Record<string, Opened>>('browsers.json', {}))[hold.id]))) {
         throw new HttpError(409, `a browser for ${catalogId} is still closing after a guard change`);
       }
       retiring.delete(hold);
@@ -4392,7 +4397,15 @@ export class Browsers {
         if (!checks.size && this.enrollmentChecks.get(catalogId) === checks) this.enrollmentChecks.delete(catalogId);
         life.abort();
       },
-      finishOpen: () => { if (!enrollment.retired) release(); },
+      finishOpen: (uncertain, id) => {
+        if (!hold || enrollment.retired) return;
+        if (!uncertain) return release();
+        // A listing hides starting browsers. Without an id there is no way
+        // to prove this particular create is gone during the current run.
+        hold.pending = false;
+        hold.id = id;
+        hold.unknown = !id;
+      },
     };
     guardChecks.add(current);
     checks.add(current);
@@ -4693,11 +4706,19 @@ export class Browsers {
           if (mode || enrollment?.signal.aborted) {
             if (createdId) {
               try { await close(createdId); }
-              catch (err) { if (!sessionGone(err)) { uncertainCreate = true; scheduleReapRetry?.(); } }
-              finally { liveSessions.delete(createdId); }
+              catch (err) {
+                if (!sessionGone(err)) {
+                  abandonedCreates.add(createdId);
+                  uncertainCreate = true;
+                  scheduleReapRetry?.();
+                }
+              } finally { liveSessions.delete(createdId); }
             } else if (!(e instanceof HttpError && e.upstreamStatus === 404)) {
-              uncertainCreate = true;
-              scheduleReapRetry?.(); // creation may have succeeded without a usable response
+              // A v5 refusal precedes navigation, which needs a separate start
+              // call. Still reap in case a proxy lost the service's response.
+              const status = e instanceof HttpError ? e.upstreamStatus : undefined;
+              uncertainCreate = !mode || (status !== 400 && status !== 503);
+              scheduleReapRetry?.();
             }
           }
           releaseSignInRef?.();
@@ -4706,7 +4727,7 @@ export class Browsers {
         throw e;
       }).finally(() => {
         this.opening.delete(site);
-        if (!uncertainCreate) enrollment?.finishOpen();
+        enrollment?.finishOpen(uncertainCreate, createdId);
         if (!registered || this.ended) enrollment?.stop();
       });
       this.opening.set(site, ready);
