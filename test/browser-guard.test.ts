@@ -16,7 +16,7 @@ import { buildRunAuthorityAndTask } from '../src/connections.ts';
 import { repeatSettings } from '../src/repeat.ts';
 import { seedCatalogSites } from './catalog-fixture.ts';
 import { createDecider } from '../src/decide.ts';
-import { DEFAULT_DECIDE_MODEL, type Decide, type DecideInput } from '../src/execpolicy.ts';
+import { DEFAULT_DECIDE_MODEL, reloadExecPolicyConfig, type Decide, type DecideInput, type Verdict } from '../src/execpolicy.ts';
 import { DESC_V, REDACT_V, EXTRACTOR_V } from '../src/extract.ts';
 import { startGuard } from '../src/browser-guard.ts';
 import type { GuardProjection, GuardMode } from '../src/guard-policy.ts';
@@ -100,15 +100,16 @@ function session(inst: Instance, decide: Decide, mode: GuardMode = 'enforce', sl
   const sessionId = randomBytes(8).toString('hex');
   let live = true;
   const stop = startGuard({ sessionId, inst, run: 1, site, catalogId: slug, owner, mode, decide, current: () => live });
+  const waitForPoll = () => until(() => polls.has(sessionId));
   const send = async (requests: GuardProjection[], remainingMs = 2000) => {
-    await until(() => polls.has(sessionId));
+    await waitForPoll();
     const batch = requests.map(request => ({ id: randomBytes(16).toString('hex'), remainingMs, request }));
     const res = polls.get(sessionId)!;
     polls.delete(sessionId);
     res.end(JSON.stringify({ requests: batch }));
     return batch.map(b => b.id);
   };
-  return { stop, send, revoke() { live = false; }, async check(...requests: GuardProjection[]) {
+  return { stop, send, waitForPoll, revoke() { live = false; }, async check(...requests: GuardProjection[]) {
     const ids = await send(requests);
     await until(() => ids.every(id => answers.has(id)));
     return ids.map(id => answers.get(id));
@@ -132,6 +133,29 @@ test('a clear read can pass; a change needs an actual approval, and unknown or m
   assert.equal(seen[0].beforeDispatch, true);
   assert.ok(inst.log.some(e => e.reason === 'no_approval'));
   assert.ok(!JSON.stringify(inst.log).includes('action=save'));
+});
+
+test('exact browser JSON-suffix evidence gets the same review and approval checks as JSON', async t => {
+  const inst = period(), seen: DecideInput[] = [];
+  const s = session(inst, async q => {
+    seen.push(q);
+    return q.req?.path === '/not-approved' ? { action: 'allow', effect: 'change', reason: 'unbound' } : change(q);
+  });
+  t.after(s.stop);
+  const body = '{"row":1,"action":"save"}', suffix = 'application/merge-patch+json';
+  const json = (path: string, reqType = suffix) => ({ ...projection(body, path), reqType, declaredBytes: Buffer.byteLength(body) });
+  assert.deepEqual(await s.check(
+    json('/plain', 'application/json'), json('/merge'), json('/not-approved', 'application/vnd.api+json'),
+    json('/opaque', 'application/octet-stream'), json('/redacted', 'application/<redacted>+json'),
+    json('/data-like', 'application/vnd.very-long-custom-vendor-api-payload-format+json'),
+    { ...json('/duplicate'), dupKeys: true },
+    { ...projection('', '/base.css'), reqType: 'application/octet-stream', declaredBytes: 0 },
+  ), ['allow', 'allow', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny']);
+  assert.deepEqual(seen.map(q => [q.req?.reqType, q.bodyPreview]), [
+    ['application/json', body], [suffix, body], ['application/vnd.api+json', body],
+  ]);
+  assert.equal(inst.log.filter(e => e.claim).length, 2);
+  assert.ok(inst.log.some(e => e.reason === 'no_approval'));
 });
 
 test('only one concurrent claim; no retry even across browser sessions; another row is a separate effect', async t => {
@@ -225,6 +249,40 @@ test('observations cannot fill the last live slot; repeated local refusals are s
   assert.deepEqual(inst.log.filter(e => e.reason === 'busy').map(e => e.occurrences), [1, 2, 4]);
   pause.resolve();
   await until(() => ids.every(id => answers.has(id)));
+});
+
+test('cancelling a woken live review leaves the slot available to the next waiter', async t => {
+  writeJson('execpolicy.json', { decide: { model: DEFAULT_DECIDE_MODEL, maxInFlight: 1 } });
+  reloadExecPolicyConfig();
+  const first = Promise.withResolvers<Verdict>();
+  const read = { action: 'allow', effect: 'read', reason: 'read' } as const;
+  const entered: string[] = [];
+  const inst = period(false);
+  const holder = session(inst, q => {
+    entered.push(q.req!.path);
+    return q.req!.path === '/first' ? first.promise : Promise.resolve(read);
+  });
+  const cancelled = session(period(false), async q => { entered.push(q.req!.path); return read; });
+  t.after(() => {
+    cancelled.stop(); holder.stop(); first.resolve(read);
+    rmSync(join(tmp, '.rf', 'execpolicy.json'));
+    reloadExecPolicyConfig();
+  });
+  const [firstId] = await holder.send([projection('', '/first')]);
+  await holder.waitForPoll();
+  const [cancelledId] = await cancelled.send([projection('', '/cancelled')]);
+  await cancelled.waitForPoll();
+  const [lastId] = await holder.send([projection('', '/last')]);
+  await holder.waitForPoll();
+  assert.deepEqual(entered, ['/first']);
+
+  // Resolving queues release first. It wakes the cancelled session's waiter
+  // behind this stop microtask, so the waiter sees cancellation on resumption.
+  first.resolve(read);
+  queueMicrotask(cancelled.stop);
+  await until(() => answers.has(firstId) && (answers.has(lastId) || inst.log.some(e => e.decisionId === lastId && e.reason === 'timeout')));
+  assert.deepEqual(entered, ['/first', '/last'], 'the surviving waiter must reach the judge, not time out in an idle pool');
+  assert.deepEqual([answers.get(firstId), answers.get(lastId), answers.get(cancelledId)], ['allow', 'allow', undefined]);
 });
 
 test('a full session stops asking for reviews and avoids one event per subsequent denial', async t => {
