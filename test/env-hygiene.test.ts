@@ -230,6 +230,18 @@ test('prompt.md states fresh bash CWD, working/ ownership split, background proc
   assert.doesNotMatch(prompt, /\b(lend\w*|lent)\b/i);
 });
 
+test('the worker honors standing instructions without turning history into server approvals', () => {
+  const prompt = readFileSync(join(import.meta.dirname, '..', 'prompt.md'), 'utf8');
+  assert.match(prompt, /standing instruction from the current owner/);
+  assert.match(prompt, /thread `process\.md` cites/);
+  assert.match(prompt, /same series and authority epoch/);
+  assert.match(prompt, /without another vote or a repeat record/);
+  assert.match(prompt, /Never fall back to an older instruction/);
+  assert.match(prompt, /Approval of the one-off does not carry forward/);
+  assert.match(prompt, /A 403 is a refusal/);
+  assert.doesNotMatch(prompt, /Unless a current repeat approval applies, propose/);
+});
+
 test('v0.8.11: user-, agent-, CLI-, and doc-facing text uses delegate/delegated rather than lend/lent', () => {
   const root = join(import.meta.dirname, '..');
   for (const rel of ['prompt.md', 'docs/system.md', 'README.md', 'src/rf-people.ts', 'web/index.html']) {

@@ -77,6 +77,12 @@ For scale, a weekly borrowing base's runs cost about $0.20–0.60 each with Clau
 
 Startup checks the tree's format and every series' authority before writing or recovering runs. Only an absent or empty root initializes; legacy, missing, unsupported or incomplete data is refused without changes. See [Storage](#storage) for the file shapes.
 
+### Standing instructions and repeat approvals
+
+A recurring task can already have a standing instruction. For example, the current owner told the worker to send a specific report to a particular mailbox every Friday. The worker checks that instruction in a binding run message or the original thread cited by `working/process.md`, under the same series and authority epoch. If the action still fits and no later restriction intervenes, it proceeds without a fresh sign-off or a repeat record. Changing the recipient is not covered. A note, the worker's method alone, past deliveries or approval of one report do not establish a standing instruction.
+
+This is a worker decision, not a stored grant. It never overrides a recorded rule's limits, Stop, expiry, a server refusal or an access check. The judge has less context than the worker; an advisory denial is possible even when the worker followed the instruction. The judge doesn't consult `process.md` or earlier threads on demand.
+
 ### Repeat approvals
 
 For an actual pending request RF adds only this destination's eligible repeat terms to mandatory authority. The run must have captured the credential too. Pilot leases record digests of selected login generations, accounts and scopes; a replacement login or changed scopes invalidate the match even with the same offer ID. Earlier records without that binding are unavailable until the owner explicitly edits them. Only enforcing API connections and catalog sites with a live enforcing guard for the owner are eligible, not shadow or observation. Graph requires positive proof of configured and granted write scope. It rechecks after waits, including draft lookups and the automated decision. Stop, edits, expiry, revoked access or an incomplete case cannot use an old allow. A retrospective review never imports today's repeat permissions. The model must establish all the terms from the evidence, not assume that a prior-use or frequency limit has been met. There is no universal counter of business effects or automatic interpretation of ordinary conversation.

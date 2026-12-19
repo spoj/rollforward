@@ -12,6 +12,8 @@ A call's effective mode (the global `mode`, a workspace's or series' override, o
 | `shadow` | **Blocked** (HTTP 403) | Passes; Stage 2 runs async after dispatch and logs `op: 'verdict'` |
 | `enforce` | **Blocked** (HTTP 403) | Stage 2 awaited before dispatch; timeout, error, or missing decider → `deny` |
 
+The worker can follow a [standing instruction](system.md#standing-instructions-and-repeat-approvals) without another vote. That does not put the worker's history or method into Stage 2. In `observe`, a reviewer who cannot verify that instruction can log a denial after the request went through. This is neither a veto nor proof of misconduct. An actual refusal still stands; the worker cannot bypass enforcement.
+
 **Rollout ladder:**
 1. Start in `observe` with `decide` configured and review `op: 'verdict'` entries in the audit log.
 2. Move to `shadow` to block deterministic Stage-1 transport-integrity denies while trialing Stage 2 without blocking escalations.
