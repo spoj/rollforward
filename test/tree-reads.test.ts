@@ -4,7 +4,9 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { get } from 'node:http';
 import { createServer } from 'node:net';
+import { gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -44,6 +46,8 @@ before(async () => {
       writeFileSync(join(dir, 'log.jsonl'), [
         { seq: 1, at, by: admin, op: 'create', logins: [] },
         { seq: 2, at, by: 'bob@demo.test', thread: 'c2', op: 'comment', note: true, text: 'Period FYI' },
+        ...Array.from({ length: s === 1 && n === 0 ? 4000 : 0 }, (_, k) =>
+          ({ seq: k + 3, at, by: 'agent', op: 'call', method: 'GET', url: 'https://example.test/mail/收件箱/' + k, status: 200 })),
       ].map(e => JSON.stringify(e) + '\n').join(''));
     }
   }
@@ -87,6 +91,45 @@ test("a listing reads each series' settings once, however many instances it hold
   const n = await reads(async () => assert.equal((await fetch(`${base}/api`, { headers: { cookie } })).status, 200));
   assert.ok(n.series <= SERIES, `GET /api read series.json ${n.series} times, for ${SERIES} series of ${EACH} instances`);
   assert.equal(n.logs, 0, 'the listing reuses the loaded logs');
+});
+
+// A long-running instance took seconds to open: the browser transferred the entire 40 MB log uncompressed.
+test('a large instance travels compressed to its page, without losing audit entries or rereading the log', async () => {
+  const path = '/api/instances/s1i0', page = { cookie, 'sec-fetch-site': 'same-origin', 'sec-fetch-dest': 'empty', 'accept-encoding': 'gzip, deflate, br' };
+  // fetch transparently decompresses. Measure what actually went over the wire.
+  const read = async (headers: Record<string, string>, url = path + '?peek=1') => {
+    const [res] = await once(get(base + url, { headers }), 'response');
+    const chunks: Buffer[] = [];
+    for await (const part of res) chunks.push(part);
+    return { status: res.statusCode, encoding: res.headers['content-encoding'], headers: res.headers, body: Buffer.concat(chunks) };
+  };
+  const n = await reads(async () => {
+    const plain = await read({ cookie, 'accept-encoding': 'gzip' });
+    assert.equal(plain.status, 200);
+    assert.equal(plain.encoding, undefined);
+    const detail = JSON.parse(plain.body.toString());
+    assert.equal(detail.log.length, 4002);
+    assert.match(detail.log.at(-1).url, /收件箱\/3999$/);
+    const packed = await read(page);
+    assert.equal(packed.encoding, 'gzip');
+    assert.ok(packed.body.length < plain.body.length / 4);
+    assert.ok(gunzipSync(packed.body).equals(plain.body));
+    for (const r of [plain, packed]) {
+      assert.match(r.headers['cache-control'], /no-store/);
+      assert.match(r.headers.vary, /Accept-Encoding/i);
+    }
+    for (const headers of [
+      { ...page, 'accept-encoding': 'br, gzip;q=0' },
+      { ...page, 'sec-fetch-site': 'cross-site' },
+      { ...page, 'sec-fetch-dest': 'iframe' },
+    ]) assert.equal((await read(headers)).encoding, undefined);
+    assert.equal((await read(page, '/api/instances/s0i1?peek=1')).encoding, undefined);
+    assert.equal((await read(page, path + '/delta?afterCount=0&docRev=1&peek=1')).encoding, undefined);
+    const denied = await read({ ...page, cookie: '' });
+    assert.equal(denied.status, 401);
+    assert.equal(denied.encoding, undefined);
+  });
+  assert.equal(n.logs, 0);
 });
 
 test('a change reads tree.json once for all the event streams open, not for each', async () => {

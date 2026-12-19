@@ -6,6 +6,7 @@ import { closeSync, constants, cpSync, createReadStream, createWriteStream, exis
 import { access, opendir, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
@@ -215,6 +216,31 @@ async function* capped(chunks: AsyncIterable<Buffer>) {
 function send(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'content-type': typeof data === 'string' ? 'text/plain; charset=utf-8' : 'application/json' });
   res.end(typeof data === 'string' ? data : JSON.stringify(data));
+}
+
+// Long-lived instances can have tens of MB of calls. Keep the whole log and its offsets, but compress the
+// page's own fetch, not cross-site loads, runs, files or live streams. Never cache a person's snapshot.
+let packing = 0;
+async function sendDetail(req: IncomingMessage | undefined, res: ServerResponse, detail: unknown) {
+  if (res.destroyed) return;
+  const body = JSON.stringify(detail);
+  res.setHeader('content-type', 'application/json');
+  res.setHeader('cache-control', 'private, no-store');
+  res.setHeader('vary', 'Accept-Encoding, Sec-Fetch-Site, Sec-Fetch-Dest');
+  // Only the browser's explicit, unweighted gzip offer. Fall back to plain JSON rather than queue large bodies.
+  const gzip = req?.headers['accept-encoding']?.toLowerCase().split(',').map(s => s.trim()).filter(s => /^gzip\b/.test(s));
+  if (body.length < 64 * 1024 || packing >= 2 || req?.method !== 'GET' || req.headers['sec-fetch-site'] !== 'same-origin'
+    || req.headers['sec-fetch-dest'] !== 'empty' || gzip?.length !== 1 || gzip[0] !== 'gzip') {
+    res.end(body);
+    return;
+  }
+  res.writeHead(200, { 'content-encoding': 'gzip' });
+  packing++;
+  try {
+    await pipeline([body], createGzip({ level: 1 }), res);
+  } finally {
+    packing--;
+  }
 }
 
 function sendLiveView(res: ServerResponse, html: string, guarded = false) {
@@ -2938,7 +2964,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const stOf = standingOf(inst), said = new Map(inst.log.flatMap(e => { const st = stOf(e); return st ? [[e.seq, st.word]] : []; }));
     const discussion = seriesConversation(inst.seriesId, undefined, who.epoch);
     const on = discussion.notes.filter(n => n.anchor?.inst === inst.id);
-    return send(res, 200, { delta: true, doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
+    return sendDetail(run ? undefined : req, res, { delta: true, doc: inst.doc, wakeCheck: wakeCheckStatus(inst), log: inst.log.map(e => said.get(e.seq) === 'note' ? { ...e, note: true } : e), standing: Object.fromEntries(said),
       starts: openNow && Boolean(standing(inst, { seq: inst.log.length + 1, at: '', by, op: 'comment' })?.starts),
       run: runState(inst, mine, by),
       queued: !!queued(inst), owner: who, previous: prev, sums: itemSums,
