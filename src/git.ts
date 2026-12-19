@@ -342,6 +342,9 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   const seen: Seen = new Map(cached && typeof cached === 'object' && !Array.isArray(cached)
     ? Object.entries(cached).filter((e): e is [string, [string, string]] => Array.isArray(e[1]) && e[1].length === 2 && typeof e[1][0] === 'string' && typeof e[1][1] === 'string') : []);
   const targetRef = guard ? 'refs/rf/staged' : 'refs/heads/main';
+  // If cleanup of a refused commit failed, its sibling won't fast-forward
+  // the staging ref. Only this queue writes it. Never force an update to main.
+  if (guard) await gitWrite(dir, 'update-ref', '--no-deref', '-d', targetRef);
   const p = spawn('git', [...sync, 'fast-import', '--quiet', '--done'], { cwd: dir, env, stdio: ['pipe', 'ignore', 'pipe', ...dataRootLockStdio()] });
   let err = '';
   p.stderr.on('data', c => (err += c));
