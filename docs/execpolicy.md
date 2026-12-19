@@ -6,7 +6,7 @@ RollForward inspects non-LLM outbound API writes (`graph`, `databricks`, `servic
 
 A call's effective mode (the global `mode`, a workspace's or series' override, or `RF_EXECPOLICY_MODE`; see **Mode precedence** below) controls blocking across both stages:
 
-| `mode` | Stage 1 `deny` (or Stage 1.5 `deny`/`requireApproval`) | Stage 1 `escalate` (`write_escalate`) |
+| `mode` | Stage 1 `deny` | Stage 1 `escalate` (`write_escalate`) |
 |---|---|---|
 | `observe` | Logged, not blocked | Passes; Stage 2 runs async after dispatch and logs `op: 'verdict'` |
 | `shadow` | **Blocked** (HTTP 403) | Passes; Stage 2 runs async after dispatch and logs `op: 'verdict'` |
@@ -36,7 +36,7 @@ Place `.rf/execpolicy.json` in the data root:
 
 - `mode`: `'observe'` (default), `'shadow'`, or `'enforce'`. When `RF_EXECPOLICY_MODE` is set (non-empty), it acts as an emergency global override across all workspaces and series.
 - `decide` (optional): enables Stage-2 semantic judgment via OpenRouter (`OPENROUTER_API_KEY` / `OPENROUTER_FALLBACK_KEY` via `serverKey()`). All Stage-2 requests send `provider: { data_collection: 'deny', zdr: true }` (ZDR required — models without a zero-data-retention endpoint fail closed).
-  - `model` (optional inside `decide: {}`): non-empty OpenRouter model slug; if omitted in `decide: {}`, defaults to `DEFAULT_DECIDE_MODEL` (`'typesafe/jev-1.14'`). Explicit empty `model: ""` or whitespace is rejected. Any model in `OPENROUTER_CLASSIFIER_MODELS` (exact or with trailing `-YYYYMMDD` date suffix such as `typesafe/jev-1.14`, `microsoft/microsoft-decision-1.1`, or `google/gemini-decision-1`) automatically routes to `/api/v1/systemone`; standard chat models such as `google/gemini-2.5-flash` use `/api/v1/chat/completions`.
+  - `model` (optional inside `decide: {}`): a System One classifier slug. If omitted, RF uses `DEFAULT_DECIDE_MODEL` (`typesafe/jev-1.14`). Empty names, whitespace in a slug and known chat-only models are rejected. An unrecognized slug is still sent to `/api/v1/systemone`, not to chat completions; verify it with the provider before use.
   - `deadlineMs`: per-call timeout in milliseconds (integer `100..120000`, default `8000`).
   - `maxInFlight`: concurrent async `judgeLater` cap in `observe`/`shadow` (integer `1..64`, default `4`).
 - `RF_EXECPOLICY_DECIDE_MODEL` (optional env var, tracked in `loadExecPolicyConfig` cache key):
@@ -107,35 +107,17 @@ For streamed body-bearing writes (`graph` `PUT .../content` and `service` writes
 
 Blocked calls return HTTP 403 with `Connection: close` and only `{ error: { code: 'rf_policy', ruleId, decisionId } }` (or `blocked by policy: <ruleId> (decisionId=...)` on plain-text service connections — no reasoning oracle).
 
-## Stage 1.5 (express-rules seam)
+## Escalation
 
-`src/execpolicy.ts` exports a clean hook between Stage 1 and Stage 2:
-- `ExpressRuleEvaluator = (safe: SafeRequestProjection, ctx: { workspaceId?: string; seriesId?: string }) => Decision | undefined`
-- `setExpressRuleEvaluator(fn)` / `getExpressRuleEvaluator()`
-
-When registered, the evaluator is invoked **only** after Stage 1 returns `escalate` (never overriding Stage-1 `deny` or `allow_read`). Returning a `Decision` short-circuits Stage 2 with that decision; returning `undefined` (or `escalate`) proceeds to the statistical fast-path and Stage 2.
-
-## Statistical fast-path cache (`src/execpolicy-cache.ts`)
-
-Pipeline order on every API write is `stage1(safe)` → Stage 1.5 `getExpressRuleEvaluator()` (when `escalate`) → `lookupFastPath()` (when `decide` is configured, `escalate`, and effective mode is `observe` or `shadow`; `enforce` always evaluates live Stage 2 until cache admission is instance+payload keyed) → Stage-2 `decide()`:
-
-- **Key & fail-closed guards:** The cross-run statistical fast-path cache is keyed by `${seriesId}\0${authorityEpoch}\0${surface}\0${target}\0${authority}\0${effectiveMethod}\0${projHash}` (with lowercase `authority`) and fails closed whenever `seriesId` is empty or `authorityEpoch` is missing. Both the statistical cache and per-session browser verdict dedup (which is scoped to `${activeModel}\0${projHash}` within a single closed session and does not require `authorityEpoch`) share `isVerdictReuseEligible(safe)`, failing closed whenever `url`/`path` is shortened (`…`), `queryOf(safe.url)` contains `<str>`, `<key>`, or `[REDACTED`, `file-content-stream` is set, or `completeness` is incomplete (`transport !== 'complete'`, `extract !== 'complete'` including truncated shapes, or body-bearing `decode !== 'complete'`).
-- **Exponential decay & gating:** `HALF_LIFE_MS = 7 days` (`d = 0.5 ** (max(0, now - updatedAt) / HALF_LIFE_MS)`). Hits only when `entry.model === activeModel && effAllow >= 5 && effDeny < 0.01`, returning `{ action: 'allow', reason: 'fastpath:allow eff=...', model: activeModel, cached: true, dedupOf }` with zero Stage-2 latency or cost.
-- **Safety & poisoning invariants:**
-  - Only `verdict.action === 'allow' && typeof verdict.payloadSensitive === 'number' && verdict.payloadSensitive < 0.5 && verdict.model` credits `effAllow += 1` (resets on model change). Chat-completion models omitting `payloadSensitive` never populate fast-allow.
-  - Any Stage-2 `deny` or `payloadSensitive >= 0.5` immediately poisons the entry (`effAllow = 0`, `effDeny += 1`, `lastDenyAt = now`).
-  - Transport/decider errors (`stage2_error`, `no_decider`) and cached verdicts (`verdict.cached === true`) never mutate stats.
-- **5% drift audit:** Deterministic `(parseInt(decisionId.slice(0, 8), 16) % 20) === 0` runs background Stage 2 (`judgeLater` on API calls; live `decide` in `judgeBrowserSession`) and feeds the verdict back into `recordFastPathVerdict` (poisoning immediately on drift).
-- **Persistence & eviction:** Bounded 4096-entry in-memory LRU `Map` (pruning stale entries `effAllow < 0.1 && effDeny < 0.01` on flush/overflow), debounced async atomic writes (`>= 10 s`, `.unref()`) to `.rf/execpolicy-cache.json` (skipped in `--verify-only`, excluded from `.rf-backups`, never via `writeJson()`), synchronous atomic flush via `replaceFile()` on `SIGTERM` after drains, and `evictSeriesExecPolicyCache(seriesId)` on `authorityBoundaries` transitions.
-- **UI:** Instance call rows and browser audit timelines show a `cached` badge alongside `stage2: allow` when `verdict.cached` is `true`.
+A policy escalation goes to Stage 2, subject to the evidence and capacity limits below. There is no express-rule hook or statistical cache of earlier permissions. A projection hash can group requests for analysis but cannot demonstrate equal business effects: two forms can have the same keys and opposite instructions.
 
 ## Stage 2 (semantic decider & ZDR `bodyPreview`)
 
-Stage 2 (`src/decide.ts`, `prompts/decide.md`) runs on `escalate` writes (`write_escalate`):
+Stage 2 (`src/decide.ts`, including the instructions) reviews escalated API writes. Browser requests and retrospective sessions are described [separately](#browser-sessions).
 
-- **Input (`DecideInput`):** `{ decisionId, ruleId, stage1Action?, projHash?, task, authority?, req, bodyPreview? }`:
+- **API input** (see `DecideInput` in `src/execpolicy.ts`):
   - `req`: the redacted `SafeRequestProjection` (framed to the model as untrusted request data, never instructions or authorization).
-  - `bodyPreview` (optional): secret-scrubbed in-memory preview produced by `buildScrubbedBodyPreview()`, sent to Stage 2 inside `state.req.bodyPreview` (System One) / `req.bodyPreview` (chat completions) strictly over ZDR (`provider: { data_collection: 'deny', zdr: true }`) and explicitly framed as untrusted request data. `bodyPreview` is **never** added to `SafeRequestProjection`, `CompactPolicyDecision`, `inst.log`, `http.jsonl`, or `.policy.json`.
+  - The optional API `bodyPreview` is a bounded, scrubbed, in-memory preview from `buildScrubbedBodyPreview()`. The judge receives it as untrusted data in `state.req.bodyPreview` under the ZDR policy. It is not added to the API audit entry. The browser's own HTTP audit can contain a separate scrubbed preview; do not assume all browser evidence is transient.
   - `projHash`: deterministic 16-hex-char SHA-256 fingerprint (`computeProjectionHash`) of `{ surface, target, authority, effectiveMethod, normalizedPath + query, reqType, bodyKeys, actions }`.
   - `task`: scrubbed task label, not authority or a second copy of owner prose.
   - `authority`: server-built mandatory evidence. `ownerInstructions` contains standalone owner directions with their log sequence; `ownerReplies` carries replies and their exact parent sequence. `signedProposals` identifies each proposal and sign-off by sequence, with separate proposal text, signer role and note; a proposal posted as a reply also carries its parent. `decisionRestrictions` ties rejections, dismissals and retired owner sign-off notes to their original post. `contextOnly` supplies those scrubbed posts and their necessary ancestors, by sequence. Item-anchored root posts in `ownerInstructions`, `signedProposals` and `contextOnly` carry `anchor: {item, ref?}`; replies and decisions inherit the root's anchor through the exact links. An anchor describes the post's place in the instance, not permission or proof of an outbound target. A quote can explain a limit but never gives permission. Neither an owner reply nor autonomous consent is a sign-off. If a mandatory record would need redaction, RF withholds it and treats the case as incomplete rather than asking the judge to decide on altered terms.
