@@ -2309,8 +2309,11 @@ function isEntryInstanceDeletedOrMissing(b: Opened | undefined): boolean {
     throw e;
   }
 }
+const isSealCursor = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+const hasConfirmedManualSeal = (b: Opened) => b.manual === true && b.phase === 'sealed'
+  && isSealCursor(b.sealCursors?.log) && isSealCursor(b.sealCursors?.cdp) && isSealCursor(b.sealCursors?.shot);
 const needsWritebackHold = (b: Opened | undefined) =>
-  Boolean(b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone && !isEntryInstanceDeletedOrMissing(b));
+  Boolean(b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone && !hasConfirmedManualSeal(b) && !isEntryInstanceDeletedOrMissing(b));
 const IDLE_MS = Number(process.env.RF_BROWSER_IDLE_MS ?? 5 * 60_000);
 
 // The runs' browsers open on the service, by id, in .rf/browsers.json, so those a restart cut from their runs still leave what
@@ -3519,19 +3522,18 @@ function loadSpool(id: string, guarded: boolean): SpoolInit {
   };
 }
 
-async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: DrainState, remoteAvailable: boolean): Promise<SealResult> {
+async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: DrainState, remoteAvailable: boolean, lease?: WritebackLease): Promise<SealResult> {
   let state: unknown = null, sealCursors = b.sealCursors, sealedAt = b.sealedAt ?? new Date().toISOString();
   let baseGaps: SealGaps = { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0, ...b.sealGaps };
   if (!remoteAvailable) return { state, sealCursors, baseGaps, sealedAt, remote: 'gone' };
 
   const attempts = FINALIZE_ATTEMPTS(), backoffMs = FINALIZE_BACKOFF_MS();
-  const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
 
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0 && backoffMs > 0) await new Promise(r => setTimeout(r, backoffMs * (1 << (attempt - 1))));
     try {
       const snap = await browserJson('POST', `/sessions/${id}/seal`, {}, CLOSE_MS);
-      if (!snap || snap.sealed !== true || !isInt(snap.logCursor) || !isInt(snap.cdpCursor) || !isInt(snap.shotCursor)) {
+      if (!snap || snap.sealed !== true || !isSealCursor(snap.logCursor) || !isSealCursor(snap.cdpCursor) || !isSealCursor(snap.shotCursor)) {
         throw new HttpError(502, `malformed /seal response for session ${id}`);
       }
       state = snap.state ?? null;
@@ -3548,6 +3550,11 @@ async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: D
         Object.assign(b, { phase: 'sealed' as const, sealCursors, sealGaps: baseGaps, sealedAt });
         // Never write `state` to spool or journal!
         updateJournal(id, { phase: 'sealed', sealCursors, sealGaps: baseGaps, sealedAt });
+      }
+      // The browser is no longer live and can never write back. The journal still fences its instance until audit and ack.
+      if (lease && leases.get(lease.key) === lease && hasConfirmedManualSeal(b)) {
+        if (lease.owner === 'restart') releaseUnusedReapLease(lease);
+        else lease.release();
       }
       await drainV2Streams(id, b, inst, drainState, { targetCursors: sealCursors });
       return { state, sealCursors, baseGaps, sealedAt, remote: 'live' };
@@ -3687,7 +3694,7 @@ async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed:
   forgetSession(id);
 }
 
-async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide, by = 'server') {
+async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide, opts?: { by?: string; lease?: WritebackLease }) {
   if (isInstanceDeleted(inst)) {
     if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
     return ackRemoteAndForget(id, remoteAvailable ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
@@ -3699,7 +3706,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
 
   if (b.phase !== 'published') {
     const spool = loadSpool(id, !!b.guard);
-    const sr = await sealAndDrain(id, b, inst, spool.drainState, remoteAvailable);
+    const sr = await sealAndDrain(id, b, inst, spool.drainState, remoteAvailable, opts?.lease);
     sealed = Boolean(sr.sealCursors);
     if (isInstanceDeleted(inst)) {
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
@@ -3714,7 +3721,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
       return ackRemoteAndForget(id, remote, sealed);
     }
-    publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source, by);
+    publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source, opts?.by);
   } else if (!b.guard && !readPolicySidecar(inst.id, id)) {
     let hasManifest = false;
     try {
@@ -3938,6 +3945,12 @@ export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offs
   };
 }
 
+function releaseUnusedReapLease(lease: WritebackLease) {
+  // One restart lease may cover more than one journal row for this login.
+  const rows = readView<Record<string, Opened>>('browsers.json', {});
+  if (!Object.values(rows).some(b => `${b.email} ${b.site}` === lease.key && needsWritebackHold(b))) lease.release();
+}
+
 // As the server starts, before any browser of its own opens: asserts the browser service floor, then reconciles the union of
 // .rf/browsers.json, .rf/browser-spool/, and remote GET /sessions, resuming v2 sessions idempotently from phase ('open' | 'sealed' | 'published')
 // and closing leftover sign-in sessions cleanly.
@@ -4046,7 +4059,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
     if (lease.owner === 'restart' && !stillHeldKeys.has(lease.key)) lease.release();
   }
 
-  const reapOne = async (id: string) => {
+  const reapOne = async (id: string, lease?: WritebackLease) => {
     const b = left[id];
     try {
       if (b) {
@@ -4058,7 +4071,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
           if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
           await ackRemoteAndForget(id, remoteIds.has(id) ? 'live' : 'gone', latest.phase === 'sealed' || latest.phase === 'published');
         } else {
-          try { await finalizeV2Session(id, latest, inst, undefined, remoteIds.has(id)); }
+          try { await finalizeV2Session(id, latest, inst, undefined, remoteIds.has(id), undefined, { lease }); }
           catch (e) { if (!latest.guard) throw e; throw new Error('guarded browser recovery failed'); }
         }
       } else {
@@ -4106,13 +4119,12 @@ export async function reap(opts?: { skipLive?: boolean }) {
       }
       try {
         for (const id of ids) {
-          try { await reapOne(id); }
+          try { await reapOne(id, lease); }
           finally { doneById.get(id)!.resolve(); }
         }
       } finally {
         for (const d of doneById.values()) d.resolve();
-        const latestJournal = journal();
-        if (!Object.values(latestJournal).some(b => `${b.email} ${b.site}` === key && needsWritebackHold(b))) lease.release();
+        if (leases.get(key) === lease) releaseUnusedReapLease(lease);
       }
     })());
   }
@@ -5010,7 +5022,7 @@ export class Browsers {
       for (const [conn, on] of this.conns) if (on === site && conn !== opts?.skipConn) conn.destroy();
       try {
         await b.draining?.catch(() => {});
-        await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide, opts?.by ?? 'server');
+        await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide, { by: opts?.by, lease });
       } catch (e) {
         if (!b.guard) throw e;
         throw new HttpError(502, `guarded browser on ${site} could not finish closing`);
