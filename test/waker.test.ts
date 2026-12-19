@@ -59,14 +59,16 @@ after(() => (entra.close(), rmSync(tmp, { recursive: true, force: true })));
 
 test("a run's first message names its captured owner and selected offers, including website addresses", () => {
   assert.match(message(oct, 1, oct.log, true), new RegExp(`^Instance 2026-10, run 1\\. Its series owner and captured execution person is .+ <${alice}>, who delegates no login to you\\. Approvals from an earlier authority epoch are history, not authorization for this owner\\. Other open periods at start: \\["2026-09"\\]\\. New log entries:`));
-  seedCatalogSites({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } });
+  seedCatalogSites({ portal: { url: 'https://portal.test/reports', hosts: [], writeback: true, added: '' } });
   saveLogin(alice, { id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '', offers: [{ id: 'm365:item:d1/i1', name: 'Folder LFM, Reports' }, { id: 'm365:mail:ann@demo.test', name: 'Mailbox' }] }, 'r');
   saveLogin(alice, { id: 'web:portal', kind: 'website', name: 'portal', since: '', offers: [{ id: 'web:portal', name: 'portal' }] }, '{}');
   writeJson('grants.json', { portal: { state: 'approved', site: 'portal', person: alice, workspace: 'm' } });
   ownSeries('s5', alice, ['web:portal', 'm365:mail:ann@demo.test', 'm365:item:d1/i1'], true);
   const ticked = createInstance('s5', '2026-10', alice);
   ticked.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(ticked) });
-  assert.match(message(ticked, 1, ticked.log, true), /, who delegates web:portal at https:\/\/portal\.test\/login, m365:mail:ann@demo\.test \(Mailbox\), m365:item:d1\/i1 \(Folder LFM, Reports\) to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. New log entries:/, 'each tick with what it is, where its login still offers it');
+  assert.match(message(ticked, 1, ticked.log, true), /, who delegates web:portal at https:\/\/portal\.test\/reports, m365:mail:ann@demo\.test \(Mailbox\), m365:item:d1\/i1 \(Folder LFM, Reports\) to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. New log entries:/, 'each tick with what it is, where its login still offers it');
+  seedCatalogSites({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } });
+  assert.match(message(ticked, 1, ticked.log, true), /web:portal at \[REDACTED\],/, 'do not expose authentication routes');
   // Legacy stored website URL carrying credentials is redacted before entering the first run message (R2-S3-02 / R3)
   seedCatalogSites({ portal: { url: 'https://alice:LegacyRunPw@portal.test/(S(lit3py55t21z5v55vlm25s55))/login;jsessionid=RunSess99?token=LegacyRunTok&PHPSESSID=abc123def456ghi789jkl012mn', hosts: [], writeback: true, added: '' } });
   const redactedMsg = message(ticked, 1, ticked.log, true);
