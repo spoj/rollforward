@@ -48,7 +48,7 @@ const SPACING_MS = 15 * 60_000, MAX_WAKES = 20;
 export type Active = { usage?: RunUsage; inst: Instance; n: number; runner: string; authority: Authority; token: string; view: View; workspace: string; run?: Run; sent: number; noted: number; seen: number; delivered: number; texts: Map<string, number>; done: boolean; cost: number; estimated: boolean; failed?: string; hosts: Map<string, boolean>; links: Map<string, { name: string; offer: string }>; browsers?: Browsers; timer?: NodeJS.Timeout; process: string; thread?: string;
   // Its Pi as it starts, and once its Pi, sandbox and browsers have stopped, after it ends; whether its stop was asked for, from when
   // its token opens nothing (server.ts running()).
-  repeatsChanged?: boolean; ready?: Promise<Run>; ended?: Promise<unknown>; stopped?: boolean; interrupted?: boolean; cut?: string };
+  ready?: Promise<Run>; ended?: Promise<unknown>; stopped?: boolean; interrupted?: boolean; cut?: string };
 export const active = new Map<string, Active>();
 export const activeInSeries = (seriesId: string): Active[] => [...active.values()].filter(a => a.inst.seriesId === seriesId);
 export const byToken = new Map<string, Active>();
@@ -276,8 +276,12 @@ function tailPromptItems<T>(
   return { shown: picked, total: items.length, omitted: items.length - picked.length };
 }
 
-// Messages describe the captured lease, never a later-expanded series selection.
-export function message(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}, seriesOmitted = 0): string {
+export function message(...args: Parameters<typeof prepareMessage>): string {
+  return prepareMessage(...args)();
+}
+
+// Prepare the captured context now; resolve repeat approvals only at delivery, within that lease.
+function prepareMessage(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}, seriesOmitted = 0): () => string {
   const t = treeView(), us = usersView(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
   const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)];
   const myLogins = logins(by), loginById = new Map(myLogins.map(l => [l.id, l]));
@@ -415,11 +419,10 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     : [];
   const skipped = entries.filter(e => e.op === 'wake' && e.skippedChecks && typeof e.skippedChecks === 'object')
     .map(e => e.skippedChecks as SkippedChecks);
-  return `Instance ${inst.label}, run ${n}.`
+  const intro = `Instance ${inst.label}, run ${n}.`
     + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
-    + (first ? pendingGuardWarning(inst.id) : '')
-    + (owner && can(owner, 'repeat-approval') ? ` Repeat approvals for this series (refresh with rf repeats before use): ${JSON.stringify(workerRepeats(inst, lease))}.` : '')
-    + (otherOpen.length ? ` Other open periods at start: ${JSON.stringify(otherOpen)}.` : '')
+    + (first ? pendingGuardWarning(inst.id) : '');
+  const body = (otherOpen.length ? ` Other open periods at start: ${JSON.stringify(otherOpen)}.` : '')
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : k.label ? `starting ${k.label}` : 'starting a new instance'} at ${k.at}${describeCadence(k)}${k.paused ? ' [paused]' : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
     + (outcomesTail.shown.length ? ` Outcomes on earlier instances${outcomesTail.omitted ? ` (latest ${outcomesTail.shown.length} of ${outcomesTail.total}; older in earlier instances' log.jsonl)` : ''}: ${outcomesTail.shown.join('; ')}.` : '')
     + (asksTail.shown.length ? ` Pending ${asksTail.total === 1 ? 'reply' : 'replies'}${asksTail.omitted ? ` (latest ${asksTail.shown.length} of ${asksTail.total}; older in log.jsonl)` : ''}: ${asksTail.shown.join('; ')}.` : '')
@@ -430,6 +433,12 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     + entries.filter(told).map(e => JSON.stringify({ ...e, ...(e.op === 'wake' && { gate: undefined }),
       ...(e.op === 'done' && { actual: undefined }), ...(stOf(e)?.word === 'note' && { note: true }),
       ...(e.files && { files: files(e) }) })).join('\n');
+  return () => {
+    const currentOwner = first && asPerson(by);
+    const repeats = currentOwner && can(currentOwner, 'repeat-approval')
+      ? ` Repeat approvals for this series (refresh with rf repeats before use): ${JSON.stringify(workerRepeats(inst, lease))}.` : '';
+    return intro + repeats + body;
+  };
 }
 
 // What a series' agent may read: the other series of its workspace, and those of each workspace whose managers let its workspace's
@@ -493,19 +502,13 @@ export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instanc
   };
 }
 
-// Not a wake, log entry or vote. A change while Pi starts is delivered after its opening message.
+// Not a wake, log entry or vote. Starting workers get the current list in the opening prompt instead.
 changes.on('repeats', (sid: string) => {
-  for (const a of activeInSeries(sid)) {
-    a.repeatsChanged = true;
-    if (a.run) refreshRepeats(a);
+  for (const a of activeInSeries(sid)) if (!a.stopped && a.run) {
+    a.run.steer('Series repeat approvals changed. Discard the earlier list and read rf repeats before acting.')
+      .catch(err => !a.stopped && finishRun(a, true, String(err)));
   }
 });
-function refreshRepeats(a: Active) {
-  if (!a.repeatsChanged || a.stopped || !a.run) return;
-  a.repeatsChanged = false;
-  a.run.steer('Series repeat approvals changed. Discard the earlier list and read rf repeats before acting.')
-    .catch(err => !a.stopped && finishRun(a, true, String(err)));
-}
 
 // A retry can finish an older browser while a replacement worker is running. Warn whoever is working now, without starting a run.
 changes.on('browser-notice', (inst: Instance) => kick(inst, true));
@@ -688,20 +691,20 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
   if (postState === 'retry') return begin(inst, startToken);
   if (postState === 'wait') { queuedWhyMap.set(instId, fullWhy()); waiting.add(inst); return; }
   const endMount = beginMount(series);
-  let a: Active, n: number, text: string, live: { id: string; dir: string }[];
+  let a: Active, n: number, opening: () => string, live: { id: string; dir: string }[];
   try {
     n = inst.log.filter(e => e.op === 'run').length + 1;
     const entries = inst.log.filter((e, idx) => !((e.op === 'corrected' || e.op === 'said') && e.seq !== idx + 1) && e.seq > seen && (e.by !== 'agent' || e.note)), left = seriesConversation(series).notes;
     const local = new Set(left.filter(e => e.anchor?.inst === instId).map(e => e.seq));
     const work = view(inst, lease);
     const tail = seriesNotesTail(left);
-    text = message(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, instId)], lease, work.names, tail.omitted);
+    opening = prepareMessage(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, instId)], lease, work.names, tail.omitted);
     // Authority and carried code are captured before the process starts.
     // The versions live as its Pi starts, which it uses to its end.
     live = skills().map(s => ({ ...s, dir: realpathSync(s.dir) }));
     a = {
       inst, n, usage: new RunUsage(), runner: lease.owner, authority: lease, token: randomUUID(), view: work, workspace: lease.workspace,
-      sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map([[text, entries.at(-1)!.seq]]), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
+      sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map(), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
       process: processOf(inst), thread: pending(inst, seen)[0]?.thread as string | undefined,
     };
     a.live = () => !a.stopped && active.get(instId) === a;
@@ -754,6 +757,9 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     }
     // Cut as it started (leases(), remove(), stop()).
     if (a.stopped) return;
+    // Resolve live repeat terms and bind the exact prompt without yielding before sending it.
+    const text = opening();
+    a.texts.set(text, a.sent);
     ({ settled } = await a.run.turn(text));
     if (a.stopped) return;
   } catch (err) {
@@ -764,7 +770,6 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
   } finally {
     endMount();
   }
-  refreshRepeats(a);
   flush(a);
   a.timer = setTimeout(() => { finishRun(a, true, 'time limit').catch(e => console.error(`run ${n} of ${inst.id} failed to end`, e)); }, LIMIT_MS);
   settled.then(({ aborted, error, oom }) => finishRun(a, aborted, error ?? a.failed, oom)).catch(e => console.error(`run ${n} of ${inst.id} failed to end`, e));
