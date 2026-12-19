@@ -233,7 +233,10 @@ async function server(t: TestContext, outlook = false) {
   return { base, root, inst, token, admin, opts, api };
 }
 
-for (const [kind, personal] of Object.entries({ token: 'rft_' + 'a_-0'.repeat(8), link: 'https://portal.test/otp/832417' })) test(`credentials are refused for new repeat terms and a risky old head holds only its destination (${kind})`, async t => {
+for (const [kind, personal] of Object.entries({
+  token: 'rft_' + 'a_-0'.repeat(8), link: 'https://portal.test/otp/832417',
+  prose: 'the password is ExampleOnly123!', address: 'www.portal.test/otp/832417',
+})) test(`credentials are refused for new repeat terms and a risky old head holds only its destination (${kind})`, async t => {
   const { inst, add, settings } = fixture(t), lease = authority(inst);
   const { message } = await import('../src/waker.ts');
   const { agentCall } = await import('../src/agent-api.ts');

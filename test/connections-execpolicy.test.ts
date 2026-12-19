@@ -1522,7 +1522,7 @@ test('enforce holds missing or unsafe authority without dialling either service;
   setExecPolicyDecider(async () => { judgments++; return { action: 'allow', reason: 'fixture would approve' }; });
   try {
     process.env.RF_EXECPOLICY_MODE = 'enforce';
-    for (const cause of ['unresolved pair', 'unresolved named pair', 'unresolved rejection', 'missing reply target', 'ambiguous owner veto', 'masked cell anchor', 'byte budget', 'record budget'] as const) {
+    for (const cause of ['unresolved pair', 'unresolved named pair', 'unresolved rejection', 'missing reply target', 'ambiguous owner veto', 'rejection password', 'quoted code', 'masked cell anchor', 'byte budget', 'record budget'] as const) {
       const { run, inst } = makeRun(['erp:AP/']);
       const prop = inst.append('agent', 'comment', { run: run.n, ask: 'proposal', text: 'Save only the draft under review.' });
       inst.append(ALICE, 'signoff', { on: prop.seq });
@@ -1538,6 +1538,12 @@ test('enforce holds missing or unsafe authority without dialling either service;
         inst.append(ALICE, 'comment', { parent: 99, thread: 'c1', text: 'Yes.' });
       } else if (cause === 'ambiguous owner veto') {
         inst.append(ALICE, 'comment', { text: 'password=ambiguous-token Never publish this draft.' });
+      } else if (cause === 'rejection password') {
+        const proposal = inst.append('agent', 'comment', { run: run.n, ask: 'proposal', text: 'Send the report?' });
+        inst.append(ALICE, 'reject', { on: proposal.seq, text: 'No, the password is ExampleOnly123! Do not send it.' });
+      } else if (cause === 'quoted code') {
+        const question = inst.append('agent', 'comment', { run: run.n, ask: 'question', text: 'Use www.portal.test/otp/832417?' });
+        inst.append(ALICE, 'comment', { parent: question.seq, thread: 'c' + question.seq, text: 'No, do not proceed.' });
       } else if (cause === 'masked cell anchor') {
         inst.append(ALICE, 'comment', { item: 'pack', ref: 'password=synthetic-ref-secret', text: 'Not this one.' });
       } else if (cause === 'byte budget') {
@@ -1555,7 +1561,7 @@ test('enforce holds missing or unsafe authority without dialling either service;
       assert.deepEqual((call.policy as any).stage2, { action: 'deny', reason: 'authority_incomplete' });
       assert.equal((call.policy as any).evidence.incomplete, true);
       assert.doesNotMatch(JSON.stringify(call), /draft under review|ambiguous-token|Only this recipient|Keep restriction|Not this one/);
-      assert.doesNotMatch(JSON.stringify([context, call]), /synthetic-ref-secret/);
+      assert.doesNotMatch(JSON.stringify([context, call]), /synthetic-ref-secret|ExampleOnly123|832417/);
       assert.equal(judgments, 0);
       assert.equal(writeUpstreamHits, hits);
     }

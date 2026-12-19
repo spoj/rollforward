@@ -18,7 +18,7 @@ import { hostPacksView } from './websites.ts';
 import { compactDecision, evidence, includesApproval, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerInstruction, type OwnerReply, type Verdict } from './execpolicy.ts';
 import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
-import { hasCredentialLink, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
+import { hasCredentialEvidence, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
 import type { EntraLogin } from './auth.ts';
 import { token, tokenScopes } from './entra.ts';
 import { lender, loginGeneration, logins, resumeCopy, saveLogin, secret, use, type Login, type Offer } from './logins.ts';
@@ -464,7 +464,7 @@ const intact = (s: string) => {
   if (!s.isWellFormed() || /\[redacted(?::seg)?\]|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/iu.test(s)) return false;
   const scrubbed = scrubFreeTextSecretsDetailed(s);
   // A masked value can change the meaning of a mandatory instruction, qualification or target.
-  return !scrubbed.redactedUnquotedSpan && scrubbed.text === s && !hasCredentialLink(s);
+  return !scrubbed.redactedUnquotedSpan && scrubbed.text === s && !hasCredentialEvidence(s);
 };
 const anchorPart = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= MAX_ANCHOR_CHARS
   && v.trim() === v && !/[\r\n\t\u2028\u2029]/u.test(v) && intact(v);
@@ -1977,7 +1977,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
     const err = e as Error & { status?: number; login?: string; since?: string }, status = e instanceof HttpError ? err.status! : 502;
     const msg = privateDraft
       ? sent === undefined ? 'protected Graph draft send refused before dispatch' : 'protected Graph draft send result unavailable'
-      : hasCredentialLink(err.message) ? 'request failed on a protected URL' : scrubText(redactApiKeys(err.message, apiKey)).text;
+      : hasCredentialEvidence(err.message) ? 'request failed on a protected URL' : scrubText(redactApiKeys(err.message, apiKey)).text;
     if (err.login && current()) logExpired(a, err.login, err.since ?? '', byLogin(err.login) ? loginOf(byLogin(err.login)!).name : err.login, a.runner);
     log(status, 0, e instanceof HttpError ? { refused: msg } : { failed: msg });
     if (res.headersSent) return void res.destroy();

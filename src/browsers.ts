@@ -22,7 +22,7 @@ import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from '.
 import { guardMode, startGuard, type GuardMode } from './browser-guard.ts';
 import { logIndex } from './messages.ts';
 import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubText } from './redact.ts';
-import { hasCredentialLink, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
+import { hasCredentialEvidence, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
 // throwaway container per session, driven over CDP, whose proxy keeps to a website's hosts and logs every request. A website login is
@@ -1262,7 +1262,7 @@ function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url', r
       throw new HttpError(400, `${field}: remove credential or token query parameters from the URL`);
     }
   }
-  if (changed && hasCredentialLink(u.href, true)) {
+  if (changed && hasCredentialEvidence(u.href, true)) {
     throw new HttpError(400, `${field}: use a stable sign-in or portal address, not a link carrying sign-in data`);
   }
   if (rawNoFrag && redactAuditTarget(rawNoFrag) !== rawNoFrag) {
@@ -5279,7 +5279,7 @@ export async function keepAlive(now?: Date) {
         const emptyState = mergedResult != null && !hasUsableBrowserState(loadedUsable ? mergedResult.freshTrimmed : mergedResult.state, saveNowSec);
         const over = pageOver || emptyState;
         saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(mergedResult!.state));
-        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${at && !hasCredentialLink(at.href) ? redactAuditTarget(at.origin + at.pathname) : redactEvidenceTarget(shown.url || '(empty)')}`);
+        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${at && !hasCredentialEvidence(at.href) ? redactAuditTarget(at.origin + at.pathname) : redactEvidenceTarget(shown.url || '(empty)')}`);
       } catch (e) {
         if (ka?.policyAborted && current()) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));

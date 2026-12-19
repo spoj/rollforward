@@ -108,7 +108,15 @@ test('provider JSON keeps ordinary legacy window evidence but not a credential r
   const judge = (input: Partial<Parameters<typeof decide>[0]>) => decide({ ...q, window, ...input }, AbortSignal.timeout(1000));
   for (const input of [{ window: { ...window, pageUrl: route } },
     { window: { ...window, writes: [{ ...write, bodyPreview: JSON.stringify({ reference: `See ${route}.` }) }] } },
-    { window: { ...window, trigger: `Go to //shop.test/verify/${pin}` } }]) {
+    { window: { ...window, trigger: `Go to //shop.test/verify/${pin}` } },
+    { authority: { autonomous: false, signedProposals: [], ownerInstructions: [], decisionRestrictions: [
+      { on: 3, seq: 4, by: 'owner' as const, decision: 'reject' as const, note: 'No, the password is ExampleOnly123! Do not send it.' },
+    ] } },
+    { window: { ...window, trigger: `See ../otp/${pin}` } },
+    { window: { ...window, trigger: `See shop.test/otp/${pin}` } },
+    { window: { ...window, trigger: `See www.shop.test:8443/%6ftp%2f${pin}` } },
+    { window: { ...window, trigger: `密碼係 ${pin}` } },
+    { window: { ...window, trigger: `The passcode is “${pin}”.` } }]) {
     assert.deepEqual(await judge(input), { action: 'deny', reason: 'evidence_uninspectable' });
   }
   assert.equal(sent.length, 0);

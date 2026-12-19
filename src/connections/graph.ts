@@ -3,7 +3,7 @@ import { graphScopes, needs } from '../auth.ts';
 import { token } from '../entra.ts';
 import { logins, saveLogin, type Offer } from '../logins.ts';
 import { REDACTED, redactAuditTarget, sanitizePath } from '../shared/redact.ts';
-import { hasCredentialLink } from '../evidence-redaction.ts';
+import { hasCredentialEvidence } from '../evidence-redaction.ts';
 import type { Request, Type } from '../connections.ts';
 
 export function encodeGraphPathPart(s: string): string {
@@ -85,7 +85,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
   if (segments.some(s => !s || /[/\\\x00-\x1f\x7f]/.test(s) || s === '.' || s === '..')) throw new HttpError(403, `${sanitizePath(rawBare)}: each part of the path is a name, none empty, with no / or \\ in it, nor . or ..`);
   const bare = `/${segments.map(encodePart).join('/')}`, path = bare + url.search;
   // Withhold a sensitive path without losing the reason a selection was refused.
-  const safeBare = hasCredentialLink(bare) ? REDACTED : sanitizePath(bare);
+  const safeBare = hasCredentialEvidence(bare) ? REDACTED : sanitizePath(bare);
   // /me is the runner, and mailFolders('inbox') is mailFolders.
   const segs = segments[0].toLowerCase() === 'me' ? ['users', runner, ...segments.slice(1)] : segments;
   const [rawTop, id = '', rawPart = ''] = segs.map(s => s.replace(/\(.*$/, '')), top = rawTop.toLowerCase(), part = rawPart.toLowerCase();

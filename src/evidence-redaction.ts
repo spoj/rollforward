@@ -8,7 +8,12 @@ const AUTH_MARKER = /(?:^|[._~ -])(?:auth|login|sign[-_]?in|otp|totp|pin|session
 const CHALLENGE = /(?:^|[-_.])(?:verify|verification|confirm|challenge|reset|activate|recover|magic(?:-link)?|ticket)(?:$|[-_.]|\d)/i;
 const INLINE_CODE = /^(?:otp|totp|pin|mfa|passcode|ticket|magic-link)(?:[-_.~][a-z0-9]+|\d+)$/i;
 const ABSOLUTE = /^(?:https?:)?\/\/[^/?#]*/i;
-const LINK = /https?:(?:\/{2}|_{2})[^\s"'<>`\\]+|(?<![\w:/])\/[^\s"'<>`\\]+/gi;
+// Also recognize links pasted without a scheme. Start at a label boundary so
+// a long run of letters or domain labels cannot cause quadratic rescanning.
+const LINK = /(?:https?:(?:\/{2}|_{2})|(?<![\w:/])\/|(?<![\w./:-])(?:[a-z\d-]{1,63}\.)+[a-z\d-]{1,63}(?::\d{1,5})?\/)[^\s"'<>`\\]+/gi;
+// The generic scrubber already handles key=value. Do not guess where a
+// value ends in prose; the surrounding words can qualify an approval.
+const PROSE_SECRET = /(?:\b(?:password|passwd|passphrase|passcode|pwd|pin|otp|totp|(?:one[- ]time|verification|security|recovery|authentication)[- ]code|(?:api|private|secret|access)[- ]key|(?:access|refresh|auth|bearer)[- ]token|client[- ]secret)\b[\s"'*]*(?:(?:is|was|equals?)\b|：)|(?:密[碼码]|口令|驗證碼|验证码|動態碼|动态码)\s*(?:係|是|為|为|[:：=]))\s*\S/iu;
 const MAX_TEXT = 64 * 1024;
 
 function authPath(path: string, allowEntry: boolean, parameters: boolean) {
@@ -28,6 +33,7 @@ function links(text: string, allowEntry: boolean, nested = true) {
     // Old standalone tasks took their label from the first prompt and replaced
     // slashes with underscores to make a folder name. Never undo that on disk.
     if (/^https?:__/i.test(raw)) raw = raw.replaceAll('_', '/');
+    if (!raw.startsWith('/') && !/^https?:/i.test(raw)) raw = 'https://' + raw;
     const url = URL.parse(raw, 'https://relative.invalid/');
     if (!url) continue;
     if (url.username || url.password) return true;
@@ -50,13 +56,13 @@ function links(text: string, allowEntry: boolean, nested = true) {
   return false;
 }
 
-export function hasCredentialLink(text: string, allowEntry = false): boolean {
+export function hasCredentialEvidence(text: string, allowEntry = false): boolean {
   if (!text) return false;
   if (text.length > MAX_TEXT) return true;
   // Inspect at most two layers of common URL/JSON escapes. This is a detector,
   // not a decoder for business evidence; ordinary references stay as written.
   for (let pass = 0; pass < 3; pass++) {
-    if (links(text, allowEntry)) return true;
+    if (PROSE_SECRET.test(text) || links(text, allowEntry)) return true;
     const decoded = text.replace(/(?:%|\\u00)([0-7][\da-f])|\\\//gi,
       (_, byte: string | undefined) => byte ? String.fromCharCode(parseInt(byte, 16)) : '/');
     if (decoded === text) break;
@@ -67,6 +73,6 @@ export function hasCredentialLink(text: string, allowEntry = false): boolean {
 
 export function redactEvidenceTarget(raw: string): string {
   const safe = redactAuditTarget(raw);
-  return hasCredentialLink(safe) ? REDACTED : safe;
+  return hasCredentialEvidence(safe) ? REDACTED : safe;
 }
-export const redactEvidenceLabel = (text: string) => hasCredentialLink(text) ? REDACTED : scrubFreeTextSecrets(text);
+export const redactEvidenceLabel = (text: string) => hasCredentialEvidence(text) ? REDACTED : scrubFreeTextSecrets(text);

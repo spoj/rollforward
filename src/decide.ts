@@ -2,7 +2,7 @@ import { OPENROUTER_CLASSIFIER_MODELS } from '@earendil-works/pi-ai/providers/op
 import * as openrouter from './connections/openrouter.ts'
 import { MAX_AUTHORITY_JSON_BYTES, type AuthorityContext, type Decide, type DecideConfig, type Verdict } from './execpolicy.ts'
 import { parseJsonSafe, scrubText } from './redact.ts'
-import { hasCredentialLink, redactEvidenceLabel } from './evidence-redaction.ts'
+import { hasCredentialEvidence, redactEvidenceLabel } from './evidence-redaction.ts'
 
 export const DEFAULT_SYSTEM_ONE_ALLOW_THRESHOLD = 0.85
 
@@ -241,7 +241,7 @@ export function createDecider(
     // a partial case as if its target or payload were exact. Images are separate.
     let unsafe = false
     const json = JSON.stringify(textPayload, (k, v) => {
-      unsafe ||= hasCredentialLink(k) || (typeof v === 'string' && hasCredentialLink(v))
+      unsafe ||= hasCredentialEvidence(k) || (typeof v === 'string' && hasCredentialEvidence(v))
       return v
     })
     if (unsafe) return { action: 'deny', reason: 'evidence_uninspectable' }
