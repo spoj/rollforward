@@ -135,6 +135,29 @@ test('a clear read can pass; a change needs an actual approval, and unknown or m
   assert.ok(!JSON.stringify(inst.log).includes('action=save'));
 });
 
+test('exact browser JSON-suffix evidence gets the same review and approval checks as JSON', async t => {
+  const inst = period(), seen: DecideInput[] = [];
+  const s = session(inst, async q => {
+    seen.push(q);
+    return q.req?.path === '/not-approved' ? { action: 'allow', effect: 'change', reason: 'unbound' } : change(q);
+  });
+  t.after(s.stop);
+  const body = '{"row":1,"action":"save"}', suffix = 'application/merge-patch+json';
+  const json = (path: string, reqType = suffix) => ({ ...projection(body, path), reqType, declaredBytes: Buffer.byteLength(body) });
+  assert.deepEqual(await s.check(
+    json('/plain', 'application/json'), json('/merge'), json('/not-approved', 'application/vnd.api+json'),
+    json('/opaque', 'application/octet-stream'), json('/redacted', 'application/<redacted>+json'),
+    json('/data-like', 'application/vnd.very-long-custom-vendor-api-payload-format+json'),
+    { ...json('/duplicate'), dupKeys: true },
+    { ...projection('', '/base.css'), reqType: 'application/octet-stream', declaredBytes: 0 },
+  ), ['allow', 'allow', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny']);
+  assert.deepEqual(seen.map(q => [q.req?.reqType, q.bodyPreview]), [
+    ['application/json', body], [suffix, body], ['application/vnd.api+json', body],
+  ]);
+  assert.equal(inst.log.filter(e => e.claim).length, 2);
+  assert.ok(inst.log.some(e => e.reason === 'no_approval'));
+});
+
 test('only one concurrent claim; no retry even across browser sessions; another row is a separate effect', async t => {
   const inst = period();
   const s = session(inst, change);

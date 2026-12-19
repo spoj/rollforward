@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildRunAuthorityAndTask, recordStage2Cost, resolveLiveExecPolicyDecider } from './connections.ts';
 import { evidence, includesApproval, loadExecPolicyConfig, stage1, type Decide, type Verdict } from './execpolicy.ts';
-import { DESC_V, EXTRACTOR_V, REDACT_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
+import { DESC_V, EXTRACTOR_V, REDACT_V, SAFE_METHODS, normalizeContentType, type SafeRequestProjection } from './extract.ts';
 import { guardMode, knownRead, type GuardMode, type GuardProjection } from './guard-policy.ts';
 import { logIndex } from './messages.ts';
 import { parseJsonSafe, sanitizeUrl, scrubFreeTextSecretsDetailed } from './redact.ts';
@@ -47,6 +47,15 @@ async function exchange(endpoint: string, signal: AbortSignal, decision?: { id: 
   return parsed.value;
 }
 
+function supportedType(type: unknown, hasBody: boolean) {
+  if (type === undefined) return true;
+  if (typeof type !== 'string') return false;
+  if (/^(?:application\/(?:json|x-www-form-urlencoded)|text\/plain)(?:;\s*charset=utf-8)?$/i.test(type)) return true;
+  // The browser verifies nonempty +json bodies like JSON and offers the normalized type.
+  // Keep the actual subtype for judgment, but not a redacted or data-like value.
+  return hasBody && /^application\/[a-z0-9_.+-]{1,122}\+json$/.test(type) && normalizeContentType(type) === type;
+}
+
 // The browser is a trusted, authenticated producer. Still reject incomplete or legacy
 // projections, and only forward the data needed by the classifier, not arbitrary headers,
 // extra fields, a screenshot, request outcomes or later contents of the page.
@@ -68,8 +77,7 @@ function project(site: string, r: GuardProjection): { req: SafeRequestProjection
   // have an effect. Do not let a classifier fill in a missing amount, target or verb.
   if (typeof r.authority !== 'string' || !r.authority || typeof r.path !== 'string' || !r.path.startsWith('/') ||
       r.url !== `${r.scheme}://${r.authority}${r.path}` || /[?#…]|\[redacted/i.test(r.url) ||
-      hasCredentialEvidence(r.url) || sanitizeUrl(r.url).url !== r.url || (r.reqType !== undefined && (typeof r.reqType !== 'string' ||
-        !/^(?:application\/(?:json|x-www-form-urlencoded)|text\/plain)(?:;\s*charset=utf-8)?$/i.test(r.reqType)))) return;
+      hasCredentialEvidence(r.url) || sanitizeUrl(r.url).url !== r.url || !supportedType(r.reqType, r.prefixBytes > 0)) return;
   const preview = r.bodyPreview;
   if (r.prefixBytes) {
     if (typeof preview !== 'string' || !preview || Buffer.byteLength(preview) > 2048 || /…|\[redacted/i.test(preview)) return;
