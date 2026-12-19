@@ -46,6 +46,8 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
   const drains: number[] = [], deletes: string[] = [];
   let startGate: PromiseWithResolvers<void> | undefined, sealGate: PromiseWithResolvers<void> | undefined;
   let startSeen: PromiseWithResolvers<string>, sealSeen: PromiseWithResolvers<string>;
+  let drainGate: { id: string; seen: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> } | undefined;
+  const holdDrain = (id: string) => drainGate = { id, seen: Promise.withResolvers<void>(), resume: Promise.withResolvers<void>() };
   let root: string, serial = 0;
 
   const service = createServer(async (req, res) => {
@@ -73,8 +75,13 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
       return sealFails ? send(502, { error: remoteSecret }) : send(200, { sealed: true, state: cookie(remoteSecret), logCursor: httpRows.length, cdpCursor: cdpRows.length, shotCursor: 0 });
     }
     const params = new URL(req.url!, 'http://private.test').searchParams;
+    if (what === 'page') return send(200, { url: baseSite.url, password: false });
     if (what === 'shots') return send(200, { items: [], nextSeq: 0 });
     if (what === 'log' || what === 'cdp-log') {
+      if (drainGate?.id === id) {
+        drainGate.seen.resolve();
+        await drainGate.resume.promise;
+      }
       const after = Number(params.get('after')), rows = what === 'log' ? httpRows : cdpRows;
       (what === 'log' ? drains : cdpDrains).push(after);
       if (malformedPage) return send(200, { entries: [{ method: 'POST' }], nextCursor: rows.length });
@@ -89,8 +96,9 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
       deleted.push(id);
       if (ack === 'lost') return res.destroy();
       // Plain DELETE on a guarded browser returns the whole reduced log, without numbers or attribution.
+      const value = opened.find(x => x.id === id)?.body.ttl_s === 300 ? 'kept-alive' : remoteSecret;
       return send(200, params.get('sealed') === '1' ? { deleted: true }
-        : { state: cookie(remoteSecret), log: [{ method: log[0].method, url: log[0].url, status: 200 }] });
+        : { state: cookie(value), log: [{ method: log[0].method, url: log[0].url, status: 200 }] });
     }
     return send(404, {});
   });
@@ -114,9 +122,9 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
       return () => stopped.push(opts.sessionId);
     },
   } });
-  const { Browsers, drainBrowserJudgments, judgeBrowserSession, listBrowserAudits, probeCapabilities, readBrowserAudit, reap, resumePendingBrowserJudgments } = await import('../src/browsers.ts');
+  const { Browsers, drainBrowserJudgments, judgeBrowserSession, keepAlive, listBrowserAudits, probeCapabilities, readBrowserAudit, reap, releaseReapHolds, resumePendingBrowserJudgments } = await import('../src/browsers.ts');
   const all: InstanceType<typeof Browsers>[] = [];
-  const loginAs = (value: string, generation = 'first') => saveLogin(owner, { id: login, kind: 'website', site: catalog, name: 'Vendor', since: 'fixed', generation, offers: [{ id: login, name: 'Vendor' }] }, JSON.stringify(cookie(value)));
+  const loginAs = (value: string, generation = 'first', keepalive?: string) => saveLogin(owner, { id: login, kind: 'website', site: catalog, name: 'Vendor', since: 'fixed', generation, keepalive, offers: [{ id: login, name: 'Vendor' }] }, JSON.stringify(cookie(value)));
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'rf-browser-guard-bridge-'));
@@ -138,22 +146,25 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     echo = undefined;
     startSeen = Promise.withResolvers();
     sealSeen = Promise.withResolvers();
-    startGate = sealGate = undefined;
+    startGate = sealGate = drainGate = undefined;
   });
   function running(decide?: ConstructorParameters<typeof Browsers>[2], autonomous = false) {
     const dir = join(root, 'series', 's');
     mkdirSync(dir, { recursive: true });
     startMessageStore(dir);
     ownSeries('s', owner, [login], autonomous);
-    const inst = createInstance('s', 'Week', owner);
-    inst.append('server', 'run', { run: 1, runner: owner, authority: authority(inst) });
-    const b = new Browsers(inst, 1, decide);
+    return runBrowsers(createInstance('s', 'Week', owner), 1, decide);
+  }
+  function runBrowsers(inst: ReturnType<typeof instance>, run = 1, decide?: ConstructorParameters<typeof Browsers>[2]) {
+    inst.append('server', 'run', { run, runner: owner, authority: authority(inst) });
+    const b = new Browsers(inst, run, decide);
     all.push(b);
     return b;
   }
   afterEach(async () => {
     startGate?.resolve();
     sealGate?.resolve();
+    drainGate?.resume.resolve();
     sealFails = drainFails = malformedPage = false;
     ack = undefined;
     await Promise.allSettled(all.splice(0).map(b => b.end()));
@@ -328,12 +339,110 @@ if (!process.execArgv.includes('--experimental-test-module-mocks')) {
     openStore(root);
     return instance(b.inst.id);
   }
-  function replacement(inst: ReturnType<typeof instance>) {
-    inst.append('server', 'run', { run: 2, runner: owner, authority: authority(inst) });
-    const b = new Browsers(inst, 2);
-    all.push(b);
-    return b;
+  const replacement = (inst: ReturnType<typeof instance>) => runBrowsers(inst, 2);
+
+  for (const [day, stage] of ['live close', 'reap after failed seal', 'restart after confirmed seal'].entries()) {
+    test(`a sealed manual browser releases its login during ${stage}, not its instance's audit slot`, OPTIONS, async () => {
+      const now = new Date(Date.UTC(2030, 0, day + 1));
+      writeJson('capabilities.json', { keepalive: [owner] });
+      loginAs('seed', 'first', '2030-02-01T00:00:00Z');
+      const b = running(), id = (await b.browser(site))!;
+      const driver = new PassThrough();
+      b.beginManual(site, owner, id, driver, () => true, () => {}).onStatus(101);
+      const sealed = stage === 'restart after confirmed seal';
+      if (stage !== 'live close') {
+        sealFails = !sealed;
+        drainFails = sealed;
+        await assert.rejects(b.close(site), /could not finish closing/);
+        assert.equal(readJson<any>('browsers.json', {})[id]?.phase, sealed ? 'sealed' : 'open');
+        sealFails = drainFails = false;
+      }
+      const inst = sealed ? reload(b) : b.inst;
+      if (sealed) releaseReapHolds(); // forget process-local restart holds as a new server would
+      const sibling = runBrowsers(createInstance('s', 'Sibling', owner));
+      if (!sealed) {
+        const conn = new PassThrough();
+        const waiting = sibling.browser(site, conn);
+        try {
+          await wait(() => sibling.inst.log.some(e => e.action === 'wait'));
+          await keepAlive(now);
+          assert.equal(opened.length, 1, 'active or unconfirmed manual browser still holds the login');
+        } finally { conn.destroy(); }
+        assert.equal(await waiting, undefined, 'a canceled waiter must not open a browser');
+      }
+
+      const gate = holdDrain(id);
+      const closing = stage === 'live close' ? b.close(site) : (await reap(sealed ? undefined : { skipLive: true })).closed;
+      try {
+        await gate.seen.promise;
+        assert.equal(readJson<any>('browsers.json', {})[id]?.phase, 'sealed');
+        assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed');
+        const same = replacement(inst);
+        await assert.rejects(same.browser(site), /still closing/);
+        await keepAlive(now);
+        assert.deepEqual(opened.map(x => x.path), ['/v5/sessions', '/v4/sessions'], 'keepalive can run during the sealed manual drain');
+        assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'kept-alive');
+        assert.notEqual(await sibling.browser(site), id);
+        assert.deepEqual(opened.at(-1)?.body.state, cookie('kept-alive'));
+        assert.equal(remotes.has(id), true);
+        await assert.rejects(same.browser(site), /still closing/);
+      } finally {
+        gate.resume.resolve();
+        await closing;
+      }
+      assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'kept-alive', 'manual recovery cannot overwrite refreshed state');
+      assert.equal(inst.log.filter(e => e.sessionId === id && e.action === 'manual-ended').length, 1);
+      assert.equal(readBrowserAudit(inst, id).integrity.ok, true);
+      assert.ok(deletes.includes(`/sessions/${id}?sealed=1`));
+    });
   }
+
+  test('a waiter still needs its grant after manual seal releases the login', OPTIONS, async () => {
+    const b = running(), id = (await b.browser(site))!, driver = new PassThrough();
+    b.beginManual(site, owner, id, driver, () => true, () => {}).onStatus(101);
+    const sibling = runBrowsers(createInstance('s', 'Sibling', owner));
+    const refused = assert.rejects(sibling.browser(site), { status: 403 });
+    void refused.catch(() => {});
+    await wait(() => sibling.inst.log.some(e => e.action === 'wait'));
+    const gate = holdDrain(id);
+    try {
+      writeJson('grants.json', {});
+      await gate.seen.promise;
+      assert.equal(driver.destroyed, true);
+      await refused;
+      assert.equal(opened.length, 1);
+    } finally {
+      gate.resume.resolve();
+      await b.end();
+    }
+    assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed');
+  });
+
+  test('sealed recovery of an ordinary browser still holds the login until writeback', OPTIONS, async () => {
+    writeJson('capabilities.json', { keepalive: [owner] });
+    loginAs('seed', 'first', '2030-02-01T00:00:00Z');
+    const b = running(), id = (await b.browser(site))!;
+    drainFails = true;
+    await assert.rejects(b.close(site), /could not finish closing/);
+    assert.equal(readJson<any>('browsers.json', {})[id]?.phase, 'sealed');
+    const sibling = runBrowsers(createInstance('s', 'Sibling', owner));
+    const next = sibling.browser(site);
+    await wait(() => sibling.inst.log.some(e => e.action === 'wait'));
+    drainFails = false;
+    const gate = holdDrain(id);
+    const recovery = await reap({ skipLive: true });
+    try {
+      await gate.seen.promise;
+      await keepAlive(new Date('2030-01-04T00:00:00Z'));
+      assert.equal(opened.length, 1);
+      assert.equal(JSON.parse(secret(owner, login)).cookies[0].value, 'seed');
+    } finally {
+      gate.resume.resolve();
+      await recovery.closed;
+    }
+    assert.notEqual(await next, id);
+    assert.deepEqual(opened.at(-1)?.body.state, cookie(remoteSecret));
+  });
 
   for (const connected of [false, true]) test(`manual restart after ${connected ? '101' : 'reservation'} leaves one durable, honest warning`, OPTIONS, async () => {
     const b = running(), id = (await b.browser(site))!;
