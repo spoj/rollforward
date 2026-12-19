@@ -2877,6 +2877,7 @@ function showDraftHint(text) {
   hint.hidden = !d.report;
   hint.textContent = d.report ? `Not approved · Draft only: ${d.report} · Weekdays through ${d.label} ${d.year || '(year needed)'} · ${d.zone || 'Time zone needed'} · Never send` : '';
 }
+const draftSizeNote = '<div class="sub">Short reports only: at most 2,048 UTF-8 bytes of text. The complete draft must fit the review without edits.</div>';
 function draftRepeatHtml(cfg, row) {
   const { composer, mailboxes } = cfg;
   if (!mailboxes.length) return '<p>Outlook draft only is unavailable. It needs pilot enrollment, enforcement and a selected Microsoft 365 mailbox with draft access. No comment or approval recorded.</p>';
@@ -2885,7 +2886,7 @@ function draftRepeatHtml(cfg, row) {
   const match = m => r ? row.status === 'active' && m.name === r.name && m.offer === d.offer : m.offer === hints.offer;
   const mailbox = mailboxes.filter(match).length === 1 ? mailboxes.findIndex(match) : -1;
   return `<h3>${r ? 'Edit' : 'Record'} · Outlook draft only</h3>`
-    + '<div><b>At most one draft per weekday · Never send</b><br>Monday–Friday. One attempt across the series. Plain text only, no recipients or attachments.</div>'
+    + '<div><b>At most one draft per weekday · Never send</b><br>Monday–Friday. One attempt across the series. Plain text only, no recipients or attachments.</div>' + draftSizeNote
     + `<label for="repeat-instruction">Your instruction</label><textarea id="repeat-instruction" rows="3" required${composer?.text ? ' readonly' : ''}>\n${esc(instruction)}</textarea>`
     + `<label for="repeat-report">Report name (exact subject)</label><input id="repeat-report" type="text" value="${esc(d.report)}" maxlength="160" required>`
     + `<label for="repeat-box">Save in Drafts of</label><select id="repeat-box" required><option value="">Choose a mailbox…</option>${mailboxes.map(({ name, offer }, i) =>
@@ -2908,7 +2909,7 @@ function repeatHtml(cfg) {
     + `<div class="sub">Recorded ${utc(r.at)} · expires ${utc(r.expires)}</div>`;
   const list = rules.map(({ rule, original, status, attemptUsedOn }) => {
     const expired = status === 'expired';
-    return '<hr>' + detail(rule)
+    return '<hr>' + detail(rule) + (rule.draft ? draftSizeNote : '')
       + (attemptUsedOn ? `<div><b>Attempt used for ${esc(attemptUsedOn)}.</b> Check Audit or Outlook for the result.</div>` : '')
       + (JSON.stringify(rule) === JSON.stringify(original) ? '' : `<details><summary>Original instruction and limits</summary>${detail(original)}</details>`)
       + (expired ? '<div class="sub">Expired</div>' : (status === 'unavailable' ? '<div class="sub">Not in effect. The destination or credentials changed.</div>' : '')

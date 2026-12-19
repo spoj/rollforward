@@ -114,6 +114,22 @@ test('draft-only evidence and final claim both exclude every unsupported operati
   assert.equal(claim(saved.id, revision), true);
 });
 
+test('a weekday report must fit the complete preview, measured in bytes, without rewriting its text', t => {
+  const { add, review, claim, settings } = fixture(t), saved = add();
+  const report = (content: string) => operation(undefined, { ...msg, body: { ...msg.body, content } });
+  const limit = '總 '.repeat(512);
+  assert.equal(Buffer.byteLength(limit), 2048);
+  const exact = report(limit), before = review(exact);
+  assert.deepEqual(before.rules, [saved]);
+  for (const text of [limit + '!', '{"total": 10}', 'A' + '\n'.repeat(2047)]) {
+    const op = report(text);
+    assert.deepEqual(review(op).rules, []);
+    assert.equal(claim(saved.id, before.revision, op), false);
+    assert.equal(settings().rules[0].attemptUsedOn, undefined);
+  }
+  assert.equal(claim(saved.id, before.revision, exact), true);
+});
+
 test('once per local weekday across interrupted attempts, siblings, restart, edit, Stop and re-add', t => {
   const { root, me, add, settings, inst, sibling, review, worker, claim } = fixture(t);
   const saved = add(), id = saved.id, first = review();
