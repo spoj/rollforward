@@ -4701,11 +4701,19 @@ test('Close shows the instance schedules that will end, not the series schedule,
     await json(call('PUT', `/api/wakes/${inst}`, { at: '+3d', text: 'One-time check' }));
     await json(call('PUT', `/api/wakes/${inst}`, { at: '+3d', monthly: { kind: 'last' }, paused: true, text: '<b>Monthly check</b>' }));
     const keep = await json(call('PUT', `/api/wakes/${series}`, { at: '+3d', text: 'Keep series schedule' }));
-    await fireFixtureRequests(root, { closepreview: { target: inst, from: 'bob@demo.test', text: 'Pending check request' } });
+    const requester = 'bob@demo.test', login = await entra.signIn(origin, requester);
+    const cookie = login.headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
+    const future = await fetch(`${origin}/api/wakes/${inst}`, { method: 'PUT', headers: { cookie },
+      body: JSON.stringify({ at: '+3d', days: ['fri'], times: ['10:00'], tz: 'UTC', paused: true, text: '<b>Future check request</b>' }) });
+    assert.equal(future.status, 200, await future.text());
+    await fireFixtureRequests(root, { closepreview: { target: inst, from: requester, text: 'Pending check request' } });
     await tab.goto(`${origin}/#/${inst}`);
     await tab.click('#bar [data-act=close]');
     await tab.waitForSelector('#ask[open]');
     assert.match(await tab.locator('#ask .close-schedules').innerText(), /Monthly.*Rolls over/, 'ungranted admin sees the default outcome');
+    const futureRows = tab.locator('#ask .close-future-requests');
+    assert.equal(await futureRows.count(), 1, 'future requests have their own list');
+    assert.match(await futureRows.innerText(), /Requested by bob@demo\.test.*No automatic run.*Rolls over/);
     await tab.click('#ask button:text-is("Cancel")');
     await json(call('PUT', '/capabilities', { cap: 'period-close', add: ['admin@demo.test'] }));
     await tab.click('#bar [data-act=close]');
@@ -4715,7 +4723,11 @@ test('Close shows the instance schedules that will end, not the series schedule,
     assert.match(wording, /Once .*One-time check/);
     assert.match(wording, /Monthly .*Paused — <b>Monthly check<\/b>/);
     assert.equal(await tab.locator('#ask .close-schedules b').count(), 0, 'schedule text is shown as text');
+    assert.match(await futureRows.innerText(), /<b>Future check request<\/b>.*Requested by bob@demo\.test.*No automatic run.*Ends/);
+    assert.equal(await futureRows.locator('b').count(), 0, 'future request text is shown as text');
+    assert.doesNotMatch(await tab.locator('#ask .close-schedules').innerText(), /Future check request/);
     assert.match(await tab.locator('#ask .close-requests').innerText(), /Pending check request/);
+    assert.doesNotMatch(await tab.locator('#ask .close-requests').innerText(), /Future check request/);
     assert.doesNotMatch(wording, /Keep series schedule/);
 
     await json(call('PUT', `/api/wakes/${inst}`, { at: '+4d', text: 'Late schedule' }));

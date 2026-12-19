@@ -547,7 +547,10 @@ function closePlan(inst: Instance, t: Tree, who: Me, settings: Readonly<SeriesSe
   const { byTarget, requestsByTarget } = grouped(wakesView());
   const schedules = (byTarget.get(inst.id) ?? []).map(([id, k]) => {
     const { at, days, monthly, times, tz, paused, text, check } = k;
-    return { id, at, days, monthly, times, tz, paused, text, check, rollsOver: !endSchedules && !s.single && canRollAtClose(k) };
+    // Like fire(), only an explicit false is eligible to run. Don't expose a run's stored source path.
+    const requestOnly = k.request !== false;
+    return { id, at, days, monthly, times, tz, paused, text, check, rollsOver: !endSchedules && !s.single && canRollAtClose(k),
+      ...(requestOnly && { requestOnly, from: k.inst ? 'agent' : k.from }) };
   });
   const requests = (requestsByTarget.get(inst.id) ?? []).map(([id, { at, from, text, message }]) => ({ id, at, from, text, message }));
   const current = { by: who.email, epoch: settings.epoch, workspace: s.workspace };

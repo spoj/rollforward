@@ -4544,10 +4544,15 @@ async function onAct(act, el) {
     const targetSeriesPath = seriesPath(cur);
     const text = task ? 'It becomes the record, approving nothing.' : "It becomes this period's record and an example for later instances, approving nothing.";
     const list = (cls, label, rows) => rows.length ? `<p>${label}</p><ul class="${cls}">${rows.map(row => `<li>${row}</li>`).join('')}</ul>` : '';
+    const cadence = k => `${esc(formatWakeCadence(k))}${k.paused ? ' · Paused' : ''}${k.text ? ` — ${esc(k.text)}` : ''}`;
+    const disposition = k => k.rollsOver ? 'Rolls over' : 'Ends';
+    const schedules = plan.schedules.filter(k => !k.requestOnly);
     const effects = (plan.endSchedules ? '<p>Closing ends all schedules for this instance, including paused schedules. They won’t roll over. Series schedules stay in place.</p>' : '')
-      + list('close-schedules', 'Schedules for this instance:', plan.schedules.map(k =>
-        `${esc(formatWakeCadence(k))}${k.paused ? ' · Paused' : ''}${k.text ? ` — ${esc(k.text)}` : ''}${k.check ? ` · Check: ${esc(k.check)}` : ''} · ${k.rollsOver ? 'Rolls over' : 'Ends'}`))
-      + (plan.endSchedules && !plan.schedules.length ? '<p>No schedules are set for this instance.</p>' : '')
+      + list('close-schedules', 'Schedules for this instance:', schedules.map(k =>
+        `${cadence(k)}${k.check ? ` · Check: ${esc(k.check)}` : ''} · ${disposition(k)}`))
+      + (plan.endSchedules && !schedules.length ? '<p>No schedules are set for this instance.</p>' : '')
+      + list('close-future-requests', 'Future wake requests for this instance:', plan.schedules.filter(k => k.requestOnly).map(k =>
+        `${cadence(k)} · Requested by ${esc(k.from === 'agent' ? 'Agent' : k.from)} · No automatic run · ${disposition(k)}`))
       + list('close-requests', 'Pending requests to wake this instance will be removed:', plan.requests.map(r =>
         `${esc(r.from)} · ${esc(when(r.at))}${r.text ? ` — ${esc(r.text)}` : ''}`))
       + list('close-asks', 'Closing accepts what the agent did for these outstanding asks. It does not approve them:', plan.asks.map(a =>
