@@ -4199,14 +4199,14 @@ server.on('upgrade', (req, socket, head) => {
   let to, handoff: ReturnType<Browsers['beginManual']> | undefined;
   if (me && signIn && (isSignIn(me.email, signIn[1]) || can(me, 'vpn') && isVpnSignIn(me.email, signIn[1]))) {
     to = `/sessions/${signIn[1]}/${signIn[2]}`;
-    const may = () => { const now = session(req); return !!now && (isSignIn(now.email, signIn[1]) || can(now, 'vpn') && isVpnSignIn(now.email, signIn[1])); };
+    const may = () => { const now = session(req); return now?.email === me.email && (isSignIn(now.email, signIn[1]) || can(now, 'vpn') && isVpnSignIn(now.email, signIn[1])); };
     const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
     changes.on('change', cut);
     socket.on('close', () => changes.off('change', cut));
   }
   if (me && probe && me.role === 'admin' && isProbe(me.email, probe[1])) {
     to = `/sessions/${probe[1]}/${probe[2]}`;
-    const may = () => { const now = session(req); return !!now && now.role === 'admin' && isProbe(now.email, probe[1]); };
+    const may = () => { const now = session(req); return now?.email === me.email && now.role === 'admin' && isProbe(now.email, probe[1]); };
     const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
     changes.on('change', cut);
     socket.on('close', () => changes.off('change', cut));
@@ -4225,7 +4225,6 @@ server.on('upgrade', (req, socket, head) => {
         handoff = w.browsers.beginManual(run[2], me.email, sid, socket, may, () => {
           if (active.get(w.inst.id)?.browsers === w.browsers) kick(w.inst, true);
         });
-        closeOnLogout(req, socket);
       } else {
         if (url!.searchParams.has('manual')) throw new HttpError(404, 'no matching manual handoff');
         w.browsers.drive(run[2], me.email, socket);
@@ -4239,6 +4238,7 @@ server.on('upgrade', (req, socket, head) => {
     }
   } catch {}
   if (!to) return socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
+  closeOnLogout(req, socket);
   passUpgrade(req, socket, head, to, undefined, handoff);
 });
 // An update drains the server before it stops it (waker.ts drain()), heard before top-level awaits yield, as Node ends on a

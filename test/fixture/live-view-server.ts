@@ -5,9 +5,10 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Browsers } from '../../src/browsers.ts';
 import { authority, saveLogin } from '../../src/logins.ts';
+import { listenRun } from '../../src/sandbox.ts';
 import { createInstance } from '../../src/store.ts';
 import { saveTree, writeJson } from '../../src/system.ts';
-import { active, type Active } from '../../src/waker.ts';
+import { active, byToken, type Active } from '../../src/waker.ts';
 import { seedCatalogSites } from '../catalog-fixture.ts';
 import { ownSeries } from '../owner-fixture.ts';
 
@@ -44,7 +45,11 @@ const [v4, v5] = await Promise.all(sites.map(site => browsers.browser(site)));
 assert.ok(v4 && v5);
 assert.equal(browsers.view('plain', v4)?.guarded, false);
 assert.equal(browsers.view('protected', v5)?.guarded, true);
-active.set(inst.id, { inst, n: 1, runner: owner, authority: selected, workspace: 'w', browsers } as Active);
+const token = 'fixture-run', socketPath = join(root, 'run.sock');
+const run = { inst, n: 1, runner: owner, authority: selected, workspace: 'w', browsers, token } as Active;
+active.set(inst.id, run);
+byToken.set(token, run);
+await once(listenRun(socketPath, token), 'listening');
 
 const post = async (path: string, body: object = {}) => {
   const r = await fetch(base + path, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -59,4 +64,4 @@ assert.ok(signIn && probe && vpn);
 process.send!({ views: {
   signIn: `/signins/${signIn}/view`, probe: `/probes/${probe}/view`, vpn: `/signins/${vpn}/view`,
   v4: `/runs/${inst.id}/plain/view`, v5: `/runs/${inst.id}/protected/view`,
-}, v5 });
+}, v5, agent: { socketPath, path: `/browsers/${token}/plain` } });

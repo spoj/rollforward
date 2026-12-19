@@ -309,19 +309,24 @@ function cookie(name: string, value: string, maxAge: number, path = '/') {
   return `${name}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${requireResolvedOrigin().secure ? '; Secure' : ''}`;
 }
 
-export function session(req: IncomingMessage): Me | null {
+function sessionParts(req: IncomingMessage) {
   const [email = '', exp = '', sig = ''] = (cookies(req).rf_session ?? '').split('.');
-  const id = unb64(email), u = usersView()[id];
+  return { id: unb64(email), exp, sig };
+}
+
+export function session(req: IncomingMessage): Me | null {
+  const { id, exp, sig } = sessionParts(req), u = usersView()[id];
   if (!u || !(Number(exp) > Date.now()) || !same(sig, mac(`${id} ${exp} ${u.epoch ?? 0}`))) return null;
   return asPerson(id, u);
 }
 
-// Clearing the cookie in another tab cannot change the original Upgrade
-// request. Hold only live sockets by a digest of the verified session signature.
+// Clearing the cookie in another tab cannot change the original Upgrade request.
+// Index live sockets by the verified session's signed fields; the same cookie
+// can still disconnect them after expiry.
 const logoutSockets = new Map<string, Set<Duplex>>();
 function logoutId(req: IncomingMessage) {
-  const sig = cookies(req).rf_session?.split('.')[2];
-  return sig && createHash('sha256').update(sig).digest('hex');
+  const { id, exp, sig } = sessionParts(req);
+  if (id && exp && sig) return createHash('sha256').update(JSON.stringify([id, exp, sig])).digest('hex');
 }
 export function closeOnLogout(req: IncomingMessage, socket: Duplex) {
   const id = logoutId(req);
