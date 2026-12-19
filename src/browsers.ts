@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { connect, isIP } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
-import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request as httpRequest, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -15,7 +15,7 @@ import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern }
 import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, isSelfRollForwardHost, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
-import { act, changes, readJson, readView, replaceFile, rfDir, touchView, tree, treeView } from './system.ts';
+import { act, appendLine, changes, readJson, readView, replaceFile, rfDir, touchView, tree, treeView } from './system.ts';
 import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, evidence, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
@@ -2702,6 +2702,9 @@ function repairJsonlStream(filePath: string, numberedOnly = false): { entries: a
   }
   const entries: any[] = [];
   let maxCursor = 0;
+  // Only a contiguous prefix proves a guarded drain. Leave rows after a hole on disk in case the
+  // browser disappears, and merge any replay appended after them by number, once at load or publish.
+  let suffix: Map<number, any> | undefined;
   if (end === 0) return { entries, maxCursor, anomalies };
   for (const line of raw.subarray(0, end - 1).toString('utf8').split('\n')) {
     if (!line.trim()) { anomalies++; continue; }
@@ -2711,10 +2714,23 @@ function repairJsonlStream(filePath: string, numberedOnly = false): { entries: a
     const n = obj.n;
     if (typeof n === 'number' && Number.isInteger(n) && n >= 1) {
       if (n <= maxCursor) continue;
-      if (numberedOnly && n !== maxCursor + 1) anomalies++;
+      if (numberedOnly && (suffix || n !== maxCursor + 1)) {
+        (suffix ??= new Map()).set(n, obj);
+        continue;
+      }
       maxCursor = n;
     } else if (numberedOnly) { anomalies++; continue; }
     entries.push(obj);
+  }
+  if (suffix) {
+    while (suffix.has(maxCursor + 1)) {
+      entries.push(suffix.get(++maxCursor));
+      suffix.delete(maxCursor);
+    }
+    if (suffix.size) {
+      anomalies++;
+      for (const n of [...suffix.keys()].sort((a, b) => a - b)) entries.push(suffix.get(n));
+    }
   }
   return { entries, maxCursor, anomalies };
 }
@@ -2728,11 +2744,12 @@ function appendSpoolEntries(filePath: string, entries: any[], cursor: number): n
       if (n <= maxCursor) continue;
       maxCursor = n;
     }
-    lines.push(JSON.stringify(e) + '\n');
+    lines.push(JSON.stringify(e));
   }
   if (lines.length) {
     mkdirSync(join(filePath, '..'), { recursive: true, mode: 0o700 });
-    appendFileSync(filePath, lines.join(''), { mode: 0o600 });
+    // Roll back the whole page on a short write before a live poll retries at the old cursor.
+    appendLine(filePath, lines.join('\n'), 0o600);
   }
   return maxCursor;
 }
@@ -3492,8 +3509,8 @@ export function resumePendingBrowserJudgments(opts?: { skipBackedOff?: boolean }
   return resumed;
 }
 
-function loadSpool(id: string): SpoolInit {
-  const dir = spoolDirOf(id), http = repairJsonlStream(join(dir, 'http.jsonl')), cdp = repairJsonlStream(join(dir, 'cdp.jsonl')), shots = readShotSpool(id);
+function loadSpool(id: string, guarded: boolean): SpoolInit {
+  const dir = spoolDirOf(id), http = repairJsonlStream(join(dir, 'http.jsonl'), guarded), cdp = repairJsonlStream(join(dir, 'cdp.jsonl'), guarded), shots = readShotSpool(id);
   return {
     drainState: { logCursor: http.maxCursor, cdpCursor: cdp.maxCursor, shotCursor: Math.max(shots.state.cursor ?? 0, ...shots.state.published.map(s => s.seq)), shotState: shots.state },
     httpAnomalies: http.anomalies,
@@ -3577,6 +3594,9 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
   const finalCursors = { log: httpSpool.maxCursor, cdp: cdpSpool.maxCursor, shot: Math.max(shotState.cursor ?? 0, ...allShots.map(s => s.seq)) };
   const incompleteDrain = Boolean(sr.sealCursors && (finalCursors.log < sr.sealCursors.log || (b.cdpFile && finalCursors.cdp < sr.sealCursors.cdp) || finalCursors.shot < sr.sealCursors.shot));
   if (b.guard && sr.remote === 'live' && incompleteDrain) throw new HttpError(502, 'guarded browser audit still pending');
+  // Don't warn of missing evidence for local damage repaired through the sealed last record.
+  const unrepaired = (stream: ReturnType<typeof repairJsonlStream>, before: number, target?: number) =>
+    b.guard && target === stream.maxCursor && target === stream.entries.length ? 0 : Math.max(before, stream.anomalies);
   const droppedShots = Math.max(0, Math.max(sr.sealCursors?.shot ?? 0, finalCursors.shot) - allShots.length);
   const manifest: BrowserAuditManifest = {
     version: 1, sessionId: id, openId: id, inst: inst.id, run: b.run, site: b.site, openIndex: b.openIndex ?? 1, email: b.email, file: b.file,
@@ -3587,7 +3607,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
       base: b.guard && !sr.sealCursors && sr.remote === 'gone' ? { ...sr.baseGaps, ackGap: 'remote_gone_before_seal' } : sr.baseGaps,
       remoteGone: sr.remote === 'gone',
       failureReason: sr.failureReason,
-      spoolAnomalies: Math.max(spool.httpAnomalies, httpSpool.anomalies) + Math.max(spool.cdpAnomalies, cdpSpool.anomalies) + spool.shotAnomalies,
+      spoolAnomalies: unrepaired(httpSpool, spool.httpAnomalies, sr.sealCursors?.log) + unrepaired(cdpSpool, spool.cdpAnomalies, sr.sealCursors?.cdp) + spool.shotAnomalies,
       droppedShots,
       incompleteDrain,
     }),
@@ -3678,7 +3698,7 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
   let sealed = Boolean(b.sealCursors);
 
   if (b.phase !== 'published') {
-    const spool = loadSpool(id);
+    const spool = loadSpool(id, !!b.guard);
     const sr = await sealAndDrain(id, b, inst, spool.drainState, remoteAvailable);
     sealed = Boolean(sr.sealCursors);
     if (isInstanceDeleted(inst)) {
