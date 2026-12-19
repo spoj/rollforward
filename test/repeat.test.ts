@@ -340,7 +340,7 @@ test('page: unsent words to a weekday Outlook rule, explicit missing facts, one 
   assert.equal(await page.inputValue('#repeat-zone'), '');
   assert.equal(await page.inputValue('#repeat-report'), 'factoring report');
   assert.match(await page.innerText('#repeat-box option:checked'), /owner@demo.test · graph/);
-  for (const text of ['Never send', 'No schedule created', 'At most one draft per weekday', '31 January']) assert.ok((await page.innerText('#pv')).includes(text));
+  for (const text of ['Never send', 'No schedule created', 'At most one draft per weekday', '31 January', '2,048 UTF-8 bytes']) assert.ok((await page.innerText('#pv')).includes(text));
   await page.click('[data-act=repeat-save]');
   assert.equal(writes.filter(w => w.endsWith('/repeats')).length, 0);
   await page.click('[data-act=repeat-cancel]');
@@ -359,6 +359,7 @@ test('page: unsent words to a weekday Outlook rule, explicit missing facts, one 
   assert.equal(saved.rule.instruction, words);
   assert.deepEqual(saved.rule.draft, { offer: 'm365:mail:' + owner, report: 'factoring report', through: '2099-01-31', zone: 'Asia/Hong_Kong', neverSend: true });
   assert.equal(saved.rule.expires, '2099-01-31T16:00:00.000Z');
+  assert.match(await page.innerText('#pv'), /2,048 UTF-8 bytes/);
   assert.match(await page.innerText('#pv'), /2099-01-31 inclusive \(Asia\/Hong_Kong\)/);
   await page.click('[data-act=repeat-edit]');
   await page.fill('#repeat-instruction', 'Only if all entries were reconciled. Never send.');

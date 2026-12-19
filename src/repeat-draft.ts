@@ -37,7 +37,8 @@ export function draftTerms(d: DraftLimit) {
   };
 }
 
-// The exact, complete, plain-text body must be visible to the judge. Do not accept MIME, recipients,
+// The exact, complete, plain-text body must be visible to the judge. The shared preview limits each
+// string to 2,048 UTF-8 bytes and the whole message to 4,096 here. Do not accept MIME, recipients,
 // attachments, delegated senders, method overrides, query parameters, or arbitrary Graph actions.
 const headers = new Set(['host', 'authorization', 'connection', 'content-length', 'content-type',
   'accept', 'accept-encoding', 'accept-language', 'user-agent', 'sec-fetch-mode']);
