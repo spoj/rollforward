@@ -105,7 +105,7 @@ For streamed body-bearing writes (`graph` `PUT .../content` and `service` writes
 6. `write_incomplete_body` → `deny` ONLY when `safe.completeness.decode === 'error'`, OR `safe.completeness.reasons` contains `'encoded-prefix-uninspected'`, OR (`'encoded-prefix-limit'` with `extract === 'none'`), OR (`safe.completeness.transport === 'truncated' || safe.completeness.decode === 'truncated'`) AND the payload is structured (`safe.completeness.reasons` contains `'structured-body'`, `'json-like-prefix'`, or `'json-parse-failed'`, or `isStructuredBody(undefined, safe.reqType)` is `true`), exempting explicit `'file-content-stream'` uploads. Opaque binary, multipart, plain-text, and file-content streams pass through to `write_escalate`.
 7. `write_escalate` → `escalate` (all remaining writes).
 
-Blocked calls return HTTP 403 with `Connection: close` and only `{ error: { code: 'rf_policy', ruleId, decisionId } }` (or `blocked by policy: <ruleId> (decisionId=...)` on plain-text service connections — no reasoning oracle).
+Blocked calls return HTTP 403 with `Connection: close` and only `{ error: { code: 'rf_policy', ruleId, decisionId } }` (or `blocked by policy: <ruleId> (decisionId=...)` on plain-text service connections — no reasoning oracle). For a local hold because mandatory authority evidence is incomplete, the client sees `authority_incomplete` rather than the generic escalation rule. The audit retains the Stage 1 rule. A verdict cannot select the client message. There is no automatic reset: immutable missing or unreviewable instructions can hold later attempts under the same authority for the rest of the instance. Do not solicit a second approval; ask the owner to resolve the work manually.
 
 ## Escalation
 

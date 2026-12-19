@@ -1557,6 +1557,7 @@ test('enforce holds missing or unsafe authority without dialling either service;
       assert.ok(Buffer.byteLength(JSON.stringify(context)) <= 8192);
       const res = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/evidence', { 'content-type': 'application/json' }, '{"qty":1}');
       assert.equal(res.status, 403, cause);
+      assert.match(res.text.trim(), /^blocked by policy: authority_incomplete \(decisionId=[0-9a-f-]+\)$/);
       const call = inst.log.findLast(e => e.op === 'call')!;
       assert.deepEqual((call.policy as any).stage2, { action: 'deny', reason: 'authority_incomplete' });
       assert.equal((call.policy as any).evidence.incomplete, true);
@@ -1733,6 +1734,28 @@ test('enforce withholds unanchored authority with attachments from the judge and
     setExecPolicyDecider(undefined);
     if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
     else process.env.RF_EXECPOLICY_MODE = prevMode;
+  }
+});
+
+test('a mandatory evidence hold is distinguishable from missing approval, without exposing the reason', async () => {
+  const previous = process.env.RF_EXECPOLICY_MODE;
+  process.env.RF_EXECPOLICY_MODE = 'enforce';
+  try {
+    const { run, inst } = makeRun([`m365:mail:${ALICE}`]);
+    const send = () => sendViaProxy(run, 'graph.microsoft.com', 'POST', '/v1.0/me/messages', { 'content-type': 'application/json' }, '{}');
+    setExecPolicyDecider(async () => ({ action: 'deny', reason: 'authority_incomplete' }));
+    assert.equal(JSON.parse((await send()).text).error.ruleId, 'write_escalate', 'the verdict cannot select the client error');
+    inst.append(ALICE, 'comment', { text: 'Restrict delivery. '.repeat(300) });
+    const reply = await send();
+    assert.equal(reply.status, 403);
+    const policy = inst.log.findLast(e => e.op === 'call')!.policy as any;
+    assert.equal(policy.ruleId, 'write_escalate');
+    assert.deepEqual(JSON.parse(reply.text), { error: { code: 'rf_policy', ruleId: 'authority_incomplete', decisionId: policy.decisionId } });
+  } finally {
+    setExecPolicyDecider(undefined);
+    if (previous === undefined) delete process.env.RF_EXECPOLICY_MODE;
+    else process.env.RF_EXECPOLICY_MODE = previous;
+    configureExecPolicy(reloadExecPolicyConfig());
   }
 });
 

@@ -1725,13 +1725,15 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
         }).filter(([, v]) => v !== undefined)) as typeof auditMeta;
       };
 
-      const refusePolicy = () => {
+      const refusePolicy = (incomplete = false) => {
+        // A new sign-off can't resolve missing evidence. Expose that local hold,
+        // never the verdict's reason or any part of a person's instruction.
+        const ruleId = incomplete ? 'authority_incomplete' : decision.ruleId;
         setAudit();
-        log(403, 0, { refused: `blocked by policy: ${decision.ruleId}` });
+        log(403, 0, { refused: `blocked by policy: ${ruleId}` });
         if (res.headersSent) return void res.destroy();
-        // Policy refusal returns ruleId + decisionId only (never reasoning oracle text) and closes connection cleanly.
-        if (jsonApi) res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(`${JSON.stringify({ error: { code: 'rf_policy', ruleId: decision.ruleId, decisionId: decision.decisionId } })}\n`);
-        else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`blocked by policy: ${decision.ruleId} (decisionId=${decision.decisionId})\n`);
+        if (jsonApi) res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(`${JSON.stringify({ error: { code: 'rf_policy', ruleId, decisionId: decision.decisionId } })}\n`);
+        else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`blocked by policy: ${ruleId} (decisionId=${decision.decisionId})\n`);
       };
 
       if (cfg.configError || (effectiveMode !== 'observe' && decision.action === 'deny')) {
@@ -1841,7 +1843,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
             },
           });
           if (decision.stage2.action !== 'allow') {
-            refusePolicy();
+            refusePolicy(reviewed.authority.incomplete);
             return;
           }
           if ((a.live && !a.live()) || a.stopped || !current()) {
@@ -1852,7 +1854,7 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
           const changed = staleReason();
           if (changed) {
             decision.stage2 = { ...(guardedDraft && decision.stage2), action: 'deny', reason: changed };
-            refusePolicy();
+            refusePolicy(changed === 'authority_incomplete');
             return;
           }
           const ref = decision.stage2.approval;
