@@ -217,6 +217,15 @@ function send(res: ServerResponse, status: number, data: unknown) {
   res.end(typeof data === 'string' ? data : JSON.stringify(data));
 }
 
+function sendLiveView(res: ServerResponse, html: string, guarded = false) {
+  res.writeHead(200, {
+    'content-type': 'text/html',
+    'content-security-policy': "frame-ancestors 'self'",
+    'x-frame-options': 'SAMEORIGIN',
+    ...(guarded && { 'cache-control': 'no-store' }),
+  }).end(html);
+}
+
 async function sendStream(stream: ReadStream, res: ServerResponse) {
   if (res.destroyed) {
     stream.destroy();
@@ -3993,8 +4002,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else if (/^\/probes\/\w+\/view$/.test(url.pathname) && req.method === 'GET') {
       const id = url.pathname.split('/')[2];
       if (me.role !== 'admin' || !isProbe(me.email, id)) throw new HttpError(404, 'no such probe');
-      const html = await viewPage(id);
-      res.writeHead(200, { 'content-type': 'text/html' }).end(html);
+      sendLiveView(res, await viewPage(id));
     }
     else if (/^\/probes\/\w+\/finish$/.test(url.pathname) && req.method === 'POST') {
       send(res, 200, await finishProbe(me, url.pathname.split('/')[2], true));
@@ -4098,8 +4106,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else if (/^\/signins\/\w+\/view$/.test(url.pathname) && req.method === 'GET') {
       const id = url.pathname.split('/')[2];
       if (!isSignIn(me.email, id) && !(can(me, 'vpn') && isVpnSignIn(me.email, id))) throw new HttpError(404, 'no such sign-in');
-      const html = await viewPage(id);
-      res.writeHead(200, { 'content-type': 'text/html' }).end(html);
+      sendLiveView(res, await viewPage(id));
     }
     else if (/^\/runs\/\w+\/[a-z0-9-]+\/view$/.test(url.pathname) && req.method === 'GET') {
       const [, , id, site] = url.pathname.split('/'), sid = url.searchParams.get('sid');
@@ -4111,7 +4118,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         throw new HttpError(502, 'guarded browser view is unavailable');
       });
       if (b.guarded) watched(recheckRequest(req) ?? me, id, site, 'watch', b.id);
-      res.writeHead(200, { 'content-type': 'text/html', ...(b.guarded && { 'cache-control': 'no-store' }) }).end(html);
+      sendLiveView(res, html, b.guarded);
     }
     else if (/^\/runs\/\w+\/[a-z0-9-]+\/view\/activity$/.test(url.pathname) && req.method === 'GET') {
       const [, , id, site] = url.pathname.split('/');
@@ -4192,14 +4199,14 @@ server.on('upgrade', (req, socket, head) => {
   let to, handoff: ReturnType<Browsers['beginManual']> | undefined;
   if (me && signIn && (isSignIn(me.email, signIn[1]) || can(me, 'vpn') && isVpnSignIn(me.email, signIn[1]))) {
     to = `/sessions/${signIn[1]}/${signIn[2]}`;
-    const may = () => { const now = session(req); return !!now && (isSignIn(now.email, signIn[1]) || can(now, 'vpn') && isVpnSignIn(now.email, signIn[1])); };
+    const may = () => { const now = session(req); return now?.email === me.email && (isSignIn(now.email, signIn[1]) || can(now, 'vpn') && isVpnSignIn(now.email, signIn[1])); };
     const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
     changes.on('change', cut);
     socket.on('close', () => changes.off('change', cut));
   }
   if (me && probe && me.role === 'admin' && isProbe(me.email, probe[1])) {
     to = `/sessions/${probe[1]}/${probe[2]}`;
-    const may = () => { const now = session(req); return !!now && now.role === 'admin' && isProbe(now.email, probe[1]); };
+    const may = () => { const now = session(req); return now?.email === me.email && now.role === 'admin' && isProbe(now.email, probe[1]); };
     const cut = (id: string) => id === 'tree' && !may() && socket.destroy();
     changes.on('change', cut);
     socket.on('close', () => changes.off('change', cut));
@@ -4218,7 +4225,6 @@ server.on('upgrade', (req, socket, head) => {
         handoff = w.browsers.beginManual(run[2], me.email, sid, socket, may, () => {
           if (active.get(w.inst.id)?.browsers === w.browsers) kick(w.inst, true);
         });
-        closeOnLogout(req, socket);
       } else {
         if (url!.searchParams.has('manual')) throw new HttpError(404, 'no matching manual handoff');
         w.browsers.drive(run[2], me.email, socket);
@@ -4232,6 +4238,7 @@ server.on('upgrade', (req, socket, head) => {
     }
   } catch {}
   if (!to) return socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
+  closeOnLogout(req, socket);
   passUpgrade(req, socket, head, to, undefined, handoff);
 });
 // An update drains the server before it stops it (waker.ts drain()), heard before top-level awaits yield, as Node ends on a

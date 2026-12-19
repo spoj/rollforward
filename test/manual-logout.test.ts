@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { idp } from './idp.ts';
 
-test('RF logout retires every manual socket for that session, not other logins of the owner', async t => {
+test('RF matches logout to the verified session, not just one cookie field', async t => {
   const root = mkdtempSync(join(tmpdir(), 'rf-manual-logout-'));
   const entra = await idp();
   const server = createServer((req, res) => {
@@ -42,6 +42,9 @@ test('RF logout retires every manual socket for that session, not other logins o
   };
   await signOut('');
   assert.ok(!a.destroyed && !b.destroyed && !other.destroyed);
+  const [account, , signature] = first.split('.');
+  await signOut(`${account}.not-an-expiry.${signature}`);
+  assert.ok(!a.destroyed && !b.destroyed && !other.destroyed, 'an invalid session does not match the verified one');
   await signOut(first + '; separate=value');
   assert.ok(a.destroyed && b.destroyed && !other.destroyed);
   await signOut(second);
