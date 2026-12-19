@@ -348,10 +348,11 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   p.stderr.on('data', c => (err += c));
   const exit = once(p, 'close');
   const fed = await pipeline(stream(dir, who, message, parent, seen, now, targetRef), p.stdin).then(() => undefined, (e: NodeJS.ErrnoException) => e);
-  const [code] = await exit;
+  const [code, signal] = await exit;
   // A pipe broken or closed early means git stopped reading, and says why.
   if (fed && !['EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(fed.code!)) throw fed;
-  if (code) throw new Error(`git fast-import failed: ${err.trim()}`);
+  // A signal gives a null code. The ref might still exist from an older snapshot.
+  if (code !== 0) throw new Error(`git fast-import failed (${signal ?? code}): ${err.trim()}`);
   const hash = await git(dir, 'rev-parse', targetRef);
   if (guard) {
     try {

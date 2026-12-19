@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import childProcess, { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -128,6 +128,34 @@ test('startup Git recovery removes a stale staged ref lock and leaves the histor
   await inst.close(owner, { deferCompaction: true });
   assert.equal(inst.log.at(-1)?.commit, git('rev-parse', 'HEAD'));
   assert.equal(git('rev-parse', 'HEAD^'), prior);
+});
+
+test('a signalled importer cannot seal an earlier staged snapshot as the current Close', async t => {
+  const { inst } = fixture(t);
+  const report = join(inst.dir, 'working', 'report.csv');
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: inst.dir, encoding: 'utf8' }).trim();
+  writeFileSync(report, 'preliminary\n');
+  const prior = await commit(inst.id, owner, 'First draft');
+  await committed(inst.id);
+  // The previous guarded commit published, but removing its staging ref failed.
+  git('update-ref', 'refs/rf/staged', prior);
+  writeFileSync(report, 'finished\n');
+  const original = childProcess.spawn;
+  const patched = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof spawn>) => {
+    if (args[0] === 'git' && args[1].includes('fast-import'))
+      return original('sh', ['-c', 'wc -c >/dev/null; kill -TERM $$'], args[2]);
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(inst.close(owner, { deferCompaction: true }), /git fast-import failed.*SIGTERM/);
+  } finally { patched.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(inst.doc.status, 'open');
+  assert.ok(!inst.log.some(e => e.op === 'close'));
+  assert.equal(git('rev-parse', 'HEAD'), prior);
+  await inst.close(owner, { deferCompaction: true });
+  assert.equal(git('show', 'HEAD:working/report.csv'), 'finished');
+  assert.equal(inst.log.at(-1)?.commit, git('rev-parse', 'HEAD'));
 });
 
 test('first deferred Close flushes earlier loose and packed Git objects off the event loop before sealing', async t => {
