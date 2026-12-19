@@ -13,7 +13,8 @@ import { checkAuthorityFormat } from '../src/authority-format.ts';
 import { cleanupStaleGitFiles, commit, committed } from '../src/git.ts';
 import { eventsFile } from '../src/message-store.ts';
 import { createInstance, instance, openStore } from '../src/store.ts';
-import { initSystem } from '../src/system.ts';
+import { initSystem, writeJson } from '../src/system.ts';
+import { recordOutcome } from '../src/waker.ts';
 
 const owner = { name: 'Alex', email: 'alex@example.test', role: 'admin' as const, groups: [] };
 const cap = 'defer-close-compaction';
@@ -84,6 +85,49 @@ test('Close records a readable snapshot without running either full or geometric
   assert.equal(instance(inst.id).doc.status, 'closed');
   assert.equal(readFileSync(events, 'utf8'), canonical);
   assert.equal(git('rev-parse', 'HEAD'), sha);
+});
+
+test("outcomes and backlinks keep each period's Close policy after restart and grant changes", async t => {
+  const { root, inst } = fixture(t);
+  const other = createInstance('monthly', 'april', owner.email);
+  await other.close(owner);
+  writeJson('capabilities.json', { [cap]: [owner.email] });
+  await inst.close(owner, { deferCompaction: can(owner, cap) });
+  openStore(root);
+
+  const prev = process.env.RF_GIT_REPACK_COMMITS;
+  process.env.RF_GIT_REPACK_COMMITS = '1';
+  const synced: string[] = [], original = fs.open;
+  const patched = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    const fd = await original(...args), sync = fd.sync.bind(fd);
+    fd.sync = async () => { await sync(); synced.push(String(args[0])); };
+    return fd;
+  });
+  syncBuiltinESMExports();
+  try {
+    const march = instance(inst.id), april = instance(other.id);
+    writeJson('capabilities.json', {});
+    recordOutcome(march, owner.email, { text: 'Updated', see: april });
+    await Promise.all([committed(march.id), committed(april.id)]);
+    writeJson('capabilities.json', { [cap]: [owner.email] });
+    recordOutcome(april, owner.email, { text: 'Confirmed', see: march });
+    await Promise.all([committed(march.id), committed(april.id)]);
+    for (const i of [march, april]) {
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: i.dir, encoding: 'utf8' }).trim();
+      assert.equal(git('rev-parse', 'HEAD^^'), i.terminalEvent?.commit);
+      git('fsck', '--full', '--no-dangling');
+      assert.equal(existsSync(join(i.dir, '.git', 'rf-pruned')), i === april, `${i.label}: periodic prune`);
+      for (const rel of ['objects', 'refs/heads/main'])
+        assert.equal(synced.filter(path => path === join(i.dir, '.git', rel)).length, i === march ? 2 : 0, rel);
+    }
+    assert.equal(march.terminalEvent?.deferCompaction, true);
+    assert.equal(april.terminalEvent?.deferCompaction, undefined);
+  } finally {
+    patched.mock.restore();
+    syncBuiltinESMExports();
+    if (prev === undefined) delete process.env.RF_GIT_REPACK_COMMITS;
+    else process.env.RF_GIT_REPACK_COMMITS = prev;
+  }
 });
 
 test('startup and maintenance refuse the data root while an offline backup or restore holds its lease', async t => {

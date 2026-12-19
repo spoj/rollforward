@@ -1116,7 +1116,8 @@ export class Instance {
       const accepted = effects?.accepted ?? this.asking(by.email).map(e => `c${e.seq}`);
       // Persist the terminal audit event durably before screen.json or schedule cleanup: once logged, the close is final.
       this.append(by.email, 'close', {
-        ...(accepted.length && { accepted }), ...(effects && { rolloverWakes: effects.rolloverWakes }), commit: hash, ...(quiet && { quiet: true }),
+        ...(accepted.length && { accepted }), ...(effects && { rolloverWakes: effects.rolloverWakes }), commit: hash,
+        ...(deferCompaction && { deferCompaction }), ...(quiet && { quiet: true }),
       });
       this.doc.status = 'closed';
       this.save();

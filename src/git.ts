@@ -119,8 +119,7 @@ function resolveDir(id: string): string {
   throw new Error(`no directory for instance ${id}`);
 }
 
-// A closed instance's history no longer grows, so its objects go into one pack instead of a file each, and what a failed commit
-// left behind goes.
+// Ordinary Close consolidates the history so far and drops what a failed commit left behind. Outcomes can still add commits.
 export function pack(id: string) {
   if (gone.has(id)) return Promise.reject(new Error('the instance was deleted, with its history'));
   inFlight++;
@@ -325,7 +324,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
         || await optionalStat(join(repo, 'commondir')) || await optionalStat(join(repo, 'objects/info/alternates')))))
       throw new Error('deferred Close requires a self-contained instance Git object store');
   }
-  // Keep the closing pack even if small. Git itself checks the writes that create it.
+  // Keep the deferred history's packs even if small. Git itself checks the writes that create it.
   const sync = guard?.deferCompaction ? ['-c', 'core.fsync=committed,pack-metadata,reference', '-c', 'core.fsyncMethod=fsync', '-c', 'fastimport.unpackLimit=0'] : [];
   if (!existsSync(repo)) {
     await gitWrite(dir, ...sync, 'init', '-q', '-b', 'main');
@@ -359,7 +358,8 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
       if (guard.deferCompaction) await syncObjectStore(join(repo, 'objects'));
       guard.allow();
       const args = parent ? ['update-ref', 'refs/heads/main', hash, parent] : ['update-ref', 'refs/heads/main', hash];
-      execFileSync('git', args, { cwd: dir, env, stdio: ['ignore', 'ignore', 'pipe', ...dataRootLockStdio()] });
+      // A deferred outcome replaces an already durable main. Sync the new ref before Git renames it over the old one.
+      execFileSync('git', [...sync, ...args], { cwd: dir, env, stdio: ['ignore', 'ignore', 'pipe', ...dataRootLockStdio()] });
       guard.onPublished?.(hash);
     } finally {
       try { execFileSync('git', ['update-ref', '-d', 'refs/rf/staged'], { cwd: dir, env, stdio: ['ignore', 'ignore', 'pipe', ...dataRootLockStdio()] }); } catch {}
@@ -375,7 +375,7 @@ async function snapshot(dir: string, who: Who, message: string, guard?: CommitGu
   // An index of the commit, so a run's git diff and git status show what changed since.
   try { await gitWrite(dir, 'read-tree', hash); } catch (e) { console.error(`git read-tree failed in ${dir}`, e); }
   if (guard?.deferCompaction) {
-    // Persist the published ref and its directory entries before the durable Close event.
+    // Persist the published ref and its directory entries before returning (and for Close, before the terminal event).
     for (const rel of ['.git/HEAD', '.git/config', '.git/refs/heads/main', '.git/refs/heads', '.git/refs', '.git', '.'])
       await syncGitPath(join(dir, rel));
   }
