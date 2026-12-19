@@ -95,13 +95,18 @@ export function graphRepeatTrial(series: string, owner: string) {
   return !!series && (process.env.RF_REPEAT_DRAFT_TRIAL ?? '').split(',').some(pair => pair.trim() === `${series}:${owner}`);
 }
 
-// Stop leaves an empty head. Neither Stop nor a new run without the former
-// capability may silently change a protected request to a verdict-only review.
+// Stop leaves an empty head. A new worker can still be warned that an older
+// instruction may have been superseded, without exposing any retired terms.
+export function hasRepeatHistory(series: string, lease: Authority) {
+  if (!series || lease.version !== 1) return false;
+  const state = readHead(series)?.state;
+  return !!state && state.owner === lease.owner && state.epoch === lease.epoch && state.workspace === lease.workspace;
+}
+
+// Neither Stop nor revoking the grant may relax proof for a protected request.
 export function needsRepeatReview(series: string, owner: string, lease?: Authority) {
   if (!series || lease?.version !== 1 || lease.owner !== owner) return false;
-  if (lease.repeatCredentials) return true;
-  const state = readHead(series)?.state;
-  return state?.owner === owner && state.epoch === lease.epoch && state.workspace === lease.workspace;
+  return !!lease.repeatCredentials || hasRepeatHistory(series, lease);
 }
 function graphWriteScope(login: Login, scope: string) {
   return graphScopes.includes(scope) && !!login.scopes?.some(s => s.toLowerCase() === scope.toLowerCase());

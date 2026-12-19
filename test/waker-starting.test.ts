@@ -65,6 +65,8 @@ for (const change of ['Stop', 'expiry', 'grant removal', 'edit', 'no change']) t
       assert.equal(text.includes(instruction), change === 'no change', 'never deliver a stale repeat instruction');
       assert.equal(text.includes(edited), change === 'edit', 'deliver new terms, not the original');
       assert.equal(text.includes('Repeat approvals for this series'), change !== 'grant removal');
+      assert.ok(text.includes('Repeat history: an empty list'), 'even after Stop, expiry or revocation, do not revive an older instruction');
+      assert.ok(text.includes('Authority epoch ' + a.authority.epoch + '.'));
       assert.match(text, /Start checking the report/);
       assert.equal(queuedTexts, 0, 'no undelivered draft is bound to a log position');
       assert.equal(a.delivered, comment.seq, 'the acknowledged opening text advances delivery');

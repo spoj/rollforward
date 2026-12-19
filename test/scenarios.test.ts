@@ -364,7 +364,7 @@ test("a run meets its walls, wakes itself, and after a series transfer runs only
   assert.match(woken.prompt!, /"op":"wake","from":"[^"]*\/2026-11","text":"the bank file is due"/, 'the wake started the next run, saying who set it and what it said');
   assert.match(made.prompt!, /^Instance 2026-11, run 1\. Its series owner and captured execution person is Demo Admin <admin@demo\.test>, who delegates /, 'a new Pi hears its captured owner');
   assert.deepEqual([made.first, walls.first, woken.first], [1, 1, 1], 'every run starts a fresh conversation of its own prompt alone');
-  assert.match(woken.prompt!, /^Instance 2026-11, run 3\. Its series owner and captured execution person is Demo Admin <admin@demo\.test>, who delegates no login to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. New log entries:/, 'every run hears its owner, selected credentials and new log entries');
+  assert.match(woken.prompt!, /^Instance 2026-11, run 3\. Its series owner and captured execution person is Demo Admin <admin@demo\.test>, who delegates no login to you\. Authority epoch 1\. Approvals from an earlier epoch are history, not authorization for this owner\. New log entries:/, 'every run hears its owner, selected credentials and new log entries');
   const transcripts = readdirSync(join(instDir(id), 'session'));
   assert.ok(['run-1', 'run-2', 'run-3'].every(r => transcripts.some(f => new RegExp(`_${r}-[0-9a-f]{16}\\.jsonl$`).test(f))), `a transcript per run: ${transcripts}`);
   assert.match(woken.saw[0], /m365:mail:admin@demo.test is outside this run's selected series credentials/);
@@ -1540,7 +1540,7 @@ os.close(w); os.read(r, 1)' </dev/null >/dev/null 2>&1`;
   assert.equal(second.saw[0].trim(), 'kept.txt', 'background and nested-namespace jobs died with Run 1 and touched nothing in working/');
   assert.ok(!existsSync(join(runsDir, token1)) && !existsSync(join(root, '.rf', 'runs', token1)), "Run 1's scratch and index folder are gone");
   assert.deepEqual([first.first, second.first], [1, 1], 'Run 2 starts a fresh conversation of its own initial prompt');
-  assert.match(second.prompt!, /^Instance 2026-11, run 2\. Its series owner and captured execution person is Demo Admin <admin@demo\.test>, who delegates no login to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. New log entries:\n.*"text":"Carry on at once\."/s);
+  assert.match(second.prompt!, /^Instance 2026-11, run 2\. Its series owner and captured execution person is Demo Admin <admin@demo\.test>, who delegates no login to you\. Authority epoch 1\. Approvals from an earlier epoch are history, not authorization for this owner\. New log entries:\n.*"text":"Carry on at once\."/s);
   assert.ok(log.filter(e => e.op === 'run').every(e => !('continues' in e)));
   const transcripts = readdirSync(join(dir, 'session'));
   assert.ok(['run-1', 'run-2'].every(r => transcripts.some(f => new RegExp(`_${r}-[0-9a-f]{16}\\.jsonl$`).test(f))), `a transcript per run: ${transcripts}`);

@@ -20,7 +20,7 @@ import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
 import { runKind, RunUsage, select } from './routing.ts';
 import { runWakeCheck } from './wake-check.ts';
-import { workerRepeats } from './repeat.ts';
+import { hasRepeatHistory, workerRepeats } from './repeat.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
 import { scrubText } from './redact.ts';
@@ -420,7 +420,7 @@ function prepareMessage(inst: Instance, n: number, entries: Entry[], first = fal
   const skipped = entries.filter(e => e.op === 'wake' && e.skippedChecks && typeof e.skippedChecks === 'object')
     .map(e => e.skippedChecks as SkippedChecks);
   const intro = `Instance ${inst.label}, run ${n}.`
-    + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
+    + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Authority epoch ${lease.epoch}. Approvals from an earlier epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
     + (first ? pendingGuardWarning(inst.id) : '');
   const body = (otherOpen.length ? ` Other open periods at start: ${JSON.stringify(otherOpen)}.` : '')
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : k.label ? `starting ${k.label}` : 'starting a new instance'} at ${k.at}${describeCadence(k)}${k.paused ? ' [paused]' : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
@@ -437,7 +437,9 @@ function prepareMessage(inst: Instance, n: number, entries: Entry[], first = fal
     const currentOwner = first && asPerson(by);
     const repeats = currentOwner && can(currentOwner, 'repeat-approval')
       ? ` Repeat approvals for this series (refresh with rf repeats before use): ${JSON.stringify(workerRepeats(inst, lease))}.` : '';
-    return intro + repeats + body;
+    const history = currentOwner && hasRepeatHistory(inst.seriesId, lease)
+      ? ' Repeat history: an empty list does not revive older instructions. Rules may have changed, stopped, expired or become unavailable.' : '';
+    return intro + history + repeats + body;
   };
 }
 
@@ -505,7 +507,7 @@ export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instanc
 // Not a wake, log entry or vote. Starting workers get the current list in the opening prompt instead.
 changes.on('repeats', (sid: string) => {
   for (const a of activeInSeries(sid)) if (!a.stopped && a.run) {
-    a.run.steer('Series repeat approvals changed. Discard the earlier list and read rf repeats before acting.')
+    a.run.steer('Series repeat approvals changed. Discard the earlier list and read rf repeats before acting. An empty list does not revive older instructions.')
       .catch(err => !a.stopped && finishRun(a, true, String(err)));
   }
 });

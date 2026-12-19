@@ -181,6 +181,25 @@ test('only enforcing destinations with current, captured login generation and sc
   assert.deepEqual(live(), []);
 });
 
+test('fresh worker sees repeat history after Stop even without the grant, but never its contents or another epoch', async t => {
+  const { message } = await import('../src/waker.ts');
+  const { inst, add, settings, ticks, root } = fixture(t);
+  const notice = /Repeat history: an empty list/;
+  const start = () => message(inst, 1, [], true, [], authority(inst));
+  assert.doesNotMatch(start(), notice, 'grant alone is not history');
+  const saved = add();
+  settings({ op: 'stop', id: saved.rules[0].rule.id, revision: saved.revision });
+  writeJson('capabilities.json', {});
+  initSystem(root);
+  assert.equal(authority(inst).repeatCredentials, undefined);
+  assert.match(start(), notice);
+  assert.doesNotMatch(start(), /North account|Never submit|Repeat approvals for this series/);
+  ownSeries('s', other);
+  ownSeries('s', owner, ticks);
+  assert.match(start(), /Authority epoch 3\./);
+  assert.doesNotMatch(start(), notice, 'the same person returning is a new epoch');
+});
+
 test('worker sees only current applicable terms; edit and Stop steer without granting a run any write access', async t => {
   const { active, message } = await import('../src/waker.ts');
   const { agentCall } = await import('../src/agent-api.ts');

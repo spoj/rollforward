@@ -81,6 +81,8 @@ Startup checks the tree's format and every series' authority before writing or r
 
 A recurring task can already have a standing instruction. For example, the current owner told the worker to send a specific report to a particular mailbox every Friday. The worker checks that instruction in a binding run message or the original thread cited by `working/process.md`, under the same series and authority epoch. If the action still fits and no later restriction intervenes, it proceeds without a fresh sign-off or a repeat record. Changing the recipient is not covered. A note, the worker's method alone, past deliveries or approval of one report do not establish a standing instruction.
 
+The opening message gives the run's numeric authority epoch. For a cited source the worker checks the original author and saved owner and epoch, not just a matching name. Missing stamps do not prove authority. A repeat head for that series, owner, epoch and workspace triggers a reminder even after Stop, expiry or grant removal. It reveals no retired terms. An empty list of available approvals cannot restore an earlier instruction. The reminder is advice, not an enforcement mechanism: hold and reconcile work before downgrading a pilot.
+
 This is a worker decision, not a stored grant. It never overrides a recorded rule's limits, Stop, expiry, a server refusal or an access check. The judge has less context than the worker; an advisory denial is possible even when the worker followed the instruction. The judge doesn't consult `process.md` or earlier threads on demand.
 
 ### Repeat approvals
