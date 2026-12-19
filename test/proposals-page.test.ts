@@ -14,6 +14,8 @@ const owner = 'owner@example.test', named = 'reviewer@example.test', at = '2026-
 const stamp = { authorityOwner: owner, authorityEpoch: 1 };
 const restriction = 'Save this version only. Do not submit or repeat it.';
 const sendRestriction = 'Send this statement only. Do not send it to anyone else.';
+const recordWarning = 'Until the owner saves Series credentials, approving closes this proposal for the record. It won’t authorize the agent now or later.';
+const recorded = 'Approval recorded only';
 const plain = [
   'Save the [finished statement](working/statement.md) in the review folder.',
   ...Array.from({ length: 16 }, (_, n) => `Line ${n + 1}: reconcile totals against the signed statement before saving the checked version.`),
@@ -38,7 +40,7 @@ async function checkFull(post: Locator, ending = restriction) {
   return approve;
 }
 
-test('the owner and a named approver review complete proposals before deciding on desktop and phone', { timeout: 60_000 }, async t => {
+test('the owner and a named approver review complete proposals before deciding, with and without consent', { timeout: 60_000 }, async t => {
   const tmp = mkdtempSync(join(tmpdir(), 'rf-proposals-page-')), root = join(tmp, 'data'), dir = join(root, 'instances', 'i1');
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   mkdirSync(join(root, '.rf'), { recursive: true });
@@ -58,6 +60,8 @@ test('the owner and a named approver review complete proposals before deciding o
     { by: 'agent', op: 'comment', thread: 'c5', text: plain, ask: true },
     { by: 'agent', op: 'comment', thread: 'c6', text: plain, ask: 'proposal', ...stamp },
     { by: owner, op: 'reject', thread: 'c6', on: 6, text: 'Superseded.' },
+    { by: 'agent', op: 'comment', thread: 'c8', text: 'File the previous statement.', ask: true },
+    { by: owner, op: 'signoff', thread: 'c8', on: 8, commit: 'a'.repeat(40) },
   ];
   writeFileSync(join(dir, 'log.jsonl'), log.map((e, n) => JSON.stringify({ seq: n + 1, at, ...e }) + '\n').join(''));
   migrateFixtureMessages(root);
@@ -89,7 +93,12 @@ test('the owner and a named approver review complete proposals before deciding o
     };
     const desktop = await open(owner);
     const ownerPost = desktop.locator('#conv .post[data-seq="3"]');
-    await checkFull(ownerPost);
+    const directApprove = await checkFull(ownerPost);
+    const warning = ownerPost.getByText(recordWarning, { exact: true });
+    assert.equal(await warning.isVisible(), true, 'the record-only warning is visible before approving');
+    const warningId = await warning.getAttribute('id');
+    assert.ok(warningId);
+    assert.equal(await directApprove.getAttribute('aria-describedby'), warningId);
     await checkFull(desktop.locator('#conv .post[data-seq="5"]'));
     const history = desktop.locator('#conv .post[data-seq="6"]');
     assert.equal(await history.locator(':scope > [data-act=more]').count(), 1, 'history still uses More');
@@ -104,8 +113,32 @@ test('the owner and a named approver review complete proposals before deciding o
     await desktop.waitForSelector('#pv[open] .pvh b:text-is("statement.md")');
     await desktop.keyboard.press('Escape');
     await desktop.locator('#log').getByRole('button', { name: 'Timeline' }).click();
-    await (await checkFull(ownerPost)).click();
-    await desktop.locator('#conv .post > .pb:text-is("Approved")').waitFor();
+    await checkFull(ownerPost);
+    await ownerPost.locator(':scope > .pa [data-mode=approve]').click();
+    const approveWithNote = ownerPost.locator(':scope > .reply[data-mode=approve] [data-act=approve-note]');
+    assert.equal(await warning.isVisible(), true, 'the warning remains visible with the approval note open');
+    assert.equal(await approveWithNote.getAttribute('aria-describedby'), warningId);
+    await ownerPost.locator(':scope > .reply[data-mode=approve] textarea').fill('Filed for the record.');
+    await desktop.route('**/api/messages', async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      // Save consent after the sign-off was written, before the page refreshes after the POST.
+      const saved = await desktop.request.put(`${origin}/api/series/s1/credentials`, { data: { logins: [], autonomous: false } });
+      assert.equal(saved.status(), 200);
+      assert.equal((await saved.json()).epoch, 1);
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await approveWithNote.click();
+    await desktop.locator(`#toasts .toast:text-is("${recorded}")`).waitFor();
+    const historicalDecision = desktop.locator(`#conv .post > .pb:text-is("${recorded}: Filed for the record.")`);
+    await historicalDecision.waitFor();
+    await desktop.reload();
+    await historicalDecision.waitFor();
+    await desktop.locator('#conv .post[data-seq="9"] > .pb:text-is("Approved")').waitFor();
+    assert.equal(await desktop.getByText(recordWarning, { exact: true }).count(), 0, 'no warning on proposals still open after saving consent');
+    await desktop.locator('#log').getByRole('button', { name: 'Audit' }).click();
+    await desktop.locator('#audit').getByText(/recorded approval only for c3/).waitFor();
+    await desktop.locator('#audit').getByText(/approved c8/).waitFor();
 
     const phone = await open(named, true);
     assert.equal(await phone.locator('#log.open').count(), 0);
@@ -123,10 +156,12 @@ test('the owner and a named approver review complete proposals before deciding o
     }), true, 'review on a phone starts at the top of the proposal, not the decision');
     assert.equal(await phone.locator('#conv .post[data-seq="5"] > .pa, #conv .post[data-seq="4"] [data-act=ask-dismiss]').count(), 0, 'no decisions on the owner-only ask and no quiet dismiss');
     await approve.tap();
+    await phone.locator('#toasts .toast:text-is("Approved")').waitFor();
     await namedPost.locator('.kids .post > .pb:text-is("Approved")').waitFor();
     assert.equal(await namedPost.locator(':scope > .pa').count(), 0);
     const detail = await (await phone.request.get(`${origin}/api/instances/i1`)).json();
-    assert.deepEqual(detail.log.filter(e => e.op === 'signoff').map(e => [e.on, e.by]), [[3, owner], [4, named]]);
+    assert.deepEqual(detail.log.filter(e => e.op === 'signoff').map(e => [e.on, e.by, e.authorityOwner, e.authorityEpoch]),
+      [[8, owner, undefined, undefined], [3, owner, owner, undefined], [4, named, owner, 1]]);
     assert.deepEqual(detail.waiting, [{ who: owner, seq: 5 }], 'each decision settled only its own proposal');
   } finally {
     await browser?.close();

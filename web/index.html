@@ -512,6 +512,7 @@ async function refreshCurrent(targetPath = shown) {
   if (d?.summary) applyInstanceSummary(cur.s, cur.i, d.summary);
   land(cur, targetPath, d, st);
   if (minesSeen && me) aroundSeen = around(tree, minesSeen, me.role);
+  return d;
 }
 
 function applySummaryRow(row) {
@@ -1388,6 +1389,11 @@ function actualDetail(actual) {
     return `<div class="d">${esc(`Pi reported ${model} · ${effort} · ${plural(a.turns, 'turn')}`)}</div>`;
   }).join('') : '';
 }
+// A new sign-off records the series owner even without consent. A wholly unstamped legacy sign-off is not proof of that.
+const recordOnlyApproval = e => e.op === 'signoff' && e.approved !== false
+  && typeof e.authorityOwner === 'string' && e.authorityOwner.length > 0 && e.authorityEpoch === undefined;
+const approvalLabel = e => recordOnlyApproval(e) ? 'Approval recorded only' : 'Approved';
+
 function logText(e) {
   const w = e.see && e.op === 'comment' ? agentOf(e) : actor(e.by, e.at, e.run);
   const item = id => esc(data.doc.items.find(i => i.id === id)?.name ?? id);
@@ -1408,7 +1414,7 @@ function logText(e) {
     done: () => `Run ${e.run} finished${e.aborted ? ' (stopped)' : ''} · ${took(e)} · ${usd(e.cost, e.estimated)}${e.error ? `<div class="d">${esc(e.error)}</div>` : ''}${actualDetail(e.actual)}`,
     interrupt: () => `${w} interrupted the run${e.why ? `<div class="d">${esc(e.why)}</div>` : ''}`,
     close: () => `${w} closed the instance${e.accepted ? `<div class="d">Accepting what the agent did for ${e.accepted.length} ask${e.accepted.length > 1 ? 's' : ''} still waiting</div>` : ''}${e.commit ? `<div class="d">Commit <code>${e.commit.slice(0, 7)}</code></div>` : ''}`,
-    signoff: () => `${w} ${e.approved === false ? 'rejected' : 'approved'}${e.on ? ` c${e.on}` : ''}<div class="d">${e.text ? `${esc(e.text)} · ` : ''}Commit <code>${e.commit.slice(0, 7)}</code></div>`,
+    signoff: () => `${w} ${e.approved === false ? 'rejected' : recordOnlyApproval(e) ? 'recorded approval only for' : 'approved'}${e.on ? ` c${e.on}` : ''}<div class="d">${e.text ? `${esc(e.text)} · ` : ''}Commit <code>${e.commit.slice(0, 7)}</code></div>`,
     reject: () => `${w} rejected c${e.on}${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
     dismiss: () => `${w} dismissed c${e.on}${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
     withdraw: () => `${w} withdrew c${e.on}${e.see ? `, answered in c${e.see}` : ''}<div class="d">${esc(e.text)}</div>`,
@@ -1924,7 +1930,7 @@ function threadsOf() {
     if (e.op === 'comment') t.posts.push({ ...e, under, waits: waiting.get(e.seq) });
     else if (e.op === 'dismiss') t.posts.push({ ...e, under, text: `Dismissed${e.text ? `: ${e.text}` : ''}` });
     // A sign-off with approved false is rf 0.12's reject.
-    else t.posts.push({ ...e, under, text: `${e.op === 'reject' || e.approved === false ? 'Rejected' : 'Approved'}${e.text ? `: ${e.text}` : ''}` });
+    else t.posts.push({ ...e, under, text: `${e.op === 'reject' || e.approved === false ? 'Rejected' : approvalLabel(e)}${e.text ? `: ${e.text}` : ''}` });
   }
   const handledUpTo = Math.max(logIndex().seen, data?.run?.sent ?? 0);
   for (const t of out.values()) Object.assign(t, {
@@ -2009,14 +2015,17 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
   const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' && ownsInst() ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
   const canReply = open && p.op === 'comment' && !proposal && canAnswerAsk(p);
   const canDismiss = open && p.op === 'comment' && canDismissAsk(p) && !p.withdrawn;
+  const approvalWarning = decides && !data.owner.consent ? `approval-record-only-${p.seq}` : '';
+  const describeApproval = approvalWarning ? ` aria-describedby="${approvalWarning}"` : '';
   let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${decides ? ' tabindex="-1"' : ''}${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
     + `<div class="pb ${agentMd ? 'say ' : ''}${long ? 'long' : ''}${tablePreview ? ' table-preview' : ''}">${p.see ? esc(p.text) : crefs(agentMd ? md(bodyText) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
+  if (approvalWarning) h += `<div class="sub" id="${approvalWarning}">Until the owner saves Series credentials, approving closes this proposal for the record. It won’t authorize the agent now or later.</div>`;
   if (p.op === 'comment' && (canReply || decides || canDismiss)) h += `<div class="pa">${canReply ? `<button class="pa-btn reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
-    + `${decides ? `<button class="pa-btn approve" data-act="approve" data-seq="${p.seq}"${offApprove}${offApproveTitle}>Approve</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}"${offAny}>Reject\u2026</button><button class="pa-btn dismiss" data-act="reply" data-mode="approve" data-seq="${p.seq}"${offApprove} title="${data.run ? 'Available when the run ends' : 'Approve with a note'}">+ note</button>` : ''}`
+    + `${decides ? `<button class="pa-btn approve" data-act="approve" data-seq="${p.seq}"${offApprove}${offApproveTitle}${describeApproval}>Approve</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}"${offAny}>Reject\u2026</button><button class="pa-btn dismiss" data-act="reply" data-mode="approve" data-seq="${p.seq}"${offApprove} title="${data.run ? 'Available when the run ends' : 'Approve with a note'}">+ note</button>` : ''}`
     + `${canDismiss ? `<button class="pa-btn dismiss" data-act="ask-dismiss" data-instance="${esc(cur.i.id)}" data-seq="${p.seq}"${offAny} title="Quietly drop this without starting a run">Dismiss</button>` : ''}</div>`;
   if (canReply) h += box('reply', '', 'Reply', `<button class="btn" data-act="reply-post" data-seq="${p.seq}">Reply</button><span class="quiet-reply">No new run</span>`);
-  if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve-note" data-seq="${p.seq}"${offApprove}${offApproveTitle}>Approve</button>`)
+  if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve-note" data-seq="${p.seq}"${offApprove}${offApproveTitle}${describeApproval}>Approve</button>`)
     + box('reject', '', 'What is missing or should change, if you like', `<button class="btn" data-act="reject" data-seq="${p.seq}"${offAny}>Reject</button>`);
   if (kids.length) h += depth < 3 ? `<div class="kids">${kids.map(k => postHtml(t, k, depth + 1, false, folds)).join('')}</div>` : `<a class="more" data-act="alone" data-seq="${p.seq}">Continue this thread \u2192 ${all(p.seq)} more</a>`;
   return h + '</div>';
@@ -3995,7 +4004,7 @@ async function onAct(act, el) {
     const instance = cur.i.id, decisionKey = `${instance}:${seq}`;
     if (pendingDecisions.has(decisionKey)) return;
     pendingDecisions.add(decisionKey);
-    const how = act === 'reject' ? 'reject' : 'approve';
+    const how = act === 'reject' ? 'reject' : 'approve', afterCount = data.log.length, signer = me.email;
     const postEl = el.closest('.post'), box = postEl?.querySelector(`:scope > .reply[data-mode="${how}"]`), own = draft, path = instPath();
     if (!postEl) { pendingDecisions.delete(decisionKey); return; }
     const noteText = (box && !box.hidden ? box.querySelector('textarea')?.value.trim() : '') ?? '';
@@ -4006,8 +4015,9 @@ async function onAct(act, el) {
         await writeMessage({ instance, id: `c${seq}`, how, text: noteText });
         for (const t of postEl.querySelectorAll(':scope > .reply textarea')) t.value = '';
         own.replying.delete(seq);
-        await refreshCurrent(path);
-        toast(how === 'approve' ? 'Approved' : 'Rejected', 'ok');
+        const fresh = await refreshCurrent(path);
+        const signed = how === 'approve' && fresh?.log.slice(afterCount).findLast(e => e.op === 'signoff' && e.on === seq && e.by === signer);
+        toast(how === 'reject' ? 'Rejected' : signed ? approvalLabel(signed) : 'Approval recorded', 'ok');
       });
     } finally {
       pendingDecisions.delete(decisionKey);
