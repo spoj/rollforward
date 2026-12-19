@@ -117,9 +117,17 @@ function claimed(log: readonly Entry[], claim: string) {
 // upload capture and both directions over the network, is enforced by the browser.
 let busy = 0;
 const waiters = new Set<() => void>();
+function wakeNext() {
+  waiters.values().next().value?.();
+}
 async function acquire(signal: AbortSignal, mode: GuardMode) {
-  while (!signal.aborted) {
+  for (;;) {
     const capacity = loadExecPolicyConfig().decide?.maxInFlight ?? 4;
+    if (signal.aborted) {
+      // A released slot can outlive the waiter woken to take it.
+      if (busy < capacity) wakeNext();
+      return false;
+    }
     // Observations can yield; they never join the queue or take the last
     // enforcement slot when more than one is configured.
     if (mode === 'observe' && (waiters.size || busy >= Math.max(1, capacity - 1))) return false;
@@ -138,11 +146,10 @@ async function acquire(signal: AbortSignal, mode: GuardMode) {
       signal.addEventListener('abort', wake, { once: true });
     });
   }
-  return false;
 }
 function release() {
   busy--;
-  waiters.values().next().value?.();
+  wakeNext();
 }
 
 export function startGuard(s: Session): () => void {
