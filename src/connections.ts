@@ -476,15 +476,17 @@ function authorityRecord(e: Entry): AuthorityRecord | null {
   const cached = scrubbedAuthorityRecords.get(e);
   // A malformed recorded decision cannot be interpreted as an unconditional yes.
   if (e.op === 'signoff' && e.approved !== undefined && typeof e.approved !== 'boolean') return null;
+  // An attachment can qualify the text even without an item anchor. Never present just the prose.
+  const attached = hasFiles(e);
   // Do not reinterpret an immutable post against changed cached text, links or anchors.
-  if (cached) return cached.raw === e.text && cached.parent === e.parent && cached.on === e.on && cached.thread === e.thread
+  if (cached) return !attached && cached.raw === e.text && cached.parent === e.parent && cached.on === e.on && cached.thread === e.thread
     && cached.ask === e.ask && cached.item === e.item && cached.ref === e.ref && cached.files === e.files ? cached.record : null;
   // Decision notes are optional; callers require text for proposals and owner comments.
   const { text = '', item, ref } = e;
   let record: AuthorityRecord | null = null;
-  if (typeof text === 'string' && text.length <= MAX_AUTHORITY_SOURCE_CHARS && intact(text) && text.length <= MAX_AUTHORITY_RECORD_CHARS) {
+  if (!attached && typeof text === 'string' && text.length <= MAX_AUTHORITY_SOURCE_CHARS && intact(text) && text.length <= MAX_AUTHORITY_RECORD_CHARS) {
     if (!hasAnchor(e)) record = { text: text.trim() };
-    else if (e.op === 'comment' && !hasFiles(e) && anchorPart(item) && (ref == null || anchorPart(ref)))
+    else if (e.op === 'comment' && anchorPart(item) && (ref == null || anchorPart(ref)))
       record = { text: text.trim(), anchor: Object.freeze({ item, ...(ref != null && { ref }) }) };
   }
   scrubbedAuthorityRecords.set(e, { raw: e.text, parent: e.parent, on: e.on, thread: e.thread, ask: e.ask, item, ref, files: e.files, record });
@@ -553,7 +555,7 @@ function collectAuthority(
       const target = ix.bySeq.get(on);
       // Posts occupy their own position. A missing/replaced row or legacy outcome backlink isn't a text version.
       if (!target || (expected && target !== expected) || target !== log[on - 1] || target.op !== 'comment' || target.thread !== post.thread
-        || !currentMessage(log, target, current, post.seq - 1, ix) || hasFiles(target)) return false;
+        || !currentMessage(log, target, current, post.seq - 1, ix)) return false;
       const record = authorityRecord(target);
       const parent = postParent(target, ix);
       // Only a thread root carries a tile/cell. A reply inherits it through the exact parent chain.
@@ -699,8 +701,8 @@ export function instanceAuthorityContext(
       continue;
     }
     if (e.op === 'comment') {
-      // Only unanchored standalone acknowledgments can be ignored; an item comment or reply has a target.
-      if (ownerAct(e) && (!isTrivialAck(e.text) || hasAnchor(e) || postParent(e, ix) !== undefined)) mandatory({ entry: e });
+      // Only a standalone acknowledgment with no target or attachment can be ignored.
+      if (ownerAct(e) && (!isTrivialAck(e.text) || hasFiles(e) || hasAnchor(e) || postParent(e, ix) !== undefined)) mandatory({ entry: e });
       else if (e.by === 'agent' && (e.ask === 'proposal' || e.ask === true) && !e.note && !e.informs
         && (matchesActiveEpoch(e) || (e.authorityOwner === undefined && e.authorityEpoch === undefined))) {
         st.proposals.set(e.seq, e);

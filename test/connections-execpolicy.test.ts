@@ -1696,6 +1696,60 @@ test('identical owner restrictions distinguish opposite item and cell anchors', 
   assert.deepEqual(retired.contextOnly?.[0], { seq: 1, kind: 'proposal', anchor: march, text: 'Save this as a draft only.' });
 });
 
+test('enforce withholds unanchored authority with attachments from the judge and blocks the write', async t => {
+  const prevMode = process.env.RF_EXECPOLICY_MODE;
+  process.env.RF_EXECPOLICY_MODE = 'enforce';
+  try {
+    for (const role of ['owner instruction', 'owner acknowledgment', 'owner reply', 'signed proposal']) await t.test(role, async () => {
+      const { inst, run } = makeRun(['erp:AP/']);
+      const path = join(tmp, 'attachment');
+      writeFileSync(path, role === 'owner acknowledgment' ? '' : 'Only save the blue draft.');
+      const files = [inst.keep('limits.txt', path, 'upload/attachments')];
+      const message = { op: 'comment', inst, quiet: false } as const;
+      const agent = { ...message, by: 'agent', run: { ...run, authority: logins.authority(inst) } };
+      if (role !== 'signed proposal') {
+        const under = role === 'owner reply' ? post({ ...agent, ask: 'question', text: 'Which draft?', files: [] }) : undefined;
+        post({ ...message, by: ALICE, under, files, text: role === 'owner acknowledgment' ? 'OK' : 'See the attached limits.' });
+      }
+      const ask = post({ ...agent, ask: 'proposal', text: 'Save the draft.', files: role === 'signed proposal' ? files : [] });
+      inst.append('server', 'done', { run: run.n, seen: ask.seq });
+      if (role === 'signed proposal') assert.equal(instanceAuthorityContext(inst, ALICE).incomplete, undefined, 'not evidence before approval');
+      const signed = inst.append(ALICE, 'signoff', { thread: ask.thread, on: ask.seq });
+      run.n++;
+      inst.append('server', 'run', { run: run.n, runner: ALICE, initiator: ALICE, authority: logins.authority(inst) });
+      const hits = writeUpstreamHits, judged: unknown[] = [];
+      setExecPolicyDecider(async q => { judged.push(q.authority); return { action: 'allow', reason: 'fixture would approve' }; });
+      const response = await sendViaProxy(run, 'erp.rf.internal', 'POST', '/AP/evidence', { 'content-type': 'application/json' }, '{}');
+      assert.deepEqual({ judged, status: response.status, writes: writeUpstreamHits - hits }, { judged: [], status: 403, writes: 0 });
+      const call = inst.log.findLast(e => e.op === 'call')!;
+      assert.deepEqual((call.policy as any).stage2, { action: 'deny', reason: 'authority_incomplete' });
+      assert.doesNotMatch(JSON.stringify(call), /attachments|limits\.txt|blue draft|attached/);
+      assert.deepEqual(instanceAuthorityContext(inst, ALICE), {
+        autonomous: false, ownerInstructions: [], incomplete: true,
+        signedProposals: role === 'signed proposal' ? [] : [{ on: ask.seq, seq: signed.seq, by: 'owner', proposal: ask.text }],
+      });
+    });
+  } finally {
+    setExecPolicyDecider(undefined);
+    if (prevMode === undefined) delete process.env.RF_EXECPOLICY_MODE;
+    else process.env.RF_EXECPOLICY_MODE = prevMode;
+  }
+});
+
+test('ordinary input uploads and empty attachment lists leave text authority intact', () => {
+  const { inst } = makeRun([]);
+  const path = join(tmp, 'input');
+  writeFileSync(path, 'input');
+  inst.upload(ALICE, 'source.csv', path, createHash('sha256').update('input').digest('hex'), 'in', null, false);
+  const instruction = post({ op: 'comment', inst, by: ALICE, text: 'Use the input.', files: [], quiet: false });
+  assert.equal(instruction.files, undefined);
+  const limit = inst.append(ALICE, 'comment', { text: 'Draft only.', files: [] });
+  inst.append(ALICE, 'comment', { text: 'OK', files: [] });
+  assert.deepEqual(instanceAuthorityContext(inst, ALICE), {
+    autonomous: false, ownerInstructions: [instruction, limit].map(({ seq, text }) => ({ seq, text })), signedProposals: [],
+  });
+});
+
 test('authority holds unverifiable anchors without exporting them or broadening their scope', () => {
   const at = '2026-12-05T00:00:00Z';
   const stamp = { authorityOwner: ALICE, authorityEpoch: 1 };
