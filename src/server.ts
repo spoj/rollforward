@@ -217,6 +217,15 @@ function send(res: ServerResponse, status: number, data: unknown) {
   res.end(typeof data === 'string' ? data : JSON.stringify(data));
 }
 
+function sendLiveView(res: ServerResponse, html: string, guarded = false) {
+  res.writeHead(200, {
+    'content-type': 'text/html',
+    'content-security-policy': "frame-ancestors 'self'",
+    'x-frame-options': 'SAMEORIGIN',
+    ...(guarded && { 'cache-control': 'no-store' }),
+  }).end(html);
+}
+
 async function sendStream(stream: ReadStream, res: ServerResponse) {
   if (res.destroyed) {
     stream.destroy();
@@ -3993,8 +4002,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else if (/^\/probes\/\w+\/view$/.test(url.pathname) && req.method === 'GET') {
       const id = url.pathname.split('/')[2];
       if (me.role !== 'admin' || !isProbe(me.email, id)) throw new HttpError(404, 'no such probe');
-      const html = await viewPage(id);
-      res.writeHead(200, { 'content-type': 'text/html' }).end(html);
+      sendLiveView(res, await viewPage(id));
     }
     else if (/^\/probes\/\w+\/finish$/.test(url.pathname) && req.method === 'POST') {
       send(res, 200, await finishProbe(me, url.pathname.split('/')[2], true));
@@ -4098,8 +4106,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
     else if (/^\/signins\/\w+\/view$/.test(url.pathname) && req.method === 'GET') {
       const id = url.pathname.split('/')[2];
       if (!isSignIn(me.email, id) && !(can(me, 'vpn') && isVpnSignIn(me.email, id))) throw new HttpError(404, 'no such sign-in');
-      const html = await viewPage(id);
-      res.writeHead(200, { 'content-type': 'text/html' }).end(html);
+      sendLiveView(res, await viewPage(id));
     }
     else if (/^\/runs\/\w+\/[a-z0-9-]+\/view$/.test(url.pathname) && req.method === 'GET') {
       const [, , id, site] = url.pathname.split('/'), sid = url.searchParams.get('sid');
@@ -4111,7 +4118,7 @@ const server = createServer({ requestTimeout: 60 * 60_000 }, async (req, res) =>
         throw new HttpError(502, 'guarded browser view is unavailable');
       });
       if (b.guarded) watched(recheckRequest(req) ?? me, id, site, 'watch', b.id);
-      res.writeHead(200, { 'content-type': 'text/html', ...(b.guarded && { 'cache-control': 'no-store' }) }).end(html);
+      sendLiveView(res, html, b.guarded);
     }
     else if (/^\/runs\/\w+\/[a-z0-9-]+\/view\/activity$/.test(url.pathname) && req.method === 'GET') {
       const [, , id, site] = url.pathname.split('/');

@@ -373,14 +373,20 @@ const shell = (title: string, box: string) => {
 };
 const button = (href: string) => `<a class="ms" href="${href}">${SHIELD}Login with Microsoft</a>`;
 
+const unframedHtml = {
+  'content-type': 'text/html; charset=utf-8',
+  'content-security-policy': "frame-ancestors 'none'",
+  'x-frame-options': 'DENY',
+};
+
 function page(res: ServerResponse, status: number, text: string) {
-  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' });
+  res.writeHead(status, unframedHtml);
   res.end(shell('rollforward', `<h1>${APP}</h1><p class="bad">${esc(text)}</p>${button('/auth/login')}`) + "\n<script>history.replaceState(null, '', '/')</script>");
 }
 
 // The address's #/ID or #/ID/cN, which the server never sees, goes along in next.
 function signInPage(res: ServerResponse, next: string) {
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  res.writeHead(200, unframedHtml);
   res.end(shell('Sign in · rollforward', `<h1>Welcome to ${APP}</h1><p>Recurring tasks, files in and files out.</p>${button(`/auth/login?next=${encodeURIComponent(next)}`)}`)
     + "\n<script>document.querySelector('a.ms').href += encodeURIComponent(location.hash)</script>");
 }
@@ -430,11 +436,7 @@ export async function cli(req: IncomingMessage, res: ServerResponse, url: URL) {
   const freshOwn = session(req);
   if (!freshOwn) throw new HttpError(401, 'sign in first');
   const typed = (form.get('code') ?? '').toUpperCase().replace(/[^A-Z]/g, ''), a = typed && pending((_, a) => a.code.replace('-', '') === typed)?.[1];
-  const show = (body: string) => res.writeHead(200, {
-    'content-type': 'text/html; charset=utf-8',
-    'content-security-policy': "frame-ancestors 'none'",
-    'x-frame-options': 'DENY',
-  }).end(shell('rf login · rollforward', `<h1>${APP}</h1>${body}`));
+  const show = (body: string) => res.writeHead(200, unframedHtml).end(shell('rf login · rollforward', `<h1>${APP}</h1>${body}`));
   if (!typed) return show(`<form method="post" action="/cli"><p>Type the code rf shows you.</p><input name="code" required autofocus autocomplete="off" placeholder="ABCD-EFGH" style="width:100%;margin:0 0 14px;padding:10px;font:600 18px monospace;letter-spacing:2px;text-transform:uppercase"><button class="ms">Next</button></form>
 <p class="bad" style="margin:16px 0 0">Type only a code rf showed on your own computer. Anyone who asks you to type theirs is asking for your access.</p>`);
   if (!a) return show('<p class="bad">No sign-in request has that code: it expired, was answered, or was mistyped. Run rf login URL again.</p>');
