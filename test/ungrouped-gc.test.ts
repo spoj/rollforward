@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSystem, saveTree, tree, writeJson } from '../src/system.ts';
+import { committed } from '../src/git.ts';
 import { seedCatalogSites } from './catalog-fixture.ts';
 import { createInstance, HttpError, instance, openStore, seriesDir } from '../src/store.ts';
 import { saveSeriesSettings } from '../src/series.ts';
@@ -17,6 +18,7 @@ import { createServer } from 'node:http';
 
 test('sweepIdleUngrouped closes idle tasks for a pilot owner even if packing would fail, leaving recent and recurring instances open', async () => {
   const root = mkdtempSync(join(tmpdir(), 'rf-ungrouped-gc-'));
+  const prev = process.env.RF_GIT_REPACK_COMMITS;
   try {
     initSystem(root);
     openStore(root);
@@ -46,8 +48,12 @@ test('sweepIdleUngrouped closes idle tasks for a pilot owner even if packing wou
     const lock = join(oldInst.dir, '.git', 'gc.pid');
     writeFileSync(lock, `${process.pid} ${hostname()}`);
 
+    process.env.RF_GIT_REPACK_COMMITS = '1';
     const closed = await sweepIdleUngrouped(now);
+    await committed(oldInst.id);
     assert.ok(existsSync(lock));
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD^'], { cwd: oldInst.dir, encoding: 'utf8' }).trim(), oldInst.terminalEvent?.commit);
+    assert.ok(!existsSync(join(oldInst.dir, '.git', 'rf-pruned')), 'the automatic outcome must not repack or prune');
     assert.deepEqual(closed, [oldInst.id]);
     assert.equal(instance(oldInst.id).doc.status, 'closed');
     assert.equal(instance(oldInst.id).log.at(-2)?.op, 'close');
@@ -57,6 +63,8 @@ test('sweepIdleUngrouped closes idle tasks for a pilot owner even if packing wou
     assert.equal(instance(newInst.id).doc.status, 'open');
     assert.equal(instance(recInst.id).doc.status, 'open');
   } finally {
+    if (prev === undefined) delete process.env.RF_GIT_REPACK_COMMITS;
+    else process.env.RF_GIT_REPACK_COMMITS = prev;
     rmSync(root, { recursive: true, force: true });
   }
 });

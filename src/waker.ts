@@ -13,7 +13,7 @@ import { hasPendingBrowserAudit, isBrowserNotice, pendingBrowserAuditInsts, pend
 import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
-import { AGENT, cleanupStaleGitFiles, commit, committed, forget, gitIdle, pauseRepacks } from './git.ts';
+import { AGENT, cleanupStaleGitFiles, commit, committed, forget, gitIdle, pauseRepacks, type Who } from './git.ts';
 import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, sameAuthority, type Login } from './logins.ts';
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
@@ -1044,6 +1044,13 @@ export function queued(inst: Instance): { why: string; since: string } | undefin
   return { why, since: pending(inst, seenBefore(inst))[0]?.at ?? new Date().toISOString() };
 }
 
+// Each history keeps its Close policy, not the current owner's grant. The annotation is already on record;
+// unlike Close, there's no further decision to make when publishing the snapshot.
+function commitOutcome(inst: Instance, who: Who, message: string, cause: number) {
+  const guard = inst.terminalEvent?.deferCompaction === true ? { deferCompaction: true, allow() {} } : undefined;
+  return commit(inst.id, who, message, undefined, guard).catch(err => inst.append('server', 'commit', { cause, error: err.message }));
+}
+
 // An outcome annotation: a closed instance is never changed, but takes free-text outcome entries on itself or an item/ref,
 // optionally linking a sibling instance `see` (and `thread`), which records a `corrected` backlink. Each closed instance it
 // lands in is committed asynchronously; an open `see` commits on its next run.
@@ -1054,7 +1061,7 @@ export function recordOutcome(inst: Instance, by: string, o: { item?: string; re
   const who = by === 'agent' || by === 'server' ? AGENT : { name: usersView()[by]?.name ?? by, email: by };
   const summaryText = o.text.replace(/\s+/g, ' ').slice(0, 80);
   for (const [i, m, x] of [[inst, `Outcome: ${o.item ?? inst.label}: ${summaryText}${o.see ? `, see ${o.see.label}` : ''}`, e], [o.see, `Outcome on ${inst.label}${o.item ? ` ${o.item}` : ''}: ${summaryText}`, f]] as const)
-    if (i?.doc.status === 'closed') commit(i.id, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
+    if (i?.doc.status === 'closed') void commitOutcome(i, who, m, x!.seq);
   return e;
 }
 
@@ -2118,7 +2125,7 @@ export async function sweepIdleUngrouped(
         });
         const text = 'Closed automatically after 24h idle';
         const o = inst.append('server', 'outcome', { text });
-        await commit(inst.id, AGENT, `Outcome: ${text}`).catch(err => inst.append('server', 'commit', { cause: o.seq, error: err.message }));
+        await commitOutcome(inst, AGENT, `Outcome: ${text}`, o.seq);
         cancelWakes([inst.id]);
         changes.emit('change', inst.id);
         changes.emit('change', 'tree');
