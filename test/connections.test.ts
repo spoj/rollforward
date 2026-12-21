@@ -723,6 +723,64 @@ test("a website's keepalive page is one of its own, or one over https on a host 
   assert.equal(catalogSitesView()['ka-idp'].keepalive, '/app/');
 });
 
+test("a keepalive page on another host is one the deployment lets the website reach: not a disallowed, excluded or rollforward host, nor one written with a trailing dot", async () => {
+  const { addCatalogSite, catalogSitesView, setCatalogSite } = await import('../src/browsers.ts');
+  const { setDisallowed } = await import('../src/connections.ts');
+  const admin = { email: 'admin@demo.test', name: 'Admin', role: 'admin', groups: [] } as never;
+  const signIn = 'https://id.eu.sso.test/realms/r/protocol/openid-connect/auth?client_id=app&kc_idp_hint=saml';
+  await addCatalogSite(admin, 'ka-policy', { url: 'https://erp.test/', hosts: ['*.eu.sso.test'] });
+  for (const keepalive of ['https://id.eu.sso.test./realms/r/', 'https://erp.test./app/'])
+    await assert.rejects(setCatalogSite(admin, 'ka-policy', { keepalive }), /keepalive: a page of the website/, keepalive);
+  await assert.rejects(setCatalogSite(admin, 'ka-policy', { keepalive: 'https://rf.eu.sso.test/realms/r/' }, undefined, undefined, { publicUrl: 'https://rf.eu.sso.test' }), /keepalive: a page of the website/, "rollforward's own host");
+  setDisallowed(['id.eu.sso.test']);
+  try {
+    await assert.rejects(setCatalogSite(admin, 'ka-policy', { keepalive: signIn }), /keepalive: a page of the website/, 'a disallowed host');
+  } finally {
+    setDisallowed([]);
+  }
+  const tunnel = process.env.RF_TUNNEL_URL;
+  process.env.RF_TUNNEL_URL = 'https://tunnel.eu.sso.test';
+  try {
+    await assert.rejects(setCatalogSite(admin, 'ka-policy', { keepalive: 'https://tunnel.eu.sso.test/x' }), /keepalive: a page of the website/, 'an excluded host');
+  } finally {
+    if (tunnel === undefined) delete process.env.RF_TUNNEL_URL; else process.env.RF_TUNNEL_URL = tunnel;
+  }
+  await setCatalogSite(admin, 'ka-policy', { keepalive: `  ${signIn}  ` });
+  assert.equal(catalogSitesView()['ka-policy'].keepalive, signIn, 'trimmed, as when the website is added');
+});
+
+test("a keepalive page left on a host the website no longer reaches doesn't hold up its other settings, though it can't be set anew", async () => {
+  const { addCatalogSite, catalogSitesView, removeCatalogHost, setCatalogSite } = await import('../src/browsers.ts');
+  const admin = { email: 'admin@demo.test', name: 'Admin', role: 'admin', groups: [] } as never;
+  const signIn = 'https://id.eu.sso.test/realms/r/protocol/openid-connect/auth?client_id=app&kc_idp_hint=saml';
+  await addCatalogSite(admin, 'ka-left', { url: 'https://erp.test/', hosts: ['*.eu.sso.test'], keepalive: signIn });
+  await removeCatalogHost(admin, 'ka-left', '*.eu.sso.test');
+  await setCatalogSite(admin, 'ka-left', { description: 'ERP' });
+  await setCatalogSite(admin, 'ka-left', { status: 'archived' });
+  assert.deepEqual([catalogSitesView()['ka-left'].description, catalogSitesView()['ka-left'].status, catalogSitesView()['ka-left'].keepalive], ['ERP', 'archived', signIn]);
+  await assert.rejects(setCatalogSite(admin, 'ka-left', { keepalive: signIn }), /keepalive: a page of the website/);
+});
+
+test("a keepalive page on another host the website reaches may be its sign-on provider's sign-in address, though not one carrying credentials, a token or a sign-out, and a page of the website's own isn't a sign-in link", async () => {
+  const { addCatalogSite, catalogSitesView, setCatalogSite } = await import('../src/browsers.ts');
+  const admin = { email: 'admin@demo.test', name: 'Admin', role: 'admin', groups: [] } as never;
+  const auth = 'https://id-auth.eu.sso.test/realms/r/protocol/openid-connect';
+  const signIn = `${auth}/auth?client_id=app&redirect_uri=${encodeURIComponent('https://erp.test/authentication/login-callback')}&response_type=code&scope=openid&code_challenge=rollforward-keepalive-rollforward-keepalive&code_challenge_method=S256&kc_idp_hint=saml`;
+  await addCatalogSite(admin, 'ka-sso', { url: 'https://erp.test/', hosts: ['*.eu.sso.test'], keepalive: signIn });
+  assert.equal(catalogSitesView()['ka-sso'].keepalive, signIn, 'its sign-on provider, as the website is added');
+  await setCatalogSite(admin, 'ka-sso', { keepalive: '/app/' });
+  await setCatalogSite(admin, 'ka-sso', { keepalive: signIn });
+  assert.equal(catalogSitesView()['ka-sso'].keepalive, signIn, 'and as it is set');
+  for (const [keepalive, why] of [
+    ['https://user:pass@id-auth.eu.sso.test/realms/r/', /remove embedded username or password/],
+    [`${signIn}&access_token=abc`, /remove credential or token/],
+    [`${auth}/logout?client_id=app`, /sign-out link/],
+    ['https://erp.test/login?next=%2Fapp', /not a link carrying sign-in data/],
+  ] as const)
+    await assert.rejects(setCatalogSite(admin, 'ka-sso', { keepalive }), why, keepalive);
+  assert.equal(catalogSitesView()['ka-sso'].keepalive, signIn);
+});
+
 test('a website cannot reach a wildcard that covers Graph or Databricks', async () => {
   const { checkHost } = await import('../src/connections.ts');
   for (const host of ['*.microsoft.com', '*.azuredatabricks.net', '*.eu.azuredatabricks.net'])
