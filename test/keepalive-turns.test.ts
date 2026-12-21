@@ -143,7 +143,7 @@ test('keepAlive treats null snapshot on healthy page as retryable, catches inter
   const line = said.find(s => s.includes(`${p3}'s login to e1`));
   assert.ok(line);
   assert.doesNotMatch(line, /MATRIX_SESS_999/);
-  assert.match(line, /;jsessionid=\[REDACTED\]/);
+  assert.match(line, / at \[REDACTED\]$/, 'suppress the whole authentication URL');
 });
 
 test('Round 3 keepAlive hardening: state:null schedules 2m failure retry, logout=<bool> never falsely expires, logoutNav:true expires, and cookieless session path is redacted', async t => {
@@ -198,7 +198,7 @@ test('Round 3 keepAlive hardening: state:null schedules 2m failure retry, logout
   const cookielessLine = said.find(s => s.includes(`${pCookieless}'s login to e1`));
   assert.ok(cookielessLine);
   assert.doesNotMatch(cookielessLine, /lit3py55t21z5v55vlm25s55/);
-  assert.match(cookielessLine, /\[REDACTED:seg\]\/login\.aspx/);
+  assert.match(cookielessLine, / at \[REDACTED\]$/, 'suppress the whole authentication URL');
 
   // 5. Blocked/not_dispatched logout entry does NOT expire a healthy login
   const [pBlocked] = people('r4blk', 1);

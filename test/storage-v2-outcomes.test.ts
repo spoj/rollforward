@@ -373,7 +373,8 @@ test('decoupled close, kind-free outcomes, legacy projection, prompt injection, 
   assert.deepEqual(priorClosed, ['Q0', 'Q1'], 'closedBefore excludes legacy abandoned Q0b');
 
   const prompt = message(q2Inst, 1, q2Inst.log, true);
-  assert.match(prompt, /Outcomes on earlier instances: Q0: "wrong: stale FX rate"; Q1: "owner note", see Q2; Q1: "adjusted in Q2"\./);
+  // Q0 sorts first as a period but its correction was recorded after both Q1 outcomes.
+  assert.match(prompt, /Outcomes on earlier instances: Q1: "owner note", see Q2; Q1: "adjusted in Q2"; Q0: "wrong: stale FX rate"\./);
   assert.doesNotMatch(prompt, /Q0b/);
 });
 

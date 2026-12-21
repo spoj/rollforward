@@ -611,7 +611,7 @@ test('a workspace can be made; a workspace or a series is archived and restored,
   const acme = () => named('Acme');
   const { id } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'Acme' }))).json();
   const { series: made, ...rest } = await acme();
-  assert.deepEqual(rest, { id, name: 'Acme', archived: false, owners: [adminEmail], members: [], manage: true, agents: '', mine: true, proposal: null, moved: [], reads: [], readers: [], grants: [] });
+  assert.deepEqual(rest, { id, name: 'Acme', archived: false, owners: [adminEmail], members: [], viewers: [], manage: true, work: true, agents: '', mine: true, proposal: null, moved: [], reads: [], readers: [], grants: [] });
   assert.deepEqual(made, [], 'a workspace starts empty');
   assert.equal((await call('POST', '/api/workspaces', JSON.stringify({ name: 'Acme' }))).status, 409);
   assert.equal((await call('PUT', `/api/workspaces/${id}`, JSON.stringify({ archived: true }))).status, 200);
@@ -746,7 +746,7 @@ test("each person sees the workspaces they're in, by email or Entra group; owner
   assert.equal((await grant('create', [bob], b)).status, 403, 'admins grant capabilities');
   assert.equal((await grant('create', ['Treasury'])).status, 400);
   assert.equal((await grant('delete', [bob])).status, 400);
-  assert.deepEqual(await (await grant('create', ['Bob@demo.test'])).json(), { publish: [], create: [bob], keepalive: [], 'wake-check': [] });
+  assert.deepEqual(await (await grant('create', ['Bob@demo.test'])).json(), { publish: [], create: [bob], keepalive: [], 'wake-check': [], 'browser-guard': [], 'period-close': [], 'defer-close-compaction': [], 'repeat-approval': [] });
   assert.equal((await make('BobCo', b)).status, 200, 'and those granted create');
   assert.deepEqual((await workspaces(b)).map((w: { name: string; owners: string[] }) => [w.name, w.owners]), [['BobCo', [bob]]]);
   for (const path of [await at(series, '2026-08-30'), `/files/${await iid(series, '2026-08-30')}/upload/x`])
@@ -1079,6 +1079,22 @@ test('a task is a series of one instance, Untitled until its first prompt or a r
   assert.equal((await call('POST', `/api/series/${one.id}/promote`, JSON.stringify({ name: 'Again' }))).status, 400);
 });
 
+test('a standalone task does not copy a credential link from its first comment into its name', async () => {
+  const { id: workspace } = await (await call('POST', '/api/workspaces', JSON.stringify({ name: 'Safe labels' }))).json();
+  const { instance } = await (await call('POST', '/api/series', JSON.stringify({ logins: [], autonomous: false, workspace, single: true }))).json();
+  const text = 'Check https://portal.example.test/otp/832417 after signing in';
+  const path = `/api/instances/${instance}`;
+  const reply = await call('POST', path + '/comment', JSON.stringify({ text }));
+  assert.equal(reply.status, 200);
+  assert.ok(!(await reply.text()).includes('832417'));
+  const task = (await named('Safe labels')).series[0];
+  assert.equal(task.name, 'Untitled');
+  assert.equal(task.instances[0].label, 'Untitled');
+  const log = (await json(path)).log;
+  assert.equal(log.find(e => e.op === 'comment')?.text, text, 'the original workspace comment stays intact');
+  assert.ok(!log.some(e => e.op === 'rename'));
+});
+
 test('an admin can disable someone, which ends their sessions and stops their sign-in, and sign them out everywhere', async () => {
   const b = sessionOf(await login(bob))!;
   assert.deepEqual((await json('/users')).find((u: { email: string }) => u.email === bob).workspaces, ['BobCo']);
@@ -1320,7 +1336,7 @@ test('rf for people: ls, comment, pull as rsync does, runs, costs and status, an
   assert.equal((await rf('guide', '--clear')).trim(), 'no user guide');
   assert.equal((await call('GET', '/guide')).status, 404);
   assert.equal((await rf('can', 'create', `${bob}, 0B8E5C8A-6D3E-4C21-9F2A-1D2E3F4A5B6C`)).trim(), `create: ${bob}, 0b8e5c8a-6d3e-4c21-9f2a-1d2e3f4a5b6c`);
-  assert.equal((await rf('can')).trim(), `publish: admins only\ncreate: ${bob}, 0b8e5c8a-6d3e-4c21-9f2a-1d2e3f4a5b6c\nkeepalive: admins only\nwake-check: no one`);
+  assert.equal((await rf('can')).trim(), `publish: admins only\ncreate: ${bob}, 0b8e5c8a-6d3e-4c21-9f2a-1d2e3f4a5b6c\nkeepalive: admins only\nwake-check: no one\nbrowser-guard: no one\nperiod-close: no one\ndefer-close-compaction: no one\nrepeat-approval: no one`);
   assert.equal((await rf('can', 'create', '--clear')).trim(), 'create: admins only');
 
   // Canonical series ownership guards membership loss, including a demotion when only the admin role grants visibility.
@@ -1440,7 +1456,7 @@ test("rf alone lists its commands and rf help COMMAND gives one's usage; every r
   const rows = JSON.parse(await rf('ls', '--json')), week = rows.find((r: { path: string }) => r.path === `larkfield/${series}/2026-08-30`);
   assert.deepEqual([week.id, week.status, rows.find((r: { path: string }) => r.path === `larkfield/${series}`).id], [await iid(series, '2026-08-30'), 'closed', (await shown(series)).id]);
   assert.ok(JSON.parse(await rf('skills', '--json')).some((s: { id: string }) => s.id === 'tool'));
-  assert.deepEqual(Object.keys(JSON.parse(await rf('can', '--json'))), ['publish', 'create', 'keepalive', 'wake-check']);
+  assert.deepEqual(Object.keys(JSON.parse(await rf('can', '--json'))), ['publish', 'create', 'keepalive', 'wake-check', 'browser-guard', 'period-close', 'defer-close-compaction', 'repeat-approval']);
   assert.deepEqual(JSON.parse(await rf('brand', '--json')), { text: null, logo: false });
   assert.ok(JSON.parse(await rf('people', '--json')).some((u: { email: string; role: string }) => u.email === adminEmail && u.role === 'admin'));
   assert.ok(JSON.parse(await rf('connections', '--json')).every((c: { name: string; type: string }) => c.name && c.type));

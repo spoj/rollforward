@@ -263,9 +263,9 @@ test('Batch 4 (A1-3, A2-1, A2-2, A2-3, A2-4, A4-1): CSRF Origin/CLI token, fd-an
     const afterIdx = openInst.log.length;
     openInst.log.push({ seq: 500, at: new Date().toISOString(), by: alice, op: 'corrected', inst: closedInst.id, label: '2026-10' });
     assert.equal(logHeadSeq(openInst.log), afterIdx, 'logHeadSeq skips legacy non-monotonic corrected seq');
-    openInst.log.push({ seq: afterIdx + 2, at: new Date().toISOString(), by: alice, op: 'comment', thread: 'c10', text: 'Send final payment now', authorityOwner: alice, authorityEpoch: 1 });
+    openInst.log.push({ seq: afterIdx + 2, at: new Date().toISOString(), by: alice, op: 'comment', thread: 'c' + (afterIdx + 2), text: 'Send final payment now', authorityOwner: alice, authorityEpoch: 1 });
     const authCtx = instanceAuthorityContext(openInst, alice, { epoch: 1, uptoSeq: afterIdx + 2 });
-    assert.ok(authCtx.ownerInstructions.some(t => t.includes('Send final payment now')), 'instanceAuthorityContext not blinded by legacy non-monotonic corrected entry');
+    assert.ok(authCtx.ownerInstructions.some(t => t.text.includes('Send final payment now')), 'instanceAuthorityContext not blinded by legacy non-monotonic corrected entry');
 
     entra.close();
     process.exit(0);
@@ -532,6 +532,10 @@ test('Batch 4 (A5-01 & A5-03 Frontend): SSE tree removal auto-closes stale Close
     if (u.pathname === '/logins') return r.fulfill({ json: [] });
     if (u.pathname === '/api/instances/i1') return r.fulfill({ json: detail('i1', [{ seq: 2, at: '2026-12-11T08:05:00Z', by: 'agent', op: 'comment', thread: 'c2', text: 'See [report.csv](../2026-12/working/report.csv) and [note](../2026-12#c5)' }]) });
     if (u.pathname === '/api/instances/i2') return r.fulfill({ json: detail('i2') });
+    if (u.pathname === '/api/instances/i1/close' && r.request().method() === 'GET') return r.fulfill({ json: {
+      identity: { instance: 'i1', label: '2026-11', owner, epoch: 1, workspace: 'w1', workspaceName: 'WS One', series: 's1', seriesName: 'Series One', task: false },
+      schedules: [], requests: [], asks: [], scheduleRevision: '1'.repeat(64), endSchedules: false,
+    } });
     if (u.pathname.endsWith('/delta')) return r.fulfill({ json: { reset: true } });
     if (u.pathname.endsWith('/trace')) return r.fulfill({ json: [] });
     if (r.request().method() === 'PUT' && u.pathname === '/api/series/s2/credentials') { s2Present = false; return r.fulfill({ json: { ok: true } }); }

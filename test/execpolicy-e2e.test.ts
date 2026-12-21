@@ -85,7 +85,7 @@ before(async () => {
       const body = JSON.parse(Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)).toString());
       stage2Requests.push(body);
       const path = String(body.state?.req?.path ?? '');
-      const signed = Array.isArray(body.state?.authority?.signedProposals) ? body.state.authority.signedProposals.join('\n') : '';
+      const signed = Array.isArray(body.state?.authority?.signedProposals) ? body.state.authority.signedProposals.map((p: { proposal: string }) => p.proposal).join('\n') : '';
       const allow = (path.includes('/v1.0/me/messages') && String(body.state?.req?.bodyPreview ?? '').includes('DRAFT_MARKER_OK'))
         || (path.includes(ITEM_A) && signed.includes(ITEM_A));
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
@@ -266,6 +266,8 @@ test('end-to-end minimal Stage 1 + ZDR Stage-2 (bodyPreview + signedProposals) +
   assert.match(run1.saw[1] ?? '', /^proposed c\d+/, 'plain-language proposal accepted via rf CLI');
   const prop = log1.find(e => e.op === 'comment' && e.ask === 'proposal');
   assert.ok(prop && !prop.execpolicy, 'plain-language proposal has no structured execpolicy');
+  const qualification = 'Only that file; leave all others in place.';
+  assert.equal((await api('POST', '/api/messages', { instance: inst.id, thread: `c${prop.seq}`, text: qualification, quiet: true })).status, 200);
 
   // Run 2 (triggered by owner signoff!):
   // 1. DELETE File B (not in signed proposal) -> 403 write_escalate (Stage 2 deny)!
@@ -317,6 +319,9 @@ test('end-to-end minimal Stage 1 + ZDR Stage-2 (bodyPreview + signedProposals) +
     assert.equal(req.model, 'typesafe/jev-1.14');
     assert.deepEqual(req.provider, { data_collection: 'deny', zdr: true });
     assert.equal(req.state.ruleId, 'write_escalate');
+    assert.deepEqual(req.state.authority.ownerReplies.map(({ inReplyTo, text }: any) => ({ inReplyTo, text })), [{ inReplyTo: prop.seq, text: qualification }]);
+    assert.deepEqual(req.state.authority.contextOnly, [{ seq: prop.seq, kind: 'proposal', text: prop.text }]);
+    assert.equal(req.state.authority.signedProposals.length, 1, 'reply and quoted proposal do not mint approvals');
   }
   const draftReq = stage2Requests.at(-1)!;
   assert.match(String(draftReq.state.req.bodyPreview ?? ''), /DRAFT_MARKER_OK/);
@@ -331,6 +336,7 @@ test('end-to-end minimal Stage 1 + ZDR Stage-2 (bodyPreview + signedProposals) +
   assert.equal(instLogRaw.includes('cfo@partner.test'), false, 'recipient email must NEVER be persisted to log.jsonl');
   assert.equal(instLogRaw.includes(draftSecret), false, 'raw secret must NEVER be persisted to log.jsonl');
   assert.equal(instLogRaw.includes(draftCookie), false, 'raw cookie must NEVER be persisted to log.jsonl');
+  assert.doesNotMatch(JSON.stringify(log2.filter(e => ['call', 'send', 'verdict'].includes(e.op))), /Only that file|contextOnly|ownerReplies/);
 
   // Historical messages.jsonl execpolicy proposal remains readable/displayable via API
   const histRes = await api('GET', `/api/instances/${histInstId}`);

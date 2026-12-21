@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { redactAuditTarget } from './redact.ts';
+import { redactEvidenceTarget } from './evidence-redaction.ts';
 import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { BlockList } from 'node:net';
 import { dirname, join } from 'node:path';
 import { AUTHORITY_FORMAT, authorityTree } from './authority-format.ts';
+import type { Policy, Weights } from './routing.ts';
 
 // The data root's .rf/ holds what only the server uses: the people who can sign in, the sessions' key, and tree.json, the
 // workspaces and series by id.
@@ -15,11 +16,11 @@ import { AUTHORITY_FORMAT, authorityTree } from './authority-format.ts';
 // A merge's `had` is the series the workspace had as it was proposed. Its readers are the workspaces whose agents its managers let
 // read it.
 export type Proposal = { kind: 'merge' | 'move'; to: string; series?: string; had?: string[]; by: string; at: string };
-export type Workspace = { name: string; owners: string[]; members: string[]; archived?: boolean; proposal?: Proposal; moved?: { name: string; to: string; at: string }[]; readers?: string[] };
+export type Workspace = { name: string; owners: string[]; members: string[]; viewers?: string[]; archived?: boolean; proposal?: Proposal; moved?: { name: string; to: string; at: string }[]; readers?: string[] };
 // A task is a series marked single, holding one instance, named by its label until it is made a series.
-export type Series = { name: string; workspace: string; archived?: boolean; single?: boolean; stakes?: import('./routing.ts').Stakes };
+export type Series = { name: string; workspace: string; archived?: boolean; single?: boolean; weights?: Weights };
 // groups labels Entra groups by id, as people see them.
-export type Tree = { workspaces: Record<string, Workspace>; series: Record<string, Series>; groups?: Record<string, string> };
+export type Tree = { workspaces: Record<string, Workspace>; series: Record<string, Series>; groups?: Record<string, string>; routing?: Pick<Policy, 'configs' | 'default'> };
 
 let dir = '';
 
@@ -219,7 +220,7 @@ export function act(by: string, fields: Record<string, unknown>) {
   appendLine(
     p,
     JSON.stringify({ ...fields, seq: acts + 1, at: new Date().toISOString(), by }, (k, v) =>
-      UNLOGGED.includes(k) ? undefined : ((k === 'url' || k === 'keepalive') && typeof v === 'string' ? redactAuditTarget(v) : v)),
+      UNLOGGED.includes(k) ? undefined : ((k === 'url' || k === 'keepalive') && typeof v === 'string' ? redactEvidenceTarget(v) : v)),
     0o600,
   );
   acts++;
@@ -271,9 +272,10 @@ export function key(name: string): Buffer {
   return Buffer.from(fileView(p, () => readFileSync(p).toString('base64'), name), 'base64');
 }
 
-export const everyone = (w: Workspace) => [...w.owners, ...w.members];
+export const everyone = (w: Workspace) => [...w.owners, ...w.members, ...(w.viewers ?? [])];
 
-// Owners and members see a workspace and everything in it, by their email or an Entra group they're in; admins see every one. A
+// Owners, members and viewers see a workspace and everything in it, by their email or an Entra group they're in; admins see every
+// one. Owners and members work in it; its viewers change nothing in it. Someone in it twice, as by a group, has the stronger role. A
 // workspace with no one in it is the admins'. Owners and admins manage who is in it.
 type Who = { email: string; role: string; groups: string[] };
 export const isIn = (who: Who, people: string[]) => people.some(p => p === who.email || who.groups.includes(p));
@@ -281,6 +283,7 @@ export const isIn = (who: Who, people: string[]) => people.some(p => p === who.e
 export const isPeople = (list: unknown): list is string[] => Array.isArray(list)
   && list.every(p => typeof p === 'string' && /^[^@\s]+@[^@\s]+$|^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(p));
 export const canSee = (who: Who, w: Workspace) => who.role === 'admin' || isIn(who, everyone(w));
+export const canWork = (who: Who, w: Workspace) => who.role === 'admin' || isIn(who, w.owners) || isIn(who, w.members);
 export const canManage = (who: Who, w: Workspace) => who.role === 'admin' || isIn(who, w.owners);
 
 export function tree(): Tree {
@@ -306,6 +309,7 @@ export function forgetPerson(email: string) {
   for (const w of Object.values(t.workspaces)) {
     w.owners = w.owners.filter(p => p !== email);
     w.members = w.members.filter(p => p !== email);
+    if (w.viewers) w.viewers = w.viewers.filter(p => p !== email);
   }
   saveTree(t);
 }

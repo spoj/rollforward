@@ -140,9 +140,9 @@ test('CLI waiting and status list ownership work for managers', async () => {
 
 test('wake editor reflects series autonomous setting and labels collaborator requests', () => {
   const source = code.slice(code.indexOf('const WEEK ='), code.indexOf('// What this workspace\'s agents read'));
-  const html = (email: string, autonomous: boolean, list: object[] = []) => runInNewContext(`${source}\nwakesHtml({ seriesId: 's1', instId: null })`, {
+  const html = (email: string, autonomous: boolean, list: object[] = [], work = true) => runInNewContext(`${source}\nwakesHtml({ seriesId: 's1', instId: null })`, {
     tree: [{ id: 'w1', manage: false, series: [{ id: 's1', name: 'Monthly', owner, consent: { autonomous }, wakes: list, instances: [] }] }],
-    cur: { s: { id: 's1', name: 'Monthly', owner, consent: { autonomous } }, w: { manage: false } }, me: { email }, pv: {},
+    cur: { s: { id: 's1', name: 'Monthly', owner, consent: { autonomous } }, w: { manage: false } }, me: { email }, pv: {}, works: () => work,
     esc: (x: any) => String(x), localInput: (x: string) => x, when: (x: string) => x, hhmm: (x: string) => x, person: (x: string) => x,
     plural: (n: number, u: string) => `${n} ${u}${n === 1 ? '' : 's'}`,
   });
@@ -152,6 +152,9 @@ test('wake editor reflects series autonomous setting and labels collaborator req
   assert.doesNotMatch(html(owner, true), /Each occurrence asks the owner/);
   assert.match(html(owner, true, [{ id: 'wake1', target: 's1', at: '2030-01-01T00:00:00Z', from: colleague, request: true }]), /Request ·/);
   assert.doesNotMatch(html(owner, true, [{ id: 'wake1', target: 's1', at: '2030-01-01T00:00:00Z', from: 'agent/path' }]), /Request ·/);
+  const viewed = html(colleague, true, [{ id: 'wake1', target: 's1', at: '2030-01-01T00:00:00Z', from: owner, text: 'Pull cash' }], false);
+  assert.match(viewed, /Pull cash/);
+  assert.doesNotMatch(viewed, /wake-form|sent as requests/, 'a viewer reads the schedules and is offered none to add');
 });
 
 test('website selection retains setup-only grant gating and no implicit grant request', () => {

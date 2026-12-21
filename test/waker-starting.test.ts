@@ -5,6 +5,85 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+for (const change of ['Stop', 'expiry', 'grant removal', 'edit', 'no change']) test(`opening prompt uses current repeat approvals after worker readiness: ${change}`, () => {
+  const root = mkdtempSync(join(tmpdir(), 'rf-repeat-startup-'));
+  try {
+    execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { mock } from 'node:test';
+      import * as runner from './src/runner.ts';
+      import * as entra from './src/entra.ts';
+      import { asPerson } from './src/auth.ts';
+      import { connectService } from './src/logins.ts';
+      import { repeatSettings, workerRepeats } from './src/repeat.ts';
+      import { createInstance, openStore } from './src/store.ts';
+      import { initSystem, saveTree, writeJson } from './src/system.ts';
+      import { ownSeries } from './test/owner-fixture.ts';
+      const root = ${JSON.stringify(root)}, change = ${JSON.stringify(change)}, alice = 'alice@demo.test';
+      initSystem(root);
+      openStore(root);
+      saveTree({ workspaces: { w: { name: 'Work', owners: [alice], members: [] } }, series: { s: { name: 'Series', workspace: 'w' } } });
+      writeJson('users.json', { [alice]: { role: 'user' } });
+      writeJson('capabilities.json', { 'repeat-approval': [alice] });
+      writeJson('connections.json', { reports: { type: 'service', paths: ['drafts/'], url: 'http://demo.test/' } });
+      connectService(alice, 'reports');
+      ownSeries('s', alice, ['reports:drafts/']);
+      const inst = createInstance('s', 'Starting', alice);
+      const expires = Date.now() + 60_000, instruction = 'Save the weekly report as a draft.';
+      const terms = { kind: 'connection', name: 'reports', instruction, action: 'save draft', target: 'weekly report',
+        conditions: 'Only after reconciliation', expires: new Date(expires).toISOString() };
+      const settings = body => repeatSettings('s', asPerson(alice), body);
+      const saved = settings({ op: 'add', revision: settings().revision, rule: terms });
+      const id = saved.rules[0].rule.id;
+      const starting = Promise.withResolvers(), startup = Promise.withResolvers(), turning = Promise.withResolvers(), settled = Promise.withResolvers();
+      const steers = [];
+      let emit;
+      mock.module('./src/runner.ts', { namedExports: { ...runner, startRun: async o => { emit = o.onEvent; starting.resolve(); return startup.promise; } } });
+      mock.module('./src/entra.ts', { namedExports: { ...entra, confirm: async () => {} } });
+      const { active, kick } = await import('./src/waker.ts');
+      const comment = inst.append(alice, 'comment', { text: 'Start checking the report.' });
+      kick(inst);
+      await starting.promise;
+      const a = active.get(inst.id);
+      assert.equal(workerRepeats(inst, a.authority)[0].instruction, instruction, 'the captured lease can use the original rule');
+      const edited = 'Save only the reconciled totals as a draft.';
+      if (change === 'Stop') settings({ op: 'stop', id, revision: saved.revision });
+      if (change === 'expiry') mock.timers.enable({ apis: ['Date'], now: expires });
+      if (change === 'grant removal') writeJson('capabilities.json', {});
+      if (change === 'edit') settings({ op: 'edit', id, revision: saved.revision, rule: { ...terms, instruction: edited } });
+      const queuedTexts = a.texts.size;
+      startup.resolve({
+        turn: async text => {
+          emit({ type: 'message_start', message: { role: 'user', content: text } });
+          emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } });
+          turning.resolve(text);
+          return { settled: settled.promise };
+        },
+        steer: async text => { steers.push(text); }, stop: async () => {},
+      });
+      const text = await turning.promise;
+      assert.equal(text.includes(instruction), change === 'no change', 'never deliver a stale repeat instruction');
+      assert.equal(text.includes(edited), change === 'edit', 'deliver new terms, not the original');
+      assert.equal(text.includes('Repeat approvals for this series'), change !== 'grant removal');
+      assert.ok(text.includes('Repeat history: an empty list'), 'even after Stop, expiry or revocation, do not revive an older instruction');
+      assert.ok(text.includes('Authority epoch ' + a.authority.epoch + '.'));
+      assert.match(text, /Start checking the report/);
+      assert.equal(queuedTexts, 0, 'no undelivered draft is bound to a log position');
+      assert.equal(a.delivered, comment.seq, 'the acknowledged opening text advances delivery');
+      assert.equal(a.texts.size, 0, 'the exact delivered text consumes its binding');
+      settled.resolve({ aborted: false });
+      await new Promise(ok => setImmediate(ok));
+      await a.ended;
+      assert.deepEqual(steers, [], 'startup changes are already reflected in the first prompt');
+      assert.equal(inst.log.findLast(e => e.op === 'done')?.seen, comment.seq);
+    `], { cwd: join(import.meta.dirname, '..'), env: { ...process.env, RF_MIN_FREE_GB: '0', RF_EXECPOLICY_MODE: 'enforce' }, timeout: 10_000, stdio: 'pipe' });
+  } catch (e) {
+    assert.fail((e as { stderr: Buffer }).stderr.toString());
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 for (const action of ['remove', 'lease', 'lease-calls']) for (const result of ['resolve', 'reject']) test(`a starting run retires fully before deletion or drain completes: ${action}, ${result}`, () => {
   const root = mkdtempSync(join(tmpdir(), 'rf-starting-'));
   try {

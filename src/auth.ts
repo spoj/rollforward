@@ -1,5 +1,6 @@
 import { createHash, createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError } from './store.ts';
@@ -19,12 +20,12 @@ export type User = { name?: string; role: Role; disabled?: boolean; sub?: string
 export type Me = { email: string; name: string; role: Role; groups: string[] };
 // Capabilities beyond what every user has, each granted by admins to people and Entra groups: publish, pushing skills, which every
 // run loads; create, making workspaces; and keepalive, keeping one's website logins alive (browsers.ts), which loads the website
-// every few minutes. VPN and wake checks require explicit grants, even for admins.
-export const CAPS = ['publish', 'create', 'keepalive', 'vpn', 'wake-check'], capabilities = () => readJson<Record<string, string[]>>('capabilities.json', {});
+// every few minutes. All other capabilities require explicit grants, even for admins.
+export const CAPS = ['publish', 'create', 'keepalive', 'vpn', 'wake-check', 'browser-guard', 'period-close', 'defer-close-compaction', 'repeat-approval'], capabilities = () => readJson<Record<string, string[]>>('capabilities.json', {});
 // For what only reads them, such as can() on every request: frozen, parsed once per write (system.ts readView).
 export const capabilitiesView = (): Readonly<Record<string, readonly string[]>> => readView('capabilities.json', {});
 export const can = (me: Me, cap: string, grants?: ReturnType<typeof capabilitiesView>) => (cap !== 'vpn' || !!process.env.RF_TUNNEL_URL)
-  && ((cap !== 'vpn' && cap !== 'wake-check' && me.role === 'admin') || isIn(me, (grants ?? capabilitiesView())[cap] ?? []));
+  && ((me.role === 'admin' && (cap === 'publish' || cap === 'create' || cap === 'keepalive')) || isIn(me, (grants ?? capabilitiesView())[cap] ?? []));
 
 export function capabilityListing(me: Me) {
   const grants = capabilitiesView();
@@ -308,11 +309,41 @@ function cookie(name: string, value: string, maxAge: number, path = '/') {
   return `${name}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${requireResolvedOrigin().secure ? '; Secure' : ''}`;
 }
 
-export function session(req: IncomingMessage): Me | null {
+function sessionParts(req: IncomingMessage) {
   const [email = '', exp = '', sig = ''] = (cookies(req).rf_session ?? '').split('.');
-  const id = unb64(email), u = usersView()[id];
+  return { id: unb64(email), exp, sig };
+}
+
+export function session(req: IncomingMessage): Me | null {
+  const { id, exp, sig } = sessionParts(req), u = usersView()[id];
   if (!u || !(Number(exp) > Date.now()) || !same(sig, mac(`${id} ${exp} ${u.epoch ?? 0}`))) return null;
   return asPerson(id, u);
+}
+
+// Clearing the cookie in another tab cannot change the original Upgrade request.
+// Index live sockets by the verified session's signed fields; the same cookie
+// can still disconnect them after expiry.
+const logoutSockets = new Map<string, Set<Duplex>>();
+function logoutId(req: IncomingMessage) {
+  const { id, exp, sig } = sessionParts(req);
+  if (id && exp && sig) return createHash('sha256').update(JSON.stringify([id, exp, sig])).digest('hex');
+}
+export function closeOnLogout(req: IncomingMessage, socket: Duplex) {
+  const id = logoutId(req);
+  if (!id || !session(req) || socket.destroyed) return void socket.destroy();
+  let set = logoutSockets.get(id);
+  if (!set) logoutSockets.set(id, set = new Set());
+  set.add(socket);
+  socket.once('close', () => {
+    set.delete(socket);
+    if (!set.size && logoutSockets.get(id) === set) logoutSockets.delete(id);
+  });
+}
+function disconnectSession(req: IncomingMessage) {
+  const id = logoutId(req);
+  if (!id) return;
+  for (const socket of logoutSockets.get(id) ?? []) socket.destroy();
+  logoutSockets.delete(id);
 }
 
 // Lets someone in whom Microsoft has vouched for: records them, with the Entra groups their token names (once the
@@ -347,14 +378,20 @@ const shell = (title: string, box: string) => {
 };
 const button = (href: string) => `<a class="ms" href="${href}">${SHIELD}Login with Microsoft</a>`;
 
+const unframedHtml = {
+  'content-type': 'text/html; charset=utf-8',
+  'content-security-policy': "frame-ancestors 'none'",
+  'x-frame-options': 'DENY',
+};
+
 function page(res: ServerResponse, status: number, text: string) {
-  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' });
+  res.writeHead(status, unframedHtml);
   res.end(shell('rollforward', `<h1>${APP}</h1><p class="bad">${esc(text)}</p>${button('/auth/login')}`) + "\n<script>history.replaceState(null, '', '/')</script>");
 }
 
 // The address's #/ID or #/ID/cN, which the server never sees, goes along in next.
 function signInPage(res: ServerResponse, next: string) {
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  res.writeHead(200, unframedHtml);
   res.end(shell('Sign in · rollforward', `<h1>Welcome to ${APP}</h1><p>Recurring tasks, files in and files out.</p>${button(`/auth/login?next=${encodeURIComponent(next)}`)}`)
     + "\n<script>document.querySelector('a.ms').href += encodeURIComponent(location.hash)</script>");
 }
@@ -404,11 +441,7 @@ export async function cli(req: IncomingMessage, res: ServerResponse, url: URL) {
   const freshOwn = session(req);
   if (!freshOwn) throw new HttpError(401, 'sign in first');
   const typed = (form.get('code') ?? '').toUpperCase().replace(/[^A-Z]/g, ''), a = typed && pending((_, a) => a.code.replace('-', '') === typed)?.[1];
-  const show = (body: string) => res.writeHead(200, {
-    'content-type': 'text/html; charset=utf-8',
-    'content-security-policy': "frame-ancestors 'none'",
-    'x-frame-options': 'DENY',
-  }).end(shell('rf login · rollforward', `<h1>${APP}</h1>${body}`));
+  const show = (body: string) => res.writeHead(200, unframedHtml).end(shell('rf login · rollforward', `<h1>${APP}</h1>${body}`));
   if (!typed) return show(`<form method="post" action="/cli"><p>Type the code rf shows you.</p><input name="code" required autofocus autocomplete="off" placeholder="ABCD-EFGH" style="width:100%;margin:0 0 14px;padding:10px;font:600 18px monospace;letter-spacing:2px;text-transform:uppercase"><button class="ms">Next</button></form>
 <p class="bad" style="margin:16px 0 0">Type only a code rf showed on your own computer. Anyone who asks you to type theirs is asking for your access.</p>`);
   if (!a) return show('<p class="bad">No sign-in request has that code: it expired, was answered, or was mistyped. Run rf login URL again.</p>');
@@ -711,7 +744,9 @@ export async function authenticate(req: IncomingMessage, res: ServerResponse, ur
     res.end(JSON.stringify({ clientId: oidc.clientId, resource: oidc.clientId ? `api://${oidc.clientId}` : '', scope: oidc.clientId ? `api://${oidc.clientId}/${apiScope}` : '' }));
   } else if (url.pathname === '/auth/logout' && req.method === 'POST') {
     const { publicUrl } = requireResolvedOrigin();
+    disconnectSession(req);
     const end = (await discovery().catch(() => undefined))?.end_session_endpoint;
+    disconnectSession(req); // also cut upgrades racing the identity-provider lookup
     res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': cookie('rf_session', '', 0) });
     res.end(JSON.stringify({ next: end ? `${end}?post_logout_redirect_uri=${encodeURIComponent(publicUrl + '/')}` : '/' }));
   } else {

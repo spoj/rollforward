@@ -21,15 +21,57 @@ export type Verdict = {
   cost?: number
   estimated?: true
   shotSeq?: number
+  effect?: 'read' | 'change' | 'unclear'
+  // Only server-resolved references, never arbitrary provider identifiers or text.
+  approval?: number | string
 }
+// An instance-local post's tile and optional position, not permission or proof of an external target.
+export type AuthorityAnchor = { item: string; ref?: string }
+export type SignedProposal = {
+  on: number
+  seq: number
+  by: 'owner' | 'named'
+  proposal: string
+  note?: string
+  anchor?: AuthorityAnchor
+  inReplyTo?: number // The proposal's parent, if it was posted as a reply.
+}
+export type DecisionRestriction = {
+  on: number
+  seq: number
+  by: 'owner' | 'named'
+  decision: 'reject' | 'dismiss' | 'retired' | 'revoked'
+  note?: string
+}
+export type OwnerInstruction = { seq: number; text: string; anchor?: AuthorityAnchor }
+export type OwnerReply = { seq: number; inReplyTo: number; text: string }
+export type AuthorityReferent = OwnerInstruction & { kind: 'question' | 'proposal' | 'legacy-ask' | 'comment'; inReplyTo?: number }
 export type AuthorityContext = {
   autonomous: boolean
-  ownerInstructions: string[]
-  signedProposals: string[]
+  ownerInstructions: OwnerInstruction[]
+  ownerReplies?: OwnerReply[]
+  // Quoted posts, addressed by seq; these never supply authority themselves.
+  contextOnly?: AuthorityReferent[]
+  signedProposals: SignedProposal[]
+  repeatApprovals?: readonly import('./repeat.ts').RepeatRule[]
+  decisionRestrictions?: DecisionRestriction[]
+  incomplete?: true
 }
-// The size of the actual judge input, without copying the instructions or approvals.
+export const MAX_AUTHORITY_JSON_BYTES = 8 * 1024
+export function includesApproval(a: AuthorityContext, ref: Verdict['approval']): ref is string | number {
+  return typeof ref === 'number' ? a.signedProposals.some(p => p.seq === ref)
+    : typeof ref === 'string' && !!a.repeatApprovals?.some(r => r.id === ref)
+}
+// Counts only; do not copy any authority contents into audit data.
 export function evidence(a: AuthorityContext) {
-  return { autonomous: a.autonomous, instructions: a.ownerInstructions.length, approvals: a.signedProposals.length };
+  return {
+    autonomous: a.autonomous,
+    instructions: a.ownerInstructions.length + (a.ownerReplies?.length ?? 0),
+    approvals: a.signedProposals.length,
+    ...(a.repeatApprovals?.length && { repeats: a.repeatApprovals.length }),
+    ...(a.decisionRestrictions?.length && { restrictions: a.decisionRestrictions.length }),
+    ...(a.incomplete && { incomplete: true as const }),
+  };
 }
 export type DecideImage = {
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp'
@@ -64,8 +106,14 @@ export type DecideInput = {
   bodyPreview?: string
   window?: BrowserWindowContext
   images?: DecideImage[]
+  beforeDispatch?: true
+  classifyEffect?: true
+  // Enrolled API writes cannot use a read classification to bypass an operation limit.
+  requireChangeApproval?: true
+  graphDraftSend?: import('./connections/graph-draft-send.ts').GraphDraftSendFacts
 }
-export type Decide = (q: DecideInput, signal: AbortSignal) => Promise<Verdict>
+// Recheck before each outgoing request, including key failover. Never part of model state.
+export type Decide = (q: DecideInput, signal: AbortSignal, beforeRequest?: () => void) => Promise<Verdict>
 
 export type DecideConfig = {
   model: string

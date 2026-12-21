@@ -4,17 +4,15 @@ import { join } from 'node:path';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai/models';
 import { OPENROUTER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
-import { fileView, rfDir, replaceFile, touchView } from './system.ts';
+import { rfDir, saveTree, tree, treeView, type Tree } from './system.ts';
 
-export const stakes = ['low', 'standard', 'critical'] as const;
-export type Stakes = typeof stakes[number];
 export type Kind = 'scheduled' | 'interactive' | 'repair';
 export type Config = { provider: 'openrouter'; model: string; thinking: string };
-type Weights = Record<string, number>;
-export type Policy = { configs: Record<string, Config>; tiers: Record<Stakes, Weights> };
+export type Weights = Record<string, number>;
+export type Policy = { configs: Record<string, Config>; default: Weights; series: Record<string, Weights> };
 export const stock: Config = { provider: 'openrouter', model: 'anthropic/claude-opus-5.5', thinking: 'high' };
 export const mainOnly = (main = stock): Policy => ({
-  configs: { main }, tiers: { low: { main: 1 }, standard: { main: 1 }, critical: { main: 1 } },
+  configs: { main }, default: { main: 1 }, series: {},
 });
 export const models = Object.entries(OPENROUTER_MODELS)
   .filter(([model]) => !model.endsWith(':batch'))
@@ -30,11 +28,23 @@ export function runKind(cause: { op: string; schedule?: unknown; immediate?: unk
   return cause.schedule && !cause.immediate ? 'scheduled' : 'interactive';
 }
 
-// Validate the complete table both on publication and on loading a changed file.
-export function compilePolicy(p: Policy) {
-  if (!fields(p, ['configs', 'tiers']) || !object(p.configs) || !Object.hasOwn(p.configs, 'main')
-    || !fields(p.tiers, stakes)) throw new Error('expected a main model and all three tiers');
-  const configs = Object.entries(p.configs), unique = new Set<string>();
+// Keep the published ratios for editing and revision checks. Runs record the probabilities they drew from.
+export function probabilities(weights: Weights, configs: Policy['configs'], legacy = false) {
+  if (!object(weights)) throw new Error('expected model weights');
+  const entries = Object.entries(weights);
+  let sum = 0;
+  for (const [k, w] of entries) {
+    if (!Object.hasOwn(configs, k) || !Number.isFinite(w) || w < 0 || (legacy && w > 1)) throw new Error('invalid weight');
+    sum += w;
+  }
+  if (!Number.isFinite(sum) || sum <= 0 || (legacy && Math.abs(sum - 1) > 1e-9)) throw new Error('invalid weight total');
+  return Object.fromEntries(entries.map(([k, w]) => [k, w / sum]));
+}
+
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function checkConfigs(table: Policy['configs']) {
+  if (!object(table) || !Object.hasOwn(table, 'main')) throw new Error('expected a main model');
+  const configs = Object.entries(table), unique = new Set<string>();
   if (configs.length > 32) throw new Error('expected at most 32 configurations');
   for (const [k, c] of configs) {
     if (!id(k) || !fields(c, ['provider', 'model', 'thinking']) || c.provider !== 'openrouter'
@@ -43,34 +53,79 @@ export function compilePolicy(p: Policy) {
     if (unique.has(pair)) throw new Error('duplicate configuration');
     unique.add(pair);
   }
-  for (const tier of stakes) {
-    const weights = p.tiers[tier];
-    if (!object(weights)) throw new Error('expected weights for each tier');
-    let sum = 0;
-    for (const [k, w] of Object.entries(weights)) {
-      if (!Object.hasOwn(p.configs, k) || !Number.isFinite(w) || w < 0 || w > 1) throw new Error('invalid weight');
-      if (tier === 'critical' && k !== 'main' && w !== 0) throw new Error('critical runs use main');
-      sum += w;
-    }
-    if (Math.abs(sum - 1) > 1e-9 || (tier === 'critical' && weights.main !== 1)) throw new Error('weights must sum to one');
-  }
-  return { policy: p, hash: createHash('sha256').update(JSON.stringify(p)).digest('hex') };
 }
 
-export type Context = { stakes: Stakes; kind: Kind; instance: string; run: number; at: string; shared: boolean };
-type Compiled = ReturnType<typeof compilePolicy>;
+// A revision for the admin's complete table, distinct from a single series' revision.
+// A series created by a downgraded server may be missing its weights: expose that gap, never infer a row.
+export function currentPolicy(t = treeView()) {
+  const { configs, default: template } = t.routing ?? mainOnly();
+  const series = Object.fromEntries(Object.entries(t.series).map(([sid, s]) => [sid, s.weights ?? null]));
+  const policy = { configs, default: template, series };
+  const revision = t.routing ? digest(policy) : 'invalid';
+  let error: string | undefined;
+  try {
+    if (!t.routing) throw new Error('worker routing is not configured');
+    checkPolicy(policy, t);
+  } catch (e) { error = (e as Error).message; }
+  return { revision, policy, ...(error && { error }) };
+}
+
+function checkPolicy(policy: Pick<Policy, 'configs' | 'default'> & { series: Record<string, Weights | null> }, t: Tree) {
+  if (!fields(policy, ['configs', 'default', 'series']) || !fields(policy.series, Object.keys(t.series)))
+    throw new Error('provide configurations, creation weights and weights for every series ID');
+  checkConfigs(policy.configs);
+  probabilities(policy.default, policy.configs);
+  for (const weights of Object.values(policy.series)) {
+    if (!weights) throw new Error('missing series weights');
+    probabilities(weights, policy.configs);
+  }
+}
+
+export function publishPolicy(policy: Policy, by?: string, t = tree()) {
+  checkPolicy(policy, t);
+  const { configs, default: template } = policy;
+  const routing = { configs, default: template };
+  let changed = JSON.stringify(t.routing) !== JSON.stringify(routing);
+  t.routing = routing;
+  for (const [sid, weights] of Object.entries(policy.series)) {
+    changed ||= JSON.stringify(t.series[sid].weights) !== JSON.stringify(weights);
+    t.series[sid].weights = weights;
+  }
+  if (changed) saveTree(t, by);
+}
+
+export function creationWeights(t: Tree) {
+  if (!t.routing) throw new Error('worker routing is not configured');
+  checkConfigs(t.routing.configs);
+  probabilities(t.routing.default, t.routing.configs);
+  return { ...t.routing.default };
+}
+
+// Both the run and the workspace manager see just this row. Other series and the creation
+// template affect neither its revision nor its draw. A move invalidates an outstanding edit.
+export function seriesRoute(t: Tree, sid: string, protectedRun = false) {
+  const configs = t.routing?.configs;
+  if (!configs) throw new Error('worker routing is not configured');
+  checkConfigs(protectedRun ? { main: configs.main } : configs);
+  const s = t.series[sid], weights = s.weights ?? null;
+  return { configs, weights, revision: digest([sid, s.workspace, configs, weights]) };
+}
+
+export type Context = { seriesId: string; kind: Kind; instance: string; run: number; at: string; shared: boolean };
 export type Selection = {
   status: 'invalid' | 'protected' | 'assigned';
-  hash?: string; stakes: Stakes; draw?: number;
+  hash?: string; draw?: number;
   weights: Weights; choice: string; probability: number; config: Config;
 };
 
 // A run keeps this choice through steering. Log the effective probabilities even for protected runs.
-export function assign({ policy, hash }: Compiled, c: Context): Selection {
-  const tier = c.stakes, { configs, tiers } = policy;
-  if (!c.shared || tier === 'critical' || c.kind === 'repair')
-    return { hash, stakes: tier, status: 'protected', weights: { main: 1 }, choice: 'main', probability: 1, config: configs.main };
-  const weights = tiers[tier];
+function assign(t: Tree, c: Context): Selection {
+  const protectedRun = !c.shared || c.kind === 'repair';
+  const { configs, revision: hash, weights: ratios } = seriesRoute(t, c.seriesId, protectedRun);
+  if (protectedRun)
+    return { hash, status: 'protected', weights: { main: 1 }, choice: 'main', probability: 1, config: configs.main };
+  if (!ratios) throw new Error('missing series weights');
+  const weights = probabilities(ratios, configs);
   const draw = createHash('sha256').update(JSON.stringify([hash, c.instance, c.run, c.at])).digest().readUIntBE(0, 6) / 2 ** 48;
   let cumulative = 0, choice = '';
   for (const [k, w] of Object.entries(weights)) {
@@ -79,29 +134,7 @@ export function assign({ policy, hash }: Compiled, c: Context): Selection {
     cumulative += w;
     if (draw < cumulative) break;
   }
-  return { hash, stakes: tier, status: 'assigned', draw, weights, choice, probability: weights[choice], config: configs[choice] };
-}
-
-const path = () => join(rfDir(), 'model-policy.json');
-const LIMIT = 2 ** 20;
-export function currentPolicy(): Compiled | null | false {
-  try {
-    const file = path();
-    return fileView<Compiled | null | false>(file, () => {
-      const st = lstatSync(file, { throwIfNoEntry: false });
-      if (!st) return null;
-      if (!st.isFile() || st.size > LIMIT) return false;
-      try { return compilePolicy(JSON.parse(readFileSync(file, 'utf8'))); }
-      catch { return false; }
-    }, 'model-policy.json');
-  } catch { return false; }
-}
-
-export function publishPolicy(policy: Policy) {
-  compilePolicy(policy);
-  const file = path();
-  replaceFile(file, JSON.stringify(policy), true);
-  touchView(file);
+  return { hash, status: 'assigned', draw, weights, choice, probability: weights[choice], config: configs[choice] };
 }
 
 // Check at startup as well as launch so an old override cannot silently change the chosen worker.
@@ -112,21 +145,59 @@ export function workerArgs(): string[] {
   return extra;
 }
 
-// One import on a writable start. Never overwrite an existing table, including a damaged one.
+// One writable upgrade. Import the old effective choices, including archived series and
+// tasks, without changing the old file or its tree fields, which an older server still uses.
+function importTiers(file: string, t: Tree): Policy {
+  const old = JSON.parse(readFileSync(file, 'utf8'));
+  if (!fields(old, ['configs', 'tiers']) || !fields(old.tiers, ['low', 'standard', 'critical'])) throw new Error('invalid legacy policy');
+  const { configs, tiers } = old;
+  for (const weights of Object.values<Weights>(tiers)) probabilities(weights, configs, true);
+  if (tiers.critical.main !== 1 || Object.entries(tiers.critical).some(([k, w]) => k !== 'main' && w !== 0))
+    throw new Error('invalid legacy main weights');
+  const series: Policy['series'] = Object.create(null);
+  for (const [sid, s] of Object.entries(t.series)) {
+    const tier = 'stakes' in s ? s.stakes : undefined;
+    if (tier === 'critical') series[sid] = { main: 1 };
+    else if (tier === 'low') series[sid] = tiers.low;
+    else if (tier === undefined || tier === 'standard') series[sid] = tiers.standard;
+    else throw new Error('unknown legacy tier');
+  }
+  return { configs, default: tiers.standard, series };
+}
+
 export function initializePolicy() {
   workerArgs();
-  const current = currentPolicy();
-  if (current === false) console.error('Invalid model-policy.json, using stock settings until an admin replaces the policy via PUT /routing');
-  if (current !== null) return;
-  const [provider, model] = (process.env.RF_MODEL ?? 'openrouter/' + stock.model).split(/\/(.*)/);
-  if (provider !== 'openrouter') throw new Error('RF_MODEL must be an OpenRouter worker for the initial import');
-  publishPolicy(mainOnly({ provider, model, thinking: process.env.RF_THINKING ?? stock.thinking }));
+  const t = tree();
+  if (t.routing !== undefined || Object.values(t.series).some(s => s.weights !== undefined)) {
+    const { error } = currentPolicy(t);
+    if (error) console.error(`Check worker routing via GET /routing: ${error}`);
+    return;
+  }
+  const file = join(rfDir(), 'model-policy.json');
+  let policy: Policy | undefined;
+  try {
+    const st = lstatSync(file, { throwIfNoEntry: false });
+    if (st) {
+      if (!st.isFile() || st.size > 2 ** 20) throw new Error('invalid legacy policy file');
+      policy = importTiers(file, t);
+      checkPolicy(policy, t);
+    }
+  } catch (error) {
+    console.error('Cannot import worker routing; using stock settings until an admin supplies a policy via PUT /routing', error);
+    return;
+  }
+  if (!policy) {
+    const [provider, model] = (process.env.RF_MODEL ?? 'openrouter/' + stock.model).split(/\/(.*)/);
+    if (provider !== 'openrouter') throw new Error('RF_MODEL must be an OpenRouter worker for the initial import');
+    policy = mainOnly({ provider, model, thinking: process.env.RF_THINKING ?? stock.thinking });
+    policy.series = Object.fromEntries(Object.keys(t.series).map(sid => [sid, { main: 1 }]));
+  }
+  publishPolicy(policy, undefined, t);
 }
 
 export function select(c: Context): Selection {
-  const p = currentPolicy();
-  if (p && stakes.includes(c.stakes)) return assign(p, c);
-  return { stakes: c.stakes, status: 'invalid', weights: { main: 1 }, choice: 'main', probability: 1, config: stock };
+  try { return assign(treeView(), c); }
+  catch { return { status: 'invalid', weights: { main: 1 }, choice: 'main', probability: 1, config: stock }; }
 }
 
 const slug = (s: unknown) => typeof s === 'string' && /^[a-zA-Z0-9._~:/+-]{1,160}$/.test(s) ? s : undefined;

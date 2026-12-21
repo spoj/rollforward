@@ -1,57 +1,152 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { initSystem, replaceFile, rfDir, viewStats } from '../src/system.ts';
-import { compilePolicy, assign, initializePolicy, mainOnly, publishPolicy, stock, runKind, select, RunUsage, type Context, type Policy } from '../src/routing.ts';
+import { initSystem, parseCount, rfDir, saveTree, tree, treeView, type Tree } from '../src/system.ts';
+import { creationWeights, currentPolicy, initializePolicy, publishPolicy, seriesRoute, stock, runKind, select, RunUsage, type Context, type Policy } from '../src/routing.ts';
 
-const c: Context = { instance: 'i', stakes: 'standard', run: 1, shared: true, at: '2026-12-10T00:00:00Z', kind: 'scheduled' };
+const c: Context = { instance: 'i', seriesId: 'a', run: 1, shared: true, at: '2026-12-10T00:00:00Z', kind: 'scheduled' };
 const p: Policy = {
   configs: { main: stock, x: { ...stock, thinking: 'xhigh' }, n: { ...stock, model: 'google/gemini-4-neon', thinking: 'medium' } },
-  tiers: { standard: { main: .95, x: .05 }, low: { main: .5, n: .5 }, critical: { main: 1 } },
+  default: { n: 1 }, series: { a: { main: 95, x: 5 }, b: { main: 1, n: 1 } },
 };
-test('all instances draw once from the same tier table, with effective probabilities on protected runs', () => {
-  const policy = compilePolicy(p);
-  assert.deepEqual(assign(policy, c), assign(policy, c));
-  for (const ctx of [{ ...c, shared: false }, { ...c, kind: 'repair' as const }, { ...c, stakes: 'critical' as const }]) {
-    assert.deepEqual(assign(policy, ctx), { hash: policy.hash, stakes: ctx.stakes, status: 'protected',
+function fixture(t: import('node:test').TestContext, series: Tree['series'] = { a: { name: 'A', workspace: 'w' }, b: { name: 'B', workspace: 'w' } }) {
+  const root = mkdtempSync(join(tmpdir(), 'rf-routing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initSystem(root);
+  saveTree({ workspaces: { w: { name: 'Work', owners: [], members: [] } }, series });
+}
+
+test('each series draws directly from its own ratios; recovery and personal keys use main', t => {
+  fixture(t);
+  publishPolicy(p);
+  const hash = seriesRoute(treeView(), 'a').revision;
+  assert.deepEqual(select(c), select(c));
+  for (const ctx of [{ ...c, shared: false }, { ...c, kind: 'repair' as const }]) {
+    const result = select(ctx);
+    assert.deepEqual({ ...result, config: { ...result.config } }, { hash, status: 'protected',
       choice: 'main', weights: { main: 1 }, probability: 1, config: stock });
   }
   let count = 0;
   for (let i = 1; i <= 1000; i++) {
     const ctx = { ...c, instance: 'i' + i };
-    const d = assign(policy, ctx);
+    const d = select(ctx);
+    assert.equal(d.hash, hash);
+    assert.deepEqual(d.weights, { main: .95, x: .05 });
     assert.equal(d.choice, d.draw! < .95 ? 'main' : 'x');
     assert.equal(d.probability, d.weights[d.choice]);
     assert.equal(d.config.thinking, d.choice === 'main' ? 'high' : 'xhigh');
-    const low = assign(policy, { ...ctx, stakes: 'low', kind: 'interactive' });
-    if (low.choice === 'n') count++;
-    else assert.equal(low.choice, 'main');
+    const b = select({ ...ctx, seriesId: 'b', kind: 'interactive' });
+    if (b.choice === 'n') count++;
+    else assert.equal(b.choice, 'main');
   }
   assert.ok(count > 400 && count < 600);
+  const first = select(c);
+  publishPolicy({ ...p, default: { x: 1 }, series: { ...p.series, b: { x: 9 } } });
+  assert.deepEqual(select(c), first, 'neither the template nor a peer affects this series');
+  const moved = tree();
+  moved.workspaces.v = moved.workspaces.w;
+  moved.series.a.workspace = 'v';
+  saveTree(moved);
+  assert.notEqual(select(c).hash, hash, 'moving the series expires a scoped edit');
+  assert.deepEqual(select(c).weights, first.weights);
 });
-test('reject unsupported efforts, unknown models, legacy or incomplete tables and bad weights', () => {
-  for (const standard of [{ main: 1, x: 1 }, {}, { n: NaN }, { n: -.1, x: 1.1 }, { other: 1 }, { constructor: 1 }])
-    assert.throws(() => compilePolicy({ ...p, tiers: { ...p.tiers, standard } }));
+
+test('unsupported models, incomplete rows, old tiers and bad weights never replace a valid table', t => {
+  fixture(t);
+  publishPolicy(p);
+  const before = currentPolicy(), file = join(rfDir(), 'tree.json'), inode = statSync(file).ino;
+  publishPolicy({ ...p, series: { b: p.series.b, a: p.series.a } });
+  assert.equal(statSync(file).ino, inode, 'no write for identical rows in another order');
+  for (const bad of [{}, { main: 0 }, { n: NaN }, { n: -.1, x: 1.1 }, { other: 1 }, { constructor: 1 }, { main: Infinity }, { n: 1e308, x: 1e308 }]) {
+    assert.throws(() => publishPolicy({ ...p, default: bad }));
+    assert.throws(() => publishPolicy({ ...p, series: { ...p.series, b: bad } }));
+  }
   for (const change of [{ thinking: 'max' }, { model: 'x/not-a-real-model' }, { model: 'google/gemini-4-neon:batch' }])
-    assert.throws(() => compilePolicy({ ...p, configs: { ...p.configs, n: { ...p.configs.n, ...change } } }));
+    assert.throws(() => publishPolicy({ ...p, configs: { ...p.configs, n: { ...p.configs.n, ...change } } }));
   for (const bad of [null, { ...p, tiers: { low: {} } }, { ...p, configs: { ...p.configs, x: stock } },
-    { ...p, series: {} }, { ...p, tiers: { ...p.tiers, critical: { x: 1 } } }, { ...p, configs: {} }])
-    assert.throws(() => compilePolicy(bad as Policy));
+    { ...p, series: {} }, { ...p, series: { a: { x: 1 }, other: { x: 1 } } }, { ...p, configs: {} }])
+    assert.throws(() => publishPolicy(bad as Policy));
+  assert.deepEqual(currentPolicy(), before);
 });
-test('import deployment settings once, skip writes on restart, cache reads and leave the pilot file alone', t => {
-  const root = mkdtempSync(join(tmpdir(), 'rf-routing-'));
+
+test('writable upgrade snapshots legacy odds once, leaves rollback files alone and never fills missing rows at run time', t => {
+  const s = (name: string, stakes?: string) => ({ workspace: 'w', name, stakes });
+  fixture(t, { a: s('A'), b: { ...s('B', 'low'), archived: true }, d: { ...s('D', 'critical'), single: true } });
+  const old = join(rfDir(), 'model-policy.json');
+  const tiers = { standard: { main: .95, x: .05 }, low: { n: 1 }, critical: { main: 1 } };
+  const prior = JSON.stringify({ configs: p.configs, tiers });
+  writeFileSync(old, prior);
+  initializePolicy();
+  const migrated = currentPolicy()!.policy;
+  assert.deepEqual(JSON.parse(JSON.stringify(migrated)), { configs: p.configs, default: tiers.standard,
+    series: { a: tiers.standard, b: tiers.low, d: tiers.critical } });
+  assert.equal(readFileSync(old, 'utf8'), prior);
+  assert.equal(select({ ...c, seriesId: 'd' }).status, 'assigned');
+  publishPolicy({ ...p, series: { ...p.series, d: { x: 1 } } });
+  const rollback = tree();
+  rollback.series.e = { workspace: 'w', name: 'Created on old server', single: true };
+  saveTree(rollback);
+  t.mock.method(console, 'error', () => {});
+  initializePolicy();
+  assert.equal(currentPolicy().policy.series.e, null);
+  assert.match(currentPolicy().error!, /missing/);
+  assert.equal(select({ ...c, seriesId: 'd' }).choice, 'x');
+  assert.equal(select({ ...c, seriesId: 'e' }).status, 'invalid');
+  assert.equal(select({ ...c, seriesId: 'e' }).config.model, stock.model);
+  const copy = creationWeights(treeView());
+  copy.n = 9;
+  assert.equal(treeView().routing!.default.n, 1);
+});
+
+test('report failed imports and missing metadata without erasing recoverable rows', t => {
+  fixture(t);
+  const log = t.mock.method(console, 'error', () => {});
+  const old = join(rfDir(), 'model-policy.json');
+  writeFileSync(old, '{');
+  initializePolicy();
+  assert.equal(log.mock.callCount(), 1);
+  assert.equal(currentPolicy().revision, 'invalid');
+  assert.deepEqual(currentPolicy().policy.series, { a: null, b: null });
+  assert.equal(readFileSync(old, 'utf8'), '{');
+  assert.equal(select(c).status, 'invalid');
+  assert.throws(() => creationWeights(treeView()));
+  publishPolicy(p);
+  const partial = tree();
+  delete partial.routing;
+  saveTree(partial);
+  rmSync(old);
+  initializePolicy();
+  assert.equal(currentPolicy().revision, 'invalid');
+  assert.deepEqual({ ...treeView().series.a.weights }, p.series.a);
+});
+
+test('a retired alternative cannot displace a valid Main on protected runs', t => {
+  fixture(t);
+  publishPolicy({ ...p, configs: { main: p.configs.n, x: p.configs.x, n: stock } });
+  const data = tree();
+  data.routing!.configs.x.model = 'retired';
+  saveTree(data);
+  assert.match(currentPolicy().error!, /unsupported/);
+  assert.equal(select(c).status, 'invalid');
+  for (const ctx of [{ ...c, shared: false }, { ...c, kind: 'repair' as const }]) {
+    const picked = select(ctx);
+    assert.equal(picked.status, 'protected');
+    assert.deepEqual({ ...picked.config }, p.configs.n);
+  }
+});
+
+test('import deployment settings once, skip writes on restart and leave the pilot file alone', t => {
+  fixture(t);
   const before = { ...process.env };
   t.after(() => {
     for (const key of ['RF_MODEL', 'RF_THINKING', 'RF_PI_ARGS']) {
       if (before[key] === undefined) delete process.env[key];
       else process.env[key] = before[key];
     }
-    rmSync(root, { recursive: true, force: true });
   });
-  initSystem(root);
-  const path = join(rfDir(), 'model-policy.json'), old = join(rfDir(), 'routing.json');
+  const path = join(rfDir(), 'tree.json'), old = join(rfDir(), 'routing.json');
   writeFileSync(old, 'null');
   const prior = statSync(old).ino;
   process.env.RF_MODEL = 'openrouter/google/gemini-4-neon';
@@ -61,27 +156,27 @@ test('import deployment settings once, skip writes on restart, cache reads and l
   process.env.RF_PI_ARGS = '[]';
   initializePolicy();
   const inode = statSync(path).ino;
-  for (const stakes of ['standard', 'critical', 'low'] as const) {
-    const pick = select({ ...c, stakes });
-    assert.deepEqual(pick.config, p.configs.n);
-    assert.equal(pick.probability, 1);
-  }
   process.env.RF_THINKING = 'high';
   initializePolicy();
   assert.equal(statSync(path).ino, inode);
-  assert.deepEqual(select(c).config, p.configs.n);
-  publishPolicy(p);
-  const hits = () => viewStats().find(v => v.name === 'model-policy.json')!.hits;
-  const start = hits();
-  for (let i = 0; i < 100; i++) assert.equal(select(c).status, 'assigned');
-  assert.equal(hits() - start, 99);
-  assert.deepEqual(select({ ...c, shared: false }).config, stock);
-  replaceFile(path, '{');
-  assert.equal(select(c).status, 'invalid');
-  publishPolicy(mainOnly());
-  assert.deepEqual(select(c).config, stock);
+  assert.deepEqual({ ...select(c).config }, p.configs.n);
+  assert.equal(select(c).probability, 1);
   assert.equal(statSync(old).ino, prior);
 });
+
+test('a draw reads only one row of the cached tree, even with thousands of series', t => {
+  fixture(t, Object.fromEntries(Array.from({ length: 3000 }, (_, i) => ['s' + i, { name: 'S' + i, workspace: 'w', weights: { main: 1 } }])));
+  const data = tree();
+  data.routing = { configs: p.configs, default: p.default };
+  saveTree(data);
+  const start = parseCount();
+  for (let i = 0; i < 100; i++) assert.equal(select({ ...c, seriesId: 's' + i }).choice, 'main');
+  assert.equal(parseCount() - start, 1);
+  const single = { ...data, series: new Proxy(data.series, { ownKeys() { throw new Error('scanned the series'); } }) };
+  Object.defineProperty(single.routing!, 'default', { get() { throw new Error('read the creation template'); } });
+  assert.equal(seriesRoute(single, 's1').weights!.main, 1);
+});
+
 test('only explicit recovery counts as repair', () => {
   assert.equal(runKind({ op: 'wake', recovery: { reason: 'oom' } }), 'repair');
   assert.equal(runKind({ op: 'wake', recovery: { reason: 'restart' } }), 'repair');

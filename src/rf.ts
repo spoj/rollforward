@@ -19,9 +19,10 @@ rf comment --mine [--json]
   In TEXT, [name](PATH) links a file and ![name](PATH) shows an image. Link a comment with cN, [name](#cN), or
   [name](../<label>#cN) for another instance. - reads TEXT from stdin.
   In your own instance, --ask asks for information and --propose asks for approval to act. Either waits on --to EMAIL,
-  else the series owner. Propose actions in plain language, linking the exact files or items you will use.
-  Before acting on an approval, use git diff
-  against the signoff commit to check that what you use is unchanged. Comments are not proposal decisions.
+  else the series owner. Propose one business outcome per decision, with its mechanical steps together. For a one-off,
+  prepare privately and ask once on the finished item, before it leaves the series or changes anything outside it.
+  Say what will happen, where or to whom, and link the exact files. Before acting, use git diff against the signoff commit
+  to check that what you use is unchanged. A reply is not approval, and a one-off approval does not carry forward.
   --request marks a series-level note as a request for the series owner to consider, not authority to act.
   Without TEXT, list a series' chronological notes; --mine lists your own notes.`,
   settle: `rf settle cN withdrawn|taken|aside [--see cM] TEXT|-
@@ -45,8 +46,8 @@ rf comment --mine [--json]
   in --tz (an IANA timezone such as Asia/Hong_Kong). A series' optional legacy LABEL with a date moves on with weekly days.
   A target has as many wakes as are set, firing at least 15 minutes apart; setting a series' wake for a LABEL already pending moves it.
   Each run's first message lists the wakes pending for its instance and series, by ID, which --cancel cancels, --pause pauses,
-  and --resume resumes. A closed instance can't be woken directly (recurring wakes on an open instance roll over to a new instance
-  when closed): to record an outcome on a closed instance, use rf outcome PATH TEXT.
+  and --resume resumes. A closed instance can't be woken directly: use rf outcome PATH TEXT to record an outcome. With the
+  period-close pilot, closing ends schedules for that instance. Otherwise recurring wakes may roll over.
   With the owner's wake-check capability, --check working/FILE.py or working/FILE.ts checks a wake of your own series in the
   read-only sandbox, with rf show, live skills at $RF_SKILLS and the selected indexes. Print just {"decision":"stop","message":"No new files"} or
   {"decision":"continue","message":"New file found"}. Errors or stale index caches (older than 150m by default, or --max-stale MIN)
@@ -59,6 +60,8 @@ rf comment --mine [--json]
   delivered: `rf delivered ITEM --to WHERE --receipt WHAT
   Records that you delivered the output ITEM outside: where to, such as "E1, batch 4471" or the mail's recipients, and what
   proves it, such as the document number a website gave, or the Message-ID or the file's id and eTag Microsoft 365 gave.`,
+  repeats: `rf repeats
+  Lists the current owner's repeat approvals applicable to this run. Read-only.`,
   expired: `rf expired NAME
   Says the website NAME signed your series owner out, as when it shows its sign-in page: its browser closes and your series owner is asked to
   sign in again; once they do, the instance resumes automatically if autonomous runs are enabled, or waits for the owner to comment or wake it.`,
@@ -271,6 +274,7 @@ let res;
 const replacement = REPLACEMENTS.get(cmd);
 if (replacement) res = { ok: false, text: replacement };
 else if (cmd === 'show') res = await send('GET', instance ? `${own}/screen` : 'api/check/screen');
+else if (cmd === 'repeats' && !args.length) res = await send('GET', 'agent/repeats');
 else if (cmd === 'put' && args[0]) res = await send('PUT', `${own}/screen`, readFileSync(args[0] === '-' ? 0 : args[0]));
 else if (cmd === 'comment') res = await comment();
 else if (cmd === 'settle') res = await settle();

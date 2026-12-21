@@ -8,7 +8,9 @@ export const isPerson = (e: Entry) => e.by !== 'server' && e.by !== 'agent';
 export type LogIndex = {
   byOp: Map<string, Entry[]>;
   runs: Map<unknown, Entry[]>;
+  browserSessions: Map<string, Entry[]>;
   threads: Map<unknown, Entry[]>;
+  postsByThread: Map<unknown, Entry[]>;
   accepted: Map<string, number[]>;
   bySeq: Map<number, Entry>;
   memo: Map<string, unknown>;
@@ -21,14 +23,16 @@ export function logIndex(log: readonly Entry[]): LogIndex {
   const incremental = Boolean(was && was.n < log.length && was.first === log[0] && (was.n === 0 || was.last === log[was.n - 1]));
   const index: LogIndex = incremental
     ? was!.index
-    : { byOp: new Map(), runs: new Map(), threads: new Map(), accepted: new Map(), bySeq: new Map(), memo: new Map() };
+    : { byOp: new Map(), runs: new Map(), browserSessions: new Map(), threads: new Map(), postsByThread: new Map(), accepted: new Map(), bySeq: new Map(), memo: new Map() };
   let clearMemo = false;
   for (let i = incremental ? was!.n : 0; i < log.length; i++) {
     const e = log[i];
     add(index.byOp, e.op, e);
+    if ((e.op === 'browser' || e.op === 'shot') && typeof e.sessionId === 'string') add(index.browserSessions, e.sessionId, e);
     if (e.op === 'run') { add(index.runs, e.run, e); clearMemo = true; }
     else if (e.op === 'done' || e.op === 'authority' || e.op === 'duplicate') clearMemo = true;
     add(index.threads, e.thread, e);
+    if (e.op === 'comment' && e.thread !== undefined) add(index.postsByThread, e.thread, e);
     if (e.op === 'close' && Array.isArray(e.accepted)) for (const id of e.accepted) add(index.accepted, String(id), e.seq);
     if (!index.bySeq.has(e.seq) || (e.op !== 'corrected' && e.op !== 'said')) index.bySeq.set(e.seq, e);
   }
@@ -62,8 +66,8 @@ function conflicts(a: Proof, b: Proof) {
 }
 
 // A later boundary retires every proposal, including those made before authority was stamped. It does not establish their old authority.
-export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.length): Proof & { stale: boolean; explicit: boolean } {
-  const ix = logIndex(log), lines = ix.byOp.get('authority');
+export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.length, ix = logIndex(log)): Proof & { stale: boolean; explicit: boolean } {
+  const lines = ix.byOp.get('authority');
   const run = e.by === 'agent' && e.ask && e.run !== undefined ? lastUpTo(ix.runs.get(e.run), e.seq - 1) : undefined;
   const lease = (run?.authority ?? {}) as Proof;
   const line = lastUpTo(lines, e.seq - 1);
@@ -82,20 +86,29 @@ export function messageAuthority(log: readonly Entry[], e: Entry, upto = log.len
   return { ...proof, explicit, stale: crossed || conflicts(stamp, lease) || !!before && conflicts(proof, before) || !!after && (proposal || conflicts(proof, after)) };
 }
 
-export function currentMessage(log: readonly Entry[], e: Entry, current: Current) {
-  const proof = messageAuthority(log, e);
+function matchesCurrentMessage(e: Entry, proof: ReturnType<typeof messageAuthority>, current: Current) {
   // A transfer may already be saved in series.json when a restart interrupts writing the instance's boundary.
   if ((current.epoch ?? 0) > 1 && proof.epoch === undefined && e.by === 'agent' && (e.ask === 'proposal' || e.ask === true)) return false;
   return !proof.stale && !conflicts(proof, { owner: current.by || null, epoch: current.epoch, workspace: current.workspace });
 }
 
-export function namedTo(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current, kind: 'question' | 'proposal', upto = log.length): boolean {
+export function currentMessage(log: readonly Entry[], e: Entry, current: Current, upto = log.length, ix?: LogIndex) {
+  return matchesCurrentMessage(e, messageAuthority(log, e, upto, ix), current);
+}
+
+// Shared by message admission, worker standing and the judge's historical scan. The latter already tracks
+// resolutions in a single pass, so this predicate only checks who may answer and the provenance of the ask.
+export function namedAskTarget(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current, kind: 'question' | 'proposal', upto = log.length): boolean {
   if (!current.by || current.epoch === undefined || !ask || ask.op !== 'comment' || ask.by !== 'agent') return false;
   if (kind === 'question' && (typeof ask.thread !== 'string' || !ask.thread)) return false;
   if (ask.ask !== kind || ask.to !== by || ask.seq <= copied) return false;
   if (kind === 'proposal' && (ask.noteFor || ask.execpolicy)) return false;
-  const proof = messageAuthority(log, ask);
-  return proof.explicit && proof.owner === current.by && currentMessage(log, ask, current) && !answered(log, ask, upto, current.by);
+  const proof = messageAuthority(log, ask, upto);
+  return proof.explicit && proof.owner === current.by && matchesCurrentMessage(ask, proof, current);
+}
+
+export function namedTo(log: readonly Entry[], copied: number, by: string, ask: Entry | undefined, current: Current, kind: 'question' | 'proposal', upto = log.length): boolean {
+  return !!ask && namedAskTarget(log, copied, by, ask, current, kind) && !answered(log, ask, upto, current.by);
 }
 
 export function askWaitsOn(log: readonly Entry[], copied: number, e: Entry, current: Current): string | undefined {

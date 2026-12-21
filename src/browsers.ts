@@ -1,25 +1,28 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { connect, isIP } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
-import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request as httpRequest, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { HttpError, instance, newId, openFile, openFileDetailed, replaceReadOnly, type Instance } from './store.ts';
-import { lender, loginGeneration, logins, loginSiteId, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Login } from './logins.ts';
+import { grantMatchesLogin, lender, loginGeneration, logins, loginSiteId, personDir, resumeCopy, saveLogin, seal, secret, signOut, use, type Login } from './logins.ts';
 import { getDomain } from 'tldts';
 import { buildRunAuthorityAndTask, ceilingRev, checkHost, covers, disallowedView, except, isHostDisallowed, letIn, liveStage2DeadlineMs, liveStage2SupportsImages, policyRevision, recordStage2Cost, resolveLiveExecPolicyDecider, resolvesInternal, sanitizeStage2Error, setLetIn, withStage2Slot } from './connections.ts';
 import { isDisallowedHost, matchesAnyHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { catalogSitesView, effectiveSiteHosts, expandedExtraHosts, getCatalogSite, getWebsiteRequest, hostPacksView, isSelfRollForwardHost, matchHostPacks, readCatalogSites, readHostPacks, readWebsiteRequests, saveCatalogSites, saveHostPacks, saveWebsiteRequests, websiteRequestsView, type CatalogWebsite, type HostPack, type WebsiteRequest } from './websites.ts';
 import { asPerson, can, users, type Me } from './auth.ts';
 import { approved, grantsView, unapproved } from './grants.ts';
-import { act, changes, readJson, replaceFile, rfDir, tree, treeView } from './system.ts';
+import { act, appendLine, changes, readJson, readView, replaceFile, rfDir, touchView, tree, treeView } from './system.ts';
 import { hasActiveVpnTunnel, vpnDefinitions, vpnHosts, vpnVia, type Via } from './vpns.ts';
 import { compactDecision, evidence, computeProjectionHash, stage1, type BrowserWindowWrite, type CompactPolicyDecision, type Decide, type DecideImage, type DecideInput, type Verdict } from './execpolicy.ts';
 import { DESC_V, EXTRACTOR_V, SAFE_METHODS, type SafeRequestProjection } from './extract.ts';
-import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubFreeTextSecrets, scrubText } from './redact.ts';
+import { guardMode, startGuard, type GuardMode } from './browser-guard.ts';
+import { logIndex } from './messages.ts';
+import { isLogoutPath, isLogoutUrl, isSensitiveContainerKey, isSensitiveKey, isSensitiveValue, REDACT_V, redactAuditTarget, sanitizePath, sanitizeUrl, scrubText } from './redact.ts';
+import { hasCredentialEvidence, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
 
 // Browsers from the browser service (spoj/rollforward-browser, a repo of its own), whose one client is this server, with its key: a
 // throwaway container per session, driven over CDP, whose proxy keeps to a website's hosts and logs every request. A website login is
@@ -33,9 +36,9 @@ const key = () => ({ authorization: `Bearer ${process.env.RF_BROWSER_KEY}` });
 // The service's answer, as it streams; a refusal is a 502, as is `ms` without a byte from it: a close, which hands back a browser's
 // state, may take long, so it waits RF_BROWSER_CLOSE_MS.
 const CLOSE_MS = Number(process.env.RF_BROWSER_CLOSE_MS ?? 300_000);
-function request(method: string, path: string, body?: unknown, ms = method === 'DELETE' ? CLOSE_MS : 120_000): Promise<IncomingMessage> {
+function request(method: string, path: string, body?: unknown, ms = method === 'DELETE' ? CLOSE_MS : 120_000, signal?: AbortSignal): Promise<IncomingMessage> {
   return new Promise((ok, fail) => {
-    const req = (tls ? httpsRequest : httpRequest)(base + path, { method, headers: key(), timeout: ms }, res => {
+    const req = (tls ? httpsRequest : httpRequest)(base + path, { method, headers: key(), timeout: ms, signal }, res => {
       if (res.statusCode! < 300) return ok(res);
       const chunks: Buffer[] = [];
       let size = 0;
@@ -57,8 +60,8 @@ function request(method: string, path: string, body?: unknown, ms = method === '
     req.end(body === undefined || Buffer.isBuffer(body) ? body : JSON.stringify(body));
   });
 }
-async function call(method: string, path: string, body?: unknown, ms?: number) {
-  const res = await request(method, path, body, ms), chunks: Buffer[] = [];
+async function call(method: string, path: string, body?: unknown, ms?: number, signal?: AbortSignal) {
+  const res = await request(method, path, body, ms, signal), chunks: Buffer[] = [];
   let size = 0;
   try {
     for await (const c of res as AsyncIterable<Buffer>) {
@@ -72,6 +75,9 @@ async function call(method: string, path: string, body?: unknown, ms?: number) {
   return Buffer.concat(chunks);
 }
 const liveSessions = new Set<string>();
+// Created but not registered, and our first DELETE failed. A subsequent listing
+// can omit a session; retry by its known id until deletion or a definite gone.
+const abandonedCreates = new Set<string>();
 let inFlightSessionCreates = 0;
 let sessionCreateEpoch = 0;
 let browserCeilingVerified = false;
@@ -118,10 +124,11 @@ export async function ensureCeilingVerified(): Promise<void> {
   }
 }
 
-export async function browserJson(method: string, path: string, body?: unknown, ms?: number) {
+export async function browserJson(method: string, path: string, body?: unknown, ms?: number, signal?: AbortSignal) {
   const isV4Create = method === 'POST' && path === '/v4/sessions';
-  const isCreate = isV4Create || (method === 'POST' && path === '/sessions');
-  if (isV4Create && !browserCeilingVerified) {
+  const isV5Create = method === 'POST' && path === '/v5/sessions';
+  const isCreate = isV4Create || isV5Create || (method === 'POST' && path === '/sessions');
+  if ((isV4Create || isV5Create) && !browserCeilingVerified) {
     await ensureCeilingVerified();
   }
   if (isCreate) {
@@ -131,7 +138,7 @@ export async function browserJson(method: string, path: string, body?: unknown, 
   try {
     let raw: string;
     try {
-      raw = (await call(method, path, body, ms)).toString();
+      raw = (await call(method, path, body, ms, signal)).toString();
     } catch (e) {
       if (isV4Create && e instanceof HttpError && e.upstreamStatus === 404) {
         const msg = `browser service at ${base} does not support POST /v4/sessions: rollforward-browser >= 0.4.0 required`;
@@ -139,6 +146,10 @@ export async function browserJson(method: string, path: string, body?: unknown, 
         browserIncompatibleMessage = msg;
         lastCapProbeFailedAt = Date.now();
         throw new HttpError(503, msg, 404);
+      }
+      if (isV5Create) {
+        if (e instanceof HttpError && e.upstreamStatus === 404) throw new HttpError(503, 'browser service does not support guarded website sessions', 404);
+        throw new HttpError(502, 'browser service could not create the guarded session', e instanceof HttpError ? e.upstreamStatus : undefined);
       }
       if (method === 'DELETE' && path.startsWith('/sessions/') && sessionGone(e)) {
         liveSessions.delete(path.slice('/sessions/'.length).split(/[/?]/)[0]);
@@ -148,6 +159,9 @@ export async function browserJson(method: string, path: string, body?: unknown, 
     let parsed: any;
     try { parsed = JSON.parse(raw); } catch { throw new HttpError(502, 'browser service: invalid JSON'); }
     if (isCreate && parsed && typeof parsed === 'object' && typeof parsed.id === 'string') {
+      if (isV5Create && (!SAFE_OPEN_ID_RE.test(parsed.id) || liveSessions.has(parsed.id))) {
+        throw new HttpError(502, 'browser service returned an invalid guarded session id');
+      }
       liveSessions.add(parsed.id);
     } else if (method === 'DELETE' && path.startsWith('/sessions/')) {
       liveSessions.delete(path.slice('/sessions/'.length).split(/[/?]/)[0]);
@@ -200,6 +214,7 @@ export type BrowserCapabilities = {
   activity: boolean;
   ceiling: boolean;
   sessionsV4: boolean;
+  guardV1?: boolean;
 };
 
 export class BrowserIncompatibleError extends Error {
@@ -238,7 +253,8 @@ export async function probeCapabilities(): Promise<BrowserCapabilities> {
     typeof raw.seal !== 'boolean' ||
     typeof raw.activity !== 'boolean' ||
     (raw.ceiling !== undefined && typeof raw.ceiling !== 'boolean') ||
-    (raw.sessionsV4 !== undefined && typeof raw.sessionsV4 !== 'boolean')
+    (raw.sessionsV4 !== undefined && typeof raw.sessionsV4 !== 'boolean') ||
+    (raw.guardV1 !== undefined && typeof raw.guardV1 !== 'boolean')
   ) {
     browserCeilingVerified = false;
     browserIncompatibleMessage = 'browser service: malformed /capabilities response';
@@ -251,6 +267,7 @@ export async function probeCapabilities(): Promise<BrowserCapabilities> {
     activity: raw.activity,
     ceiling: raw.ceiling === true,
     sessionsV4: raw.sessionsV4 === true,
+    ...(typeof raw.guardV1 === 'boolean' && { guardV1: raw.guardV1 }),
   };
   if (caps.auditV2 < 2 || !caps.seal || !caps.ceiling || !caps.sessionsV4) {
     const msg = `browser service at ${base} (version ${caps.version}, auditV2=${caps.auditV2}, seal=${caps.seal}, ceiling=${caps.ceiling}, sessionsV4=${caps.sessionsV4}) is incompatible: rollforward-browser >= 0.4.0 required`;
@@ -527,13 +544,15 @@ const openSession = async (
   state?: unknown,
   via?: Via,
   audit = false,
+  mode?: GuardMode,
   start = w.url,
-): Promise<{ id: string; shots?: string; seal?: string; logV2?: string; cdpLog?: string; activity?: string }> => {
+): Promise<{ id: string; shots?: string; seal?: string; logV2?: string; cdpLog?: string; activity?: string; guard?: unknown }> => {
   const hosts = allowedHosts(w);
   const internal = exactInternalHosts(w);
   const hardEx = except();
   const disallow = [...disallowedView()];
-  return browserJson('POST', '/v4/sessions', {
+  return browserJson('POST', mode ? '/v5/sessions' : '/v4/sessions', {
+    ...(mode && { guard: { v: 1, mode } }),
     site: {
       siteName,
       hosts,
@@ -557,7 +576,7 @@ const openSession = async (
     }),
   });
 };
-const open = async (siteName: string, w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readOnlyHosts' | 'via'>, ttl_s: number, state?: unknown, via?: Via, start?: string): Promise<string> => (await openSession(siteName, w, ttl_s, state, via, false, start)).id;
+const open = async (siteName: string, w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readOnlyHosts' | 'via'>, ttl_s: number, state?: unknown, via?: Via, start?: string): Promise<string> => (await openSession(siteName, w, ttl_s, state, via, false, undefined, start)).id;
 const throughVpn = (w: Pick<CatalogWebsite, 'url' | 'via'>, host: string) => !!w.via && vpnHosts(w.url).some(p => covers(p, host));
 const internalHosts = (w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readOnlyHosts' | 'via'>) => [...new Set([...effectiveSiteHosts(w).filter(h => !throughVpn(w, h) && !h.startsWith('*.') && letIn()[h]), ...(w.via ? vpnHosts(w.url) : [])])];
 type Entry = {
@@ -583,7 +602,9 @@ const close = (id: string): Promise<{ state: unknown; log: Entry[] }> => browser
 const sessionGone = (e: unknown) => e instanceof HttpError && (e.upstreamStatus === 404 || e.upstreamStatus === 410);
 
 // A websocket passed through to the service's `path`, with the key added.
-export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, path: string, onGone?: () => void) {
+export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, path: string, onGone?: () => void,
+  opts?: { signal: AbortSignal; onStatus: (status: number) => void }) {
+  if (opts?.signal.aborted || socket.destroyed) return;
   const port = Number(u.port || (tls ? 443 : 80));
   const dialHost = u.hostname.replace(/^\[(.*)\]$/, '$1');
   const up = tls ? tlsConnect({ host: dialHost, port, servername: isIP(dialHost) ? undefined : dialHost }) : connect(port, dialHost);
@@ -604,6 +625,11 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
   up.on('error', () => socket.destroy());
   socket.on('error', () => up.destroy());
   socket.on('close', () => up.destroy());
+  if (opts) {
+    const cut = () => { up.destroy(); socket.destroy(); };
+    opts.signal.addEventListener('abort', cut, { once: true });
+    up.once('close', () => opts.signal.removeEventListener('abort', cut));
+  }
   const headers: Record<string, unknown> = { ...req.headers, host: u.host, ...key() };
   delete headers.cookie;
   // Strip all x-rf-* and x_rf_* headers so external callers can never spoof internal nonces (§3.1.1).
@@ -613,7 +639,7 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
   up.write(`GET ${path} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`);
   up.write(head);
   socket.pipe(up);
-  if (!onGone) {
+  if (!onGone && !opts) {
     up.once('close', closeDownstream);
     up.pipe(socket);
     return;
@@ -623,8 +649,9 @@ export function passUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, 
   const checkStatus = (line: string) => {
     const status = Number(/^HTTP\/\d+\.\d+\s+(\d{3})\b/.exec(line)?.[1]);
     if (status === 404 || status === 410) {
-      try { onGone(); } catch {}
+      try { onGone?.(); } catch {}
     }
+    try { opts?.onStatus(status); } catch { socket.destroy(); }
   };
   const onEnd = () => {
     if (done) return;
@@ -1191,7 +1218,7 @@ function assertNotLogoutUrl(raw: string, field: 'url' | 'keepalive' = 'url') {
   }
 }
 
-function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url', resolved?: URL) {
+function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url', resolved?: URL, changed = true) {
   const u = resolved ?? URL.parse(raw);
   if (!u) return;
   if (u.username || u.password) {
@@ -1244,6 +1271,9 @@ function assertSafeWebsiteUrl(raw: string, field: 'url' | 'keepalive' = 'url', r
     if (isSensitiveKey(k) || isSensitiveContainerKey(k) || isSensitiveValue(k) || isSensitiveValue(v)) {
       throw new HttpError(400, `${field}: remove credential or token query parameters from the URL`);
     }
+  }
+  if (changed && hasCredentialEvidence(u.href, true)) {
+    throw new HttpError(400, `${field}: use a stable sign-in or portal address, not a link carrying sign-in data`);
   }
   if (rawNoFrag && redactAuditTarget(rawNoFrag) !== rawNoFrag) {
     throw new HttpError(400, `${field}: remove credential or token parameters from the URL`);
@@ -1462,8 +1492,8 @@ export async function setCatalogSite(by: Me, name: string, change: Record<string
     const parsedKeepalive = URL.parse(rawKeepalive, targetUrl);
     if (!parsedKeepalive || !keepalivePageOk(parsedKeepalive, { url: targetUrl, packs: nextPacks, hosts: nextHosts, readOnlyHosts: nextRoHosts }))
       throw new HttpError(400, KEEPALIVE_PAGE);
-    assertSafeWebsiteUrl(rawKeepalive, 'keepalive', parsedKeepalive);
-    assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive');
+    assertSafeWebsiteUrl(rawKeepalive, 'keepalive', parsedKeepalive, change.keepalive !== undefined);
+    assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive', parsedKeepalive, change.keepalive !== undefined);
     assertNotLogoutUrl(parsedKeepalive.href, 'keepalive');
   }
   if (rawEvery !== undefined && !(every && Number(every[1]) > 0)) throw new HttpError(400, 'every: minutes or hours, such as 10m or 1h');
@@ -1858,7 +1888,7 @@ export async function proposeWebsiteRequest(by: Me, input: Record<string, unknow
     .map(([k, w]) => {
       const p = URL.parse(w.url);
       if (!p || p.origin.toLowerCase() !== origin) return null;
-      return { slug: k, url: w.url, description: w.description ?? '', pathname: normalizeOriginPath(w.url).pathname };
+      return { slug: k, url: redactEvidenceTarget(w.url), description: w.description ?? '', pathname: normalizeOriginPath(w.url).pathname };
     })
     .filter((x): x is { slug: string; url: string; description: string; pathname: string } => x !== null);
   const existingSummary: ExistingCatalogSiteSummary[] = sameOrigin.map(({ slug, url: u, description: d }) => ({ slug, url: u, description: d }));
@@ -1908,7 +1938,7 @@ export async function proposeWebsiteRequest(by: Me, input: Record<string, unknow
     return r.slug === slug;
   });
   if (dupPending) {
-    throw new HttpError(409, `you already have a pending website request for ${dupPending.slug} (${dupPending.url})`);
+    throw new HttpError(409, `you already have a pending website request for ${dupPending.slug} (${redactEvidenceTarget(dupPending.url)})`);
   }
 
   if (myPending.length >= MAX_PENDING_WEBSITE_REQUESTS_PER_USER) {
@@ -2290,8 +2320,11 @@ function isEntryInstanceDeletedOrMissing(b: Opened | undefined): boolean {
     throw e;
   }
 }
+const isSealCursor = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+const hasConfirmedManualSeal = (b: Opened) => b.manual === true && b.phase === 'sealed'
+  && isSealCursor(b.sealCursors?.log) && isSealCursor(b.sealCursors?.cdp) && isSealCursor(b.sealCursors?.shot);
 const needsWritebackHold = (b: Opened | undefined) =>
-  Boolean(b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone && !isEntryInstanceDeletedOrMissing(b));
+  Boolean(b?.auditV2 && b.writeback && b.phase !== 'published' && !b.writebackDone && !hasConfirmedManualSeal(b) && !isEntryInstanceDeletedOrMissing(b));
 const IDLE_MS = Number(process.env.RF_BROWSER_IDLE_MS ?? 5 * 60_000);
 
 // The runs' browsers open on the service, by id, in .rf/browsers.json, so those a restart cut from their runs still leave what
@@ -2328,6 +2361,9 @@ export type Opened = {
   disallow?: string[];
   hardExcept?: string[];
   loadedEmptyUnderPolicy?: boolean;
+  guard?: GuardMode;
+  loginGeneration?: string;
+  manual?: true;
 };
 
 export type ShotManifestItem = {
@@ -2388,6 +2424,7 @@ export type BrowserAuditManifest = {
   descV: number;
   redactV: number;
   extractorV: number;
+  guard?: GuardMode;
   sealedAt: string;
   finalCursors: { log: number; cdp: number; shot: number };
   gaps: SealGaps;
@@ -2396,12 +2433,17 @@ export type BrowserAuditManifest = {
 };
 
 const journal = () => readJson<Record<string, Opened>>('browsers.json', {});
-const setJournal = (all: Record<string, Opened>) => replaceReadOnly(join(rfDir(), 'browsers.json'), JSON.stringify(all));
+function setJournal(all: Record<string, Opened>) {
+  const path = join(rfDir(), 'browsers.json');
+  replaceReadOnly(path, JSON.stringify(all));
+  touchView(path);
+}
 const updateJournal = (id: string, patch: Partial<Opened>) => {
   const all = journal();
-  if (!all[id]) return;
+  if (!all[id]) return false;
   all[id] = { ...all[id], ...patch };
   setJournal(all);
+  return true;
 };
 
 const spoolRoot = () => join(rfDir(), 'browser-spool');
@@ -2512,15 +2554,42 @@ export function purgeBrowserManifests(instId: string) {
   releasePendingBrowserAuditWaiters(instId);
 }
 
-export function pendingBrowserAuditInsts(): Set<string> {
-  const out = new Set<string>();
-  for (const b of Object.values(journal())) {
-    if (b?.auditV2 && b.phase !== 'published' && typeof b.inst === 'string') out.add(b.inst);
+// A new run has no memory of the previous Browsers. Keep the guarded slot until its journal row is
+// forgotten, even with no credential lease or after publication while the notice or DELETE is pending.
+const auditPending = (b?: Opened) => b?.auditV2 && (b.phase !== 'published' || !!b.guard);
+let auditIndex: { rows: Record<string, Opened>; pending: Map<string, Set<string>>; guarded: Map<string, Set<string>> } | undefined;
+function journalIndex() {
+  const rows = readView<Record<string, Opened>>('browsers.json', {});
+  if (auditIndex?.rows === rows) return auditIndex;
+  const pending = new Map<string, Set<string>>(), guarded = new Map<string, Set<string>>();
+  const add = (index: Map<string, Set<string>>, key: string, id: string) => {
+    let ids = index.get(key);
+    if (!ids) index.set(key, ids = new Set());
+    ids.add(id);
+  };
+  for (const [id, b] of Object.entries(rows)) {
+    if (!auditPending(b)) continue;
+    add(pending, b.inst, id);
+    if (b.guard) add(guarded, `${b.inst} ${b.site}`, id);
   }
-  return out;
+  return auditIndex = { rows, pending, guarded };
 }
 
-export const hasPendingBrowserAudit = (instId: string): boolean => pendingBrowserAuditInsts().has(instId);
+export const pendingBrowserAuditInsts = (): Set<string> => new Set(journalIndex().pending.keys());
+export const hasPendingBrowserAudit = (instId: string): boolean => journalIndex().pending.has(instId);
+
+export function pendingGuardWarning(instId: string): string {
+  const { rows, pending } = journalIndex();
+  const sites = new Set<string>();
+  let manual = false;
+  for (const id of pending.get(instId) ?? []) {
+    const b = rows[id];
+    if (!b.guard) continue;
+    sites.add(b.site);
+    if (b.manual) manual = true;
+  }
+  return sites.size ? ` Guarded browser recovery${manual ? ' after a manual handoff' : ''} is pending on ${[...sites].join(', ')}. Wait for recovery and check current website state before retrying; edits or autosaves may already have taken effect.` : '';
+}
 
 type AuditWaiter = { sessionIds: Set<string>; resolve: (published: boolean) => void };
 const pendingAuditWaiters = new Map<string, Set<AuditWaiter>>();
@@ -2528,13 +2597,10 @@ let reapLoopActive = false;
 
 function notifyAuditWaiters(forceAll = false) {
   if (!pendingAuditWaiters.size) return;
-  const j = forceAll ? undefined : journal();
+  const j = forceAll ? undefined : journalIndex().rows;
   for (const [instId, set] of [...pendingAuditWaiters]) {
     for (const w of [...set]) {
-      const stillPending = !forceAll && [...w.sessionIds].some(id => {
-        const b = j![id];
-        return Boolean(b?.auditV2 && b.phase !== 'published');
-      });
+      const stillPending = !forceAll && [...w.sessionIds].some(id => auditPending(j![id]));
       if (!stillPending) {
         set.delete(w);
         w.resolve(!forceAll);
@@ -2553,11 +2619,8 @@ export function releasePendingBrowserAuditWaiters(instId: string) {
 
 export function waitForPendingBrowserAudits(instId: string): Promise<boolean> | undefined {
   if (!process.env.RF_BROWSER_URL || !reapLoopActive) return undefined;
-  const sessionIds = new Set<string>();
-  for (const [id, b] of Object.entries(journal())) {
-    if (b?.auditV2 && b.phase !== 'published' && b.inst === instId) sessionIds.add(id);
-  }
-  if (!sessionIds.size) return undefined;
+  const sessionIds = journalIndex().pending.get(instId);
+  if (!sessionIds) return undefined;
   return new Promise<boolean>(resolve => {
     let set = pendingAuditWaiters.get(instId);
     if (!set) pendingAuditWaiters.set(instId, set = new Set());
@@ -2641,7 +2704,7 @@ function writeBrowserArtifact(instDir: string, rel: string, data: Buffer | strin
 }
 
 // Truncate any torn last NDJSON line (missing trailing '\n'); count anomalies into gaps instead of wedging finalize.
-function repairJsonlStream(filePath: string): { entries: any[]; maxCursor: number; anomalies: number } {
+function repairJsonlStream(filePath: string, numberedOnly = false): { entries: any[]; maxCursor: number; anomalies: number } {
   if (!existsSync(filePath)) return { entries: [], maxCursor: 0, anomalies: 0 };
   const raw = readFileSync(filePath);
   const lastNl = raw.lastIndexOf(10);
@@ -2653,6 +2716,9 @@ function repairJsonlStream(filePath: string): { entries: any[]; maxCursor: numbe
   }
   const entries: any[] = [];
   let maxCursor = 0;
+  // Only a contiguous prefix proves a guarded drain. Leave rows after a hole on disk in case the
+  // browser disappears, and merge any replay appended after them by number, once at load or publish.
+  let suffix: Map<number, any> | undefined;
   if (end === 0) return { entries, maxCursor, anomalies };
   for (const line of raw.subarray(0, end - 1).toString('utf8').split('\n')) {
     if (!line.trim()) { anomalies++; continue; }
@@ -2662,9 +2728,23 @@ function repairJsonlStream(filePath: string): { entries: any[]; maxCursor: numbe
     const n = obj.n;
     if (typeof n === 'number' && Number.isInteger(n) && n >= 1) {
       if (n <= maxCursor) continue;
+      if (numberedOnly && (suffix || n !== maxCursor + 1)) {
+        (suffix ??= new Map()).set(n, obj);
+        continue;
+      }
       maxCursor = n;
-    }
+    } else if (numberedOnly) { anomalies++; continue; }
     entries.push(obj);
+  }
+  if (suffix) {
+    while (suffix.has(maxCursor + 1)) {
+      entries.push(suffix.get(++maxCursor));
+      suffix.delete(maxCursor);
+    }
+    if (suffix.size) {
+      anomalies++;
+      for (const n of [...suffix.keys()].sort((a, b) => a - b)) entries.push(suffix.get(n));
+    }
   }
   return { entries, maxCursor, anomalies };
 }
@@ -2678,11 +2758,12 @@ function appendSpoolEntries(filePath: string, entries: any[], cursor: number): n
       if (n <= maxCursor) continue;
       maxCursor = n;
     }
-    lines.push(JSON.stringify(e) + '\n');
+    lines.push(JSON.stringify(e));
   }
   if (lines.length) {
     mkdirSync(join(filePath, '..'), { recursive: true, mode: 0o700 });
-    appendFileSync(filePath, lines.join(''), { mode: 0o600 });
+    // Roll back the whole page on a short write before a live poll retries at the old cursor.
+    appendLine(filePath, lines.join('\n'), 0o600);
   }
   return maxCursor;
 }
@@ -2698,20 +2779,21 @@ const isInstanceDeleted = (inst: Instance): boolean => Boolean(inst.hole || inst
 
 function isInstanceClosed(inst: Instance): boolean {
   if (isInstanceDeleted(inst)) return true;
-  const copied = inst.copied ?? 0;
-  return inst.doc?.status === 'closed' || inst.log.some(e => e.seq > copied && (e.op === 'close' || e.op === 'abandon'));
+  const { byOp } = logIndex(inst.log);
+  return inst.doc?.status === 'closed' || Math.max(byOp.get('close')?.at(-1)?.seq ?? 0, byOp.get('abandon')?.at(-1)?.seq ?? 0) > (inst.copied ?? 0);
 }
 
 async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCursor'>(
   state: DrainState, key: K,
-  opts: { path: (c: number) => string; target?: number; tolerate404: boolean; shouldStop: () => boolean; consume: (page: any, c: number) => { cursor: number; count: number } },
+  opts: { path: (c: number) => string; target?: number; tolerate404: boolean; shouldStop: () => boolean; signal?: AbortSignal; consume: (page: any, c: number) => { cursor: number; count: number } },
 ) {
   if (opts.target !== undefined && opts.target <= state[key]) return;
   for (;;) {
     if (opts.shouldStop()) return;
     let page: any;
-    try { page = await browserJson('GET', opts.path(state[key]), undefined, 5_000); }
+    try { page = await browserJson('GET', opts.path(state[key]), undefined, 5_000, opts.signal); }
     catch (e) {
+      if (opts.signal?.aborted) return;
       if (opts.tolerate404 && e instanceof HttpError && e.upstreamStatus === 404 && !(opts.target !== undefined && opts.target > state[key])) break;
       throw e;
     }
@@ -2722,33 +2804,38 @@ async function drainPagedStream<K extends 'logCursor' | 'cdpCursor' | 'shotCurso
   }
 }
 
-const consumeJsonlPage = (filePath: string) => (page: any, cursor: number) => {
+const consumeJsonlPage = (filePath: string, guarded: boolean) => (page: any, cursor: number) => {
   const entries: any[] = Array.isArray(page?.entries) ? page.entries : [];
   const next = typeof page?.nextCursor === 'number' ? page.nextCursor : 0;
+  // A v5 HTTP/CDP cursor counts retained records. Never advance past evidence we didn't actually spool.
+  if (guarded && (!Array.isArray(page?.entries) || entries.some((e, i) => e?.n !== cursor + i + 1)
+    || (page.nextCursor !== undefined && page.nextCursor !== cursor + entries.length))) {
+    throw new HttpError(502, 'malformed numbered browser audit page');
+  }
   cursor = entries.length ? Math.max(cursor, appendSpoolEntries(filePath, entries, cursor), next) : Math.max(cursor, next);
   return { cursor, count: entries.length };
 };
 
 async function drainV2Streams(
   id: string,
-  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile'> & { hasShots?: boolean },
+  b: Pick<Opened, 'run' | 'site' | 'openIndex' | 'cdpFile' | 'guard'> & { hasShots?: boolean },
   inst: Instance,
   state: DrainState,
-  opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean } = {},
+  opts: { targetCursors?: { log: number; cdp: number; shot: number }; abortIf?: () => boolean; signal?: AbortSignal } = {},
 ) {
   const shouldStop = () => isInstanceDeleted(inst) || Boolean(opts.abortIf?.());
   if (shouldStop()) return;
   const dir = spoolDirOf(id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const loggedShots = new Set<number>(inst.log.filter(e => e.op === 'shot' && e.sessionId === id && typeof e.shotSeq === 'number').map(e => e.shotSeq as number));
+  const loggedShots = new Set<number>((logIndex(inst.log).browserSessions.get(id) ?? []).filter(e => e.op === 'shot' && typeof e.shotSeq === 'number').map(e => e.shotSeq as number));
   const seenShotSeqs = new Set<number>(state.shotState.published.map(s => s.seq));
 
   // 1. Drain HTTP log pages (per-page 5s timeout only; no overall deadline)
-  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, consume: consumeJsonlPage(join(dir, 'http.jsonl')) });
+  await drainPagedStream(state, 'logCursor', { path: c => `/sessions/${id}/log?after=${c}&limit=500`, target: opts.targetCursors?.log, tolerate404: false, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'http.jsonl'), !!b.guard) });
 
   // 2. Drain CDP log pages
   if (b.cdpFile) {
-    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, consume: consumeJsonlPage(join(dir, 'cdp.jsonl')) });
+    await drainPagedStream(state, 'cdpCursor', { path: c => `/sessions/${id}/cdp-log?after=${c}&limit=500`, target: opts.targetCursors?.cdp, tolerate404: true, shouldStop, signal: opts.signal, consume: consumeJsonlPage(join(dir, 'cdp.jsonl'), !!b.guard) });
   }
 
   // 3. Drain Shots (write file -> idempotent append -> record published -> advance cursor; one 120-shot cap)
@@ -2756,7 +2843,7 @@ async function drainV2Streams(
     const shotsDone = () => state.shotState.published.length >= MAX_SHOTS || isInstanceClosed(inst);
     if (!shotsDone()) {
       await drainPagedStream(state, 'shotCursor', {
-        path: c => `/sessions/${id}/shots?after=${c}`, target: opts.targetCursors?.shot, tolerate404: true, shouldStop: () => shouldStop() || shotsDone(),
+        path: c => `/sessions/${id}/shots?after=${c}`, target: opts.targetCursors?.shot, tolerate404: true, shouldStop: () => shouldStop() || shotsDone(), signal: opts.signal,
         consume: (resp, cursor) => {
           const items: any[] = Array.isArray(resp?.items) ? resp.items : [];
           let changed = false;
@@ -2830,7 +2917,7 @@ async function drainV2Streams(
 function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
   let login: Login | undefined;
   let w: CatalogWebsite | undefined;
-  if (b.writeback) try {
+  if (b.writeback && !b.manual) try {
     const lent = use(inst, b.run, `web:${b.site}`);
     const catalogId = loginSiteId(lent.login);
     const cat = getCatalogSite(catalogId);
@@ -2841,7 +2928,8 @@ function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
       cat.status === 'active' &&
       cat.writeback === true &&
       !isHostDisallowed(new URL(cat.url).hostname) &&
-      b.generation === (cat.generation ?? 0)
+      b.generation === (cat.generation ?? 0) &&
+      (!b.guard || (b.siteId === catalogId && loginGeneration(lent.login) === b.loginGeneration && hasGuardMode(b.email, catalogId, b.guard)))
     ) {
       login = lent.login;
       w = cat;
@@ -2901,7 +2989,7 @@ export async function judgeBrowserSession(
   manifest: BrowserAuditManifest,
   opts: { decide?: BrowserDecide; deadlineMs?: number; task?: string } = {},
 ): Promise<BrowserPolicySidecar | undefined> {
-  if (isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
+  if (manifest.guard || isInstanceDeleted(inst) || !manifest.file || !manifest.artifacts[manifest.file]) return undefined;
   if (!SAFE_OPEN_ID_RE.test(inst.id) || !SAFE_OPEN_ID_RE.test(manifest.sessionId)) return undefined;
   const res = readVerifiedWorkspaceFile(inst.dir, manifest.file, manifest.artifacts[manifest.file], MAX_AUDIT_LOG_BYTES);
   if (res.status === 'io_error') throw res.error ?? new Error(`failed reading browser audit log ${manifest.file}`);
@@ -3029,6 +3117,7 @@ export async function judgeBrowserSession(
     authority: ReturnType<typeof buildRunAuthorityAndTask>['authority'],
   ): Promise<{ verdict: BrowserDecideVerdict; failed: boolean } | undefined> => {
     if (isInstanceDeleted(inst) || stage2Calls >= MAX_STAGE2_JUDGMENTS_PER_SESSION) return undefined;
+    if (authority.incomplete) return { verdict: { action: 'deny', reason: 'authority_incomplete' }, failed: true };
     stage2Calls++;
     let failed = false;
     const verdict = await withStage2Slot(async () => {
@@ -3307,6 +3396,11 @@ function pumpBrowserJudgeQueue() {
         }
         return;
       }
+      if (manifest.guard) {
+        browserJudgeFailedThisPass.delete(key);
+        rmSync(policyPendingPathOf(inst.id, job.sessionId), { force: true });
+        return;
+      }
       await judgeBrowserSession(inst, manifest, { decide: job.decide });
       if (existsSync(policyPendingPathOf(inst.id, job.sessionId))) {
         // Missing/tampered audit left marker unresolved; defer for this refill pass so healthy overflow jobs still run.
@@ -3429,8 +3523,8 @@ export function resumePendingBrowserJudgments(opts?: { skipBackedOff?: boolean }
   return resumed;
 }
 
-function loadSpool(id: string): SpoolInit {
-  const dir = spoolDirOf(id), http = repairJsonlStream(join(dir, 'http.jsonl')), cdp = repairJsonlStream(join(dir, 'cdp.jsonl')), shots = readShotSpool(id);
+function loadSpool(id: string, guarded: boolean): SpoolInit {
+  const dir = spoolDirOf(id), http = repairJsonlStream(join(dir, 'http.jsonl'), guarded), cdp = repairJsonlStream(join(dir, 'cdp.jsonl'), guarded), shots = readShotSpool(id);
   return {
     drainState: { logCursor: http.maxCursor, cdpCursor: cdp.maxCursor, shotCursor: Math.max(shots.state.cursor ?? 0, ...shots.state.published.map(s => s.seq)), shotState: shots.state },
     httpAnomalies: http.anomalies,
@@ -3439,36 +3533,49 @@ function loadSpool(id: string): SpoolInit {
   };
 }
 
-async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: DrainState, remoteAvailable: boolean): Promise<SealResult> {
+async function sealAndDrain(id: string, b: Opened, inst: Instance, drainState: DrainState, remoteAvailable: boolean, lease?: WritebackLease): Promise<SealResult> {
   let state: unknown = null, sealCursors = b.sealCursors, sealedAt = b.sealedAt ?? new Date().toISOString();
   let baseGaps: SealGaps = { droppedGets: 0, droppedCdp: 0, droppedShots: 0, refusedFull: 0, ...b.sealGaps };
   if (!remoteAvailable) return { state, sealCursors, baseGaps, sealedAt, remote: 'gone' };
 
   const attempts = FINALIZE_ATTEMPTS(), backoffMs = FINALIZE_BACKOFF_MS();
-  const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
 
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0 && backoffMs > 0) await new Promise(r => setTimeout(r, backoffMs * (1 << (attempt - 1))));
     try {
       const snap = await browserJson('POST', `/sessions/${id}/seal`, {}, CLOSE_MS);
-      if (!snap || snap.sealed !== true || !isInt(snap.logCursor) || !isInt(snap.cdpCursor) || !isInt(snap.shotCursor)) {
+      if (!snap || snap.sealed !== true || !isSealCursor(snap.logCursor) || !isSealCursor(snap.cdpCursor) || !isSealCursor(snap.shotCursor)) {
         throw new HttpError(502, `malformed /seal response for session ${id}`);
       }
       state = snap.state ?? null;
       sealCursors = { log: snap.logCursor, cdp: snap.cdpCursor, shot: snap.shotCursor };
       const g = snap.gaps ?? {};
       baseGaps = { droppedGets: Number(g.droppedGets) || 0, droppedCdp: Number(g.droppedCdp) || 0, droppedShots: Number(g.droppedShots) || 0, refusedFull: Number(g.refusedFull) || 0 };
-      sealedAt = new Date().toISOString();
-      Object.assign(b, { phase: 'sealed' as const, sealCursors, sealGaps: baseGaps, sealedAt });
-      // Never write `state` to spool or journal!
-      updateJournal(id, { phase: 'sealed', sealCursors, sealGaps: baseGaps, sealedAt });
+      if (b.guard && b.phase === 'sealed' && b.sealCursors) {
+        const prev = b.sealCursors;
+        if (prev.log !== sealCursors.log || prev.cdp !== sealCursors.cdp || prev.shot !== sealCursors.shot) {
+          throw new HttpError(502, 'guarded browser seal changed during recovery');
+        }
+      } else {
+        sealedAt = new Date().toISOString();
+        Object.assign(b, { phase: 'sealed' as const, sealCursors, sealGaps: baseGaps, sealedAt });
+        // Never write `state` to spool or journal!
+        updateJournal(id, { phase: 'sealed', sealCursors, sealGaps: baseGaps, sealedAt });
+      }
+      // The browser is no longer live and can never write back. The journal still fences its instance until audit and ack.
+      if (lease && leases.get(lease.key) === lease && hasConfirmedManualSeal(b)) {
+        if (lease.owner === 'restart') releaseUnusedReapLease(lease);
+        else lease.release();
+      }
       await drainV2Streams(id, b, inst, drainState, { targetCursors: sealCursors });
       return { state, sealCursors, baseGaps, sealedAt, remote: 'live' };
     } catch (e) {
       if (!(e instanceof HttpError) || e.status === 500) throw e;
       if (sessionGone(e)) return { state, sealCursors, baseGaps, sealedAt, remote: 'gone' };
       if (attempt + 1 === attempts) {
-        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps:`, e);
+        // Plain DELETE returns an unnumbered, reduced copy of the whole v5 log and destroys the original.
+        if (b.guard) throw new HttpError(502, 'guarded browser audit still pending');
+        console.error(`browser audit finalize failed after ${attempts} attempts for ${id}, publishing with gaps`, e);
         return { state, sealCursors, baseGaps, sealedAt, remote: 'live', failureReason: sealCursors ? 'drain_failed' : 'seal_failed' };
       }
     }
@@ -3492,7 +3599,7 @@ async function salvageUnsealedDelete(id: string, drainState: DrainState, state: 
 
 function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResult, spool: SpoolInit, source?: () => boolean, by = 'server'): BrowserAuditManifest | undefined {
   if (isInstanceDeleted(inst)) return undefined;
-  const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl')), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'));
+  const dir = spoolDirOf(id), httpSpool = repairJsonlStream(join(dir, 'http.jsonl'), !!b.guard), cdpSpool = repairJsonlStream(join(dir, 'cdp.jsonl'), !!b.guard);
   const shotState = spool.drainState.shotState, httpEntries = httpSpool.entries as Entry[], cdpRaw = cdpSpool.entries;
 
   // Never mutate http.jsonl; serialize verbatim from the drained v2 log and hash BEFORE exporting to inst.dir/browser/.
@@ -3504,16 +3611,21 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
 
   const finalCursors = { log: httpSpool.maxCursor, cdp: cdpSpool.maxCursor, shot: Math.max(shotState.cursor ?? 0, ...allShots.map(s => s.seq)) };
   const incompleteDrain = Boolean(sr.sealCursors && (finalCursors.log < sr.sealCursors.log || (b.cdpFile && finalCursors.cdp < sr.sealCursors.cdp) || finalCursors.shot < sr.sealCursors.shot));
+  if (b.guard && sr.remote === 'live' && incompleteDrain) throw new HttpError(502, 'guarded browser audit still pending');
+  // Don't warn of missing evidence for local damage repaired through the sealed last record.
+  const unrepaired = (stream: ReturnType<typeof repairJsonlStream>, before: number, target?: number) =>
+    b.guard && target === stream.maxCursor && target === stream.entries.length ? 0 : Math.max(before, stream.anomalies);
   const droppedShots = Math.max(0, Math.max(sr.sealCursors?.shot ?? 0, finalCursors.shot) - allShots.length);
   const manifest: BrowserAuditManifest = {
     version: 1, sessionId: id, openId: id, inst: inst.id, run: b.run, site: b.site, openIndex: b.openIndex ?? 1, email: b.email, file: b.file,
     ...(b.cdpFile && cdpBytes && { cdpFile: b.cdpFile }),
     descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V, sealedAt: sr.sealedAt, finalCursors,
+    ...(b.guard && { guard: b.guard }),
     gaps: gapsOf({
-      base: sr.baseGaps,
+      base: b.guard && !sr.sealCursors && sr.remote === 'gone' ? { ...sr.baseGaps, ackGap: 'remote_gone_before_seal' } : sr.baseGaps,
       remoteGone: sr.remote === 'gone',
       failureReason: sr.failureReason,
-      spoolAnomalies: Math.max(spool.httpAnomalies, httpSpool.anomalies) + Math.max(spool.cdpAnomalies, cdpSpool.anomalies) + spool.shotAnomalies,
+      spoolAnomalies: unrepaired(httpSpool, spool.httpAnomalies, sr.sealCursors?.log) + unrepaired(cdpSpool, spool.cdpAnomalies, sr.sealCursors?.cdp) + spool.shotAnomalies,
       droppedShots,
       incompleteDrain,
     }),
@@ -3524,11 +3636,11 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
   if (!instanceClosed) {
     mkdirSync(instManifestDir(inst.id), { recursive: true, mode: 0o700 });
     replaceFile(manifestPathOf(inst.id, id), JSON.stringify(manifest, null, 1));
-    replaceFile(policyPendingPathOf(inst.id, id), '');
+    if (!b.guard) replaceFile(policyPendingPathOf(inst.id, id), '');
   }
 
   // Export to inst.dir and append audit entry. If local export throws, RETAIN journal + spool for reap()!
-  if (sr.state != null && !b.writebackDone) {
+  if (sr.state != null && !b.writebackDone && !b.manual) {
     if (!source || source()) writebackLoginState(inst, b, sr.state);
     b.writebackDone = true;
     updateJournal(id, { writebackDone: true });
@@ -3544,7 +3656,7 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
     const blocked = httpReqs.filter(e => e.blocked).length;
     const hosts: Record<string, number> = Object.create(null);
     for (const h of httpReqs.filter(e => e.blocked === 'host not on the list').flatMap(e => URL.parse(e.url)?.hostname || [])) hosts[h] = (hosts[h] ?? 0) + 1;
-    if (!inst.log.some(e => e.op === 'browser' && !e.action && e.sessionId === id)) {
+    if (!logIndex(inst.log).browserSessions.get(id)?.some(e => e.op === 'browser' && !e.action)) {
       inst.append(by, 'browser', {
         run: b.run, site: b.site, sessionId: id, ...(b.email && { login: b.email }),
         requests: httpReqs.length, writes, blocked, ...(allShots.length > 0 && { shots: allShots.length }),
@@ -3559,15 +3671,41 @@ function publishAndWriteback(id: string, b: Opened, inst: Instance, sr: SealResu
   return publishedManifest;
 }
 
-async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed: boolean) {
+export const isBrowserNotice = (e: Instance['log'][number]) => e.op === 'browser' &&
+  (e.action === 'manual-ended' || e.action === 'manual-uncertain' || e.action === 'manual-cancelled' || e.action === 'audit-gap');
+
+function guardedCloseNotice(inst: Instance, id: string, b: Opened, manifest?: BrowserAuditManifest) {
+  if (isInstanceClosed(inst)) return;
+  const events = logIndex(inst.log).browserSessions.get(id) ?? [];
+  // Publication and remote acknowledgement can each outlive this process. The synced notice itself is
+  // the receipt. A reservation without a recorded 101 is not evidence that the driver never connected.
+  if (events.some(isBrowserNotice)) return;
+  if (!manifest) {
+    try { manifest = loadAuditManifest(inst, id); }
+    catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
+  }
+  const g = manifest?.gaps;
+  const gap = !g || g.ackGap || g.spoolAnomalies || g.droppedGets || g.droppedCdp || g.droppedShots || g.refusedFull;
+  if (!b.manual && !gap) return;
+  const confirmed = events.some(e => e.action === 'manual-drive');
+  const handoff = !b.manual ? '' : confirmed ? ' Manual control ended.' : ' RF could not confirm whether manual control connected.';
+  inst.append('server', 'browser', { run: b.run, site: b.site, sessionId: id, ...(b.manual && { driver: b.email }),
+    action: !b.manual ? 'audit-gap' : confirmed ? 'manual-ended' : 'manual-uncertain',
+    text: `The browser on ${b.site} closed.${handoff}${gap ? ' Its audit is incomplete.' : ''} Check current website state in a fresh guarded browser before retrying; edits or autosaves may already have taken effect.` }, { sync: true });
+  changes.emit('browser-notice', inst);
+}
+
+async function ackRemoteAndForget(id: string, remote: RemoteDisposition, sealed: boolean, guarded = false) {
   if (remote === 'live') {
-    try { await browserJson('DELETE', `/sessions/${id}${sealed ? '?sealed=1' : ''}`, undefined, CLOSE_MS); }
-    catch (e) { if (!sessionGone(e)) throw e; }
+    try {
+      const ack = await browserJson('DELETE', `/sessions/${id}${sealed || guarded ? '?sealed=1' : ''}`, undefined, CLOSE_MS);
+      if (guarded && ack?.deleted !== true) throw new HttpError(502, 'guarded browser deletion not confirmed');
+    } catch (e) { if (!sessionGone(e)) throw e; }
   }
   forgetSession(id);
 }
 
-async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide, by = 'server') {
+async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?: () => boolean, remoteAvailable = true, decide?: BrowserDecide, opts?: { by?: string; lease?: WritebackLease }) {
   if (isInstanceDeleted(inst)) {
     if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
     return ackRemoteAndForget(id, remoteAvailable ? 'live' : 'gone', b.phase === 'sealed' || b.phase === 'published');
@@ -3578,22 +3716,24 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
   let sealed = Boolean(b.sealCursors);
 
   if (b.phase !== 'published') {
-    const spool = loadSpool(id);
-    const sr = await sealAndDrain(id, b, inst, spool.drainState, remoteAvailable);
+    const spool = loadSpool(id, !!b.guard);
+    const sr = await sealAndDrain(id, b, inst, spool.drainState, remoteAvailable, opts?.lease);
     sealed = Boolean(sr.sealCursors);
     if (isInstanceDeleted(inst)) {
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
       return ackRemoteAndForget(id, sr.remote, sealed);
     }
-    // Unsealed DELETE fallback when /seal failed all attempts; rethrows on transient error keeping phase 'open'.
-    if (!sealed && sr.remote === 'live') ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
+    if (!sealed && sr.remote === 'live') {
+      if (b.guard) throw new HttpError(502, 'guarded browser seal still pending');
+      ({ state: sr.state, remote: sr.remote } = await salvageUnsealedDelete(id, spool.drainState, sr.state, source));
+    }
     remote = sr.remote;
     if (isInstanceDeleted(inst)) {
       if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
       return ackRemoteAndForget(id, remote, sealed);
     }
-    publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source, by);
-  } else if (!readPolicySidecar(inst.id, id)) {
+    publishedManifest = publishAndWriteback(id, b, inst, sr, spool, source, opts?.by);
+  } else if (!b.guard && !readPolicySidecar(inst.id, id)) {
     let hasManifest = false;
     try {
       statSync(manifestPathOf(inst.id, id));
@@ -3607,8 +3747,9 @@ async function finalizeV2Session(id: string, b: Opened, inst: Instance, source?:
     }
   }
 
-  await ackRemoteAndForget(id, remote, sealed);
-  ensurePolicySidecar(inst, id, publishedManifest, decide);
+  if (b.guard) guardedCloseNotice(inst, id, b, publishedManifest);
+  await ackRemoteAndForget(id, remote, sealed, !!b.guard);
+  if (!b.guard) ensurePolicySidecar(inst, id, publishedManifest, decide);
 }
 
 // ---- Closed-Session Browser Audit Manifest Reader & Integrity Verifier ----
@@ -3704,6 +3845,8 @@ function mergeHttpEntries(raw: any[]): any[] {
       ...(typeof end.resBytes === 'number' ? { resBytes: end.resBytes } : {}),
       ...(typeof end.ms === 'number' ? { ms: end.ms } : {}),
       ...(end.policy && !e.policy ? { policy: end.policy } : {}),
+      ...(end.guard && { guard: end.guard }),
+      ...((end.guard || e.guard) && typeof end.dispatch === 'string' && { dispatch: end.dispatch }),
     };
     if (!end.incomplete) delete next.incomplete;
     merged.push(next);
@@ -3737,7 +3880,7 @@ function readPolicySidecar(instId: string, sessionId: string): BrowserPolicySide
 
 export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offset?: number; limit?: number } = {}) {
   const manifest = loadAuditManifest(inst, sessionId);
-  const sidecar = readPolicySidecar(inst.id, sessionId);
+  const sidecar = manifest.guard ? undefined : readPolicySidecar(inst.id, sessionId);
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const limit = Math.min(2000, Math.max(1, Math.floor(opts.limit ?? 500)));
 
@@ -3813,6 +3956,12 @@ export function readBrowserAudit(inst: Instance, sessionId: string, opts: { offs
   };
 }
 
+function releaseUnusedReapLease(lease: WritebackLease) {
+  // One restart lease may cover more than one journal row for this login.
+  const rows = readView<Record<string, Opened>>('browsers.json', {});
+  if (!Object.values(rows).some(b => `${b.email} ${b.site}` === lease.key && needsWritebackHold(b))) lease.release();
+}
+
 // As the server starts, before any browser of its own opens: asserts the browser service floor, then reconciles the union of
 // .rf/browsers.json, .rf/browser-spool/, and remote GET /sessions, resuming v2 sessions idempotently from phase ('open' | 'sealed' | 'published')
 // and closing leftover sign-in sessions cleanly.
@@ -3848,7 +3997,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
   const preRemoteJournalIds = new Set(Object.keys(journal()));
   const sessions: { id: string }[] = await browserJson('GET', '/sessions', undefined, 10_000);
   const createRaced = Boolean(opts?.skipLive && (createsBefore > 0 || inFlightSessionCreates > 0 || sessionCreateEpoch !== createEpochBefore));
-  const remoteIds = new Set(sessions.map(o => o.id));
+  const remoteIds = new Set([...sessions.map(o => o.id), ...abandonedCreates]);
   const postRemoteJournal = journal();
   const left: Record<string, Opened> = {};
   let deferredConcurrent = false;
@@ -3921,7 +4070,7 @@ export async function reap(opts?: { skipLive?: boolean }) {
     if (lease.owner === 'restart' && !stillHeldKeys.has(lease.key)) lease.release();
   }
 
-  const reapOne = async (id: string) => {
+  const reapOne = async (id: string, lease?: WritebackLease) => {
     const b = left[id];
     try {
       if (b) {
@@ -3933,11 +4082,13 @@ export async function reap(opts?: { skipLive?: boolean }) {
           if (SAFE_OPEN_ID_RE.test(id)) rmSync(spoolDirOf(id), { recursive: true, force: true });
           await ackRemoteAndForget(id, remoteIds.has(id) ? 'live' : 'gone', latest.phase === 'sealed' || latest.phase === 'published');
         } else {
-          await finalizeV2Session(id, latest, inst, undefined, remoteIds.has(id));
+          try { await finalizeV2Session(id, latest, inst, undefined, remoteIds.has(id), undefined, { lease }); }
+          catch (e) { if (!latest.guard) throw e; throw new Error('guarded browser recovery failed'); }
         }
       } else {
         if (opts?.skipLive && (liveSessions.has(id) || journal()[id])) return;
         try { await close(id); } catch (e) { if (!sessionGone(e)) throw e; }
+        abandonedCreates.delete(id);
       }
     } catch (e) {
       hadFailure = true;
@@ -3980,13 +4131,12 @@ export async function reap(opts?: { skipLive?: boolean }) {
       }
       try {
         for (const id of ids) {
-          try { await reapOne(id); }
+          try { await reapOne(id, lease); }
           finally { doneById.get(id)!.resolve(); }
         }
       } finally {
         for (const d of doneById.values()) d.resolve();
-        const latestJournal = journal();
-        if (!Object.values(latestJournal).some(b => `${b.email} ${b.site}` === key && needsWritebackHold(b))) lease.release();
+        if (leases.get(key) === lease) releaseUnusedReapLease(lease);
       }
     })());
   }
@@ -4104,8 +4254,48 @@ export async function startBrowserReap(): Promise<BrowserReapHandle> {
   }
 }
 
+const hasGuardMode = (email: string, catalogId: string, mode: GuardMode) => {
+  try { return guardMode(email, catalogId) === mode; } catch { return false; }
+};
+
+// Watch only active and opening website browsers, not the fleet. A tree change can change an existing session's admission.
+const guardChecks = new Set<() => void>();
+changes.on('change', (id: string) => {
+  if (id === 'tree') for (const check of guardChecks) check();
+});
+
+type ManualDrive = {
+  conn: Duplex;
+  active: boolean;
+  current: () => boolean;
+  life: AbortController;
+  timer: NodeJS.Timeout;
+};
+
+type Guarded = {
+  mode: GuardMode;
+  manual?: ManualDrive;
+  ready: boolean;
+  agent: AbortController;
+  audit: AbortController;
+  current: () => boolean;
+  stop?: () => void;
+  unmonitor?: () => void;
+};
+
+type Enrollment = {
+  current(): boolean;
+  stop(): void;
+  finishOpen(uncertain: boolean, id?: string): void;
+  signal: AbortSignal;
+  retired?: Promise<unknown>;
+};
+type ModeRetirement = { id?: string; pending: boolean; unknown?: boolean };
+
 type Open = {
   id: string;
+  enrollment?: Enrollment;
+  guard?: Guarded;
   rec: Opened;
   hasShots: boolean;
   lease?: WritebackLease;
@@ -4134,6 +4324,9 @@ export class Browsers {
   bySite = new Map<string, Open>();
   private opening = new Map<string, Promise<string | undefined>>();
   private closing = new Set<Promise<unknown>>();
+  private guardedCatalogs = new Set<string>();
+  private enrollmentChecks = new Map<string, Set<() => boolean>>();
+  private modeRetirements = new Map<string, Set<ModeRetirement>>();
   private opens = new Map<string, number>();
   private refused = new Set<string>();
   private expired = new Set<string>();
@@ -4157,16 +4350,190 @@ export class Browsers {
     this.inst.append('server', 'expired', { run: this.run, login, name: site, runner });
   }
 
+  private modeFor(email: string, catalogId: string): GuardMode | undefined {
+    if (this.inst.id === 'try' || this.run <= 0) return undefined;
+    try {
+      const mode = guardMode(email, catalogId);
+      if (mode) this.guardedCatalogs.add(catalogId);
+      return mode;
+    } catch { throw new HttpError(503, 'browser guard configuration is invalid'); }
+  }
+
+  private checkCatalog(catalogId: string) {
+    for (const check of this.enrollmentChecks.get(catalogId) ?? []) check();
+    const retiring = this.modeRetirements.get(catalogId);
+    if (!retiring) return;
+    let journal: Readonly<Record<string, Opened>> | undefined;
+    for (const hold of retiring) {
+      if (hold.unknown) throw new HttpError(409, `cannot confirm browser startup for ${catalogId} after a guard change; end this run and check the website before retrying`);
+      if (hold.pending || (hold.id && (abandonedCreates.has(hold.id) || (journal ??= readView<Record<string, Opened>>('browsers.json', {}))[hold.id]))) {
+        throw new HttpError(409, `a browser for ${catalogId} is still closing after a guard change`);
+      }
+      retiring.delete(hold);
+    }
+    this.modeRetirements.delete(catalogId);
+  }
+
+  // Register before POST: v4 may navigate during creation, so we must collect
+  // its id even if revoked, then retire it without exposing it to RF callers.
+  private monitorEnrollment(site: string, email: string, catalogId: string, mode?: GuardMode): Enrollment {
+    const life = new AbortController();
+    let hold: ModeRetirement | undefined;
+    const checks = this.enrollmentChecks.get(catalogId) ?? new Set<() => boolean>();
+    this.enrollmentChecks.set(catalogId, checks);
+    const release = () => {
+      const retiring = this.modeRetirements.get(catalogId);
+      if (hold) retiring?.delete(hold);
+      if (!retiring?.size) this.modeRetirements.delete(catalogId);
+    };
+    const current = () => {
+      if (!hold) {
+        if (this.ended || life.signal.aborted) return false;
+        try {
+          if (this.modeFor(email, catalogId) === mode && (mode || !this.guardedCatalogs.has(catalogId))) return true;
+        } catch { /* Invalid enrollment is not permission to use v4. */ }
+        hold = { pending: true };
+        const retiring = this.modeRetirements.get(catalogId) ?? new Set<ModeRetirement>();
+        retiring.add(hold);
+        this.modeRetirements.set(catalogId, retiring);
+        enrollment.stop();
+      }
+      const b = this.bySite.get(site);
+      if (b?.enrollment === enrollment) {
+        const retiring = hold;
+        retiring.id = b.id;
+        enrollment.retired = this.close(site).then(release, () => {
+          retiring.pending = false;
+          this.logEnrollmentCleanupFailure(site);
+        });
+      }
+      return false;
+    };
+    const enrollment: Enrollment = {
+      current, signal: life.signal,
+      stop: () => {
+        guardChecks.delete(current);
+        checks.delete(current);
+        if (!checks.size && this.enrollmentChecks.get(catalogId) === checks) this.enrollmentChecks.delete(catalogId);
+        life.abort();
+      },
+      finishOpen: (uncertain, id) => {
+        if (!hold || enrollment.retired) return;
+        if (!uncertain) return release();
+        // A listing hides starting browsers. Without an id there is no way
+        // to prove this particular create is gone during the current run.
+        hold.pending = false;
+        hold.id = id;
+        hold.unknown = !id;
+      },
+    };
+    guardChecks.add(current);
+    checks.add(current);
+    return enrollment;
+  }
+
+  private logEnrollmentCleanupFailure(site: string) {
+    if (!isInstanceDeleted(this.inst)) this.inst.append('server', 'browsers', { run: this.run, error: `the browser on ${site} could not finish closing after a guard change` });
+  }
+
+  private checkRetirement(site: string) {
+    if (site === PRINT) return;
+    const ids = journalIndex().guarded.get(`${this.inst.id} ${site}`);
+    if (!ids) return;
+    const current = this.bySite.get(site)?.id;
+    if (!current || ids.size !== 1 || !ids.has(current)) {
+      throw new HttpError(409, `the previous guarded browser on ${site} is still closing; wait for recovery and check current website state before retrying`);
+    }
+  }
+
+  private makeGuard(site: string, catalogId: string, b: Open, mode: GuardMode, opened: CatalogWebsite, writeEpoch?: string, loginGen?: string): Guarded {
+    const email = b.rec.email, workspace = treeView().series[this.inst.seriesId]?.workspace;
+    let grantView: ReturnType<typeof grantsView> | undefined, granted = false;
+    let policyInputs: readonly unknown[] = [], policyMatches = false;
+    const readonlyHosts = (w: CatalogWebsite) => (w.readOnlyHosts ?? []).join(',');
+    const current = () => {
+      if (this.ended || this.bySite.get(site) !== b || this.inst.doc.status !== 'open' || this.inst.closing || this.inst.hole
+        || (b.lease && (leases.get(b.lease.key) !== b.lease || b.lease.closing))) return false;
+      try {
+        if (!b.enrollment?.current()) return false;
+        const cur = use(this.inst, this.run, `web:${site}`);
+        const w = getCatalogSite(catalogId);
+        if (cur.email !== email || cur.login.id !== `web:${site}` || cur.login.expired || loginSiteId(cur.login) !== catalogId || loginGeneration(cur.login) !== loginGen
+          || !workspace || !w || w.status !== 'active' || loginEpoch(email, site, catalogId, cur.login, w) !== writeEpoch) return false;
+        const grants = grantsView();
+        if (grantView !== grants) {
+          granted = Object.values(grants).some(g => g.kind !== 'service' && g.state === 'approved' && g.person === email
+            && g.site === site && g.workspace === workspace && grantMatchesLogin(g, cur.login));
+          grantView = grants;
+        }
+        if (!granted) return false;
+        if (w.via) {
+          const p = asPerson(email);
+          if (!b.via || !p || !can(p, 'vpn') || !vpnDefinitions()[w.via] || !hasActiveVpnTunnel(email, w.via, b.via.token)) return false;
+        }
+        const inputs = [w, hostPacksView(), letIn(), disallowedView(), readView('connections.json', {}), ceilingRev()];
+        if (inputs.some((v, i) => v !== policyInputs[i])) {
+          const host = new URL(w.url).hostname;
+          policyMatches = !isHostDisallowed(host) && !matchesAnyHost(except(), host)
+            && w.writeback === opened.writeback && readonlyHosts(w) === readonlyHosts(opened)
+            && allowedHosts(w).join(',') === b.allowed.join(',') && internalHosts(w).join(',') === b.internal.join(',')
+            && policyRevision(w.packs ?? []) === b.policyRev;
+          policyInputs = inputs;
+        }
+        return policyMatches;
+      } catch { return false; }
+    };
+    return { mode, current, ready: false, agent: new AbortController(), audit: new AbortController() };
+  }
+
+  private logGuardCleanupFailure(site: string) {
+    if (isInstanceDeleted(this.inst)) return;
+    this.inst.append('server', 'browsers', { run: this.run, error: `the guarded browser on ${site} could not finish closing; recovery will retry` });
+  }
+
+  private fenceAgent(guard: Guarded) {
+    guard.agent.abort();
+    const stop = guard.stop;
+    guard.stop = undefined;
+    stop?.();
+  }
+
+  private stopGuard(b: Open) {
+    b.enrollment?.stop();
+    const guard = b.guard;
+    if (!guard) return;
+    guard.unmonitor?.();
+    guard.audit.abort();
+    this.fenceAgent(guard);
+    if (guard.manual) {
+      clearInterval(guard.manual.timer);
+      guard.manual.life.abort();
+      guard.manual.conn.destroy();
+    }
+  }
+
+  private mustAllowAgent(site: string, b?: Open) {
+    if (b?.enrollment && !b.enrollment.current()) throw new HttpError(409, `browser guard access changed on ${site}`);
+    if (b?.guard?.manual) throw new HttpError(409, `${site} is in the owner's manual control; wait for that browser to close, then check the website's state before retrying`);
+    if (b?.guard && (b.guard.agent.signal.aborted || !b.guard.current())) {
+      if (!this.ended && this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
+      throw new HttpError(409, `agent access to the guarded browser on ${site} ended`);
+    }
+  }
+
   // The login a browser on a website may use now, and the run's browser there if open: checked at every call and new connection,
   // and as its lending changes. One its runner must sign in to again is logged, so the instance carries on once they do.
   async lent(site: string, quiet = false) {
     try {
       if (this.ended) throw new HttpError(409, 'run stopped');
+      this.checkRetirement(site);
       // A try's stand-in instance (cli.ts) is in no workspace: any approved grant of its runner's does.
-      const { email, login } = use(this.inst, this.run, `web:${site}`), had = this.bySite.get(site), ws = tree().series[this.inst.seriesId]?.workspace;
+      const { email, login } = use(this.inst, this.run, `web:${site}`), had = this.bySite.get(site), ws = treeView().series[this.inst.seriesId]?.workspace;
+      if (!quiet) this.mustAllowAgent(site, had);
       if (!approved(site, email, ws, login)) throw Object.assign(new HttpError(403, unapproved(email, site, ws, login)), { refused: true });
       if (login.expired) throw Object.assign(new HttpError(409, `${email}'s login to ${site} has expired: they sign in to it again on the Logins page${resumeCopy(this.inst, this.run)}`), { login: login.id, since: loginGeneration(login) ?? '' });
       const catalogId = loginSiteId(login);
+      this.checkCatalog(catalogId);
       const w = getCatalogSite(catalogId);
       if (!w) throw Object.assign(new HttpError(403, `${catalogId} is not configured in this deployment; this run goes on without it`), { refused: true });
       if (w.status !== 'active') throw Object.assign(new HttpError(403, `${catalogId} is archived; this run goes on without it`), { refused: true });
@@ -4186,8 +4553,18 @@ export class Browsers {
       const via = await vpnVia(email, w), current = use(this.inst, this.run, `web:${site}`), latestCatalogId = loginSiteId(current.login), latest = getCatalogSite(latestCatalogId);
       if (this.ended || current.email !== email || current.login.expired || !latest || latest.status !== 'active' || sessionEpoch(email, site, latestCatalogId, current.login, latest) !== epoch) throw new HttpError(409, `this run's login to ${site} changed while connecting`);
       if (this.bySite.get(site) !== had) return this.lent(site, quiet);
-      if (!approved(site, email, tree().series[this.inst.seriesId]?.workspace, current.login)) throw Object.assign(new HttpError(403, `${email}'s grant to use ${site} was revoked; this run goes on without it`), { refused: true });
+      if (!approved(site, email, treeView().series[this.inst.seriesId]?.workspace, current.login)) throw Object.assign(new HttpError(403, `${email}'s grant to use ${site} was revoked; this run goes on without it`), { refused: true });
       if (isHostDisallowed(new URL(latest.url).hostname)) throw Object.assign(new HttpError(403, `${site} is blocked by deployment policy; this run goes on without it`), { refused: true });
+      this.checkRetirement(site);
+      this.checkCatalog(latestCatalogId);
+      if (!quiet) this.mustAllowAgent(site, had);
+      const mode = this.modeFor(email, latestCatalogId);
+      if (had && (had.guard?.mode !== mode || (had.guard && !had.guard.current()))) {
+        await this.close(site);
+        if (quiet) return { email, login: current.login, catalogId: latestCatalogId, website: latest, had: undefined, via, mode };
+        return this.lent(site, quiet);
+      }
+      if (this.guardedCatalogs.has(latestCatalogId) && !mode) throw new HttpError(409, `guard protection for ${latestCatalogId} is no longer available in this run`);
       if (had) {
         const nowAllowed = new Set(allowedHosts(latest));
         if (had.via?.token !== via?.token || had.via?.url !== via?.url || had.internal.join(',') !== internalHosts(latest).join(',') || had.allowed.some(h => !nowAllowed.has(h)) || had.policyRev !== policyRevision(latest.packs ?? [])) {
@@ -4196,7 +4573,7 @@ export class Browsers {
           return this.lent(site, quiet);
         }
       }
-      return { email, login, catalogId: latestCatalogId, website: latest, had, via };
+      return { email, login: current.login, catalogId: latestCatalogId, website: latest, had, via, mode };
     } catch (e) {
       if (!quiet) {
         const { login, since, refused } = e as { login?: string; since?: string; refused?: true };
@@ -4214,12 +4591,17 @@ export class Browsers {
       if (this.ended) return undefined;
       lender(this.inst, this.run);
       let lent;
-      try { lent = site === PRINT ? { email: '', login: undefined, catalogId: PRINT, website: undefined, had: this.bySite.get(site), via: undefined } : await this.lent(site); }
+      try { lent = site === PRINT ? { email: '', login: undefined, catalogId: PRINT, website: undefined, had: this.bySite.get(site), via: undefined, mode: undefined } : await this.lent(site); }
       catch (e) { if (this.ended) return undefined; throw e; }
-      const { email, login, catalogId, website: w, had, via } = lent;
-      if (this.ended) return undefined;
-      if (had) return had.id;
+      const { email, login, catalogId, website: w, had, via, mode } = lent;
+      if (this.ended || conn?.destroyed) return undefined;
+      this.checkRetirement(site);
+      if (this.bySite.get(site) !== had || (w && this.modeFor(email, catalogId) !== mode)) continue;
+      this.mustAllowAgent(site, had);
+      if (had && (!had.guard || had.guard.ready)) return had.id;
       if (this.opening.has(site)) return this.opening.get(site);
+      // Re-read enrollment after an async service probe, before sending a create.
+      if (w && !browserCeilingVerified) { await ensureCeilingVerified(); continue; }
       const writeback = !!w?.writeback, key = `${email} ${site}`, other = writeback ? leases.get(key) : undefined;
       if (other) {
         if (this.ended || conn?.destroyed) return undefined;
@@ -4231,7 +4613,14 @@ export class Browsers {
       const internal = w ? internalHosts(w) : [], allowed = w ? allowedHosts(w) : [], pRev = policyRevision(w?.packs ?? []);
       const openedDisallow = w ? Object.freeze([...disallowedView()]) : [];
       const openedHardExcept = w ? except() : [];
-      const rawState = w ? JSON.parse(secret(email, login!.id)) : undefined;
+      let rawState: unknown;
+      if (w) {
+        try { rawState = JSON.parse(secret(email, login!.id)); }
+        catch (e) {
+          if (!mode) throw e;
+          throw new HttpError(409, `could not read the saved login for ${site}; sign in again on the Logins page`);
+        }
+      }
       const state = w ? trimBrowserState(rawState, allowed, openedHardExcept, openedDisallow) : undefined;
       const loadedEmptyUnderPolicy = Boolean(w && hasUsableBrowserState(rawState) && !hasUsableBrowserState(state));
       const reuseEpoch = w ? sessionEpoch(email, site, catalogId, login, w) : undefined;
@@ -4241,7 +4630,7 @@ export class Browsers {
         if (loginEpoch(email, site, catalogId) !== writeEpoch) return false;
         try {
           const cur = use(this.inst, this.run, `web:${site}`);
-          return cur.email === email && !cur.login.expired && approved(site, email, tree().series[this.inst.seriesId]?.workspace, cur.login);
+          return cur.email === email && !cur.login.expired && approved(site, email, treeView().series[this.inst.seriesId]?.workspace, cur.login);
         } catch (e) {
           if (e instanceof HttpError) return false;
           throw e;
@@ -4252,10 +4641,15 @@ export class Browsers {
         lease = tryTakeLease(key, this, () => this.nudge(site, lease!));
         if (!lease) { releaseSignInRef?.(); continue; }
       }
-      const generation = w?.generation ?? 0;
-      const opening = w ? openSession(catalogId, w, 7200, state, via, this.run > 0) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined }));
-      let registered = false;
-      const ready = opening.then(async ({ id, shots: shotsPath, cdpLog }) => {
+      const generation = w?.generation ?? 0, loginGen = loginGeneration(login);
+      const enrollment = w && this.run > 0 && this.inst.id !== 'try' ? this.monitorEnrollment(site, email, catalogId, mode) : undefined;
+      const opening = w ? openSession(catalogId, w, 7200, state, via, this.run > 0, mode) : printer().then(id => ({ id, shots: undefined, seal: undefined, cdpLog: undefined, guard: undefined }));
+      let registered = false, uncertainCreate = false, createdId: string | undefined;
+      const ready = opening.then(async ({ id, shots: shotsPath, cdpLog, guard: echoed }) => {
+        createdId = typeof id === 'string' && SAFE_OPEN_ID_RE.test(id) ? id : undefined;
+        if (mode && (!createdId || !echoed || typeof echoed !== 'object' || !('v' in echoed) || echoed.v !== 1 || !('mode' in echoed) || echoed.mode !== mode)) {
+          throw new HttpError(502, 'browser service did not confirm the requested guard');
+        }
         const n = (this.opens.get(site) ?? 0) + 1;
         const suffix = n > 1 ? ` ${n}` : '';
         const file = `browser/run ${this.run} ${site}${suffix}.jsonl`;
@@ -4267,12 +4661,46 @@ export class Browsers {
           ...(openedDisallow.length && { disallow: [...openedDisallow] }),
           ...(openedHardExcept.length && { hardExcept: openedHardExcept }),
           ...(loadedEmptyUnderPolicy && { loadedEmptyUnderPolicy: true }),
+          ...(mode && { guard: mode, siteId: catalogId, loginGeneration: loginGen }),
         };
-        const b: Open = { id, rec, hasShots, lease, epoch: reuseEpoch, source, conns: 0, via, internal, allowed, policyRev: pRev, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 }, releaseSignInRef };
+        const b: Open = { id, rec, hasShots, lease, enrollment, epoch: reuseEpoch, source, conns: 0, via, internal, allowed, policyRev: pRev, shotSeq: 0, logCursor: 0, cdpCursor: 0, shotState: { published: [], droppedShots: 0 }, releaseSignInRef };
+        if (mode && w) b.guard = this.makeGuard(site, catalogId, b, mode, w, writeEpoch, loginGen);
+        setJournal({ ...journal(), [id]: rec });
         this.opens.set(site, n);
         this.bySite.set(site, b);
         registered = true;
-        setJournal({ ...journal(), [id]: rec });
+        if (!this.ended && enrollment && !enrollment.current()) {
+          await enrollment.retired;
+          throw new HttpError(409, `browser guard access changed while opening ${site}`);
+        }
+        const guard = b.guard;
+        if (guard) {
+          try {
+            if (!guard.current()) throw new HttpError(409, 'website access changed while opening its guarded browser');
+            const check = () => {
+              if (guard.current() && (!guard.manual || guard.manual.current())) return true;
+              if (!this.ended && this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
+              return false;
+            };
+            guardChecks.add(check);
+            guard.unmonitor = () => { guardChecks.delete(check); };
+            try {
+              guard.stop = startGuard({ sessionId: id, inst: this.inst, run: this.run, site, catalogId, owner: email, mode: guard.mode,
+                decide: this.decide, current: () => !guard.manual && !guard.agent.signal.aborted && check(),
+                onFault: () => { if (!guard.manual && !guard.agent.signal.aborted) this.evictGone(site, id); } });
+              if (guard.agent.signal.aborted) this.fenceAgent(guard);
+            } catch { throw new HttpError(502, 'could not start the browser guard'); }
+            let started;
+            try { started = await browserJson('POST', `/sessions/${id}/guard/start`, {}, 35_000, guard.agent.signal); }
+            catch { throw new HttpError(502, 'browser service did not start the guarded session'); }
+            if (started?.started !== true || !guard.current()) throw new HttpError(502, 'guarded session did not start with current access');
+            guard.ready = true;
+          } catch (e) {
+            if (this.bySite.get(site) === b) await this.close(site).catch(() => this.logGuardCleanupFailure(site));
+            if (this.ended) return undefined;
+            throw e instanceof HttpError ? e : new HttpError(502, 'could not start the guarded browser');
+          }
+        }
         if (w && !this.cutted && !this.ended) {
           b.shotPoll = setInterval(() => { void this.drain(b).catch(() => {}); }, 15_000);
           b.shotPoll.unref?.();
@@ -4293,11 +4721,35 @@ export class Browsers {
         }
         this.idle(site, b);
         return id;
-      }).catch(e => {
-        if (!registered) releaseSignInRef?.();
+      }).catch(async e => {
+        if (!registered) {
+          if (mode || enrollment?.signal.aborted) {
+            if (createdId) {
+              try { await close(createdId); }
+              catch (err) {
+                if (!sessionGone(err)) {
+                  abandonedCreates.add(createdId);
+                  uncertainCreate = true;
+                  scheduleReapRetry?.();
+                }
+              } finally { liveSessions.delete(createdId); }
+            } else if (!(e instanceof HttpError && e.upstreamStatus === 404)) {
+              // A v5 refusal precedes navigation, which needs a separate start
+              // call. Still reap in case a proxy lost the service's response.
+              const status = e instanceof HttpError ? e.upstreamStatus : undefined;
+              uncertainCreate = !mode || (status !== 400 && status !== 503);
+              scheduleReapRetry?.();
+            }
+          }
+          releaseSignInRef?.();
+        }
         if (lease && !lease.closing) lease.release();
         throw e;
-      }).finally(() => this.opening.delete(site));
+      }).finally(() => {
+        this.opening.delete(site);
+        enrollment?.finishOpen(uncertainCreate, createdId);
+        if (!registered || this.ended) enrollment?.stop();
+      });
       this.opening.set(site, ready);
       return ready;
     }
@@ -4312,7 +4764,9 @@ export class Browsers {
     const id = typeof idOrConn === 'string' ? idOrConn : undefined;
     const conn = typeof idOrConn === 'string' ? maybeConn! : idOrConn;
     const b = this.bySite.get(site);
-    if (!b || (id !== undefined && b.id !== id)) return false;
+    if (!b || (id !== undefined && b.id !== id) || (b.enrollment && !b.enrollment.current())) return false;
+    this.mustAllowAgent(site, b);
+    if (b.guard && !b.guard.ready) return false;
     b.used = true;
     b.conns++;
     this.conns.set(conn, site);
@@ -4342,6 +4796,7 @@ export class Browsers {
     this.state = 'cut';
     this.life.abort();
     for (const b of this.bySite.values()) {
+      this.stopGuard(b);
       clearTimeout(b.idle);
       b.idle = undefined;
       clearInterval(b.shotPoll);
@@ -4353,7 +4808,7 @@ export class Browsers {
   private idle(site: string, b: Open) {
     clearTimeout(b.idle);
     b.idle = undefined;
-    if (this.ended || b.conns > 0) return;
+    if (this.ended || b.conns > 0 || b.guard?.manual) return;
     if (!b.rec.writeback && site !== PRINT) return;
     const wait = site === PRINT || (b.used && b.lease && b.lease.waiters > 0) ? 0 : IDLE_MS;
     b.idle = setTimeout(() => this.close(site).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: e.message })), wait).unref();
@@ -4364,7 +4819,7 @@ export class Browsers {
     if (lease.closing) return true;
     if (this.ended) return false;
     const b = this.bySite.get(site);
-    if (!b || b.conns > 0 || !b.used) return false;
+    if (!b || b.conns > 0 || !b.used || b.guard?.manual) return false;
     clearTimeout(b.idle);
     b.idle = undefined;
     void this.close(site).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: e.message }));
@@ -4373,7 +4828,9 @@ export class Browsers {
 
   async closeUnlent() {
     await Promise.all([...this.bySite.keys()].filter(site => site !== PRINT).map(async site => {
-      try { await this.lent(site, true); } catch { await this.close(site); }
+      const guard = this.bySite.get(site)?.guard;
+      if (guard) { if (!guard.current() || (guard.manual && !guard.manual.current())) await this.close(site); }
+      else try { await this.lent(site, true); } catch { await this.close(site); }
     }));
   }
 
@@ -4384,27 +4841,77 @@ export class Browsers {
 
   // The run's open browsers on websites, which whoever sees its instance may watch, by website, with their sessions.
   watchable(): Map<string, string> {
-    return new Map([...this.bySite].filter(([site]) => site !== PRINT).map(([site, b]) => [site, b.id]));
+    return new Map([...this.bySite].filter(([site, b]) => site !== PRINT && (!b.guard || b.guard.ready)).map(([site, b]) => [site, b.id]));
+  }
+
+  view(site: string, sid?: string | null): { id: string; guarded: boolean } | undefined {
+    const b = this.bySite.get(site);
+    if (this.ended || site === PRINT || !b || (sid != null && b.id !== sid) || (b.enrollment && !b.enrollment.current()) || (b.guard && (!b.guard.ready || !b.guard.current()))) return;
+    return { id: b.id, guarded: !!b.guard };
+  }
+
+  guardedViews() {
+    return Object.fromEntries([...this.bySite].flatMap(([site, b]) => b.guard?.ready ? [[site, { mode: b.guard.mode, manual: !!b.guard.manual }]] : []));
   }
 
   // Those of them in `email`'s login, which they may take control of from the page.
   yours(email: string): string[] {
-    return [...this.bySite].filter(([, b]) => b.rec.email === email).map(([site]) => site);
+    return [...this.bySite].filter(([, b]) => b.rec.email === email && (!b.guard || b.guard.ready)).map(([site]) => site);
   }
 
   // Its person taking control of the run's browser on `site` over `conn`, which holds it open as the agent's connections do: logged
   // as theirs.
   drive(site: string, email: string, conn: Duplex): string {
-    if (!this.yours(email).includes(site)) throw new HttpError(404, `no browser of this run on ${site} in your login`);
     const b = this.bySite.get(site);
-    if (!b || !this.connected(site, b.id, conn)) throw new HttpError(404, `no browser of this run on ${site} in your login`);
+    if (!b || b.rec.email !== email || b.guard || !this.connected(site, b.id, conn)) throw new HttpError(404, `no browser of this run on ${site} in your login`);
     this.inst.append(email, 'browser', { run: this.run, site, action: 'drive' });
     return b.id;
+  }
+
+  // Reserve the exact page before dialing its drive socket. Only the browser service can turn off its guard, on a successful upgrade.
+  beginManual(site: string, email: string, sid: string, conn: Duplex, may: () => boolean, notify: () => void) {
+    const b = this.bySite.get(site), guard = b?.guard;
+    if (!b || !guard?.ready || guard.manual || b.id !== sid || b.rec.email !== email || conn.destroyed || !guard.current() || !may()) {
+      throw new HttpError(404, `no guarded browser of this run on ${site} available for manual control in your login`);
+    }
+    // A driver could sign in to a different account. Never write back this session's state,
+    // even across restart or if the upgrade succeeded remotely but RF never got its answer.
+    if (!updateJournal(sid, { manual: true })) throw new HttpError(409, 'no journal for the guarded browser');
+    b.rec.manual = true;
+    const deadline = performance.now() + 10_000;
+    const current = () => {
+      try { return !conn.destroyed && (manual.active || performance.now() < deadline) && may(); }
+      catch { return false; }
+    };
+    const retire = () => {
+      if (!this.ended && this.bySite.get(site) === b) void this.close(site).catch(() => this.logGuardCleanupFailure(site));
+    };
+    const timer = setInterval(() => { if (!guard.current() || !current()) retire(); }, 1_000).unref();
+    const manual: ManualDrive = { conn, active: false, current, life: new AbortController(), timer };
+    guard.manual = manual;
+    conn.once('close', retire);
+    clearTimeout(b.idle);
+    this.fenceAgent(guard);
+    for (const [agent, on] of this.conns) if (on === site) agent.destroy();
+    changes.emit('change', this.inst.id);
+    return {
+      signal: manual.life.signal,
+      onStatus: (status: number) => {
+        if (status !== 101) return; // pass the refusal through; the disconnect then retires this session
+        if (!guard.current() || !current()) return retire();
+        manual.active = true;
+        this.inst.append(email, 'browser', { run: this.run, site, sessionId: sid, action: 'manual-drive',
+          text: `The owner took manual control of the browser on ${site}. Agent browser input is paused until it closes.` }, { sync: true });
+        notify();
+      },
+    };
   }
 
   // The agent found the website signed out: the runner's login is marked expired, and logged so, for them to sign in again, which
   // wakes the instance, and its browser closes.
   async expire(site: string): Promise<string> {
+    this.checkRetirement(site);
+    this.mustAllowAgent(site, this.bySite.get(site));
     const { email, login } = use(this.inst, this.run, `web:${site}`);
     saveLogin(email, { ...login, expired: true });
     this.logExpired(login.id, loginGeneration(login) ?? '', site, email);
@@ -4419,29 +4926,34 @@ export class Browsers {
   // A file in the machine of the run's browser on `site`, such as a download where Playwright says it is, streamed, and logged as a
   // call to the website, as a refusal is.
   async download(site: string, path: string, res: ServerResponse) {
-    let status = 200, bytes = 0, refused: string | undefined;
+    let status = 200, bytes = 0;
     try {
       const { had } = await this.lent(site);
-      if (!had) throw new HttpError(409, `no browser on ${site} in this run: connect to it at $RF_BROWSERS/${site} first`);
+      if (!had || (had.guard && !had.guard.ready)) throw new HttpError(409, `no browser on ${site} in this run: connect to it at $RF_BROWSERS/${site} first`);
+      this.mustAllowAgent(site, had);
       let file: IncomingMessage;
       try {
-        file = await request('GET', files(had.id, path));
+        file = await request('GET', files(had.id, path), undefined, undefined, had.guard?.agent.signal ?? had.enrollment?.signal);
       } catch (e) {
         if (sessionGone(e) && (e.upstreamStatus === 410 || /no such session|session gone/i.test(e.message))) {
           this.evictGone(site, had.id);
         }
+        if (had.guard) throw new HttpError(502, 'guarded browser download failed');
         throw e;
       }
-      try { if (this.ended) throw new HttpError(409, 'run stopped'); lender(this.inst, this.run); } catch (e) { file.destroy(); throw e; }
+      try {
+        if (this.ended) throw new HttpError(409, 'run stopped');
+        this.mustAllowAgent(site, had);
+        lender(this.inst, this.run);
+      } catch (e) { file.destroy(); throw e; }
       file.on('data', c => (bytes += c.length));
       res.writeHead(200, { 'content-type': file.headers['content-type'] ?? 'application/octet-stream' });
       await pipeline(file, res);
     } catch (e) {
       status = (e as HttpError).status ?? 500;
-      if (status === 403) refused = (e as Error).message;
       throw e;
     } finally {
-      this.inst.append('agent', 'call', { run: this.run, name: site, method: 'GET', path: `/downloads/${path}`, status, bytes, ...(refused && { refused }) });
+      this.inst.append('agent', 'call', { run: this.run, name: site, method: 'GET', path: '/downloads', status, bytes });
     }
   }
 
@@ -4467,7 +4979,8 @@ export class Browsers {
   // Evict a session that the browser service reported gone (404/410) so polling stops and the next connection opens a fresh browser.
   // Run normal finalization so TTL-sealed audited sessions still salvage state and audit tail via /seal.
   evictGone(site: string, id: string, skipConn?: Duplex) {
-    if (this.ended || this.bySite.get(site)?.id !== id) return;
+    const b = this.bySite.get(site);
+    if (this.ended || b?.id !== id || (skipConn && b.guard?.manual)) return;
     void this.close(site, { skipConn }).catch(e => this.inst.append('server', 'browsers', { run: this.run, error: (e as Error).message }));
   }
 
@@ -4485,7 +4998,8 @@ export class Browsers {
     const state = { logCursor: b.logCursor, cdpCursor: b.cdpCursor, shotCursor: b.shotSeq, shotState: b.shotState };
     try {
       await drainV2Streams(b.id, { ...b.rec, hasShots: b.hasShots }, this.inst, state, {
-        abortIf: () => this.ended,
+        abortIf: () => this.ended || Boolean(b.guard && this.bySite.get(b.rec.site) !== b),
+        signal: b.guard?.audit.signal ?? b.enrollment?.signal,
       });
     } catch (e) {
       if (sessionGone(e)) this.evictGone(b.rec.site, b.id);
@@ -4530,17 +5044,21 @@ export class Browsers {
     const closing = Promise.allSettled(targets.map(async ([site, b]) => {
       const { id, rec, lease, source, idle, shotPoll } = b;
       this.bySite.delete(site);
+      this.stopGuard(b);
       clearTimeout(idle);
       clearInterval(shotPoll);
       if (lease) lease.closing = true;
       for (const [conn, on] of this.conns) if (on === site && conn !== opts?.skipConn) conn.destroy();
       try {
         await b.draining?.catch(() => {});
-        await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide, opts?.by ?? 'server');
+        await finalizeV2Session(id, journal()[id] ?? rec, this.inst, source, true, this.decide, { by: opts?.by, lease });
+      } catch (e) {
+        if (!b.guard) throw e;
+        throw new HttpError(502, `guarded browser on ${site} could not finish closing`);
       } finally {
         b.releaseSignInRef?.();
         liveSessions.delete(id);
-        const cur = journal()[id];
+        const cur = journalIndex().rows[id];
         if (lease) {
           if (needsWritebackHold(cur)) {
             lease.owner = 'restart';
@@ -4697,7 +5215,7 @@ export async function keepAlive(now?: Date) {
         if (ka.cancelled || !current()) return;
         const page = new URL(w.keepalive ?? w.url, w.url), home = new URL(w.url);
         if (isLogoutUrl(page.href)) {
-          console.error(`keeping ${email}'s login to ${site} alive: skipped sign-out URL ${redactAuditTarget(page.href)}`);
+          console.error(`keeping ${email}'s login to ${site} alive: skipped sign-out URL ${redactEvidenceTarget(page.href)}`);
           return;
         }
         if (!keepalivePageOk(page, w)) {
@@ -4825,13 +5343,13 @@ export async function keepAlive(now?: Date) {
         const emptyState = mergedResult != null && !hasUsableBrowserState(loadedUsable ? mergedResult.freshTrimmed : mergedResult.state, saveNowSec);
         const over = pageOver || emptyState;
         saveLogin(email, over ? { ...after, expired: true } : after, over ? undefined : JSON.stringify(mergedResult!.state));
-        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${at ? redactAuditTarget(at.origin + at.pathname) : redactAuditTarget(shown.url || '(empty)')}`);
+        if (over) console.log(`keeping ${email}'s login to ${site} alive: it expired, as ${shown.password ? 'a page asking for a password' : (isLogoutUrl(shown.url) || hitLogoutNav) ? 'a sign-out page' : emptyState ? 'an empty session' : 'a page elsewhere'} showed, at ${at && !hasCredentialEvidence(at.href) ? redactAuditTarget(at.origin + at.pathname) : redactEvidenceTarget(shown.url || '(empty)')}`);
       } catch (e) {
         if (ka?.policyAborted && current()) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
         } else if (!ka?.cancelled) {
           nextTurn.set(key, sweep + Math.min(KEEPALIVE_RETRY_MS, every));
-          console.error(`keeping ${email}'s login to ${site} alive: ${scrubFreeTextSecrets((e as Error)?.message ?? String(e))}`);
+          console.error(`keeping ${email}'s login to ${site} alive: ${redactEvidenceLabel((e as Error)?.message ?? String(e))}`);
         }
       } finally {
         queuedKeepAlives.delete(key);
@@ -4866,7 +5384,7 @@ export async function serveBrowsers(b: Browsers, base: string, [site, what, ...p
       const handle = l.slice(4), resolved = resolveLoginSite(by, handle);
       return resolved.site && resolved.site.status === 'active' && !isHostDisallowed(new URL(resolved.site.url).hostname) ? [handle, resolved.site] as const : null;
     }).filter((x): x is readonly [string, CatalogWebsite] => x !== null);
-    return void res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(`${BROWSERS}\n${mine.map(([s, w]) => `  ${s}  ${redactAuditTarget(w.url)}`).join('\n') || '  no website'}\n`);
+    return void res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(`${BROWSERS}\n${mine.map(([s, w]) => `  ${s}  ${redactEvidenceTarget(w.url)}`).join('\n') || '  no website'}\n`);
   }
   if (req.method === 'GET' && what === 'json' && path.join('/').replace(/\/$/, '') === 'version') {
     if (site !== PRINT) await b.lent(site);

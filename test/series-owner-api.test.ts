@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { stripTypeScriptTypes } from 'node:module';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { idp } from './idp.ts';
@@ -578,11 +578,13 @@ test('authority mutation persists epoch and revokes tokens synchronously before 
   assert.equal(done, true);
 });
 
-test('R9-2: closing an instance returns 409 while an unpublished audited browser session is pending, and succeeds once published', async () => {
+test('R9-2: Close still checks ownership and unpublished browser audit with deferred compaction', async () => {
   const sid = await series('PendingAuditClose', alice);
   const created = await (await ok('POST', `/api/series/${sid}/instances`, { label: 'pending-audit' }, alice)).json() as { id: string };
   const browsersPath = join(root, '.rf', 'browsers.json');
   const prev = existsSync(browsersPath) ? readFileSync(browsersPath, 'utf8') : undefined;
+  const cap = 'defer-close-compaction';
+  await ok('PUT', '/capabilities', { cap, add: [alice] });
   try {
     writeFileSync(browsersPath, JSON.stringify({
       'sess-open': { inst: created.id, run: 1, site: 'erp', email: alice, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'open' },
@@ -607,9 +609,17 @@ test('R9-2: closing an instance returns 409 while an unpublished audited browser
     writeFileSync(browsersPath, JSON.stringify({
       'sess-open': { inst: created.id, run: 1, site: 'erp', email: alice, since: '', writeback: false, file: 'browser/run 1 erp.jsonl', auditV2: true, phase: 'published' },
     }));
+    const dir = join(root, 'series', sid, 'content', 'pending-audit-renamed');
+    const init = spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+    assert.equal(init.status, 0, init.stderr?.toString());
+    const lock = join(dir, '.git', 'gc.pid');
+    writeFileSync(lock, `${process.pid} ${hostname()}`);
     const rPub = await request('POST', `/api/instances/${created.id}/close`, {}, alice);
     assert.equal(rPub.status, 200, await rPub.text());
+    assert.ok(existsSync(lock), 'Close did not try to compact the closed instance');
+    rmSync(lock);
   } finally {
+    await ok('PUT', '/capabilities', { cap, remove: [alice] });
     if (prev !== undefined) writeFileSync(browsersPath, prev);
     else rmSync(browsersPath, { force: true });
   }

@@ -10,7 +10,8 @@ import { createInstance, instance, keep, openFile, openStore, safeName } from '.
 import { commit, forget } from '../src/git.ts';
 import { addNote, notes } from '../src/messages.ts';
 import { messagesFile } from '../src/message-store.ts';
-import { act, initSystem } from '../src/system.ts';
+import { act, initSystem, saveTree } from '../src/system.ts';
+import { ownSeries } from './owner-fixture.ts';
 
 const alex = { email: 'alex', name: 'Alex' };
 
@@ -18,7 +19,7 @@ test('deleting during a close never restores the instance or writes a close over
   const tmp = mkdtempSync(join(tmpdir(), 'rf-'));
   openStore(tmp);
   const inst = createInstance('monthly', 'deleted', 'alex'), gate = Promise.withResolvers<void>();
-  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex);
+  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex, { deferCompaction: true });
   const forgotten = forget(inst.id);
   inst.markDeleted(alex.email, { cost: 0, runs: [] });
   const refused = assert.rejects(closing, /deleted/);
@@ -36,7 +37,7 @@ test('Close checks item files after the preceding run finishes stopping', async 
   const file = join(inst.dir, 'working', 'pack.csv');
   writeFileSync(file, 'approved output');
   inst.put(JSON.stringify({ ...inst.doc, items: [{ id: 'pack', name: 'Pack', kind: 'output', file: 'working/pack.csv' }] }), 1);
-  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex);
+  const last = commit(inst.id, alex, 'Last run', gate.promise), closing = inst.close(alex, { deferCompaction: true });
   const refused = assert.rejects(closing, { status: 409, message: 'pack: no file working/pack.csv' });
   rmSync(file);
   gate.resolve();
@@ -217,7 +218,7 @@ test("closing commits the folder in the runner's name, files and folders a run m
   chmodSync(locked, 0);
   chmodSync(shut, 0o200);
   writeFileSync(join(inst.dir, '.git'), 'not a repository\n');
-  await assert.rejects(inst.close(alex), /invalid gitfile format|git fast-import failed/);
+  await assert.rejects(inst.close(alex, { deferCompaction: true }), /self-contained instance Git object store/);
   assert.deepEqual([inst.doc.status, JSON.parse(readFileSync(join(inst.dir, 'screen.json'), 'utf8')).status, inst.log.at(-1)!.op], ['open', 'open', 'create']);
   rmSync(join(inst.dir, '.git'));
   await inst.close(alex);
@@ -339,6 +340,49 @@ test('a createInstance cut short leaves no instance behind, and openStore remove
   rmSync(tmp, { recursive: true, force: true });
 });
 
+test('deleting a one-off task clears repeat data durably, including at recovery, without touching a continuing series', t => {
+  const root = mkdtempSync(join(tmpdir(), 'rf-repeat-delete-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initSystem(root);
+  openStore(root);
+  const task = 'Task', cut = 'Interrupted task', monthly = 'Monthly';
+  saveTree({ workspaces: { w: { name: 'Work', owners: ['alex@example.test'], members: [] } }, series: {
+    task: { name: task, workspace: 'w', single: true }, cut: { name: cut, workspace: 'w', single: true }, monthly: { name: monthly, workspace: 'w' },
+  } });
+  for (const sid of ['task', 'cut', 'monthly']) ownSeries(sid, 'alex@example.test', []);
+  const single = createInstance('task', task, 'alex@example.test'), interrupted = createInstance('cut', cut, 'alex@example.test');
+  const period = createInstance('monthly', 'March', 'alex@example.test');
+  createInstance('monthly', 'April', 'alex@example.test');
+  function seed(dir: string) {
+    const files = ['repeats.json', 'repeats.json.tmp', 'repeat-history/old.json', 'repeat-history/old.json.tmp', 'repeat-attempts/claim'].map(name => join(dir, name));
+    for (const folder of ['repeat-history', 'repeat-attempts']) mkdirSync(join(dir, folder));
+    for (const file of files) writeFileSync(file, 'synthetic repeat record');
+    return files;
+  }
+  const liveFiles = seed(single.series()), cutFiles = seed(interrupted.series()), seriesFiles = seed(period.series());
+  for (const inst of [single, interrupted, period]) inst.markDeleted('alex@example.test', { cost: 0, runs: [] });
+  const fsync = fs.fsyncSync;
+  let repeatRemovalSynced = false;
+  const sync = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    fsync(fd);
+    if (fs.readlinkSync(`/proc/self/fd/${fd}`) === single.series() && liveFiles.every(file => !existsSync(file))) repeatRemovalSynced = true;
+  });
+  syncBuiltinESMExports();
+  try { single.clear(); }
+  finally { sync.mock.restore(); syncBuiltinESMExports(); }
+  period.clear();
+  assert.ok(liveFiles.every(file => !existsSync(file)), 'completed task deletion removes all repeat paths');
+  assert.ok(repeatRemovalSynced, 'task deletion syncs the series directory after removing its repeat data');
+  assert.throws(() => openStore(root, undefined, true), /repeats\.json: deleted task repeat data not cleared/);
+  assert.ok(cutFiles.every(file => existsSync(file)), 'read-only verification does not perform cleanup');
+  openStore(root);
+  assert.ok(instance(interrupted.id).hole);
+  assert.ok(cutFiles.every(file => !existsSync(file)), 'recovery finishes task deletion after a durable tombstone');
+  for (const file of seriesFiles) assert.equal(readFileSync(file, 'utf8'), 'synthetic repeat record');
+  assert.doesNotThrow(() => openStore(root, undefined, true));
+  openStore(root);
+});
+
 test('screen put distinguishes a missing rev from a stale rev without leaking the current rev', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'rf-rev-'));
   openStore(tmp);
@@ -373,12 +417,12 @@ test('close and abandon persist their terminal audit event before screen.json, r
       if (op === 'close') throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
       return origAppend(by, op, fields);
     }) as typeof failClose.append;
-    await assert.rejects(failClose.close(who), /ENOSPC/);
+    await assert.rejects(failClose.close(who, { deferCompaction: true }), /ENOSPC/);
     assert.equal(failClose.doc.status, 'open');
     assert.equal(JSON.parse(readFileSync(join(failClose.dir, 'screen.json'), 'utf8')).status, 'open');
     assert.equal(failClose.log.some(e => e.op === 'close'), false);
     failClose.append = origAppend;
-    await failClose.close(who);
+    await failClose.close(who, { deferCompaction: true });
     assert.equal(failClose.doc.status, 'closed');
     assert.equal(JSON.parse(readFileSync(join(failClose.dir, 'screen.json'), 'utf8')).status, 'closed');
 
@@ -395,12 +439,14 @@ test('close and abandon persist their terminal audit event before screen.json, r
       assert.equal(cutClose.log.at(-1)!.op, 'close');
       throw new Error('simulated crash before screen save');
     };
-    await assert.rejects(cutClose.close(who, true), /simulated crash before screen save/);
+    await assert.rejects(cutClose.close(who, { quiet: true, deferCompaction: true }), /simulated crash before screen save/);
     assert.equal(JSON.parse(readFileSync(join(cutClose.dir, 'screen.json'), 'utf8')).status, 'open');
 
     // First restart repairs screen.json; second restart runs with screen.json already terminal.
     openStore(tmp);
     assert.equal(instance(cutClose.id).doc.status, 'closed');
+    const close = instance(cutClose.id).log.find(e => e.op === 'close')!;
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: cutClose.dir, encoding: 'utf8' }).trim(), close.commit);
     assert.equal(JSON.parse(readFileSync(join(cutClose.dir, 'screen.json'), 'utf8')).status, 'closed');
     openStore(tmp);
 

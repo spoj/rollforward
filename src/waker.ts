@@ -7,22 +7,24 @@ import { agentsFile, closedBefore, createInstance, ensureSeriesContent, HttpErro
 import { pylib, startRun, type Run, type TurnEnd, type View } from './runner.ts';
 import type { JsonAgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { prepare, prune, type Snapshot } from './indexes.ts';
-import { act, canSee, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
+import { act, canSee, canWork, changes, deepFreeze, memo, readJson, readView, rfDir, treeView, type Tree, writeJson } from './system.ts';
 import { asPerson, can, usersView, type Me, type User } from './auth.ts';
-import { hasPendingBrowserAudit, pendingBrowserAuditInsts, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, type Browsers } from './browsers.ts';
+import { hasPendingBrowserAudit, isBrowserNotice, pendingBrowserAuditInsts, pendingGuardWarning, PRINT, purgeBrowserManifests, releasePendingBrowserAuditWaiters, waitForPendingBrowserAudits, type Browsers } from './browsers.ts';
 import { catalogSitesView, getCatalogSite } from './websites.ts';
 import { seriesSettings, type Authority, type SeriesSettings } from './series.ts';
 import { pushed, skills } from './skills.ts';
-import { AGENT, cleanupStaleGitFiles, commit, committed, forget, gitIdle, pauseRepacks } from './git.ts';
+import { AGENT, cleanupStaleGitFiles, commit, committed, forget, gitIdle, pauseRepacks, type Who } from './git.ts';
 import { authority, grantMatchesLogin, logins, loginSiteId, ownerOf, runnerAt, sameAuthority, type Login } from './logins.ts';
 import { confirm } from './entra.ts';
 import { grantsView, pruneGrants } from './grants.ts';
 import { abortCalls, connections, drainCalls, hasCalls, isHostDisallowed, loginOf, types } from './connections.ts';
 import { runKind, RunUsage, select } from './routing.ts';
 import { runWakeCheck } from './wake-check.ts';
+import { hasRepeatHistory, workerRepeats } from './repeat.ts';
 import { askWaitsOn, binds, conversation, isPerson, lastUpTo, logIndex, openNotes, SERIES_NOTE_CHARS, SERIES_NOTES_TAIL_CHARS, seriesNotesTail, type Note } from './messages.ts';
 import { appendMessage, messagesAt, notesDir, syncNotes, visibleInstanceFiles } from './message-store.ts';
-import { redactAuditTarget, scrubText } from './redact.ts';
+import { scrubText } from './redact.ts';
+import { redactEvidenceTarget } from './evidence-redaction.ts';
 
 // What runs when: one run at a time per instance, at most RF_MAX_RUNS at once, started by people's acts and by wakes.
 const LIMIT_MS = Number(process.env.RF_LIMIT_MIN ?? 120) * 60_000;
@@ -98,7 +100,7 @@ function beginMount(seriesId: string): () => void {
 
 function sees(i: Instance, t = treeView()) {
   const r = ownerOf(i), owner = asPerson(r.by);
-  return !!owner && !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace && canSee(owner, t.workspaces[t.series[i.seriesId].workspace]);
+  return !!owner && !!r.consent && r.consent.by === r.by && r.consent.workspace === r.workspace && canWork(owner, t.workspaces[t.series[i.seriesId].workspace]);
 }
 // A run's Pi stopped, and its copies of indexes gone.
 function end(token: string, run: Run | Promise<Run>) {
@@ -187,7 +189,8 @@ const due = (inst: Instance) => inst.doc.status === 'open' && !inst.closing && p
 
 // What a run is told of: people's acts, other instances' agents' notes, and the server's wakes, expired logins, uploads made items,
 // renames and a run cut or failed; not the server's bookkeeping, such as a run's start, its hosts and screenshots, which the log keeps.
-const told = (e: Entry) => isPerson(e) || !!e.note || ['wake', 'wake-check', 'expired', 'point', 'rename'].includes(e.op) || (e.op === 'done' && (!!e.aborted || !!e.error));
+const told = (e: Entry) => isPerson(e) || !!e.note || ['wake', 'wake-check', 'expired', 'point', 'rename'].includes(e.op)
+  || isBrowserNotice(e) || (e.op === 'done' && (!!e.aborted || !!e.error));
 
 // A series' conversation is its whole message book run through, which the sidebar and each summary ask for: made again only once a
 // message comes, or what it reads of an instance changes, its label, status, copy point or log, or the series' epoch moves on.
@@ -273,8 +276,12 @@ function tailPromptItems<T>(
   return { shown: picked, total: items.length, omitted: items.length - picked.length };
 }
 
-// Messages describe the captured lease, never a later-expanded series selection.
-export function message(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}, seriesOmitted = 0): string {
+export function message(...args: Parameters<typeof prepareMessage>): string {
+  return prepareMessage(...args)();
+}
+
+// Prepare the captured context now; resolve repeat approvals only at delivery, within that lease.
+function prepareMessage(inst: Instance, n: number, entries: Entry[], first = false, open: readonly Note[] = [], lease = (inst.log.find(e => e.op === 'run' && e.run === n)?.authority as Authority | undefined) ?? authority(inst), names: View['names'] = {}, seriesOmitted = 0): () => string {
   const t = treeView(), us = usersView(), who = (by: string) => `${us[by]?.name || by} <${by}>`, stOf = standingOf(inst);
   const by = lease.owner, ticked = lease.logins, set = [...wakesOf(inst.id), ...wakesOf(inst.seriesId)];
   const myLogins = logins(by), loginById = new Map(myLogins.map(l => [l.id, l]));
@@ -282,12 +289,15 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
   const delegated = (l: string) => {
     if (l.startsWith('web:')) {
       const site = getCatalogSite(loginById.get(l)?.site ?? l.slice(4));
-      if (site) return `${l} at ${redactAuditTarget(site.url)}`;
+      if (site) return `${l} at ${redactEvidenceTarget(site.url)}`;
     }
     return offers.has(l) ? `${l} (${offers.get(l)})` : l;
   };
-  // Outcomes recorded on closed instances before it, so context isn't lost on roll-forward (bounded on long series).
-  const allOutcomes = !first ? [] : closedBefore(inst).flatMap(i => i.outcomes().map(e => ({ i, e })));
+  // The label selects earlier periods; when the outcome was recorded determines what fits in the tail.
+  const periods = first ? instances(inst.seriesId) : [];
+  const otherOpen = periods.filter(i => i.id !== inst.id && i.doc.status === 'open' && !i.closing && !i.hole).map(i => i.label);
+  const allOutcomes = closedBefore(inst, periods).flatMap(i => i.outcomes().map(e => ({ i, e })))
+    .sort((a, b) => Date.parse(a.e.at) - Date.parse(b.e.at));
   const reachableSeries = allOutcomes.length ? new Set([inst.seriesId, ...reach(t, inst.seriesId)]) : undefined;
   const outcomesTail = tailPromptItems(allOutcomes, ({ i, e }) => {
     const see = e.see;
@@ -409,8 +419,10 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     : [];
   const skipped = entries.filter(e => e.op === 'wake' && e.skippedChecks && typeof e.skippedChecks === 'object')
     .map(e => e.skippedChecks as SkippedChecks);
-  return `Instance ${inst.label}, run ${n}.`
-    + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Approvals from an earlier authority epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
+  const intro = `Instance ${inst.label}, run ${n}.`
+    + (first ? ` Its series owner and captured execution person is ${who(by)}, who delegates ${ticked.map(delegated).join(', ') || 'no login'} to you. Authority epoch ${lease.epoch}. Approvals from an earlier epoch are history, not authorization for this owner.${lease.autonomous && owner && can(owner, 'wake-check') ? ' Your series owner has the wake-check capability.' : ''}${untickedApproved.length ? ` Unticked approved websites in this workspace: ${untickedApproved.join(', ')} (names only; ask them to tick what you need).` : ''}` : '')
+    + (first ? pendingGuardWarning(inst.id) : '');
+  const body = (otherOpen.length ? ` Other open periods at start: ${JSON.stringify(otherOpen)}.` : '')
     + (first && set.length ? ` Pending wakes: ${set.map(k => `${k.id}, ${k.target === inst.id ? 'waking this instance' : k.label ? `starting ${k.label}` : 'starting a new instance'} at ${k.at}${describeCadence(k)}${k.paused ? ' [paused]' : ''}, from ${k.from}${k.request ? ', a request' : ''}${k.text ? `, saying ${JSON.stringify(k.text)}` : ''}${k.check ? `, check ${k.check}${k.deadline ? ` with deadline ${k.deadline}` : ''}${k.maxStaleMin ? `, max-stale ${k.maxStaleMin}m` : ''}${k.backstopHours ? `, backstop ${k.backstopHours}h` : ''}${k.skipCount ? ` (${k.skipCount} skipped since ${k.skipSince})` : ''}` : ''}`).join('; ')}.` : '')
     + (outcomesTail.shown.length ? ` Outcomes on earlier instances${outcomesTail.omitted ? ` (latest ${outcomesTail.shown.length} of ${outcomesTail.total}; older in earlier instances' log.jsonl)` : ''}: ${outcomesTail.shown.join('; ')}.` : '')
     + (asksTail.shown.length ? ` Pending ${asksTail.total === 1 ? 'reply' : 'replies'}${asksTail.omitted ? ` (latest ${asksTail.shown.length} of ${asksTail.total}; older in log.jsonl)` : ''}: ${asksTail.shown.join('; ')}.` : '')
@@ -421,6 +433,14 @@ export function message(inst: Instance, n: number, entries: Entry[], first = fal
     + entries.filter(told).map(e => JSON.stringify({ ...e, ...(e.op === 'wake' && { gate: undefined }),
       ...(e.op === 'done' && { actual: undefined }), ...(stOf(e)?.word === 'note' && { note: true }),
       ...(e.files && { files: files(e) }) })).join('\n');
+  return () => {
+    const currentOwner = first && asPerson(by);
+    const repeats = currentOwner && can(currentOwner, 'repeat-approval')
+      ? ` Repeat approvals for this series (refresh with rf repeats before use): ${JSON.stringify(workerRepeats(inst, lease))}.` : '';
+    const history = currentOwner && hasRepeatHistory(inst.seriesId, lease)
+      ? ' Repeat history: an empty list does not revive older instructions. Rules may have changed, stopped, expired or become unavailable.' : '';
+    return intro + history + repeats + body;
+  };
 }
 
 // What a series' agent may read: the other series of its workspace, and those of each workspace whose managers let its workspace's
@@ -483,6 +503,17 @@ export function seriesView(seriesId: string, lease: Authority, cwdInst?: Instanc
     names, series: Object.fromEntries(series.map(id => [at(id), id])), env: Object.assign({}, ...connections().filter(c => lease.logins.some(o => o === loginOf(c).id || o.startsWith(`${loginOf(c).id}:`))).map(c => types[c.type].env?.(c, lease.logins))),
   };
 }
+
+// Not a wake, log entry or vote. Starting workers get the current list in the opening prompt instead.
+changes.on('repeats', (sid: string) => {
+  for (const a of activeInSeries(sid)) if (!a.stopped && a.run) {
+    a.run.steer('Series repeat approvals changed. Discard the earlier list and read rf repeats before acting. An empty list does not revive older instructions.')
+      .catch(err => !a.stopped && finishRun(a, true, String(err)));
+  }
+});
+
+// A retry can finish an older browser while a replacement worker is running. Warn whoever is working now, without starting a run.
+changes.on('browser-notice', (inst: Instance) => kick(inst, true));
 
 // A note on a series reaches every active run of it going at once.
 export function noted(seriesId: string) {
@@ -662,20 +693,20 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
   if (postState === 'retry') return begin(inst, startToken);
   if (postState === 'wait') { queuedWhyMap.set(instId, fullWhy()); waiting.add(inst); return; }
   const endMount = beginMount(series);
-  let a: Active, n: number, text: string, live: { id: string; dir: string }[];
+  let a: Active, n: number, opening: () => string, live: { id: string; dir: string }[];
   try {
     n = inst.log.filter(e => e.op === 'run').length + 1;
     const entries = inst.log.filter((e, idx) => !((e.op === 'corrected' || e.op === 'said') && e.seq !== idx + 1) && e.seq > seen && (e.by !== 'agent' || e.note)), left = seriesConversation(series).notes;
     const local = new Set(left.filter(e => e.anchor?.inst === instId).map(e => e.seq));
     const work = view(inst, lease);
     const tail = seriesNotesTail(left);
-    text = message(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, instId)], lease, work.names, tail.omitted);
+    opening = prepareMessage(inst, n, entries.filter(e => !local.has(e.seq)), true, [...tail.shown, ...openNotes(left, instId)], lease, work.names, tail.omitted);
     // Authority and carried code are captured before the process starts.
     // The versions live as its Pi starts, which it uses to its end.
     live = skills().map(s => ({ ...s, dir: realpathSync(s.dir) }));
     a = {
       inst, n, usage: new RunUsage(), runner: lease.owner, authority: lease, token: randomUUID(), view: work, workspace: lease.workspace,
-      sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map([[text, entries.at(-1)!.seq]]), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
+      sent: entries.at(-1)!.seq, noted: left.findLast(e => !e.anchor)?.seq ?? 0, seen, delivered: seen, texts: new Map(), done: false, cost: 0, estimated: false, hosts: new Map(), links: new Map(),
       process: processOf(inst), thread: pending(inst, seen)[0]?.thread as string | undefined,
     };
     a.live = () => !a.stopped && active.get(instId) === a;
@@ -697,7 +728,7 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     const queuedWhy = queuedWhyMap.get(instId) ?? 'immediate';
     queuedWhyMap.delete(instId);
     const kind = runKind(cause);
-    const selection = select({ stakes: treeView().series[inst.seriesId].stakes ?? 'standard', instance: instId,
+    const selection = select({ seriesId: inst.seriesId, instance: instId,
       run: n, kind, at: new Date().toISOString(), shared: key === 'shared' });
     const route = { ...selection, kind, seriesId: inst.seriesId, epoch: lease.epoch, instanceId: instId };
     const provenance = { cause: cause.seq, ...(cause.op === 'wake' && {
@@ -728,6 +759,9 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     }
     // Cut as it started (leases(), remove(), stop()).
     if (a.stopped) return;
+    // Resolve live repeat terms and bind the exact prompt without yielding before sending it.
+    const text = opening();
+    a.texts.set(text, a.sent);
     ({ settled } = await a.run.turn(text));
     if (a.stopped) return;
   } catch (err) {
@@ -1012,6 +1046,13 @@ export function queued(inst: Instance): { why: string; since: string } | undefin
   return { why, since: pending(inst, seenBefore(inst))[0]?.at ?? new Date().toISOString() };
 }
 
+// Each history keeps its Close policy, not the current owner's grant. The annotation is already on record;
+// unlike Close, there's no further decision to make when publishing the snapshot.
+function commitOutcome(inst: Instance, who: Who, message: string, cause: number) {
+  const guard = inst.terminalEvent?.deferCompaction === true ? { deferCompaction: true, allow() {} } : undefined;
+  return commit(inst.id, who, message, undefined, guard).catch(err => inst.append('server', 'commit', { cause, error: err.message }));
+}
+
 // An outcome annotation: a closed instance is never changed, but takes free-text outcome entries on itself or an item/ref,
 // optionally linking a sibling instance `see` (and `thread`), which records a `corrected` backlink. Each closed instance it
 // lands in is committed asynchronously; an open `see` commits on its next run.
@@ -1022,7 +1063,7 @@ export function recordOutcome(inst: Instance, by: string, o: { item?: string; re
   const who = by === 'agent' || by === 'server' ? AGENT : { name: usersView()[by]?.name ?? by, email: by };
   const summaryText = o.text.replace(/\s+/g, ' ').slice(0, 80);
   for (const [i, m, x] of [[inst, `Outcome: ${o.item ?? inst.label}: ${summaryText}${o.see ? `, see ${o.see.label}` : ''}`, e], [o.see, `Outcome on ${inst.label}${o.item ? ` ${o.item}` : ''}: ${summaryText}`, f]] as const)
-    if (i?.doc.status === 'closed') commit(i.id, who, m).catch(err => i.append('server', 'commit', { cause: x!.seq, error: err.message }));
+    if (i?.doc.status === 'closed') void commitOutcome(i, who, m, x!.seq);
   return e;
 }
 
@@ -1481,42 +1522,47 @@ export function cancelWake(id: string) {
   saveWakes(w);
 }
 
-// Every wake and request for these series and instances, as they close or are archived.
-export function cancelWakes(targets: string[], opts?: { preserveRollover?: boolean }) {
-  const w = wakes(), t = opts?.preserveRollover ? treeView() : undefined;
+// Every wake and request for these series and instances, as they are archived.
+export function cancelWakes(targets: string[]) {
+  const target = new Set(targets), w = wakes();
   let changed = false;
-  for (const [id, k] of Object.entries(w.pending)) {
-    if (!targets.includes(k.target)) continue;
-    if (opts?.preserveRollover && isRecurring(k) && k.rollover === true) {
-      const sid = t!.series[k.target] ? k.target : (() => { try { return instance(k.target).seriesId; } catch { return undefined; } })();
-      if (sid && t!.series[sid] && !t!.series[sid].single && !archived(t!, sid)) continue;
-    }
-    delete w.pending[id];
-    changed = true;
+  for (const [id, k] of Object.entries(w.pending)) if (target.has(k.target)) { delete w.pending[id]; changed = true; }
+  for (const [id, r] of Object.entries(w.requests)) {
+    if (target.has(r.series) || (r.target !== undefined && target.has(r.target))) { delete w.requests[id]; changed = true; }
   }
-  for (const [id, r] of Object.entries(w.requests)) if ([r.series, r.target].some(x => targets.includes(x!))) { delete w.requests[id]; changed = true; }
   if (changed) saveWakes(w);
 }
 
-// When an open instance is intentionally closed, mark its recurring wakes for rollover (on multi-instance series)
-// and remove one-off wakes and instance-targeted requests.
-export function onInstanceClosed(instId: string) {
-  const w = wakes(), t = treeView(), inst = instance(instId), s = t.series[inst.seriesId];
-  const allowRollover = Boolean(s && !s.single && !archived(t, inst.seriesId));
+export const canRollAtClose = (k: Wake) => isRecurring(k) && (!k.inst || k.inst === k.target);
+
+type Rollover = ReadonlySet<string> | 'preserve' | 'arm' | null;
+function rolloverOf(inst: Instance, t: Tree, historical: 'preserve' | 'arm'): Rollover {
+  if (t.series[inst.seriesId]?.single || archived(t, inst.seriesId)) return null;
+  const recorded = inst.terminalEvent?.rolloverWakes;
+  return Array.isArray(recorded) ? new Set(recorded) : historical;
+}
+
+// Read the recorded decision, not today's grants. Only present wakes can be armed; never recreate an ended or moved one.
+function settleClosedWakes(closed: ReadonlyMap<string, Rollover>) {
+  if (!closed.size) return;
+  const w = wakes();
   let changed = false;
   for (const [id, k] of Object.entries(w.pending)) {
-    if (k.target !== instId) continue;
-    if (allowRollover && isRecurring(k) && (!k.inst || k.inst === instId)) {
-      if (!k.rollover || k.immediate) { k.rollover = true; delete k.immediate; changed = true; }
-    } else {
-      delete w.pending[id];
-      changed = true;
-    }
+    const disposition = closed.get(k.target);
+    if (disposition === undefined) continue;
+    const keep = disposition === 'preserve' ? isRecurring(k) && k.rollover === true
+      : (disposition === 'arm' || disposition?.has(id)) && canRollAtClose(k);
+    if (!keep) { delete w.pending[id]; changed = true; }
+    else if (k.rollover !== true) { k.rollover = true; delete k.immediate; changed = true; }
   }
   for (const [id, r] of Object.entries(w.requests)) {
-    if (r.target === instId) { delete w.requests[id]; changed = true; }
+    if (r.target !== undefined && closed.has(r.target)) { delete w.requests[id]; changed = true; }
   }
   if (changed) saveWakes(w);
+}
+
+export function onInstanceClosed(instId: string) {
+  settleClosedWakes(new Map([[instId, rolloverOf(instance(instId), treeView(), 'arm')]]));
 }
 
 // Archiving cancels any pending logged OOM retry wake with a targeted quiet interrupt so restore never revives it
@@ -1896,10 +1942,10 @@ export function fire() {
         }
       }
       const setter = asPerson(wake.from);
-      if (wake.request && !wake.inst && wake.from.includes('@') && !(setter && canSee(setter, ws))) {
+      if (wake.request && !wake.inst && wake.from.includes('@') && !(setter && canWork(setter, ws))) {
         delete w.pending[id];
         changed = true;
-        console.log(`a wake ${wake.from} set went unfired, as they can no longer see ${ws.name}`);
+        console.log(`a wake ${wake.from} set went unfired, as they can ${setter && canSee(setter, ws) ? 'now only view' : 'no longer see'} ${ws.name}`);
         continue;
       }
       const s = seriesSettings(seriesDir(targetSeries)), owner = s.owner && asPerson(s.owner);
@@ -1925,7 +1971,7 @@ export function fire() {
       const from = src ? `${named(t, src.seriesId)}/${src.label}` : wake.from;
       const siblingWake = Boolean(wake.inst && known && known !== wake.inst && !isRollover);
       const authorized = !siblingWake && wake.request === false && !!s.consent && s.consent.by === s.owner && s.consent.workspace === wsId
-        && !!owner && canSee(owner, ws)
+        && !!owner && canWork(owner, ws)
         && (s.consent.autonomous || (!!wake.immediate && !wake.inst && wake.from === s.owner));
       if (!authorized) {
         advanceWake(w, id, wake, { clearDeadline: deadline, nowMs: Date.parse(now) });
@@ -2069,9 +2115,11 @@ export async function sweepIdleUngrouped(
       if (!isIdleUngroupedEligible(sid, inst, now, idleMs, allowedOwners, false, t, w)) continue;
       sweeping.add(inst.id);
       try {
+        const owner = asPerson(ownerOf(inst, t).by);
         await inst.close(AGENT, {
           quiet: true,
           skipFileCheck: true,
+          deferCompaction: !!owner && can(owner, 'defer-close-compaction'),
           allow: () => {
             if (hasPendingBrowserAudit(inst.id)) throw SKIP_SWEEP;
             if (!isIdleUngroupedEligible(sid, inst, Math.max(now, Date.now()), idleMs, allowedOwners, true)) throw SKIP_SWEEP;
@@ -2079,7 +2127,7 @@ export async function sweepIdleUngrouped(
         });
         const text = 'Closed automatically after 24h idle';
         const o = inst.append('server', 'outcome', { text });
-        await commit(inst.id, AGENT, `Outcome: ${text}`).catch(err => inst.append('server', 'commit', { cause: o.seq, error: err.message }));
+        await commitOutcome(inst, AGENT, `Outcome: ${text}`, o.seq);
         cancelWakes([inst.id]);
         changes.emit('change', inst.id);
         changes.emit('change', 'tree');
@@ -2111,17 +2159,19 @@ export type ReapWait = Promise<unknown> | {
 
 export function recover(after?: ReapWait) {
   // A deletion a restart cut is done: what's left of its folder goes.
-  const t = treeView();
-  for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => i.hole)) inst.clear();
-  // Prune pending wakes targeting already-closed instances, preserving intentionally closed rollover wakes.
-  const terminal = Object.keys(t.series).flatMap(id => instances(id).filter(i => !i.hole && i.doc.status === 'closed').map(i => i.id));
-  if (terminal.length) cancelWakes(terminal, { preserveRollover: true });
+  const t = treeView(), bySeries = instancesBySeries(), series = Object.keys(t.series), terminal = new Map<string, Rollover>();
+  for (const id of series) for (const inst of bySeries(id)) {
+    if (inst.hole) inst.clear();
+    else if (inst.doc.status === 'closed') terminal.set(inst.id, rolloverOf(inst, t, 'preserve'));
+  }
+  settleClosedWakes(terminal);
   const isHandle = Boolean(after && typeof after === 'object' && !('then' in after));
   const globalWait = (isHandle ? (after as { closed?: Promise<unknown> }).closed : after as Promise<unknown> | undefined)?.catch(() => {});
   const closedFor = isHandle ? (after as { closedFor?: (instId: string) => Promise<unknown> | undefined }).closedFor : undefined;
   const initialPending = isHandle ? (after as { pending?: ReadonlySet<string> }).pending : undefined;
   const pendingAudits = new Set<string>([...(initialPending ?? []), ...pendingBrowserAuditInsts()]);
-  for (const id of Object.keys(t.series)) for (const inst of instances(id).filter(i => !i.hole)) {
+  for (const id of series) for (const inst of bySeries(id)) {
+    if (inst.hole) continue;
     cleanupStaleGitFiles(inst.dir);
     if (inst.doc.status !== 'open') continue;
     const run = inst.log.findLast(e => e.op === 'run' || e.op === 'done');

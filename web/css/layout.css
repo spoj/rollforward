@@ -167,19 +167,17 @@ a { color: inherit; }
 .twisty { all: unset; flex: none; width: 20px; height: 20px; display: grid; place-items: center; border-radius: var(--r1); color: var(--ink-2); font-size: 15px; cursor: pointer; }
 button.twisty:hover { background: var(--rule); color: var(--ink); }
 .vl textarea { font: 12.5px/1.5 var(--mono); padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); resize: vertical; min-height: 4.5em; }
-.vl :is(input[type=email], input[type=password], input[type=datetime-local], select) { font: inherit; padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); background: var(--sheet); min-width: 0; max-width: 100%; }
+.vl :is(input[type=email], input[type=password], input[type=datetime-local], input[type=date], select) { font: inherit; padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); background: var(--sheet); min-width: 0; max-width: 100%; }
 .vl .row2 { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-#tier-error { color: var(--red); }
-#tier-error:empty { display: none; }
 .ut { border-collapse: collapse; font-size: 12.5px; width: 100%; }
 .ut td, .ut th { border-top: 1px solid var(--rule); padding: 6px 6px 6px 0; text-align: left; vertical-align: top; }
 .ut th { font-weight: 500; color: var(--ink-3); }
 .ut select { max-width: 100px; }
-/* A workspace's people: the name takes what the role and the two buttons, of one width, leave; past five, Show all. */
+/* A workspace's people: the name takes what the role and Remove, of one width, leave; past five, Show all. */
 .ut.people td:not(:first-child) { width: 1%; white-space: nowrap; }
 .ut.people.folded tr.more { display: none; }
 .pacts { display: inline-grid; grid-template-columns: 1fr 1fr; gap: 6px; width: max-content; }
-.pacts .btn { width: 100%; min-width: 9.2em; text-align: center; }
+.pacts :is(.btn, select) { width: 100%; min-width: 7em; max-width: none; text-align: center; }
 /* Merge or move: what, an arrow, and where, side by side, the arrow level with the fields however tall a theme makes them, and on
    a phone one over the other, the arrow turned down. */
 .mv { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 4px 10px; }
@@ -457,6 +455,8 @@ dialog::backdrop { background: var(--backdrop); }
 .dlg { width: min(400px, 92vw); padding: 18px 20px 16px; border-radius: var(--r2); box-shadow: var(--shadow-dialog); overflow-x: hidden; overflow-wrap: anywhere; }
 .dlg h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; word-break: normal; overflow-wrap: break-word; }
 .dlg p { margin: 0 0 12px; font-size: 13px; color: var(--ink-2); white-space: pre-wrap; }
+.dlg .close-impact { max-height: 48vh; overflow: auto; }
+.dlg .close-impact ul { margin: 0 0 12px; padding-inline-start: 24px; font-size: 13px; color: var(--ink-2); }
 .dlg input { width: 100%; font: inherit; padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); }
 .dlg .err { margin-top: 8px; font-size: 12.5px; color: var(--red); }
 .dlg .opt { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 13px; color: var(--ink-2); }
@@ -651,6 +651,7 @@ input[type=checkbox] { accent-color: var(--ink); }
 .conv { flex: 1 0 auto; padding: 10px 18px 0; display: flex; flex-direction: column; gap: 10px; overflow-wrap: anywhere; }
 .conv h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--ink-3); margin: 0; }
 .conv .compose { position: sticky; bottom: 0; z-index: 1; margin: auto -18px 0; padding: 8px 16px 12px; display: grid; gap: 6px; background: var(--sheet); border-top: 1px solid var(--rule); }
+#repeat-hint { font-size: 12px; color: var(--ink-3); overflow-wrap: anywhere; }
 .conv .compose .compose-on { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-3); }
 .conv .compose .conv-live { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-3); }
 .conv textarea { font: inherit; padding: 7px 9px; border: 1px solid var(--rule-2); border-radius: var(--r1); resize: vertical; width: 100%; }
@@ -712,6 +713,7 @@ a.up { display: block; color: var(--ink-3); font-weight: 400; margin-top: 0; mar
 .tab { border: 0; border-bottom: 2px solid transparent; background: none; padding: 8px 8px 9px; margin-bottom: -1px; font-family: inherit; font-size: 13px; font-weight: 500; color: var(--ink-3); cursor: pointer; white-space: nowrap; }
 .tab.sel { color: var(--ink); border-bottom-color: var(--ink); }
 .tab:hover, .log .lh .x:hover { color: var(--ink); }
+.log .lh-sub:has([data-act=repeats]) { flex-wrap: wrap; }
 .log .lh .seg { margin: 0; flex: none; background: var(--paper); }
 .log .lh .seg.view-seg { margin: 0; }
 .log .lh .seg button { padding: 3px 12px; font-size: 12.5px; font-weight: 500; white-space: nowrap; }

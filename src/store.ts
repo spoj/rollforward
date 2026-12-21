@@ -7,7 +7,7 @@ import { authorityTree, checkSeriesAuthority } from './authority-format.ts';
 import { appendMessage, deletedEntry, eventsFile, eventsMetaFile, installMessageBooks, instanceAnchor, instanceMessage, instanceProjection, jsonLines, messagesAt, notesDir, projectInstance, Projection, purgeMessages, unpurged, readBook, readEntries, readMessages, safeEntryJson, setMessageStoreReadOnly, startMessageStore, type Book, type TornTails } from './message-store.ts';
 import { commit, committed, pack, type Who } from './git.ts';
 import { seriesSettings } from './series.ts';
-import { answered } from './messages.ts';
+import { answered, logIndex } from './messages.ts';
 
 // Paths in the screen are /-separated on every system.
 const normalize = posix.normalize;
@@ -171,6 +171,7 @@ export function emptyTrash(trash: string) {
 export type Item = { id: string; name: string; kind: 'input' | 'step' | 'output'; file: string | null; from?: string[]; headline?: string; source?: string; destination?: string };
 export type Doc = { rev: number; status: 'open' | 'closed' | 'deleted'; items: Item[] };
 export type Entry = { seq: number; at: string; by: string; op: string; [k: string]: unknown };
+export type CloseEffects = { accepted: string[]; rolloverWakes: string[] };
 export type Outcome = { seq: number; at: string; by: string; run?: number; text: string; item?: string; ref?: string; see?: { inst: string; label: string; thread?: string } };
 
 export class HttpError extends Error {
@@ -239,6 +240,12 @@ const createFolders = ['upload', 'working'];
 function syncDirectory(path: string) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+export const repeatNames = { head: 'repeats.json', history: 'repeat-history', attempts: 'repeat-attempts' } as const;
+function taskRepeatFiles(dir: string) {
+  return [repeatNames.head, `${repeatNames.head}.tmp`, repeatNames.history, repeatNames.attempts]
+    .map(name => join(dir, name)).filter(path => lstatSync(path, { throwIfNoEntry: false }));
 }
 
 export function ensureSeriesContent(seriesId: string) {
@@ -467,6 +474,7 @@ export function openStore(dataRoot: string, beforeRepair?: () => void, readOnly 
         if (task) {
           if (existsSync(join(sdir, '.pylib'))) repairs.push(`${join(sdir, '.pylib')}: deleted task .pylib not cleared`);
           if (existsSync(notesDir(sdir))) repairs.push(`${notesDir(sdir)}: deleted task notes not cleared`);
+          for (const path of taskRepeatFiles(sdir)) repairs.push(`${path}: deleted task repeat data not cleared`);
         }
       } else {
         // Non-deleted instances tolerate both 'open' and 'closed' on disk (reader floor for future close-less cutover).
@@ -749,7 +757,7 @@ export function instancesBySeries(): (seriesId: string) => Instance[] {
 
 // The closed instances of its series before it, by label: the examples it rolls forward from.
 // Legacy abandoned instances are excluded from roll-forward examples.
-export const closedBefore = (inst: Instance) => instances(inst.seriesId).filter(i => i.doc.status === 'closed' && !i.isLegacyAbandoned() && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
+export const closedBefore = (inst: Instance, periods = instances(inst.seriesId)) => periods.filter(i => i.doc.status === 'closed' && !i.isLegacyAbandoned() && i.label.localeCompare(inst.label, 'en', { numeric: true }) < 0);
 
 // A workspace's, a series' or an instance's name is a folder's in a run's view, which holds 255 bytes: one over 200 is refused, leaving
 // room for a number freeName() adds.
@@ -912,6 +920,7 @@ export class Instance {
   private _acted = new Set<string>();
   private _news: Entry[] = [];
   private _activeEntry: Entry | undefined;
+  private _terminalEvent: Entry | undefined;
 
   constructor(id: string, dir: string, state?: { doc: Doc; log: Entry[] }) {
     this.id = id;
@@ -919,12 +928,9 @@ export class Instance {
     this.doc = state?.doc ?? readScreen(dir);
     this.projection = instanceProjection(this.series(), this.id, () => join(this.dir, 'log.jsonl'), state?.log);
     this.copiedSeq = this.log.findLast(e => e.op === 'duplicate')?.seq ?? 0;
-    if (this.hole) this.doc = { rev: this.doc.rev, status: 'deleted', items: [] };
-    else {
-      const terminal = this.log.findLast(e => e.seq > this.copiedSeq && (e.op === 'close' || e.op === 'abandon'));
-      if (terminal) this.doc = { ...this.doc, status: 'closed' };
-    }
     this.syncStats();
+    if (this.hole) this.doc = { rev: this.doc.rev, status: 'deleted', items: [] };
+    else if (this._terminalEvent) this.doc = { ...this.doc, status: 'closed' };
   }
 
   private applyStat(e: Entry) {
@@ -934,6 +940,9 @@ export class Instance {
     if (e.op === 'duplicate') {
       this._cost = 0;
       this._estimated = false;
+      this._terminalEvent = undefined;
+    } else if (e.op === 'close' || e.op === 'abandon') {
+      this._terminalEvent = e;
     } else if (e.op === 'done' || e.op === 'delete') {
       this._cost += (e.cost as number | undefined) ?? 0;
       if (e.estimated === true) this._estimated = true;
@@ -953,6 +962,7 @@ export class Instance {
       this._acted.clear();
       this._news.length = 0;
       this._activeEntry = undefined;
+      this._terminalEvent = undefined;
       this._askRev++;
       this._convRev++;
       this._outcomeRev++;
@@ -977,11 +987,9 @@ export class Instance {
     return this.log[0]?.op === 'delete';
   }
 
-  isLegacyAbandoned(): boolean {
-    if (this.hole) return false;
-    const terminal = this.log.findLast(e => e.seq > this.copiedSeq && (e.op === 'close' || e.op === 'abandon'));
-    return terminal?.op === 'abandon';
-  }
+  get terminalEvent(): Entry | undefined { this.syncStats(); return this._terminalEvent; }
+
+  isLegacyAbandoned(): boolean { return this.terminalEvent?.op === 'abandon'; }
 
   // Post-close free-text outcome annotations since the latest duplication, projecting legacy correction and abandon ops on read.
   outcomes(): Outcome[] {
@@ -1068,7 +1076,8 @@ export class Instance {
   // The agent's asks still waiting on people: those no one answered.
   asking(owner?: string): Entry[] {
     const from = this.copied;
-    return this.log.filter(e => e.seq > from && e.op === 'comment' && e.by === 'agent' && e.ask && !answered(this.log, e, this.log.length, owner));
+    const log = this.log;
+    return (logIndex(log).byOp.get('comment') ?? []).filter(e => e.seq > from && e.by === 'agent' && e.ask && !answered(log, e, log.length, owner));
   }
 
   // Closing freezes the instance (open -> closed), approving nothing: the asks still waiting are accepted as the agent said it did
@@ -1076,12 +1085,12 @@ export class Instance {
   // 'closed' only once the durable close event lands.
   async close(
     by: Who,
-    opts: boolean | { quiet?: boolean; skipFileCheck?: boolean; allow?: () => void } = false,
+    opts: boolean | { quiet?: boolean; skipFileCheck?: boolean; deferCompaction?: boolean; allow?: () => CloseEffects | void } = false,
   ) {
     const quiet = typeof opts === 'boolean' ? opts : !!opts.quiet;
-    const skipFileCheck = typeof opts === 'boolean' ? false : !!opts.skipFileCheck;
+    const skipFileCheck = typeof opts !== 'boolean' && opts.skipFileCheck;
+    const deferCompaction = typeof opts !== 'boolean' && opts.deferCompaction;
     const allow = typeof opts === 'boolean' ? undefined : opts.allow;
-    const accepted = this.asking(by.email).map(e => `c${e.seq}`);
     this.closing = true;
     try {
       await committed(this.id);
@@ -1094,17 +1103,22 @@ export class Instance {
           closeSync(fd);
         }
       }
-      const hash = await commit(this.id, by, `Close ${this.label}`, undefined, allow ? {
+      const hash = await commit(this.id, by, `Close ${this.label}`, undefined, {
         allow: () => {
           if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-          allow();
+          allow?.();
         },
-      } : undefined);
-      await pack(this.id);
+        deferCompaction,
+      });
+      if (!deferCompaction) await pack(this.id);
       if (this.hole) throw new HttpError(409, `${this.label} was deleted during the close`);
-      allow?.();
-      // Persist the terminal audit event durably before screen.json: once logged, the close is final.
-      this.append(by.email, 'close', { ...(accepted.length && { accepted }), commit: hash, ...(quiet && { quiet: true }) });
+      const effects = allow?.();
+      const accepted = effects?.accepted ?? this.asking(by.email).map(e => `c${e.seq}`);
+      // Persist the terminal audit event durably before screen.json or schedule cleanup: once logged, the close is final.
+      this.append(by.email, 'close', {
+        ...(accepted.length && { accepted }), ...(effects && { rolloverWakes: effects.rolloverWakes }), commit: hash,
+        ...(deferCompaction && { deferCompaction }), ...(quiet && { quiet: true }),
+      });
       this.doc.status = 'closed';
       this.save();
     } finally {
@@ -1156,8 +1170,13 @@ export class Instance {
     }
     for (const name of readdirSync(this.dir, { encoding: 'buffer' })) if (!HOLE.includes(name.toString('latin1'))) wipeAsync(Buffer.concat([Buffer.from(this.dir + sep), name]), trash());
     if (task) {
-      wipeAsync(Buffer.from(join(this.series(), '.pylib')), trash());
-      wipeAsync(Buffer.from(notesDir(this.series())), trash());
+      const dir = this.series(), repeatFiles = taskRepeatFiles(dir);
+      // Move whole histories off the task without walking them on the event loop. Sync the removals
+      // before reporting success; the durable tombstone makes startup retry an interrupted cleanup.
+      for (const path of repeatFiles) wipeAsync(Buffer.from(path), trash());
+      if (repeatFiles.length) syncDirectory(dir);
+      wipeAsync(Buffer.from(join(dir, '.pylib')), trash());
+      wipeAsync(Buffer.from(notesDir(dir)), trash());
     }
     if (/^[a-zA-Z0-9_-]{1,80}$/.test(this.id)) {
       const liveManifests = join(root, '.rf', 'browser-manifests');

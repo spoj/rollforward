@@ -181,7 +181,7 @@ before(async () => {
   const port = (probe.address() as { port: number }).port;
   await new Promise(ok => probe.close(ok));
   entra = await idp();
-  Object.assign(env, entra.env(`http://127.0.0.1:${port}`), { RF_ADMINS: 'admin@demo.test', RF_DRAIN_MIN: '0.05', RF_MIN_FREE_GB: '0', RF_WAKE_TICK_MS: '200' });
+  Object.assign(env, entra.env(`http://127.0.0.1:${port}`), { RF_ADMINS: 'admin@demo.test', RF_DRAIN_MIN: '0.05', RF_MIN_FREE_GB: '0', RF_WAKE_TICK_MS: '200', RF_PERIOD_CLOSE_SERIES: 'a5c0ff5e1fee' });
   proc = spawn(process.execPath, [join(app, 'src', 'server.ts'), root, String(port)], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((ok, fail) => {
     proc.stdout!.on('data', d => String(d).includes('rollforward on') && ok(null));
@@ -365,6 +365,7 @@ test("only the series owner closes, from the Close dialog, whose buttons for a t
   await page.waitForSelector('#pv .saved:text-is("Saved")');
   await page.mouse.click(5, 5);
   await page.click('#bar [data-act=close]');
+  await page.waitForSelector('#ask[open]');
   assert.deepEqual(await page.locator('#ask button').allTextContents(), ['Close', 'Cancel']);
   await page.click('#ask button:text-is("Cancel")');
   assert.match(await page.textContent('#bar .state') ?? '', /No run yet/);
@@ -374,6 +375,7 @@ test("only the series owner closes, from the Close dialog, whose buttons for a t
   assert.equal(await page.locator('#bar [data-act=rename]').count(), 0, 'closed instances cannot be renamed via UI');
   await page.click('.row.grp ~ a.row.inst .l:text-is("Apple orchard audit for 2026")');
   await page.click('#bar [data-act=close]');
+  await page.waitForSelector('#ask[open]');
   assert.deepEqual(await page.$$eval('#ask .opt', os => os.map(o => [o.querySelector('button')!.className, o.textContent])), [
     ['btn commit', 'Close taskcloses it as a one-off'], ['btn commit', 'Start series and closethis task becomes its first instance, an example for later ones']]);
   assert.equal(await page.locator('#ask .abandon').count(), 0, 'no Abandon instead button');
@@ -391,6 +393,7 @@ test("Back to another instance closes a confirmation dialog without acting on ei
     await tab.waitForSelector('#bar h1 .t:text-is("2026-12")');
     await tab.click('#bar [data-act=close]');
     await tab.waitForSelector('#ask[open]');
+    assert.match(await tab.locator('#ask .close-asks').innerText(), /c2 — The pack is ready to send to the bank/);
     await tab.goBack();
     await tab.waitForSelector('#bar h1 .t:text-is("2026-10")');
     assert.equal(await tab.locator('#ask').evaluate((e: HTMLDialogElement) => e.open), false);
@@ -767,7 +770,7 @@ test("an ask from before questions and proposals shows the files it links and th
   assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nView in conversation →');
   // Closing the conversation drawer reveals the full action strip in #needs; reopening deduplicates it again.
   await page.click('#bar [data-act=panel]');
-  assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nApprove\u2026\nReject\u2026\nDismiss');
+  assert.equal(await page.locator('#needs').innerText(), 'Ask\nThe pack is ready to send to the bank.\nReview proposal\nDismiss');
   await page.click('#bar [data-act=panel]');
   const thread = page.locator('#log .thread', { hasText: 'The pack is ready to send to the bank.' });
   await thread.waitFor();
@@ -833,7 +836,7 @@ test("a question asks, with Reply alone; a proposal offers only Approve and Reje
   await page.locator('#needs', { hasText: 'Which account' }).waitFor();
   assert.equal(await page.locator('#needs').innerText(), '2 waiting on you\nWhich account does it go to? See c2.\nView in conversation →');
   await page.click('#bar [data-act=panel]');
-  assert.equal(await page.locator('#needs').innerText(), 'Question\nWhich account does it go to? See c2.\nReply\nDismiss\nProposal\nI will send the pack to the bank, as last month.\nApprove\u2026\nReject\u2026\nDismiss');
+  assert.equal(await page.locator('#needs').innerText(), 'Question\nWhich account does it go to? See c2.\nReply\nDismiss\nProposal\nI will send the pack to the bank, as last month.\nReview proposal\nDismiss');
   await page.click('#bar [data-act=panel]');
   const question = page.locator('#conv .post[data-seq="3"]'), proposal = page.locator('#conv .post[data-seq="4"]'), label = (post: typeof question) => post.evaluate(e => {
     const s = getComputedStyle(e.querySelector(':scope > b')!, '::after');
@@ -1154,12 +1157,15 @@ test("people show by name, with their email on hover, and Entra groups by label;
   await page.hover('.row.ws');
   await page.click('.row.ws [data-act=workspace-settings]');
   assert.deepEqual(await page.locator('#known option').evaluateAll(os => os.map(o => (o as HTMLOptionElement).value)), ['Demo Admin <admin@demo.test>', 'Bob <bob@demo.test>']);
+  // Bob is a member already: adding him again says so and leaves his role, whatever the role offered.
   await page.fill('#wperson', 'Bob <bob@demo.test>');
   await page.click('[data-act=wadd]');
-  await page.waitForSelector('#pv .saved:text-is("Saved")');
+  await page.waitForSelector('#toasts .toast:has-text("Bob is already a member here")');
+  assert.equal(await page.inputValue(`#pv select[data-p="${bob}"]`), 'member');
   await page.waitForSelector(`#pv .ut span[title="${bob}"]:text-is("Bob")`);
   await page.fill('#wperson', `Finance HK <${group}>`);
   await page.click('[data-act=wadd]');
+  await page.waitForSelector('#pv .saved:text-is("Saved")');
   await page.waitForSelector(`#pv .ut span[title="${group}"]:text-is("Finance HK")`);
   await page.mouse.click(5, 5);
   assert.equal((await fetch(url('/api/instances/a5c0ff5e1f00/comment'), { method: 'POST', body: JSON.stringify({ text: 'The bank wants it by Friday.' }), headers: { cookie: bobs } })).status, 403);
@@ -1315,7 +1321,7 @@ test("a workspace's settings: five people shown until Show all, each row's two b
   const ws = '1b3031035ff6', put = (body: object) => page.evaluate(([id, b]) => fetch(`/api/workspaces/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) }).then(r => r.status), [ws, body] as const);
   const before = await page.evaluate(id => tree.find(w => w.id === id), ws);
   const people = ['christopher.wellington-smythe@finance-operations.example.com', 'bob@demo.test', 'sharon.huang@accounts-payable.example.com', 'echo.wong@example.com', 'a.very.long.name.indeed@shared-services.example.org', '0b8e5c8a-6d3e-4c21-9f2a-1d2e3f4a5b6c'];
-  assert.equal(await put({ owners: ['admin@demo.test', people[0]], members: people.slice(1) }), 200);
+  assert.equal(await put({ owners: ['admin@demo.test', people[0]], members: people.slice(1), viewers: [] }), 200);
   await page.evaluate(id => { location.hash = `#/${id}`; }, ws);
   await page.waitForSelector(`#tree .row.ws.on`);
   await page.evaluate(async () => { await refresh(); openWorkspaceSettings(); });
@@ -1324,8 +1330,8 @@ test("a workspace's settings: five people shown until Show all, each row's two b
   const sideways = () => page.evaluate(() => [...document.querySelectorAll('#pv[open], #pv[open] .pvb')].filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.className));
   const rows = () => page.locator('#pv .ut.people tr').evaluateAll(trs => trs.filter(tr => (tr as HTMLElement).offsetParent).map(tr => tr.querySelector('td')!.textContent));
   assert.deepEqual([(await rows()).length, await page.textContent('#pv [data-act=people-all]')], [5, 'Show all7']);
-  const widths = await page.locator('#pv .pacts').first().evaluate(p => [...p.querySelectorAll('.btn')].map(b => [(b as HTMLElement).offsetWidth, (b as HTMLElement).offsetTop, getComputedStyle(b).textAlign]));
-  assert.deepEqual([widths[0][0] === widths[1][0], widths[0][1] === widths[1][1], widths[1][2]], [true, true, 'center'], `Make member and Remove: ${JSON.stringify(widths)}`);
+  const widths = await page.locator('#pv .pacts').first().evaluate(p => [...p.querySelectorAll('.btn, select')].map(b => [(b as HTMLElement).offsetWidth, (b as HTMLElement).offsetTop, getComputedStyle(b).textAlign]));
+  assert.deepEqual([widths[0][0] === widths[1][0], widths[0][1] === widths[1][1], widths[1][2]], [true, true, 'center'], `the role and Remove: ${JSON.stringify(widths)}`);
   assert.equal(await page.getAttribute('#pv [data-act=wremove]', 'class'), 'btn danger');
   await page.click('#pv [data-act=people-all]');
   assert.deepEqual([(await rows()).length, await page.textContent('#pv [data-act=people-all]')], [7, 'Show fewer7']);
@@ -1342,7 +1348,7 @@ test("a workspace's settings: five people shown until Show all, each row's two b
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.keyboard.press('Escape');
   await page.waitForSelector('#pv:not([open])', { state: 'attached' });
-  assert.equal(await put({ owners: before.owners, members: before.members }), 200);
+  assert.equal(await put({ owners: before.owners, members: before.members, viewers: before.viewers }), 200);
   await page.evaluate(() => refresh());
 });
 
@@ -1360,8 +1366,8 @@ test("adding or removing someone in a workspace's settings changes that one alon
   await page.waitForSelector('#pv [data-act=wremove][data-p="dave@demo.test"]');
   assert.ok((await people()).includes('member carol@demo.test'));
   assert.equal(await put({ owners: before.owners, members: [...before.members, 'dave@demo.test'] }), 200, 'and another takes Carol off');
-  await page.click('#pv [data-act=wrole][data-p="dave@demo.test"]');
-  await page.waitForSelector('#pv [data-act=wrole][data-p="dave@demo.test"]:text-is("Make member")');
+  await page.selectOption('#pv select[data-p="dave@demo.test"]', 'owner');
+  await page.waitForSelector('#pv select[data-role=owner][data-p="dave@demo.test"]');
   assert.deepEqual((await people()).filter((p: string) => /carol|dave/.test(p)), ['owner dave@demo.test']);
   await page.click('#pv [data-act=wremove][data-p="dave@demo.test"]');
   await page.waitForSelector('#pv [data-act=wremove][data-p="dave@demo.test"]', { state: 'detached' });
@@ -1611,6 +1617,70 @@ test("while a run's browser is open it starts folded so it never covers outputs,
   assert.deepEqual(interrupts, [], 'Stop browser never interrupts the agent run');
   await page.evaluate(() => { delete localStorage.player; });
   for (const url of [at, '**/runs/*/*/close', '**/runs/*/*/view*', `${at}/interrupt`]) await page.unroute(url);
+});
+
+test('guarded browser takeover asks first, never attaches to a replacement from a stale dialog, and closes only the exact session', { timeout: 8_000 }, async t => {
+  const inst = 'a5c0ff5e1f00', path = `/api/instances/${inst}`, url = `**${path}`;
+  let sid = 'guard-one', manual = false;
+  const closed: string[] = [], driveViews: string[] = [], closePath = '**/runs/*/*/close*', viewPath = '**/runs/*/*/view*';
+  await page.route(url, async r => {
+    const res = await r.fetch();
+    await r.fulfill({ response: res, json: { ...await res.json(), delta: false, run: sid
+      ? { n: 3, cost: 0, browsers: ['bank'], yours: ['bank'], browserIds: { bank: sid }, browserGuard: { bank: { mode: 'enforce', manual } } }
+      : { n: 3, cost: 0, browsers: [], yours: [] } } });
+  });
+  await page.route(viewPath, r => {
+    const u = new URL(r.request().url());
+    if (u.searchParams.has('drive')) driveViews.push(u.search);
+    return r.fulfill({ contentType: 'text/html', body: `<body><script>
+      addEventListener('message', e => { if (e.source === parent && e.origin === location.origin)
+        document.body.dataset.confirmed = JSON.stringify(e.data); });
+    </script></body>` });
+  });
+  await page.route(closePath, r => {
+    closed.push(new URL(r.request().url()).search);
+    sid = '';
+    return r.fulfill({ body: 'ok' });
+  });
+  t.after(async () => {
+    for (const r of [url, viewPath, closePath]) await page.unroute(r);
+    await page.evaluate(() => { delete localStorage.player; });
+  });
+  await page.evaluate(id => { location.hash = `#/${id}`; }, inst);
+  await page.reload();
+  const player = page.locator('#player'), ask = page.locator('#ask');
+  const take = player.getByRole('button', { name: 'Take manual control' });
+  await take.click();
+  assert.match(await ask.innerText(), /Agent input.*autosaves and other background actions.*Site and login limits/s);
+  sid = 'guard-two';
+  await page.evaluate(p => refreshCurrent(p), path);
+  await ask.getByRole('button', { name: 'Take manual control' }).click();
+  await ask.waitFor({ state: 'hidden' });
+  assert.deepEqual(driveViews, [], 'confirmation for guard-one must not attach to guard-two');
+  assert.equal(await player.getByRole('button', { name: 'Give back and close' }).count(), 0);
+
+  await take.click();
+  await ask.getByRole('button', { name: 'Take manual control' }).click();
+  const frame = player.locator('iframe');
+  await frame.waitFor();
+  assert.equal(await frame.getAttribute('src'), `/runs/${inst}/bank/view?drive&sid=guard-two&manual=1`);
+  const body = player.frameLocator('iframe').locator('body[data-confirmed]');
+  await body.waitFor({ state: 'attached' });
+  assert.deepEqual(JSON.parse((await body.getAttribute('data-confirmed'))!), { type: 'rf-manual-control', sid: 'guard-two' });
+  assert.match(await player.innerText(), /Manual control.*business checks off/);
+  await frame.evaluate(el => { el.dataset.kept = 'yes'; });
+  manual = true;
+  await page.evaluate(p => refreshCurrent(p), path);
+  assert.equal(await frame.getAttribute('data-kept'), 'yes', 'player redraw does not disconnect a manual session');
+  await player.getByRole('button', { name: 'Give back and close' }).click();
+  await player.waitFor({ state: 'hidden' });
+  assert.deepEqual(driveViews, ['?drive&sid=guard-two&manual=1']);
+  assert.deepEqual(closed, ['?sid=guard-two']);
+  const timeline = await page.evaluate(() => browserAuditRowsHtml({ http: [
+    { n: 1, method: 'POST', guard: { result: 'timeout' }, dispatch: 'not_dispatched' },
+    { n: 2, method: 'POST', guard: { result: 'manual' }, dispatch: 'unknown' },
+  ] }));
+  assert.match(timeline, /Guard timed out.*Not sent.*Manual control.*Delivery unknown/s);
 });
 
 test('a thread is a tree: a reply hangs under the comment it answers, three levels deep, past which the rest opens on its own, and a long comment folds', async () => {
@@ -3607,7 +3677,7 @@ test('#/<workspace> pins resolved hash to the instance id so subsequent refreshe
   }
 });
 
-test('clicking Reply or Approve in Needs you on a collapsed post unfolds it and focuses the reply box', async () => {
+test('Needs you unfolds a collapsed question for Reply or proposal for review while keeping the draft', async () => {
   const origin = new URL(page.url()).origin;
   const tab = await browser.newPage({ storageState: await page.context().storageState() });
   try {
@@ -3639,18 +3709,22 @@ test('clicking Reply or Approve in Needs you on a collapsed post unfolds it and 
     await tab.click('#conv .post[data-seq="3"] .fold');
     await tab.waitForSelector('#conv .post.folded[data-seq="3"]');
 
-    // Close the drawer so #needs displays full per-item Reply/Approve actions
+    // Close the drawer so Needs you displays the per-item Reply and Review proposal links.
     await tab.click('#bar [data-act=panel]');
     await tab.click('#needs [data-act=reply][data-seq="2"]');
     assert.equal(await tab.locator('#conv .post.folded[data-seq="2"]').count(), 0);
     await tab.waitForSelector('#conv .post[data-seq="2"] > .reply[data-mode="reply"]:not([hidden])');
     assert.equal(await tab.evaluate(() => document.activeElement === document.querySelector('#conv .post[data-seq="2"] > .reply[data-mode="reply"] textarea')), true);
 
+    const questionDraft = tab.locator('#conv .post[data-seq="2"] > .reply textarea');
+    await questionDraft.fill('Keep this unfinished reply.');
     await tab.click('#bar [data-act=panel]');
-    await tab.click('#needs [data-act=reply][data-mode="approve"][data-seq="3"]');
-    assert.equal(await tab.locator('#conv .post.folded[data-seq="3"]').count(), 0);
-    await tab.waitForSelector('#conv .post[data-seq="3"] > .reply[data-mode="approve"]:not([hidden])');
-    assert.equal(await tab.evaluate(() => document.activeElement === document.querySelector('#conv .post[data-seq="3"] > .reply[data-mode="approve"] textarea')), true);
+    await tab.locator('#needs').getByRole('button', { name: 'Review proposal' }).click();
+    const post = tab.locator('#conv .post[data-seq="3"]');
+    assert.equal(await post.locator(':scope > .pb').innerText(), 'I will send the pack.');
+    assert.equal(await post.locator(':scope > .reply:not([hidden])').count(), 0, 'review does not open a decision box');
+    assert.equal(await post.evaluate(el => document.activeElement === el), true, 'focus starts at the proposal');
+    assert.equal(await questionDraft.inputValue(), 'Keep this unfinished reply.');
   } finally {
     await tab.close();
   }
@@ -4609,6 +4683,68 @@ test('unified series Wakes modal shows series and instance schedules, supports w
     assert.equal(await tab.evaluate(() => cur.s.single), false, 'ungrouped task was atomically promoted to a series');
     assert.equal(await tab.locator('#pv .wake-promote-note').count(), 0);
   } finally {
+    await tab.close();
+  }
+});
+
+test('Close shows the instance schedules that will end, not the series schedule, and refuses a stale confirmation', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  const call = (method: string, path: string, data?: Record<string, unknown>) => tab.request.fetch(`${origin}${path}`, { method, ...(data !== undefined && { data }) });
+  const json = async (r: ReturnType<typeof call>) => {
+    const response = await r;
+    assert.ok(response.ok(), await response.text());
+    return response.json();
+  };
+  try {
+    const series = 'a5c0ff5e1fee', inst = 'a5c0ff5e1f02';
+    await json(call('PUT', `/api/wakes/${inst}`, { at: '+3d', text: 'One-time check' }));
+    await json(call('PUT', `/api/wakes/${inst}`, { at: '+3d', monthly: { kind: 'last' }, paused: true, text: '<b>Monthly check</b>' }));
+    const keep = await json(call('PUT', `/api/wakes/${series}`, { at: '+3d', text: 'Keep series schedule' }));
+    const requester = 'bob@demo.test', login = await entra.signIn(origin, requester);
+    const cookie = login.headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
+    const future = await fetch(`${origin}/api/wakes/${inst}`, { method: 'PUT', headers: { cookie },
+      body: JSON.stringify({ at: '+3d', days: ['fri'], times: ['10:00'], tz: 'UTC', paused: true, text: '<b>Future check request</b>' }) });
+    assert.equal(future.status, 200, await future.text());
+    await fireFixtureRequests(root, { closepreview: { target: inst, from: requester, text: 'Pending check request' } });
+    await tab.goto(`${origin}/#/${inst}`);
+    await tab.click('#bar [data-act=close]');
+    await tab.waitForSelector('#ask[open]');
+    assert.match(await tab.locator('#ask .close-schedules').innerText(), /Monthly.*Rolls over/, 'ungranted admin sees the default outcome');
+    const futureRows = tab.locator('#ask .close-future-requests');
+    assert.equal(await futureRows.count(), 1, 'future requests have their own list');
+    assert.match(await futureRows.innerText(), /Requested by bob@demo\.test.*No automatic run.*Rolls over/);
+    await tab.click('#ask button:text-is("Cancel")');
+    await json(call('PUT', '/capabilities', { cap: 'period-close', add: ['admin@demo.test'] }));
+    await tab.click('#bar [data-act=close]');
+    await tab.waitForSelector('#ask[open] .close-schedules');
+    const wording = await tab.locator('#ask').innerText();
+    assert.match(wording, /They won’t roll over\. Series schedules stay in place\./);
+    assert.match(wording, /Once .*One-time check/);
+    assert.match(wording, /Monthly .*Paused — <b>Monthly check<\/b>/);
+    assert.equal(await tab.locator('#ask .close-schedules b').count(), 0, 'schedule text is shown as text');
+    assert.match(await futureRows.innerText(), /<b>Future check request<\/b>.*Requested by bob@demo\.test.*No automatic run.*Ends/);
+    assert.equal(await futureRows.locator('b').count(), 0, 'future request text is shown as text');
+    assert.doesNotMatch(await tab.locator('#ask .close-schedules').innerText(), /Future check request/);
+    assert.match(await tab.locator('#ask .close-requests').innerText(), /Pending check request/);
+    assert.doesNotMatch(await tab.locator('#ask .close-requests').innerText(), /Future check request/);
+    assert.doesNotMatch(wording, /Keep series schedule/);
+
+    await json(call('PUT', `/api/wakes/${inst}`, { at: '+4d', text: 'Late schedule' }));
+    await tab.click('#ask button:text-is("Close")');
+    await tab.waitForSelector('#ask .err:text("Cancel and reopen Close")');
+    await tab.click('#ask button:text-is("Cancel")');
+    await tab.click('#bar [data-act=close]');
+    await tab.waitForSelector('#ask .close-schedules li:text("Late schedule")');
+    await tab.click('#ask button:text-is("Close")');
+    await tab.waitForSelector('#bar .state:text("Closed · read-only")');
+    const rows = (await json(call('GET', '/api'))).flatMap(w => w.series);
+    const row = rows.find(s => s.id === series);
+    assert.ok(row.wakes.some(k => k.id === keep.id));
+    assert.ok(!row.requests.some(r => r.id === 'closepreview'));
+    assert.deepEqual(row.instances.find(i => i.id === inst).wakes, []);
+  } finally {
+    await call('PUT', '/capabilities', { cap: 'period-close', remove: ['admin@demo.test'] });
     await tab.close();
   }
 });

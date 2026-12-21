@@ -58,15 +58,17 @@ startWaking();
 after(() => (entra.close(), rmSync(tmp, { recursive: true, force: true })));
 
 test("a run's first message names its captured owner and selected offers, including website addresses", () => {
-  assert.match(message(oct, 1, oct.log, true), new RegExp(`^Instance 2026-10, run 1\\. Its series owner and captured execution person is .+ <${alice}>, who delegates no login to you\\. Approvals from an earlier authority epoch are history, not authorization for this owner\\. New log entries:`));
-  seedCatalogSites({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } });
+  assert.match(message(oct, 1, oct.log, true), new RegExp(`^Instance 2026-10, run 1\\. Its series owner and captured execution person is .+ <${alice}>, who delegates no login to you\\. Authority epoch 1\\. Approvals from an earlier epoch are history, not authorization for this owner\\. Other open periods at start: \\["2026-09"\\]\\. New log entries:`));
+  seedCatalogSites({ portal: { url: 'https://portal.test/reports', hosts: [], writeback: true, added: '' } });
   saveLogin(alice, { id: 'm365', kind: 'm365', name: 'Microsoft 365', since: '', offers: [{ id: 'm365:item:d1/i1', name: 'Folder LFM, Reports' }, { id: 'm365:mail:ann@demo.test', name: 'Mailbox' }] }, 'r');
   saveLogin(alice, { id: 'web:portal', kind: 'website', name: 'portal', since: '', offers: [{ id: 'web:portal', name: 'portal' }] }, '{}');
   writeJson('grants.json', { portal: { state: 'approved', site: 'portal', person: alice, workspace: 'm' } });
   ownSeries('s5', alice, ['web:portal', 'm365:mail:ann@demo.test', 'm365:item:d1/i1'], true);
   const ticked = createInstance('s5', '2026-10', alice);
   ticked.append('server', 'run', { run: 1, runner: alice, initiator: alice, authority: authority(ticked) });
-  assert.match(message(ticked, 1, ticked.log, true), /, who delegates web:portal at https:\/\/portal\.test\/login, m365:mail:ann@demo\.test \(Mailbox\), m365:item:d1\/i1 \(Folder LFM, Reports\) to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. New log entries:/, 'each tick with what it is, where its login still offers it');
+  assert.match(message(ticked, 1, ticked.log, true), /, who delegates web:portal at https:\/\/portal\.test\/reports, m365:mail:ann@demo\.test \(Mailbox\), m365:item:d1\/i1 \(Folder LFM, Reports\) to you\. Authority epoch 2\. Approvals from an earlier epoch are history, not authorization for this owner\. New log entries:/, 'each tick with what it is, where its login still offers it');
+  seedCatalogSites({ portal: { url: 'https://portal.test/login', hosts: [], writeback: true, added: '' } });
+  assert.match(message(ticked, 1, ticked.log, true), /web:portal at \[REDACTED\],/, 'do not expose authentication routes');
   // Legacy stored website URL carrying credentials is redacted before entering the first run message (R2-S3-02 / R3)
   seedCatalogSites({ portal: { url: 'https://alice:LegacyRunPw@portal.test/(S(lit3py55t21z5v55vlm25s55))/login;jsessionid=RunSess99?token=LegacyRunTok&PHPSESSID=abc123def456ghi789jkl012mn', hosts: [], writeback: true, added: '' } });
   const redactedMsg = message(ticked, 1, ticked.log, true);
@@ -96,6 +98,17 @@ test("a run's first message announces wake-check capability only when autonomous
   }
 });
 
+test("the opening message names other open periods, not the current, closing or closed ones", () => {
+  assert.match(message(sep, 1, [], true), /Other open periods at start: \["2026-10"\]\./);
+  assert.doesNotMatch(message(sep, 1, []), /Other open periods/);
+  oct.closing = true;
+  try {
+    assert.doesNotMatch(message(sep, 2, [], true), /Other open periods/);
+  } finally {
+    oct.closing = false;
+  }
+});
+
 test("a service prefix is lent at its private address in the run's first message, with no SDK environment", async () => {
   const { setConnection, removeConnection, loginOf } = await import('../src/connections.ts');
   const { signOut } = await import('../src/logins.ts');
@@ -103,7 +116,7 @@ test("a service prefix is lent at its private address in the run's first message
   saveLogin(alice, { ...loginOf(c), since: '' } as never);
   ownSeries('s5', alice, ['drop:AP/'], true);
   const inst = createInstance('s5', 'Service', alice);
-  assert.match(message(inst, 1, inst.log, true), /who delegates drop:AP\/ \(AP\/ at https:\/\/drop\.rf\.internal\/\) to you\. Approvals from an earlier authority epoch are history, not authorization for this owner\. Unticked approved websites in this workspace: portal \(names only; ask them to tick what you need\)\. New log entries:/);
+  assert.match(message(inst, 1, inst.log, true), /who delegates drop:AP\/ \(AP\/ at https:\/\/drop\.rf\.internal\/\) to you\. Authority epoch \d+\. Approvals from an earlier epoch are history, not authorization for this owner\. Unticked approved websites in this workspace: portal \(names only; ask them to tick what you need\)\. Other open periods at start: \["2026-10"\]\. New log entries:/);
   assert.deepEqual(view(inst).env, {});
   signOut(alice, 'drop');
   removeConnection('drop');
@@ -552,6 +565,23 @@ test("a run's first message lists outcomes on its series' closed instances befor
   await settle();
 });
 
+test('a fresh outcome on an older period stays in the ten most recently recorded outcomes', async () => {
+  const t = tree();
+  saveTree({ ...t, series: { ...t.series, late: { name: 'Late corrections', workspace: 'w' } } });
+  mkdirSync(join(tmp, 'series', 'late'));
+  ownSeries('late', alice);
+  const jan = make('late', '2026-01'), feb = make('late', '2026-02'), current = make('late', '2026-03');
+  await jan.close({ email: alice, name: 'Alice' });
+  await feb.close({ email: alice, name: 'Alice' });
+  for (let k = 1; k <= 10; k++) feb.append(alice, 'outcome', { text: `Update ${k}` });
+  await new Promise(resolve => setTimeout(resolve, 5)); // ensure a distinct timestamp
+  jan.append(alice, 'outcome', { text: 'A late correction' });
+  const first = message(current, 2, [], true);
+  assert.match(first, /latest 10 of 11/);
+  assert.match(first, /2026-02: "Update 10"; 2026-01: "A late correction"/);
+  assert.doesNotMatch(first, /"Update 1"/);
+});
+
 test("a run starts only for a runner who still sees its workspace: one removed from it, as their run waited, has none, and the instance waits for someone to take it over", async () => {
   const t = tree();
   saveTree({ workspaces: { ...t.workspaces, r: { name: 'Removes', owners: ['zed@demo.test'], members: [alice] } }, series: { ...t.series, s9: { name: 'Gone', workspace: 'r' } } });
@@ -631,6 +661,36 @@ test("a run's first message includes its series' chronological notes tail, each 
   assert.match(earlier, /n98, from .+, "c{2000}… \(truncated; full note in \.\.\/\.notes\/log\.jsonl\)"; n99/, 'an earlier note shows as much as the tail counts it for');
   const read = view(oct).ro.filter(([, at]) => /Bank rec\/\.notes|Close$/.test(at));
   assert.deepEqual(read, [[join(book, 'content', '.notes'), '/work/Acme/Bank rec/.notes'], [join(tmp, 'series', 's5', 'content'), '/work/Main/Close']], "mounts expose own series' .notes/ and each other reachable series' content/");
+});
+
+test('a fix note reaches the other active period once, with no wake or change to idle work', async () => {
+  const { addNote, notes } = await import('../src/messages.ts'), { noted } = await import('../src/waker.ts');
+  const t = tree(), book = join(tmp, 'series', 'handoff');
+  saveTree({ ...t, series: { ...t.series, handoff: { name: 'Handoff', workspace: 'w' } } });
+  mkdirSync(book);
+  ownSeries('handoff', alice);
+  const source = make('handoff', 'A'), receiver = make('handoff', 'B'), idle = make('handoff', 'C');
+  const start = (inst: Instance) => {
+    const heard: string[] = [];
+    active.set(inst.id, { inst, n: 1, authority: authority(inst), runner: alice, workspace: 'w', view: view(inst),
+      sent: inst.log.at(-1)!.seq, noted: 0, texts: new Map(), run: { steer: async (s: string) => void heard.push(s) } } as unknown as Active);
+    return heard;
+  };
+  const own = start(source), other = start(receiver), before = idle.log.length;
+  try {
+    addNote(book, 'agent', 'note', { text: 'Count pending fees too', run: 1, runner: alice, see: { inst: source.id, label: source.label } });
+    noted('handoff');
+    noted('handoff');
+    assert.deepEqual(own, []);
+    assert.equal(other.length, 1);
+    assert.match(other[0], /New series notes: n1, from the agent of Acme\/Handoff\/A, run 1, .*"Count pending fees too"/);
+    assert.equal(active.has(idle.id), false);
+    assert.equal(idle.log.length, before);
+    assert.match(message(idle, 1, [], true, notes(book)), /Series notes: n1, .*"Count pending fees too"/);
+  } finally {
+    active.delete(source.id);
+    active.delete(receiver.id);
+  }
 });
 
 test("a note reaches a run going at once, though it starts none: another person's comment, and a note left on its series (never self-steering own notes)", async () => {

@@ -186,7 +186,7 @@ function toast(text, kind = '') {
 // one you took control of, as instance/site; full, the long comments opened in full; alone, the comment the conversation shows
 // alone, with what hangs under it, when a thread runs deeper than the panel shows; and withdrawn, those withdrawn opened to show
 // what they said.
-const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, playerOpen: null, confirmInterrupt: null, justQueued: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false, fromAll: null };
+const ui = { open: innerWidth > 800, audit: false, timeline: localStorage.convView === 'timeline', sect: {}, site: null, drive: null, driveSid: null, playerOpen: null, confirmInterrupt: null, justQueued: null, sort: {}, full: new Set(), alone: null, withdrawn: new Set(), alsoAll: false, fromAll: null };
 let interruptTimer = null, justQueuedTimer = null;
 const pendingDecisions = new Set();
 function clearConfirmInterrupt() {
@@ -240,12 +240,15 @@ const seriesPath = c => `/api/series/${c.s.id}`;
 const instPath = () => `/api/instances/${cur.i.id}`;
 const go = id => { location.hash = '#/' + id; };
 const archived = (w = cur?.w, s = cur?.s) => !!(w?.archived || s?.archived);
-const editable = () => data?.doc.status === 'open' && !archived();
+// Whether you work in a workspace, as its owners and members do, rather than only view it.
+const works = (w = cur?.w) => w?.work !== false;
+const readOnly = (w = cur?.w, s = cur?.s) => archived(w, s) || !works(w);
+const editable = () => data?.doc.status === 'open' && !readOnly();
 const ownsInst = () => !!data && data.owner.by === me.email;
 const canExec = () => editable() && ownsInst();
 const canAnswerAsk = e => ownsInst() || !!data?.answerableAsks?.includes(e.seq);
 // Whoever sees an instance watches its run; its series owner, the workspace's owners and admins steer it (stop, rename, archive, promote).
-const steers = () => data?.owner.by === me.email || !!cur?.w.manage;
+const steers = () => works() && (data?.owner.by === me.email || !!cur?.w.manage);
 
 // Newest activity first, as in a chat: an instance's latest log entry, now while it runs; a series' newest instance's, and a
 // workspace's newest series'. A series' instances keep their labels' order.
@@ -509,6 +512,7 @@ async function refreshCurrent(targetPath = shown) {
   if (d?.summary) applyInstanceSummary(cur.s, cur.i, d.summary);
   land(cur, targetPath, d, st);
   if (minesSeen && me) aroundSeen = around(tree, minesSeen, me.role);
+  return d;
 }
 
 function applySummaryRow(row) {
@@ -551,19 +555,30 @@ function ensureSeqVisible(seq) {
   return false;
 }
 
-// A comment brought into view and marked a moment: the panel open on the conversation, its thread unfolded and withdrawn asks opened
-// down to it, shown alone from it if it's deeper than the conversation shows; a half-written reply holds the conversation still, as it was.
+// A comment brought into view: unfold its thread, or show it alone if it's deep. A proposal review starts at the top of the text.
 function showComment(seq) {
   const info = unfoldPost(seq);
   if (!info) return;
+  const proposal = editable() && canDecideProposal(logAt(seq));
   closePv();
   Object.assign(ui, { open: true, audit: false, alone: !ui.timeline && info.depth > 4 ? seq : null });
   if (!ui.alone) ensureSeqVisible(seq);
   renderLog(); renderBar(); renderNeeds(); renderAudit();
-  const el = $(`#conv .post[data-seq="${seq}"]`);
+  const selector = `#conv .post[data-seq="${seq}"]`;
+  let el = $(selector);
+  // A draft can hold a collapsed or different thread in the DOM. Keep the draft but honor an explicit review link.
+  if (proposal && !el?.hasAttribute('tabindex') && !$('#conv :is([data-act=comment], [data-act=reply-post], [data-mode=reject], [data-act=ask-dismiss]):disabled')) {
+    keepConvDrafts();
+    renderLog(true);
+    el = $(selector);
+  }
   if (!el) return;
-  el.scrollIntoView({ block: 'center' });
-  $('#log').dataset.end = 'no';
+  const log = $('#log');
+  if (proposal) {
+    el.focus({ preventScroll: true });
+    log.scrollBy({ top: el.getBoundingClientRect().top - $('#lh').getBoundingClientRect().bottom - 8 });
+  } else el.scrollIntoView({ block: 'center' });
+  log.dataset.end = 'no';
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 2000);
 }
@@ -694,7 +709,7 @@ function scrollActiveSidebarRow() {
 }
 
 function land(next, path, d, st) {
-  const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !archived(), open = d?.doc.status === 'open' && !archived(next?.w, next?.s);
+  const was = data && path === shown ? lastDone()?.seq ?? 0 : undefined, wasOpen = data?.doc.status === 'open' && !readOnly(), open = d?.doc.status === 'open' && !readOnly(next?.w, next?.s);
   const navChanged = next?.w?.id !== cur?.w?.id || next?.s?.id !== cur?.s?.id || next?.i?.id !== cur?.i?.id || pendingSideSync;
   pendingSideSync = false;
   if (shown && path !== shown && !hasDraft(draft)) {
@@ -736,7 +751,7 @@ function land(next, path, d, st) {
   if (pv?.settings?.kind === 'workspace') {
     const liveW = tree.find(w => w.id === pv.settings.id);
     if (!liveW) closePv();
-    else if (pv.settings.archived !== liveW.archived || pv.settings.manage !== liveW.manage) {
+    else if (pv.settings.archived !== liveW.archived || pv.settings.manage !== liveW.manage || pv.settings.work !== liveW.work) {
       Object.assign(pv.settings, liveW);
       renderPv();
     }
@@ -745,11 +760,12 @@ function land(next, path, d, st) {
     const liveW = tree.find(w => w.series.some(s => s.id === pv.settings.id));
     const liveS = liveW?.series.find(s => s.id === pv.settings.id);
     if (!liveS) closePv();
-    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.archived !== liveS.archived || pv.settings.epoch !== liveS.epoch || pv.settings.owner !== liveS.owner || pv.settings.stakes !== liveS.stakes) {
-      Object.assign(pv.settings, liveS, { wsArchived: liveW.archived, wsManage: liveW.manage });
+    else if (pv.settings.wsArchived !== liveW.archived || pv.settings.wsManage !== liveW.manage || pv.settings.wsWork !== liveW.work || pv.settings.archived !== liveS.archived || pv.settings.epoch !== liveS.epoch || pv.settings.owner !== liveS.owner) {
+      Object.assign(pv.settings, liveS, { wsArchived: liveW.archived, wsManage: liveW.manage, wsWork: liveW.work });
       renderPv();
     }
   }
+  if (pv?.settings?.kind === 'repeats' && !repeatSeries(pv.settings)) closePv();
   if (pv?.settings?.kind === 'start' && pv.settings.ws && !tree.some(w => w.id === pv.settings.ws)) closePv();
   if (pv?.settings?.kind === 'wakes' && !tree.some(w => w.series.some(s => s.id === pv.settings.seriesId))) closePv();
 
@@ -769,7 +785,7 @@ function land(next, path, d, st) {
 }
 
 function renderTitle() {
-  const qs = tree.filter(w => !w.archived).flatMap(w => w.series.filter(s => !s.archived).flatMap(s => s.instances)).reduce((t, i) => t + i.asks.filter(a => a.who === me.email).length, 0);
+  const qs = tree.filter(w => !readOnly(w, null)).flatMap(w => w.series.filter(s => !s.archived).flatMap(s => s.instances)).reduce((t, i) => t + i.asks.filter(a => a.who === me.email).length, 0);
   document.title = `${qs ? `(${qs}) ` : ''}${cur?.i ? cur.i.label + ' \u00b7 ' : ''}${me.brand.text ?? 'rollforward'}`;
 }
 
@@ -856,12 +872,12 @@ function renderSide(target = cur) {
     const series = sorted(w.series.filter(s => !s.single && listed(s, target?.s?.id === s.id)), sAct, s => s.name).map(s => [s, wHit || hit(s.name) ? null : s.instances.filter(i => hit(i.label))]).filter(([, found]) => !found || found.length);
     const tasks = sorted(w.series.filter(s => s.single && listed(s, target?.s?.id === s.id)).flatMap(s => s.instances.map(i => ({ ...i, notes: s.notes, _s: s }))), recent, i => i.label).filter(i => wHit || hit(i.label));
     const reqRow = (s, r) => `<div class="row req"><span class="nm" title="${esc(`${r.from} asks to ${r.target ? 'wake' : 'start'} ${r.label}${r.text ? `: ${r.text}` : ''}`)}"><span class="l">${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span></span>`
-      + (archived(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}" title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
+      + (readOnly(w, s) ? '' : `${s.owner !== me.email ? '' : `<button class="add" data-act="req-start" data-ws="${w.id}" data-id="${r.id}" title="${r.target ? 'Wake' : 'Start'} it">\u25B6</button>`}${s.owner === me.email || w.manage || r.from === me.email ? `<button class="add" data-act="req-drop" data-id="${r.id}" title="Dismiss">\u00D7</button>` : ''}`) + '</div>';
     if (!wHit && !series.length && !tasks.length) continue;
     shown++;
     if (!wHit) opened.add(w.id);
     h += `<div class="row ws ${won ? 'on' : ''} ${w.archived ? 'archived' : ''}">${chev(w.id)}<a class="nm" href="#/${w.id}" title="${esc(w.name)}"><span class="l">${esc(w.name)}</span>${dot(w.id, w.series)}</a>`
-      + `<span class="n">${w.archived ? 'archived' : ''}</span>${age(wAct(w), w.series.some(s => s.instances.some(i => i.running)))}` + btn('workspace-settings', 'Settings', '\u2699', w.id) + (w.archived ? '' : btn('new-task', 'New task', '+', w.id)) + '</div>';
+      + `<span class="n">${w.archived ? 'archived' : ''}</span>${age(wAct(w), w.series.some(s => s.instances.some(i => i.running)))}` + btn('workspace-settings', 'Settings', '\u2699', w.id) + (readOnly(w, null) ? '' : btn('new-task', 'New task', '+', w.id)) + '</div>';
     if (shut(w.id)) continue;
     h += '<div class="tree">';
     for (const [s, found] of series) {
@@ -870,7 +886,7 @@ function renderSide(target = cur) {
       const sWakes = seriesWakesOf(s), sNext = sWakes.find(k => !k.paused), sAllPaused = !sNext && sWakes.length > 0;
       const note = s.archived ? 'archived' : s.requests.length ? `<span class="q">${s.requests.length} to start</span>` : open.length && shut(s.id) ? `<span class="tally open" title="${open.length} open">${open.length}</span>` : sNext && shut(s.id) ? `<span title="${esc(fullWhen(sNext.at))}">wakes ${soon(sNext.at)}</span>` : sAllPaused && shut(s.id) ? '<span title="Schedules paused">paused</span>' : '';
       h += `<div class="row ser ${on ? 'on' : ''} ${s.archived ? 'archived' : ''}">${chev(s.id)}<a class="nm" href="#/${s.id}" title="${esc(s.name)}"><span class="l">${esc(s.name)}</span>${dot(s.id, [s])}</a>`
-        + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (archived(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
+        + `<span class="n">${note}</span>${age(sAct(s), s.instances.some(i => i.running))}` + `<button class="add notes" data-act="notes" data-id="${s.id}" title="Notes on ${esc(s.name)}" aria-label="Notes on ${esc(s.name)}"${s.notes ? ` aria-description="${esc(plural(s.notes, 'note'))}"` : ''}>${ICON.chat}${s.notes ? `<span class="note-count">${esc(s.notes)}</span>` : ''}</button>` + btn('settings', 'Settings', '\u2699', s.id) + (readOnly(w, s) || s.owner !== me.email ? '' : btn('new-instance', 'New instance', '+', s.id)) + '</div>';
       if (shut(s.id)) continue;
       if (found) {
         h += `<div class="tree">${found.map(row).join('')}</div>`;
@@ -979,7 +995,7 @@ function renderBar() {
     + `<div class="ttl"><div class="crumb">${esc(cur?.w.name ?? '')}${cur?.s ? ' · ' + esc(cur.s.single ? 'Ungrouped' : cur.s.name) : ''}${cur?.s && (cur.s.notes || cur.s.single && !gone()) ? ` · <button class="quiet series-notes" data-act="notes" data-id="${esc(cur.s.id)}">${cur.s.notes ? esc(plural(cur.s.notes, 'note')) : 'Notes'}</button>` : ''}</div><h1>${titleHtml}</h1></div></div>`;
   if (data) {
     const d = lastDone(), talk = data.waiting.length, mine = data.owner.by === me.email;
-    const noConsent = !data.owner.consent && (mine
+    const noConsent = !data.owner.consent && (mine && works()
       ? '<button class="quiet inline-cta" data-act="ticks">select series credentials</button>, then comment or wake it, to start one'
       : data.owner.by ? `${esc(nameOf(data.owner.by))} needs to select series credentials` : 'series needs an owner and credentials');
     const live = liveRunStatus();
@@ -995,6 +1011,7 @@ function renderBar() {
       : noConsent ? `<span>${d?.error ? `<span class="bad" title="${esc(`${d.error} · ${fullWhen(d.at)}`)}">Run ${d.run} failed · ${hhmm(d.at)}</span> · ` : d ? `<span title="${esc(fullWhen(d.at))}">Last run ${hhmm(d.at)}</span> · ` : 'No run yet: '}${noConsent}</span>`
       : d?.error ? `<span class="bad" title="${esc(`${d.error} · ${fullWhen(d.at)}`)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
       : d ? `<span title="${esc(fullWhen(d.at))}">Agent idle · Last run ${hhmm(d.at)}</span>` : 'No run yet';
+    const viewing = !works() && !archived() && data.doc.status === 'open' ? '<span class="viewing" title="You view this workspace: its owners and members work in it">Viewer · read-only</span> · ' : '';
     const allW = open ? seriesWakesOf(cur.s) : [], next = allW.find(k => !k.paused), allPaused = !next && allW.length > 0;
     const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next wake ${esc(fullWhen(next.at))}"` : allPaused ? ' title="All schedules are paused"' : ''}>${ICON.alarm}${next ? `Wakes ${soon(next.at)}` : allPaused ? 'Paused' : 'No wake'}</button>` : '';
     const del = cur.w.manage && !gone() ? '<a class="del" data-act="delete" title="For those who manage the workspace: delete it, and all the server holds of it">Delete\u2026</a>' : '';
@@ -1006,7 +1023,7 @@ function renderBar() {
     if (cur.s.single && !gone()) btns += '<button class="btn top" data-act="settings">Series settings</button>';
     // One control opens and closes the side panel, where it stays, with what waits there as its badge.
     btns += `<button class="ptog ${ui.open ? 'on' : ''}" data-act="panel" title="${ui.open ? 'Close' : 'Open'} the conversation"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M10 2.5v11"/>${ui.open ? '<rect x="10" y="2.5" width="4.5" height="11" fill="currentColor" stroke="none" opacity=".35"/>' : ''}</svg>${talk ? `<span class="badge">${talk}</span>` : ''}</button>`;
-    h += `<div class="bar-acts"><div class="state">${state}</div>${skippedWakeHtml(data.wakeCheck, allW)}<div class="bar-btns">${btns}</div></div>`;
+    h += `<div class="bar-acts"><div class="state">${viewing}${state}</div>${skippedWakeHtml(data.wakeCheck, allW)}<div class="bar-btns">${btns}</div></div>`;
   }
   put($('#bar'), h);
 }
@@ -1014,7 +1031,7 @@ function renderBar() {
 function owner() {
   const r = data.owner, mine = r.by === me.email;
   return `<span class="owner" tabindex="0">${mine ? 'Your series' : r.by ? person(r.by) : 'No series owner'}<span class="about">Series owner for every instance. The owner closes instances. Their acts and answers to the agent's named asks start runs. Credentials are selected for the whole series, not this instance.${r.since ? `<br>Since ${when(r.since)}.` : ''}<br>${!r.consent ? 'No execution consent.' : r.ticked.length ? `Series credentials: ${esc(r.ticked.join(', '))}` : 'Explicit credentialless consent.'}</span></span>`
-    + (mine && !archived() ? `<button class="creds" data-act="ticks">Series credentials: ${r.consent ? credentials(r) : 'consent needed'}</button>` : '');
+    + (mine && !readOnly() ? `<button class="creds" data-act="ticks">Series credentials: ${r.consent ? credentials(r) : 'consent needed'}</button>` : '');
 }
 
 // The selected series credentials at a glance, by kind, such as "Mail · 2 folders".
@@ -1226,7 +1243,7 @@ function renderPanes() {
   const show = !!(data && !gone());
   $('#pbar').hidden = $('#pane-tools').hidden = !show;
   $('#outs').hidden = $('#steps').hidden = $('#view').hidden = !data;
-  if (!data) return put($('#ins'), `<div class="empty">${archived() ? 'Archived · read-only' : cur?.s ? (cur.s.owner === me.email ? 'No instance yet. Make one with + by the series.' : 'No instance yet.') : cur ? 'No series yet. Make one with + by the workspace.' : me.can.includes('create') ? 'No workspace yet. Make one with + by the filter.' : 'No workspace yet: an admin makes one or adds you to one.'}</div>`);
+  if (!data) return put($('#ins'), `<div class="empty">${archived() ? 'Archived · read-only' : cur?.s ? (cur.s.owner === me.email && works() ? 'No instance yet. Make one with + by the series.' : 'No instance yet.') : cur ? works() ? 'No series yet. Make one with + by the workspace.' : 'No series yet.' : me.can.includes('create') ? 'No workspace yet. Make one with + by the filter.' : 'No workspace yet: an admin makes one or adds you to one.'}</div>`);
   if (gone()) {
     $('#outs').hidden = $('#steps').hidden = $('#view').hidden = $('#pane-tools').hidden = true;
     return put($('#ins'), `<div class="empty">${esc(nameOf(gone().by))} deleted ${esc(cur.i.label)} ${when(gone().at)}. Nothing is left of it here but its place in ${esc(cur.s.single ? 'the workspace' : cur.s.name)}.</div>`);
@@ -1352,16 +1369,17 @@ function callVerdictHtml(e) {
   const s1 = p.action !== 'allow' || s2
     ? ` <span class="ba-pill${p.action !== 'allow' ? ' ba-warn' : ''}">${esc(p.action)} \u00b7 ${esc(p.ruleId)}</span>`
     : '';
-  return s1 + s2;
+  const draft = !e.draftAttempt ? '' : e.status === 201 && !e.incomplete && !e.failed
+    ? '<div><b>Draft created</b> · Microsoft Graph returned 201</div>'
+    : '<div><b>Draft creation not confirmed.</b> Check Outlook before trying again.</div>';
+  return draft + s1 + s2;
 }
 
-const accuracyPriorities = { low: 'Flexible', standard: 'Standard', critical: 'High' };
 function routeDetail(r) {
   if (!r?.config || !r.weights) return '';
   const weights = Object.entries(r.weights).map(([id, p]) => `${id} ${+(100 * p).toFixed(4)}%`).join(', ');
   const draw = r.draw == null ? '' : ` · draw ${r.draw}`;
-  const priority = Object.hasOwn(accuracyPriorities, r.stakes) ? `Accuracy priority · ${accuracyPriorities[r.stakes]}` : r.stakes;
-  const policy = [priority, r.status === 'protected' || r.status === 'invalid' ? r.status : '', r.version ?? r.hash?.slice(0, 10)].filter(Boolean).map(k => ` · ${k}`).join('');
+  const policy = [r.status === 'protected' || r.status === 'invalid' ? r.status : '', r.version ?? r.hash?.slice(0, 10)].filter(Boolean).map(k => ` · ${k}`).join('');
   return `<div class="d">${esc(`${r.config.model} · ${r.config.thinking} · selected ${r.choice} (${weights})${draw}${policy}`)}</div>`;
 }
 function actualDetail(actual) {
@@ -1371,6 +1389,11 @@ function actualDetail(actual) {
     return `<div class="d">${esc(`Pi reported ${model} · ${effort} · ${plural(a.turns, 'turn')}`)}</div>`;
   }).join('') : '';
 }
+// A new sign-off records the series owner even without consent. A wholly unstamped legacy sign-off is not proof of that.
+const recordOnlyApproval = e => e.op === 'signoff' && e.approved !== false
+  && typeof e.authorityOwner === 'string' && e.authorityOwner.length > 0 && e.authorityEpoch === undefined;
+const approvalLabel = e => recordOnlyApproval(e) ? 'Approval recorded only' : 'Approved';
+
 function logText(e) {
   const w = e.see && e.op === 'comment' ? agentOf(e) : actor(e.by, e.at, e.run);
   const item = id => esc(data.doc.items.find(i => i.id === id)?.name ?? id);
@@ -1391,7 +1414,7 @@ function logText(e) {
     done: () => `Run ${e.run} finished${e.aborted ? ' (stopped)' : ''} · ${took(e)} · ${usd(e.cost, e.estimated)}${e.error ? `<div class="d">${esc(e.error)}</div>` : ''}${actualDetail(e.actual)}`,
     interrupt: () => `${w} interrupted the run${e.why ? `<div class="d">${esc(e.why)}</div>` : ''}`,
     close: () => `${w} closed the instance${e.accepted ? `<div class="d">Accepting what the agent did for ${e.accepted.length} ask${e.accepted.length > 1 ? 's' : ''} still waiting</div>` : ''}${e.commit ? `<div class="d">Commit <code>${e.commit.slice(0, 7)}</code></div>` : ''}`,
-    signoff: () => `${w} ${e.approved === false ? 'rejected' : 'approved'}${e.on ? ` c${e.on}` : ''}<div class="d">${e.text ? `${esc(e.text)} · ` : ''}Commit <code>${e.commit.slice(0, 7)}</code></div>`,
+    signoff: () => `${w} ${e.approved === false ? 'rejected' : recordOnlyApproval(e) ? 'recorded approval only for' : 'approved'}${e.on ? ` c${e.on}` : ''}<div class="d">${e.text ? `${esc(e.text)} · ` : ''}Commit <code>${e.commit.slice(0, 7)}</code></div>`,
     reject: () => `${w} rejected c${e.on}${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
     dismiss: () => `${w} dismissed c${e.on}${e.text ? `<div class="d">${esc(e.text)}</div>` : ''}`,
     withdraw: () => `${w} withdrew c${e.on}${e.see ? `, answered in c${e.see}` : ''}<div class="d">${esc(e.text)}</div>`,
@@ -1425,6 +1448,9 @@ function logText(e) {
       : e.action === 'refused' ? `Run ${e.run} goes on without ${esc(e.site)}<div class="d">${esc(e.why)}</div>`
       : e.action === 'allowed' ? `${w} let ${e.login ? `${person(e.login)}'s ` : ''}${esc(e.site)} reach ${esc(e.allowed.join(', '))}${Object.entries(e.why ?? {}).map(([h, y]) => `<div class="d">${esc(h)}: ${esc(y)}</div>`).join('')}`
       : e.action === 'drive' ? `${w} took control of run ${e.run}'s browser on ${esc(e.site)}`
+      : ['audit-gap', 'manual-ended', 'manual-uncertain'].includes(e.action) ? esc(e.text)
+      : e.action === 'manual-drive' ? `${w} took manual control on ${esc(e.site)}; business checks paused for that browser`
+      : e.action === 'manual-cancelled' ? `Manual handoff on ${esc(e.site)} was not confirmed; check the website before retrying`
       : `${w} closed run ${e.run}'s browser${e.site ? ` on ${esc(e.site)}, in ${person(e.login)}'s login` : ''}<div class="d">${e.error ? esc(e.error) : `${e.requests} requests${e.writes ? `, ${e.writes} writes` : ''}${e.blocked ? `, ${e.blocked} blocked` : ''}${e.cdp ? `, ${e.cdp} CDP` : ''}${e.shots ? `, ${e.shots} shots` : ''}`}</div><div class="f">${e.sessionId ? `<button class="btn" data-act="browser-audit" data-session="${esc(e.sessionId)}">Audit timeline</button> ` : ''}${e.file ? `<a data-act="preview" data-file="${esc(e.file)}">${esc(e.file)}</a>` : ''}${e.cdpFile ? ` · <a data-act="preview" data-file="${esc(e.cdpFile)}">${esc(e.cdpFile)}</a>` : ''}</div>`,
     shot: () => isPublishedV2Session(e.sessionId)
       ? `Run ${e.run}'s browser on ${esc(e.site)} <button class="btn" data-act="browser-audit" data-session="${esc(e.sessionId)}">Verified screenshot${e.shotSeq ? ` #${esc(String(e.shotSeq))}` : ''}</button>`
@@ -1433,7 +1459,9 @@ function logText(e) {
   }[e.op]?.() ?? `${w} ${esc(e.op)}`;
 }
 
-const canDecideProposal = e => !!data.decidableProposals?.includes(e.seq);
+// An ask from before questions and proposals, ask true, may have been either.
+const isProposal = e => e?.ask === 'proposal' || e?.ask === true;
+const canDecideProposal = e => !!data?.decidableProposals?.includes(e?.seq);
 const canDismissAsk = e => editable() && ownsInst() && !!data.dismissibleAsks?.includes(e.seq);
 
 // Threads and expired logins that need you, with nonblocking note notices alongside.
@@ -1441,25 +1469,25 @@ function renderNeeds() {
   $('#draining').hidden = me.draining == null;
   put($('#draining'), me.draining == null ? '' : `An update is waiting for ${plural(me.draining, 'run')} to finish; new runs start after it.`);
   const held = data?.owner.by === me.email ? (data.held ?? []).map(l => lastExpired(l, me.email)).filter(Boolean) : [];
-  const act = (e, mode, name) => `<button class="btn ${mode === 'reply' ? 'reply-to' : ''}" data-act="reply" data-mode="${mode}" data-seq="${e.seq}">${name}</button>`;
+  const replyBtn = e => `<button class="btn reply-to" data-act="reply" data-mode="reply" data-seq="${e.seq}">Reply</button>`;
   const dismissBtn = e => canDismissAsk(e) ? `<button class="quiet" data-act="ask-dismiss" data-instance="${esc(cur.i.id)}" data-seq="${e.seq}" title="Quietly drop this without starting a run">Dismiss</button>` : '';
   const waitItems = data ? data.waiting.filter(w => w.who === me.email).map(w => logAt(w.seq)).filter(Boolean) : [];
   let waitHtml = '';
+  const jump = (e, text, cls) => `<button class="${cls}" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${e.seq}">${text}</button>`;
   if (waitItems.length && ui.open) {
     const first = waitItems[0];
-    const hasProp = waitItems.some(e => e.ask === 'proposal' || e.ask === true);
+    const hasProp = waitItems.some(isProposal);
     const lbl = waitItems.length === 1
       ? ({ question: 'Question', proposal: 'Proposal', true: 'Ask' }[first.ask] ?? 'Note')
       : `${waitItems.length} waiting on you`;
-    waitHtml = `<div class="needs-jump"><b class="${hasProp ? 'propose' : ''}">${lbl}</b><span>${esc(plainQuote(first.text))}</span><button class="quiet" data-act="cref" data-inst="${esc(cur.i.id)}" data-seq="${first.seq}">View in conversation \u2192</button></div>`;
+    waitHtml = `<div class="needs-jump"><b class="${hasProp ? 'propose' : ''}">${lbl}</b><span>${esc(plainQuote(first.text))}</span>${jump(first, 'View in conversation \u2192', 'quiet')}</div>`;
   } else {
     waitHtml = waitItems.map(e => `<div><b class="${e.ask === 'proposal' ? 'propose' : ''}">${{ question: 'Question', proposal: 'Proposal', true: 'Ask' }[e.ask] ?? 'Note'}</b><span>${esc(plainQuote(e.text))}</span>`
-      + (!editable() ? `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`
-        : e.ask === 'proposal' || e.ask === true ? (canDecideProposal(e) ? act(e, 'approve', 'Approve\u2026') + act(e, 'reject', 'Reject\u2026') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`)
-        : canAnswerAsk(e) ? act(e, 'reply', 'Reply') : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + dismissBtn(e) + '</div>').join('');
+      + (isProposal(e) ? jump(e, editable() && canDecideProposal(e) ? 'Review proposal' : 'Open', 'btn')
+        : editable() && canAnswerAsk(e) ? replyBtn(e) : `<button class="btn" data-act="thread" data-thread="${esc(e.thread)}">Open</button>`) + dismissBtn(e) + '</div>').join('');
   }
   const h = waitHtml
-    + (data?.noteNotices ?? []).map(n => noteNoticeHtml(cur.s, n)).join('')
+    + (works() ? data?.noteNotices ?? [] : []).map(n => noteNoticeHtml(cur.s, n)).join('')
     + (cur?.s ? ownershipHtml(cur.w, cur.s) : '')
     + held.map(e => `<div><b>Login</b><span>${e.login === 'openrouter' ? 'Your OpenRouter key is out of credits' : `Your ${esc(e.name)} login has expired`}: ${willAutoResume(e) ? 'this instance resumes automatically once you save a new one' : 'sign in again, then comment or wake this instance to resume'}</span>${signInHtml(e.login, e.name, 'needs')}</div>`).join('');
   $('#needs').hidden = !h;
@@ -1498,13 +1526,13 @@ function renderLog(force = false) {
   // Its two sides, the conversation and the audit, one shown at a time: a half-written comment waits on the other's.
   put($('#lh'), `<div class="lh-row"><span class="seg">${[['Conversation', !ui.audit], ['Audit', ui.audit]].map(([side, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="audit"'}>${ICON[side === 'Audit' ? 'person' : 'chat']}${side}</button>`).join('')}</span>`
     + '<button class="x" data-act="panel" title="Close">\u00D7</button></div>'
-    + (!ui.audit ? `<div class="lh-sub"><span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span></div>` : ''));
+    + (!ui.audit ? `<div class="lh-sub"><span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span>${repeatButton(cur.w, cur.s)}</div>` : ''));
   $('#conv').hidden = ui.audit;
   if (force || !drafting) put($('#conv'), conversationHtml());
   else for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
   for (const [k, v] of Object.entries(draft.kept)) {
     const [seq, mode] = k.split(':'), box = mode ? $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"] textarea`) : $(`#${k}`);
-    if (box) { box.value = v; if (box.id === 'newcomment') autoGrow(box); delete draft.kept[k]; }
+    if (box) { box.value = v; if (box.id === 'newcomment') { autoGrow(box); showDraftHint(v); } delete draft.kept[k]; }
   }
   for (const [k, fl] of Object.entries(draft.keptFiles ?? {})) {
     const [seq, mode] = k.split(':'), inp = mode ? $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"] input[type=file]`) : $(`#${k}`);
@@ -1631,19 +1659,24 @@ async function toggleAuditRun(runNum) {
 // it's in may take control of it, popped over the page with an orange border until they give it back, it closes or they go to another instance.
 function renderPlayer() {
   const sites = data?.run?.browsers ?? [], site = sites.includes(ui.site) ? ui.site : sites[0];
-  if (!data?.run?.yours.includes(site) || ui.drive !== `${cur?.i?.id}/${site}`) ui.drive = null;
+  const guard = data?.run?.browserGuard?.[site], sid = data?.run?.browserIds?.[site];
+  if (!works() || !data?.run?.yours.includes(site) || ui.drive !== `${cur?.i?.id}/${site}` || (ui.driveSid !== null && sid !== ui.driveSid) || (guard && ui.driveSid !== sid)) {
+    ui.drive = ui.driveSid = null;
+  }
   if (ui.playerOpen && cur?.i?.id && (!site || !sites.some(s => ui.playerOpen === `${cur.i.id}/${s}`))) ui.playerOpen = null;
-  const drive = !!ui.drive;
+  const drive = !!ui.drive, manual = drive && !!guard;
   const folded = !isPlayerOpen(site);
   $('#player').hidden = !site;
   $('#player').classList.toggle('drive', drive);
   $('#player').classList.toggle('folded', Boolean(site && folded && !drive));
   // Emptied as it hides, so a browser opened again is a new view.
+  const sidAttr = guard && sid ? ` data-sid="${esc(sid)}"` : '';
   put($('#player'), !site ? '' : `<div class="plh"><b>Run ${data.run.n}'s browser</b>${sites.length > 1 && !drive ? `<span class="seg">${sites.map(s => `<button class="${s === site ? 'sel' : ''}" data-act="watch" data-site="${esc(s)}">${esc(s)}</button>`).join('')}</span>` : `<span>on ${esc(site)}${drive ? ', in your control' : ''}</span>`}`
-    + (drive ? '<button class="quiet" data-act="drive">Give back control</button></div>'
-      : `${data.run.yours.includes(site) ? `<button class="quiet" data-act="drive" data-site="${esc(site)}" title="Pops it over the page for you to use, in your login, while the run goes on">Take control</button>` : ''}`
-        + `${steers() ? `<button class="quiet" data-act="stop-browser" data-site="${esc(site)}" title="Closes this browser session; the agent run continues">Stop browser</button>` : ''}<button class="x" data-act="player" data-site="${esc(site)}" title="${folded ? 'Open' : 'Fold'}">${folded ? '\u25B4' : '\u25BE'}</button></div>`)
-    + (folded && !drive ? '' : `<iframe src="/runs/${cur.i.id}/${enc(site)}/view?${drive ? 'drive' : 'watch'}${data.run.browserIds?.[site] ? `&sid=${enc(data.run.browserIds[site])}` : ''}" title="Run ${data.run.n}'s browser on ${esc(site)}"></iframe>`));
+    + (manual ? '<span>Manual control · business checks off when connected</span>' : guard ? `<span>${guard.manual ? 'Owner in manual control' : guard.mode === 'enforce' ? 'Protected browser' : 'Browser guard observing'}</span>` : '')
+    + (drive ? `<button class="quiet" data-act="drive"${sidAttr}${manual ? ` data-site="${esc(site)}"` : ''}>${manual ? 'Give back and close' : 'Give back control'}</button></div>`
+      : `${works() && data.run.yours.includes(site) && (!guard || sid && !guard.manual) ? `<button class="quiet" data-act="drive" data-site="${esc(site)}"${sidAttr} title="Pops it over the page for you to use, in your login, while the run goes on">${guard ? 'Take manual control' : 'Take control'}</button>` : ''}`
+        + `${steers() ? `<button class="quiet" data-act="stop-browser" data-site="${esc(site)}"${sidAttr} title="Closes this browser session; the agent run continues">Stop browser</button>` : ''}<button class="x" data-act="player" data-site="${esc(site)}" title="${folded ? 'Open' : 'Fold'}">${folded ? '\u25B4' : '\u25BE'}</button></div>`)
+    + (folded && !drive ? '' : `<iframe src="/runs/${cur.i.id}/${enc(site)}/view?${drive ? 'drive' : 'watch'}${sid ? `&sid=${enc(sid)}` : ''}${manual ? '&manual=1' : ''}" title="Run ${data.run.n}'s browser on ${esc(site)}"></iframe>`));
 }
 
 // The audit shows with the session's steps, fetched for it.
@@ -1897,7 +1930,7 @@ function threadsOf() {
     if (e.op === 'comment') t.posts.push({ ...e, under, waits: waiting.get(e.seq) });
     else if (e.op === 'dismiss') t.posts.push({ ...e, under, text: `Dismissed${e.text ? `: ${e.text}` : ''}` });
     // A sign-off with approved false is rf 0.12's reject.
-    else t.posts.push({ ...e, under, text: `${e.op === 'reject' || e.approved === false ? 'Rejected' : 'Approved'}${e.text ? `: ${e.text}` : ''}` });
+    else t.posts.push({ ...e, under, text: `${e.op === 'reject' || e.approved === false ? 'Rejected' : approvalLabel(e)}${e.text ? `: ${e.text}` : ''}` });
   }
   const handledUpTo = Math.max(logIndex().seen, data?.run?.sent ?? 0);
   for (const t of out.values()) Object.assign(t, {
@@ -1924,9 +1957,9 @@ function noteChip(state) {
 }
 
 // A comment, with its reactions, its cN, which copies a link to it, and Reply, or, for a proposal this person hasn't approved or
-// rejected, Approve and Reject, each opening a box of its own, there all along so that it opens where it is, and how many runs went
-// since, which may have changed what it links; then what hangs under it, three levels deep, past which a link opens the rest as a
-// thread of its own. A long one folds until More. Its twisty collapses it, with what hangs under it, to its first line, as this
+// rejected, its full text with Approve and Reject below, and how many runs went since, which may have changed what it links;
+// then what hangs under it, three levels deep, past which a link opens the rest as a thread of its own. Other long posts fold
+// until More. A twisty collapses the post, with what hangs under it and any actions, to its first line, as this
 // browser keeps it until someone adds to it. One the agent withdrew shows as why, a line until a click opens it.
 // For a long agent post containing a Markdown table, truncate at a clean block or row boundary so collapsing never slices mid-table or hides its horizontal scrollbar.
 function previewMd(text) {
@@ -1962,13 +1995,12 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
   const kids = flat ? [] : t.posts.filter(k => k.under === p.seq), open = editable();
   const deciding = pendingDecisions.has(`${cur.i.id}:${p.seq}`);
   const offApprove = data.run || deciding ? ' disabled' : '', offApproveTitle = data.run ? ' title="Available when the run ends"' : '', offAny = deciding ? ' disabled' : '';
-  // An ask from before questions and proposals, ask true, may have been either.
-  const proposal = p.ask === 'proposal' || p.ask === true, kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
+  const proposal = isProposal(p), kind = p.ask === 'proposal' ? 'propose' : p.ask ? 'ask' : '';
   const decides = open && proposal && canDecideProposal(p) && p.seq > copied() && !p.withdrawn, since = decides && logIndex().runs.filter(e => e.seq > p.seq).length;
   const chip = `<span class="note-state">${noteChip(data.noteStates?.[`c${p.seq}`])}</span>`;
   const agentMd = !p.see && p.by === 'agent' && p.op === 'comment';
   const hasTable = agentMd && /(?:^|\n)\s*\|/.test(p.text);
-  const rawLong = !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12);
+  const rawLong = !decides && !ui.full.has(p.seq) && (p.text.length > 900 || p.text.split('\n').length > 12);
   const bodyText = rawLong && hasTable ? previewMd(p.text) : p.text;
   const tablePreview = rawLong && hasTable && bodyText.length < p.text.trimEnd().length;
   const long = rawLong && (!hasTable || tablePreview);
@@ -1983,14 +2015,17 @@ function postHtml(t, p, depth, flat = false, folds = JSON.parse(localStorage[`fo
   const box = (mode, hint, placeholder, button) => `<div class="reply" data-mode="${mode}" ${draft.replying.get(p.seq) === mode ? '' : 'hidden'}>${hint ? `<div class="hint">${hint}</div>` : ''}<textarea rows="2" placeholder="${placeholder}"></textarea>${mode === 'reply' && ownsInst() ? '<input type="file" multiple>' : ''}<div class="row2">${button}<button class="quiet" data-act="reply" data-mode="${mode}" data-seq="${p.seq}">Cancel</button></div></div>`;
   const canReply = open && p.op === 'comment' && !proposal && canAnswerAsk(p);
   const canDismiss = open && p.op === 'comment' && canDismissAsk(p) && !p.withdrawn;
-  let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
+  const approvalWarning = decides && !data.owner.consent ? `approval-record-only-${p.seq}` : '';
+  const describeApproval = approvalWarning ? ` aria-describedby="${approvalWarning}"` : '';
+  let h = `<div class="post ${kind} ${gone ? 'withdrawn' : ''} ${p.waits ? 'waits' : ''}" data-seq="${p.seq}"${decides ? ' tabindex="-1"' : ''}${p.noteFor ? ' data-note-proposal' : ''}>${gone ? `<div class="gone" data-act="withdrawn" data-seq="${p.seq}" title="Fold it again"><span class="fold">\u25BE</span>${gone}</div>` : ''}${quote}<button class="fold" data-act="fold" data-seq="${p.seq}" data-end="${end(p)}" title="Collapse">\u25BE</button>${head}${timeHtml(p.at)}${p.op === 'comment' ? ` <a class="cn" data-act="copylink" data-seq="${p.seq}" title="Copy a link to this comment">c${p.seq}</a>` : ''}${p.to ? ` \u00b7 to ${who(p.to)}` : ''}${chip}${p.waits ? ` \u00b7 waits on ${who(p.waits)}` : ''}${since ? ` \u00b7 <span title="What it links may have changed since: check it before approving">${since} run${since > 1 ? 's' : ''} since</span>` : ''}${p.commit ? ` \u00b7 commit <code>${p.commit.slice(0, 7)}</code>` : ''}</span>`
     + `<div class="pb ${agentMd ? 'say ' : ''}${long ? 'long' : ''}${tablePreview ? ' table-preview' : ''}">${p.see ? esc(p.text) : crefs(agentMd ? md(bodyText) : esc(p.text))}</div>${long ? `<a class="more" data-act="more" data-seq="${p.seq}">More</a>` : ''}`
     + (p.files ?? []).map(f => `<div class="f">${attachmentHtml(f, true)}</div>`).join('');
+  if (approvalWarning) h += `<div class="sub" id="${approvalWarning}">Until the owner saves Series credentials, approving closes this proposal for the record. It won’t authorize the agent now or later.</div>`;
   if (p.op === 'comment' && (canReply || decides || canDismiss)) h += `<div class="pa">${canReply ? `<button class="pa-btn reply-to" data-act="reply" data-seq="${p.seq}">Reply</button>` : ''}`
-    + `${decides ? `<button class="pa-btn approve" data-act="approve" data-seq="${p.seq}"${offApprove}${offApproveTitle}>Approve</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}"${offAny}>Reject\u2026</button><button class="pa-btn dismiss" data-act="reply" data-mode="approve" data-seq="${p.seq}"${offApprove} title="${data.run ? 'Available when the run ends' : 'Approve with a note'}">+ note</button>` : ''}`
+    + `${decides ? `<button class="pa-btn approve" data-act="approve" data-seq="${p.seq}"${offApprove}${offApproveTitle}${describeApproval}>Approve</button><button class="pa-btn reject" data-act="reply" data-mode="reject" data-seq="${p.seq}"${offAny}>Reject\u2026</button><button class="pa-btn dismiss" data-act="reply" data-mode="approve" data-seq="${p.seq}"${offApprove} title="${data.run ? 'Available when the run ends' : 'Approve with a note'}">+ note</button>` : ''}`
     + `${canDismiss ? `<button class="pa-btn dismiss" data-act="ask-dismiss" data-instance="${esc(cur.i.id)}" data-seq="${p.seq}"${offAny} title="Quietly drop this without starting a run">Dismiss</button>` : ''}</div>`;
   if (canReply) h += box('reply', '', 'Reply', `<button class="btn" data-act="reply-post" data-seq="${p.seq}">Reply</button><span class="quiet-reply">No new run</span>`);
-  if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve-note" data-seq="${p.seq}"${offApprove}${offApproveTitle}>Approve</button>`)
+  if (decides) h += box('approve', '', 'A note, if you like', `<button class="btn commit" data-act="approve-note" data-seq="${p.seq}"${offApprove}${offApproveTitle}${describeApproval}>Approve</button>`)
     + box('reject', '', 'What is missing or should change, if you like', `<button class="btn" data-act="reject" data-seq="${p.seq}"${offAny}>Reject</button>`);
   if (kids.length) h += depth < 3 ? `<div class="kids">${kids.map(k => postHtml(t, k, depth + 1, false, folds)).join('')}</div>` : `<a class="more" data-act="alone" data-seq="${p.seq}">Continue this thread \u2192 ${all(p.seq)} more</a>`;
   return h + '</div>';
@@ -2093,9 +2128,11 @@ function conversationHtml() {
       : '';
   if (open && mine) h += `<div class="compose">${liveFoot}${draft.on ? `<div class="compose-on"><h3>Comment on ${name(draft.on)}${draft.ref ? ` at ${esc(draft.ref)}` : ''}</h3><button class="quiet" data-act="clear-on" title="Comment on the instance instead">\u00d7</button></div>` : ''}`
     + (!data.starts ? '<div class="sub">Save series credentials to start runs</div>' : '')
-    + `<textarea id="newcomment" rows="1" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'Message the agent…'}"></textarea><input type="file" id="newfiles" class="sr-file" aria-label="Attach files" tabindex="-1" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button><label class="attach-btn" for="newfiles" tabindex="0" role="button" aria-label="Attach files" title="Attach files">${ICON.clip}<span class="attach-cnt"></span></label>${data.starts ? `<label class="stage-quiet" title="Applies to comments and replies. A run already in progress still receives them."><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Don’t start a run</label>` : ''}</div></div>`;
+    + `<textarea id="newcomment" rows="1" placeholder="${!data.starts ? "Comment (won't start a run until you save series credentials)" : first ? 'What should the agent do? Drop files here too' : 'Message the agent…'}"></textarea><input type="file" id="newfiles" class="sr-file" aria-label="Attach files" tabindex="-1" multiple><div class="row2"><button class="btn primary" data-act="comment">Comment</button>${mayRepeat(cur.w, cur.s) ? '<button class="btn" data-act="repeat-compose" title="Use these words for an Outlook draft approval instead of posting a comment">Record as repeat</button>' : ''}<label class="attach-btn" for="newfiles" tabindex="0" role="button" aria-label="Attach files" title="Attach files">${ICON.clip}<span class="attach-cnt"></span></label>${data.starts ? `<label class="stage-quiet" title="Applies to comments and replies. A run already in progress still receives them."><input type="checkbox" id="comment-quiet"${draft.quiet ? ' checked' : ''}> Don’t start a run</label>` : ''}</div>`
+    + (mayRepeat(cur.w, cur.s) ? '<output id="repeat-hint" for="newcomment" hidden></output>' : '') + '</div>';
+  else if (data.doc.status === 'open' && !works() && !archived()) h += `<div class="compose view-only">${liveFoot}<div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. ` : ''}You view this workspace: only its owners and members leave feedback.</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Read Series Notes</button></div></div>`;
   else if (open) h += `<div class="compose view-only">${liveFoot}<div class="sub">${data.owner.by ? `Owned by ${esc(nameOf(data.owner.by))}. View-only here — leave feedback or requests in Series Notes.` : 'No series owner selected. Leave feedback or requests in Series Notes.'}</div><div class="row2"><button class="btn" data-act="notes" data-id="${esc(cur.s.id)}">Open Series Notes</button></div></div>`;
-  if (data.doc.status === 'closed' && !archived() && steers()) h += '<div class="compose"><div><button class="btn" data-act="outcome">Record outcome</button></div></div>';
+  if (data.doc.status === 'closed' && !readOnly() && steers()) h += '<div class="compose"><div><button class="btn" data-act="outcome">Record outcome</button></div></div>';
   return h;
 }
 
@@ -2155,7 +2192,7 @@ function renderCard() {
   if (item.file) h += `${canPreview(item.file) ? `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button>` : ''}<a class="btn" href="${fileUrl(item.file)}">Download</a>`;
   if (canExec() && !wide) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">Upload…</button>`;
   if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
-  if (data.doc.status === 'closed' && !archived() && steers()) h += `<button class="btn" data-act="outcome" data-item="${esc(item.id)}">Outcome\u2026</button>`;
+  if (data.doc.status === 'closed' && !readOnly() && steers()) h += `<button class="btn" data-act="outcome" data-item="${esc(item.id)}">Outcome\u2026</button>`;
   h += `<button class="btn primary" data-act="uncard" style="margin-left:auto">Close</button></div>`;
   const cardChanged = drawn.get(card) !== h;
   put(card, h);
@@ -2338,7 +2375,9 @@ function browserAuditRowsHtml(ba) {
     const pol = e.policy
       ? `<span class="ba-pill${e.policy.action !== 'allow' ? ' ba-warn' : ''}">${esc(e.policy.action)} \u00b7 ${esc(e.policy.ruleId)}</span>${s2 ? `<span class="ba-pill${s2.action !== 'allow' ? ' ba-warn' : ''}">stage2: ${esc(s2.action)}</span>${typeof s2.shotSeq === 'number' ? `<span class="ba-pill">shot #${esc(String(s2.shotSeq))}</span>` : ''}` : ''}` : '';
     const s2Reason = s2?.reason ? `<div class="ba-sub">Stage 2 (${esc(s2.action)}): ${esc(s2.reason)}</div>` : '';
-    return `<div class="ba-card ba-http${it.isWrite ? ' ba-write' : ''}${e.live || e.liveAtEnd ? ' ba-live' : ''}" data-kind="http" data-write="${it.isWrite ? '1' : '0'}"><div class="ba-hdr">${ts}<span class="ba-pill${it.isWrite ? ' ba-pill-write' : ''}">${esc(eff)}</span><span class="ba-pill">${esc(String(e.status ?? 0))}</span>${pol}${e.live || e.liveAtEnd ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${warns.map(w => `<span class="ba-pill ba-warn">${esc(w)}</span>`).join('')}<span class="ba-url">${esc(e.url || '')}</span></div>${acts}${s2Reason}${preview}${shape}</div>`;
+    const guard = e.guard && ({ allow: 'Guard allowed', deny: 'Guard denied', timeout: 'Guard timed out', cancelled: 'Guard cancelled', unsupported: 'Guard unsupported request', observe: 'Guard observed', manual: 'Manual control' })[e.guard.result];
+    const dispatch = e.guard && ({ dispatched: 'Sent', not_dispatched: 'Not sent', unknown: 'Delivery unknown' })[e.dispatch];
+    return `<div class="ba-card ba-http${it.isWrite ? ' ba-write' : ''}${e.live || e.liveAtEnd ? ' ba-live' : ''}" data-kind="http" data-write="${it.isWrite ? '1' : '0'}"><div class="ba-hdr">${ts}<span class="ba-pill${it.isWrite ? ' ba-pill-write' : ''}">${esc(eff)}</span><span class="ba-pill">${esc(String(e.status ?? 0))}</span>${pol}${guard ? `<span class="ba-pill">${esc(guard)}</span>` : ''}${dispatch ? `<span class="ba-pill">${esc(dispatch)}</span>` : ''}${e.live || e.liveAtEnd ? '<span class="ba-pill ba-live-pill">live control</span>' : ''}${warns.map(w => `<span class="ba-pill ba-warn">${esc(w)}</span>`).join('')}<span class="ba-url">${esc(e.url || '')}</span></div>${acts}${s2Reason}${preview}${shape}</div>`;
   }).join('');
 }
 
@@ -2350,23 +2389,22 @@ function browserAuditHtml(ba) {
   const filter = ba.filter ?? 'all';
   const tapSum = ba.cdpSummary ?? (ba.cdp ?? []).findLast(c => c?.rec === '_tap.summary');
   const filters = [['all', 'All'], ['key', 'Key'], ['writes', 'Writes'], ['blocked', 'Blocked / Errors'], ['shots', 'Shots'], ['cdp', 'CDP']];
+  const g = m.gaps ?? {};
+  const gaps = [g.ackGap && !g.remoteGone && 'could not collect the full audit',
+    g.spoolAnomalies && 'damaged local records', g.droppedGets && `${g.droppedGets} reads omitted`, g.refusedFull && `${g.refusedFull} refused requests omitted`,
+    g.droppedCdp && `${g.droppedCdp} CDP events omitted`, g.droppedShots && `${g.droppedShots} screenshots omitted`].filter(Boolean);
+  const incomplete = g.ackGap || gaps.length;
+  if (g.remoteGone) gaps.unshift('browser session unavailable at recovery');
   const mismatchMsg = [...(integ.tampered ?? []).map(f => `tampered ${f}`), ...(integ.missing ?? []).map(f => `missing ${f}`)].join(', ');
   return `<div class="ba-wrap"><div class="ba-meta">`
     + `<div class="ba-integ ${integ.ok ? 'ok' : 'bad'}">${integ.ok ? esc(`Host manifest verified (${integ.checked} files)`) : esc(`Integrity mismatch: ${mismatchMsg}`)}</div>`
-    + `<div class="ba-links">${m.file ? `<a href="${fileUrl(m.file)}">Download HTTP log</a>` : ''}${m.cdpFile ? ` · <a href="${fileUrl(m.cdpFile)}">Download CDP log</a>` : ''}${ba.policy ? ` · Policy: ${esc(String(ba.policy.totalWrites))} writes (${esc(String(ba.policy.flagged?.length ?? 0))} flagged)` : ''}</div>`
+    + (gaps.length ? `<div class="ba-integ bad">${incomplete ? 'Audit incomplete' : 'Audit warning'}: ${esc(gaps.join(' · '))}. Check the website before retrying.</div>` : '')
+    + `<div class="ba-links">${m.file ? `<a href="${fileUrl(m.file)}">Download HTTP log</a>` : ''}${m.cdpFile ? ` · <a href="${fileUrl(m.cdpFile)}">Download CDP log</a>` : ''}${m.guard ? ` · Browser guard: ${m.guard === 'enforce' ? 'protected' : 'observing'}` : ''}${ba.policy ? ` · Policy: ${esc(String(ba.policy.totalWrites))} writes (${esc(String(ba.policy.flagged?.length ?? 0))} flagged)` : ''}</div>`
     + `<div class="ba-bar"><span class="seg">${filters.map(([k, lbl]) => `<button class="${filter === k ? 'sel' : ''}" data-act="ba-filter" data-filter="${k}">${lbl}</button>`).join('')}</span><input type="text" id="ba-q" placeholder="Filter URL, action, method…" value="${esc(ba.q ?? '')}"></div>`
     + `</div><div class="ba-list" id="ba-list">${browserAuditRowsHtml(ba)}</div>`
     + (ba.hasMore ? `<div class="sub" style="padding:8px 0"><button class="btn" data-act="ba-more">Load more</button></div>` : '')
     + (tapSum?.methodCounts ? `<details class="ba-summary"><summary>CDP method counts</summary><pre>${esc(JSON.stringify(tapSum.methodCounts, null, 2))}</pre></details>` : '')
     + `</div>`;
-}
-
-function tierHtml(s) {
-  const canSet = s.owner === me.email || me.role === 'admin', tier = s.stakes ?? 'standard';
-  const opts = Object.entries(accuracyPriorities).map(([value, name]) => `<option value="${value}"${tier === value ? ' selected' : ''}>${name}</option>`);
-  return '<h3>Accuracy priority</h3><div class="sub" id="priority-hint">Helps RF choose a model for this series. Standard suits most work.</div>'
-    + `<div class="row2"><select id="series-tier" aria-label="Accuracy priority" aria-describedby="priority-hint"${canSet ? '' : ' disabled'}>${opts.join('')}</select>`
-    + (canSet ? '<button class="btn" data-act="save-tier" disabled>Save priority</button>' : '') + '</div><div id="tier-error" role="alert"></div>';
 }
 
 function renderPv() {
@@ -2404,6 +2442,7 @@ function renderPv() {
     : `<div class="sub" style="padding:8px 14px">Sign in as you always do, then ${pv.vpn ? 'Connect' : 'Save login'}. Only you see this browser. It closes in <b id="signin-clock"></b>. <span id="signin-status" role="status">${pv.saving ? 'Saving login…' : ''}</span>${!pv.vpn && me.can.includes('keepalive') ? `<label style="display:block;margin-top:6px"><input type="checkbox" id="keep"${pv.keep ? ' checked' : ''}> Keep the login alive for <select id="keep-until">${keepHours.map(hrs => `<option value="${hrs}"${hrs === selectedKeepHours ? ' selected' : ''}>${hrs} hours (${hrs / 24} ${hrs === 24 ? 'day' : 'days'})</option>`).join('')}</select>: the server opens the site every few minutes, so runs while you're away find you signed in.</label>` : ''}</div><div class="pvb"><iframe src="/signins/${pv.signin}/view?drive" title="${esc(pv.title)}" style="width:100%;height:100%;border:0"></iframe></div>`;
   else if (pv.settings?.kind === 'tokens') h += `<div class="pvb vl">${tokensHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'logins') h += `<div class="pvb vl">${loginsHtml(pv.settings)}</div>`;
+  else if (pv.settings?.kind === 'repeats') h += `<div class="pvb vl">${repeatHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'wakes') h += `<div class="pvb vl">${wakesHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'notes') h += `<div class="pvb vl">${notesHtml(pv.settings)}</div>`;
   else if (pv.settings?.kind === 'waiting') h += `<div class="pvb vl">${waiting().html || '<div class="sub">Nothing waits on you.</div>'}</div>`;
@@ -2423,7 +2462,7 @@ function renderPv() {
       const canSteerSeries = s.owner === me.email || !!sw?.manage;
       h += (s.single || !canSteerSeries ? '' : `<h3>Name</h3><input type="text" id="sname" value="${esc(s.name)}">`)
         + `<h3>Who starts runs</h3>${startsHtml(s)}<h3>Wakes</h3>${seriesWakesSummaryHtml(s)}`
-        + tierHtml(s)
+        + repeatButton(sw, s)
         + `<h3>Cost</h3><div class="sub">This series' runs have cost ${usd(s.cost, s.estimated)} so far, ${usd(s.cost / Math.max(1, s.closed), s.estimated)} per closed instance.</div>`
         + (sw?.archived ? (sw.manage ? '<div class="row2"><button class="btn" data-act="archive-workspace">Restore workspace</button></div>' : '') : s.single || !canSteerSeries ? '' : `<div class="row2"><button class="btn${s.archived ? '' : ' danger'}" data-act="archive-series">${s.archived ? 'Restore series' : 'Archive series'}</button></div>`);
     }
@@ -2439,6 +2478,13 @@ function renderPv() {
     d.querySelector('.pvb').insertAdjacentHTML('afterbegin', '<div class="sub">Archived · read-only</div>');
     for (const el of d.querySelectorAll('.pvb input, .pvb textarea, .pvb select')) el.disabled = true;
     for (const el of d.querySelectorAll('.pvb button:not([data-act=archive-series]):not([data-act=archive-workspace])')) el.remove();
+  }
+  // A viewer reads a series' settings and its wakes, and changes neither.
+  const viewed = ['series', 'wakes'].includes(pv.settings?.kind) && tree.find(w => w.series.some(s => s.id === (pv.settings.seriesId ?? pv.settings.id)));
+  if (viewed && !works(viewed)) {
+    d.querySelector('.pvb').insertAdjacentHTML('afterbegin', '<div class="sub">Viewer · read-only</div>');
+    for (const el of d.querySelectorAll('.pvb input, .pvb textarea, .pvb select')) el.disabled = true;
+    for (const el of d.querySelectorAll('.pvb button:not([data-act=manage-wakes])')) el.remove();
   }
   mvSay();
   if (!d.open) d.showModal();
@@ -2509,7 +2555,7 @@ async function openNotes(id) {
 }
 
 function notesHtml({ id, w, s, list }) {
-  const shut = archived(w, s);
+  const shut = readOnly(w, s);
   const by = e => e.by === 'agent' ? e.see ? agentOf(e) : 'Agent' : person(e.by);
   const body = n => {
     const authorS = n.see?.inst && w.series.find(x => x.instances.some(i => i.id === n.see.inst));
@@ -2636,7 +2682,7 @@ function wakesHtml(cfg) {
   const openInsts = s.instances.filter(i => i.status === 'open');
   if (!pv.wakeDraft) pv.wakeDraft = defaultWakeDraft(s, cfg.instId);
   const d = pv.wakeDraft;
-  const banner = owns
+  const banner = !works(w) ? '' : owns
     ? (s.consent?.autonomous
       ? '<span>Runs automatically when due under your current series credentials.</span>'
       : `<span>${s.consent ? 'Autonomous runs are off — schedules wait as requests until enabled in Series settings.' : 'Waiting for owner consent in Series settings — select credentials and enable autonomous runs.'}</span><button class="quiet" data-act="settings">Series settings</button>`)
@@ -2731,13 +2777,13 @@ function wakesHtml(cfg) {
       + `<div class="wake-field"><span class="sub">Message</span><input type="text" class="wtext" maxlength="500" placeholder="Message for the run (optional)" value="${esc(d.text)}"></div>`
       + `<div class="row2"><button class="btn primary" data-act="wake-save">${d.id ? 'Save changes' : 'Add schedule'}</button>${d.id ? '<button class="btn" data-act="wake-edit-cancel">Cancel</button>' : ''}</div>`
       + `</div>`;
-  return `<div class="wake-banner">${banner}</div>${cards}${form}`;
+  return `${banner && `<div class="wake-banner">${banner}</div>`}${cards}${works(w) ? form : ''}`;
 }
 
 // What this workspace's agents read, and which other workspaces' agents read it, as each one's owners let them, choosing among the
 // workspaces they see; the owners of either side take a link off.
 function readingHtml(s) {
-  const others = tree.filter(w => w.id !== s.id && !w.archived && !s.readers.some(r => r.id === w.id));
+  const others = tree.filter(w => w.id !== s.id && !readOnly(w, null) && !s.readers.some(r => r.id === w.id));
   const link = (name, source, reader) => `<div class="lsub"><span>${esc(name)}</span>${s.manage ? `<button class="quiet" data-act="reader-drop" data-source="${source}" data-reader="${reader}">Take off</button>` : ''}</div>`;
   return `<h3>Reading</h3><div class="sub">Agents here read every series of this workspace${s.reads.length ? ', and those of the workspaces below, whose owners let them' : ''}. They write only here, and everyone here sees what they read.</div>`
     + s.reads.map(r => link(r.name, r.id, s.id)).join('')
@@ -2752,7 +2798,7 @@ const proposalText = p => p.kind === 'merge' ? `to merge ${esc(p.from)} into ${e
 // Merging this workspace into another you see, or moving one of its series there, once a manager of that one accepts within a week;
 // or the proposal open, which its proposer's side withdraws.
 function moveHtml(s) {
-  const p = s.proposal, others = tree.filter(w => w.id !== s.id && !w.archived);
+  const p = s.proposal, others = tree.filter(w => w.id !== s.id && !readOnly(w, null));
   if (p) return `<h3>Merge or move</h3><div class="sub">${person(p.by)} proposed ${when(p.at)} ${proposalText(p)}, for its owners to accept within a week.</div>`
     + (p.id === s.id ? `<div class="row2"><button class="btn" data-act="proposal-drop" data-id="${p.id}">Withdraw</button></div>` : '');
   return !others.length ? '' : '<h3>Merge or move</h3><div class="sub">All of it, or one series, into another workspace you see, once one of its owners accepts.</div>'
@@ -2775,21 +2821,166 @@ const agentsHtml = (s, sub, edit) => `<h3>AGENTS.md</h3><div class="sub">${sub}<
   + (edit ? `<textarea id="agents" rows="8" placeholder="Such as: Fiscal months end on the last Saturday.">${esc(s.agents)}</textarea><div><button class="btn" data-act="save-agents">Save AGENTS.md</button></div>`
     : `<div class="sub">${s.agents ? esc(s.agents) : 'None yet.'}</div>`);
 
-// A workspace's people, each an email or an Entra group's id: owners manage who is in it, and owners and members see and work in all
-// of it. Owners come first, then members, the first five shown until Show all; each row's two buttons are of one width, on one line.
+// A workspace's people, each an email or an Entra group's id: owners manage who is in it, owners and members see and work in all of
+// it, and viewers see all of it. Owners come first, then members, then viewers, the first five shown until Show all. Each has one role.
 const PEOPLE_SHOWN = 5;
+const ROLES = { owner: 'Owner', member: 'Member', viewer: 'Viewer' }, NEW_ROLE = 'viewer';
+const roleOptions = as => Object.entries(ROLES).map(([k, name]) => `<option value="${k}"${k === as ? ' selected' : ''}>${name}</option>`).join('');
+const peopleOf = w => [...w.owners.map(p => [p, 'owner']), ...w.members.map(p => [p, 'member']), ...(w.viewers ?? []).map(p => [p, 'viewer'])];
+// One change to a workspace's people, which the server makes to them as they are now, not as the dialog last saw them.
+async function changePeople(id, change) {
+  const all = pv?.peopleAll || 'add' in change;
+  await api(`/api/workspaces/${id}`, { method: 'PUT', body: JSON.stringify(change) });
+  me = await api('/me');
+  await refresh();
+  openWorkspaceSettings(id);
+  if (!pv) return;
+  // Whom you added or changed shows, though past the first five.
+  if (all) { pv.peopleAll = true; renderPv(); }
+  saved();
+}
 function peopleHtml(s) {
-  const row = ([p, owner], k) => `<tr${k >= PEOPLE_SHOWN ? ' class="more"' : ''}><td>${person(p)}${p.includes('@') ? '' : ' · group'}</td><td>${owner ? 'Owner' : 'Member'}</td>`
-    + (s.manage ? `<td><div class="pacts"><button class="btn" data-act="wrole" data-p="${esc(p)}">${owner ? 'Make member' : 'Make owner'}</button><button class="btn danger" data-act="wremove" data-p="${esc(p)}">Remove</button></div></td>` : '') + '</tr>';
-  const people = [...s.owners.map(p => [p, true]), ...s.members.map(p => [p, false])], all = pv.peopleAll || s.archived;
-  return `<h3>People</h3><div class="sub">Owners and members see and work in everything here, and its agents read across it. Owners manage who is in it.${people.length ? '' : ' No one is in it yet, so only admins see it.'}</div>`
+  const row = ([p, as], k) => `<tr${k >= PEOPLE_SHOWN ? ' class="more"' : ''}><td>${person(p)}${p.includes('@') ? '' : ' · group'}</td>`
+    + (s.manage ? `<td><div class="pacts"><select data-role="${as}" data-p="${esc(p)}" aria-label="Role of ${esc(nameOf(p))}">${roleOptions(as)}</select><button class="btn danger" data-act="wremove" data-p="${esc(p)}">Remove</button></div></td>` : `<td>${ROLES[as]}</td>`) + '</tr>';
+  const people = peopleOf(s), all = pv.peopleAll || s.archived;
+  return `<h3>People</h3><div class="sub">Owners and members see and work in everything here, and its agents read across it. Viewers see it all and change nothing. Owners manage who is in it.${people.length ? '' : ' No one is in it yet, so only admins see it.'}</div>`
     + `<table class="ut people${s.manage ? ' manage' : ''}${all ? '' : ' folded'}">${people.map(row).join('')}</table>`
     + (people.length > PEOPLE_SHOWN ? `<button class="quiet closed" data-act="people-all">${all ? `${ICON.up}Show fewer` : `${ICON.down}Show all`}<span class="tally">${people.length}</span></button>` : '')
-    + (s.manage ? `<div class="row2"><input type="text" id="wperson" list="known" autocomplete="off" placeholder="A name or email, or an Entra group's id, as Finance HK <id>" style="flex:1"><datalist id="known">${Object.entries(me.names).map(([id, n]) => `<option value="${esc(`${n} <${id}>`)}">`).join('')}</datalist><button class="btn primary" data-act="wadd">Add</button></div>` : '');
+    + (s.manage ? `<div class="row2"><input type="text" id="wperson" list="known" autocomplete="off" placeholder="A name or email, or an Entra group's id, as Finance HK <id>" style="flex:1"><datalist id="known">${Object.entries(me.names).map(([id, n]) => `<option value="${esc(`${n} <${id}>`)}">`).join('')}</datalist><select id="wrole" aria-label="Role to add them with">${roleOptions(NEW_ROLE)}</select><button class="btn primary" data-act="wadd">Add</button></div>` : '');
 }
 
 // A datetime-local input's value, in the browser's time zone.
 const localInput = iso => new Date(new Date(iso).getTime() - new Date(iso).getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
+
+// A distinct owner action, available before any comment or proposal. Never prefill it from chat.
+const mayRepeat = (w, s) => w && s && !readOnly(w, s) && s.owner === me.email && me.can.includes('repeat-approval');
+function repeatButton(w, s) {
+  return mayRepeat(w, s)
+    ? `<button class="btn" data-act="repeats" data-id="${esc(s.id)}">Repeat for this series</button>` : '';
+}
+function repeatSeries(cfg) {
+  const w = tree.find(w => w.series.some(s => s.id === cfg.series)), s = w?.series.find(s => s.id === cfg.series);
+  return mayRepeat(w, s) && s.epoch === cfg.epoch && w.id === cfg.workspace ? s : null;
+}
+async function openRepeats(id, composer) {
+  const before = pv, at = location.hash, cfg = await api(`/api/series/${id}/repeats`);
+  const s = repeatSeries(cfg);
+  if (!s || pv !== before || location.hash !== at) return;
+  if (composer && (draft !== composer.draft || $('#newcomment')?.value !== composer.text || $('#conv [data-act=comment]')?.disabled)) return;
+  pv = { title: `Repeat for ${s.name}`, settings: { kind: 'repeats', ...cfg, composer, editing: composer ? 'draft' : cfg.rules.length ? null : 'new' } };
+  renderPv();
+}
+// Suggestions only for one unambiguous pattern. Never mine posts, choose a year or use the device's zone.
+function draftHints(text) {
+  const m = /^Every weekday through (\d{1,2}) ([a-z]+)(?: (\d{4}))?(?: \((UTC|[A-Za-z_]+\/[A-Za-z_0-9+\-/]+)\))?, put one copy of the ([\p{L}\d &-]{1,100} report) in my Outlook Drafts\. Never send it\.?$/iu.exec(text.trim());
+  if (!m) return {};
+  const month = 'january february march april may june july august september october november december'.split(' ').indexOf(m[2].toLowerCase()) + 1;
+  if (!month || !+m[1] || +m[1] > 31) return {};
+  const md = String(month).padStart(2, '0') + '-' + m[1].padStart(2, '0');
+  return { report: m[5], monthDay: md, label: m[1] + ' ' + m[2], year: m[3], zone: m[4], offer: 'm365:mail:' + me.email };
+}
+function showDraftHint(text) {
+  const hint = $('#repeat-hint');
+  if (!hint) return;
+  const d = draftHints(text);
+  hint.hidden = !d.report;
+  hint.textContent = d.report ? `Not approved · Draft only: ${d.report} · Weekdays through ${d.label} ${d.year || '(year needed)'} · ${d.zone || 'Time zone needed'} · Never send` : '';
+}
+const draftSizeNote = '<div class="sub">Short reports only: at most 2,048 UTF-8 bytes of text. The complete draft must fit the review without edits.</div>';
+function draftRepeatHtml(cfg, row) {
+  const { composer, mailboxes } = cfg;
+  if (!mailboxes.length) return '<p>Outlook draft only is unavailable. It needs pilot enrollment, enforcement and a selected Microsoft 365 mailbox with draft access. No comment or approval recorded.</p>';
+  const r = row?.rule, instruction = r?.instruction ?? composer?.text ?? '', hints = r ? {} : draftHints(instruction);
+  const d = r?.draft ?? hints;
+  const match = m => r ? row.status === 'active' && m.name === r.name && m.offer === d.offer : m.offer === hints.offer;
+  const mailbox = mailboxes.filter(match).length === 1 ? mailboxes.findIndex(match) : -1;
+  return `<h3>${r ? 'Edit' : 'Record'} · Outlook draft only</h3>`
+    + '<div><b>At most one draft per weekday · Never send</b><br>Monday–Friday. One attempt across the series. Plain text only, no recipients or attachments.</div>' + draftSizeNote
+    + `<label for="repeat-instruction">Your instruction</label><textarea id="repeat-instruction" rows="3" required${composer?.text ? ' readonly' : ''}>\n${esc(instruction)}</textarea>`
+    + `<label for="repeat-report">Report name (exact subject)</label><input id="repeat-report" type="text" value="${esc(d.report)}" maxlength="160" required>`
+    + `<label for="repeat-box">Save in Drafts of</label><select id="repeat-box" required><option value="">Choose a mailbox…</option>${mailboxes.map(({ name, offer }, i) =>
+      `<option value="${i}"${mailbox === i ? ' selected' : ''}>${esc(offer.slice(10))} · ${esc(name)} (signed in as ${esc(cfg.owner)})</option>`).join('')}</select>`
+    + (hints.monthDay && !hints.year
+      ? `<label for="repeat-year">Through ${esc(hints.label)} (inclusive) — which year?</label><input id="repeat-year" type="text" inputmode="numeric" pattern="[0-9]{4}" placeholder="YYYY" data-day="${hints.monthDay}" required>`
+      : `<label for="repeat-through">Through (inclusive)</label><input id="repeat-through" type="date" value="${esc(d.through ?? (hints.year ? hints.year + '-' + hints.monthDay : ''))}" required>`)
+    + `<label for="repeat-zone">Time zone</label><input type="text" id="repeat-zone" list="repeat-zones" value="${esc(d.zone)}" placeholder="e.g. Asia/Hong_Kong or UTC" required>`
+    + `<datalist id="repeat-zones">${['UTC', ...Intl.supportedValuesOf('timeZone')].map(zone => `<option value="${esc(zone)}">`).join('')}</datalist>`
+    + `<div class="row2"><button class="btn primary" data-act="repeat-save">${r ? 'Save changes' : 'Approve draft only'}</button><button class="btn" data-act="repeat-cancel">Cancel</button></div>`;
+}
+const repeatDestination = d => `${d.kind === 'site' ? 'Website' : 'API'} · ${esc(d.name)}`;
+function repeatHtml(cfg) {
+  const { rules, editing, choices } = cfg;
+  const intro = '<div class="sub">Applies immediately to this series, including open periods. <b>No schedule created.</b> Eligible runs and existing wakes can use it. Saving starts no run, enables no autonomous work and decides no pending proposal.</div>';
+  const fields = [['instruction', 'Your instruction', 'What should repeat, in your own words?'], ['action', 'Action', 'Save a draft, never submit'], ['target', 'Target', 'Which records, folder or recipients?'], ['conditions', 'Conditions and limits', 'When, how often and within what limits?']];
+  const utc = t => esc(t.replace('T', ' ').replace(/(:00)?[.]000Z$/, '').replace(/Z$/, '')) + ' UTC';
+  const detail = r => `<h3>${repeatDestination(r)}</h3>` + fields.map(([k, title]) =>
+    `<div><b>${title}:</b> <span style="white-space:pre-wrap">${esc(r[k])}</span></div>`).join('')
+    + `<div class="sub">Recorded ${utc(r.at)} · expires ${utc(r.expires)}</div>`;
+  const list = rules.map(({ rule, original, status, attemptUsedOn }) => {
+    const expired = status === 'expired';
+    return '<hr>' + detail(rule) + (rule.draft ? draftSizeNote : '')
+      + (attemptUsedOn ? `<div><b>Attempt used for ${esc(attemptUsedOn)}.</b> Check Audit or Outlook for the result.</div>` : '')
+      + (JSON.stringify(rule) === JSON.stringify(original) ? '' : `<details><summary>Original instruction and limits</summary>${detail(original)}</details>`)
+      + (expired ? '<div class="sub">Expired</div>' : (status === 'unavailable' ? '<div class="sub">Not in effect. The destination or credentials changed.</div>' : '')
+        + `<div class="row2"><button class="btn" data-act="repeat-edit" data-id="${esc(rule.id)}"${(rule.draft ? cfg.mailboxes.length : choices.length) ? '' : ' disabled'}>Edit</button><button class="btn danger" data-act="repeat-stop" data-id="${esc(rule.id)}">Stop</button></div>`);
+  }).join('');
+  const row = rules.find(x => x.rule.id === editing), r = row?.rule;
+  if (editing === 'draft' || r?.draft) return intro + draftRepeatHtml(cfg, row);
+  if (!choices.length) return intro + list + '<div>Select a signed-in website or API connection with enforcement in Series settings first.</div>';
+  const outlook = cfg.mailboxes.length ? '<button class="btn" data-act="repeat-edit" data-id="draft">Outlook draft only</button>' : '';
+  if (!editing) return intro + (list || '<div>No repeat approvals.</div>') + outlook + '<button class="btn" data-act="repeat-edit" data-id="new">Add repeat approval</button>';
+  return intro + (!r ? outlook : '') + `<h3>${r ? 'Edit' : 'New'} repeat approval</h3>`
+    + fields.map(([key, title, hint]) => `<label for="repeat-${key}">${title}</label><textarea id="repeat-${key}" rows="2" placeholder="${esc(hint)}" required>\n${esc(r?.[key])}</textarea>`).join('')
+    + `<label for="repeat-place">Website or API connection</label><select id="repeat-place" required><option value="">Choose…</option>${choices.map((d, i) =>
+      `<option value="${i}"${row?.status === 'active' && r.kind === d.kind && r.name === d.name ? ' selected' : ''}>${repeatDestination(d)}</option>`).join('')}</select>`
+    + `<label for="repeat-end">Expires at (UTC)</label><input id="repeat-end" type="datetime-local" step="any" value="${esc(r?.expires.slice(0, -1))}" required>`
+    + '<div class="sub">Use up to 2,000 characters in total. All limits apply together. Saving takes effect immediately.</div>'
+    + `<div class="row2"><button class="btn primary" data-act="repeat-save">${r ? 'Save changes' : 'Approve repeat'}</button><button class="btn" data-act="repeat-cancel">Cancel</button></div>`;
+}
+async function saveRepeat(stopId) {
+  const p = pv, cfg = p.settings;
+  if (cfg.busy || !repeatSeries(cfg)) return;
+  const change = { revision: cfg.revision };
+  if (stopId) Object.assign(change, { op: 'stop', id: stopId });
+  else {
+    for (const field of $('#pv').querySelectorAll('[required]')) if (!field.reportValidity()) return;
+    let rule;
+    if ($('#repeat-box')) {
+      const { name, offer } = cfg.mailboxes[$('#repeat-box').value], year = $('#repeat-year');
+      const through = year ? year.value + '-' + year.dataset.day : $('#repeat-through').value;
+      rule = { kind: 'connection', name, instruction: cfg.composer?.text || $('#repeat-instruction').value,
+        draft: { offer, report: $('#repeat-report').value, through, zone: $('#repeat-zone').value, neverSend: true } };
+    } else {
+      const end = new Date($('#repeat-end').value + 'Z');
+      if (!Number.isFinite(end.getTime())) { $('#pvn').textContent = 'Choose a valid expiry in UTC.'; return; }
+      rule = { ...cfg.choices[$('#repeat-place').value], expires: end.toISOString() };
+      for (const key of ['instruction', 'action', 'target', 'conditions']) rule[key] = $('#repeat-' + key).value;
+    }
+    Object.assign(change, ['new', 'draft'].includes(cfg.editing) ? { op: 'add', rule } : { op: 'edit', id: cfg.editing, rule });
+  }
+  cfg.busy = true;
+  try {
+    const next = await api(`/api/series/${cfg.series}/repeats`, { method: 'PUT', body: JSON.stringify(change) });
+    const source = cfg.composer;
+    if (source && source.draft === draft && $('#newcomment')?.value === source.text) {
+      $('#newcomment').value = '';
+      $('#newcomment').style.height = '';
+      delete draft.kept.newcomment;
+      showDraftHint('');
+    }
+    if (pv !== p || !repeatSeries(next)) return;
+    pv.settings = { kind: 'repeats', ...next };
+    renderPv();
+    $('#pv .pvb').scrollTop = $('#pv .pvb').scrollHeight;
+    $('#pvn').textContent = stopId ? 'Stopped. This does not undo earlier actions or cancel work already in flight.' : 'Saved for this series.';
+  } catch (e) {
+    if (pv === p) {
+      $('#pvn').classList.add('err');
+      $('#pvn').setAttribute('role', 'alert');
+      $('#pvn').textContent = e.message;
+    }
+  } finally { cfg.busy = false; }
+}
 
 function openWorkspaceSettings(id = cur?.w?.id) {
   const w = tree.find(x => x.id === id) ?? (id === cur?.w?.id ? cur.w : null);
@@ -2811,7 +3002,7 @@ async function openSeriesSettings(reuseLogins = false, id = cur?.s?.id) {
   const live = resolveSeries();
   if (!live) return closePv();
   const { w, s } = live;
-  pv = { title: 'Series settings', settings: { ...s, kind: 'series', wsArchived: w?.archived, wsManage: w?.manage, logins, cost: s.instances.reduce((t, i) => t + i.cost, 0), estimated: s.instances.some(i => i.estimated), closed: s.instances.filter(i => i.status === 'closed').length } };
+  pv = { title: 'Series settings', settings: { ...s, kind: 'series', wsArchived: w?.archived, wsManage: w?.manage, wsWork: w?.work, logins, cost: s.instances.reduce((t, i) => t + i.cost, 0), estimated: s.instances.some(i => i.estimated), closed: s.instances.filter(i => i.status === 'closed').length } };
   renderPv();
 }
 
@@ -2876,7 +3067,7 @@ function websiteHelpers(s) {
     const handle = w.handle ?? n, l = loginForSite(n, w), siteCatalog = w.catalogSite ?? l?.site ?? handle;
     const handleOccupied = !l && Boolean(mine(`web:${handle}`));
     const gs = grantsForSite(handle, l, siteCatalog);
-    const free = tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id));
+    const free = tree.filter(x => !readOnly(x, null) && !gs.some(g => g.workspace === x.id));
     const key = `web:${n}`;
     const archived = w.status === 'archived';
     const host = w.url ? (() => { try { return new URL(w.url).hostname; } catch { return w.url; } })() : 'archived';
@@ -3012,7 +3203,7 @@ function loginsHtml(s) {
     if (shown(c.login.id)) h += (c.login.offers ?? []).map(o => {
       const on = l?.offers?.some(x => x.id === o.id), path = svcOfferLabel(c, o);
       const gs = c.approval && on ? s.grants.filter(g => g.kind === 'service' && g.person === me.email && g.site === o.id && ['pending', 'approved'].includes(g.state)) : [];
-      const free = c.approval && on ? tree.filter(x => !x.archived && !gs.some(g => g.workspace === x.id)) : [];
+      const free = c.approval && on ? tree.filter(x => !readOnly(x, null) && !gs.some(g => g.workspace === x.id)) : [];
       return `<div class="lsub" data-offer="${esc(o.id)}" title="${esc(o.name)}"><span>${o.label ? `<b>${esc(o.label)}</b> <span class="sub">${esc(path)}</span>` : esc(path)}</span>`
         + (on ? `<button class="quiet" data-act="unoffer" data-login="${esc(c.login.id)}" data-id="${esc(o.id)}">Disconnect</button>` : `<button class="btn primary" data-act="service-connect" data-id="${esc(c.login.id)}" data-offer="${esc(o.id)}">Connect</button>`) + '</div>'
         + gs.map(g => grantRowHtml(g)).join('')
@@ -3147,7 +3338,7 @@ const OLD_QUESTION_MS = 7 * 86400e3;
 function waitingCounts() {
   let work = expired.length, admin = 0, fyi = 0;
   for (const w of tree) {
-    if (w.archived) continue;
+    if (readOnly(w, null)) continue;
     if (w.manage && w.proposal?.into === w.id) admin++;
     if (w.manage) for (const g of w.grants) if (g.state === 'pending') admin++;
     for (const s of w.series) {
@@ -3180,7 +3371,7 @@ function waiting() {
       + `<span class="wt-acts"><button class="btn" data-act="accept" data-id="${p.id}">Accept…</button> <button class="btn" data-act="proposal-drop" data-id="${p.id}">Decline</button></span></div>`);
   }
   const openNotices = [], settledNotices = [];
-  for (const w of tree.filter(w => !w.archived)) for (const s of w.series.filter(s => !s.archived)) {
+  for (const w of tree.filter(w => !readOnly(w, null))) for (const s of w.series.filter(s => !s.archived)) {
     for (const n of s.noteNotices ?? []) (n.kind === 'settled' ? settledNotices : openNotices).push(noteNoticeHtml(s, n));
     if (w.manage && s.ownerUnavailable) admin.push(ownershipHtml(w, s, sAct(s) || s.since));
     for (const i of s.instances) {
@@ -3602,7 +3793,36 @@ async function onAct(act, el) {
     ui.playerOpen = `${cur.i.id}/${site}`;
     renderPlayer(); renderBar();
   }
-  if (act === 'drive') { ui.drive = ui.drive ? null : `${cur.i.id}/${el.dataset.site}`; renderPlayer(); renderBar(); }
+  if (act === 'drive') {
+    const { sid, site } = el.dataset, id = cur.i.id, path = instPath();
+    if (ui.drive && sid) {
+      await withBusyLabel(el, 'Closing…', async () => {
+        await api(`/runs/${enc(id)}/${enc(site)}/close?sid=${enc(sid)}`, { method: 'POST' });
+        if (ui.driveSid === sid) ui.drive = ui.driveSid = null;
+        await refreshCurrent(path);
+        toast('Manual browser closed. The agent must check the website before retrying.', 'ok');
+      });
+    } else if (ui.drive) ui.drive = ui.driveSid = null;
+    else {
+      if (sid && !await ask({ title: `Take manual control of ${site}?`, ok: 'Take manual control', act: () => true,
+        text: 'Agent input to this browser pauses. Business checks turn off for this browser only, including autosaves and other background actions. Site and login limits still apply. Giving it back or disconnecting closes this browser. The agent will use a fresh guarded browser and should check what changed before retrying.' })) return;
+      if (cur?.i?.id !== id || (sid && (data?.run?.browserIds?.[site] !== sid || data?.run?.browserGuard?.[site]?.manual))) return;
+      ui.site = site;
+      ui.drive = `${id}/${site}`;
+      ui.driveSid = sid ?? null;
+      renderPlayer(); renderBar();
+      // One confirmation, not a reusable URL permission. Only tell the frame
+      // created by this click, never a replacement frame after a redraw.
+      const frame = sid && $('#player iframe');
+      if (frame) frame.addEventListener('load', () => {
+        if (frame !== $('#player iframe') || ui.driveSid !== sid || ui.drive !== `${id}/${site}` ||
+            data?.run?.browserIds?.[site] !== sid || !data?.run?.yours.includes(site) || !works()) return;
+        frame.contentWindow?.postMessage({ type: 'rf-manual-control', sid }, location.origin);
+      }, { once: true });
+      return;
+    }
+    renderPlayer(); renderBar();
+  }
   if (act === 'player') {
     const site = el.dataset.site || (data?.run?.browsers ?? [])[0];
     const openNow = isPlayerOpen(site);
@@ -3610,10 +3830,10 @@ async function onAct(act, el) {
     renderPlayer(); renderBar();
   }
   if (act === 'stop-browser') {
-    const site = el.dataset.site, id = cur.i.id, path = instPath();
+    const { site, sid } = el.dataset, id = cur.i.id, path = instPath();
     await withBusyLabel(el, 'Closing…', async () => {
-      await api(`/runs/${enc(id)}/${enc(site)}/close`, { method: 'POST' });
-      if (ui.drive === `${id}/${site}`) ui.drive = null;
+      await api(`/runs/${enc(id)}/${enc(site)}/close${sid ? `?sid=${enc(sid)}` : ''}`, { method: 'POST' });
+      if (ui.drive === `${id}/${site}` && (!sid || ui.driveSid === sid)) ui.drive = ui.driveSid = null;
       if (ui.playerOpen === `${id}/${site}`) ui.playerOpen = null;
       await refreshCurrent(path);
     });
@@ -3711,7 +3931,7 @@ async function onAct(act, el) {
   }
   if (act === 'ask-dismiss-old') {
     const nowMs = Date.now(), pairs = [];
-    for (const w of tree) if (!w.archived) for (const s of w.series) if (!s.archived && s.owner === me.email) {
+    for (const w of tree) if (!readOnly(w, null)) for (const s of w.series) if (!s.archived && s.owner === me.email) {
       for (const i of s.instances) if (i.status === 'open') {
         for (const a of i.asks) {
           if (a.who === me.email && a.kind === 'question' && Number.isInteger(a.seq) && a.seq > 0 && a.at && (nowMs - Date.parse(a.at)) >= OLD_QUESTION_MS) {
@@ -3763,7 +3983,7 @@ async function onAct(act, el) {
           ui.justQueued = { id: instance, seq: seqBefore, at: Date.now() };
           justQueuedTimer = setTimeout(() => { if (ui.justQueued?.id === instance) { clearJustQueued(); renderBar(); renderLog(); } }, 5000);
         }
-        if (box.value.trim() === text) { box.value = ''; if (box.id === 'newcomment') box.style.height = ''; }
+        if (box.value.trim() === text) { box.value = ''; if (box.id === 'newcomment') { box.style.height = ''; if (draft === own) showDraftHint(''); } }
         if (picked) thumbs(picked, new DataTransfer().files);
         if (at) at.hidden = true;
         delete own.kept[at ? `${el.dataset.seq}:${at.dataset.mode}` : 'newcomment'];
@@ -3784,7 +4004,7 @@ async function onAct(act, el) {
     const instance = cur.i.id, decisionKey = `${instance}:${seq}`;
     if (pendingDecisions.has(decisionKey)) return;
     pendingDecisions.add(decisionKey);
-    const how = act === 'reject' ? 'reject' : 'approve';
+    const how = act === 'reject' ? 'reject' : 'approve', afterCount = data.log.length, signer = me.email;
     const postEl = el.closest('.post'), box = postEl?.querySelector(`:scope > .reply[data-mode="${how}"]`), own = draft, path = instPath();
     if (!postEl) { pendingDecisions.delete(decisionKey); return; }
     const noteText = (box && !box.hidden ? box.querySelector('textarea')?.value.trim() : '') ?? '';
@@ -3795,8 +4015,9 @@ async function onAct(act, el) {
         await writeMessage({ instance, id: `c${seq}`, how, text: noteText });
         for (const t of postEl.querySelectorAll(':scope > .reply textarea')) t.value = '';
         own.replying.delete(seq);
-        await refreshCurrent(path);
-        toast(how === 'approve' ? 'Approved' : 'Rejected', 'ok');
+        const fresh = await refreshCurrent(path);
+        const signed = how === 'approve' && fresh?.log.slice(afterCount).findLast(e => e.op === 'signoff' && e.on === seq && e.by === signer);
+        toast(how === 'reject' ? 'Rejected' : signed ? approvalLabel(signed) : 'Approval recorded', 'ok');
       });
     } finally {
       pendingDecisions.delete(decisionKey);
@@ -3808,8 +4029,8 @@ async function onAct(act, el) {
       if (cur?.i?.id === instance) renderLog();
     }
   }
-  // A comment's box, to reply, approve or reject, opened or closed where it is, the others closing; from elsewhere, such as Needs
-  // you, opened, the comment shown alone if it's deeper than the conversation shows, unless a draft holds the conversation still.
+  // Open or close a comment's box in place, the others closing. From the Needs strip, open a question's reply box,
+  // showing the question alone if it's deeper than the conversation shows, unless a draft holds the conversation still.
   if (act === 'reply') {
     const seq = +el.dataset.seq, mode = el.dataset.mode ?? 'reply', toggle = !!el.closest('.post');
     if (!toggle) {
@@ -3891,36 +4112,36 @@ async function onAct(act, el) {
   }
   if (act === 'preview') await preview(el.dataset.pin ? JSON.parse(el.dataset.pin) : el.dataset.file, data?.doc.items.find(i => i.id === el.dataset.item));
   if (act === 'unpv') closePv(true);
-  if (act === 'settings') await openSeriesSettings();
-  if (act === 'save-tier') {
-    const own = pv, s = own.settings, select = $('#series-tier');
-    const body = { stakes: select.value, expectedStakes: s.stakes ?? 'standard', expectedEpoch: s.epoch };
-    select.disabled = el.disabled = true;
-    try {
-      await api(`/api/series/${s.id}/stakes`, { method: 'PUT', body: JSON.stringify(body) });
-      s.stakes = body.stakes;
-      if (own === pv) { $('#tier-error').textContent = ''; saved(); }
-      await refresh();
-    } catch (err) {
-      if (own === pv) $('#tier-error').textContent = err.message;
-      el.disabled = false;
-    } finally { select.disabled = false; }
+  if (act === 'repeats') return openRepeats(el.dataset.id);
+  if (act === 'repeat-compose') {
+    if ($('#newfiles')?.files.length) return toast('Remove attachments first. A repeat uses only your words.');
+    if (!mayRepeat(cur.w, cur.s) || $('#conv [data-act=comment]')?.disabled) return;
+    return openRepeats(cur.s.id, { draft, text: $('#newcomment').value });
+  }
+  if (act === 'repeat-edit' || act === 'repeat-cancel') {
+    if (pv.settings.busy) return;
+    if (pv.settings.composer && act === 'repeat-cancel') return closePv();
+    pv.settings.editing = el.dataset.id;
+    renderPv();
+    $('#pv .pvb').scrollTop = 0;
     return;
   }
+  if (act === 'repeat-save' || act === 'repeat-stop') return saveRepeat(el.dataset.id);
+  if (act === 'settings') await openSeriesSettings();
   if (act === 'workspace-settings') openWorkspaceSettings();
   if (act === 'signout') { const { next } = await api('/auth/logout', { method: 'POST' }); drafts.clear(); sessionStorage.clear(); location.href = next; }
-  if (act === 'wadd' || act === 'wremove' || act === 'wrole') {
+  if (act === 'wadd' || act === 'wremove') {
     // An addition is an email or an Entra group's id, alone or as a suggestion shows it, NAME <ID>, where NAME labels a group.
     const [, label, inside] = act === 'wadd' && /^(.*?)\s*<(.+)>$/.exec($('#wperson').value.trim()) || [];
     const s = pv?.settings?.kind === 'workspace' ? pv.settings : null, p = act === 'wadd' ? (inside ?? $('#wperson').value).trim().toLowerCase() : el.dataset.p;
     if (!p || !s || !tree.some(w => w.id === s.id)) { if (s && !tree.some(w => w.id === s.id)) closePv(); return; }
-    // The one change, which the server makes to the people as they are now, not as this dialog last saw them.
-    const change = act === 'wremove' ? { remove: p } : { add: p, as: s.owners.includes(p) === (act === 'wadd') ? 'owner' : 'member' };
-    await api(`/api/workspaces/${s.id}`, { method: 'PUT', body: JSON.stringify({ ...change, ...(label && !p.includes('@') && { groups: { [p]: label } }) }) });
-    me = await api('/me');
-    await refresh();
-    openWorkspaceSettings(s.id);
-    saved();
+    if (act === 'wremove') await changePeople(s.id, { remove: p });
+    else {
+      // Someone here already keeps their role, as the server says (new), since the role offered first would quietly lower an owner; a
+      // group here already takes the label given.
+      const groups = label && !p.includes('@') && { groups: { [p]: label } }, here = peopleOf(tree.find(w => w.id === s.id)).some(([who]) => who === p);
+      await changePeople(s.id, here && groups ? groups : { add: p, as: $('#wrole').value, new: true, ...groups });
+    }
   }
   if (act === 'archive-series' || act === 'archive-workspace') {
     const isSeries = act === 'archive-series', x = isSeries ? (pv?.settings?.kind === 'series' ? pv.settings : cur.s) : (pv?.settings?.kind === 'workspace' ? pv.settings : cur.w);
@@ -4119,9 +4340,13 @@ async function onAct(act, el) {
     if (pv !== before || location.hash !== at) return;
     const html = `<ul>${p.series.map(x => `<li>${esc(x.from)} \u2192 ${esc(x.to)}${x.since ? ', made since it was proposed' : ''}</li>`).join('')}</ul>`
       + (p.agents ? `<h3>Its AGENTS.md, added to ${esc(p.to)}'s</h3><pre class="agents">${esc(p.agents)}</pre>` : '')
-      + p.people.map(x => `<div class="row2"><select data-p="${esc(x)}"><option value="members">Member</option><option value="owners">Owner</option>${merge ? '' : '<option value="">Not added</option>'}</select> ${person(x)}</div>`).join('');
-    const text = merge ? "Its series come here, its people join as members, and its AGENTS.md is added to this one's. Series execution consent is cleared; each owner must explicitly select credentials again here."
-      : `It comes here with execution consent cleared. Its owner must explicitly select credentials here before any run.${p.people.length ? ` Its owner must also be able to see ${p.to}.` : ''}`;
+      + p.people.map(x => {
+        const views = tree.find(w => w.id === p.into)?.viewers?.includes(x);
+        return `<div class="row2"><select data-p="${esc(x)}"><option value="members">Member</option><option value="owners">Owner</option>${merge ? '' : `<option value=""${views ? ' selected' : ''}>${views ? 'Stays a viewer' : 'Not added'}</option>`}</select> ${person(x)}${views ? ' <span class="sub">a viewer here now</span>' : ''}</div>`;
+      }).join('')
+      + (p.viewers?.length ? `<div class="sub">Joining as viewers: ${p.viewers.map(person).join(', ')}</div>` : '');
+    const text = merge ? "Its series come here, its people join as members, its viewers as viewers, and its AGENTS.md is added to this one's. Series execution consent is cleared; each owner must explicitly select credentials again here."
+      : `It comes here with execution consent cleared. Its owner must explicitly select credentials here before any run.${p.people.length ? ` Its owner must also be able to work in ${p.to}.` : ''}`;
     if (await ask({
       title: merge ? `Merge ${p.from} into ${p.to}` : `Move ${p.series[0].from} to ${p.to}`, text, html, ok: 'Accept',
       act: () => {
@@ -4246,6 +4471,7 @@ async function onAct(act, el) {
   // A thread brought into view, with a reply box under its first comment unless it's a proposal.
   if (act === 'thread') {
     const rootSeq = +el.dataset.thread.slice(1);
+    if (editable() && canDecideProposal(logAt(rootSeq))) return showComment(rootSeq);
     unfoldPost(rootSeq);
     closePv();
     Object.assign(ui, { open: true, audit: false, alone: null });
@@ -4317,13 +4543,33 @@ async function onAct(act, el) {
   }
   // A task closes as a one-off, or as the first instance of a series it becomes.
   if (act === 'close') {
-    const targetInstPath = instPath(), targetSeriesPath = seriesPath(cur), targetWsId = cur.w.id, targetSeriesName = cur.s.name, targetLabel = cur.i.label;
-    const asks = data.waiting.map(w => logAt(w.seq)).filter(e => e?.ask), task = cur.s.single;
-    const text = [task ? 'It becomes the record, approving nothing.' : "It becomes this period's record and an example for later instances, approving nothing.",
-      asks.length && 'Closing accepts what the agent did for each ask still waiting:\n' + asks.map(e => `• ${firstLine(e.text)}`).join('\n')].filter(Boolean).join('\n\n');
-    const html = task ? `<div class="opt"><button class="btn commit" value="close">Close task</button><span>closes it as a one-off</span></div>`
+    const at = location.hash, targetInstPath = instPath(), plan = await api(`${targetInstPath}/close`);
+    if (location.hash !== at || !canExec() || $('#ask').open) return;
+    const { instance, series, workspace: targetWsId, workspaceName, seriesName: targetSeriesName, label: targetLabel, task, owner, epoch } = plan.identity;
+    if (instance !== cur.i.id || series !== cur.s.id || targetWsId !== cur.w.id || workspaceName !== cur.w.name
+      || targetLabel !== cur.i.label || targetSeriesName !== cur.s.name || task !== !!cur.s.single || owner !== data.owner.by || epoch !== data.owner.epoch) {
+      await refresh();
+      return toast('The instance changed. Reopen Close to review it.');
+    }
+    const targetSeriesPath = seriesPath(cur);
+    const text = task ? 'It becomes the record, approving nothing.' : "It becomes this period's record and an example for later instances, approving nothing.";
+    const list = (cls, label, rows) => rows.length ? `<p>${label}</p><ul class="${cls}">${rows.map(row => `<li>${row}</li>`).join('')}</ul>` : '';
+    const cadence = k => `${esc(formatWakeCadence(k))}${k.paused ? ' · Paused' : ''}${k.text ? ` — ${esc(k.text)}` : ''}`;
+    const disposition = k => k.rollsOver ? 'Rolls over' : 'Ends';
+    const schedules = plan.schedules.filter(k => !k.requestOnly);
+    const effects = (plan.endSchedules ? '<p>Closing ends all schedules for this instance, including paused schedules. They won’t roll over. Series schedules stay in place.</p>' : '')
+      + list('close-schedules', 'Schedules for this instance:', schedules.map(k =>
+        `${cadence(k)}${k.check ? ` · Check: ${esc(k.check)}` : ''} · ${disposition(k)}`))
+      + (plan.endSchedules && !schedules.length ? '<p>No schedules are set for this instance.</p>' : '')
+      + list('close-future-requests', 'Future wake requests for this instance:', plan.schedules.filter(k => k.requestOnly).map(k =>
+        `${cadence(k)} · Requested by ${esc(k.from === 'agent' ? 'Agent' : k.from)} · No automatic run · ${disposition(k)}`))
+      + list('close-requests', 'Pending requests to wake this instance will be removed:', plan.requests.map(r =>
+        `${esc(r.from)} · ${esc(when(r.at))}${r.text ? ` — ${esc(r.text)}` : ''}`))
+      + list('close-asks', 'Closing accepts what the agent did for these outstanding asks. It does not approve them:', plan.asks.map(a =>
+        `${esc(a.id)}${a.text ? ` — ${esc(a.text)}` : ''}`));
+    const html = (effects ? `<div class="close-impact" tabindex="0" aria-label="Effects of closing">${effects}</div>` : '') + (task ? `<div class="opt"><button class="btn commit" value="close">Close task</button><span>closes it as a one-off</span></div>`
       + `<div class="opts"><label>Series name<input type="text" id="aseries" value="${esc(targetLabel)}" autocomplete="off"></label>`
-      + `<div class="opt"><button class="btn commit" value="series">Start series and close</button><span>this task becomes its first instance, an example for later ones</span></div></div>` : '';
+      + `<div class="opt"><button class="btn commit" value="series">Start series and close</button><span>this task becomes its first instance, an example for later ones</span></div></div>` : '');
     let closed = false;
     if ((await ask({ title: `Close ${targetLabel}?`, text, html, ok: !task && el.textContent, kind: 'commit', busyLabel: 'Closing…', act: async (_, how) => {
       if (how === 'series') {
@@ -4337,7 +4583,10 @@ async function onAct(act, el) {
         if (clean !== targetSeriesName && liveW?.series.some(x => x.name === clean)) throw new Error(`${clean} exists`);
       }
       if (!closed) {
-        await api(`${targetInstPath}/close`, { method: 'POST' });
+        await api(`${targetInstPath}/close-confirmed`, { method: 'POST', body: JSON.stringify({ scheduleRevision: plan.scheduleRevision }) }).catch(e => {
+          if (e.cause === 404) throw new Error('This Close confirmation is no longer available. Reload the page before trying again.');
+          throw e;
+        });
         closed = true;
       }
       return how === 'series' ? api(`${targetSeriesPath}/promote`, { method: 'POST', body: JSON.stringify({ name: $('#aseries').value.trim() }) }) : 'ok';
@@ -4833,10 +5082,6 @@ $('#picker').addEventListener('change', e => upload([...e.target.files], e.targe
 // Settings save as they change: a name once it's left or Enter is pressed, a tick at once.
 document.addEventListener('change', async ev => {
   const el = ev.target, group = el.closest('details.tgroup'), own = pv;
-  if (el.id === 'series-tier') {
-    $('#pv [data-act=save-tier]').disabled = el.value === (own.settings.stakes ?? 'standard');
-    return;
-  }
   // A group's tick ticks all under it, as one change of theirs; its own follows theirs.
   if (el.matches('input.tickall')) {
     const kids = [...group.querySelectorAll('input.tick')];
@@ -4845,6 +5090,18 @@ document.addEventListener('change', async ev => {
   }
   if (group) group.querySelector('.tickall').checked = [...group.querySelectorAll('input.tick')].every(k => k.checked);
   if (el.matches('#mvwhat, #mvto')) return mvSay();
+  if (el.matches('#pv select[data-role]')) {
+    el.disabled = true;
+    try {
+      await changePeople(own.settings.id, { add: el.dataset.p, as: el.value });
+    } catch (e) {
+      // Refused, as for a series' owner, who hands it on first: the list says what they still are.
+      el.value = el.dataset.role;
+      el.disabled = false;
+      toast(e.message);
+    }
+    return;
+  }
   if (el.matches('.wtarget, .wmonthly-kind') && pv?.settings?.kind === 'wakes') { syncWakeDraftFromDom(); return renderPv(); }
   if (!['sname', 'wname', 'oruse'].includes(el.id)) return;
   if (el.disabled || el.hasAttribute('aria-busy')) return;
@@ -4954,7 +5211,7 @@ function thumbs(input, files) {
   }
 }
 $('#log').addEventListener('input', e => {
-  if (e.target.id === 'newcomment') autoGrow(e.target);
+  if (e.target.id === 'newcomment') { autoGrow(e.target); showDraftHint(e.target.value); }
 });
 $('#log').addEventListener('keydown', e => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('.attach-btn')) {

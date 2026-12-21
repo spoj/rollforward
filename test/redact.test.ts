@@ -23,6 +23,16 @@ test('the JWT pattern finishes on 64 KB of repeated _eyJ in linear time, and sti
   }
 });
 
+test('scrubs standalone RF personal tokens even in adjacent prose', () => {
+  const personal = 'rft_' + 'a_-0'.repeat(8);
+  for (const s of [`use ${personal} only in the sandbox`, `copy<${personal}>`, `word${personal}word`]) {
+    assert.ok(isSensitiveValue(s));
+    assert.ok(!scrubFreeTextSecrets(s).includes(personal));
+    assert.match(scrubFreeTextSecrets(s), /\[REDACTED\]/);
+  }
+  assert.equal(scrubFreeTextSecrets('An rft_ label is not a token'), 'An rft_ label is not a token');
+});
+
 test('consolidated redaction preserves identifiers, catches generic digest/token/cookie/API keys/PEM/Bearer, OData u!, and nested URLs', () => {
   for (const ok of ['CustomerBillingAddress', 'FinancialManagementReport', 'AuthorizationNumber', 'PrimaryKey', 'OrderCode', 'jasserver']) {
     assert.equal(isSensitiveKey(ok), false, `${ok} is not sensitive`);

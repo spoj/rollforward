@@ -33,6 +33,17 @@ async function fake(t: TestContext, replies: [number, string | object][] = []) {
   return { calls, run };
 }
 
+test('rf repeats reads current instructions and has no write form', async t => {
+  const rule = { action: 'save draft', draft: { report: 'Factoring report', offer: 'm365:mail:owner@example.test', zone: 'UTC', through: '2027-01-31', neverSend: true } };
+  const { calls, run } = await fake(t, [[200, [rule]], [200, []]]);
+  const r = await run(['repeats']);
+  assert.equal(r.code, 0);
+  assert.deepEqual(JSON.parse(r.stdout), [rule]);
+  assert.deepEqual(JSON.parse((await run(['repeats'])).stdout), []);
+  assert.equal((await run(['repeats', 'add'])).code, 1);
+  assert.deepEqual(calls, [['GET', '/agent/repeats'], ['GET', '/agent/repeats']]);
+});
+
 test('comment writes plain messages, questions and proposals to the same endpoint and rejects removed --scope', async t => {
   const { calls, run } = await fake(t, [[200, 'said c7'], [200, 'asked c8, under c7'], [200, 'proposed c9']]);
   assert.deepEqual(await run(['comment', '.', 'Updated', 'the inputs.']), { code: 0, stdout: 'said c7\n', stderr: '' });
@@ -195,6 +206,9 @@ test('old verbs only point to their replacement and help advertises the new comm
   assert.match(stdout, /^rf comment --mine \[--json\]$/m);
   assert.match(stdout, /^rf settle cN withdrawn\|taken\|aside /m);
   assert.doesNotMatch(stdout, /^rf (note|say|ask|propose|withdraw)\b/m);
+  const comment = await run(['help', 'comment']);
+  assert.match(comment.stdout, /one business outcome per decision, with its mechanical steps together/);
+  assert.match(comment.stdout, /prepare privately and ask once on the finished item, before it leaves the series or changes anything outside it/);
   assert.deepEqual(calls, []);
 });
 

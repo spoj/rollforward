@@ -929,11 +929,11 @@ test('A2-13 & A2-19: resuming phase=published generates missing policy sidecar, 
   assert.equal(stalled?.liveAtEnd, true);
 });
 
-test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separation, bounded drill-down on window deny, ownerInstructions in task, and batched cost logging', async () => {
+test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separation, bounded drill-down on window deny, mandatory authority separate from task, and batched cost logging', async () => {
   const { syncCosts } = await import('../src/costs.ts');
 
   const inst = makeInst('multimodal-burst-browser');
-  inst.append(ALICE, 'comment', { text: 'Owner rule: read open AP invoices in ERP; never post or export.' });
+  const instruction = inst.append(ALICE, 'comment', { text: 'Owner rule: read open AP invoices in ERP; never post or export.' });
   inst.append('agent', 'comment', { text: 'Agent note: should NEVER appear in authority or task.' });
 
   const b = new Browsers(inst, 1);
@@ -1039,11 +1039,11 @@ test('browser judgeBrowserSession multimodal burst grouping, bodyPreview separat
   assert.equal(calls[1].images[0].base64, Buffer.from('jpeg-win-2').toString('base64'));
   assert.equal(calls.some(c => c.window.writes.some((w: any) => w.path === '/api/dup')), false, 'Stage-1 deny never hits Stage 2');
 
-  // Verify C3 fix: ownerInstructions appear in BOTH q.authority AND q.task, while agent comments never appear
+  // Authority is separate from labels. It is neither duplicated in task nor sourced from agent chatter.
   for (const c of calls) {
     assert.ok(typeof c.projHash === 'string' && /^[a-f0-9]{16}$/.test(c.projHash));
-    assert.deepEqual(c.authority?.ownerInstructions, ['Owner rule: read open AP invoices in ERP; never post or export.']);
-    assert.ok(c.task.includes('Owner rule: read open AP invoices in ERP'), 'browser task includes ownerInstructions like API calls');
+    assert.deepEqual(c.authority?.ownerInstructions, [{ seq: instruction.seq, text: instruction.text }]);
+    assert.equal(c.task.includes('Owner rule: read open AP invoices in ERP'), false, 'browser task does not duplicate mandatory authority');
     assert.equal(c.task.includes('Agent note'), false, 'agent comments excluded from browser task');
   }
 
@@ -1084,7 +1084,7 @@ test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves r
   // Mark autonomous:true on run 1 authority & add Alice's instruction before run 1
   const run1Entry = inst.log.find(e => e.op === 'run' && e.run === 1)!;
   (run1Entry.authority as any).autonomous = true;
-  inst.append(ALICE, 'comment', { text: 'Alice run 1 rule', authorityOwner: ALICE, authorityEpoch: (run1Entry.authority as any).epoch });
+  const instruction = inst.append(ALICE, 'comment', { text: 'Alice run 1 rule', authorityOwner: ALICE, authorityEpoch: (run1Entry.authority as any).epoch });
 
   const b = new Browsers(inst, 1);
   const id = await b.browser('erp');
@@ -1141,7 +1141,7 @@ test('browser judgeBrowserSession R1 fixes: scrubs secret from task, preserves r
   assert.equal(seen[0].images?.length, 1);
   assert.equal(seen[0].task.includes(secretTok), false, 'secret token in inst.label must be scrubbed before sending to Stage 2');
   assert.equal(seen[0].authority?.autonomous, true, 'run-captured autonomous preserved despite post-run transfer');
-  assert.deepEqual(seen[0].authority?.ownerInstructions, ['Alice run 1 rule'], 'Alice run 1 instructions preserved across post-run transfer');
+  assert.deepEqual(seen[0].authority?.ownerInstructions, [{ seq: instruction.seq, text: instruction.text }], 'Alice run 1 instructions preserved across post-run transfer');
 
   const sidecar = JSON.parse(readFileSync(join(rfDir(), 'browser-manifests', inst.id, `${id}.policy.json`), 'utf8'));
   assert.notEqual(sidecar.decisions['1'].projHash, sidecar.decisions['2'].projHash, 'different hosts under same site must have distinct projHash');

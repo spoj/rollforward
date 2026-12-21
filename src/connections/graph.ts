@@ -2,7 +2,8 @@ import { HttpError } from '../store.ts';
 import { graphScopes, needs } from '../auth.ts';
 import { token } from '../entra.ts';
 import { logins, saveLogin, type Offer } from '../logins.ts';
-import { redactAuditTarget, sanitizePath } from '../shared/redact.ts';
+import { REDACTED, redactAuditTarget, sanitizePath } from '../shared/redact.ts';
+import { hasCredentialEvidence } from '../evidence-redaction.ts';
 import type { Request, Type } from '../connections.ts';
 
 export function encodeGraphPathPart(s: string): string {
@@ -20,6 +21,12 @@ const encodePart = encodeGraphPathPart;
 // Tests point this at a stand-in.
 export const endpoints = { graph: 'https://graph.microsoft.com' };
 export const scope = () => graphScopes.map(s => `https://graph.microsoft.com/${s}`);
+
+export function graphScopesAvailable(scopes: readonly string[] | undefined, required: readonly string[]): boolean {
+  if (!scopes || !required.length) return false;
+  const current = new Set(scopes.map(s => s.toLowerCase()));
+  return required.every(s => current.has(s.toLowerCase()) || current.has(s.replace(/\.Read(?=\.|$)/, '.ReadWrite').toLowerCase()));
+}
 
 // A GET's JSON, as a person; an error names what Microsoft said, such as no access to a mailbox.
 export async function graph(email: string, path: string, checkpoint?: () => void): Promise<any> {
@@ -61,7 +68,10 @@ function mime(body: Buffer | undefined, box: string, bare: string): void {
 
 // The offer that lets a request through, or why not; and, for files, the origin allowed for Location, or any Graph-issued
 // Location for a validated file's content without a SharePoint site. Each redirect grants only the exact URL.
-async function check(runner: string, ticks: string[], { method, url, headers, json, body: raw }: Request, checkpoint: () => void): Promise<{ offer: string; redirect?: string | true; pathname: string }> {
+async function check(runner: string, ticks: string[], { method, url, headers, json, body: raw }: Request, checkpoint: () => void): Promise<{ offer: string; redirect?: string | true; pathname: string; requiredScopes: string[] }> {
+  // Keep the live token check tied to the same operation and mailbox classification as the deployment check.
+  const requiredScopes: string[] = [];
+  const requireScope = (scope: string, what: string) => { needs(scope, what); requiredScopes.push(scope); };
   const [, ver] = /^\/(v1\.0|beta)\//.exec(url.pathname) ?? [];
   if (!ver) throw new HttpError(403, `${sanitizePath(url.pathname)}: Microsoft Graph, under /v1.0/ or /beta/`);
   // Neither another method in a header, nor a Prefer that redeems a sharing link, which grants the runner access.
@@ -73,7 +83,9 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
   // Each part a name, as the checks below read it: none empty, as a trailing / makes, and none holding / or \, control characters, or . or ..,
   // as %2F, %5C and %2E%2E decode to, which Graph may read as more parts.
   if (segments.some(s => !s || /[/\\\x00-\x1f\x7f]/.test(s) || s === '.' || s === '..')) throw new HttpError(403, `${sanitizePath(rawBare)}: each part of the path is a name, none empty, with no / or \\ in it, nor . or ..`);
-  const bare = `/${segments.map(encodePart).join('/')}`, safeBare = sanitizePath(bare), path = bare + url.search;
+  const bare = `/${segments.map(encodePart).join('/')}`, path = bare + url.search;
+  // Withhold a sensitive path without losing the reason a selection was refused.
+  const safeBare = hasCredentialEvidence(bare) ? REDACTED : sanitizePath(bare);
   // /me is the runner, and mailFolders('inbox') is mailFolders.
   const segs = segments[0].toLowerCase() === 'me' ? ['users', runner, ...segments.slice(1)] : segments;
   const [rawTop, id = '', rawPart = ''] = segs.map(s => s.replace(/\(.*$/, '')), top = rawTop.toLowerCase(), part = rawPart.toLowerCase();
@@ -92,15 +104,15 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
   if (mailbox) {
     const scope = !write ? 'Mail.Read' : ['sendmail', 'send', 'reply', 'replyall', 'forward', 'unsubscribe'].includes(action!) ? 'Mail.Send' : 'Mail.ReadWrite';
     const what = { 'Mail.Read': ['read mail', 'read shared mailboxes'], 'Mail.Send': ['send mail', 'send from shared mailboxes'], 'Mail.ReadWrite': ['write mail', 'write to shared mailboxes'] }[scope];
-    needs(scope, what[0]);
-    if (id.toLowerCase() !== runner) needs(`${scope}.Shared`, what[1]);
+    requireScope(scope, what[0]);
+    if (id.toLowerCase() !== runner) requireScope(`${scope}.Shared`, what[1]);
     offer = `m365:mail:${id.toLowerCase()}`;
     mail = true;
     if (write && body && !object) mime(String(headers['content-type']).toLowerCase().startsWith('text/plain') ? raw : undefined, id.toLowerCase(), safeBare);
     const said = [json, ...keyed(json, 'message')].flatMap(m => [...keyed(m, 'from'), ...keyed(m, 'sender')]), at = (x: unknown) => keyed(x, 'emailaddress').flatMap(e => keyed(e, 'address'));
     if (said.some(x => !at(x).length || at(x).some(a => String(a).toLowerCase() !== id.toLowerCase()))) throw new HttpError(403, `${safeBare}: mail from ${sanitizePath(id)} goes out as ${sanitizePath(id)}`);
   } else if (top === 'drives' || top === 'shares' || (['users', 'sites'].includes(top) && part === 'drive') || (top === 'sites' && part === 'drives' && segs[3])) {
-    needs(write ? 'Files.ReadWrite.All' : 'Files.Read.All', `${write ? 'save' : 'read'} OneDrive or SharePoint files`);
+    requireScope(write ? 'Files.ReadWrite.All' : 'Files.Read.All', `${write ? 'save' : 'read'} OneDrive or SharePoint files`);
     // A share's site and list are the whole site and library its item is in, past what is ticked.
     // A drive's own search, recent, sharedWithMe and following list other drives' items too; a search under its root stays in it.
     const idx = top === 'sites' && part === 'drives' ? 4 : part === 'drive' ? 3 : 2, of = segs[idx] ?? '';
@@ -115,7 +127,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
     const site = (await siteOf(runner, item.parentReference.driveId, checkpoint)).split(',')[0];
     redirect = site ? `https://${site}` : !write && action === 'content' ? true : undefined;
   } else if (top === 'sites') {
-    needs(!write ? 'Sites.Read.All' : part === 'drives' ? 'Files.ReadWrite.All' : 'Sites.ReadWrite.All', `${write ? 'write' : 'read'} SharePoint sites`);
+    requireScope(!write ? 'Sites.Read.All' : part === 'drives' ? 'Files.ReadWrite.All' : 'Sites.ReadWrite.All', `${write ? 'write' : 'read'} SharePoint sites`);
     if (segments.some(s => /(^|\.)getbypath\(/i.test(s))) throw new HttpError(403, `${safeBare}: getByPath reaches any site by its path; read the ticked one by its id`);
     if (actions[2] === 'sites') throw new HttpError(403, `${safeBare}: a site's subsites are ticked by themselves`);
     if (actions.slice(3).some(a => a === 'drive' || a === 'drives')) throw new HttpError(403, `${safeBare}: read a library's files through /drives/ID or /sites/ID/drives/ID`);
@@ -132,7 +144,7 @@ async function check(runner: string, ticks: string[], { method, url, headers, js
       if (!await covering(runner, ticks, folder.parentReference.driveId, folder.id, folder.parentReference.id, checkpoint)) throw new HttpError(403, `${safeBare} would put it in a folder no tick covers`);
     }
   }
-  return { offer, redirect, pathname: `/${ver}${bare}` };
+  return { offer, redirect, pathname: `/${ver}${bare}`, requiredScopes };
 }
 
 // Links an answer gives, which the run may then use as they are, read from the path as check() reads it: an upload session's, from
