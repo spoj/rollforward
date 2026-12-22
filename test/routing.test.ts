@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { initSystem, parseCount, rfDir, saveTree, tree, treeView, type Tree } from '../src/system.ts';
 import { creationWeights, currentPolicy, initializePolicy, publishPolicy, seriesRoute, stock, runKind, select, RunUsage, type Context, type Policy } from '../src/routing.ts';
 
-const c: Context = { instance: 'i', seriesId: 'a', run: 1, shared: true, at: '2026-12-10T00:00:00Z', kind: 'scheduled' };
+const c: Context = { instance: 'i', seriesId: 'a', shared: true, at: '2026-12-10T00:00:00Z', kind: 'scheduled' };
 const p: Policy = {
   configs: { main: stock, x: { ...stock, thinking: 'xhigh' }, n: { ...stock, model: 'google/gemini-4-neon', thinking: 'medium' } },
   default: { n: 1 }, series: { a: { main: 95, x: 5 }, b: { main: 1, n: 1 } },
@@ -51,6 +51,50 @@ test('each series draws directly from its own ratios; recovery and personal keys
   saveTree(moved);
   assert.notEqual(select(c).hash, hash, 'moving the series expires a scoped edit');
   assert.deepEqual(select(c).weights, first.weights);
+});
+
+test('ordinary runs share one draw per instance and Hong Kong day, across triggers and restarts', t => {
+  fixture(t);
+  publishPolicy(p);
+  const start = select({ ...c, at: '2026-12-09T16:00:00.000Z' });
+  const last = { ...c, kind: 'interactive' as const, at: '2026-12-10T15:59:59.999Z' };
+  assert.deepEqual(select(last), start);
+  assert.equal(start.drawDay, '2026-12-10');
+  assert.equal(start.draw, 0.8598244053754769);
+  assert.notEqual(select({ ...c, instance: 'other' }).draw, start.draw);
+  for (const ctx of [{ ...c, shared: false }, { ...c, kind: 'repair' as const }]) {
+    const result = select(ctx);
+    assert.equal(result.status, 'protected');
+    assert.equal(result.drawDay, undefined);
+    assert.equal(result.draw, undefined);
+  }
+  initializePolicy();
+  assert.deepEqual(select({ ...c, at: '2026-12-10T23:59:59+08:00' }), start);
+  const tomorrow = select({ ...last, at: '2026-12-10T16:00:00.000Z' });
+  assert.equal(tomorrow.drawDay, '2026-12-11');
+  assert.notEqual(tomorrow.draw, start.draw);
+});
+
+test('a same-day policy edit acts immediately without rerolling the instance', t => {
+  fixture(t);
+  publishPolicy(p);
+  const first = select(c);
+  assert.equal(first.choice, 'main');
+  publishPolicy({ ...p, series: { ...p.series, a: { x: 50, main: 50 } } });
+  const reordered = select(c);
+  assert.equal(reordered.choice, 'x');
+  assert.equal(reordered.draw, first.draw);
+  publishPolicy({ ...p, series: { ...p.series, a: { main: 50, x: 50 } } });
+  assert.equal(select(c).choice, reordered.choice);
+  publishPolicy({ ...p, series: { ...p.series, a: { x: 1 } } });
+  const changed = select(c);
+  assert.notEqual(changed.hash, first.hash);
+  assert.equal(changed.choice, 'x');
+  assert.equal(changed.draw, first.draw);
+  assert.equal(changed.probability, 1);
+  assert.equal(select({ ...c, shared: false }).choice, 'main');
+  assert.equal(select({ ...c, kind: 'repair' }).choice, 'main');
+  assert.equal(select(c).choice, 'x');
 });
 
 test('unsupported models, incomplete rows, old tiers and bad weights never replace a valid table', t => {

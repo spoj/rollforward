@@ -729,7 +729,7 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     queuedWhyMap.delete(instId);
     const kind = runKind(cause);
     const selection = select({ seriesId: inst.seriesId, instance: instId,
-      run: n, kind, at: new Date().toISOString(), shared: key === 'shared' });
+      kind, at: new Date().toISOString(), shared: key === 'shared' });
     const route = { ...selection, kind, seriesId: inst.seriesId, epoch: lease.epoch, instanceId: instId };
     const provenance = { cause: cause.seq, ...(cause.op === 'wake' && {
       from: cause.from, schedule: cause.schedule, gate: cause.gate, previousStops: (cause.skippedChecks as SkippedChecks | undefined)?.count,

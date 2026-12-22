@@ -31,7 +31,7 @@ export function runKind(cause: { op: string; schedule?: unknown; immediate?: unk
 // Keep the published ratios for editing and revision checks. Runs record the probabilities they drew from.
 export function probabilities(weights: Weights, configs: Policy['configs'], legacy = false) {
   if (!object(weights)) throw new Error('expected model weights');
-  const entries = Object.entries(weights);
+  const entries = Object.keys(weights).sort().map(k => [k, weights[k]] as const);
   let sum = 0;
   for (const [k, w] of entries) {
     if (!Object.hasOwn(configs, k) || !Number.isFinite(w) || w < 0 || (legacy && w > 1)) throw new Error('invalid weight');
@@ -111,12 +111,16 @@ export function seriesRoute(t: Tree, sid: string, protectedRun = false) {
   return { configs, weights, revision: digest([sid, s.workspace, configs, weights]) };
 }
 
-export type Context = { seriesId: string; kind: Kind; instance: string; run: number; at: string; shared: boolean };
+export type Context = { seriesId: string; kind: Kind; instance: string; at: string; shared: boolean };
 export type Selection = {
   status: 'invalid' | 'protected' | 'assigned';
-  hash?: string; draw?: number;
+  hash?: string; draw?: number; drawDay?: string;
   weights: Weights; choice: string; probability: number; config: Config;
 };
+
+const hongKongDay = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Hong_Kong', year: 'numeric', month: '2-digit', day: '2-digit',
+});
 
 // A run keeps this choice through steering. Log the effective probabilities even for protected runs.
 function assign(t: Tree, c: Context): Selection {
@@ -125,8 +129,11 @@ function assign(t: Tree, c: Context): Selection {
   if (protectedRun)
     return { hash, status: 'protected', weights: { main: 1 }, choice: 'main', probability: 1, config: configs.main };
   if (!ratios) throw new Error('missing series weights');
+  // One reproducible draw per instance-day, independent of admission order, steering and restarts.
+  // New weights still apply immediately. JSON key order alone must not move a model's interval.
   const weights = probabilities(ratios, configs);
-  const draw = createHash('sha256').update(JSON.stringify([hash, c.instance, c.run, c.at])).digest().readUIntBE(0, 6) / 2 ** 48;
+  const drawDay = hongKongDay.format(new Date(c.at));
+  const draw = createHash('sha256').update(JSON.stringify([c.instance, drawDay])).digest().readUIntBE(0, 6) / 2 ** 48;
   let cumulative = 0, choice = '';
   for (const [k, w] of Object.entries(weights)) {
     if (w === 0) continue;
@@ -134,7 +141,7 @@ function assign(t: Tree, c: Context): Selection {
     cumulative += w;
     if (draw < cumulative) break;
   }
-  return { hash, status: 'assigned', draw, weights, choice, probability: weights[choice], config: configs[choice] };
+  return { hash, status: 'assigned', draw, drawDay, weights, choice, probability: weights[choice], config: configs[choice] };
 }
 
 // Check at startup as well as launch so an old override cannot silently change the chosen worker.

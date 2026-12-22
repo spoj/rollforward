@@ -172,7 +172,8 @@ test('one stopped one-off arms its deadline and continues without a second check
   const series = Object.fromEntries((await json('/api')).flatMap(w => w.series).map(s => [s.id, { main: 1 }]));
   assert.deepEqual(config.policy, { configs: { main: config.policy.configs.main }, default: { main: 1 }, series });
   assert.ok(r.route.draw >= 0 && r.route.draw < 1);
-  assert.deepEqual(r.route, { status: 'assigned', hash: (await json(`/api/series/${sid}/routing`)).revision, draw: r.route.draw,
+  assert.match(r.route.drawDay, /^\d{4}-\d\d-\d\d$/);
+  assert.deepEqual(r.route, { status: 'assigned', drawDay: r.route.drawDay, hash: (await json(`/api/series/${sid}/routing`)).revision, draw: r.route.draw,
     weights: { main: 1 }, choice: 'main', probability: 1, kind: 'scheduled', seriesId: sid, epoch: 1, instanceId: iid, config: config.policy.configs.main });
   assert.equal(r.provenance.gate, 'deadline');
   assert.equal(r.provenance.previousStops, 1);
@@ -196,9 +197,12 @@ async function assertRoutedRun({ sid, iid }: { sid: string; iid: string },
     return log.some(e => e.op === 'done' && e.run === n) && log;
   });
   const { route } = log.find(e => e.op === 'run' && e.run === n);
+  const prior = log.find(e => e.op === 'run' && e.run < n && e.route.drawDay === route.drawDay);
+  if (prior) assert.equal(route.draw, prior.route.draw, 'a new policy changes the model, not the instance-day draw');
   const config = view.policy.configs[choice];
   assert.ok(route.draw >= 0 && route.draw < 1);
-  assert.deepEqual(route, { status: 'assigned', hash: (await json(`/api/series/${sid}/routing`)).revision, draw: route.draw,
+  assert.match(route.drawDay, /^\d{4}-\d\d-\d\d$/);
+  assert.deepEqual(route, { status: 'assigned', drawDay: route.drawDay, hash: (await json(`/api/series/${sid}/routing`)).revision, draw: route.draw,
     weights: choice === 'main' ? mainWeights : { main: 0, x: 1 }, choice, probability: 1,
     kind, seriesId: sid, epoch: 1, instanceId: iid, config });
   const done = log.find(e => e.op === 'done' && e.run === n);

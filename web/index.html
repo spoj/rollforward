@@ -1391,7 +1391,7 @@ function callVerdictHtml(e) {
 function routeDetail(r) {
   if (!r?.config || !r.weights) return '';
   const weights = Object.entries(r.weights).map(([id, p]) => `${id} ${+(100 * p).toFixed(4)}%`).join(', ');
-  const draw = r.draw == null ? '' : ` · draw ${r.draw}`;
+  const draw = r.draw == null ? '' : ` · draw ${r.draw}${r.drawDay ? ' · instance day ' + r.drawDay + ' HKT' : ''}`;
   const policy = [r.status === 'protected' || r.status === 'invalid' ? r.status : '', r.version ?? r.hash?.slice(0, 10)].filter(Boolean).map(k => ` · ${k}`).join('');
   return `<div class="d">${esc(`${r.config.model} · ${r.config.thinking} · selected ${r.choice} (${weights})${draw}${policy}`)}</div>`;
 }

@@ -1638,7 +1638,7 @@ test('Audit shows selected routes and observed effort without accuracy tiers', a
     { seq: 2, at: '2026-12-09T10:01:00.000Z', by: 'server', op: 'done', run: 1, cost: .2,
       actual: [{ model: 'example/a', responseModel: 'example/<b>v2</b>', providerThinking: 'medium', turns: 2 }] },
     { seq: 3, at: '2026-12-09T10:02:00.000Z', by: 'server', op: 'run', run: 2, runner: ownerEmail,
-      route: { config: { model: 'example/b', thinking: 'medium' }, weights: { main: .8, x: .2 }, choice: 'main', draw: .15 } },
+      route: { config: { model: 'example/b', thinking: 'medium' }, weights: { main: .8, x: .2 }, choice: 'main', draw: .15, drawDay: '2026-12-09' } },
     { seq: 4, at: '2026-12-09T10:03:00.000Z', by: 'server', op: 'done', run: 2, cost: .2 },
   ];
   const { page, pageErrors } = await openApp({ email: collabEmail, details: { i1: mkDetail('i1', '2026-01', { log }) } });
@@ -1647,7 +1647,8 @@ test('Audit shows selected routes and observed effort without accuracy tiers', a
     await page.waitForSelector('#audit :text("Pi reported")', { timeout: 5000 });
     const text = await page.innerText('#audit');
     assert.match(text, /example\/a · high · selected x \(global 95%, x 5%\) · draw 0\.98/);
-    assert.match(text, /example\/b · medium · selected main \(main 80%, x 20%\) · draw 0\.15/);
+    assert.match(text, /example\/b · medium · selected main \(main 80%, x 20%\) · draw 0\.15 · instance day 2026-12-09 HKT/);
+    assert.equal(text.match(/instance day/g)?.length, 1, 'historical draws have no instance day');
     assert.doesNotMatch(text, /Accuracy priority|Flexible|\blow\b/);
     assert.match(text, /Pi reported example\/<b>v2<\/b> · medium · 2 turns/);
     assert.deepEqual(pageErrors, []);
