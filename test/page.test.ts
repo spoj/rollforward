@@ -4609,6 +4609,7 @@ test('unified series Wakes modal shows series and instance schedules, supports w
     assert.match(card1Text, /New instance/);
     assert.match(card1Text, /Mon–Fri · 10:00, 13:00/);
     assert.match(card1Text, /Pull intraday cash/);
+    assert.equal(await tab.textContent('#bar [data-act=wakes]'), 'Series wakes…', 'a new-instance schedule does not wake this instance');
 
     // 2. Add a Monthly (1st workday) schedule targeting This instance (2026-12)
     await tab.selectOption('#pv .wake-form .wtarget', setup.inst);
@@ -4639,10 +4640,10 @@ test('unified series Wakes modal shows series and instance schedules, supports w
     }
     assert.equal(await tab.textContent('#bar [data-act=wakes]'), 'Paused');
 
-    // 5. Resume one schedule -> header button shows "Wakes ..." again
-    await tab.locator('#pv .wake-card.paused [data-act=wake-toggle-pause]:text-is("Resume")').first().click();
+    // 5. Resume the schedule for this instance -> header button shows its time again.
+    await tab.locator('#pv .wake-card.paused', { hasText: 'Start monthly rec' }).locator('[data-act=wake-toggle-pause]').click();
     await tab.waitForFunction(() => document.querySelectorAll('#pv .wake-card.paused').length === 1);
-    assert.match(await tab.textContent('#bar [data-act=wakes]') ?? '', /^Wakes /);
+    assert.match(await tab.textContent('#bar [data-act=wakes]') ?? '', /^Scheduled /);
 
     // 6. Close Wakes modal, open Series settings -> verify compact summary + Manage wakes… button (no duplicate wake form!)
     await tab.click('#pv [data-act=unpv]');
@@ -4682,6 +4683,57 @@ test('unified series Wakes modal shows series and instance schedules, supports w
     await tab.waitForSelector('#pv .wake-card .wake-msg:text-is("Auto-promoted recurring run")');
     assert.equal(await tab.evaluate(() => cur.s.single), false, 'ungrouped task was atomically promoted to a series');
     assert.equal(await tab.locator('#pv .wake-promote-note').count(), 0);
+  } finally {
+    await tab.close();
+  }
+});
+
+test('the instance header dates only its own scheduled wakes, including a series wake with its current label', async () => {
+  const origin = new URL(page.url()).origin;
+  const tab = await browser.newPage({ storageState: await page.context().storageState() });
+  const change = async (method: string, path: string, data?: Record<string, unknown>) => {
+    const res = await tab.request.fetch(origin + path, { method, data });
+    assert.ok(res.ok(), await res.text());
+    return res;
+  };
+  try {
+    const { id: ws } = await (await change('POST', '/api/workspaces', { name: 'WakeHeaderWS' })).json();
+    await change('PUT', `/api/workspaces/${ws}`, { members: ['bob@demo.test'] });
+    const { id: sid } = await (await change('POST', '/api/series', { workspace: ws, name: 'Wake dates', logins: [], autonomous: true })).json();
+    const { id: inst } = await (await change('POST', `/api/series/${sid}`, { label: 'Current', quiet: true })).json();
+    const { id: sibling } = await (await change('POST', `/api/series/${sid}`, { label: 'Sibling', quiet: true })).json();
+    await change('PUT', `/api/wakes/${sibling}`, { at: '+2d' });
+    await change('PUT', `/api/wakes/${inst}`, { at: '+3d', paused: true });
+    const login = await entra.signIn(origin, 'bob@demo.test');
+    const cookie = login.headers.getSetCookie().find(c => c.startsWith('rf_session='))!.split(';')[0];
+    const request = await fetch(`${origin}/api/wakes/${inst}`, {
+      method: 'PUT', headers: { cookie }, body: JSON.stringify({ at: '+1d' }),
+    });
+    assert.equal(request.status, 200, await request.clone().text());
+    assert.equal((await request.json()).request, true);
+
+    const header = tab.locator('#bar [data-act=wakes]');
+    await tab.goto(`${origin}/#/${inst}`);
+    await header.waitFor();
+    assert.equal(await header.innerText(), 'Series wakes…', 'sibling, request and paused wakes give no time for this instance');
+    assert.equal(await header.getAttribute('title'), null);
+
+    const labelled = await (await change('PUT', `/api/wakes/${sid}`, { at: '+4d', label: 'Current' })).json();
+    await tab.reload();
+    await header.waitFor();
+    assert.match(await header.innerText(), /^Scheduled /);
+    assert.ok((await header.getAttribute('title'))?.endsWith(labelled.at), 'an exact series label resolves to this instance');
+
+    await change('POST', `/api/instances/${inst}/rename?as=Renamed`);
+    await tab.reload();
+    await header.waitFor();
+    assert.equal(await header.innerText(), 'Series wakes…', 'the old label no longer resolves to this instance');
+
+    const direct = await (await change('PUT', `/api/wakes/${inst}`, { at: '+5d' })).json();
+    await change('POST', `/api/instances/${inst}/rename?as=RenamedAgain`);
+    await tab.reload();
+    await header.waitFor();
+    assert.ok((await header.getAttribute('title'))?.endsWith(direct.at), 'a wake by instance ID follows its rename');
   } finally {
     await tab.close();
   }

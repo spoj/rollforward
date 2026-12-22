@@ -983,6 +983,19 @@ function skippedWakeHtml(stop, wakes) {
   return `<div class="sub wake-check">Skipped this run · ${esc(stop.message)} · ${whenHtml(stop.at)}${next}</div>`;
 }
 
+function nextInstanceWakeAt(wakes, s, i) {
+  let next;
+  for (const k of wakes) {
+    if (k.paused || k.request !== false || (k.inst && k.inst !== i.id)) continue;
+    // Like fire(), a series wake resolves by exact label, and an armed deadline overrides its target and time.
+    const target = k.deadlineTarget ?? k.target, label = k.deadlineLabel ?? k.label;
+    if (target !== i.id && !(target === s.id && !k.deadlineTarget && label === i.label)) continue;
+    const at = k.deadlineTarget || k.deadlineLabel ? k.deadline : k.at;
+    if (at && (!next || at < next)) next = at;
+  }
+  return next;
+}
+
 function renderBar() {
   if (editing) return;
   if (ui.confirmInterrupt && !isConfirmInterruptArmed()) clearConfirmInterrupt();
@@ -1012,8 +1025,8 @@ function renderBar() {
       : d?.error ? `<span class="bad" title="${esc(`${d.error} · ${fullWhen(d.at)}`)}">Run ${d.run} failed · ${hhmm(d.at)}</span>`
       : d ? `<span title="${esc(fullWhen(d.at))}">Agent idle · Last run ${hhmm(d.at)}</span>` : 'No run yet';
     const viewing = !works() && !archived() && data.doc.status === 'open' ? '<span class="viewing" title="You view this workspace: its owners and members work in it">Viewer · read-only</span> · ' : '';
-    const allW = open ? seriesWakesOf(cur.s) : [], next = allW.find(k => !k.paused), allPaused = !next && allW.length > 0;
-    const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next wake ${esc(fullWhen(next.at))}"` : allPaused ? ' title="All schedules are paused"' : ''}>${ICON.alarm}${next ? `Wakes ${soon(next.at)}` : allPaused ? 'Paused' : 'No wake'}</button>` : '';
+    const allW = open ? seriesWakesOf(cur.s) : [], next = nextInstanceWakeAt(allW, cur.s, cur.i), allPaused = allW.length > 0 && allW.every(k => k.paused);
+    const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next scheduled wake for this instance ${esc(fullWhen(next))}"` : allPaused ? ' title="All schedules are paused"' : ''}>${ICON.alarm}${next ? `Scheduled ${soon(next)}` : allPaused ? 'Paused' : allW.length ? 'Series wakes…' : 'No wake'}</button>` : '';
     const del = cur.w.manage && !gone() ? '<a class="del" data-act="delete" title="For those who manage the workspace: delete it, and all the server holds of it">Delete\u2026</a>' : '';
     const off = data.run ? 'disabled title="Available when the run ends"' : '';
     let btns = wake + del;
