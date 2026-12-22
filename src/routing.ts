@@ -129,14 +129,14 @@ function assign(t: Tree, c: Context): Selection {
   if (protectedRun)
     return { hash, status: 'protected', weights: { main: 1 }, choice: 'main', probability: 1, config: configs.main };
   if (!ratios) throw new Error('missing series weights');
-  // One reproducible draw per instance-day, independent of admission order, steering and restarts.
-  // New weights still apply immediately. JSON key order alone must not move a model's interval.
+  // A change to this series' odds redraws immediately. Hash the same positive, normalized intervals
+  // we use to select, so reordering keys, adding a disabled choice or rescaling doesn't reroll.
   const weights = probabilities(ratios, configs);
+  const odds = Object.entries(weights).filter(([, w]) => w > 0);
   const drawDay = hongKongDay.format(new Date(c.at));
-  const draw = createHash('sha256').update(JSON.stringify([c.instance, drawDay])).digest().readUIntBE(0, 6) / 2 ** 48;
+  const draw = createHash('sha256').update(JSON.stringify([c.instance, drawDay, odds])).digest().readUIntBE(0, 6) / 2 ** 48;
   let cumulative = 0, choice = '';
-  for (const [k, w] of Object.entries(weights)) {
-    if (w === 0) continue;
+  for (const [k, w] of odds) {
     choice = k;
     cumulative += w;
     if (draw < cumulative) break;

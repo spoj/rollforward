@@ -60,7 +60,7 @@ test('ordinary runs share one draw per instance and Hong Kong day, across trigge
   const last = { ...c, kind: 'interactive' as const, at: '2026-12-10T15:59:59.999Z' };
   assert.deepEqual(select(last), start);
   assert.equal(start.drawDay, '2026-12-10');
-  assert.equal(start.draw, 0.8598244053754769);
+  assert.equal(start.draw, 0.5243652671155452);
   assert.notEqual(select({ ...c, instance: 'other' }).draw, start.draw);
   for (const ctx of [{ ...c, shared: false }, { ...c, kind: 'repair' as const }]) {
     const result = select(ctx);
@@ -75,26 +75,45 @@ test('ordinary runs share one draw per instance and Hong Kong day, across trigge
   assert.notEqual(tomorrow.draw, start.draw);
 });
 
-test('a same-day policy edit acts immediately without rerolling the instance', t => {
+test('changing the odds redraws on the next admission, not on reorder, rescale or zero weights', t => {
   fixture(t);
   publishPolicy(p);
   const first = select(c);
   assert.equal(first.choice, 'main');
   publishPolicy({ ...p, series: { ...p.series, a: { x: 50, main: 50 } } });
-  const reordered = select(c);
-  assert.equal(reordered.choice, 'x');
-  assert.equal(reordered.draw, first.draw);
-  publishPolicy({ ...p, series: { ...p.series, a: { main: 50, x: 50 } } });
-  assert.equal(select(c).choice, reordered.choice);
+  const even = select(c);
+  assert.equal(even.choice, 'x');
+  assert.notEqual(even.draw, first.draw);
+  assert.deepEqual(select({ ...c, kind: 'interactive' }), even);
+  for (const a of [{ main: 50, x: 50 }, { x: 1, main: 1 }, { n: 0, main: 1, x: 1 }]) {
+    publishPolicy({ ...p, series: { ...p.series, a } });
+    assert.equal(select(c).draw, even.draw);
+    assert.equal(select(c).choice, even.choice);
+  }
   publishPolicy({ ...p, series: { ...p.series, a: { x: 1 } } });
   const changed = select(c);
   assert.notEqual(changed.hash, first.hash);
   assert.equal(changed.choice, 'x');
-  assert.equal(changed.draw, first.draw);
+  assert.notEqual(changed.draw, even.draw);
   assert.equal(changed.probability, 1);
   assert.equal(select({ ...c, shared: false }).choice, 'main');
   assert.equal(select({ ...c, kind: 'repair' }).choice, 'main');
   assert.equal(select(c).choice, 'x');
+  publishPolicy(p);
+  assert.deepEqual(select(c), first, 'restoring the odds restores this instance-day’s draw');
+});
+
+test('moving from one model to a mix redraws even for instances already active today', t => {
+  fixture(t);
+  publishPolicy({ ...p, series: { ...p.series, a: { n: 100 } } });
+  const runs = Array.from({ length: 100 }, (_, i) => ({ ...c, instance: String(i) }));
+  const before = runs.map(select);
+  assert.ok(before.every(r => r.choice === 'n'));
+  publishPolicy({ ...p, series: { ...p.series, a: { main: 95, n: 5 } } });
+  const after = runs.map(select);
+  assert.ok(after.every((r, i) => r.draw !== before[i].draw && r.drawDay === before[i].drawDay));
+  assert.deepEqual(new Set(after.map(r => r.choice)), new Set(['main', 'n']));
+  assert.deepEqual(runs.map(select), after);
 });
 
 test('unsupported models, incomplete rows, old tiers and bad weights never replace a valid table', t => {

@@ -198,7 +198,7 @@ async function assertRoutedRun({ sid, iid }: { sid: string; iid: string },
   });
   const { route } = log.find(e => e.op === 'run' && e.run === n);
   const prior = log.find(e => e.op === 'run' && e.run < n && e.route.drawDay === route.drawDay);
-  if (prior) assert.equal(route.draw, prior.route.draw, 'a new policy changes the model, not the instance-day draw');
+  if (prior) assert.notEqual(route.draw, prior.route.draw, 'rolling back the weights redraws for the same instance today');
   const config = view.policy.configs[choice];
   assert.ok(route.draw >= 0 && route.draw < 1);
   assert.match(route.drawDay, /^\d{4}-\d\d-\d\d$/);
