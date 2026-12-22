@@ -173,7 +173,9 @@ function isKnownChatOnlyModel(model: string): boolean {
   if (Object.hasOwn(OPENROUTER_CLASSIFIER_MODELS, model)) return false
   const base = model.replace(MODEL_DATE_SUFFIX_RE, '')
   if (base !== model && Object.hasOwn(OPENROUTER_CLASSIFIER_MODELS, base)) return false
-  return Object.hasOwn(OPENROUTER_MODELS, model) || (base !== model && Object.hasOwn(OPENROUTER_MODELS, base))
+  // The v0.13.12 rollback example is still chat-only, even after it leaves Pi's catalog.
+  return base === 'google/gemini-2.5-flash' || Object.hasOwn(OPENROUTER_MODELS, model)
+    || (base !== model && Object.hasOwn(OPENROUTER_MODELS, base))
 }
 
 function parseModelSlug(raw: unknown, label: string): string {

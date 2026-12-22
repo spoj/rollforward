@@ -19,7 +19,7 @@ The worker can follow a [standing instruction](system.md#standing-instructions-a
 2. Move to `shadow` to block deterministic Stage-1 transport-integrity denies while trialing Stage 2 without blocking escalations.
 3. Move to `enforce` once Stage-2 verdicts are calibrated.
 
-> **Rollback note (v0.13.12):** v0.13.12's decider only speaks chat completions. Before rolling back to it, switch `decide.model` in `.rf/execpolicy.json` back to a chat model (e.g. `google/gemini-2.5-flash`); a System One model such as `typesafe/jev-1.14` sent to chat completions errors on every call, which fails closed in `enforce`.
+> **Rollback note (v0.13.12):** v0.13.12's decider only speaks chat completions. Before rolling back to it, switch `decide.model` in `.rf/execpolicy.json` back to an available chat model (the old example `google/gemini-2.5-flash` has left Pi’s catalog and is still rejected for System One); a System One model such as `typesafe/jev-1.14` sent to chat completions errors on every call, which fails closed in `enforce`.
 
 ## Configuration
 
