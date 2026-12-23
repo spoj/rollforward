@@ -305,15 +305,22 @@ test('PORT=0 end-to-end: slash-root OIDC redirect vs normalized WS origin, bare-
 
   const logout = await (await fetch(`${srv1.base}/auth/logout`, { method: 'POST', headers: { cookie: s1.sessionCookie } })).json() as { next: string };
   assert.equal(new URL(logout.next).searchParams.get('post_logout_redirect_uri'), `${srv1.base}/`);
+  // Logged-out session cookie must be rejected server-side immediately; re-sign in for WS tests
+  const afterLogout = await fetch(`${srv1.base}/websites`, {
+    method: 'POST', headers: { cookie: s1.sessionCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'portal', url: 'https://portal.example.test' }),
+  });
+  assert.equal(afterLogout.status, 401, 'logged-out session cookie must be rejected server-side');
+  const s1b = await oidcSignIn(srv1.base, 'alice@demo.test');
 
   // Add a site and open a sign-in session to test real WS upgrade origin enforcement
   const addSiteRes = await fetch(`${srv1.base}/websites`, {
-    method: 'POST', headers: { cookie: s1.sessionCookie, 'content-type': 'application/json' },
+    method: 'POST', headers: { cookie: s1b.sessionCookie, 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'portal', url: 'https://portal.example.test' }),
   });
   assert.equal(addSiteRes.status, 200, await addSiteRes.text());
   const openRes = await fetch(`${srv1.base}/logins/web/portal`, {
-    method: 'POST', headers: { cookie: s1.sessionCookie, 'content-type': 'application/json' },
+    method: 'POST', headers: { cookie: s1b.sessionCookie, 'content-type': 'application/json' },
     body: JSON.stringify({}),
   });
   const openText = await openRes.text();
@@ -321,13 +328,13 @@ test('PORT=0 end-to-end: slash-root OIDC redirect vs normalized WS origin, bare-
   const { id: signInId } = JSON.parse(openText) as { id: string };
 
   // Normalized origin (NO trailing slash) -> 101 Switching Protocols
-  const okWs = await rawUpgrade(u1, `/signins/${signInId}/view/watch`, { Cookie: s1.sessionCookie, Origin: srv1.base });
+  const okWs = await rawUpgrade(u1, `/signins/${signInId}/view/watch`, { Cookie: s1b.sessionCookie, Origin: srv1.base });
   assert.match(okWs, /101 Switching Protocols/);
   // Trailing-slash Origin -> rejected (WS compares normalized origin, not redirect_uri)
-  const slashWs = await rawUpgrade(u1, `/signins/${signInId}/view/watch`, { Cookie: s1.sessionCookie, Origin: `${srv1.base}/` });
+  const slashWs = await rawUpgrade(u1, `/signins/${signInId}/view/watch`, { Cookie: s1b.sessionCookie, Origin: `${srv1.base}/` });
   assert.match(slashWs, /404 Not Found/);
   // Unexpanded :0 Origin -> rejected
-  const zeroWs = await rawUpgrade(u1, `/signins/${signInId}/view/watch`, { Cookie: s1.sessionCookie, Origin: 'http://127.0.0.1:0' });
+  const zeroWs = await rawUpgrade(u1, `/signins/${signInId}/view/watch`, { Cookie: s1b.sessionCookie, Origin: 'http://127.0.0.1:0' });
   assert.match(zeroWs, /404 Not Found/);
   // Forged Host & X-Forwarded-Host -> rejected (never inferred from request headers)
   const forgedWs = await rawUpgrade(u1, `/signins/${signInId}/view/watch`, {
