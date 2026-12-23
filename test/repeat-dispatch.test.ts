@@ -256,3 +256,27 @@ for (const change of ['Stop', 'expiry', 'owner restriction'] as const) test(`wee
   assert.equal(await post(run), 403);
   assert.ok(entered); assert.equal(posts.length, 0);
 });
+
+test('holding repeat-approval grant does not block principle-based Stage 2 review on series with zero repeat history', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: monday });
+  posts.length = 0; discardReply = false;
+  delete process.env.RF_REPEAT_DRAFT_TRIAL;
+  const id = `s-no-repeat-${++n}`;
+  const updated = tree(); updated.series[id] = { name: 'No Repeat ' + id, workspace: 'w' }; saveTree(updated);
+  mkdirSync(join(root, 'series', id), { recursive: true });
+  saveLogin(owner, { id: 'm365', kind: 'm365', name: 'Microsoft 365', account: owner, since: new Date().toISOString(),
+    generation: id, offers: [{ id: offer, name: owner }], scopes: ['Mail.ReadWrite', 'Mail.Send'] }, entra.refresh(owner));
+  ownSeries(id, owner, [offer]);
+  const inst = createInstance(id, 'First', owner);
+  inst.append('server', 'run', { run: 1, runner: owner, initiator: owner, authority: authority(inst) });
+  const run: CallRun = { inst, n: 1, runner: owner, links: new Map(), cost: 0 };
+  let consulted = 0;
+  setExecPolicyDecider(async q => {
+    consulted++;
+    assert.equal(q.requireChangeApproval, undefined);
+    return { action: 'allow', reason: 'reversible draft allowed by principle edge' };
+  });
+  assert.equal(await post(run), 201);
+  assert.equal(consulted, 1);
+  assert.equal(posts.length, 1);
+});

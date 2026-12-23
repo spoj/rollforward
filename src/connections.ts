@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
@@ -885,21 +886,54 @@ export function buildRunAuthorityAndTask(
       if (revision) repeatRevision = revision;
     }
   }
-  // Include owner-authored chronological series notes (never agent notes) within remaining budget so Stage 2 sees standing instructions.
+  // Include owner-authored series notes stamped with matching { owner, epoch, workspace } (never agent/collaborator/prior-epoch notes).
+  // Fail closed (authority.incomplete = true) if messages.jsonl cannot be read, any in-scope owner note is uninspectable, or budget overflows.
   const ownerLower = opts.owner.trim().toLowerCase();
-  if (!authority.incomplete && inst.seriesId && ownerLower) {
-    try {
-      const sdir = seriesDir(inst.seriesId);
-      if (existsSync(sdir)) {
-        const ownerNotes = readSeriesNotes(sdir).filter(n => n.op === 'note' && !n.request && typeof n.by === 'string' && n.by.toLowerCase() === ownerLower);
-        if (ownerNotes.length) {
+  if (!authority.incomplete && inst.seriesId && ownerLower && opts.epoch !== undefined && opts.workspace !== undefined) {
+    const sdir = seriesDir(inst.seriesId);
+    const notesPath = join(sdir, 'messages.jsonl');
+    if (existsSync(notesPath)) {
+      let allNotes: ReturnType<typeof readSeriesNotes>;
+      try {
+        allNotes = readSeriesNotes(sdir);
+      } catch {
+        authority.incomplete = true;
+        allNotes = [];
+      }
+      if (!authority.incomplete) {
+        let cutoffMs: number | undefined;
+        if (opts.uptoSeq !== undefined) {
+          for (let i = inst.log.length - 1; i >= 0; i--) {
+            const e = inst.log[i];
+            if (e.seq <= opts.uptoSeq && typeof e.at === 'string') {
+              const t = Date.parse(e.at);
+              if (Number.isFinite(t)) { cutoffMs = t; break; }
+            }
+          }
+        }
+        const ownerNotes = allNotes.filter(n => {
+          if (n.op !== 'note' || n.request) return false;
+          if (typeof n.by !== 'string' || n.by.toLowerCase() !== ownerLower) return false;
+          if (typeof n.authorityOwner !== 'string' || n.authorityOwner.toLowerCase() !== ownerLower) return false;
+          if (n.authorityEpoch !== opts.epoch || n.authorityWorkspace !== opts.workspace) return false;
+          if (cutoffMs !== undefined) {
+            const nt = typeof n.at === 'string' ? Date.parse(n.at) : NaN;
+            if (!Number.isFinite(nt)) { authority.incomplete = true; return false; }
+            if (nt > cutoffMs) return false;
+          }
+          return true;
+        });
+        if (!authority.incomplete && ownerNotes.length) {
           const picked: SeriesAuthorityNote[] = [];
           let rem = MAX_AUTHORITY_JSON_BYTES - Buffer.byteLength(JSON.stringify(authority)) - 64;
-          for (let i = ownerNotes.length - 1; i >= 0 && rem > 0; i--) {
-            const n = ownerNotes[i];
+          for (const n of ownerNotes) {
             const clean = typeof n.text === 'string' ? sanitizeAuthorityText(n.text) : null;
             const files = sanitizeAuthorityFiles(n.files);
-            if (!clean || files === null || (!clean.text && !files?.length)) continue;
+            if (!clean || files === null) {
+              authority.incomplete = true;
+              break;
+            }
+            if (!clean.text && !files?.length) continue;
             const item: SeriesAuthorityNote = {
               seq: n.seq,
               ...(typeof n.at === 'string' && { at: n.at }),
@@ -908,14 +942,17 @@ export function buildRunAuthorityAndTask(
               ...(clean.redacted && { redacted: true as const }),
             };
             const bytes = Buffer.byteLength(JSON.stringify(item)) + 1;
-            if (bytes > rem) break;
+            if (bytes > rem) {
+              authority.incomplete = true;
+              break;
+            }
             rem -= bytes;
             picked.push(item);
           }
-          if (picked.length) authority.seriesNotes = picked.reverse();
+          if (!authority.incomplete && picked.length) authority.seriesNotes = picked;
         }
       }
-    } catch {}
+    }
   }
   return repeatRevision ? { authority, task, repeatRevision } : { authority, task };
 }

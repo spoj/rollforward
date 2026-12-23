@@ -1,8 +1,9 @@
 import crypto from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { OPENROUTER_CLASSIFIER_MODELS, OPENROUTER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models'
 import { isStructuredBody, type SafeRequestProjection } from './extract.ts'
+import { scrubFreeTextSecretsDetailed } from './redact.ts'
 import { rfDir, treeView } from './system.ts'
 
 export const POLICY_VERSION = 'v1'
@@ -284,8 +285,24 @@ function parseExecPolicyConfig(
   let judgePrompt: string | undefined
   const judgePath = baseDir ? join(baseDir, 'judge.md') : ''
   if (judgePath && existsSync(judgePath)) {
+    const st = statSync(judgePath)
+    if (!st.isFile()) {
+      throw new Error('judge.md must be a regular file')
+    }
+    if (st.size > 32 * 1024) {
+      throw new Error('judge.md exceeds maximum size of 32 KiB')
+    }
     const rawJudge = readFileSync(judgePath, 'utf8').trim()
-    if (rawJudge) judgePrompt = rawJudge
+    if (rawJudge) {
+      if (!rawJudge.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/iu.test(rawJudge)) {
+        throw new Error('judge.md contains invalid Unicode or control characters')
+      }
+      const scrubbed = scrubFreeTextSecretsDetailed(rawJudge)
+      if (scrubbed.redactedUnquotedSpan || scrubbed.text !== rawJudge) {
+        throw new Error('judge.md must not contain embedded credentials or secrets')
+      }
+      judgePrompt = rawJudge
+    }
   }
 
   return { mode: rawMode as Mode, ...(decide && { decide }), ...(judgePrompt && { judgePrompt }) }

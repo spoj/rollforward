@@ -106,7 +106,7 @@ export function hasRepeatHistory(series: string, lease: Authority) {
 // Neither Stop nor revoking the grant may relax proof for a protected request.
 export function needsRepeatReview(series: string, owner: string, lease?: Authority) {
   if (!series || lease?.version !== 1 || lease.owner !== owner) return false;
-  return !!lease.repeatCredentials || hasRepeatHistory(series, lease);
+  return hasRepeatHistory(series, lease);
 }
 function graphWriteScope(login: Login, scope: string) {
   return graphScopes.includes(scope) && !!login.scopes?.some(s => s.toLowerCase() === scope.toLowerCase());

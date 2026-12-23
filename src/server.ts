@@ -2508,13 +2508,18 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'a note has text');
       if (!Array.isArray(files)) throw new HttpError(400, 'files is an array');
       if (request !== undefined && typeof request !== 'boolean') throw new HttpError(400, 'request must be true or false');
-      if (request && !run && by === seriesSettings(book).owner) throw new HttpError(400, 'only a collaborator or run asks the series owner to decide');
+      const settings = seriesSettings(book);
+      if (request && !run && by === settings.owner) throw new HttpError(400, 'only a collaborator or run asks the series owner to decide');
       for (const f of files) {
         const fd = typeof f === 'string' && /^files\/[^./][^/]*$/.test(f) ? openFile(notesDir(book), f) : undefined;
         if (fd === undefined) throw new HttpError(400, `no attachment ${f}`);
         closeSync(fd);
       }
-      const e = post({ op: 'note', book, by, text, files, request, run });
+      const noteAuth = !run && !request && settings.owner && by === settings.owner
+        && settings.consent?.by === settings.owner && settings.consent.workspace === s.workspace
+        ? { owner: settings.owner, epoch: settings.epoch, workspace: s.workspace }
+        : undefined;
+      const e = post({ op: 'note', book, by, text, files, request, run, authority: noteAuth });
       noted(id);
       return send(res, 200, run ? `noted n${e.seq} on ${named(t, id)}, which its runs read` : { id: `n${e.seq}` });
     }

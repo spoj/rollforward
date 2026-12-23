@@ -246,15 +246,16 @@ export function createDecider(
         ...(basis && { basis: basis.question }),
       },
     }
-    // Request/window metadata is evidence too. The older browser audit and API
-    // projections can contain links the live browser would withhold. Never send
-    // a partial case as if its target or payload were exact. Images are separate.
+    // Request/window metadata and authority are evidence too. Scan stateObj only
+    // (never server-authored questions.*.instructions / .rf/judge.md policy prose).
+    // Never send a partial case as if its target or payload were exact. Images are separate.
     let unsafe = false
-    const json = JSON.stringify(textPayload, (k, v) => {
+    JSON.stringify(stateObj, (k, v) => {
       unsafe ||= hasCredentialEvidence(k) || (typeof v === 'string' && hasCredentialEvidence(v))
       return v
     })
     if (unsafe) return { action: 'deny', reason: 'evidence_uninspectable' }
+    const json = JSON.stringify(textPayload)
     // A UTF-8 byte per text token is conservative; reserve provider framing separately. Images
     // already have separate caller limits, and the provider still rejects inputs it cannot fit.
     if (contextWindow && Buffer.byteLength(json) + 256 > contextWindow) return { action: 'deny', reason: 'stage2_input_too_large' }

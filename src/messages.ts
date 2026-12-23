@@ -316,7 +316,7 @@ type FromRun = { inst: Instance; n: number; runner: string; thread?: string; aut
 type Post = { by: string; text: string } & (
   | { op: 'comment'; inst: Instance; under?: Entry; item?: string | null; ref?: string | null; files: string[]; ask?: 'question' | 'proposal'; to?: string; quiet: boolean; run?: FromRun; word?: 'runner' | 'answer' | 'note'; noteFor?: NoteId }
   | { op: 'withdraw'; inst: Instance; on: Entry; see?: Entry; run: FromRun }
-  | { op: 'note'; book: string; files: string[]; run?: FromRun; request?: boolean }
+  | { op: 'note'; book: string; files: string[]; run?: FromRun; request?: boolean; authority?: { owner: string; epoch: number; workspace: string } }
   | { op: 'taken' | 'aside'; book: string; inst?: Instance; on: Entry; thread?: string | null; run?: FromRun }
 );
 
@@ -340,7 +340,15 @@ export function post(p: Post): Entry {
     see: { inst: run.inst.id, label: run.inst.label, ...(thread !== undefined && { thread }) },
   };
   const fields = { ...(p.op !== 'note' && { on: p.on.seq }), text,
-    ...(p.op === 'note' && { ...(p.files.length && { files: p.files }), ...(p.request && { request: true }) }), ...(run && { run: run.n, ...from }) };
+    ...(p.op === 'note' && {
+      ...(p.files.length && { files: p.files }),
+      ...(p.request && { request: true }),
+      ...(!run && !p.request && p.authority && {
+        authorityOwner: p.authority.owner,
+        authorityEpoch: p.authority.epoch,
+        authorityWorkspace: p.authority.workspace,
+      }),
+    }), ...(run && { run: run.n, ...from }) };
   return p.op !== 'note' && p.inst ? p.inst.append(by, 'settle', { ...fields, how: p.op }) : addNote(p.book, by, p.op, fields);
 }
 
