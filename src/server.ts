@@ -3563,7 +3563,6 @@ async function admin(me: Me, req: IncomingMessage, res: ServerResponse, url: URL
         if (!/^[^\s@]+@[^\s@]+$/.test(e)) throw new HttpError(400, `not an email address: ${e}`);
         if (!ROLES.includes(role as Role)) throw new HttpError(400, `${e}: a role is one of ${ROLES.join(', ')}`);
         if (e.toLowerCase() === me.email && role !== 'admin') throw new HttpError(409, 'you cannot lock yourself out');
-        if (isEnvAdmin(e) && role !== 'admin') throw new HttpError(409, `${e} is an admin in RF_ADMINS; remove them there first`);
         after[e.toLowerCase()] = { ...after[e.toLowerCase()], role: role as Role };
       }
       guard(hidden(t, us), hidden(t, after), force);
