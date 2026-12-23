@@ -68,7 +68,10 @@ export function syncCosts(): CostRecord[] {
           console.error('costs.jsonl: skipping corrupt line:', err instanceof Error ? err.message : String(err));
         }
       }
-      if (batch.length) cached.push(...batch);
+      if (batch.length) {
+        if (!cached.length) cached = batch;
+        else for (const r of batch) cached.push(r);
+      }
       cachedOffset += end;
     }
   } finally {

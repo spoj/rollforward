@@ -34,6 +34,12 @@ test('costs.jsonl corrupt line is skipped cleanly without wedging syncCosts() or
   assert.equal(first.length, 2);
   assert.equal(second.length, 2, 'subsequent syncCosts() must not duplicate records');
   assert.equal(second[1].cost, 0.34);
+
+  // Large initial load (>150k lines, matching prod's 72MB costs.jsonl) must never overflow the call stack
+  const bulk = Array.from({ length: 160_000 }, () => '{"at":"2026-12-23T03:00:00Z","service":"openrouter","inst":"i1","run":3,"person":"a@b.test","cost":0.01}').join('\n') + '\n';
+  appendFileSync(join(rfDir(), 'costs.jsonl'), bulk);
+  const loaded = syncCosts();
+  assert.equal(loaded.length, 160_002);
 });
 
 test('POST /auth/logout immediately revokes that session cookie server-side and /cli rejects malformed JSON and double-submit', async () => {
