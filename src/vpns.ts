@@ -99,6 +99,11 @@ export async function removeVpn(me: Me, name: string) {
   if (me.role !== 'admin') throw new HttpError(403, 'admins define VPNs');
   if (!vpnDefinitions()[name]) throw new HttpError(404, `no VPN ${name}`);
   definitionGenerations.set(name, (definitionGenerations.get(name) ?? 0) + 1);
+  for (const [key, generation] of generations) {
+    if (key.endsWith(` ${name}`)) generations.set(key, generation + 1);
+  }
+  const activeSignIns = [...signIns].filter(([, s]) => s.vpn === name);
+  for (const [id] of activeSignIns) dropSignIn(id);
   await changeTunnel(async () => {
     if (!vpnDefinitions()[name]) throw new HttpError(404, `no VPN ${name}`);
     for (const [key, tunnel] of tunnels) if (tunnel.vpn === name) {
@@ -110,6 +115,8 @@ export async function removeVpn(me: Me, name: string) {
     writeJson('vpns.json', all);
     act(me.email, { op: 'vpn-remove', name });
   });
+  changes.emit('change', 'tree');
+  await Promise.allSettled(activeSignIns.filter(([, s]) => !s.saving).map(([id]) => browserJson('DELETE', `/sessions/${id}`)));
 }
 
 export async function startVpnSignIn(me: Me, name: string): Promise<string> {
@@ -149,7 +156,7 @@ export async function endAllVpnSignIns() {
 
 export function isVpnSignIn(email: string, id: string): boolean {
   const signing = signIns.get(id), me = asPerson(email);
-  return !!signing && signing.person === email && !!me && can(me, 'vpn');
+  return !!signing && signing.person === email && !!me && can(me, 'vpn') && Boolean(vpnDefinitions()[signing.vpn]);
 }
 
 export async function saveVpnSignIn(me: Me, id: string, recheck?: () => void) {

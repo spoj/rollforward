@@ -164,6 +164,7 @@ const entraScope = (scope: string[]) => ['openid', 'email', 'offline_access', ..
 // they are its person's to add, as Microsoft 365's are.
 export type EntraLogin = { id: string; kind: string; name: string; scope: string[]; offers?: Offer[] };
 const admins = new Set((env.RF_ADMINS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+export const isEnvAdmin = (email: string) => admins.has(email.trim().toLowerCase());
 const domains = (env.RF_ALLOWED_DOMAINS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const apiScope = (env.RF_API_SCOPE ?? 'access_as_user').trim();
 const SESSION_MS = Number(env.RF_SESSION_HOURS ?? 12) * 3_600_000;
@@ -317,13 +318,23 @@ function sessionParts(req: IncomingMessage) {
 export function session(req: IncomingMessage): Me | null {
   const { id, exp, sig } = sessionParts(req), u = usersView()[id];
   if (!u || !(Number(exp) > Date.now()) || !same(sig, mac(`${id} ${exp} ${u.epoch ?? 0}`))) return null;
+  const lid = logoutId(req);
+  if (lid) {
+    const until = revokedSessions.get(lid);
+    if (until !== undefined) {
+      if (until > Date.now()) return null;
+      revokedSessions.delete(lid);
+    }
+  }
   return asPerson(id, u);
 }
 
-// Clearing the cookie in another tab cannot change the original Upgrade request.
-// Index live sockets by the verified session's signed fields; the same cookie
-// can still disconnect them after expiry.
+// Clearing the cookie in another tab cannot change the original Upgrade/SSE request,
+// nor invalidate a copied cookie before expiry. Track live sockets and revoked session
+// digests (until their own exp) by the verified session's signed fields.
 const logoutSockets = new Map<string, Set<Duplex>>();
+const revokedSessions = new Map<string, number>();
+const MAX_REVOKED_SESSIONS = 10_000;
 function logoutId(req: IncomingMessage) {
   const { id, exp, sig } = sessionParts(req);
   if (id && exp && sig) return createHash('sha256').update(JSON.stringify([id, exp, sig])).digest('hex');
@@ -342,6 +353,16 @@ export function closeOnLogout(req: IncomingMessage, socket: Duplex) {
 function disconnectSession(req: IncomingMessage) {
   const id = logoutId(req);
   if (!id) return;
+  const now = Date.now(), exp = Number(sessionParts(req).exp);
+  if (Number.isFinite(exp) && exp > now) {
+    for (const [k, until] of revokedSessions) if (until <= now) revokedSessions.delete(k);
+    while (revokedSessions.size >= MAX_REVOKED_SESSIONS) {
+      const oldest = revokedSessions.keys().next().value;
+      if (oldest === undefined) break;
+      revokedSessions.delete(oldest);
+    }
+    revokedSessions.set(id, exp);
+  }
   for (const socket of logoutSockets.get(id) ?? []) socket.destroy();
   logoutSockets.delete(id);
 }
@@ -384,8 +405,8 @@ const unframedHtml = {
   'x-frame-options': 'DENY',
 };
 
-function page(res: ServerResponse, status: number, text: string) {
-  res.writeHead(status, unframedHtml);
+function page(res: ServerResponse, status: number, text: string, extraCookies?: string[]) {
+  res.writeHead(status, extraCookies?.length ? { ...unframedHtml, 'set-cookie': extraCookies } : unframedHtml);
   res.end(shell('rollforward', `<h1>${APP}</h1><p class="bad">${esc(text)}</p>${button('/auth/login')}`) + "\n<script>history.replaceState(null, '', '/')</script>");
 }
 
@@ -415,20 +436,34 @@ async function small(req: IncomingMessage): Promise<string> {
 }
 
 // Up to 1,000 requests wait at once, each for 10 minutes.
+function parseSmallJson(raw: string): Record<string, unknown> {
+  if (!raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+    return parsed as Record<string, unknown>;
+  } catch {
+    throw new HttpError(400, 'invalid JSON');
+  }
+}
+
 async function ask(req: IncomingMessage, res: ServerResponse) {
-  const { name } = JSON.parse(await small(req) || '{}');
+  const { name } = parseSmallJson(await small(req));
   for (const [id, a] of asked) if (Date.now() - a.at >= 600_000) asked.delete(id);
   if (asked.size >= 1000) throw new HttpError(429, 'too many sign-in requests wait: try again in a few minutes');
   const id = randomBytes(24).toString('base64url'), letters = [...randomBytes(8)].map(b => 'BCDFGHJKLMNPQRSTVWXZ'[b % 20]).join('');
-  const from = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress).split(',').at(-1)!.trim();
+  const rawFrom = env.RF_TRUST_PROXY === '1' && req.headers['x-forwarded-for']
+    ? String(req.headers['x-forwarded-for']).split(',').at(-1)!.trim()
+    : (req.socket.remoteAddress ?? 'unknown');
+  const from = rawFrom || 'unknown';
   asked.set(id, { name: String(name || 'rf').slice(0, 80), code: `${letters.slice(0, 4)}-${letters.slice(4)}`, at: Date.now(), from });
   res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id, code: asked.get(id)!.code }));
 }
 
 async function collect(req: IncomingMessage, res: ServerResponse) {
-  const { id } = JSON.parse(await small(req) || '{}'), a = pending(i => i === id)?.[1];
+  const { id } = parseSmallJson(await small(req)), a = typeof id === 'string' ? pending(i => i === id)?.[1] : undefined;
   const [status, text] = !a ? [410, 'the sign-in request expired: run rf login URL again'] : a.denied ? [403, 'denied on the page'] : !a.token ? [202, 'waiting'] : [200, JSON.stringify({ token: a.token })];
-  if (status !== 202) asked.delete(id);
+  if (status !== 202 && typeof id === 'string') asked.delete(id);
   res.writeHead(status, { 'content-type': status === 200 ? 'application/json' : 'text/plain' }).end(text);
 }
 
@@ -440,7 +475,7 @@ export async function cli(req: IncomingMessage, res: ServerResponse, url: URL) {
   recheckRequest(req);
   const freshOwn = session(req);
   if (!freshOwn) throw new HttpError(401, 'sign in first');
-  const typed = (form.get('code') ?? '').toUpperCase().replace(/[^A-Z]/g, ''), a = typed && pending((_, a) => a.code.replace('-', '') === typed)?.[1];
+  const typed = (form.get('code') ?? '').toUpperCase().replace(/[^A-Z]/g, ''), a = typed && pending((_, a) => !a.token && !a.denied && a.code.replace('-', '') === typed)?.[1];
   const show = (body: string) => res.writeHead(200, unframedHtml).end(shell('rf login · rollforward', `<h1>${APP}</h1>${body}`));
   if (!typed) return show(`<form method="post" action="/cli"><p>Type the code rf shows you.</p><input name="code" required autofocus autocomplete="off" placeholder="ABCD-EFGH" style="width:100%;margin:0 0 14px;padding:10px;font:600 18px monospace;letter-spacing:2px;text-transform:uppercase"><button class="ms">Next</button></form>
 <p class="bad" style="margin:16px 0 0">Type only a code rf showed on your own computer. Anyone who asks you to type theirs is asking for your access.</p>`);
@@ -650,24 +685,59 @@ function expired(req: IncomingMessage, res: ServerResponse) {
   page(res, 400, 'The sign-in took too long or came from another browser. Try again.');
 }
 
+// Shared strict OIDC ID-token claim verification for both sign-in and delegated connection logins.
+async function verifyIdClaims(res: ServerResponse, claims: any, p: Pending, clearPending: string[]): Promise<{
+  email: string; name?: string; who: { sub?: string; oid?: string }; groups: string[];
+} | null> {
+  if (!claims || typeof claims !== 'object' || Array.isArray(claims)) {
+    page(res, 401, 'The sign-in token did not check out.', clearPending);
+    return null;
+  }
+  const d = await discovery(), aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (claims.iss !== d.issuer || !aud.includes(oidc.clientId) || !(Number(claims.exp) * 1000 > Date.now()) || claims.nonce !== p.nonce) {
+    page(res, 401, 'The sign-in token did not check out.', clearPending);
+    return null;
+  }
+  const reqTid = expectedTenantId(d.issuer);
+  if (reqTid && claims.tid && claims.tid !== reqTid) {
+    page(res, 401, 'The sign-in token tenant does not match.', clearPending);
+    return null;
+  }
+  if (claims.xms_edov === false) {
+    page(res, 403, 'Your email address is not verified by your directory.', clearPending);
+    return null;
+  }
+  const email = String(claims.email ?? claims.preferred_username ?? claims.upn ?? '').toLowerCase();
+  if (!email.includes('@')) {
+    page(res, 403, 'Your account has no email address.', clearPending);
+    return null;
+  }
+  if (domains.length && !domains.includes(email.split('@')[1])) {
+    page(res, 403, `${email} is not in an allowed domain.`, clearPending);
+    return null;
+  }
+  return {
+    email,
+    name: typeof claims.name === 'string' ? claims.name : undefined,
+    who: { ...(typeof claims.sub === 'string' && claims.sub && { sub: claims.sub }), ...(typeof claims.oid === 'string' && claims.oid && { oid: `${claims.tid}/${claims.oid}` }) },
+    groups: Array.isArray(claims.groups) ? claims.groups.map(String) : [],
+  };
+}
+
 // Checks an ID token's claims against this sign-in, then lets its person in, keeping the sign-in itself, which each of their runs
 // renews first (entra.ts).
 async function finishSignIn(res: ServerResponse, claims: any, p: Pending, refresh?: string) {
-  const d = await discovery(), aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (claims.iss !== d.issuer || !aud.includes(oidc.clientId) || !(claims.exp * 1000 > Date.now()) || claims.nonce !== p.nonce) return page(res, 401, 'The sign-in token did not check out.');
-  const reqTid = expectedTenantId(d.issuer);
-  if (reqTid && claims.tid && claims.tid !== reqTid) return page(res, 401, 'The sign-in token tenant does not match.');
-  if (claims.xms_edov === false) return page(res, 403, 'Your email address is not verified by your directory.');
-  const email = String(claims.email ?? claims.preferred_username ?? claims.upn ?? '').toLowerCase();
-  if (!email.includes('@')) return page(res, 403, 'Your account has no email address.');
-  if (domains.length && !domains.includes(email.split('@')[1])) return page(res, 403, `${email} is not in an allowed domain.`);
-  return admit(res, email, claims.name, { sub: claims.sub, ...(claims.oid && { oid: `${claims.tid}/${claims.oid}` }) }, Array.isArray(claims.groups) ? claims.groups.map(String) : [], p.next, [cookie(pendingCookie(p.state), '', 0)], refresh);
+  const clearPending = [cookie(pendingCookie(p.state), '', 0)];
+  const verified = await verifyIdClaims(res, claims, p, clearPending);
+  if (!verified) return;
+  return admit(res, verified.email, verified.name, verified.who, verified.groups, p.next, clearPending, refresh);
 }
 
 async function callback(req: IncomingMessage, res: ServerResponse, url: URL) {
   const p = pendingOf(req, url.searchParams.get('state') ?? '');
   if (!p) return expired(req, res);
-  if (url.searchParams.get('error')) return page(res, 401, `Microsoft refused: ${url.searchParams.get('error_description') ?? url.searchParams.get('error')}`);
+  const clearPending = [cookie(pendingCookie(p.state), '', 0)];
+  if (url.searchParams.get('error')) return page(res, 401, `Microsoft refused: ${url.searchParams.get('error_description') ?? url.searchParams.get('error')}`, clearPending);
   const d = await discovery();
   const { redirect } = requireResolvedOrigin();
   const r = await fetch(d.token_endpoint, {
@@ -678,9 +748,16 @@ async function callback(req: IncomingMessage, res: ServerResponse, url: URL) {
     }),
   });
   const t = await r.json().catch(() => ({}));
-  if (!r.ok || !t.id_token) return page(res, 401, `Microsoft did not sign you in: ${t.error_description ?? t.error ?? r.status}`);
+  if (!r.ok || typeof t.id_token !== 'string') return page(res, 401, `Microsoft did not sign you in: ${t.error_description ?? t.error ?? r.status}`, clearPending);
   // Straight from the token endpoint over TLS, so the token's signature needn't be checked (OpenID Connect Core 3.1.3.7).
-  const claims = JSON.parse(unb64(t.id_token.split('.')[1]));
+  let claims: any;
+  try {
+    const parts = t.id_token.split('.');
+    if (parts.length !== 3 || !parts[1]) throw new Error();
+    claims = JSON.parse(unb64(parts[1]));
+  } catch {
+    return page(res, 401, 'The sign-in token could not be read.', clearPending);
+  }
   if (p.login) return finishLogin(req, res, claims, t, p);
   return finishSignIn(res, claims, p, t.refresh_token);
 }
@@ -692,13 +769,21 @@ export async function connect(res: ServerResponse, email: string, login: EntraLo
 // Keeps the login of the person who asked for it, with the offers its connection makes, or, for Microsoft 365, nothing until they
 // add it, and on signing in again what they had added.
 async function finishLogin(req: IncomingMessage, res: ServerResponse, claims: any, t: { refresh_token?: string; scope?: string }, p: Pending) {
-  const email = String(claims.email ?? claims.preferred_username ?? claims.upn ?? '').toLowerCase(), { id, kind, name, offers } = p.login!;
-  if (session(req)?.email !== p.email) return page(res, 401, `Sign in to rollforward first, then connect ${name}.`);
-  if (email !== p.email) return page(res, 403, `That was ${email}'s Microsoft account; connect your own, ${p.email}.`);
-  if (!t.refresh_token) return page(res, 502, 'Microsoft gave no refresh token, so the login could not be kept: the app needs offline_access.');
+  const clearPending = [cookie(pendingCookie(p.state), '', 0)];
+  const { id, kind, name, offers } = p.login!;
+  if (session(req)?.email !== p.email) return page(res, 401, `Sign in to rollforward first, then connect ${name}.`, clearPending);
+  const verified = await verifyIdClaims(res, claims, p, clearPending);
+  if (!verified) return;
+  const { email, who } = verified;
+  if (email !== p.email) return page(res, 403, `That was ${email}'s Microsoft account; connect your own, ${p.email}.`, clearPending);
+  const known = users()[email];
+  if (who.oid ? known?.oid && known.oid !== who.oid : known?.sub && who.sub && known.sub !== who.sub) {
+    return page(res, 403, `${email} belongs to another Microsoft account.`, clearPending);
+  }
+  if (!t.refresh_token) return page(res, 502, 'Microsoft gave no refresh token, so the login could not be kept: the app needs offline_access.', clearPending);
   const scopes = id === 'm365' && granted(t.scope);
   saveLogin(email, { id, kind, name, account: email, since: new Date().toISOString(), ...(id === 'm365' && { generation: randomUUID() }), offers: offers ?? logins(email).find(l => l.id === id)?.offers ?? [], ...(scopes && { scopes }) }, t.refresh_token);
-  res.writeHead(302, { location: p.next, 'set-cookie': cookie(pendingCookie(p.state), '', 0) }).end();
+  res.writeHead(302, { location: p.next, 'set-cookie': clearPending }).end();
   return 'signed-in' as const;
 }
 

@@ -265,7 +265,7 @@ export async function addInternalHost(rawHost: string, by: string): Promise<stri
   return h;
 }
 
-export async function setConnection(name: string, input: Record<string, unknown>, by: string): Promise<Connection> {
+export async function setConnection(name: string, input: Record<string, unknown>, by: string, onBeforeWrite?: (settings: Record<string, unknown>) => void): Promise<Connection> {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) throw new HttpError(400, 'a connection\'s name is lowercase letters, digits and dashes');
   if (name === 'print') throw new HttpError(409, "print is the runs' own print browser, $RF_BROWSERS/print: name it otherwise");
   const type = types[String(input.type)];
@@ -281,6 +281,7 @@ export async function setConnection(name: string, input: Record<string, unknown>
     const body = Buffer.concat([cipher.update(String(input.key), 'utf8'), cipher.final()]);
     sealed = Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64');
   }
+  onBeforeWrite?.(settings);
   const beforeEx = new Set(except().map(h => h.toLowerCase()));
   all[name] = { type: input.type, ...settings, ...(sealed && { key: sealed }), updated_by: by, updated_at: new Date().toISOString() };
   writeJson('connections.json', all);
@@ -339,6 +340,8 @@ let configDeciderPrompt: string | undefined;
 let configDecider: Decide | undefined;
 let stage2InFlight = 0;
 const stage2Waiters: Array<{ kind: 'api' | 'browser'; wake: () => void }> = [];
+let liveApiStage2InFlight = 0;
+const liveApiStage2Waiters: Array<() => void> = [];
 const pendingVerdicts = new Set<Promise<void>>();
 const runEntries = new WeakMap<CallRun, Entry>();
 
@@ -350,32 +353,14 @@ export function liveStage2DeadlineMs(): number {
   return loadExecPolicyConfig().decide?.deadlineMs ?? 8_000;
 }
 
-function browserStage2Cap(cap = currentStage2Cap()): number {
-  return cap > 1 ? cap - 1 : 1;
-}
-
 function wakeStage2Waiters() {
   const cap = currentStage2Cap();
-  const bCap = browserStage2Cap(cap);
-  let apiAvail = Math.max(0, cap - stage2InFlight);
-  for (let i = 0; i < stage2Waiters.length && apiAvail > 0; ) {
-    if (stage2Waiters[i].kind === 'api') {
-      const [w] = stage2Waiters.splice(i, 1);
-      apiAvail--;
-      w.wake();
-      continue;
-    }
-    i++;
+  while (stage2Waiters.length > 0 && stage2InFlight < cap) {
+    const w = stage2Waiters.shift()!;
+    w.wake();
   }
-  let browserAvail = Math.max(0, Math.min(apiAvail, bCap - stage2InFlight));
-  for (let i = 0; i < stage2Waiters.length && browserAvail > 0; ) {
-    if (stage2Waiters[i].kind === 'browser') {
-      const [w] = stage2Waiters.splice(i, 1);
-      browserAvail--;
-      w.wake();
-      continue;
-    }
-    i++;
+  while (liveApiStage2Waiters.length > 0 && liveApiStage2InFlight < cap) {
+    liveApiStage2Waiters.shift()!();
   }
 }
 
@@ -386,9 +371,33 @@ function releaseStage2Slot() {
   wakeStage2Waiters();
 }
 
+function releaseLiveApiStage2Slot() {
+  liveApiStage2InFlight--;
+  wakeStage2Waiters();
+}
+
+async function acquireLiveApiStage2Slot(signal: AbortSignal): Promise<boolean> {
+  while (liveApiStage2InFlight >= currentStage2Cap()) {
+    if (signal.aborted) return false;
+    const ok = await new Promise<boolean>(resolve => {
+      const wake = () => { signal.removeEventListener('abort', onAbort); resolve(true); };
+      const onAbort = () => {
+        const idx = liveApiStage2Waiters.indexOf(wake);
+        if (idx >= 0) liveApiStage2Waiters.splice(idx, 1);
+        resolve(false);
+      };
+      liveApiStage2Waiters.push(wake);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    if (!ok) return false;
+  }
+  if (signal.aborted) return false;
+  liveApiStage2InFlight++;
+  return true;
+}
+
 export async function withStage2Slot<T>(fn: () => Promise<T>, kind: 'api' | 'browser' = 'browser'): Promise<T> {
-  const limit = () => (kind === 'browser' ? browserStage2Cap() : currentStage2Cap());
-  while (stage2InFlight >= limit()) {
+  while (stage2InFlight >= currentStage2Cap()) {
     await new Promise<void>(wake => stage2Waiters.push({ kind, wake }));
   }
   stage2InFlight++;
@@ -1042,7 +1051,8 @@ export const upstreams: Record<string, string> = {};
 
 const own = (host: string) => [openrouter, exa].find(s => s.host === host && process.env[s.key]);
 
-export const intercepts = (a: CallRun, host: string): 'intercept' | 'deny' | 'passthrough' => {
+export const intercepts = (a: CallRun, rawHost: string): 'intercept' | 'deny' | 'passthrough' => {
+  const host = normalizeHostname(rawHost) ?? rawHost.toLowerCase();
   if (own(host) || linkHosts.get(a.links)?.has(host)) return 'intercept';
   const conns = connections();
   if (conns.some(c => (types[c.type].hosts?.(c) ?? []).some(h => !h.startsWith('*.') && h === host))) return 'intercept';
@@ -1464,16 +1474,24 @@ async function reviewWrite(decide: Decide, input: DecideInput, deadline: number,
     beforeRequest();
   };
   signal.addEventListener('abort', stop, { once: true });
+  let acquired = false;
   try {
+    check();
+    acquired = await acquireLiveApiStage2Slot(signal);
+    if (!acquired) return { action: 'deny', reason: 'stage2_error' };
     check();
     return await Promise.race([cancelled.promise, decide(input, signal, check)]);
   } catch (err) {
     console.error(`stage2 verdict failed (${input.decisionId}):`, sanitizeStage2Error(err));
     return { action: 'deny', reason: 'stage2_error' };
-  } finally { signal.removeEventListener('abort', stop); }
+  } finally {
+    if (acquired) releaseLiveApiStage2Slot();
+    signal.removeEventListener('abort', stop);
+  }
 }
 
-export async function call(a: CallRun, host: string, req: IncomingMessage, res: ServerResponse) {
+export async function call(a: CallRun, rawHost: string, req: IncomingMessage, res: ServerResponse) {
+  const host = normalizeHostname(rawHost) ?? rawHost.toLowerCase();
   const started = performance.now(), startedAt = new Date().toISOString();
   const method = req.method!;
   let name = host, path = redactEvidenceTarget(req.url ?? '/'), offer = '', privateDraft = false;
@@ -1941,12 +1959,6 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
                 : await reviewWrite(decide, input, deadline, closed.signal, beforeRequest);
             } finally { res.off('close', close); }
           }
-          // A read-only SQL POST can pass without borrowing a write rule.
-          const read = !needsChange && classify && decision.stage2.effect === 'read' && decision.stage2.approval === undefined;
-          if (decision.stage2.action === 'allow' && (needsChange || classify || decision.stage2.approval !== undefined)
-              && !read && !authorizedChange(decision.stage2)) {
-            decision.stage2 = { action: 'deny', reason: 'no_matching_approval' };
-          }
           recordStage2Cost(a.inst, decision.stage2, {
             run: a.n,
             person: a.runner,
@@ -1955,6 +1967,21 @@ export async function call(a: CallRun, host: string, req: IncomingMessage, res: 
               if (est) a.estimated = true;
             },
           });
+          // A read-only SQL POST can pass without borrowing a write rule.
+          const read = !needsChange && classify && decision.stage2.effect === 'read' && decision.stage2.approval === undefined;
+          if (decision.stage2.action === 'allow' && (needsChange || classify || decision.stage2.approval !== undefined)
+              && !read && !authorizedChange(decision.stage2)) {
+            const { model, pAllow, confidence, cost, estimated } = decision.stage2;
+            decision.stage2 = {
+              action: 'deny',
+              reason: 'no_matching_approval',
+              ...(model !== undefined && { model }),
+              ...(pAllow !== undefined && { pAllow }),
+              ...(confidence !== undefined && { confidence }),
+              ...(cost !== undefined && { cost }),
+              ...(estimated !== undefined && { estimated }),
+            };
+          }
           if (decision.stage2.action !== 'allow') {
             refusePolicy(incomplete);
             return;
@@ -2159,6 +2186,7 @@ function forward(target: string, req: IncomingMessage, res: ServerResponse, o: {
         if (canRetry429 && r.statusCode === 429 && !res.destroyed && !res.closed) {
           const delay = openrouter.retryDelayMs(attempt, r.headers['retry-after']);
           if (delay !== undefined) {
+            r.on('error', () => {});
             r.resume();
             unregister?.();
             unregister = undefined;

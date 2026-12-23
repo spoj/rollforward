@@ -738,12 +738,22 @@ async function begin(inst: Instance, startToken?: symbol): Promise<void> {
     inst.append('server', 'run', { run: n, route, runner: lease.owner, initiator, authority: lease, provenance,
       agents, pylib: pylibHash, upto: a.sent, skills: Object.fromEntries(live.map(s => [s.id, pushed(s).version])), key, queuedMs, queuedWhy });
     loggedRun = true;
-    clearSkipStreak(inst);
+    const causeSchedule = cause.op === 'wake' && typeof cause.schedule === 'string' ? cause.schedule : undefined;
+    clearSkipStreak(inst, causeSchedule);
     // Copies of the indexes of what its runner ticked, on the indexes' own disk, read-only at $RF_INDEX.
     const index = join(rfDir(), 'runs', a.token);
     mkdirSync(index, { recursive: true });
-    const indexed = await prepare(inst, index, n);
-    if (a.stopped) return;
+    let indexed: boolean;
+    try {
+      indexed = await prepare(inst, index, n);
+    } catch (err) {
+      if (a.stopped) rmSync(index, { recursive: true, force: true });
+      throw err;
+    }
+    if (a.stopped) {
+      rmSync(index, { recursive: true, force: true });
+      return;
+    }
     if (indexed) prune(inst, n, a.token);
     if (indexed && readdirSync(index).some(f => f.endsWith('.json'))) {
       a.view.ro.push([index, '/index']);
@@ -815,11 +825,11 @@ const rules = (was: string, now: string) => {
   return now.split('\n').filter(l => /^\s*([-*+]|\d+[.)])\s/.test(l) && !old.has(l.trim())).length;
 };
 
-function revokeRun(a: Active) {
+function revokeRun(a: Active, releaseRefs = false) {
   a.stopped = true;
   clearTimeout(a.timer);
   byToken.delete(a.token);
-  a.browsers?.cut();
+  a.browsers?.cut(releaseRefs);
   abortCalls(a);
 }
 
@@ -935,8 +945,8 @@ export async function retireSeries(seriesId: string) {
 }
 
 function cut(a: Active, why: string) {
-  if (a.done || stopping) return;
-  a.cut ??= why;
+  if (a.done || a.cut || stopping) return;
+  a.cut = why;
   revokeRun(a);
   const after = () => {
     const done = finish(a, true, why);
@@ -945,11 +955,11 @@ function cut(a: Active, why: string) {
       a.inst.append('server', 'wake', { reason: `Run ${a.n} was cut: ${why}; carry on`, from: 'server', cause: done.seq, initiator: a.runner, authority: a.authority, recovery: { run: a.n, reason: why } });
       kick(a.inst);
     }
+    return a.ended;
   };
-  if (!hasCalls(a)) return after();
-  const draining = drainCalls(a).then(after);
+  if (!hasCalls(a)) { after(); return; }
   retiring.add(a);
-  a.ended = draining.then(() => a.ended).catch(e => console.error(`run ${a.n} of ${a.inst.id} failed to stop`, e)).finally(() => retiring.delete(a));
+  a.ended = drainCalls(a).then(() => after()).catch(e => console.error(`run ${a.n} of ${a.inst.id} failed to stop`, e)).finally(() => retiring.delete(a));
 }
 
 // Deleting an instance (store.ts markDeleted()) cuts a run going or queued for it, and cancels and waits on any in-flight wake
@@ -1003,7 +1013,7 @@ export function stop() {
   clearTimeout(draining);
   byToken.clear();
   queuedWhyMap.clear();
-  for (const a of active.values()) revokeRun(a);
+  for (const a of active.values()) revokeRun(a, true);
   active.clear();
   for (const c of checking.values()) c.cancel.abort();
 }
@@ -1626,11 +1636,13 @@ function skippedOf(wake: Wake, fallbackUntil: string): SkippedChecks | undefined
   return { count: wake.skipCount, since: wake.skipSince, until: wake.lastSkipAt ?? fallbackUntil, ...(wake.lastSkipMessage !== undefined && { lastMessage: wake.lastSkipMessage }) };
 }
 
-function clearSkipStreak(inst: Instance) {
+function clearSkipStreak(inst: Instance, scheduleId?: string) {
   const w = wakes();
   let changed = false;
-  for (const k of Object.values(w.pending)) {
-    if ((k.target === inst.id || k.target === inst.seriesId || k.deadlineTarget === inst.id) && (k.skipCount || k.skipSince || k.lastSkipAt || k.lastSkipMessage)) {
+  for (const [id, k] of Object.entries(w.pending)) {
+    const matchesInstance = k.target === inst.id || k.deadlineTarget === inst.id;
+    const matchesSeriesWake = k.target === inst.seriesId && (scheduleId === id || (k.label !== undefined && k.label === inst.label));
+    if ((matchesInstance || matchesSeriesWake) && (k.skipCount || k.skipSince || k.lastSkipAt || k.lastSkipMessage)) {
       delete k.skipCount;
       delete k.skipSince;
       delete k.lastSkipAt;

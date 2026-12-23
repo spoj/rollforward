@@ -18,7 +18,7 @@ import { serveSandboxes, userland } from './sandbox.ts';
 import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
-import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, capabilityListing, checkConfig, cli, closeOnLogout, connect, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
+import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, capabilityListing, checkConfig, cli, closeOnLogout, connect, isEnvAdmin, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
 import { act, bypassing, canManage, canSee, canWork, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, connectService, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
@@ -1799,6 +1799,7 @@ function rowOf(inst: Instance, me: Me, t: Readonly<Tree> = treeView()) {
 // sent, so the page needn't ask for it; without, as the CLI and older pages read it, the id alone.
 const TREE_SPREAD_MS = 1000;
 function events(me: Me, req: IncomingMessage, res: ServerResponse, v2 = false) {
+  if (!req.headers.authorization && res.socket) closeOnLogout(req, res.socket);
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).flushHeaders(); // the page hears it's open at once
   const refresh = () => {
     if (res.writableEnded) return false;
@@ -2188,6 +2189,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       appendMessage(dir, { instance: on.id }, { seq: note.seq, by, at: new Date().toISOString(), op: 'dismiss-note', on: note.seq, notice: dismiss });
       return send(res, 200, 'dismissed');
     }
+    if (on.closing) throw new HttpError(409, `${on.label} is closing; wait and try again`);
+    if (on.doc.status !== 'open') throw new HttpError(409, `${on.label} is ${on.doc.status}`);
     if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'say what changed or why it was set aside');
     if (note.settled) throw new HttpError(409, `${other} is settled already`);
     if (run ? run.runner !== settings.owner : !(settings.owner === by || canManage(me, w)))
@@ -2331,6 +2334,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (req.method !== 'POST') throw new HttpError(405, 'GET it, POST {"owners", "members"} to accept it, or DELETE to withdraw or decline it');
     const shut = [a, b, p.kind === 'move' ? t.series[a.proposal!.series!] : undefined].find(x => x?.archived);
     if (shut) throw new HttpError(409, `${shut.name} is archived`);
+    const closingInst = moving.flatMap(sid => instances(sid)).find(i => i.closing);
+    if (closingInst) throw new HttpError(409, `${closingInst.label} is closing; wait and try again`);
     // Moving withdraws workspace-bound consent before waiting for retirement; the owner must consent again there.
     const asked = people(payload);
     const toOwners = [...new Set([...b.owners, ...asked.owners])];
@@ -2433,6 +2438,8 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     if (['owner', 'credentials'].includes(action) && req.method === 'PUT') return inOrder(id, async () => {
       recheckRequest(req);
       const { ws, who } = mustUnarchived(by, id, me), settings = seriesSettings(seriesDir(id)), at = new Date().toISOString();
+      const closingInst = instances(id).find(i => i.closing);
+      if (closingInst) throw new HttpError(409, `${closingInst.label} is closing; wait and try again`);
       if (action === 'owner') {
         if (settings.owner !== by && !canManage(who, ws)) throw new HttpError(403, 'only the current series owner or a workspace manager transfers ownership');
         if ('logins' in payload || 'autonomous' in payload || 'consent' in payload) throw new HttpError(400, 'a transfer never grants credential consent; the new owner selects credentials separately');
@@ -2619,6 +2626,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       return n;
     };
     if (req.method === 'DELETE') {
+      if (!t.series[to] && instance(to).closing) throw new HttpError(409, `${instance(to).label} is closing; wait and try again`);
       const owner = seriesSettings(seriesDir(sid)).owner;
       const mayCancel = run
         ? run.runner === owner && !!run.authority.autonomous && sameAuthority(run.inst, run.authority)
@@ -2650,6 +2658,10 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
           throw new HttpError(403, 'only the series owner edits or resumes this schedule; a workspace manager can only pause it');
       }
       if (archived(t, sid)) throw new HttpError(409, `${named(t, sid)} is archived`);
+      if (!t.series[existing!.target]) {
+        const curInst = (() => { try { return instance(existing!.target); } catch { return undefined; } })();
+        if (curInst?.closing) throw new HttpError(409, `${curInst.label} is closing; wait and try again`);
+      }
       let nextTarget = existing!.target;
       let shouldPromote = false;
       if ('target' in payload && payload.target !== undefined) {
@@ -2810,6 +2822,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
       if (!t.series[nextTarget]) {
         let ti: Instance;
         try { ti = instance(nextTarget); } catch { throw new HttpError(409, 'target instance is missing: target the series or an open instance'); }
+        if (ti.closing) throw new HttpError(409, `${ti.label} is closing; wait and try again`);
         if (ti.hole || (ti.doc.status !== 'open' && !keepRollover))
           throw new HttpError(409, `${ti.label} is ${ti.doc.status}: target the series or an open instance, or keep it recurring to roll over`);
       }
@@ -2886,6 +2899,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     const parsedMaxStale = maxStaleMin !== undefined ? validateInt(maxStaleMin, !!parsedCheck, 1, 10_080, 'maxStaleMin: an integer from 1 to 10080 minutes, and only with a check') : undefined;
     const parsedBackstop = backstopHours !== undefined ? validateInt(backstopHours, !!parsedCheck, 1, 168, 'backstopHours: an integer from 1 to 168 hours, and only with a check') : undefined;
     if (archived(t, sid)) throw new HttpError(409, `${named(t, sid)} is archived`);
+    if (!t.series[to] && instance(to).closing) throw new HttpError(409, `${instance(to).label} is closing; wait and try again`);
     if (!t.series[to] && instance(to).doc.status !== 'open') throw new HttpError(409, `${instance(to).label} is ${instance(to).doc.status}: to record an outcome on a closed instance, use rf outcome (or Outcome… on its page)`);
     if (!run && parsedCheck && !can(me, 'wake-check'))
       throw new HttpError(403, 'a wake check needs a scheduled wake of your own series, autonomous consent, and the wake-check capability');
@@ -3366,7 +3380,7 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
         inst.append('server', 'rename', { from, cause: said.seq });
       });
     }
-    if (!standing(inst, said)!.starts && !active.has(inst.id)) commit(inst.id, me, `Comment in ${said.thread}`).catch(err => inst.append('server', 'commit', { cause: said.seq, error: err.message }));
+    if (inst.doc.status === 'open' && !standing(inst, said)?.starts && !active.has(inst.id)) commit(inst.id, me, `Comment in ${said.thread}`).catch(err => inst.append('server', 'commit', { cause: said.seq, error: err.message }));
   } else if (action === 'commit' && run) {
     // The agent commits the folder at a moment worth keeping, in its own name.
     const message = typeof payload.message === 'string' ? payload.message.trim() : '';
@@ -3540,14 +3554,16 @@ async function admin(me: Me, req: IncomingMessage, res: ServerResponse, url: URL
   if (me.role !== 'admin') throw new HttpError(403, 'admins only');
   const email = decodeURIComponent(url.pathname.split('/')[2] ?? '').toLowerCase();
   if (!email) {
-    const t = tree(), us = users();
     if (req.method === 'PUT') {
       // Roles by email: a new email becomes a person; no one is removed.
-      const { roles, force } = await json(req), after = structuredClone(us);
+      const { roles, force } = await json(req);
+      if (!roles || typeof roles !== 'object' || Array.isArray(roles)) throw new HttpError(400, 'roles must be an object mapping emails to roles');
+      const t = tree(), us = users(), after = structuredClone(us);
       for (const [e, role] of Object.entries(roles as Record<string, string>)) {
         if (!/^[^\s@]+@[^\s@]+$/.test(e)) throw new HttpError(400, `not an email address: ${e}`);
         if (!ROLES.includes(role as Role)) throw new HttpError(400, `${e}: a role is one of ${ROLES.join(', ')}`);
         if (e.toLowerCase() === me.email && role !== 'admin') throw new HttpError(409, 'you cannot lock yourself out');
+        if (isEnvAdmin(e) && role !== 'admin') throw new HttpError(409, `${e} is an admin in RF_ADMINS; remove them there first`);
         after[e.toLowerCase()] = { ...after[e.toLowerCase()], role: role as Role };
       }
       guard(hidden(t, us), hidden(t, after), force);
@@ -3557,10 +3573,12 @@ async function admin(me: Me, req: IncomingMessage, res: ServerResponse, url: URL
       await closeUnlent();
       return send(res, 200, 'ok');
     }
+    const t = tree(), us = users();
     // Include empty owned series in the demotion preview.
     const owned = Object.entries(t.series).map(([sid, s]) => ({ owner: seriesSettings(seriesDir(sid)).owner, w: t.workspaces[s.workspace], path: named(t, sid) }));
     return send(res, 200, Object.entries(us).map(([email, { sub, epoch, groups, ...u }]) => ({
-      email, ...u, workspaces: Object.values(t.workspaces).filter(w => everyone(w).includes(email)).map(w => w.name),
+      email, ...u, ...(isEnvAdmin(email) && { role: 'admin' as Role, envAdmin: true }),
+      workspaces: Object.values(t.workspaces).filter(w => everyone(w).includes(email)).map(w => w.name),
       outside: owned.filter(o => o.owner === email && !canWork({ email, role: 'user', groups: groups ?? [] }, o.w)).map(o => o.path),
     })));
   }
@@ -3614,17 +3632,14 @@ async function connectionsRoute(me: Me, req: IncomingMessage, res: ServerRespons
   const body = req.method === 'PUT' ? await json(req) : {};
   if (req.method === 'PUT') {
     const beforeEx = new Set(except().map(h => h.toLowerCase()));
-    // Approval turned on for a service keeps what its paths already do: grants first, so the consent check that follows the
-    // connection's change finds them (grants.ts).
     const was = connections().find(c => c.name === name);
-    if (body.type === 'service' && !was?.approval) {
-      const next = connectionTypes.service.settings(body);
-      if (next.approval) {
+    // Validate connection first inside setConnection(); grandfather grants right before persisting connections.json.
+    const saved = await setConnection(name, body, me.email, next => {
+      if (body.type === 'service' && !was?.approval && next.approval) {
         const added = grandfatherService(name, next.paths as string[]);
         act(me.email, { op: 'connection', name, approval: true, grandfathered: added });
       }
-    }
-    const saved = await setConnection(name, body, me.email);
+    });
     const afterEx = except().map(h => h.toLowerCase());
     if (afterEx.some(h => !beforeEx.has(h))) {
       const closingRuns = settleClose(closeUnlent());
@@ -4332,10 +4347,10 @@ server.listen(port, host, () => {
   if (verifyOnly) return console.log(`rollforward on http://${displayHost}:${boundPort}, data in ${root} (verification only)`);
   startIndexing();
   startWaking(browserReap);
-  // Each minute's sweep starts the turns due, without waiting for an earlier sweep's still going (browsers.ts keepAlive()).
-  if (process.env.RF_BROWSER_URL) setInterval(() => {
+  // Lapse pending grants (both website and service) every minute even in browserless setups; gate keepAlive() on RF_BROWSER_URL.
+  setInterval(() => {
     lapse();
-    keepAlive().catch(e => console.error('keeping logins alive:', e));
+    if (process.env.RF_BROWSER_URL) keepAlive().catch(e => console.error('keeping logins alive:', e));
   }, 60_000).unref();
   // The server's OpenRouter keys, as soon as it starts, every RF_KEY_TTL_MS, and 30 s after each UTC midnight, when OpenRouter resets
   // daily limits, so calls go back to the first key at once (connections.ts serverKey()).

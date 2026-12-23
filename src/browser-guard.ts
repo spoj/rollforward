@@ -204,6 +204,7 @@ export function startGuard(s: Session): () => void {
       const recurring = action === 'deny' && atModel === undefined;
       const occurrences = recurring && sample(reason);
       if (reason !== 'known_read' && (!recurring || occurrences)) {
+        if (claim && late()) return;
         const record = inst.append('server', 'browser-guard', {
           run, site, sessionId: s.sessionId, decisionId: id, atSeq: seq, mode, action, reason,
           elapsedMs: ms(), ...(atModel !== undefined && { queuedMs: atModel }), ...(facts && { evidence: facts }),
@@ -235,7 +236,9 @@ export function startGuard(s: Session): () => void {
     facts = evidence(authority);
     if (authority.incomplete) return answer('deny', 'incomplete_authority');
     const original = JSON.stringify(before);
-    const modelBudget = Math.min(remainingMs, cfg.decide?.deadlineMs ?? MAX_HOLD_MS);
+    const GUARD_COMMIT_HEADROOM_MS = 200;
+    const effectiveHoldMs = remainingMs > GUARD_COMMIT_HEADROOM_MS ? remainingMs - GUARD_COMMIT_HEADROOM_MS : remainingMs;
+    const modelBudget = Math.min(effectiveHoldMs, cfg.decide?.deadlineMs ?? MAX_HOLD_MS);
     const modelSignal = modelBudget < remainingMs ? AbortSignal.any([signal, AbortSignal.timeout(modelBudget)]) : signal;
     const expired = () => modelSignal.aborted || performance.now() - start >= modelBudget;
     const valid = () => !expired() && current() && loadExecPolicyConfig() === cfg &&

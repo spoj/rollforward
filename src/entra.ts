@@ -120,9 +120,21 @@ export async function confirm(email: string, checkpoint?: () => void, signal?: A
       if (!(r.error instanceof HttpError) || !/AADSTS(50057|50034)\b/.test(r.error.message)) throw r.error;
       upsertUser(email, { disabled: true });
     } else {
-      const claims = JSON.parse(Buffer.from(r.idToken.split('.')[1], 'base64url').toString());
-      seal(email, 'entra', r.refresh);
+      // Persist rotated refresh token before parsing id_token so single-use rotation is never lost on a missing/malformed ID token.
+      if (r.refresh) seal(email, 'entra', r.refresh);
+      let claims: Record<string, unknown>;
+      try {
+        const parts = typeof r.idToken === 'string' ? r.idToken.split('.') : [];
+        if (parts.length !== 3 || !parts[1]) throw new Error();
+        const parsed = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+        claims = parsed as Record<string, unknown>;
+      } catch {
+        throw new HttpError(502, 'Microsoft returned an unreadable ID token while confirming access');
+      }
       upsertUser(email, { groups: Array.isArray(claims.groups) ? claims.groups.map(String) : [] });
+      const { pruneGrants } = await import('./grants.ts');
+      pruneGrants();
     }
     applied = true;
     // The write can itself invalidate the check. Reconcile live permissions, not the wake's old authority.

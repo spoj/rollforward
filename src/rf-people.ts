@@ -407,6 +407,7 @@ function bearerToken(): string {
 }
 
 async function api(path: string, init: RequestInit = {}, accept: number[] = []) {
+  assertSafeUrl(url);
   const r = await fetch(url + path, { ...init, headers: { authorization: `Bearer ${bearerToken()}` } });
   if (!r.ok && !accept.includes(r.status)) throw new Error(`${init.method ?? 'GET'} ${path}: ${r.status} ${await r.text()}`);
   return r;
@@ -736,7 +737,9 @@ async function pull(path: string, dir: string) {
 
 // The browser's sign-in: the server makes a request, the person allows it on the page, which shows its code, and rf collects the token.
 async function browserToken(): Promise<string> {
-  const { id, code } = await (await fetch(`${url}/auth/cli`, { method: 'POST', body: JSON.stringify({ name: `rf on ${hostname()}` }) })).json();
+  const initRes = await fetch(`${url}/auth/cli`, { method: 'POST', body: JSON.stringify({ name: `rf on ${hostname()}` }) });
+  if (!initRes.ok) throw new Error(`POST /auth/cli: ${initRes.status} ${await initRes.text()}`);
+  const { id, code } = await initRes.json();
   const link = `${url}/cli`;
   console.log(`Open ${link}\nand type the code ${code} there.`);
   spawn(process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open', [link], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
@@ -757,12 +760,14 @@ if (cmd === 'login') {
     const me = await get('/me');
     mkdirSync(dirname(config), { recursive: true });
     writeFileSync(config, JSON.stringify({ url, auth: 'az', resource }), { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(config, 0o600);
     console.log(`signed in as ${me.email} (az)`);
   } else {
     token ??= await browserToken();
     const me = await get('/me');
     mkdirSync(dirname(config), { recursive: true });
     writeFileSync(config, JSON.stringify({ url, token }), { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(config, 0o600);
     console.log(`signed in as ${me.email}`);
   }
 } else if (cmd === 'ls' && !args.length) {

@@ -17,7 +17,7 @@ export function recordCost(entry: CostRecord) {
   const lock = openSync(file() + '.lock', 'a', 0o600);
   try {
     // flock shares this open file description; closing it (including on process death) releases the lock.
-    execFileSync('flock', ['-x', '3'], { stdio: ['ignore', 'ignore', 'pipe', lock] });
+    execFileSync('flock', ['-x', '-w', '5', '3'], { stdio: ['ignore', 'ignore', 'pipe', lock], timeout: 6_000 });
     syncCosts();
     if (cachedSize > cachedOffset) truncateSync(file(), cachedOffset);
     const line = JSON.stringify(entry);
@@ -59,7 +59,16 @@ export function syncCosts(): CostRecord[] {
     const n = readSync(fd, buf, 0, buf.length, cachedOffset);
     const end = buf.subarray(0, n).lastIndexOf(10) + 1;
     if (end > 0) {
-      for (const l of buf.subarray(0, end).toString('utf8').split('\n')) if (l) cached.push(JSON.parse(l));
+      const batch: CostRecord[] = [];
+      for (const l of buf.subarray(0, end).toString('utf8').split('\n')) {
+        if (!l) continue;
+        try {
+          batch.push(JSON.parse(l));
+        } catch (err) {
+          console.error('costs.jsonl: skipping corrupt line:', err instanceof Error ? err.message : String(err));
+        }
+      }
+      if (batch.length) cached.push(...batch);
       cachedOffset += end;
     }
   } finally {

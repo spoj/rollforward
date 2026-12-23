@@ -4784,8 +4784,9 @@ export class Browsers {
     }, 0);
   }
 
-  // A stop cuts every connection to the run's browsers; the browsers stay open for the next start to close (reap()).
-  cut() {
+  // A stop cuts every connection to the run's browsers; the browsers stay open for end()/close() to seal and writeback
+  // (or for the next start's reap() on process shutdown). Keep signInGenerations refs held until close()'s finally unless shutting down.
+  cut(releaseRefs = false) {
     this.state = 'cut';
     this.life.abort();
     for (const b of this.bySite.values()) {
@@ -4793,7 +4794,7 @@ export class Browsers {
       clearTimeout(b.idle);
       b.idle = undefined;
       clearInterval(b.shotPoll);
-      b.releaseSignInRef?.();
+      if (releaseRefs) b.releaseSignInRef?.();
     }
     for (const c of this.conns.keys()) c.destroy();
   }
