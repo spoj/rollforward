@@ -1806,7 +1806,12 @@ async function checkWake(c: Check, from: string) {
     } catch (e) {
       endMount();
       if (deferredActiveHost) return;
-      failure = e instanceof Error && /stale/i.test(e.message) ? 'index cache is stale' : 'could not prepare the read-only check';
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`wake-check prepare failed (${seriesId}/${wake.check}):`, scrubText(msg).text.slice(0, 300));
+      failure = /stale/i.test(msg) ? 'index cache is stale'
+        : /not ready/i.test(msg) ? 'index cache is not ready'
+        : /copy limit|exceeds/i.test(msg) ? 'index copy limit exceeded'
+        : 'could not prepare the read-only check';
     } finally {
       listen[Symbol.dispose]();
     }

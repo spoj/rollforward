@@ -563,15 +563,9 @@ function showComment(seq) {
   closePv();
   Object.assign(ui, { open: true, audit: false, alone: !ui.timeline && info.depth > 4 ? seq : null });
   if (!ui.alone) ensureSeqVisible(seq);
-  renderLog(); renderBar(); renderNeeds(); renderAudit();
+  renderLogWithDrafts(); renderBar(); renderNeeds(); renderAudit();
   const selector = `#conv .post[data-seq="${seq}"]`;
-  let el = $(selector);
-  // A draft can hold a collapsed or different thread in the DOM. Keep the draft but honor an explicit review link.
-  if (proposal && !el?.hasAttribute('tabindex') && !$('#conv :is([data-act=comment], [data-act=reply-post], [data-mode=reject], [data-act=ask-dismiss]):disabled')) {
-    keepConvDrafts();
-    renderLog(true);
-    el = $(selector);
-  }
+  const el = $(selector);
   if (!el) return;
   const log = $('#log');
   if (proposal) {
@@ -1026,10 +1020,11 @@ function renderBar() {
       : d ? `<span title="${esc(fullWhen(d.at))}">Agent idle · Last run ${hhmm(d.at)}</span>` : 'No run yet';
     const viewing = !works() && !archived() && data.doc.status === 'open' ? '<span class="viewing" title="You view this workspace: its owners and members work in it">Viewer · read-only</span> · ' : '';
     const allW = open ? seriesWakesOf(cur.s) : [], next = nextInstanceWakeAt(allW, cur.s, cur.i), allPaused = allW.length > 0 && allW.every(k => k.paused);
+    const runNow = open && canExec() && data.starts && !data.run && !data.queued && !isJustQueued() ? '<button class="btn top" data-act="wake-now" title="Start a run on this instance now">Run now</button>' : '';
     const wake = open ? `<button class="btn top wake" data-act="wakes"${next ? ` title="Next scheduled wake for this instance ${esc(fullWhen(next))}"` : allPaused ? ' title="All schedules are paused"' : ''}>${ICON.alarm}${next ? `Scheduled ${soon(next)}` : allPaused ? 'Paused' : allW.length ? 'Series wakes…' : 'No wake'}</button>` : '';
     const del = cur.w.manage && !gone() ? '<a class="del" data-act="delete" title="For those who manage the workspace: delete it, and all the server holds of it">Delete\u2026</a>' : '';
     const off = data.run ? 'disabled title="Available when the run ends"' : '';
-    let btns = wake + del;
+    let btns = runNow + wake + del;
     if (open) btns += (mine ? `<button class="btn commit top" data-act="close" ${off}>Close</button>` : '')
       + ((mine || cur.w.manage) ? '<button class="btn top" data-act="series-owner">Transfer series…</button>' : '');
     else if (cur.s.single && !archived() && !gone() && steers()) btns += '<button class="btn top" data-act="start-series">Start series</button>';
@@ -1525,6 +1520,16 @@ function keepConvDrafts() {
   }
   const q = $('#comment-quiet');
   if (q) draft.quiet = q.checked;
+  const nc = $('#newcomment');
+  if (nc && document.activeElement === nc) draft.sel = [nc.selectionStart, nc.selectionEnd];
+}
+
+function renderLogWithDrafts() {
+  const busy = [...$('#conv').querySelectorAll('[aria-busy]')].length > 0;
+  if (!busy) {
+    keepConvDrafts();
+    renderLog(true);
+  } else renderLog();
 }
 
 function renderLog(force = false) {
@@ -1532,17 +1537,22 @@ function renderLog(force = false) {
   if (ui.open && data && !$('#log').classList.contains('open')) $('#log').dataset.end = 'yes';
   $('#log').className = 'log' + (ui.open && data ? ' open' : '');
   if (!data || !ui.open) return;
-  // A half-written comment or reply holds the conversation still, but note states and ownership still update.
+  // A half-written comment or reply holds the conversation still on background SSE updates, with a refresh cue when new events arrive.
   const shown = s => [...$('#conv').querySelectorAll(s)].filter(f => !f.closest('.reply[hidden]'));
   const drafting = shown('textarea, input[type=text]').some(t => t.value.trim()) || shown('input[type=file]').some(f => f.files.length);
   const focused = document.activeElement?.id === 'newcomment';
+  const curVer = `${cur.i.id}:${data.log.length}:${data.run?.n ?? 0}:${data.queued ? 1 : 0}`;
+  const stale = !force && drafting && Boolean($('#conv').dataset.ver) && $('#conv').dataset.ver !== curVer;
   // Its two sides, the conversation and the audit, one shown at a time: a half-written comment waits on the other's.
   put($('#lh'), `<div class="lh-row"><span class="seg">${[['Conversation', !ui.audit], ['Audit', ui.audit]].map(([side, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="audit"'}>${ICON[side === 'Audit' ? 'person' : 'chat']}${side}</button>`).join('')}</span>`
     + '<button class="x" data-act="panel" title="Close">\u00D7</button></div>'
-    + (!ui.audit ? `<div class="lh-sub"><span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span>${repeatButton(cur.w, cur.s)}</div>` : ''));
+    + (!ui.audit ? `<div class="lh-sub"><span class="seg view-seg">${[['Threaded', !ui.timeline], ['Timeline', ui.timeline]].map(([label, on]) => `<button class="${on ? 'sel' : ''}" ${on ? '' : 'data-act="conv-view"'}>${label}</button>`).join('')}</span>${repeatButton(cur.w, cur.s)}</div>` : '')
+    + (!ui.audit && stale ? '<div class="conv-stale"><button class="quiet" data-act="conv-refresh">New updates \u00b7 Refresh view (keeps draft)</button></div>' : ''));
   $('#conv').hidden = ui.audit;
-  if (force || !drafting) put($('#conv'), conversationHtml());
-  else for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
+  if (force || !drafting) {
+    put($('#conv'), conversationHtml());
+    $('#conv').dataset.ver = curVer;
+  } else for (const el of $('#conv').querySelectorAll('.post > .tm > .note-state')) put(el, noteChip(data.noteStates?.[`c${el.closest('.post').dataset.seq}`]));
   for (const [k, v] of Object.entries(draft.kept)) {
     const [seq, mode] = k.split(':'), box = mode ? $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"] textarea`) : $(`#${k}`);
     if (box) { box.value = v; if (box.id === 'newcomment') { autoGrow(box); showDraftHint(v); } delete draft.kept[k]; }
@@ -1554,7 +1564,13 @@ function renderLog(force = false) {
   syncTableFades($('#conv'));
   if (!ui.audit && $('#log').dataset.end !== 'no') $('#log').scrollTop = $('#log').scrollHeight;
   // Only on the instance it's for: a render for the one before, as the page catches up, leaves it. The box keeps the focus it had.
-  if (focused) $('#newcomment')?.focus();
+  if (focused) {
+    const nc = $('#newcomment');
+    if (nc) {
+      nc.focus();
+      if (draft.sel) { try { nc.setSelectionRange(draft.sel[0], draft.sel[1]); } catch {} delete draft.sel; }
+    }
+  }
   if (ui.focus !== cur.i.id) return;
   $('#newcomment')?.focus();
   ui.focus = false;
@@ -2203,7 +2219,7 @@ function renderCard() {
   }
   h += '<div class="acts">';
   if (item.file) h += `${canPreview(item.file) ? `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button>` : ''}<a class="btn" href="${fileUrl(item.file)}">Download</a>`;
-  if (canExec() && !wide) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">Upload…</button>`;
+  if (canExec()) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">${item.file ? 'Replace…' : 'Upload…'}</button>`;
   if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
   if (data.doc.status === 'closed' && !readOnly() && steers()) h += `<button class="btn" data-act="outcome" data-item="${esc(item.id)}">Outcome\u2026</button>`;
   h += `<button class="btn primary" data-act="uncard" style="margin-left:auto">Close</button></div>`;
@@ -3484,6 +3500,13 @@ function ask({ title, text = '', html = '', value, placeholder = '', ok, kind = 
   return new Promise(done => {
     d.onclose = () => done(null);
     const form = d.querySelector('form');
+    form.onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing && e.target.id === 'aseries') {
+        e.preventDefault();
+        const btn = form.querySelector('button[value="series"]');
+        if (btn) form.requestSubmit(btn);
+      }
+    };
     form.onsubmit = async e => {
       if (!e.submitter.value) return;
       e.preventDefault();
@@ -3670,25 +3693,39 @@ async function preview(path, item) {
 
 let uploadSeq = 0;
 async function upload(files, pane, onto) {
+  if (!files.length) return;
   const path = instPath(), mine = files.map(f => ({ id: ++uploadSeq, f, pane, path, pct: 0 })), before = new Set(data.doc.items.map(i => i.file));
   uploads.push(...mine);
   renderPanes();
-  for (const u of mine) {
-    let failed = false;
+  for (let i = 0; i < mine.length; i++) {
+    // Stage all preceding files in a multi-file batch quietly so the run starts only once the full batch has landed.
+    const u = mine[i], isQuiet = i < mine.length - 1;
+    let failed = false, unauthorized = false;
     await new Promise((ok, fail) => {
       const x = new XMLHttpRequest();
-      x.open('POST', `${path}/upload?pane=${pane}&name=${enc(u.f.name)}${onto ? '&onto=' + enc(onto) : ''}`);
+      x.open('POST', `${path}/upload?pane=${pane}&name=${enc(u.f.name)}${onto ? '&onto=' + enc(onto) : ''}${isQuiet ? '&quiet=1' : ''}`);
       x.upload.onprogress = e => {
         if (!e.lengthComputable || !e.total) return;
         u.pct = 100 * e.loaded / e.total;
         const bar = $(`#panes [data-upload="${u.id}"] .prog i`);
         if (bar) bar.style.width = `${u.pct}%`;
       };
-      x.onload = () => (x.status < 300 ? ok() : fail(new Error(x.responseText)));
+      x.onload = () => {
+        if (x.status === 401) { unauthorized = true; return fail(new Error('Session expired')); }
+        if (x.status < 300) return ok();
+        fail(new Error(x.responseText?.trim() || x.statusText || `Upload failed (${x.status})`));
+      };
       x.onerror = () => fail(new Error(`${u.f.name} didn't upload`));
       x.send(u.f);
-    }).catch(e => { failed = true; toast(e.message); });
+    }).catch(e => {
+      failed = true;
+      if (unauthorized) return;
+      const skipped = mine.length - i - 1;
+      const detail = i > 0 || skipped > 0 ? `${u.f.name}: ${e.message} (${i} uploaded, ${skipped} skipped)` : e.message;
+      toast(detail);
+    });
     uploads = uploads.filter(x => x !== u);
+    if (unauthorized) { location.reload(); return; }
     if (failed) {
       uploads = uploads.filter(x => !mine.includes(x));
       break;
@@ -3860,10 +3897,36 @@ async function onAct(act, el) {
     if (quiet && $('#comment-quiet')) $('#comment-quiet').checked = true;
   }
   // A rule the process gained: the Process fold, open, in view.
+  if (act === 'conv-refresh') { renderLogWithDrafts(); return; }
+  if (act === 'remove-file') {
+    const idx = +el.dataset.idx, wrap = el.closest('.thumbs'), inp = wrap?.previousElementSibling;
+    if (inp?.matches('input[type=file]')) {
+      const dt = new DataTransfer();
+      [...inp.files].forEach((f, i) => { if (i !== idx) dt.items.add(f); });
+      thumbs(inp, dt.files);
+    }
+    return;
+  }
+  if (act === 'wake-now') {
+    const id = cur?.i?.id, path = instPath();
+    if (!id) return;
+    await withBusyLabel(el, 'Starting\u2026', async () => {
+      const seqBefore = data?.log?.at(-1)?.seq ?? 0;
+      await api(`/api/wakes/${id}`, { method: 'PUT', body: JSON.stringify({ at: 'now' }) });
+      clearJustQueued();
+      ui.justQueued = { id, seq: seqBefore, at: Date.now() };
+      justQueuedTimer = setTimeout(() => { if (ui.justQueued?.id === id) { clearJustQueued(); renderBar(); renderLog(); } }, 5000);
+      await refreshCurrent(path);
+    });
+    return;
+  }
   if (act === 'panel') {
     ui.open = !ui.open;
+    const hadTarget = Boolean(draft.on || draft.ref);
     draft.on = draft.ref = null;
-    renderLog(); renderBar(); renderNeeds(); placeCard();
+    if (hadTarget && ui.open) renderLogWithDrafts();
+    else renderLog();
+    renderBar(); renderNeeds(); placeCard();
   }
   if (act === 'interrupt') {
     if (!data?.run) return;
@@ -3881,7 +3944,7 @@ async function onAct(act, el) {
       await refreshCurrent(path);
     });
   }
-  if (act === 'comment-on') { Object.assign(ui, { open: true, audit: false }); Object.assign(draft, { on: el.dataset.item, ref: null }); renderLog(); renderBar(); renderNeeds(); renderAudit(); $('#newcomment')?.focus(); }
+  if (act === 'comment-on') { Object.assign(ui, { open: true, audit: false }); Object.assign(draft, { on: el.dataset.item, ref: null }); renderLogWithDrafts(); renderBar(); renderNeeds(); renderAudit(); $('#newcomment')?.focus(); }
   if (act === 'notes') await openNotes(el.dataset.id);
   if (act === 'note-dismiss') {
     const { id, kind, instance } = el.dataset;
@@ -4050,8 +4113,8 @@ async function onAct(act, el) {
       unfoldPost(seq);
       closePv();
       Object.assign(ui, { open: true, audit: false });
-      renderLog();
-      if (!$(`#conv .post[data-seq="${seq}"]`)) { ui.alone = seq; renderLog(); }
+      renderLogWithDrafts();
+      if (!$(`#conv .post[data-seq="${seq}"]`)) { ui.alone = seq; renderLogWithDrafts(); }
       renderBar(); renderNeeds(); renderAudit();
     }
     const box = $(`#conv .post[data-seq="${seq}"] > .reply[data-mode="${mode}"]`);
@@ -4065,7 +4128,7 @@ async function onAct(act, el) {
   if (act === 'withdrawn') {
     const seq = +el.dataset.seq;
     ui.withdrawn[ui.withdrawn.has(seq) ? 'delete' : 'add'](seq);
-    renderLog();
+    renderLogWithDrafts();
   }
   if (act === 'audit-run') {
     await toggleAuditRun(+el.dataset.run);
@@ -4093,15 +4156,15 @@ async function onAct(act, el) {
     await navigator.clipboard.writeText(`${location.origin}${location.pathname}#/${cur.i.id}/c${el.dataset.seq}`);
     toast(`Copied a link to c${el.dataset.seq}`, 'ok');
   }
-  if (act === 'more') { ui.full.add(+el.dataset.seq); renderLog(); }
+  if (act === 'more') { ui.full.add(+el.dataset.seq); renderLogWithDrafts(); }
   if (act === 'fold') {
     const k = `folds:${cur.i.id}`, folds = JSON.parse(localStorage[k] ?? '{}');
     if (el.dataset.end) folds[el.dataset.seq] = +el.dataset.end;
     else delete folds[el.dataset.seq];
     localStorage[k] = JSON.stringify(folds);
-    renderLog();
+    renderLogWithDrafts();
   }
-  if (act === 'alone') { ui.alone = el.dataset.seq ? +el.dataset.seq : null; renderLog(); $('#log').scrollTop = 0; }
+  if (act === 'alone') { ui.alone = el.dataset.seq ? +el.dataset.seq : null; renderLogWithDrafts(); $('#log').scrollTop = 0; }
   if (act === 'uncard') { openItem = null; ui.fromAll = null; renderCard(); renderPanes(); }
   if (act === 'view') { localStorage.view = el.dataset.id; renderPanes(); placeCard(); }
   if (act === 'item-order') { localStorage.itemOrder = el.dataset.id; ui.sort = {}; renderPanes(); placeCard(); }
@@ -4490,7 +4553,7 @@ async function onAct(act, el) {
     Object.assign(ui, { open: true, audit: false, alone: null });
     draft.on = draft.ref = null;
     ensureSeqVisible(rootSeq);
-    renderLog(); renderBar(); renderNeeds(); renderAudit();
+    renderLogWithDrafts(); renderBar(); renderNeeds(); renderAudit();
     const t = $(`#conv .thread[data-thread="${CSS.escape(el.dataset.thread)}"]`), box = t?.querySelector(`.post[data-seq="${el.dataset.thread.slice(1)}"] > .reply[data-mode="reply"]`);
     t?.scrollIntoView({ block: 'center' });
     if (!box) return;
@@ -4503,7 +4566,7 @@ async function onAct(act, el) {
     closePv();
     Object.assign(ui, { open: true, audit: false });
     Object.assign(draft, { on: item, ref: el.dataset.ref });
-    renderLog(); renderBar(); renderNeeds(); renderAudit();
+    renderLogWithDrafts(); renderBar(); renderNeeds(); renderAudit();
     $('#newcomment')?.focus();
   }
   if (act === 'toggle-closed') {
@@ -5208,7 +5271,7 @@ function syncTableFades(root = $('#conv')) {
     el.classList.toggle('fade-r', el.scrollWidth - el.clientWidth - el.scrollLeft > 2);
   }
 }
-// A comment's or a reply's files, as its images look, under the box: picked, dropped or pasted.
+// A comment's or a reply's files, with removable filename chips (and image previews), under the box: picked, dropped or pasted.
 function thumbs(input, files) {
   input.files = files;
   const old = input.nextElementSibling?.matches('.thumbs') && input.nextElementSibling;
@@ -5216,8 +5279,12 @@ function thumbs(input, files) {
     for (const img of old.querySelectorAll('img')) URL.revokeObjectURL(img.src);
     old.remove();
   }
-  const images = [...files].filter(f => f.type.startsWith('image/'));
-  if (images.length) input.insertAdjacentHTML('afterend', `<div class="thumbs">${images.map(f => `<img src="${URL.createObjectURL(f)}" alt="${esc(f.name)}" title="${esc(f.name)}">`).join('')}</div>`);
+  const list = [...files];
+  if (list.length) {
+    const chips = list.map((f, idx) => `<span class="attach-chip" title="${esc(f.name)}"><span class="attach-name">${esc(f.name)}</span><button type="button" class="chip-x" data-act="remove-file" data-idx="${idx}" title="Remove ${esc(f.name)}" aria-label="Remove ${esc(f.name)}">\u00d7</button></span>`).join('');
+    const imgs = list.filter(f => f.type.startsWith('image/')).map(f => `<img src="${URL.createObjectURL(f)}" alt="${esc(f.name)}" title="${esc(f.name)}">`).join('');
+    input.insertAdjacentHTML('afterend', `<div class="thumbs"><div class="attach-chips">${chips}</div>${imgs}</div>`);
+  }
   if (input.id === 'newfiles') {
     const cnt = input.closest('.compose')?.querySelector('.attach-cnt');
     if (cnt) cnt.textContent = files.length ? plural(files.length, 'file') : '';
@@ -5289,7 +5356,7 @@ function navigate(e) {
   else if (key === 'c' && data) {
     Object.assign(ui, { open: true, audit: false, focus: cur.i.id });
     draft.on = draft.ref = null;
-    renderLog(); renderBar(); renderNeeds(); renderAudit(); placeCard();
+    renderLogWithDrafts(); renderBar(); renderNeeds(); renderAudit(); placeCard();
   } else if (key === '?') $('.key').classList.toggle('show');
   else return;
   e.preventDefault();
@@ -5306,6 +5373,7 @@ addEventListener('keydown', e => {
   if (!e.target.matches('input, textarea, select') && !e.ctrlKey && !e.metaKey && !e.altKey && !document.querySelector('dialog[open]')) navigate(e);
   // Enter in a one-line field presses its button, as in a form.
   if (e.key === 'Enter' && !e.isComposing && e.target.matches('.row2 input[type=text]')) e.target.closest('.row2').querySelector('.btn').click();
+  if (e.key === 'Enter' && !e.isComposing && (e.target.id === 'wname' || e.target.id === 'sname')) { e.preventDefault(); e.target.blur(); }
   if (e.key === 'Enter' && !e.isComposing && e.target.id === 'slabel') $('[data-act=start-go]').click();
   // A dialog closes itself on Escape.
   if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
@@ -5408,7 +5476,8 @@ document.addEventListener('mouseover', async e => {
     return text ? text.split('\n').map(l => JSON.parse(l)) : [];
   }).catch(err => { logs.delete(inst); throw err; }));
   try {
-    const c = (await logs.get(inst))[a.dataset.seq - 1];
+    const entries = await logs.get(inst), want = +a.dataset.seq;
+    const c = entries.find((x, i) => x.seq === want && !((x.op === 'corrected' || x.op === 'said') && x.seq !== i + 1));
     if (c?.op === 'comment') a.title = `${nameOf(c.by)}: ${firstLine(c.text).slice(0, 80)}`;
   } catch {}
 });

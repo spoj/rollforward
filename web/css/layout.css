@@ -630,7 +630,7 @@ iframe.mail { width: 100%; border: 0; background: var(--doc); }
 .player .plh > .quiet:first-of-type { margin-left: auto; }
 .player .plh .x { border: 0; background: none; padding: 4px 8px; color: var(--ink-3); cursor: pointer; }
 .player iframe { display: block; width: 100%; height: 314px; border: 0; background: var(--screen); }
-.player.drive { position: fixed; inset: 24px; width: auto; z-index: 24; display: flex; flex-direction: column; border: 3px solid var(--control); }
+.player.drive { position: fixed; inset: 24px; width: auto; z-index: 26; display: flex; flex-direction: column; border: 3px solid var(--control); }
 .player.drive iframe { flex: 1; height: auto; }
 .runl { font-size: 12px; color: var(--ink-3); background: var(--paper); border-radius: var(--r1); padding: 6px 10px; }
 .runl .post { color: var(--ink); margin-top: 4px; font-size: 13.5px; }
@@ -666,8 +666,15 @@ input[type=checkbox] { accent-color: var(--ink); }
 #conv:has(> .compose #comment-quiet:checked) .reply .quiet-reply { display: inline; color: var(--ink-2); font-size: 12px; }
 .stage-quiet { font-size: 12px; color: var(--ink-3); margin-left: auto; }
 .note-chip { display: inline-block; margin-inline-start: 6px; padding: 0 5px; border: 1px solid var(--rule); border-radius: 8px; color: var(--ink-3); font-size: 11px; }
-.thumbs { display: flex; flex-wrap: wrap; gap: 6px; }
+.thumbs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .thumbs img { max-width: 120px; max-height: 72px; border: 1px solid var(--rule); border-radius: var(--r1); }
+.attach-chips { display: flex; flex-wrap: wrap; gap: 4px; width: 100%; }
+.attach-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 6px; font-size: 11.5px; background: var(--paper); border: 1px solid var(--rule); border-radius: var(--r1); color: var(--ink-2); }
+.attach-chip .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+.attach-chip .chip-x { border: 0; background: none; padding: 0 2px; font-size: 13px; line-height: 1; color: var(--ink-3); cursor: pointer; }
+.attach-chip .chip-x:hover { color: var(--red); }
+.conv-stale { padding-top: 2px; font-size: 12px; }
+.conv-stale button { color: var(--person); font-weight: 500; }
 .conv .post { white-space: pre-wrap; min-width: 0; }
 .conv .post .pb { min-width: 0; line-height: 1.5; margin-top: 3px; }
 .thread { border: 1px solid var(--rule); border-radius: var(--r2); padding: 10px 12px; background: var(--sheet); display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }

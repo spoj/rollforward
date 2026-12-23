@@ -2598,7 +2598,7 @@ test("Transfer series changes every instance without credentials; only its owner
   await page.goto(`${origin}/#/${theirs}`);
   await page.reload();
   await page.waitForSelector('#bar [data-act=series-owner]');
-  assert.deepEqual(await page.locator('#bar .btn').allTextContents(), ['No wake', 'Close', 'Transfer series…']);
+  assert.deepEqual(await page.locator('#bar .btn').allTextContents(), ['Run now', 'No wake', 'Close', 'Transfer series…']);
   await page.click('#bar [data-act=series-owner]');
   await page.waitForSelector('#ownerto option', { state: 'attached' });
   await page.setViewportSize({ width: 390, height: 844 });

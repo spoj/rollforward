@@ -415,8 +415,12 @@ async function api(path: string, init: RequestInit = {}, accept: number[] = []) 
 const get = async (path: string) => (await api(path)).json();
 const post = (path: string, body: unknown, method = 'POST') => api(path, { method, body: JSON.stringify(body) });
 
+async function safeMe(): Promise<{ can?: string[]; role?: string } | null> {
+  try { return await get('/me'); } catch { return null; }
+}
+
 if (isHelp) {
-  const me = await get('/me'), vpn = Boolean(me.can?.includes('vpn')), admin = me.role === 'admin';
+  const me = await safeMe(), vpn = Boolean(me?.can?.includes('vpn')), admin = me?.role === 'admin';
   const guide = GUIDE + (vpn ? `\n\nClient VPNs
 ${usage('vpns', vpn, admin)}
 ${admin ? `${usage('vpn', vpn, admin)}\n` : ''}rf site set NAME --via VPN uses your connection to that client VPN for this website; --via '' clears it.
@@ -806,9 +810,12 @@ if (cmd === 'login') {
     : `${r.kind}  ${r.path ?? r.login}${r.since ? ` since ${when(r.since)}` : ''}${r.id ? `, ${r.kind === 'grant' ? 'grant' : 'request'} ${r.id}` : ''}: ${r.kind === 'grant' ? r.text : firstLine(r.text, 120)}`).join('\n')) || 'Nothing waits on you.');
 } else if (cmd === 'show' && args.length === 1) {
   const { ws, series, inst, at } = await instanceAt(args[0]), { doc, log, run, queued, owner, waiting: w } = await get(at);
-  const waiting = w.map(({ who, seq }) => {
-    const e = log[seq - 1], first = log.find(x => `c${x.seq}` === e.thread);
-    return { comment: `c${seq}`, thread: e.thread, kind: e.ask === true ? 'ask' : e.ask ?? 'note', for: who, by: e.by, item: first.item, ref: first.ref, text: e.text, ...(e.execpolicy && { execpolicy: e.execpolicy }) };
+  const bySeq = (s: number) => log.find((x: any, i: number) => x.seq === s && !((x.op === 'corrected' || x.op === 'said') && x.seq !== i + 1));
+  const waiting = w.flatMap(({ who, seq }) => {
+    const e = bySeq(seq);
+    if (!e) return [];
+    const first = log.find((x: any, i: number) => `c${x.seq}` === e.thread && !((x.op === 'corrected' || x.op === 'said') && x.seq !== i + 1)) ?? e;
+    return [{ comment: `c${seq}`, thread: e.thread, kind: e.ask === true ? 'ask' : e.ask ?? 'note', for: who, by: e.by, item: first.item, ref: first.ref, text: e.text, ...(e.execpolicy && { execpolicy: e.execpolicy }) }];
   });
   const done = log.findLast(e => e.op === 'done'), last = done ? { run: done.run, cost: done.cost, ...(done.estimated && { estimated: true }), error: done.error ?? null } : null;
   const seriesPath = args[0].replace(/\/+$/, '').split('/').slice(0, 2).join('/');
@@ -940,7 +947,8 @@ else if (cmd === 'comment' && args.length < 2) {
     else for (;;) {
       // The run that saw the comment, and what it said from then on: a run ending as it came may not have.
       await new Promise(r => setTimeout(r, 5000));
-      const { doc, log } = await get(at);
+      const state = await get(at);
+      const { doc, log, held, run: liveRun, queued: isQueued, starts: canStart } = state;
       const done = log.find(e => {
         if (e.op !== 'done') return false;
         if (e.seen >= seq) return true;
@@ -951,12 +959,22 @@ else if (cmd === 'comment' && args.length < 2) {
       if (done) {
         const from = Math.max(seq, log.find(e => e.op === 'run' && e.run === done.run)?.seq ?? 0);
         for (const e of log.filter(e => e.seq > from && e.seq < done.seq && e.op === 'comment' && e.by === 'agent' && !e.see)) console.log(plain(`${e.ask === 'proposal' ? 'Proposes' : e.ask ? 'Asks' : 'Says'} in ${e.thread}:\n${e.text}\n${e.execpolicy ? `scope ${scopeJson(e.execpolicy)}\n` : ''}`));
-        if (done.error) console.log(plain(`The run failed: ${done.error}`));
-        else if (done.aborted && done.seen < seq) console.log('The run was stopped.');
+        if (done.error) { console.log(plain(`The run failed: ${done.error}`)); process.exitCode = 1; }
+        else if (done.aborted && done.seen < seq) { console.log('The run was stopped.'); process.exitCode = 1; }
         break;
       }
       if (doc.status !== 'open') {
         console.log(`The instance was ${doc.status}.`);
+        break;
+      }
+      if (!liveRun && !isQueued && Array.isArray(held) && held.length > 0) {
+        console.log(plain(`The run is held on an expired login (${held.map((h: any) => h.login ?? h).join(', ')}).`));
+        process.exitCode = 1;
+        break;
+      }
+      if (!liveRun && !isQueued && canStart === false) {
+        console.log('No run can start right now (series ownership, credentials, or archive status changed).');
+        process.exitCode = 1;
         break;
       }
     }
@@ -1717,7 +1735,7 @@ else if (cmd === 'kill' && args.length === 1 && /^\d+$/.test(args[0])) {
   }
   console.log('done');
 } else {
-  const me = await get('/me');
-  console.error(usage(cmd, Boolean(me.can?.includes('vpn')), me.role === 'admin'));
+  const me = await safeMe();
+  console.error(usage(cmd, Boolean(me?.can?.includes('vpn')), me?.role === 'admin'));
   process.exitCode = 2;
 }
