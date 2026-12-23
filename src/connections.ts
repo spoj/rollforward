@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
@@ -9,13 +10,13 @@ import { getDomain } from 'tldts';
 import { act, changes, isPrivate, key, readJson, readView, treeView, writeJson } from './system.ts';
 import { seriesSettings, type Authority } from './series.ts';
 import { claimApiRepeat, eligibleRepeats, graphRepeatTrial, needsRepeatReview, type RepeatOperation } from './repeat.ts';
-import { currentMessage, isPerson, logIndex, namedAskTarget, type LogIndex } from './messages.ts';
+import { currentMessage, isPerson, logIndex, namedAskTarget, notes as readSeriesNotes, type LogIndex } from './messages.ts';
 import { recordCost } from './costs.ts';
 import { buildApiRequestDescriptor, hasDeclaredJsonValuePrefix, MAX_PREFIX_BYTES, parseSemanticMethods, SAFE_METHODS, type SemanticAction } from './extract.ts';
 import { REDACTED, redactAuditTarget, sanitizePath, scanJsonDuplicateKeys } from './shared/redact.ts';
 import { coversHostPattern, isDisallowedHost, normalizeHostname, parseHostPattern } from './shared/hosts.ts';
 import { hostPacksView } from './websites.ts';
-import { compactDecision, evidence, includesApproval, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerInstruction, type OwnerReply, type Verdict } from './execpolicy.ts';
+import { compactDecision, evidence, includesApproval, computeProjectionHash, loadExecPolicyConfig, MAX_AUTHORITY_JSON_BYTES, onExecPolicyConfigReload, resolveExecPolicyMode, stage1, type AuthorityContext, type AuthorityReferent, type CompactPolicyDecision, type Decide, type DecideInput, type Decision, type ExecPolicyConfig, type OwnerInstruction, type OwnerReply, type SeriesAuthorityNote, type Verdict } from './execpolicy.ts';
 import { createDecider, modelSupportsImages } from './decide.ts';
 import { scrubFreeTextSecretsDetailed, scrubText } from './redact.ts';
 import { hasCredentialEvidence, redactEvidenceLabel, redactEvidenceTarget } from './evidence-redaction.ts';
@@ -333,6 +334,7 @@ function addLink(a: CallRun, url: URL, link: Link) {
 
 let customDecider: Decide | undefined;
 let configDeciderModel: string | undefined;
+let configDeciderPrompt: string | undefined;
 let configDecider: Decide | undefined;
 let stage2InFlight = 0;
 const stage2Waiters: Array<{ kind: 'api' | 'browser'; wake: () => void }> = [];
@@ -407,13 +409,16 @@ export function getExecPolicyDecider(): Decide | undefined {
 export function configureExecPolicy(cfg: ExecPolicyConfig) {
   if (cfg.decide) {
     configDeciderModel = cfg.decide.model;
+    configDeciderPrompt = cfg.judgePrompt;
     configDecider = createDecider(cfg.decide, {
       apiKey: () => serverKey() || process.env.OPENROUTER_FALLBACK_KEY || '',
       baseUrl: () => upstreams['openrouter.ai'] ?? 'https://openrouter.ai',
+      edgePrompt: cfg.judgePrompt,
       onResponse: (k, status, body) => keyOut(k, status, body, 'POST'),
     });
   } else {
     configDeciderModel = undefined;
+    configDeciderPrompt = undefined;
     configDecider = undefined;
   }
 }
@@ -421,7 +426,7 @@ export function configureExecPolicy(cfg: ExecPolicyConfig) {
 function resolveDecider(cfg: ExecPolicyConfig): Decide | undefined {
   if (customDecider) return customDecider;
   if (!cfg.decide) return undefined;
-  if (!configDecider || configDeciderModel !== cfg.decide.model) configureExecPolicy(cfg);
+  if (!configDecider || configDeciderModel !== cfg.decide.model || configDeciderPrompt !== cfg.judgePrompt) configureExecPolicy(cfg);
   return configDecider;
 }
 
@@ -437,19 +442,23 @@ export function liveStage2SupportsImages(): boolean {
 
 export function sanitizeStage2Error(err: unknown): string {
   // Provider and decider errors can echo case evidence, not just keys. Only fixed diagnostics can leave this path.
-  const raw = err instanceof Error ? err.message : '';
-  return /^stage2 HTTP [1-5][0-9]{2}$/.test(raw) ? raw : 'stage2_error';
+  if (err instanceof Error) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') return 'stage2_timeout';
+    if (/^stage2 HTTP [1-5][0-9]{2}$/.test(err.message)) return err.message;
+    if (err.message.startsWith('invalid stage2 systemone')) return 'stage2_invalid_payload';
+  }
+  return 'stage2_error';
 }
 
-// Mandatory authority is all-or-incomplete, never a sample of the most recent prose. These limits
-// bound redaction work and the exported JSON without clipping any record or hiding a veto.
-const MAX_AUTHORITY_SOURCE_CHARS = 16_384;
-const MAX_AUTHORITY_RECORD_CHARS = 4_096;
+// Generous bounds so Stage 2 receives full context without artificial starvation; the decider's own
+// per-model contextWindow check enforces the true upstream ceiling before any API call.
+const MAX_AUTHORITY_SOURCE_CHARS = 128 * 1024;
+const MAX_AUTHORITY_RECORD_CHARS = 64 * 1024;
 const MAX_ANCHOR_CHARS = 256;
-const MAX_OWNER_INPUTS = 32;
-const MAX_LIVE_APPROVALS = 8;
-const MAX_REFERENCE_DEPTH = 8;
-const MAX_REFERENTS = 32;
+const MAX_OWNER_INPUTS = 256;
+const MAX_LIVE_APPROVALS = 64;
+const MAX_REFERENCE_DEPTH = 32;
+const MAX_REFERENTS = 256;
 const TRIVIAL_ACK_RE = /^(ok(ay)?|thanks?( you)?|thx|ty|got it|looks? good|lgtm|great|nice|cool|sure|noted|good|yes|yep|yeah|好|好的|收到|谢谢|謝謝|可以|没问题|沒問題|👍+|👌+)[.!?。！,\s]*$/i;
 const isTrivialAck = (s: unknown) => typeof s === 'string' && s.length <= 24 && TRIVIAL_ACK_RE.test(s.trim());
 
@@ -460,12 +469,35 @@ type OwnerInput = { entry: Entry } | DecisionSource & { decision: DecisionRestri
 
 const hasAnchor = (e: Entry) => e.item != null || e.ref != null;
 const hasFiles = (e: Entry) => e.files !== undefined && (!Array.isArray(e.files) || e.files.length > 0);
+const CTRL_OR_BIDI_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/iu;
 const intact = (s: string) => {
-  if (!s.isWellFormed() || /\[redacted(?::seg)?\]|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/iu.test(s)) return false;
+  if (!s.isWellFormed() || /\[redacted(?::seg)?\]/iu.test(s) || CTRL_OR_BIDI_RE.test(s)) return false;
   const scrubbed = scrubFreeTextSecretsDetailed(s);
-  // A masked value can change the meaning of a mandatory instruction, qualification or target.
   return !scrubbed.redactedUnquotedSpan && scrubbed.text === s && !hasCredentialEvidence(s);
 };
+function sanitizeAuthorityText(s: string): { text: string; redacted?: true } | null {
+  if (!s.isWellFormed() || CTRL_OR_BIDI_RE.test(s)) return null;
+  if (s.length > MAX_AUTHORITY_SOURCE_CHARS) return null;
+  const scrubbed = scrubFreeTextSecretsDetailed(s);
+  if (scrubbed.redactedUnquotedSpan) return null;
+  const text = scrubbed.text;
+  if (text.length > MAX_AUTHORITY_RECORD_CHARS || hasCredentialEvidence(text)) return null;
+  const redacted = scrubbed.text !== s || /\[redacted(?::seg)?\]/iu.test(s);
+  return { text: text.trim(), ...(redacted && { redacted: true as const }) };
+}
+function sanitizeAuthorityFiles(raw: unknown): readonly string[] | undefined | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return null;
+  if (raw.length === 0) return undefined;
+  const names: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') return null;
+    const base = item.replace(/\\/g, '/').split('/').pop()?.trim() ?? '';
+    if (!base || base.length > MAX_ANCHOR_CHARS || !intact(base)) return null;
+    names.push(base);
+  }
+  return Object.freeze(names);
+}
 const anchorPart = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= MAX_ANCHOR_CHARS
   && v.trim() === v && !/[\r\n\t\u2028\u2029]/u.test(v) && intact(v);
 
@@ -476,18 +508,19 @@ function authorityRecord(e: Entry): AuthorityRecord | null {
   const cached = scrubbedAuthorityRecords.get(e);
   // A malformed recorded decision cannot be interpreted as an unconditional yes.
   if (e.op === 'signoff' && e.approved !== undefined && typeof e.approved !== 'boolean') return null;
-  // An attachment can qualify the text even without an item anchor. Never present just the prose.
-  const attached = hasFiles(e);
   // Do not reinterpret an immutable post against changed cached text, links or anchors.
-  if (cached) return !attached && cached.raw === e.text && cached.parent === e.parent && cached.on === e.on && cached.thread === e.thread
+  if (cached) return cached.raw === e.text && cached.parent === e.parent && cached.on === e.on && cached.thread === e.thread
     && cached.ask === e.ask && cached.item === e.item && cached.ref === e.ref && cached.files === e.files ? cached.record : null;
-  // Decision notes are optional; callers require text for proposals and owner comments.
+  // Decision notes are optional; callers require text (or attachment filenames) for proposals and owner comments.
   const { text = '', item, ref } = e;
   let record: AuthorityRecord | null = null;
-  if (!attached && typeof text === 'string' && text.length <= MAX_AUTHORITY_SOURCE_CHARS && intact(text) && text.length <= MAX_AUTHORITY_RECORD_CHARS) {
-    if (!hasAnchor(e)) record = { text: text.trim() };
+  const files = sanitizeAuthorityFiles(e.files);
+  const clean = typeof text === 'string' ? sanitizeAuthorityText(text) : null;
+  if (files !== null && clean !== null) {
+    const extra = { ...(files && { files: [...files] }), ...(clean.redacted && { redacted: true as const }) };
+    if (!hasAnchor(e)) record = { text: clean.text, ...extra };
     else if (e.op === 'comment' && anchorPart(item) && (ref == null || anchorPart(ref)))
-      record = { text: text.trim(), anchor: Object.freeze({ item, ...(ref != null && { ref }) }) };
+      record = { text: clean.text, anchor: Object.freeze({ item, ...(ref != null && { ref }) }), ...extra };
   }
   scrubbedAuthorityRecords.set(e, { raw: e.text, parent: e.parent, on: e.on, thread: e.thread, ask: e.ask, item, ref, files: e.files, record });
   return record;
@@ -586,10 +619,10 @@ function collectAuthority(
     if (!record) { incomplete = true; continue; }
     if (!('decision' in input)) {
       const parent = postParent(entry, ix);
-      if (!record.text || parent === null || (record.anchor && (parent !== undefined || log[entry.seq - 1] !== entry))
+      if ((!record.text && !record.files?.length) || parent === null || (record.anchor && (parent !== undefined || log[entry.seq - 1] !== entry))
         || (parent !== undefined && !quoteChain(entry, parent))) incomplete = true;
       else if (parent === undefined) keep(authority.ownerInstructions, { seq: entry.seq, ...record });
-      else keep(replies, { seq: entry.seq, inReplyTo: parent, text: record.text });
+      else keep(replies, { seq: entry.seq, inReplyTo: parent, text: record.text, ...(record.files && { files: record.files }), ...(record.redacted && { redacted: true as const }) });
       continue;
     }
     const note = record.text;
@@ -598,26 +631,29 @@ function collectAuthority(
       continue;
     }
     keep(restrictions, {
-      on: entry.on, seq: entry.seq, by: input.by, decision: input.decision, ...(note && { note }),
+      on: entry.on, seq: entry.seq, by: input.by, decision: input.decision, ...(note && { note }), ...(record.files && { files: record.files }), ...(record.redacted && { redacted: true as const }),
     });
   }
   if (st.signed.size <= MAX_LIVE_APPROVALS) {
     for (const { entry, by, ask } of st.signed.values()) {
       const context = ask && authorityRecord(ask);
-      const note = authorityRecord(entry)?.text;
+      const sigRec = authorityRecord(entry);
+      const note = sigRec?.text;
       if (!ask || !context?.text || note === undefined || context.text.length + note.length > MAX_AUTHORITY_RECORD_CHARS) {
         incomplete = true;
         continue;
       }
       const parent = postParent(ask, ix);
-      const { text: proposal, anchor } = context;
+      const { text: proposal, anchor, files: propFiles, redacted: propRedacted } = context;
       if (parent === null || (anchor && (parent !== undefined || log[ask.seq - 1] !== ask))
         || (parent !== undefined && !quoteChain(ask, parent))) {
         incomplete = true;
         continue;
       }
+      const files = propFiles || sigRec?.files ? [...(propFiles ?? []), ...(sigRec?.files ?? [])] : undefined;
+      const redacted = propRedacted || sigRec?.redacted;
       keep(authority.signedProposals, {
-        on: ask.seq, seq: entry.seq, by, proposal, ...(note && { note }), ...(anchor && { anchor }), ...(parent !== undefined && { inReplyTo: parent }),
+        on: ask.seq, seq: entry.seq, by, proposal, ...(note && { note }), ...(anchor && { anchor }), ...(parent !== undefined && { inReplyTo: parent }), ...(files && { files }), ...(redacted && { redacted: true as const }),
       });
     }
   }
@@ -835,6 +871,7 @@ export function buildRunAuthorityAndTask(
   const task = opts.taskOverride !== undefined
     ? redactEvidenceLabel(opts.taskOverride).slice(0, 1500)
     : instanceTaskSummary(inst, { run: opts.run, site: opts.site });
+  let repeatRevision: string | undefined;
   if (opts.live && opts.run !== undefined) {
     const lease = logIndex(inst.log).runs.get(opts.run)?.[0]?.authority as Authority | undefined;
     if (lease?.version === 1 && lease.workspace === opts.workspace) {
@@ -845,10 +882,42 @@ export function buildRunAuthorityAndTask(
         if (Buffer.byteLength(JSON.stringify(authority)) > MAX_AUTHORITY_JSON_BYTES) authority.incomplete = true;
       }
       // Include the effective revision in the local snapshot, never in the model prompt.
-      if (revision) return { authority, task, repeatRevision: revision };
+      if (revision) repeatRevision = revision;
     }
   }
-  return { authority, task };
+  // Include owner-authored chronological series notes (never agent notes) within remaining budget so Stage 2 sees standing instructions.
+  const ownerLower = opts.owner.trim().toLowerCase();
+  if (!authority.incomplete && inst.seriesId && ownerLower) {
+    try {
+      const sdir = seriesDir(inst.seriesId);
+      if (existsSync(sdir)) {
+        const ownerNotes = readSeriesNotes(sdir).filter(n => n.op === 'note' && !n.request && typeof n.by === 'string' && n.by.toLowerCase() === ownerLower);
+        if (ownerNotes.length) {
+          const picked: SeriesAuthorityNote[] = [];
+          let rem = MAX_AUTHORITY_JSON_BYTES - Buffer.byteLength(JSON.stringify(authority)) - 64;
+          for (let i = ownerNotes.length - 1; i >= 0 && rem > 0; i--) {
+            const n = ownerNotes[i];
+            const clean = typeof n.text === 'string' ? sanitizeAuthorityText(n.text) : null;
+            const files = sanitizeAuthorityFiles(n.files);
+            if (!clean || files === null || (!clean.text && !files?.length)) continue;
+            const item: SeriesAuthorityNote = {
+              seq: n.seq,
+              ...(typeof n.at === 'string' && { at: n.at }),
+              text: clean.text,
+              ...(files && { files: [...files] }),
+              ...(clean.redacted && { redacted: true as const }),
+            };
+            const bytes = Buffer.byteLength(JSON.stringify(item)) + 1;
+            if (bytes > rem) break;
+            rem -= bytes;
+            picked.push(item);
+          }
+          if (picked.length) authority.seriesNotes = picked.reverse();
+        }
+      }
+    } catch {}
+  }
+  return repeatRevision ? { authority, task, repeatRevision } : { authority, task };
 }
 
 export function judgeLater(
@@ -904,12 +973,13 @@ export function judgeLater(
         });
       },
       err => {
-        console.error(`stage2 verdict failed (${input.decisionId}):`, sanitizeStage2Error(err));
+        const reason = sanitizeStage2Error(err);
+        console.error(`stage2 verdict failed (${input.decisionId}):`, reason);
         if (isDeleted()) return;
         inst.append('server', 'verdict', {
           ...common,
           status: 'error',
-          reason: 'stage2_error',
+          reason,
           elapsedMs: Math.round(performance.now() - t0),
         });
       },

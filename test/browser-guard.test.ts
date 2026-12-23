@@ -340,14 +340,14 @@ test('only a live guard receives the exact repeat terms; Stop and an oversized c
   await sleep(30);
   assert.notEqual(answers.get(id), 'allow', 'expiry during the durable claim prevents release');
   clock.mock.restore(); intercept.mock.restore(); other.stop();
-  add('限'.repeat(1500)); add('制'.repeat(1500));
+  for (let i = 0; i < 4; i++) inst.append(owner, 'comment', { text: '限'.repeat(20_000) });
   assert.deepEqual(await s.check(projection('action=save&row=3')), ['deny']);
   assert.equal(consulted, 2);
   assert.ok(inst.log.some(e => e.reason === 'incomplete_authority'));
   assert.ok(!JSON.stringify(inst.log).includes(rule.instruction));
 });
 
-test('credential-bearing mandatory evidence holds without reaching the guard judge', async t => {
+test('credential-bearing mandatory evidence scrubs bounded tokens without leaking and holds unredacted prose secrets', async t => {
   const personal = 'rft_' + 'a_-0'.repeat(8);
   for (const field of ['owner comment', 'proposal', 'signoff', 'reject', 'task label']) {
     const inst = period(field === 'owner comment' || field === 'task label');
@@ -370,10 +370,20 @@ test('credential-bearing mandatory evidence holds without reaching the guard jud
       return { action: 'allow', effect: 'change', reason: 'fits', approval: q.authority?.signedProposals[0]?.seq };
     });
     t.after(s.stop);
-    assert.deepEqual(await s.check(projection()), [field === 'task label' ? 'allow' : 'deny'], field);
-    assert.equal(consulted, field === 'task label' ? 1 : 0, field);
+    const verdict = await s.check(projection());
+    assert.equal(consulted, 1, field);
+    assert.deepEqual(verdict, [field === 'reject' ? 'deny' : 'allow'], field);
     s.stop();
   }
+  // Unredacted prose password still triggers authority_incomplete and never reaches the judge
+  const proseInst = period(true);
+  proseInst.append(owner, 'comment', { text: 'The password is ExampleOnly123! Do not post.' });
+  let proseConsulted = 0;
+  const sp = session(proseInst, async () => { proseConsulted++; return { action: 'allow', effect: 'change', reason: 'fits' }; });
+  t.after(sp.stop);
+  assert.deepEqual(await sp.check(projection()), ['deny']);
+  assert.equal(proseConsulted, 0);
+  sp.stop();
 });
 
 test('one ZDR call classifies the effect and checks permission; missing and uncertain effects deny', async t => {
