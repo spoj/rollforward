@@ -362,7 +362,12 @@ test('the page shows a viewer and other members a file in Preview, a picture wit
     const page = await as(browser, who), errors: string[] = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(`${base}/#/${inst}`);
-    const card = async (name: string) => { await page.click(`.tile:has(.fn:text-is("${name}"))`); await page.waitForSelector('#card .cpv'); };
+    // An open card lies over the tiles beside its own, so it's closed first.
+    const card = async (name: string) => {
+      if (await page.locator('#card').isVisible()) await page.click('#card [data-act=uncard]');
+      await page.click(`.tile:has(.fn:text-is("${name}"))`);
+      await page.waitForSelector('#card .cpv');
+    };
     await card('in');
     await page.waitForSelector('#card .cpv pre:text-is("secret 42")');
     assert.equal(await page.locator('#card a:text-is("Download")').count(), downloads, `${who}'s card`);
