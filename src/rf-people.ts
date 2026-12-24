@@ -30,7 +30,8 @@ rf pull PATH DIR [--all] [--delete] [-n|--dry-run] [--exclude PATTERN]... [--max
                                   PATH/ fills DIR, PATH makes DIR/<its name>, / is all you see; session/ and browser/ are skipped
                                   by default unless --all is passed (or directly targeted); --delete removes what the server no
                                   longer has; --max-size skips files bigger than SIZE, such as 50M; on Windows and macOS, of two
-                                  names that differ only in case, the second is skipped
+                                  names that differ only in case, the second is skipped; an instance's upload/ and working/ are
+                                  for its series owner and those who manage its workspace, others' fail, saying so
 rf help [COMMAND]                 how rollforward works and how to use rf, for an agent, or COMMAND's usage
 rf --version                      rf's own version, to tell whether it's older than what the guide names
 rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose] [--to EMAIL] [--for cN] [--request] [--wake|--wait] TEXT

@@ -40,7 +40,7 @@ before(async () => {
       ws: { name: 'Finance', owners: [olga], members: [alice], viewers: [vic] }, old: { name: 'Old', owners: [olga], members: [vic] },
       from: { name: 'From', owners: [olga], members: [alice], viewers: [vic, out] }, into: { name: 'Into', owners: [olga], members: [] },
       vics: { name: 'Vics', owners: [vic], members: [] },
-      grp: { name: 'Grouped', owners: [olga], members: [group], viewers: [vic] },
+      grp: { name: 'Grouped', owners: [olga], members: [group], viewers: [vic] }, files: { name: 'Files', owners: [olga], members: [alice, out], viewers: [vic] },
     }, series: {},
   });
   writeFileSync(join(root, '.rf', 'session.key'), randomBytes(32), { mode: 0o600 });
@@ -78,9 +78,44 @@ test('a viewer reads everything in the workspace: its series, instances, files, 
   assert.deepEqual([(await workspace('ws')).work, (await workspace('ws', alice)).work, (await workspace('ws', admin)).work], [true, true, true]);
   assert.ok(w.series.some((s: any) => s.id === sid));
   for (const path of [`/api/instances/${inst}`, `/api/instances/${inst}/trace`, `/api/instances/${inst}/summary`, `/api/series/${sid}/notes`, `/api/series/${sid}/credentials`,
-    `/files/${inst}/upload/in.txt`, '/api/status', '/api/runs', '/api/activity', '/api/files?path=Finance'])
+    `/preview/${inst}/upload/in.txt`, `/files/${inst}/log.jsonl`, '/api/status', '/api/runs', '/api/activity', '/api/files?path=Finance'])
     assert.equal((await call('GET', path, undefined, vic)).status, 200, path);
   assert.equal((await call('GET', `/api/instances/${inst}`, undefined, out)).status, 404, 'someone outside still sees nothing');
+});
+
+test("an instance's files are downloaded by its series owner and the workspace's managers alone; a viewer and other members read them in Preview", async () => {
+  const { sid, inst } = await make('Takes', alice, 'files'), png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  for (const [name, body] of [['in.txt', 'secret 42'], ['shot.png', png]] as const)
+    assert.equal((await fetch(`${base}/api/instances/${inst}/upload?name=${name}&quiet`, { method: 'POST', headers: { cookie: cookies[alice] }, body })).status, 200);
+  const dir = join(root, 'series', sid, 'content', 'Jan');
+  mkdirSync(join(dir, 'working'), { recursive: true });
+  writeFileSync(join(dir, 'working', 'out.txt'), 'total 42');
+  const get = (path: string, who: string, headers: Record<string, string> = {}, method = 'GET') => fetch(base + path, { method, headers: { cookie: cookies[who], ...headers } });
+  const text = `/files/${inst}/upload/in.txt`, made = `/files/${inst}/working/out.txt`, picture = `/files/${inst}/upload/shot.png`, image = { 'sec-fetch-dest': 'image' };
+  // olga owns the workspace and not the series, alice the series alone; admins manage every workspace.
+  for (const who of [alice, olga, admin]) for (const path of [text, made, picture])
+    assert.equal((await get(path, who)).status, 200, `${who} ${path}`);
+  for (const who of [vic, out]) {
+    for (const path of [text, made, picture, `/files/${inst}/.git/HEAD`, `/files/${inst}/.git/config`]) {
+      const res = await get(path, who), said = await res.text();
+      assert.equal(res.status, 403, `${who} ${path}: ${said}`);
+      assert.match(said, /^only the series owner, alice@demo\.test, or a workspace manager downloads this file; open it in Preview$/);
+    }
+    assert.equal((await get(text, who, image)).status, 403, 'a text file asked for as a picture');
+    assert.equal((await get(picture, who, { 'sec-fetch-dest': 'document' })).status, 403, 'a picture opened by its address');
+    const shown = await get(picture, who, image);
+    assert.deepEqual([shown.status, Buffer.from(await shown.arrayBuffer()).equals(png)], [200, true], 'a picture the page shows');
+    assert.equal((await get(text, who, {}, 'HEAD')).status, 200, 'whether an attachment is still there');
+    for (const [path, says] of [['upload/in.txt', 'secret 42'], ['working/out.txt', 'total 42']])
+      assert.deepEqual(await ok('GET', `/preview/${inst}/${path}`, undefined, who), { text: says });
+    assert.equal((await get(`/files/${inst}/log.jsonl`, who)).status, 200, 'the log rf log reads');
+  }
+  // The right goes with the series, and with the role.
+  await ok('PUT', `/api/series/${sid}/owner`, { owner: out });
+  assert.deepEqual([(await get(text, out)).status, (await get(text, alice)).status], [200, 403], 'the new owner downloads, the old one no longer');
+  await ok('PUT', '/api/workspaces/files', { add: alice, as: 'owner' });
+  assert.equal((await get(text, alice)).status, 200, 'made an owner of the workspace');
+  await ok('PUT', '/api/workspaces/files', { add: alice, as: 'member' });
 });
 
 test('a viewer changes nothing: every write to the workspace, its series and its instances is refused and leaves no trace', async () => {
@@ -315,4 +350,31 @@ test('the page offers a viewer nothing to change: they read the instance, its no
   assert.ok((await page.locator('#pv .ut.people tr').allInnerTexts()).some(x => /vic@demo\.test\s+Viewer/.test(x)));
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test('the page shows a viewer and other members a file in Preview, a picture with it, and Download to its series owner alone', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const { inst } = await make('Shown', alice, 'files'), png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  for (const [name, body] of [['in.txt', 'secret 42'], ['shot.png', png], ['bundle.zip', 'PK']] as const)
+    assert.equal((await fetch(`${base}/api/instances/${inst}/upload?name=${name}&quiet`, { method: 'POST', headers: { cookie: cookies[alice] }, body })).status, 200);
+  for (const [who, downloads] of [[alice, 1], [vic, 0], [out, 0]] as const) {
+    const page = await as(browser, who), errors: string[] = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(`${base}/#/${inst}`);
+    const card = async (name: string) => { await page.click(`.tile:has(.fn:text-is("${name}"))`); await page.waitForSelector('#card .cpv'); };
+    await card('in');
+    await page.waitForSelector('#card .cpv pre:text-is("secret 42")');
+    assert.equal(await page.locator('#card a:text-is("Download")').count(), downloads, `${who}'s card`);
+    await page.click('#card .acts [data-act=preview]');
+    await page.waitForSelector('#pv[open] pre:text-is("secret 42")');
+    assert.equal(await page.locator('#pv a:text-is("Download")').count(), downloads, `${who}'s Preview`);
+    await page.keyboard.press('Escape');
+    await card('shot');
+    await page.waitForFunction(() => (document.querySelector('#card .cpv img') as HTMLImageElement | null)?.naturalWidth === 1);
+    await card('bundle');
+    await page.waitForSelector(`#card .cpv .empty:has-text("${downloads ? 'Download it instead.' : 'The series owner and workspace managers can download it.'}")`);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
 });

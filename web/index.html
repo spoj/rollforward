@@ -116,6 +116,12 @@ function fileUrl(path, kind = 'files') {
   const m = path.match(/^\.\.\/([^/]+)\/(.*)$/), id = m ? findByLabel(cur.s.instances, m[1])?.id : cur.i.id;
   return `/${kind}/${id}/${(m ? m[2] : path).split('/').map(enc).join('/')}`;
 }
+// A file is its series owner's to download, and the workspace managers'; whoever else sees the instance reads it in Preview.
+function mayDownload(file) {
+  const id = typeof file === 'string' ? undefined : file?.inst;
+  const [w, s] = !id || cur?.s?.instances.some(i => i.id === id) ? [cur?.w, cur?.s] : findInTree(tree, id) ?? [];
+  return !!w && (!!w.manage || s?.owner === me.email);
+}
 const ext = f => (f && f.includes('.') ? f.split('.').pop() : '').toUpperCase();
 
 let cardPv = null;
@@ -2218,7 +2224,7 @@ function renderCard() {
       + `<div class="by">${more ? `${more} repl${more > 1 ? 'ies' : 'y'} \u00b7 ` : ''}${t.waits ? `Waits on ${who(t.waits)} \u00b7 ` : t.pending ? '<span class="spin"></span> the agent picks it up next \u00b7 ' : ''}<a data-act="thread" data-thread="${esc(t.id)}"${reply ? ' class="reply-to"' : ''}>${reply ? 'Reply' : 'Open'}</a>${noteChip(data.noteStates?.[`c${p.seq}`])}</div></div>`;
   }
   h += '<div class="acts">';
-  if (item.file) h += `${canPreview(item.file) ? `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button>` : ''}<a class="btn" href="${fileUrl(item.file)}">Download</a>`;
+  if (item.file) h += `${canPreview(item.file) ? `<button class="btn" data-act="preview" data-file="${esc(item.file)}" data-item="${esc(item.id)}">Open full</button>` : ''}${mayDownload(item.file) ? `<a class="btn" href="${fileUrl(item.file)}">Download</a>` : ''}`;
   if (canExec()) h += `<button class="btn" data-act="add" data-item="${esc(item.id)}" data-pane="${item.kind === 'output' ? 'out' : 'in'}">${item.file ? 'Replace…' : 'Upload…'}</button>`;
   if (canExec()) h += `<button class="btn" data-act="comment-on" data-item="${esc(item.id)}">Comment</button>`;
   if (data.doc.status === 'closed' && !readOnly() && steers()) h += `<button class="btn" data-act="outcome" data-item="${esc(item.id)}">Outcome\u2026</button>`;
@@ -2453,7 +2459,7 @@ function renderPv() {
   }
   const keepHours = [24, 48, 72, 96, 120, 144, 168];
   const selectedKeepHours = keepHours.includes(Number(pv.keepHours)) ? Number(pv.keepHours) : 168;
-  let h = `<div class="pvh"><b>${esc(pv.title)}</b><span class="saved"></span>${pv.sheets && /\.(xlsx|xlsm|xls|csv)$/i.test(pv.was ?? '') ? `<button class="btn ${pv.cmp ? 'sel' : ''}" data-act="compare">${pv.cmp ? `Changes since ${esc(fname(pv.was))}` : 'Compare with previous'}</button>` : ''}${(pv.att ?? pv).doc ? `<button class="btn" data-act="layout"${(pv.att ?? pv).layoutLoading ? ' disabled' : ''}>${(pv.att ?? pv).layoutLoading ? 'Rendering layout…' : 'Exact layout'}</button>` : ''}${pv.download ? `<a class="btn" href="${pv.download}">Download</a>` : ''}${pv.signin ? `<button class="btn primary" data-act="signin-save"${pv.signinExpired || pv.saving ? ' disabled' : ''}>${pv.saving ? 'Saving…' : pv.vpn ? 'Connect' : 'Save login'}</button>` : ''}<button class="btn${pv.signin && !pv.signinExpired ? '' : ' primary'}" data-act="unpv"${pv.saving ? ' disabled' : ''}>${pv.signin && !pv.signinExpired ? 'Cancel' : 'Close'}</button></div>`;
+  let h = `<div class="pvh"><b>${esc(pv.title)}</b><span class="saved"></span>${pv.sheets && /\.(xlsx|xlsm|xls|csv)$/i.test(pv.was ?? '') ? `<button class="btn ${pv.cmp ? 'sel' : ''}" data-act="compare">${pv.cmp ? `Changes since ${esc(fname(pv.was))}` : 'Compare with previous'}</button>` : ''}${(pv.att ?? pv).doc ? `<button class="btn" data-act="layout"${(pv.att ?? pv).layoutLoading ? ' disabled' : ''}>${(pv.att ?? pv).layoutLoading ? 'Rendering layout…' : 'Exact layout'}</button>` : ''}${pv.download && pv.may ? `<a class="btn" href="${pv.download}">Download</a>` : ''}${pv.signin ? `<button class="btn primary" data-act="signin-save"${pv.signinExpired || pv.saving ? ' disabled' : ''}>${pv.saving ? 'Saving…' : pv.vpn ? 'Connect' : 'Save login'}</button>` : ''}<button class="btn${pv.signin && !pv.signinExpired ? '' : ' primary'}" data-act="unpv"${pv.saving ? ' disabled' : ''}>${pv.signin && !pv.signinExpired ? 'Cancel' : 'Close'}</button></div>`;
   if (mine) h += `<div class="pvtabs">${account.map(([k, name]) => `<button class="tab ${pv.settings.kind === k ? 'sel' : ''}" data-act="${k}">${name}</button>`).join('')}</div>`;
   if (pv.att) h += `<div class="sub" style="padding:8px 14px"><a data-act="attachment-back">\u2190 ${esc(pv.title)}</a> \u00b7 ${esc(pv.att.title)}</div>` + previewBody(pv.att);
   else if (pv.browserAudit) h += `<div class="pvb">${browserAuditHtml(pv.browserAudit)}</div>`;
@@ -3635,7 +3641,7 @@ function previewBody(p, inCard = false) {
     }
     return `<div class="pvb"><pre>${esc(p.text)}</pre></div>`;
   }
-  return `<div class="pvb"><div class="empty">${p.loading ? 'Loading…' : p.error ? esc(p.error) : 'No preview for this kind of file. Download it instead.'}</div></div>`;
+  return `<div class="pvb"><div class="empty">${p.loading ? 'Loading…' : p.error ? esc(p.error) : p.may === false ? 'No preview for this kind of file. The series owner and workspace managers can download it.' : 'No preview for this kind of file. Download it instead.'}</div></div>`;
 }
 // A PDF's pages, each fetched as it scrolls into view and kept apart from those the preview came with, so a card drawn again on each
 // event draws the same, keeping its place; each watched once.
@@ -3657,7 +3663,7 @@ const MAIL = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Sec
 function previewOf(file, item) {
   const pinned = typeof file !== 'string', path = pinned ? file.path : file, inst = pinned ? file.inst : undefined, download = fileUrl(file);
   return {
-    title: fname(path), path, inst, pinned, download, src: fileUrl(file, 'preview'), item: item?.id, threads: item ? talkOn(item.id) : [], sheet: 0, image: IMG_EXT.test(path) && download,
+    title: fname(path), path, inst, pinned, download, may: mayDownload(file), src: fileUrl(file, 'preview'), item: item?.id, threads: item ? talkOn(item.id) : [], sheet: 0, image: IMG_EXT.test(path) && download,
     was: item && data?.log.findLast(e => e.op === 'point' && e.item === item.id && e.file === path)?.was, md: /\.md$/i.test(path), loading: pinned || SERVER_PV_EXT.test(path) || TEXT_PV_EXT.test(path),
   };
 }
@@ -3666,7 +3672,7 @@ function previewOf(file, item) {
 async function load(p) {
   try {
     const text = TEXT_PV_EXT.test(p.path);
-    if (!p.path || SERVER_PV_EXT.test(p.path)) Object.assign(p, await api(p.src));
+    if (!p.path || SERVER_PV_EXT.test(p.path) || text && !p.may) Object.assign(p, await api(p.src));
     else if (text || p.pinned && !p.image) {
       const r = await fetch(p.download, text ? undefined : { method: 'HEAD' });
       if (r.status === 401) location.reload();
@@ -3677,7 +3683,7 @@ async function load(p) {
   } catch (e) {
     const unavailable = p.pinned && e.cause === 404;
     if (unavailable) p.download = null;
-    p.error = unavailable ? 'Attachment unavailable' : e.message;
+    p.error = unavailable ? 'Attachment unavailable' : p.may === false ? e.message.replace(/: download it$/, '') : e.message;
   } finally {
     p.loading = false;
   }
@@ -4514,7 +4520,7 @@ async function onAct(act, el) {
   // An email's attachment shows in its place, as a file of its own would, back to the email from above it.
   if (act === 'attachment') {
     const [top, render] = holder(el), of = top.att ?? top;
-    const att = top.att = { title: of.email.attachments.find(a => a.k === +el.dataset.k).name, src: `${of.src}${of.src.includes('?') ? '&' : '?'}attachment=${el.dataset.k}`, sheet: 0, loading: true };
+    const att = top.att = { title: of.email.attachments.find(a => a.k === +el.dataset.k).name, src: `${of.src}${of.src.includes('?') ? '&' : '?'}attachment=${el.dataset.k}`, may: top.may, sheet: 0, loading: true };
     render();
     await load(att);
     render();
