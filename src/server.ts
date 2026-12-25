@@ -1634,6 +1634,17 @@ function prunePreviews(dir: string, keepPath?: string) {
   }
 }
 
+// Whoever sees an instance sees what its files hold, in Preview and as pictures on the page. A copy of the files themselves, those
+// under upload/ and working/ and git's of them, is for its series' owner and those who manage its workspace. A picture the page shows
+// is a browser's image load; HEAD tells no more than the page does.
+function mustTake(me: Me, req: IncomingMessage, inst: Instance, rel: string, t: Tree) {
+  if (!/^(upload|working|\.git)\//.test(rel) || req.method === 'HEAD') return;
+  if (req.headers['sec-fetch-dest'] === 'image' && /^(upload|working)\/.*\.(png|jpe?g|gif|webp|svg)$/i.test(rel)) return;
+  const owner = ownerOf(inst, t);
+  if (me.email !== owner.by && !canManage(me, t.workspaces[owner.workspace]))
+    throw new HttpError(403, `only the series owner${owner.by ? `, ${owner.by},` : ''} or a workspace manager downloads this file; open it in Preview`);
+}
+
 async function file(me: Me, req: IncomingMessage, res: ServerResponse, url: URL, preview: boolean) {
   const [id, ...rest] = url.pathname.split('/').slice(2).map(decodeURIComponent);
   const rel = rest.join('/');
@@ -1641,11 +1652,13 @@ async function file(me: Me, req: IncomingMessage, res: ServerResponse, url: URL,
   const inst = instance(id);
   const t = treeView();
   mustSee(me, t.workspaces[t.series[inst.seriesId].workspace]);
+  if (!preview) mustTake(me, req, inst, rel, t);
   const recheckFileAccess = () => {
     const fresh = recheckRequest(req, true) ?? me;
     const liveTree = treeView(), s = liveTree.series[inst.seriesId];
     if (!s) throw new HttpError(404, 'not found');
     mustSee(fresh, liveTree.workspaces[s.workspace]);
+    if (!preview) mustTake(fresh, req, inst, rel, liveTree);
   };
   if (inst.doc.status === 'deleted') throw new HttpError(404, 'the instance was deleted');
   if (rel === 'log.jsonl') inst.syncLog();
