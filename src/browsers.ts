@@ -196,6 +196,17 @@ const allowedHosts = (w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readO
   return effectiveSiteHosts(w).filter(h => !ex.some(x => covers(h, x) || covers(x, h)) && (h.startsWith('*.') || !isHostDisallowed(h)));
 };
 
+// A website's keepalive page is one of its own, or one over https on a host the deployment lets it reach, such as its sign-on
+// provider's sign-in address, which leads back to it: not a disallowed or excluded host, nor rollforward's own, nor one written with
+// a trailing dot. A keepalive turn's browser is the website's, started there.
+const KEEPALIVE_PAGE = "keepalive: a page of the website, or one over https on a host it reaches, such as its sign-in's, by its address or path, such as https://portal.example.com/app/";
+const keepalivePageOk = (page: URL, w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readOnlyHosts'>, opts?: WebsiteOriginCheckOpts) => {
+  if (page.origin === new URL(w.url).origin) return true;
+  const host = page.hostname;
+  return page.protocol === 'https:' && !page.port && !host.endsWith('.') && matchesAnyHost(allowedHosts(w), host)
+    && !isHostDisallowed(host) && !matchesAnyHost(except(), host) && !isSelfRollForwardHost(host, opts);
+};
+
 const exactInternalHosts = (w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readOnlyHosts' | 'via'>) => {
   const let_ = letIn();
   return [...new Set(allowedHosts(w).filter(h => !throughVpn(w, h) && !h.startsWith('*.') && !!let_[h]))];
@@ -539,6 +550,7 @@ const openSession = async (
   via?: Via,
   audit = false,
   mode?: GuardMode,
+  start = w.url,
 ): Promise<{ id: string; shots?: string; seal?: string; logV2?: string; cdpLog?: string; activity?: string; guard?: unknown }> => {
   const hosts = allowedHosts(w);
   const internal = exactInternalHosts(w);
@@ -553,7 +565,7 @@ const openSession = async (
       httpsOnlyExternal: true,
       hardExcept: hardEx,
       ...(disallow.length && { disallow }),
-      start_url: w.url,
+      start_url: start,
       via,
     },
     internalHosts: internal,
@@ -569,7 +581,7 @@ const openSession = async (
     }),
   });
 };
-const open = async (siteName: string, w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readOnlyHosts' | 'via'>, ttl_s: number, state?: unknown, via?: Via): Promise<string> => (await openSession(siteName, w, ttl_s, state, via)).id;
+const open = async (siteName: string, w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readOnlyHosts' | 'via'>, ttl_s: number, state?: unknown, via?: Via, start?: string): Promise<string> => (await openSession(siteName, w, ttl_s, state, via, false, undefined, start)).id;
 const throughVpn = (w: Pick<CatalogWebsite, 'url' | 'via'>, host: string) => !!w.via && vpnHosts(w.url).some(p => covers(p, host));
 const internalHosts = (w: Pick<CatalogWebsite, 'url' | 'packs' | 'hosts' | 'readOnlyHosts' | 'via'>) => [...new Set([...effectiveSiteHosts(w).filter(h => !throughVpn(w, h) && !h.startsWith('*.') && letIn()[h]), ...(w.via ? vpnHosts(w.url) : [])])];
 type Entry = {
@@ -1367,13 +1379,14 @@ export async function addCatalogSite(by: Me, name: string, input: Record<string,
   if (![undefined, true, false, 'true', 'false'].includes(input.writeback as never)) throw new HttpError(400, 'writeback: true or false');
   const writeback = input.writeback !== false && input.writeback !== 'false';
   const keepalive = typeof input.keepalive === 'string' ? input.keepalive.trim() : '';
+  const keepalivePage = keepalive ? URL.parse(keepalive, url) : null;
   if (keepalive) {
-    const parsedKeepalive = URL.parse(keepalive, url);
-    if (!parsedKeepalive || parsedKeepalive.origin !== new URL(url).origin)
-      throw new HttpError(400, 'keepalive: a page of the website, by its address or path, such as https://portal.example.com/app/');
-    assertSafeWebsiteUrl(keepalive, 'keepalive', parsedKeepalive);
-    assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive');
-    assertNotLogoutUrl(parsedKeepalive.href, 'keepalive');
+    if (!keepalivePage || !(keepalivePage.origin === new URL(url).origin || (keepalivePage.protocol === 'https:' && !keepalivePage.port)))
+      throw new HttpError(400, KEEPALIVE_PAGE);
+    const ownPage = keepalivePage.origin === new URL(url).origin;
+    assertSafeWebsiteUrl(keepalive, 'keepalive', keepalivePage, ownPage);
+    assertSafeWebsiteUrl(keepalivePage.href, 'keepalive', undefined, ownPage);
+    assertNotLogoutUrl(keepalivePage.href, 'keepalive');
   }
   const rawEvery = input.every === '' || input.every === undefined ? undefined : String(input.every);
   const everyMatch = rawEvery !== undefined ? /^(\d+)([mh])$/.exec(rawEvery) : null;
@@ -1385,6 +1398,7 @@ export async function addCatalogSite(by: Me, name: string, input: Record<string,
   await checkHost(startHost, true);
   const hosts = await validateHostList(input.hosts, 'hosts', via || undefined, url, opts);
   const readOnlyHosts = await validateHostList(input.readOnlyHosts, 'readOnlyHosts', via || undefined, url, opts);
+  if (keepalivePage && !keepalivePageOk(keepalivePage, { url, packs, hosts, readOnlyHosts }, opts)) throw new HttpError(400, KEEPALIVE_PAGE);
   recheck?.();
   // S2-12: Revalidate referenced packs immediately before synchronous write so a deleted pack cannot be committed.
   validatePackList(packs);
@@ -1479,13 +1493,18 @@ export async function setCatalogSite(by: Me, name: string, change: Record<string
   const every = rawEvery !== undefined ? /^(\d+)([mh])$/.exec(String(rawEvery)) : null;
   if (![undefined, true, false, 'true', 'false'].includes(x.writeback as never)) throw new HttpError(400, 'writeback: true or false');
   if (x.header !== undefined && x.header !== '' && !/^[a-z0-9-]+$/i.test(String(x.header))) throw new HttpError(400, 'header: the name of a header its sign-in needs, such as x-bot-token');
-  if (x.keepalive !== undefined && x.keepalive !== '') {
-    const rawKeepalive = String(x.keepalive);
-    const parsedKeepalive = URL.parse(rawKeepalive, targetUrl);
-    if (!parsedKeepalive || parsedKeepalive.origin !== new URL(targetUrl).origin)
-      throw new HttpError(400, 'keepalive: a page of the website, by its address or path, such as https://portal.example.com/app/');
-    assertSafeWebsiteUrl(rawKeepalive, 'keepalive', parsedKeepalive, change.keepalive !== undefined);
-    assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive', parsedKeepalive, change.keepalive !== undefined);
+  // A keepalive page set before the website's hosts changed stays, as keepAlive() skips one it no longer reaches; one set anew must
+  // be reached. One on another host is its sign-on provider's sign-in address, which carries sign-in data by its nature: it's still
+  // checked for credentials, tokens and a sign-out.
+  const keepaliveChanged = change.keepalive !== undefined;
+  const nextKeepalive = keepaliveChanged ? String(change.keepalive).trim() : (w.keepalive ?? '');
+  if (nextKeepalive) {
+    const parsedKeepalive = URL.parse(nextKeepalive, targetUrl);
+    if (!parsedKeepalive || (keepaliveChanged && !keepalivePageOk(parsedKeepalive, { url: targetUrl, packs: nextPacks, hosts: nextHosts, readOnlyHosts: nextRoHosts }, opts)))
+      throw new HttpError(400, KEEPALIVE_PAGE);
+    const linkCheck = keepaliveChanged && parsedKeepalive.origin === new URL(targetUrl).origin;
+    assertSafeWebsiteUrl(nextKeepalive, 'keepalive', parsedKeepalive, linkCheck);
+    assertSafeWebsiteUrl(parsedKeepalive.href, 'keepalive', parsedKeepalive, linkCheck);
     assertNotLogoutUrl(parsedKeepalive.href, 'keepalive');
   }
   if (rawEvery !== undefined && !(every && Number(every[1]) > 0)) throw new HttpError(400, 'every: minutes or hours, such as 10m or 1h');
@@ -1507,7 +1526,7 @@ export async function setCatalogSite(by: Me, name: string, change: Record<string
     writeback: nextWriteback,
     ...(nextHeader && { header: nextHeader }),
     ...(nextVia && { via: nextVia }),
-    ...(x.keepalive !== undefined && x.keepalive !== '' && { keepalive: String(x.keepalive) }),
+    ...(nextKeepalive && { keepalive: nextKeepalive }),
     ...(every && { every: Number(every[1]) * (every[2] === 'h' ? 60 : 1) }),
     status: nextStatus,
     generation: w.generation ?? 0,
@@ -5081,7 +5100,8 @@ export class Browsers {
 // may still use the website, unless an active run of theirs holds that browser (an idle run browser with no open connections hands
 // off immediately); where the website writes its state back, the turn holds it, so a run that connects meanwhile waits. The browser
 // keeps the website's allowed hosts and packs (under deployment ceiling/disallow rules) and polls briefly for silent SSO redirects
-// to settle back onto the target origin; a page asking for a password, a sign-out page, or one that remains elsewhere means the
+// to settle back onto the website's own address, where a keepalive page on another of its hosts, such as its identity provider's
+// sign-in address with a hint that skips a choice of sign-in, leads; a page asking for a password, a sign-out page, or one that remains elsewhere means the
 // login expired, as rf expired says and the server's output does, and else the browser's state is the login. Turns run side by side, at
 // most KEEPALIVE_TURNS at once, whichever sweep started them, so a round of slow pages takes minutes, not a site's idle timeout; a
 // sweep doesn't wait for another's turns. A turn that fails comes again KEEPALIVE_RETRY_MS later, or `every` if sooner, not a round.
@@ -5169,7 +5189,7 @@ export async function keepAlive(now?: Date) {
       const p = asPerson(email), after = logins(email).find(l => l.id === login.id), latest = getCatalogSite(catalogId);
       if (!p || !can(p, 'keepalive') || !latest || latest.status !== 'active' || after?.expired
         || loginEpoch(email, site, catalogId, after, latest) !== epoch || (after?.keepalive ?? '') <= nowIso()
-        || !approved(site, email, undefined, after)) return false;
+        || (latest.keepalive ?? '') !== (w.keepalive ?? '') || !approved(site, email, undefined, after)) return false;
       if (latest.via && (!can(p, 'vpn') || !vpnDefinitions()[latest.via] || (viaToken !== undefined && !hasActiveVpnTunnel(email, latest.via, viaToken)))) return false;
       const host = new URL(latest.url).hostname;
       return !isHostDisallowed(host) && !matchesAnyHost(except(), host);
@@ -5206,14 +5226,17 @@ export async function keepAlive(now?: Date) {
         const via = await vpnVia(email, w);
         viaToken = via?.token;
         if (ka.cancelled || !current()) return;
-        const page = new URL(w.keepalive ?? w.url, w.url);
+        const page = new URL(w.keepalive ?? w.url, w.url), home = new URL(w.url);
         if (isLogoutUrl(page.href)) {
           console.error(`keeping ${email}'s login to ${site} alive: skipped sign-out URL ${redactEvidenceTarget(page.href)}`);
           return;
         }
-        const kaSite = { ...w, url: page.href };
-        const kaAllowed = allowedHosts(kaSite);
-        const kaInternal = internalHosts(kaSite);
+        if (!keepalivePageOk(page, w)) {
+          console.error(`keeping ${email}'s login to ${site} alive: skipped ${redactAuditTarget(page.origin + page.pathname)}, on no host the website reaches`);
+          return;
+        }
+        const kaAllowed = allowedHosts(w);
+        const kaInternal = internalHosts(w);
         const kaPolicyRev = policyRevision(w.packs ?? []);
         const kaCeilingRev = ceilingRev();
         const kaDisallow = Object.freeze([...disallowedView()]);
@@ -5222,10 +5245,9 @@ export async function keepAlive(now?: Date) {
           if (ceilingRev() !== kaCeilingRev) return true;
           const latest = getCatalogSite(catalogId);
           if (!latest) return true;
-          const latestSite = { ...latest, url: page.href };
-          const nowAllowed = new Set(allowedHosts(latestSite));
+          const nowAllowed = new Set(allowedHosts(latest));
           return policyRevision(latest.packs ?? []) !== kaPolicyRev
-            || internalHosts(latestSite).join(',') !== kaInternal.join(',')
+            || internalHosts(latest).join(',') !== kaInternal.join(',')
             || kaAllowed.some(h => !nowAllowed.has(h));
         };
         const rawSealed = JSON.parse(secret(email, login.id));
@@ -5237,7 +5259,7 @@ export async function keepAlive(now?: Date) {
         if ((kaDisallow.length > 0 || hardEx.length > 0) && hasUsableBrowserState(fullSiteSealed, turnNowSec) && !loadedUsable) {
           return;
         }
-        const id = await open(catalogId, kaSite, 300, kaState, via);
+        const id = await open(catalogId, w, 300, kaState, via, page.href);
         ka.sessionId = id;
         let shown: { url: string; password: boolean } | undefined, state: unknown, closeLog: Entry[] = [];
         const sleepSettle = (ms: number) => new Promise<void>(ok => {
@@ -5268,7 +5290,7 @@ export async function keepAlive(now?: Date) {
             const curUrl = URL.parse(shown.url);
             if (shown.password || !curUrl) break;
             const isHttp = curUrl.protocol === 'https:' || curUrl.protocol === 'http:';
-            if (curUrl.protocol === page.protocol && curUrl.origin === page.origin) break;
+            if (curUrl.protocol === home.protocol && curUrl.origin === home.origin) break;
             const onAllowedHost = isHttp
               && matchesAnyHost(kaAllowed, curUrl.hostname)
               && !isDisallowedHost(kaDisallow, curUrl.hostname)
@@ -5302,7 +5324,7 @@ export async function keepAlive(now?: Date) {
         }
         if (ka.cancelled || !shown || !current()) return;
         const after = logins(email).find(l => l.id === login.id)!, at = URL.parse(shown.url);
-        const onTargetOrigin = !!at && at.protocol === page.protocol && at.origin === page.origin;
+        const onTargetOrigin = !!at && at.protocol === home.protocol && at.origin === home.origin;
         const hitLogoutNav = closeLog.some(e => e && !e.blocked && e.dispatch !== 'not_dispatched' && e.dispatch !== 'unknown' && (
           e.logoutNav === true ||
           (!(typeof e.extractorV === 'number' && e.extractorV >= 2) && typeof e.url === 'string' && (!e.dest || e.dest === 'document') && isLogoutPath(e.url))
