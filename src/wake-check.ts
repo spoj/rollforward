@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { join, posix } from 'node:path';
 import { FILE_GB, SCOPE, scratch, TASKS, type View } from './runner.ts';
 import { listenRun, PORT, sandboxArgs, unlistenRun } from './sandbox.ts';
+import { scrubText } from './redact.ts';
 
 const app = join(import.meta.dirname, '..');
 const OUTPUT_BYTES = 8192;
@@ -76,22 +77,34 @@ export async function runWakeCheck(o: { token: string; id: string; view: View; s
       o.checkpoint?.();
       const child = spawn(cmd, args, {
         env: { PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS },
-        stdio: ['ignore', 'pipe', 'ignore', 'pipe'], signal, killSignal: 'SIGKILL',
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe'], signal, killSignal: 'SIGKILL',
       });
       // bwrap's PID namespace and --die-with-parent also end the bridge and the script's descendants.
       const closed = new Promise<number | null>(ok => child.once('close', ok));
-      let failed = false, bytes = 0;
+      let failed = false, bytes = 0, errBytes = 0;
+      const errChunks: Buffer[] = [];
       child.on('error', () => { failed = true; });
       child.stdout!.on('data', (d: Buffer) => {
         bytes += d.length;
         if (bytes > OUTPUT_BYTES) { overflow = true; child.kill('SIGKILL'); }
         else chunks.push(d);
       });
+      child.stderr!.on('data', (d: Buffer) => {
+        if (errBytes >= 2048) return;
+        const take = d.subarray(0, 2048 - errBytes);
+        errChunks.push(take);
+        errBytes += take.length;
+      });
       const fail = () => { failed = true; child.kill('SIGKILL'); };
       child.stdout!.on('error', fail);
+      child.stderr!.on('error', () => {});
       child.stdio[3]!.on('error', fail).end(input);
       code = await closed;
       signal.throwIfAborted();
+      if (code !== 0 && errChunks.length) {
+        const diag = scrubText(Buffer.concat(errChunks).toString('utf8').replace(/\s+/g, ' ').trim()).text.slice(0, 400);
+        if (diag) console.error(`wake-check stderr (${o.script}, exit=${code}): ${diag}`);
+      }
       if (failed && !overflow) throw new Error('sandbox launch failed');
     } catch {
       if (signal.aborted) {

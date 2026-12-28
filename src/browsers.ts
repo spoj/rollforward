@@ -2958,7 +2958,7 @@ function writebackLoginState(inst: Instance, b: Opened, state: unknown) {
   }
 }
 
-const MAX_STAGE2_JUDGMENTS_PER_SESSION = 32;
+const MAX_STAGE2_JUDGMENTS_PER_SESSION = 64;
 const MAX_WRITES_PER_WINDOW = 16;
 const MAX_DRILLDOWN_PER_WINDOW = 8;
 const MAX_STAGE2_IMAGE_BYTES = 512 * 1024;
@@ -3150,12 +3150,13 @@ export async function judgeBrowserSession(
           },
           ...(images && { images }),
         },
-        AbortSignal.timeout(deadlineMs()),
+        AbortSignal.timeout(images?.length ? Math.max(deadlineMs(), 15_000) : deadlineMs()),
       );
     }, 'browser').catch(err => {
-      console.error(`browser stage2 verdict failed (${manifest.sessionId}/${rep.compact.decisionId}):`, sanitizeStage2Error(err));
+      const reason = sanitizeStage2Error(err);
+      console.error(`browser stage2 verdict failed (${manifest.sessionId}/${rep.compact.decisionId}):`, reason);
       failed = true;
-      return { action: 'deny' as const, reason: 'stage2_error' };
+      return { action: 'deny' as const, reason };
     });
     if (isInstanceDeleted(inst) || !verdict) return undefined;
     if (!failed) recordCostOf(verdict);
@@ -4802,8 +4803,9 @@ export class Browsers {
     }, 0);
   }
 
-  // A stop cuts every connection to the run's browsers; the browsers stay open for the next start to close (reap()).
-  cut() {
+  // A stop cuts every connection to the run's browsers; the browsers stay open for end()/close() to seal and writeback
+  // (or for the next start's reap() on process shutdown). Keep signInGenerations refs held until close()'s finally unless shutting down.
+  cut(releaseRefs = false) {
     this.state = 'cut';
     this.life.abort();
     for (const b of this.bySite.values()) {
@@ -4811,7 +4813,7 @@ export class Browsers {
       clearTimeout(b.idle);
       b.idle = undefined;
       clearInterval(b.shotPoll);
-      b.releaseSignInRef?.();
+      if (releaseRefs) b.releaseSignInRef?.();
     }
     for (const c of this.conns.keys()) c.destroy();
   }

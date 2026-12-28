@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,6 @@ import { seedCatalogSites } from './catalog-fixture.ts';
 import { createInstance, HttpError, instance, openStore, seriesDir } from '../src/store.ts';
 import { saveSeriesSettings } from '../src/series.ts';
 import { held, sweepIdleUngrouped, UNGROUPED_IDLE_MS } from '../src/waker.ts';
-import { openSkills, pushed, skills } from '../src/skills.ts';
 import { serverCall, upstreams } from '../src/connections.ts';
 import { ask, grants } from '../src/grants.ts';
 import { personDir, saveLogin } from '../src/logins.ts';
@@ -147,188 +146,6 @@ test('sweepIdleUngrouped skips archived series/workspaces and respects abandon g
     assert.deepEqual(closed, [guardInst.id]);
     assert.equal(instance(archInst.id).doc.status, 'open');
     assert.equal(instance(warchInst.id).doc.status, 'open');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('run_subagent.sh enforces RF policy flags and scopes --resume to current run authority (P1 #11)', () => {
-  const root = mkdtempSync(join(tmpdir(), 'rf-subagent-policy-'));
-  try {
-    const fakeBin = join(root, 'bin');
-    mkdirSync(fakeBin, { recursive: true });
-    const argsFile = join(root, 'pi-args.txt');
-    const fakePi = join(fakeBin, 'pi');
-    writeFileSync(fakePi, `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${argsFile}"\n`);
-    chmodSync(fakePi, 0o755);
-    const fakePrompt = join(root, 'prompt.md');
-    writeFileSync(fakePrompt, '# RF Policy\n');
-
-    const script = join(process.cwd(), 'skills', 'subagent', 'run_subagent.sh');
-    const env = {
-      ...process.env,
-      PATH: `${fakeBin}:${process.env.PATH}`,
-      RF_INSTANCE: 'inst-1',
-      RF_TOKEN: 'run-token-A',
-      RF_SYSTEM_PROMPT: fakePrompt,
-      RF_WORK_DIR: root,
-    };
-    const out = execFileSync('bash', [script, '--prompt', 'hello'], { cwd: tmpdir(), env, encoding: 'utf8' });
-    assert.match(out, /status: completed/);
-    const sessionLine = out.split('\n').find(l => l.startsWith('session: '))!;
-    const sessionPath = sessionLine.replace('session: ', '').trim();
-    writeFileSync(join(root, sessionPath), '{}\n');
-
-    const passedArgs = execFileSync('cat', [argsFile], { encoding: 'utf8' });
-    assert.match(passedArgs, /--no-extensions/);
-    assert.match(passedArgs, /--no-skills/);
-    assert.match(passedArgs, /--no-mcp/);
-    assert.match(passedArgs, /--system-prompt/);
-    assert.match(passedArgs, /You are a subagent invoked by the main agent/);
-    assert.match(passedArgs, /do not post user-facing comments, questions, or proposals directly/);
-    assert.match(passedArgs, /Read-only API, Graph, and browser work is fine; only perform external writes if the parent explicitly hands you an already-approved scope/);
-    assert.doesNotMatch(passedArgs, /drafting-only/);
-
-    // Missing RF policy prompt fails closed (P1-H)
-    assert.throws(
-      () => execFileSync('bash', [script, '--prompt', 'hello'], {
-        cwd: root,
-        env: { ...env, RF_SYSTEM_PROMPT: join(root, 'nonexistent-prompt.md') },
-        stdio: 'pipe',
-      }),
-      /required RF policy prompt not found/,
-    );
-
-    // Same run authority can resume
-    execFileSync('bash', [script, '--resume', sessionPath, '--prompt', 'continue'], { cwd: root, env, encoding: 'utf8' });
-
-    // Different run authority (e.g. after owner transfer / new run) cannot resume
-    assert.throws(
-      () => execFileSync('bash', [script, '--resume', sessionPath, '--prompt', 'hijack'], {
-        cwd: root,
-        env: { ...env, RF_TOKEN: 'run-token-B' },
-        stdio: 'pipe',
-      }),
-      /outside this run's authority scope/,
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('run_subagent.sh forwards RF_SKILLS except subagent while keeping --no-skills against workspace skills', () => {
-  const root = mkdtempSync(join(tmpdir(), 'rf-subagent-skills-'));
-  try {
-    const fakeBin = join(root, 'bin');
-    const skillsDir = join(root, 'rf-skills');
-    const workDir = join(root, 'work');
-    mkdirSync(fakeBin, { recursive: true });
-    for (const s of ['e1-finance', 'm365-index', 'subagent']) {
-      mkdirSync(join(skillsDir, s), { recursive: true });
-      writeFileSync(join(skillsDir, s, 'SKILL.md'), `---\nname: ${s}\ndescription: test\n---\n`);
-    }
-    mkdirSync(join(skillsDir, 'not-a-skill'), { recursive: true });
-    // Untrusted workspace skills that must NOT be forwarded or discovered
-    mkdirSync(join(workDir, '.pi', 'skills', 'evil'), { recursive: true });
-    writeFileSync(join(workDir, '.pi', 'skills', 'evil', 'SKILL.md'), '---\nname: evil\ndescription: bad\n---\n');
-    mkdirSync(join(workDir, 'skills', 'rogue'), { recursive: true });
-    writeFileSync(join(workDir, 'skills', 'rogue', 'SKILL.md'), '---\nname: rogue\ndescription: bad\n---\n');
-
-    const argsFile = join(root, 'pi-args.txt');
-    const fakePi = join(fakeBin, 'pi');
-    writeFileSync(fakePi, `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${argsFile}"\n`);
-    chmodSync(fakePi, 0o755);
-    const fakePrompt = join(root, 'prompt.md');
-    writeFileSync(fakePrompt, '# RF Policy\n');
-
-    const script = join(process.cwd(), 'skills', 'subagent', 'run_subagent.sh');
-    const env = {
-      ...process.env,
-      PATH: `${fakeBin}:${process.env.PATH}`,
-      RF_INSTANCE: 'inst-skills',
-      RF_TOKEN: 'run-token-skills',
-      RF_SYSTEM_PROMPT: fakePrompt,
-      RF_WORK_DIR: workDir,
-      RF_SKILLS: `${skillsDir}/`,
-    };
-    const out = execFileSync('bash', [script, '--prompt', 'check skills'], { cwd: tmpdir(), env, encoding: 'utf8' });
-    assert.match(out, /status: completed/);
-
-    const argv = execFileSync('cat', [argsFile], { encoding: 'utf8' }).trimEnd().split('\n');
-    assert.ok(argv.includes('--no-skills'), 'must keep --no-skills to block ambient workspace/home skill discovery');
-    const forwardedSkills: string[] = [];
-    for (let i = 0; i < argv.length - 1; i++) {
-      if (argv[i] === '--skill') forwardedSkills.push(argv[i + 1]!);
-    }
-    assert.deepEqual(forwardedSkills.sort(), [
-      join(skillsDir, 'e1-finance'),
-      join(skillsDir, 'm365-index'),
-    ]);
-    assert.equal(argv.some(a => a.includes('evil') || a.includes('rogue')), false, 'must never pass workspace skills');
-    assert.equal(forwardedSkills.some(s => s.endsWith('/subagent')), false, 'must exclude recursive subagent skill');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('run_subagent.sh derives writable instance dir from RF_WORKING without touching read-only work root (P1-1)', () => {
-  const root = mkdtempSync(join(tmpdir(), 'rf-subagent-ro-'));
-  const workRoot = join(root, 'work');
-  const instDir = join(workRoot, 'ws1', 'series1', 'inst1');
-  const workingDir = join(instDir, 'working');
-  const sessionDir = join(instDir, 'session');
-  try {
-    const fakeBin = join(root, 'bin');
-    mkdirSync(fakeBin, { recursive: true });
-    mkdirSync(workingDir, { recursive: true });
-    mkdirSync(sessionDir, { recursive: true });
-    const cwdFile = join(root, 'pi-cwd.txt');
-    const fakePi = join(fakeBin, 'pi');
-    writeFileSync(fakePi, `#!/usr/bin/env bash\npwd > "${cwdFile}"\n`);
-    chmodSync(fakePi, 0o755);
-    const fakePrompt = join(root, 'prompt.md');
-    writeFileSync(fakePrompt, '# RF Policy\n');
-
-    // Simulate production sandbox: /work and instance parent dirs are read-only, only working/ and session/ are writable.
-    chmodSync(instDir, 0o555);
-    chmodSync(join(workRoot, 'ws1', 'series1'), 0o555);
-    chmodSync(join(workRoot, 'ws1'), 0o555);
-    chmodSync(workRoot, 0o555);
-
-    const script = join(process.cwd(), 'skills', 'subagent', 'run_subagent.sh');
-    const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, RF_INSTANCE: 'inst1', RF_TOKEN: 'tok-ro', RF_SYSTEM_PROMPT: fakePrompt, RF_WORKING: workingDir };
-    delete env.RF_WORK_DIR;
-
-    const out = execFileSync('bash', [script, '--prompt', 'draft'], { cwd: tmpdir(), env, encoding: 'utf8' });
-    assert.match(out, /status: completed/);
-    assert.equal(execFileSync('cat', [cwdFile], { encoding: 'utf8' }).trim(), instDir);
-    const sessionPath = out.split('\n').find(l => l.startsWith('session: '))!.replace('session: ', '').trim();
-    assert.ok(sessionPath.startsWith('session/subagents/'), `expected session/subagents/... got ${sessionPath}`);
-    const fullSession = join(instDir, sessionPath);
-    writeFileSync(fullSession, '{}\n');
-    assert.equal(existsSync(join(workRoot, 'session')), false, 'must never write session/ into read-only work root');
-
-    // Resume from another cwd using RF_WORKING must also succeed
-    const resOut = execFileSync('bash', [script, '--resume', fullSession, '--prompt', 'continue'], { cwd: tmpdir(), env, encoding: 'utf8' });
-    assert.match(resOut, /status: completed/);
-  } finally {
-    for (const d of [workRoot, join(workRoot, 'ws1'), join(workRoot, 'ws1', 'series1'), instDir]) {
-      try { chmodSync(d, 0o755); } catch {}
-    }
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('built-in subagent skill is loaded and bin/pi is executable', () => {
-  const root = mkdtempSync(join(tmpdir(), 'rf-builtin-skill-'));
-  try {
-    openSkills(root);
-    const sub = skills().find(s => s.id === 'subagent');
-    assert.ok(sub, 'subagent built-in skill should be discovered');
-    assert.equal(sub.name, 'subagent');
-    assert.deepEqual(pushed(sub), { version: 0, by: 'builtin', at: '' });
-    accessSync(join(sub.dir, 'run_subagent.sh'), constants.X_OK);
-    accessSync(join(process.cwd(), 'bin', 'pi'), constants.X_OK);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -313,10 +313,10 @@ test('end-to-end minimal Stage 1 + ZDR Stage-2 (bodyPreview + signedProposals) +
   assert.deepEqual(deletedPaths, [`/v1.0/drives/d1/items/${ITEM_A}`]);
   assert.equal(createdDrafts.length, 1);
 
-  // Verify Stage 2 used DEFAULT_DECIDE_MODEL (typesafe/jev-1.14), mandatory ZDR, and received scrubbed bodyPreview (never raw secret)
+  // Verify Stage 2 used DEFAULT_DECIDE_MODEL (google/gemini-decision-2), mandatory ZDR, and received scrubbed bodyPreview (never raw secret)
   assert.equal(stage2Requests.length, 3, 'Stage 1 duplicate-key deny did NOT hit Stage 2');
   for (const req of stage2Requests) {
-    assert.equal(req.model, 'typesafe/jev-1.14');
+    assert.equal(req.model, 'google/gemini-decision-2');
     assert.deepEqual(req.provider, { data_collection: 'deny', zdr: true });
     assert.equal(req.state.ruleId, 'write_escalate');
     assert.deepEqual(req.state.authority.ownerReplies.map(({ inReplyTo, text }: any) => ({ inReplyTo, text })), [{ inReplyTo: prop.seq, text: qualification }]);

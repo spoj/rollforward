@@ -1,12 +1,13 @@
 import crypto from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { OPENROUTER_CLASSIFIER_MODELS, OPENROUTER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models'
 import { isStructuredBody, type SafeRequestProjection } from './extract.ts'
+import { scrubFreeTextSecretsDetailed } from './redact.ts'
 import { rfDir, treeView } from './system.ts'
 
 export const POLICY_VERSION = 'v1'
-export const DEFAULT_DECIDE_MODEL = 'typesafe/jev-1.14'
+export const DEFAULT_DECIDE_MODEL = 'google/gemini-decision-2'
 
 export type Mode = 'observe' | 'shadow' | 'enforce'
 export type ExecPolicyMode = Mode
@@ -35,6 +36,8 @@ export type SignedProposal = {
   note?: string
   anchor?: AuthorityAnchor
   inReplyTo?: number // The proposal's parent, if it was posted as a reply.
+  files?: string[]
+  redacted?: true
 }
 export type DecisionRestriction = {
   on: number
@@ -42,22 +45,26 @@ export type DecisionRestriction = {
   by: 'owner' | 'named'
   decision: 'reject' | 'dismiss' | 'retired' | 'revoked'
   note?: string
+  files?: string[]
+  redacted?: true
 }
-export type OwnerInstruction = { seq: number; text: string; anchor?: AuthorityAnchor }
-export type OwnerReply = { seq: number; inReplyTo: number; text: string }
+export type OwnerInstruction = { seq: number; text: string; anchor?: AuthorityAnchor; files?: string[]; redacted?: true }
+export type OwnerReply = { seq: number; inReplyTo: number; text: string; files?: string[]; redacted?: true }
 export type AuthorityReferent = OwnerInstruction & { kind: 'question' | 'proposal' | 'legacy-ask' | 'comment'; inReplyTo?: number }
+export type SeriesAuthorityNote = { seq: number; at?: string; text: string; files?: string[]; redacted?: true }
 export type AuthorityContext = {
   autonomous: boolean
   ownerInstructions: OwnerInstruction[]
   ownerReplies?: OwnerReply[]
   // Quoted posts, addressed by seq; these never supply authority themselves.
   contextOnly?: AuthorityReferent[]
+  seriesNotes?: SeriesAuthorityNote[]
   signedProposals: SignedProposal[]
   repeatApprovals?: readonly import('./repeat.ts').RepeatRule[]
   decisionRestrictions?: DecisionRestriction[]
   incomplete?: true
 }
-export const MAX_AUTHORITY_JSON_BYTES = 8 * 1024
+export const MAX_AUTHORITY_JSON_BYTES = 192 * 1024
 export function includesApproval(a: AuthorityContext, ref: Verdict['approval']): ref is string | number {
   return typeof ref === 'number' ? a.signedProposals.some(p => p.seq === ref)
     : typeof ref === 'string' && !!a.repeatApprovals?.some(r => r.id === ref)
@@ -68,6 +75,7 @@ export function evidence(a: AuthorityContext) {
     autonomous: a.autonomous,
     instructions: a.ownerInstructions.length + (a.ownerReplies?.length ?? 0),
     approvals: a.signedProposals.length,
+    ...(a.seriesNotes?.length && { seriesNotes: a.seriesNotes.length }),
     ...(a.repeatApprovals?.length && { repeats: a.repeatApprovals.length }),
     ...(a.decisionRestrictions?.length && { restrictions: a.decisionRestrictions.length }),
     ...(a.incomplete && { incomplete: true as const }),
@@ -145,6 +153,7 @@ export type CompactPolicyDecision = {
 export type ExecPolicyConfig = {
   mode: Mode
   decide?: DecideConfig
+  judgePrompt?: string
   configError?: string
 }
 
@@ -173,7 +182,9 @@ function isKnownChatOnlyModel(model: string): boolean {
   if (Object.hasOwn(OPENROUTER_CLASSIFIER_MODELS, model)) return false
   const base = model.replace(MODEL_DATE_SUFFIX_RE, '')
   if (base !== model && Object.hasOwn(OPENROUTER_CLASSIFIER_MODELS, base)) return false
-  return Object.hasOwn(OPENROUTER_MODELS, model) || (base !== model && Object.hasOwn(OPENROUTER_MODELS, base))
+  // The v0.13.12 rollback example is still chat-only, even after it leaves Pi's catalog.
+  return base === 'google/gemini-2.5-flash' || Object.hasOwn(OPENROUTER_MODELS, model)
+    || (base !== model && Object.hasOwn(OPENROUTER_MODELS, base))
 }
 
 function parseModelSlug(raw: unknown, label: string): string {
@@ -271,7 +282,30 @@ function parseExecPolicyConfig(
     }
   }
 
-  return { mode: rawMode as Mode, ...(decide && { decide }) }
+  let judgePrompt: string | undefined
+  const judgePath = baseDir ? join(baseDir, 'judge.md') : ''
+  if (judgePath && existsSync(judgePath)) {
+    const st = statSync(judgePath)
+    if (!st.isFile()) {
+      throw new Error('judge.md must be a regular file')
+    }
+    if (st.size > 32 * 1024) {
+      throw new Error('judge.md exceeds maximum size of 32 KiB')
+    }
+    const rawJudge = readFileSync(judgePath, 'utf8').trim()
+    if (rawJudge) {
+      if (!rawJudge.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/iu.test(rawJudge)) {
+        throw new Error('judge.md contains invalid Unicode or control characters')
+      }
+      const scrubbed = scrubFreeTextSecretsDetailed(rawJudge)
+      if (scrubbed.redactedUnquotedSpan || scrubbed.text !== rawJudge) {
+        throw new Error('judge.md must not contain embedded credentials or secrets')
+      }
+      judgePrompt = rawJudge
+    }
+  }
+
+  return { mode: rawMode as Mode, ...(decide && { decide }), ...(judgePrompt && { judgePrompt }) }
 }
 
 function parseScopeMap(raw: unknown, section: 'workspaces' | 'series'): Map<string, Mode> {

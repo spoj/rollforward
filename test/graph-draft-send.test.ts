@@ -605,7 +605,7 @@ for (const trial of [false, true]) test(`an incomplete case found at the ${trial
   setExecPolicyDecider(async (_, _signal, beforeRequest) => {
     beforeRequest!();
     attempted++;
-    run.inst.append(owner, 'comment', { authorityOwner: owner, authorityEpoch: authority(run.inst).epoch, text: 'Restrict delivery. '.repeat(300) });
+    run.inst.append(owner, 'comment', { authorityOwner: owner, authorityEpoch: authority(run.inst).epoch, text: 'Restrict delivery. '.repeat(4000) });
     beforeRequest!(); // A key retry must stop here, even if the adapter surfaces only a generic denial.
     attempted++;
     return { action: 'deny', reason: 'fallback' };

@@ -30,7 +30,8 @@ rf pull PATH DIR [--all] [--delete] [-n|--dry-run] [--exclude PATTERN]... [--max
                                   PATH/ fills DIR, PATH makes DIR/<its name>, / is all you see; session/ and browser/ are skipped
                                   by default unless --all is passed (or directly targeted); --delete removes what the server no
                                   longer has; --max-size skips files bigger than SIZE, such as 50M; on Windows and macOS, of two
-                                  names that differ only in case, the second is skipped
+                                  names that differ only in case, the second is skipped; an instance's upload/ and working/ are
+                                  for its series owner and those who manage its workspace, others' fail, saying so
 rf help [COMMAND]                 how rollforward works and how to use rf, for an agent, or COMMAND's usage
 rf --version                      rf's own version, to tell whether it's older than what the guide names
 rf comment TARGET [--in cN | --on ITEM[@REF]] [--ask | --propose] [--to EMAIL] [--for cN] [--request] [--wake|--wait] TEXT
@@ -407,6 +408,7 @@ function bearerToken(): string {
 }
 
 async function api(path: string, init: RequestInit = {}, accept: number[] = []) {
+  assertSafeUrl(url);
   const r = await fetch(url + path, { ...init, headers: { authorization: `Bearer ${bearerToken()}` } });
   if (!r.ok && !accept.includes(r.status)) throw new Error(`${init.method ?? 'GET'} ${path}: ${r.status} ${await r.text()}`);
   return r;
@@ -736,7 +738,9 @@ async function pull(path: string, dir: string) {
 
 // The browser's sign-in: the server makes a request, the person allows it on the page, which shows its code, and rf collects the token.
 async function browserToken(): Promise<string> {
-  const { id, code } = await (await fetch(`${url}/auth/cli`, { method: 'POST', body: JSON.stringify({ name: `rf on ${hostname()}` }) })).json();
+  const initRes = await fetch(`${url}/auth/cli`, { method: 'POST', body: JSON.stringify({ name: `rf on ${hostname()}` }) });
+  if (!initRes.ok) throw new Error(`POST /auth/cli: ${initRes.status} ${await initRes.text()}`);
+  const { id, code } = await initRes.json();
   const link = `${url}/cli`;
   console.log(`Open ${link}\nand type the code ${code} there.`);
   spawn(process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open', [link], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
@@ -757,12 +761,14 @@ if (cmd === 'login') {
     const me = await get('/me');
     mkdirSync(dirname(config), { recursive: true });
     writeFileSync(config, JSON.stringify({ url, auth: 'az', resource }), { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(config, 0o600);
     console.log(`signed in as ${me.email} (az)`);
   } else {
     token ??= await browserToken();
     const me = await get('/me');
     mkdirSync(dirname(config), { recursive: true });
     writeFileSync(config, JSON.stringify({ url, token }), { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(config, 0o600);
     console.log(`signed in as ${me.email}`);
   }
 } else if (cmd === 'ls' && !args.length) {
@@ -801,9 +807,12 @@ if (cmd === 'login') {
     : `${r.kind}  ${r.path ?? r.login}${r.since ? ` since ${when(r.since)}` : ''}${r.id ? `, ${r.kind === 'grant' ? 'grant' : 'request'} ${r.id}` : ''}: ${r.kind === 'grant' ? r.text : firstLine(r.text, 120)}`).join('\n')) || 'Nothing waits on you.');
 } else if (cmd === 'show' && args.length === 1) {
   const { ws, series, inst, at } = await instanceAt(args[0]), { doc, log, run, queued, owner, waiting: w } = await get(at);
-  const waiting = w.map(({ who, seq }) => {
-    const e = log[seq - 1], first = log.find(x => `c${x.seq}` === e.thread);
-    return { comment: `c${seq}`, thread: e.thread, kind: e.ask === true ? 'ask' : e.ask ?? 'note', for: who, by: e.by, item: first.item, ref: first.ref, text: e.text, ...(e.execpolicy && { execpolicy: e.execpolicy }) };
+  const bySeq = (s: number) => log.find((x: any, i: number) => x.seq === s && !((x.op === 'corrected' || x.op === 'said') && x.seq !== i + 1));
+  const waiting = w.flatMap(({ who, seq }) => {
+    const e = bySeq(seq);
+    if (!e) return [];
+    const first = log.find((x: any, i: number) => `c${x.seq}` === e.thread && !((x.op === 'corrected' || x.op === 'said') && x.seq !== i + 1)) ?? e;
+    return [{ comment: `c${seq}`, thread: e.thread, kind: e.ask === true ? 'ask' : e.ask ?? 'note', for: who, by: e.by, item: first.item, ref: first.ref, text: e.text, ...(e.execpolicy && { execpolicy: e.execpolicy }) }];
   });
   const done = log.findLast(e => e.op === 'done'), last = done ? { run: done.run, cost: done.cost, ...(done.estimated && { estimated: true }), error: done.error ?? null } : null;
   const seriesPath = args[0].replace(/\/+$/, '').split('/').slice(0, 2).join('/');
@@ -935,7 +944,8 @@ else if (cmd === 'comment' && args.length < 2) {
     else for (;;) {
       // The run that saw the comment, and what it said from then on: a run ending as it came may not have.
       await new Promise(r => setTimeout(r, 5000));
-      const { doc, log } = await get(at);
+      const state = await get(at);
+      const { doc, log, held, run: liveRun, queued: isQueued, starts: canStart } = state;
       const done = log.find(e => {
         if (e.op !== 'done') return false;
         if (e.seen >= seq) return true;
@@ -952,6 +962,11 @@ else if (cmd === 'comment' && args.length < 2) {
       }
       if (doc.status !== 'open') {
         console.log(`The instance was ${doc.status}.`);
+        break;
+      }
+      // Recoverable expired-login holds keep waiting until re-auth; exit only when execution cannot start for non-hold reasons (e.g., consent revoked/transferred/archived).
+      if (!liveRun && !isQueued && canStart === false && !(Array.isArray(held) && held.length > 0)) {
+        console.log('No run can start right now (series ownership, credentials, or archive status changed).');
         break;
       }
     }

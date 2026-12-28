@@ -93,6 +93,7 @@ test("the agent's scripts reach a skill's files through $RF_SKILLS", async () =>
 
 test('the sandbox shows its view of the data by name, and nothing else of the data or the host', async () => {
   assert.equal(await sh('pwd'), at, "its working directory is its own instance's folder");
+  assert.equal(await sh('command -v pi'), '/app/bin/pi');
   assert.equal(await sh('cat ../../Shared/r1/working/rates.csv'), 'usd,1');
   assert.equal(await sh('echo $HOME; ls /app; ls /skills'), '/home/agent\nbin\nnode_modules\npackage.json\nprompt.md\nsrc\ntool', "the app at /app, and only the skills given, at /skills/<id>");
   assert.equal(await sh('ls /work/ws'), 'Shared\nWeekly: AR');

@@ -7,6 +7,7 @@ import { agentRoot } from './agent.ts';
 import { isPrivate, readView } from './system.ts';
 import { serveBrowsers, upgradeBrowser, type Browsers } from './browsers.ts';
 import { contextFor } from './ca.ts';
+import { normalizeHostname } from './shared/hosts.ts';
 
 // Each run is a bubblewrap sandbox with no network of its own (bin/sandbox/node starts Pi in it, with sandboxArgs). Its one way
 // out is a socket of its own served here, which socat inside offers at 127.0.0.1:PORT:
@@ -75,7 +76,8 @@ export function serveSandboxes(o: { agent(req: IncomingMessage, res: ServerRespo
     let up: ReturnType<typeof connect> | undefined;
     client.on('error', () => up?.destroy());
     const token = Buffer.from(String(req.headers['proxy-authorization'] ?? '').replace(/^Basic /, ''), 'base64').toString().split(':')[1];
-    const run = runOf(client, token ?? ''), [host, port] = req.url!.split(':');
+    const run = runOf(client, token ?? ''), [rawHost, port] = req.url!.split(':');
+    const host = normalizeHostname(rawHost ?? '') ?? (rawHost ?? '').toLowerCase();
     const refuse = (why: string) => client.end(`HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\n\r\n${why}\n`);
     if (!run) return refuse('no run for this token');
     const mode = port === '443' ? run.intercepts(host) : 'passthrough';

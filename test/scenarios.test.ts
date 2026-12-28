@@ -637,6 +637,8 @@ test("approvals are git commits: the agent commits a moment worth keeping and pr
   const refused = await decide('signoff', { thread: question() });
   assert.deepEqual([refused.status, await refused.text()], [409, `${question()} is no proposal of the agent's`], 'a question takes no approval');
 
+  // The done event precedes the sandbox's retirement and automatic commit. Don't mistake that commit for a sign-off.
+  await until("run 2's commit", () => git('log', '-1', '--format=%s') === 'Run 2');
   // Uninvited non-owner is refused 403 on an unaddressed proposal, leaving no commit and keeping the proposal open for the owner.
   const headBefore = git('rev-parse', 'HEAD');
   for (const how of ['signoff', 'reject']) {
