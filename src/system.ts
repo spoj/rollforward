@@ -227,8 +227,8 @@ export function act(by: string, fields: Record<string, unknown>) {
 }
 
 // What each person has seen of each instance, the last seq of its log they viewed, and since when, before which nothing is new to
-// them: .rf/seen/EMAIL.json.
-type Seen = { since: string; at: Record<string, number> };
+// them: .rf/seen/EMAIL.json. outcomes: the last outcome of each they dismissed from Waiting on you, which viewing doesn't do.
+type Seen = { since: string; at: Record<string, number>; outcomes?: Record<string, number> };
 const seenBy = new Map<string, Seen>();
 export function seen(email: string): Seen {
   if (!seenBy.has(email)) seenBy.set(email, readJson(`seen/${email}.json`, { since: new Date().toISOString(), at: {} }));
@@ -241,6 +241,16 @@ export function see(email: string, id: string, seq: number) {
   const s = seen(email);
   if (s.at[id] === seq) return;
   s.at[id] = seq;
+  mkdirSync(join(dir, 'seen'), { recursive: true });
+  replaceFile(join(dir, 'seen', `${email}.json`), JSON.stringify(s));
+  changes.emit('seen', email, id);
+}
+
+// Takes an instance's outcomes, up to seq, off a person's own Waiting on you. The outcomes stay on the instance, whose log is frozen.
+export function dismissOutcomes(email: string, id: string, seq: number) {
+  const s = seen(email);
+  if (seq <= (s.outcomes?.[id] ?? 0)) return;
+  (s.outcomes ??= {})[id] = seq;
   mkdirSync(join(dir, 'seen'), { recursive: true });
   replaceFile(join(dir, 'seen', `${email}.json`), JSON.stringify(s));
   changes.emit('seen', email, id);

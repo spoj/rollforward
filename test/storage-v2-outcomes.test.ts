@@ -349,6 +349,35 @@ test('decoupled close, kind-free outcomes, legacy projection, prompt injection, 
   const reuseWake = await call('PUT', `/api/wakes/${sid}`, { at: '+1h', label: 'Q-Reuse', text: 'reused slot' }, aliceCookie);
   assert.equal(reuseWake.status, 200, await reuseWake.clone().text());
 
+  // The owner dismisses outcomes from Waiting on you: up to the one they were shown, on their own list, with nothing logged or lost.
+  const { id: sid2 } = await (await call('POST', '/api/series', { workspace: ws, name: 'Dismissals', logins: [], autonomous: false }, aliceCookie)).json();
+  const { id: d1 } = await (await call('POST', `/api/series/${sid2}`, { label: 'D1', quiet: true }, aliceCookie)).json();
+  assert.equal((await call('POST', `/api/instances/${d1}/close`, { quiet: true }, aliceCookie)).status, 200);
+  const record = async (text: string) => assert.equal((await call('POST', `/api/instances/${d1}/outcome`, { text }, adminCookie)).status, 200);
+  const dismissOutcomes = async (body: object, cookie = aliceCookie) => (await call('POST', '/api/messages', { instance: d1, ...body }, cookie)).status;
+  const waits = async () => (await call('GET', `/api/instances/${d1}/summary`, undefined, aliceCookie)).json();
+  const logLength = async () => (await (await call('GET', `/api/instances/${d1}`, undefined, aliceCookie)).json()).log.length;
+  await record('first');
+  const shown = (await waits()).lastOutcome;
+  assert.equal(Number.isInteger(shown), true, 'the summary names the latest outcome that waits');
+  assert.equal(await dismissOutcomes({ dismissOutcomes: shown }, adminCookie), 403, 'only the series owner dismisses');
+  assert.equal(await dismissOutcomes({ dismissOutcomes: shown }, bobCookie), 403);
+  for (const bad of [0, -1, 1.5, '3', null, true]) assert.equal(await dismissOutcomes({ dismissOutcomes: bad }), 400, `refuses ${JSON.stringify(bad)}`);
+  assert.equal(await dismissOutcomes({ dismissOutcomes: shown, how: 'dismiss' }), 400, 'takes nothing else');
+  assert.equal(await dismissOutcomes({ dismissOutcomes: shown + 1000 }), 404, 'an outcome not there yet cannot be dismissed ahead');
+  assert.equal((await waits()).recentOutcomes, 1, 'a refused dismissal changes nothing');
+  await record('came after the page was drawn');
+  const logged = await logLength();
+  assert.equal(await dismissOutcomes({ dismissOutcomes: shown }), 200);
+  let left = await waits();
+  assert.deepEqual([left.outcomes, left.recentOutcomes], [2, 1], 'one recorded since still waits, and all are still counted');
+  assert.ok(left.lastOutcome > shown);
+  assert.equal(await dismissOutcomes({ dismissOutcomes: left.lastOutcome }), 200);
+  assert.equal(await dismissOutcomes({ dismissOutcomes: shown }), 200, 'an older page dismissing again brings nothing back');
+  left = await waits();
+  assert.deepEqual([left.outcomes, left.recentOutcomes, left.lastOutcome], [2, 0, undefined]);
+  assert.equal(await logLength(), logged, 'dismissing logs nothing on the closed instance');
+
   // Stop server and check in-process outcomes(), closedBefore(), and message() projection with legacy ops!
   proc.kill('SIGTERM');
   await once(proc, 'exit');

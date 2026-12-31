@@ -1512,6 +1512,55 @@ test('inline quiet Dismiss in #needs/posts and split Waiting on you (Proposals v
   }
 });
 
+test('Waiting on you dismisses recorded outcomes, up to the latest one shown, for the series owner alone', async () => {
+  const at = new Date(Date.now() - 3600e3).toISOString(), posted: any[] = [];
+  let left: { recentOutcomes: number; lastOutcome?: number } = { recentOutcomes: 2, lastOutcome: 9 };
+  const inst = (id: string, owner: string, extra: object) => ({
+    id, label: '2026-01', status: 'closed', rev: 1, running: false, queued: false, asks: [], wakes: [], fired: null,
+    owner, cost: 0, active: at, unread: false, outcomes: 2, deleted: null, ...extra,
+  });
+  const series = (id: string, name: string, owner: string, instances: object[]) => ({
+    id, name, archived: false, single: false, owner, ownerUnavailable: false, epoch: 1, since: at,
+    consent: { by: owner, workspace: 'w1', logins: [], autonomous: false, at },
+    scheduleRevision: '0', wakes: [], fired: null, notes: 0, noteNotices: [], requests: [], instances,
+  });
+  const { page, customHandlers, pageErrors } = await openApp({ details: { i1: mkDetail('i1', '2026-01', { summary: inst('i1', ownerEmail, left) }) } });
+  try {
+    customHandlers.push(async (url, method, r) => {
+      if (url.pathname === '/api' && method === 'GET') {
+        await r.fulfill({ json: [{
+          id: 'w1', name: 'Ops', archived: false, owners: [ownerEmail], members: [], manage: true, mine: true,
+          agents: '', proposal: null, moved: [], reads: [], readers: [], grants: [],
+          series: [
+            series('s1', 'Recon', ownerEmail, [inst('i1', ownerEmail, left)]),
+            series('s2', 'Theirs', 'other@demo.test', [inst('i2', 'other@demo.test', { recentOutcomes: 1, lastOutcome: 4 })]),
+          ],
+        }] });
+        return true;
+      }
+      if (url.pathname === '/api/messages' && method === 'POST') {
+        posted.push(r.request().postDataJSON());
+        left = { recentOutcomes: 0 };
+        await r.fulfill({ body: 'dismissed' });
+        return true;
+      }
+      return false;
+    });
+    await page.evaluate(() => (eval('refresh') as () => Promise<void>)());
+    await page.click('#tree [data-act="waiting"]');
+    await page.waitForSelector('#pv .wt-outcome');
+    assert.equal(await page.locator('#pv .wt-outcome').count(), 1, "another owner's outcomes are not listed");
+    assert.match(await page.locator('#pv .wt-outcome').innerText(), /2 outcomes recorded/);
+    await page.click('#pv .wt-outcome [data-act="outcome-dismiss"]');
+    await page.waitForSelector('#pv .wt-outcome', { state: 'detached' });
+    assert.deepEqual(posted, [{ instance: 'i1', dismissOutcomes: 9 }]);
+    assert.equal(await page.locator('#tree [data-act="waiting"]').count(), 0, 'nothing waits any more');
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
 test('PROD-BROWSE-POLISH: Audit wraps long tokens, done.seen clears stale spinners, Receipt survives from-all, List fits 1440px, and Logins passwords live in forms', async () => {
   const longToken = 'AQMkADY3OTkBZWMzLTIxZTAtNDBhOC1hZjBkLWM3YzBhMWI3M2Y1NABGAAADKbcJdXD7ZUqyEcGfLvBeGQcAqvBrM'.repeat(3);
   const items = [

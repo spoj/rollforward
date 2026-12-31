@@ -19,7 +19,7 @@ import { agentRoot, id as agentId } from './agent.ts';
 import { checkTheme, stylesheet, themeLogo } from './theme.ts';
 import { checkAuthorityFormat } from './authority-format.ts';
 import { asPerson, usersView, authenticate, bindPublicOriginPort, CAPS, can, capabilities, capabilityListing, checkConfig, cli, closeOnLogout, connect, isEnvAdmin, myTokens, newToken, publicOrigin, recheckRequest, redirectPath, removeUser, revokeToken, ROLES, session, signOutEverywhere, ungranted, upsertUser, users, type Me, type Role, type User } from './auth.ts';
-import { act, bypassing, canManage, canSee, canWork, changes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
+import { act, bypassing, canManage, canSee, canWork, changes, dismissOutcomes, dropTornLine, everyone, initSystem, isPeople, readJson, readView, replaceFile, rfDir, saveTree, see, seeMany, seen, tree, treeView, fileView, memo, parseCount, verifyViews, viewStats, withoutCaches, writeJson, type Tree, type Workspace } from './system.ts';
 import { checkTicks, connectService, grantMatchesLogin, logins, runnerAt, ownerOf, sameAuthority, saveLogin, signOut, unoffer } from './logins.ts';
 import { agentCall } from './agent-api.ts';
 import { parseRepeatChange, repeatSettings } from './repeat.ts';
@@ -397,7 +397,7 @@ function guard(before: string[], after: string[], force: unknown) {
 }
 
 // The cached sidebar projection also depends on series authority, including consent additions that keep the same epoch.
-const kept = new WeakMap<Instance, { key: string; asks: { who: string; kind: string; seq: number; at: string; excerpt: string }[]; owner: string; outcomes: number; otherOutcomes: string[] }>();
+const kept = new WeakMap<Instance, { key: string; asks: { who: string; kind: string; seq: number; at: string; excerpt: string }[]; owner: string; outcomes: number; otherOutcomes: { seq: number; at: string }[] }>();
 function askExcerpt(text: unknown): string {
   const line = String(text ?? '').split(/\r?\n/).find(l => l.trim())?.trim() ?? '';
   if (line.length <= 140) return line;
@@ -481,12 +481,13 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), setti
       })),
       owner: by,
       outcomes: out.length,
-      otherOutcomes: out.filter(e => e.by !== by && e.by !== 'server' && i.log[e.seq - 1]?.op !== 'abandon').map(e => e.at),
+      otherOutcomes: out.filter(e => e.by !== by && e.by !== 'server' && i.log[e.seq - 1]?.op !== 'abandon').map(({ seq, at }) => ({ seq, at })),
     };
     if (!freshPass) kept.set(i, k);
   }
   const cost = freshPass ? costOf(i) : i.totalCost;
   const estimated = freshPass ? estimatedOf(i) : i.costEstimated;
+  const dismissed = seen(by).outcomes?.[i.id] ?? 0, waiting = k.otherOutcomes.filter(e => e.seq > dismissed && fresh(e.at));
   const activeAt = freshPass ? (i.log.findLast(e => e.op !== 'dismiss') ?? last)!.at : i.activeAt;
   return {
     id: i.id, label: i.label, status: i.doc.status, rev: i.doc.rev, running: active.has(i.id), queued: !!queued(i),
@@ -494,8 +495,9 @@ function summary(i: Instance, me: Me, workspace: string, w8 = wakesView(), setti
     unread, outcomes: k.outcomes,
     // A deleted instance's hole: who deleted it, and when.
     deleted: i.hole ? { by: i.log[0].by, at: i.log[0].at } : null,
-    // Outcomes recorded by someone other than the series owner surface in Waiting for a week.
-    recentOutcomes: k.otherOutcomes.filter(fresh).length,
+    // Outcomes recorded by someone other than the series owner surface in Waiting for a week, or until the owner dismisses them, up to
+    // the latest their page showed.
+    recentOutcomes: waiting.length, ...(waiting.length && { lastOutcome: waiting.at(-1)!.seq }),
   };
 }
 
@@ -2121,7 +2123,12 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
     id = inst ?? sid;
     kind = inst === undefined ? 'series' : 'instances';
     const { how, dismiss } = payload;
-    if (how !== undefined || dismiss !== undefined) {
+    if (payload.dismissOutcomes !== undefined) {
+      if (run) throw new HttpError(403, 'runs cannot dismiss outcomes');
+      if (inst === undefined || Object.keys(payload).length !== 2 || !Number.isSafeInteger(payload.dismissOutcomes) || payload.dismissOutcomes < 1)
+        throw new HttpError(400, 'dismissOutcomes takes an instance and the seq of its latest outcome to dismiss');
+      action = 'dismiss-outcomes';
+    } else if (how !== undefined || dismiss !== undefined) {
       other = payload.id;
       if (typeof other !== 'string' || !/^[cn][1-9]\d*$/.test(other)) throw new HttpError(400, 'name a comment cN or a note nN');
       if (other[0] === 'c' && inst === undefined) throw new HttpError(400, 'cN needs its instance');
@@ -2183,6 +2190,13 @@ async function api(me: Caller, req: IncomingMessage, res: ServerResponse, url: U
   if (shut && req.method !== 'GET' && !restore && !(kind === 'instances' && action === 'delete')) {
     if (!run) mustSee(me, within);
     throw new HttpError(409, `${shut.name} is archived: nothing in it changes until it's restored`);
+  }
+  if (action === 'dismiss-outcomes') {
+    const on = instance(id);
+    mustOwnSeries(me, on.seriesId, 'dismiss its outcomes', t);
+    if (!on.outcomes().some(e => e.seq === payload.dismissOutcomes)) throw new HttpError(404, `no outcome at seq ${payload.dismissOutcomes}`);
+    dismissOutcomes(by, on.id, payload.dismissOutcomes);
+    return send(res, 200, 'dismissed');
   }
   if (action === 'note-state') {
     const on = instance(id), sid = on.seriesId;

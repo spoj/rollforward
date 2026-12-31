@@ -3426,7 +3426,8 @@ function waiting() {
           otherWork.push(`<div class="wt">${at(w, s, i, a.seq)}${excerpt || ': reply for you'}${wtTime(whenAt)}</div>`);
         }
       }
-      if (i.recentOutcomes && i.owner === me.email) otherWork.push(`<div class="wt">${at(w, s, i)}: ${i.recentOutcomes} outcome${i.recentOutcomes > 1 ? 's' : ''} recorded${wtTime(i.active)}</div>`);
+      if (i.recentOutcomes && i.owner === me.email) otherWork.push(`<div class="wt wt-row wt-outcome" data-inst="${esc(i.id)}"><span class="wt-body">${at(w, s, i)}: ${i.recentOutcomes} outcome${i.recentOutcomes > 1 ? 's' : ''} recorded${wtTime(i.active)}</span>`
+        + ` <span class="wt-acts"><button class="quiet" data-act="outcome-dismiss" data-instance="${esc(i.id)}" data-seq="${i.lastOutcome}" title="Take this off your list; the outcome stays on the instance">Dismiss</button></span></div>`);
     }
     for (const r of s.requests.filter(() => s.owner === me.email)) {
       otherWork.push(`<div class="wt wt-row"><span class="wt-body">${at(w, s)}${wtTime(r.at)}: ${r.from.includes('@') ? person(r.from) : esc(r.from.split('/').slice(-2).join(' · '))} asks to ${r.target ? 'wake' : 'start'} ${esc(r.label)}</span> `
@@ -3960,6 +3961,12 @@ async function onAct(act, el) {
   if (act === 'note-dismiss-all') {
     await writeMessage({ dismissAll: 'settled' });
     await refresh();
+  }
+  if (act === 'outcome-dismiss') {
+    await withBusyLabel(el, 'Dismissing\u2026', async () => {
+      await writeMessage({ instance: el.dataset.instance, dismissOutcomes: +el.dataset.seq });
+      await refresh();
+    });
   }
   const clearAskDraft = (instance, seq, postEl = null) => {
     const path = `/api/instances/${instance}`;
